@@ -35,6 +35,18 @@ VISIBLE_SUBJECT = _visible("e.subject_kind", "e.subject_stream", "e.subject_id")
 
 
 def initialize(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_home_discussions (
+        stream_id TEXT NOT NULL, input_id TEXT NOT NULL, thread_id TEXT UNIQUE REFERENCES v2_threads(thread_id),
+        desk TEXT, generation TEXT, send_key TEXT NOT NULL UNIQUE, receipt_id TEXT,
+        selection_json TEXT, target TEXT, target_generation TEXT, birth TEXT, assignment_sequence INTEGER,
+        claimed_at TEXT, stopped TEXT, failure TEXT,
+        dispatch_id TEXT NOT NULL, mode TEXT NOT NULL, completed_at TEXT, withdrawal TEXT,
+        UNIQUE(target,target_generation),
+        PRIMARY KEY(stream_id, input_id))""")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_home_discussion_dispatch
+        ON v2_home_discussions(stream_id,dispatch_id)""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_home_discussion_pending ON v2_home_discussions(stream_id)
+        WHERE stopped IS NULL AND completed_at IS NULL""")
     # Unscoped registered devices share the original operator audience.
     # A private or scoped conversation can never enter this relation.
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_assistant_home_threads (

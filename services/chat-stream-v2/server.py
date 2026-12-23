@@ -1142,6 +1142,7 @@ class Server:
             **{f"coordination.queue.{action}": self._on_gate_queue for action in GATE_VERBS},
             "assistant.publish": self._on_assistant_publish,
             "assistant.classify": self._on_assistant_classify,
+            "assistant.open-discussion": self._on_assistant_classify,
             "assistant.pending-replies": self._on_assistant_pending_replies,
             **{"assistant.owed." + action: self._on_assistant_owed
                for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume",
@@ -2928,7 +2929,10 @@ class Server:
             # await_spawn can park at boot or on a read without blocking the actor's sends.
             unlocked_read = verb in self.lock_free_reads or (
                 verb in {"work_lanes.show", "work_lanes.list", "list_sessions"} and self._lane_updates_enabled(dispatch_msg))
-            if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
+            # A Home opening rechecks desk authority in each of its own transactions
+            # and must not hold the desk's actor lock across the planner launch.
+            if actor_reset is not None and verb not in {'spawn','assistant.open-discussion',
+                                                        'await_report','notification.await','request_stream_events',
                                                         'event.push','await_spawn'} and not unlocked_read:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
@@ -4606,7 +4610,30 @@ class Server:
             str(msg.get("display_name") or ""),
             str(msg.get("source") or "agent").strip() or "agent",
         )
-        return {"type": "rename.ok", "session": session}
+        stream_id = f"{host}:{name}"
+        # The follow is bound to the generation and title this rename committed.
+        await self._follow_thread_title(stream_id, explicit=True, session=session)
+        response = {"type": "rename.ok", "session": session}
+        auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+        ledger = getattr(self, "thread_ledger", None)
+        if (ledger is not None and ledger.available and auth.get("token_verified") is True
+                and auth.get("stream_id") == stream_id and auth.get("session_generation")
+                and not auth.get("dot_principal") and not auth.get("scoped_principal")):
+            # Only a verified current Plus lead titling itself learns how to file its thread.
+            import thread_chat
+            generation = auth["session_generation"]
+            hint = await self.store.read_feature(lambda conn: thread_chat.filing_hint(conn, ledger, stream_id, generation))
+            if hint:
+                response["thread"] = hint
+        return response
+
+    async def _follow_thread_title(self, stream_id: str, explicit: bool = False, *,
+                                   session: dict[str, Any] | None = None) -> None:
+        ledger = getattr(self, "thread_ledger", None)
+        if ledger is not None:
+            import thread_chat
+            chosen = (session.get("session_generation"), str(session.get("title") or "")) if explicit else None
+            await thread_chat.follow(ledger, stream_id, chosen=chosen)
 
     async def _on_set_visibility(self, msg: dict[str, Any]) -> dict[str, Any]:
         host, name = await self._authorize_seat_mutation(msg)
@@ -5393,7 +5420,21 @@ class Server:
         host, name = self.sessions.split(stream_id)
         if not str(row.get("title") or "").strip():
             title = summary if len(summary) <= 80 else summary[:77].rstrip() + "..."
-            await self.sessions.rename(host, name, title, source="agent")
+            ledger = getattr(self, "thread_ledger", None)
+            recorded = True
+            generation = row.get("session_generation")
+            if ledger is not None and ledger.available:
+                import thread_chat
+                # The first-message summary stands in until a chosen title replaces it. Its durable
+                # origin lands first, so a missed follow or a restart never promotes it.
+                try:
+                    await ledger.write(lambda conn: thread_chat.record_origin(conn, stream_id, generation, title))
+                except Exception:  # noqa: BLE001 - without its origin the title waits for the agent; the card still lands
+                    log.warning("first-message title origin failed stream=%s", stream_id, exc_info=True)
+                    recorded = False
+            # Fill only a still empty title of this generation. A title chosen meanwhile wins.
+            if recorded and await self.sessions.fill_empty_title(host, name, title, generation=generation):
+                await self._follow_thread_title(stream_id)
         if not isinstance(row.get("status_card"), dict):
             goal = summary if len(summary) <= 500 else summary[:497].rstrip() + "..."
             await self.sessions.set_status_card(host, name, {

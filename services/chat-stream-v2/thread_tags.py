@@ -20,6 +20,7 @@ from _shared.specs_parser import load_frontmatter
 from _shared.work_goals import EPIC_ID, LANE_ID
 
 LEGACY_CUTOFF = "thread.legacy.cutoff"
+HOME_DISCUSSIONS = "assistant.home.discussions"
 PROTECTED_HOME = "assistant.home.protection"
 SHARED_HOME_HISTORY = "assistant.home.shared_history"
 APPEND_V2 = "thread.append.v2.enabled"
@@ -58,6 +59,7 @@ CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for
 DEFAULTS = {
     LEGACY_CUTOFF: "off",
     PROTECTED_HOME: "off",
+    HOME_DISCUSSIONS: "off",
     SHARED_HOME_HISTORY: "off",
     APPEND_V2: "off",
     ASSET_WRITES: "off",
@@ -218,6 +220,10 @@ def instant(value):
 def setting_value(name, value):
     if not isinstance(name, str) or name not in DEFAULTS or not isinstance(value, str):
         raise ValueError("thread_setting_invalid")
+    if name == HOME_DISCUSSIONS:
+        if value in {"off", "enforce"}:
+            return value
+        raise ValueError("thread_setting_invalid")
     if name == PLANNER:
         parts = value.split("/")
         if len(parts) in (3, 4) and all(part.strip() for part in parts):
@@ -287,6 +293,14 @@ def tag_argument(conn):
 
 def set_setting(conn, name, value, *, host=None):
     value = setting_value(name, value)
+    if name == HOME_DISCUSSIONS and value != "off":
+        if (any(setting(conn, k) != "on" for k in (ENFORCE, PROTECTED_HOME, APPEND_V2, FILING))
+                or not {"idea", "thread"} <= set(routing_kinds(conn))):
+            raise ValueError("home_discussion_policy_required")
+    if setting(conn, HOME_DISCUSSIONS) != "off" and (
+            name in {ENFORCE, PROTECTED_HOME, APPEND_V2, FILING} and value != "on"
+            or name == KINDS and not {"thread", "idea"} <= set(value.split(","))):
+        raise ValueError("home_discussion_disable_first")
     if name == LANE_OWNERSHIP and value == "on":
         from store_work_lanes import require_accountable_lane_census
         require_accountable_lane_census(conn)

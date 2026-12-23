@@ -9624,6 +9624,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         created_at: str | None = None,
         meta_json: str = "{}",
         thread_public_claim: dict[str, Any] | None = None,
+        home_guard=None,
     ) -> dict[str, Any]:
         """Observe an exact key, or atomically bind a new alias or physical claim."""
         target = str(to_stream_id or "").strip()
@@ -9647,6 +9648,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             from account_pool_control import POOL_ERRORS
 
+            if home_guard is not None:
+                home_guard(conn, target, request, claim=True)
             # The same serialized writer owns both the explicit reservation
             # and the native send claim; generic sends cannot steal its key.
             has_public_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_thread_public_appends'").fetchone()

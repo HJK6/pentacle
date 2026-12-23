@@ -59,6 +59,10 @@ class CommissionerCapacity:
     def __init__(self, server):
         self.server = server
 
+    def home_launch(self, conn, msg):
+        import home_discussion
+        return home_discussion.check_launch(conn, self.server, msg)
+
     def prepare_claim(self, msg, *, target_role, restore_generation):
         auth = msg.get("_auth_context") or {}
         scheduled = auth.get("service_authenticated") and auth.get("service_actor") == "daemon:scheduler"
@@ -71,6 +75,8 @@ class CommissionerCapacity:
         predecessor = _stream_id(msg.get("handoff_from_stream_id")) if msg.get("handoff") else ""
 
         def check(conn, now):
+            if auth.get("service_authenticated") and auth.get("service_actor") == "daemon:home-discussion":
+                self.home_launch(conn, msg)
             runtime = getattr(self.server, "account_runtime", None)
             if restore_generation or (predecessor and self._protected_handoff(
                 conn, runtime, predecessor, commissioner, generation, direct_operator, target_role

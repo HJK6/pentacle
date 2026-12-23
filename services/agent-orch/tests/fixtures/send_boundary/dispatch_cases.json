@@ -988,6 +988,20 @@
     "not_applicable": null
   },
   {
+    "command": "assistant open-discussion",
+    "argv": [
+      "assistant",
+      "open-discussion",
+      "--dispatch-id",
+      "fixture-dispatch",
+      "--expected-revision",
+      "1"
+    ],
+    "handler": "agent_orch.cli.assistant_open_discussion",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "assistant pending-replies",
     "argv": [
       "assistant",

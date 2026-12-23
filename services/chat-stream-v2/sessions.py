@@ -1074,6 +1074,16 @@ class Sessions:
         async with self._lifecycle_lock(host, session_name):
             return await _finish_despite_cancel(self._rename_locked(host, session_name, display_name, source))
 
+    async def fill_empty_title(self, host: str, session_name: str, display_name: str, *,
+                               generation: str | None) -> dict[str, Any] | None:
+        """Set a first title only while this generation still has none, under the lifecycle lock."""
+        async with self._lifecycle_lock(host, session_name):
+            current = self._inv.get(f"{host}:{session_name}")
+            if (current is None or current.get("session_generation") != generation
+                    or str(current.get("title") or "").strip()):
+                return None
+            return await _finish_despite_cancel(self._rename_locked(host, session_name, display_name, "agent"))
+
     async def _rename_locked(self, host: str, session_name: str, display_name: str, source: str) -> dict[str, Any]:
         display_name = display_name.strip()
         if not display_name:
@@ -1464,6 +1474,19 @@ class Sessions:
 
     async def _set_visibility_locked(self, host: str, session_name: str, visibility: str) -> dict[str, Any]:
         row = await self.store.update_session(host, session_name, visibility=visibility)
+        return await self._publish_visibility(row)
+
+    async def expose_chat(self, stream_id, commit):
+        """Serialize a registration that changes visibility with inventory updates."""
+        async def publish():
+            result = await commit()
+            await self._publish_visibility(await self.store.fetch_session(*self.split(stream_id)))
+            return result
+
+        async with self._graph_lock:
+            return await _finish_despite_cancel(publish())
+
+    async def _publish_visibility(self, row):
         updated = self._cache(row)
         if emit_if_changed := getattr(self._inventory_emitter, "emit_if_changed", None):
             await emit_if_changed(immediate=True)

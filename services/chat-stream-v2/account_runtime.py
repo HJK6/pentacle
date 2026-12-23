@@ -381,6 +381,9 @@ class AccountRuntime:
         actor=auth.get("service_actor")
         alias=message["account"]
         key=message.get("idempotency_key")
+        if actor == "daemon:home-discussion":
+            import home_discussion
+            return await self.store.submit(lambda c: home_discussion.check_launch(c, self.server, message))
         if actor=="daemon:scheduler":
             row=await self.store.submit(lambda c:c.execute(
                 "SELECT s.account FROM v2_schedules s JOIN v2_schedule_dispatches d USING(schedule_id,generation) "

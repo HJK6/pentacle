@@ -1362,6 +1362,13 @@ class ThreadLedger:
                         if thread_direct.audience(conn, item["thread_id"]) not in (None, actor):
                             continue
                         item["filing"] = organization.filing(conn, item["thread_id"])
+                        if role == "seat" and action == "thread.show" and any(organization._lane_lead(
+                                conn, self, item["thread_id"], source) == {"stream_id": actor, "generation": generation}
+                                for source in organization.LANE_CHOICE_SOURCES):
+                            # Only a proved producer's lead that may make the first filing sees lane names, nothing more.
+                            item["lane_choices"] = organization.lane_choices(conn, self)
+                            item["text"] = item.get("text", "") + "".join(f"\nlane {lane['lane_id']} {lane['title'] or ''}".rstrip()
+                                                    for lane in item["lane_choices"])
                         if role == "operator" and action == "thread.show":
                             thread_chat.advertise(conn, item)
                             if item.get("chat") and read_promises:
@@ -1443,7 +1450,7 @@ class ThreadLedger:
                 name = args.get("name")
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
                                      tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
-                                     tags.STATUS_ENFORCEMENT)
+                                     tags.STATUS_ENFORCEMENT, tags.HOME_DISCUSSIONS)
                 value = args.get("value")
                 if name == tags.STATUS_ENFORCEMENT and role == "desk":
                     if not thread_status_enforcement.authorize_desk_setting(conn, self, args, actor, generation):
@@ -1466,6 +1473,10 @@ class ThreadLedger:
                     thread_status_enforcement.activate(conn)
                 elif name == tags.STATUS_ENFORCEMENT and value == "off":
                     thread_status_reminders.retire_unsent(conn)
+                elif name == tags.HOME_DISCUSSIONS and value == "off":
+                    # Stop new effects. Retained rows remain evidence.
+                    import home_discussion
+                    home_discussion.switched_off(conn, self.composite_stream)
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
                     text += (" — classify pending inputs before first reply" if value == "on" else
