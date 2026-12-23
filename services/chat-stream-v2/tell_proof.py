@@ -94,11 +94,11 @@ _SQLITE_MIN_INTEGER = -(1 << 63)
 _DISPATCH_REUSE_MAX_ROWS = 4096
 _DISPATCH_REUSE_MAX_BYTES = 8 * 1024 * 1024
 _DISPATCH_REUSE_MAX_RANGES = 4096
-_DISPATCH_WIRE = "json_extract(route_json,'$.direct_envelope.wire_body')"
+_DISPATCH_WIRE = "CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.direct_envelope.wire_body') END"
 _DISPATCH_RANGE = (
     "FROM v2_assistant_composite_routes WHERE route_target=? "
     "AND route_target_generation=? AND routing_state='resolved' "
-    "AND json_extract(route_json,'$.admission_mode')='direct_primary'"
+    "AND CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.admission_mode') END='direct_primary'"
 )
 _DISPATCH_LOAD = (
     f"SELECT CASE WHEN length(CAST({_DISPATCH_WIRE} AS BLOB))<=? "

@@ -782,7 +782,7 @@ class AssistantComposite:
         )
         try:
             await self.reconcile_direct_delivery()
-        except (TimeoutError, sqlite3.Error, ValueError):
+        except (TimeoutError, sqlite3.Error, ValueError, AttributeError, TypeError):
             log.warning("Direct delivery recovery unavailable stream=%s", self.config.stream_id)
         await self.refresh_activity()
         self._wake_worker()
@@ -815,7 +815,9 @@ class AssistantComposite:
                      "WHERE stream_id=? AND route_target=? AND route_target_generation=? "
                      "AND routing_state='resolved' "
                      "AND delivery_state IN ('committed_pending','uncertain') "
-                     "AND json_extract(route_json,'$.admission_mode')='direct_primary'")
+                     "AND (CASE WHEN json_valid(route_json) THEN "
+                     "json_type(route_json) IS NOT 'object' OR "
+                     "json_extract(route_json,'$.admission_mode')='direct_primary' ELSE 1 END)")
             args = [self.config.stream_id, target, generation]
             if dispatch_ids is not None:
                 query += " AND dispatch_id IN (" + ",".join("?" for _ in dispatch_ids) + ")"
@@ -842,7 +844,7 @@ class AssistantComposite:
                         expected_route_target_generation=generation, require_direct_user_proof=True,
                     )
                     changed |= applied is not None
-            except (TimeoutError, sqlite3.Error, ValueError):
+            except (TimeoutError, sqlite3.Error, ValueError, AttributeError, TypeError):
                 log.warning("Direct delivery row unavailable stream=%s dispatch=%s",
                             self.config.stream_id, route["dispatch_id"])
         if changed:
@@ -867,7 +869,7 @@ class AssistantComposite:
             if selected:
                 try:
                     await self.reconcile_direct_delivery(selected, limit=batch_size)
-                except (TimeoutError, sqlite3.Error, ValueError):
+                except (TimeoutError, sqlite3.Error, ValueError, AttributeError, TypeError):
                     self._direct_delivery_ids.update(selected)
                     log.warning("Direct delivery batch unavailable stream=%s", self.config.stream_id)
 
@@ -877,7 +879,7 @@ class AssistantComposite:
             try:
                 sweep_cursor, has_more = await self.reconcile_direct_delivery(
                     after_rowid=sweep_cursor, limit=batch_size)
-            except (TimeoutError, sqlite3.Error, ValueError):
+            except (TimeoutError, sqlite3.Error, ValueError, AttributeError, TypeError):
                 log.warning("Direct delivery sweep unavailable stream=%s", self.config.stream_id)
                 next_sweep = loop.time() + interval
                 continue
