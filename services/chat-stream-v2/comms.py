@@ -2413,8 +2413,8 @@ class Comms:
                     await qa_dispatch.start_existing_review(
                         self.store, plan.message, target, plan.qa_commission, continuing=entered)
                     entered = True
-                if plan.meta.get("_registered_chat"):
-                    self.store.registered_chat.check_operator(self, plan.message["_auth_context"])
+                if chat := plan.meta.get("_registered_chat"):
+                    self.store.registered_chat.check_operator(self, plan.message["_auth_context"], chat)
                 yield
 
         before: str | None = None
@@ -2437,8 +2437,8 @@ class Comms:
         async def before_body():
             if plan.receiver is not None:
                 await plan.receiver.arm()
-            if plan.meta.get("_registered_chat"):
-                self.store.registered_chat.check_operator(self, plan.message["_auth_context"])
+            if chat := plan.meta.get("_registered_chat"):
+                self.store.registered_chat.check_operator(self, plan.message["_auth_context"], chat)
 
         # load-buffer can yield after the account guard. Recheck just before paste-buffer.
         staged = {"before_body": before_body} if plan.receiver is not None or plan.meta.get("_registered_chat") else {}

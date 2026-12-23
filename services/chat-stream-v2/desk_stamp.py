@@ -59,24 +59,29 @@ def stamp_message(msg: dict[str, Any]) -> dict[str, Any]:
     return stamp_with_label(msg)[0]
 
 
+def principal_label(principal: str) -> tuple[str | None, bool]:
+    """Use the same credential mapping for wire stamps and operator admission."""
+    if not principal.startswith("operator:"):
+        return None, True
+    try:
+        credential_id = str(uuid.UUID(principal[len("operator:"):]))
+    except ValueError:
+        return None, True
+    labels = load_strict()
+    if labels is None:
+        return None, False
+    return labels.get(credential_id), True
+
+
 def stamp_with_label(msg: dict[str, Any]) -> tuple[dict[str, Any], str | None, bool]:
     """Return stamped text, the desk label, and whether map lookup had no fault."""
     auth = msg.get("_auth_context")
     if not isinstance(auth, dict) or auth.get("operator_authenticated") is not True:
         return msg, None, True
     principal = str(auth.get("operator_principal") or "")
-    if not principal.startswith("operator:"):
-        return msg, None, True
-    try:
-        credential_id = str(uuid.UUID(principal[len("operator:"):]))
-    except ValueError:
-        return msg, None, True
-    labels = load_strict()
-    if labels is None:
-        return msg, None, False
-    label = labels.get(credential_id)
+    label, ok = principal_label(principal)
     if not label:
-        return msg, None, True
+        return msg, None, ok
     stamped = dict(msg)
     for field in _BODY_FIELDS:
         body = msg.get(field)
