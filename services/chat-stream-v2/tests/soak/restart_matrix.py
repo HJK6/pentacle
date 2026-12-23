@@ -83,6 +83,7 @@ class RestartDaemon:
         self.pids: list[int] = []
         self.ports: list[int] = []
         self.extra_env: dict[str, str] = {}
+        self.extra_args: list[str] = []
         self.entrypoint = "main.py"
 
     @property
@@ -109,7 +110,7 @@ class RestartDaemon:
             "--assets-db", str(self.root / "assets.db"), "--blob-root", str(self.root / "blobs"),
             "--disable-hosts", "--disable-usage-state-publisher",
             "--claude-bin", str(STUB), "--spawn-cwd", str(self.spawn_cwd),
-            "--projects-root", str(self.projects_root),
+            "--projects-root", str(self.projects_root), *self.extra_args,
         ]
         with open(self.logpath, "ab") as log:
             log.write(f"\n==== daemon start {time.time():.3f} ====\n".encode())
