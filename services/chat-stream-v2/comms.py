@@ -2899,9 +2899,9 @@ class Comms:
                 reason="provider_queued" if provider_queued else None,
                 provider_queued=provider_queued,
             )
-        # Preserve late submission proof unless pane mode blocked input or the
-        # provider lacks a submission predicate.
-        if pane_mode_reason is not None or provider not in SUBMIT_PREDICATES:
+        # A failed copy-mode cancel can still be followed by paste-buffer.
+        # Keep that Chat receipt pending so a reconnect cannot paste again.
+        if not plan.chat_paste_possible and (pane_mode_reason is not None or provider not in SUBMIT_PREDICATES):
             return await self._send_result(
                 plan, request_id=request_id, receipt_id=receipt_id,
                 state="not_landed", delivery="not_landed", submission_confirmed=False,

@@ -617,7 +617,9 @@ async def input_guard(comms, stream, request, actor, original=None, *, queued=Fa
         with conn:
             conn.execute("DELETE FROM v2_chat_send_fences WHERE request_id=?", (key,))
 
-    with dispatch_barrier(ledger.store.path, chat=True):
+    host, name = comms.sessions.split(stream)
+    tmux = comms.hosts.tmux_for(host) if comms.hosts is not None else comms.spawnctl.tmux
+    with dispatch_barrier(ledger.store.path, chat=(tmux, name)):
         try:
             try:
                 await ledger.write(acquire, settle_on_cancel=True)
