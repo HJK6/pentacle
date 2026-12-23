@@ -3211,13 +3211,13 @@ class _RoutingStoreMixin:
                     "finals_open_passes": finals_open,
                     **_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing)}
             required = _home_thread_tags(conn, stream_id, pending_ids)
-            if required:
-                base["required_thread_tags"] = required
+            classified = set(json.loads(unfinished["member_ids_json"])) if unfinished else set()
             if not defer_tag_filing:
                 import thread_home_route
-                base.update(thread_home_route.pending_view(conn, stream_id, list(required)))
+                base.update(thread_home_route.pending_view(conn, stream_id, sorted(required.keys() - classified)))
+            if required:
+                base["required_thread_tags"] = required
                 import home_discussion
-                classified = set(json.loads(unfinished["member_ids_json"])) if unfinished else set()
                 if home_discussion.enabled(conn) and (needed := sorted(required.keys() - classified)):
                     base["home_decisions_required"] = needed
             if unfinished is None:

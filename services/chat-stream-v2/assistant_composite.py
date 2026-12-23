@@ -846,6 +846,7 @@ class AssistantComposite:
                         expected_route_target_generation=generation, require_direct_user_proof=True,
                     )
                     changed |= applied is not None
+                    await self._home_reply_landed(applied)
             except (TimeoutError, sqlite3.Error, ValueError, AttributeError, TypeError):
                 log.warning("Direct delivery row unavailable stream=%s dispatch=%s",
                             self.config.stream_id, route["dispatch_id"])
@@ -996,10 +997,14 @@ class AssistantComposite:
     async def _update_route(self, *args, **kwargs):
         result = await self.store.update_assistant_composite_route(*args, **kwargs)
         await self.refresh_activity()
-        if result and result.pop("home_reply_marked", False):
-            await self.notify_thread_origins_changed()
-            await self.publish_duties([result["input_identity"]])
+        await self._home_reply_landed(result)
         return result
+
+    async def _home_reply_landed(self, route):
+        """A reply that took its mark as it landed gets its label and state without waiting for the desk."""
+        if route and route.pop("home_reply_marked", False):
+            await self.notify_thread_origins_changed()
+            await self.publish_duties([route["input_identity"]])
 
     def project_session(self, row: dict[str, Any]) -> dict[str, Any]:
         projected = dict(row)
