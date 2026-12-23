@@ -159,7 +159,7 @@ async function run(argv, hooks = {}) {
         if (!existing.manifest.complete) return { revision_id: r.revision_id, current: false, incomplete: true, reused: true };
         library.refuseIncomplete(existing.manifest);
         if (selected.manifest?.revision_id !== r.revision_id) {
-          await parity.checkRevision(existing.dir, selected, hooks.checkParity);
+          await parity.checkRevision(existing, selected, hooks.checkParity);
           library.rollback({ library: root, project, revision: r.revision_id });
         }
         return { revision_id: r.revision_id, current: true, reused: true };
