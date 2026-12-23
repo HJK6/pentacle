@@ -1,6 +1,7 @@
 'use strict';
 const { setLaneHue } = require('./thread_filing');
 const { threadFactLabel } = require('../../pentacle-chat-core/src/services/threadFactLabels.ts');
+const { objectiveMark } = require('./objective_mark');
 
 function ledgerSourceId(entries, source) {
   const { threadChatEntryKey } = require('./chat');
@@ -76,19 +77,10 @@ function paintCheckMarkers(host, records, findRow) {
   }
 }
 
-// The Status chip's progress ring marks an objective; a decision's dot is drawn by the stylesheet.
+// An objective takes its target mark; a decision's dot is drawn by the stylesheet.
 function eventMark(doc, kind) {
   const mark = doc.createElement('span'); mark.className = 'thread-event-mark'; mark.setAttribute('aria-hidden', 'true');
-  if (kind !== 'objective') return mark;
-  const svg = (tag, attrs) => {
-    const element = doc.createElementNS('http://www.w3.org/2000/svg', tag);
-    for (const [name, value] of Object.entries(attrs)) element.setAttribute(name, String(value));
-    return element;
-  };
-  const ring = svg('svg', { viewBox: '0 0 20 20' });
-  ring.append(svg('circle', { cx: 10, cy: 10, r: 8, class: 'thread-status-ring-track' }),
-    svg('circle', { cx: 10, cy: 10, r: 8, pathLength: 1, 'stroke-dasharray': '.5 1', transform: 'rotate(-90 10 10)', class: 'thread-status-ring-progress' }));
-  mark.append(ring);
+  if (kind === 'objective') mark.append(objectiveMark(doc));
   return mark;
 }
 function eventLine(doc, record, words) {

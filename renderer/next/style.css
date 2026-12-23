@@ -1216,9 +1216,6 @@ summary.thread-event-head::-webkit-details-marker{display:none}
 .thread-event-mark{width:16px;height:16px;margin-top:17px;display:grid;place-items:center;color:var(--accent)}
 .thread-event-mark:empty:before{content:"";width:9px;height:9px;border-radius:50%;background:currentColor}
 .thread-event-line.is-objective .thread-event-mark{color:var(--thread-hue,var(--dim))}
-.thread-event-mark svg{width:16px;height:16px;fill:none;stroke-width:2.4}
-.thread-event-mark :is(.thread-status-ring-track,.thread-status-ring-progress){stroke:currentColor}
-.thread-event-mark .thread-status-ring-track{opacity:.3}
 .thread-event-copy{min-width:0;font-size:14px}
 .thread-event-copy small{display:block;color:var(--faint);font-size:11.5px;line-height:1;margin-bottom:4px}
 .thread-event-copy b{display:block;font-weight:600}

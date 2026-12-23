@@ -2727,7 +2727,8 @@ facts the client already holds (the current values and the status pages it has
 loaded). The conversation sends no status request for them, so an older fact
 has no line until it is held. Checks keep their marker on the message. The
 line and the Event log take their labels from `threadFactLabels` in
-pentacle-chat-core.
+pentacle-chat-core. An objective carries the same target mark in both places;
+the Status button and sheet keep their progress ring.
 
 A source link matches the original rendered occurrence by its verified
 identity. A missing or unpositionable row requests a single full ordinary
