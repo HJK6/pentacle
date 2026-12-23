@@ -1,6 +1,7 @@
 """A desk decision, following confirmed death, may reopen only the ordinary thread composer."""
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -17,6 +18,7 @@ from test_thread_spawn import (SPAWN, SpawnCtl, _native_machine, _TokenTmux, cho
                                install_transcript, native_event, operator, prepare)
 from test_thread_work_notice import drain, notices
 from thread_reply_duty import return_due
+from v2_runtime import iso_now
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
@@ -70,6 +72,85 @@ async def deny_unverified(h, client, tid, sid, answer, case):
     previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True, **options))
 
 
+async def deny_retained(h, ledger, client, tid, sid, monkeypatch, case):
+    """Damage one piece of the archived newest generation's evidence."""
+    def damage(conn):
+        import sqlite3
+        host, name = sid.split(":")
+        generation = conn.execute("SELECT generation FROM v2_session_generations WHERE host=? AND session_name=?",
+                                  (host, name)).fetchone()[0]
+        history = {"missing": "DELETE FROM v2_session_generation_history",
+                   "reopened": "UPDATE v2_session_generation_history SET closed_at=NULL",
+                   "closed-earlier": "UPDATE v2_session_generation_history SET closed_at=created_at",
+                   "provider": "UPDATE v2_session_generation_history SET provider='codex'"}.get(case)
+        with conn:
+            if history:
+                assert conn.execute(history + " WHERE generation=?", (generation,)).rowcount == 1
+        change = {"hidden": ("visibility", "hidden"), "protected": ("role", "reserved"),
+                  "row-closed-later": ("closed_at", "2099-01-01T00:00:00.000000Z")}.get(case)
+        if change:
+            archive = sqlite3.connect(conn.history_archive_path)
+            with archive:
+                assert archive.execute(f"UPDATE sessions SET {change[0]}=? WHERE host=? AND session_name=?",
+                                       (change[1], host, name)).rowcount == 1
+            archive.close()
+        elif case == "stale":
+            # The archive still holds the run that closed before the latest one opened.
+            closed = conn.execute("SELECT closed_at FROM v2_session_generation_history WHERE host=? AND session_name=? "
+                                  "AND generation<>?", (host, name, generation)).fetchone()[0]
+            archive = sqlite3.connect(conn.history_archive_path)
+            with archive:
+                archive.execute("UPDATE sessions SET closed_at=? WHERE host=? AND session_name=?", (closed, host, name))
+            archive.close()
+        elif case == "detached":
+            conn.history_archive_path.rename(conn.history_archive_path.with_suffix(".away"))
+    if case == "protected":
+        monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "reserved")
+    await ledger.write(damage)
+    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
+    await assert_closed(client, tid)
+
+
+async def close_newest(h, pane, sid, *, same_second=False):
+    """The reconciler stamps the session in seconds. The history row is written later, in ms."""
+    def times(conn):
+        return conn.execute("""SELECT h.created_at,h.closed_at,s.closed_at,g.generation FROM v2_session_generations g
+            JOIN v2_session_generation_history h USING(host,session_name,generation)
+            JOIN sessions s USING(host,session_name) WHERE g.host=? AND g.session_name=?""", sid.split(":")).fetchone()
+
+    def next_second():
+        now = int(time.time())
+        while int(time.time()) == now:
+            time.sleep(.01)
+        time.sleep(.05)  # gmtime reads a coarser clock that can still show the last second.
+
+    opened, _, _, generation = await h.store.submit(times)
+    if same_second:
+        stamp = opened[:19] + "Z"
+    else:
+        next_second()
+        stamp = iso_now()
+    next_second()
+    await die(h, pane, dict(stream_id=sid, generation=generation), stamp)
+    opened, history, session, _ = await h.store.submit(times)
+    assert session == stamp and len(stamp) == 20 and history[:19] > stamp[:19]
+    assert (opened[:19] == stamp[:19]) is same_second
+
+
+async def restore_live_copy(ledger, sid):
+    """Retention copies a session before it deletes it, so a live row beside its copy is the newer one."""
+    def restore(conn):
+        import sqlite3
+        archive = sqlite3.connect(conn.history_archive_path)
+        archive.row_factory = sqlite3.Row
+        row = dict(archive.execute("SELECT * FROM sessions WHERE host=? AND session_name=?",
+                                   sid.split(":")).fetchone(), title="Changed after the copy")
+        archive.close()
+        with conn:
+            conn.execute(f"INSERT INTO sessions({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+    await ledger.write(restore)
+
+
 async def resume_plus(h, client, tid, old, machine):
     """Reopen the original provider session through the operator's native spawn RPC."""
     from test_spawn_resume import _write_transcript
@@ -113,10 +194,10 @@ async def show(client, tid, legacy=False):
     return await client.rpc("thread_ledger.thread.show", thread_id=tid, include_context=True, **extra)
 
 
-async def die(h, pane, old):
+async def die(h, pane, old, stamp=None):
     host, name = old["stream_id"].split(":")
     await pane.kill_session(name)
-    stamp = tags.timestamp()
+    stamp = stamp or tags.timestamp()
     assert await h.sessions.mark_reconciled_dead(host, name, expected_generation=old["generation"],
                                                  presumed_dead_at=stamp, closed_at=stamp)
     await h.sessions.refresh()
@@ -176,6 +257,11 @@ async def send_and_answer(h, client, tid, lead, filing, args):
     "protected", "unlinked", "moved", "hidden", "generation", "pointer", "reply-pointer",
     "resume", "resume-claim", "resume-missing", "resume-reply", "resume-protected",
     "resume-generation", "resume-hidden", "resume-later", "resume-pointer",
+    "reused-name", "resume-retained", "resume-retained-later", "resume-retained-hidden",
+    "resume-retained-protected", "resume-retained-missing", "resume-retained-reopened",
+    "resume-retained-closed-earlier", "resume-retained-row-closed-later", "resume-retained-provider",
+    "resume-retained-detached", "resume-retained-both", "resume-retained-same-second",
+    "resume-retained-stale",
     "archive", "archived-first", "legacy", "old-key", "denied", "native-answer",
 ])
 def test_manual_plus(tmp_path, monkeypatch, case):
@@ -347,7 +433,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 await resume_plus(h, client, tid, old, machine)
                 if case in {"resume-generation", "resume-hidden", "resume-pointer"}:
                     return await deny_unverified(h, client, tid, sid, answer, case.removeprefix("resume-"))
-                if case == "resume-later":
+                if case in {"resume-later", "resume-retained-later"}:
                     # Even a default tag cannot join another generation's input to A's history.
                     later = "A different generation. " * 12 + "END-LATER"
                     result = await client.rpc("send", to_stream_id=sid, request_id="later", text=later)
@@ -371,12 +457,28 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                     await h.store.update_session(*sid.split(":"), role="reserved")
                     previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
                     return
+                if case.startswith("resume-retained"):
+                    await close_newest(h, pane, sid, same_second=case == "resume-retained-same-second")
+                    page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+                    full_native(page, sid, "first", FIRST)
+                    full_native(page, sid, str(answer), REPLY)
+                    await archive()
+                    if case == "resume-retained-both":
+                        await restore_live_copy(ledger, sid)
+                    elif case not in {"resume-retained", "resume-retained-later"}:
+                        return await deny_retained(h, ledger, client, tid, sid, monkeypatch,
+                                                   case.removeprefix("resume-retained-"))
                 if case == "resume-reply":
                     full_native(await client.rpc("thread_ledger.timeline", thread=tid, full=True,
                                                  kind="direct_reply"), sid, str(answer), REPLY)
                 ledger, filing = await restart(h, ledger)
                 h.composite.thread_ledger = ledger
                 h.server.handlers.update(ledger.wire_handlers())
+            elif case == "reused-name":
+                # The newer live row stands beside the archived row of the original generation.
+                await archive()
+                new = await h.sessions.open(*sid.split(":"), provider="claude", pane_status="pane_alive")
+                assert new["session_generation"] != old["generation"]
             elif case == "revived":
                 monkeypatch.setattr(h.sessions.tmux, "session_state", lambda name: "alive", raising=False)
                 restored = await h.sessions.restore_reconciled(*sid.split(":"))
@@ -401,10 +503,10 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                     full_native(history, sid, "unanswered", OUTSTANDING)
                     assert await h.store.read_feature(lambda c: [
                         dict(r) for r in tags.receipt_rows(c, "unanswered", sid)], slow=True) == rows
-            if case == "resume-later":
+            if case in {"resume-later", "resume-retained-later"}:
                 newer, = [r for r in history["entries"] if r["subject_id"] == "later"]
                 assert not newer.get("full_text") and "END-LATER" not in json.dumps(history)
-            if case in {"detached", "revived"} or case.startswith("resume"):
+            if case in {"detached", "revived", "reused-name"} or case.startswith("resume"):
                 full_native(history, sid, "first", FIRST)
                 full_native(history, sid, str(answer), REPLY)
             assert h.inputs_at(SEAT_B) == 1

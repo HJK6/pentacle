@@ -255,7 +255,10 @@ names the new lead in `append_target`. Send that exact pair as
 `expected_lead`. With `composite_v2`, the target is null. A fresh request
 is saved to the thread and the lead receives a reference to read and
 answer. Losing the verified assignment or restoring the old session
-revokes the composer. Earlier authorized history remains readable.
+revokes the composer. Earlier authorized history remains readable in full,
+also after a resumed session closes and moves to the archive. The archived
+session counts only if it closed within the latest run. Otherwise those
+entries show their opening words.
 
 For existing threads without a native binding, the scoped transcript
 uses Chat's message display, upload indicator and Working row. Opening

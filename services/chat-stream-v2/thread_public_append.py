@@ -499,7 +499,7 @@ def timeline_operator(conn, ledger, identity, auth):
 
 def _plus_history_source(conn, chat, birth):
     """Only the original generation contributes history. A newer seat can only veto the read."""
-    from thread_chat import _closed, manual_source
+    from thread_chat import _closed, manual_source, session_row
 
     if old := _closed(conn, chat):
         return old if old["created_at"] == birth else None
@@ -507,18 +507,25 @@ def _plus_history_source(conn, chat, birth):
     # Generation history records database times in ms. The exact session birth is on the claim.
     if not manual_source(conn, None, chat["thread_id"], history=True):
         return None
-    return conn.execute("""SELECT s.role,s.provider FROM v2_session_generation_history original
+    current, archived = session_row(conn, chat["stream_id"])
+    if not current:
+        return None
+    # A closing caller stamps the session in seconds just before the history row is written,
+    # so an archived session belongs to the latest run only inside that run's own seconds.
+    proved = conn.execute("""SELECT 1 FROM v2_session_generation_history original
         JOIN v2_session_generations g USING(host,session_name)
         JOIN v2_session_generation_history latest
           ON latest.host=g.host AND latest.session_name=g.session_name AND latest.generation=g.generation
-        JOIN sessions s ON s.host=g.host AND s.session_name=g.session_name
         WHERE original.host=? AND original.session_name=? AND original.generation=?
           AND original.provider IN ('claude','codex') AND original.closed_at IS NOT NULL
           AND julianday(?)<=julianday(original.closed_at)
           AND original.created_at<=original.closed_at AND original.closed_at<=latest.created_at
-          AND latest.generation<>original.generation AND latest.provider=s.provider
-          AND (s.status='open')=(latest.closed_at IS NULL) AND s.visibility IN ('default','visible')""",
-        (*chat["stream_id"].split(":", 1), chat["generation"], birth)).fetchone()
+          AND latest.generation<>original.generation AND latest.provider=?
+          AND (?='open')=(latest.closed_at IS NULL) AND ? IN ('default','visible')
+          AND (NOT ? OR (unixepoch(?)>unixepoch(latest.created_at) AND julianday(?)<=julianday(latest.closed_at)))""",
+        (*chat["stream_id"].split(":", 1), chat["generation"], birth, current["provider"], current["status"],
+         current["visibility"], archived, current["closed_at"], current["closed_at"])).fetchone()
+    return current if proved else None
 
 
 def _plus_body(conn, identity, operator, row):
