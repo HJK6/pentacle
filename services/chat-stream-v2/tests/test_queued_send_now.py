@@ -355,3 +355,23 @@ def test_local_claude_source_failure_never_dispatches(fault, monkeypatch):
             await finish(h)
 
     asyncio.run(run())
+
+
+def test_missing_registration_cannot_downgrade_a_stamped_send_to_ordinary():
+    async def run():
+        h = await setup()
+        try:
+            # Model a lost registration. The durable queued claim still names it.
+            def stamp(conn):
+                with conn:
+                    assert conn.execute("""UPDATE v2_send_receipts SET meta_json=json_set(
+                        coalesce(meta_json,'{}'), '$._registered_chat', json_object('thread_id','missing'))
+                        WHERE to_stream_id=? AND request_id='selected'""", (SID,)).rowcount == 1
+            await h.store.submit(stamp)
+            with patch('queued_send_now.claude_composer_empty', return_value=True), pytest.raises(VerbError) as exc:
+                await h.controller.send(message())
+            assert exc.value.code == "thread_chat_stale"
+            assert not h.tmux.keys and not h.tmux.pastes
+        finally:
+            await finish(h)
+    asyncio.run(run())

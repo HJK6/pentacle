@@ -677,3 +677,59 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
                 assert not row.get("full_text") and "END-ELSEWHERE" not in json.dumps(page)
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("from_phone", [True, False])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_plus_other_device_sends_and_files(tmp_path, monkeypatch, from_phone, legacy):
+    """Opening a Chat and sending into it can use distinct operator credentials."""
+    from test_thread_wake import decide
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "devices.db")))
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(h.store, h.sessions, tmux=Pane(),
+                                                         machine=_native_machine(tmp_path)))
+        async with clients(h, tmp_path) as (desktop, phone):
+            (_, opener), (sender_id, sender) = (desktop, phone) if from_phone else (phone, desktop)
+            await enable(h)
+            async with operator(h, opener) as client:
+                chat = await client.rpc(SPAWN, request_id="plus", **choice())
+            tid, sid = chat["thread_id"], chat["chat"]["stream_id"]
+            registry = h.server.operator_credential_registry
+            scoped = registry.issue("pentacle", scope={"stream": ledger.composite_stream})[1]
+            async with operator(h, scoped) as limited:
+                refused = await limited.rpc("send", to_stream_id=sid, request_id="limited", text=FIRST)
+                assert refused.get("error_code") == "scope_denied", refused
+                assert not await h.store.get_send_receipt(sid, "limited")
+            install_transcript(h, monkeypatch)
+            async with operator(h, sender) as client:
+                with monkeypatch.context() as sending:
+                    if legacy:
+                        # Prior daemons recorded the authenticated sender without an assignment stamp.
+                        sending.setattr(h.store, "registered_chat", None)
+                    sent = await client.rpc("send", to_stream_id=sid, request_id="first",
+                                            optimistic_id="first", text=FIRST)
+                    assert sent.get("submission_confirmed"), sent
+            if not legacy:
+                async with operator(h, opener) as client:
+                    replay = await client.rpc("send", to_stream_id=sid, request_id="first",
+                                              optimistic_id="first", text=FIRST)
+                    assert replay["type"] == "send.error" and "thread_chat_request_conflict" in (
+                        replay["error_code"], replay.get("error")), replay
+            assert h.inputs_at(sid) == 1
+            claim = await ledger.write(lambda c: tags.receipt_rows(c, "first", sid).fetchone())
+            assert claim["actor_trusted"] and claim["actor_stream_id"] == "operator:" + sender_id
+            assert ("_registered_chat" in json.loads(claim["meta_json"])) is not legacy
+            final = await native_event(h, sid, REPLY, "assistant", "response")
+            for _ in range(2):
+                await filing.tick()
+            member = await h.store.read_feature(lambda c: c.execute(
+                "SELECT receipt_id,event_id FROM v2_thread_native_members WHERE stream=? AND request_id='first'",
+                (sid,)).fetchone())
+            assert member and tuple(member) == (claim["receipt_id"], final)
+            assert (await decide(h, tid, "finish", "done", evidence="Answered"))["state"] == "finished"
+
+    _run(tmp_path, journey, front_desk=True)

@@ -60,6 +60,13 @@ def _plus(conn, identity):
           AND l.lead_stream_id=c.stream_id AND l.lead_generation=c.generation""", (identity,)).fetchone()
 
 
+def plus_operator(conn, identity, actor):
+    # The opener and sender may be different credentials of the same operator.
+    # Authentication and receipt ownership stay bound to the sending device.
+    return (isinstance(actor, str) and actor.startswith("operator:") and len(actor) > len("operator:")
+            and _plus(conn, identity) is not None)
+
+
 def history_chat(conn, identity):
     """The Chat whose filed turns a thread shows, opened by the operator or registered by the desk.
 
@@ -316,10 +323,9 @@ def send_binding(conn, stream, generation=None, *, actor=None):
     if (tags.setting(conn, tags.FILING) != "on" or not _visible_lead(conn, row["parent"], identity, binding)
             or registry.canonical_thread_id(conn, identity) != identity):
         raise ValueError("thread_chat_stale")
-    if actor and not row["spawn_key"].startswith(DESK_CHAT):
-        origin = _plus(conn, identity)
-        if not origin or origin["actor"] != actor:
-            raise ValueError("thread_chat_unauthorized")
+    if (actor is not None and not row["spawn_key"].startswith(DESK_CHAT)
+            and not plus_operator(conn, identity, actor)):
+        raise ValueError("thread_chat_unauthorized")
     assignment = thread_leads.current_assignment(conn, identity)
     if not assignment or any(assignment[k] != v for k, v in binding.items()):
         raise ValueError("thread_chat_stale")
@@ -349,10 +355,9 @@ async def input_guard(comms, stream, request, actor, original=None, *, queued=Fa
     delivery = getattr(getattr(comms, "hooks", None), "public_delivery", None)
     if queued:
         def read(conn):
-            if send_binding(conn, stream, actor=actor) is None:
-                return None
+            # Ordinary sends require both the original and current bindings to be absent.
             claim = tags.receipt_rows(conn, request, stream).fetchone()
-            binding = json.loads(claim["meta_json"]).get("_registered_chat") if claim else None
+            binding = json.loads(claim["meta_json"] or "{}").get("_registered_chat") if claim else None
             verify_binding(conn, stream, binding, actor)
             return binding
         try:
