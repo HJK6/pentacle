@@ -1,4 +1,5 @@
 'use strict';
+const { openLinkedChat } = require('./next_linked_chat');
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -831,8 +832,7 @@ async function designLinkJourney(ctx) {
   await click(ctx, linkSelector(design));
   await atPath(ctx, '/');
 
-  await click(ctx, '.chats-button');
-  await click(ctx, `.popover [data-stream-id="${linkChat}"]`);
+  await openLinkedChat(ctx.session, linkChat);
   const phonePreview = linkSelector(pinnedPhone);
   await wait(ctx, `document.querySelector('${phonePreview} img')?.src.startsWith('data:image/png') &&
     document.querySelector('${phonePreview} img').naturalWidth > 0`, 'attached PNG fallback');

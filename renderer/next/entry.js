@@ -135,7 +135,6 @@ const icons = {
   questions: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9.6a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.2 1-1.2 1.8M12 16.8h.01"/></svg>',
   dashboards: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/></svg>',
   threads: '<svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="8.1"/><path d="M3.5 6.5Q12 7 14.6 17.4M6.5 3.6Q15.4 5.5 17.7 14M9.6 8.9Q5 10.2 3.7 14.6M12.1 12Q8.7 12.8 7.1 17.5M10.5 18.6c2.6 0 3.7 3 6.6 3 2.7 0 3.6-3.1 5-3.1"/></svg>',
-  chats: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 5h12a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H9l-4 3v-3a3 3 0 0 1-2-3V8a3 3 0 0 1 1-3Z"/><path d="M19 9h1a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2v2l-3-2"/></svg>',
   limits: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="11" width="4" height="8" rx="2"/><rect x="10" y="6" width="4" height="13" rx="2"/><rect x="17" y="14" width="4" height="5" rx="2"/></svg>',
   settings: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 7h16M4 17h16M9 4v6m6 4v6"/></svg>',
   update: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></svg>',
@@ -292,11 +291,8 @@ const lanesCard = node('section', 'card lanes-card', stage); lanesCard.hidden = 
 const lanesFace = node('div', 'seat-face lanes-face', lanesCard);
 const questionsFace = node('div', 'seat-face questions-face', lanesCard); questionsFace.hidden = true;
 let seatFace = 'lanes';
-const brand = button('Assistant', '<span class="logo"></span>', 'rail-button brand on'); const group = node('div', 'rail-group', rail); const lanesButton = button('Lanes', icons.lanes, 'rail-button'); const dashboardsButton = button('Dashboards', icons.dashboards, 'rail-button'); const chatsButton = button('Chats', icons.chats, 'rail-button'); const threadsButton = button('Threads', icons.threads, 'rail-button'); const questionsButton = button('Questions', icons.questions, 'rail-button'); group.append(lanesButton, dashboardsButton, chatsButton, threadsButton, questionsButton); rail.prepend(brand); node('div', 'rail-spacer', rail); const limitsButton = button('Limits and machines', icons.limits, 'rail-button'); const settingsButton = button('Settings', icons.settings, 'rail-button'); rail.append(limitsButton, settingsButton);
+const brand = button('Assistant', '<span class="logo"></span>', 'rail-button brand on'); const group = node('div', 'rail-group', rail); const lanesButton = button('Lanes', icons.lanes, 'rail-button'); const dashboardsButton = button('Dashboards', icons.dashboards, 'rail-button'); const threadsButton = button('Threads', icons.threads, 'rail-button'); const questionsButton = button('Questions', icons.questions, 'rail-button'); group.append(lanesButton, dashboardsButton, threadsButton, questionsButton); rail.prepend(brand); node('div', 'rail-spacer', rail); const limitsButton = button('Limits and machines', icons.limits, 'rail-button'); const settingsButton = button('Settings', icons.settings, 'rail-button'); rail.append(limitsButton, settingsButton);
 const popover = node('div', 'popover', root.querySelector('.next-app')); popover.hidden = true; popover.id = 'next-workspace-popover';
-chatsButton.classList.add('chats-button');
-chatsButton.setAttribute('aria-expanded', 'false');
-chatsButton.setAttribute('aria-controls', popover.id);
 let assistantComposerControl = null; let assistantComposerStream = null; let limitsControl = null;
 let threadsProtection = false;
 // One selection owns the scoped history. Its verified live stream and picker
@@ -434,16 +430,12 @@ function closePopover() {
     threadsControl = null;
     popover.classList.remove('threads-popover');
   }
-  if (shellBridge && state.popover === 'chats') {
-    queueMicrotask(paintChatStatus);
-  }
   settingsFields?.destroy(); settingsFields = null;
   chatList?.destroy(); chatList = null;
   if (switchSeat) cards[switchSeat].title.setAttribute('aria-expanded', 'false');
   switchSeat = null;
-  chatsButton.setAttribute('aria-expanded', 'false');
-  limitsControl?.destroy(); limitsControl = null; state.popover = null; popover.hidden = true; dashboardsButton.classList.remove('open'); dashboardsButton.setAttribute('aria-expanded', 'false'); chatsButton.classList.remove('open'); threadsButton.classList.remove('open'); threadsButton.setAttribute('aria-expanded', 'false'); limitsButton.classList.remove('open'); settingsButton.classList.remove('open'); }
-function showPopover(name) { if (state.popover === name) return; closePopover(); state.popover = name; popover.hidden = false; popover.classList.remove('chat-switch'); ({ dashboards: dashboardsButton, chats: chatsButton, threads: threadsButton, limits: limitsButton, settings: settingsButton })[name].classList.add('open'); popover.classList.toggle('bottom', name === 'limits' || name === 'settings'); popover.classList.toggle('limits-popover', name === 'limits'); popover.classList.toggle('threads-popover', name === 'threads'); renderPopover(); anchorPopover(); }
+  limitsControl?.destroy(); limitsControl = null; state.popover = null; popover.hidden = true; dashboardsButton.classList.remove('open'); dashboardsButton.setAttribute('aria-expanded', 'false'); threadsButton.classList.remove('open'); threadsButton.setAttribute('aria-expanded', 'false'); limitsButton.classList.remove('open'); settingsButton.classList.remove('open'); }
+function showPopover(name) { if (state.popover === name) return; closePopover(); state.popover = name; popover.hidden = false; popover.classList.remove('chat-switch'); ({ dashboards: dashboardsButton, threads: threadsButton, limits: limitsButton, settings: settingsButton })[name].classList.add('open'); popover.classList.toggle('bottom', name === 'limits' || name === 'settings'); popover.classList.toggle('limits-popover', name === 'limits'); popover.classList.toggle('threads-popover', name === 'threads'); renderPopover(); anchorPopover(); }
 function togglePopover(name) {
   if (state.popover === name) closePopover();
   else showPopover(name);
@@ -533,11 +525,9 @@ function paintChatStatus() {
   const a = assistantSession();
   const active = new Set(Object.values(cards).filter(card => !card.element.hidden && card.id !== NEW_CHAT).map(card => card.id));
   if (a && !assistant.hidden) active.add(a.stream_id);
-  const pageVisible = shellTransport ? shellBridge?.canMarkSeen(document.hidden, state.popover) === true : !document.hidden;
+  const pageVisible = shellTransport ? shellBridge?.canMarkSeen(document.hidden) === true : !document.hidden;
   seen.update(sessions().filter(s => !hiddenClosed.has(s.stream_id)), active, pageVisible, inventorySeen);
   const unread = visibleChats().filter(s => seen.unread(s)).length;
-  if (unread) chatsButton.dataset.count = String(unread); else delete chatsButton.dataset.count;
-  chatsButton.setAttribute('aria-label', unread ? 'Chats, ' + unread + ' unread' : 'Chats');
   const assistantUnread = seen.unread(a);
   brand.classList.toggle('assistant-unread', assistant.hidden && assistantUnread);
   shellBridge?.publish({ chats: unread, assistant: Number(assistantUnread) });
@@ -569,10 +559,10 @@ function paintWorking() {
   if (wait !== null) workingTimer = window.setTimeout(paintWorking, wait + 15);
 }
 function paintChatList() {
-  const selected = switchSeat ? [cards[switchSeat].id] : Object.values(cards).filter(c => !c.element.hidden).map(c => c.id);
+  const selected = cards[switchSeat].id;
   chatList.update(visibleChats().sort((a,b) => String(b.last_activity || b.last_event_at || '').localeCompare(String(a.last_activity || a.last_event_at || '')))
     .map(s => ({ id: s.stream_id, name: chatName(s), working: !!working(s), unread: seen.unread(s),
-      selected: selected.includes(s.stream_id), protectedRow: isProtected(s),
+      selected: selected === s.stream_id, protectedRow: isProtected(s),
       pending: pendingNames.has(s.stream_id) || pendingDeletes.has(s.stream_id) })));
 }
 function openChatSwitch(seat) {
@@ -601,7 +591,7 @@ function showConversationSwitch(title) {
 function chooseChat(id) {
   const seat = switchSeat;
   closePopover();
-  if (!seat) { openChat(id || NEW_CHAT); return; }
+  if (!seat) return;
   const next = id && id === threadStream() ? THREAD_PANE : id || NEW_CHAT;
   state.layout = layout.switchChat(state.layout, seat, next);
   syncLayout();
@@ -1050,14 +1040,13 @@ function renderPopover() {
     });
     return;
   }
-  const isChatList = state.popover === 'chats' || state.popover === 'switch';
+  const isChatList = state.popover === 'switch';
   popover.classList.toggle('next-chat-list-popover', isChatList);
   if (isChatList) {
     if (!chatList) {
       popover.replaceChildren();
       chatList = mountChatList(popover, { choose: chooseChat, rename: renameChat, remove: deleteChat });
     }
-    if (!switchSeat) chatsButton.setAttribute('aria-expanded', 'true');
     paintChatList();
     return;
   }
@@ -1271,7 +1260,6 @@ function syncLayout(admitted = null) {
   for (const card of Object.values(cards)) card.settle();
   brand.classList.toggle('on', visible.assistant || overlay);
   brand.setAttribute('aria-pressed', String(visible.assistant || overlay));
-  chatsButton.classList.toggle('on', Object.entries(cards).some(([key, card]) => key !== seat && !card.element.hidden));
   dashboardsButton.classList.toggle('on', dashboardVisible);
   dashboardsButton.setAttribute('aria-pressed', String(dashboardVisible));
   paintSeatFace();
@@ -1382,7 +1370,7 @@ function anchorPopover() {
     popover.style.setProperty('--switch-y', Math.min(low + 6, innerHeight - 70) + 'px');
     return;
   }
-  const anchor = ({ dashboards: dashboardsButton, chats: chatsButton, threads: threadsButton,
+  const anchor = ({ dashboards: dashboardsButton, threads: threadsButton,
     limits: limitsButton, settings: settingsButton })[state.popover].getBoundingClientRect();
   const top = rail.getBoundingClientRect().bottom;
   const maxLeft = innerWidth - popover.offsetWidth - 8;
@@ -1399,7 +1387,6 @@ function openChat(id) {
   cards[state.layout.last]?.focus();
   render();
 }
-function openNewChat() { openChat(NEW_CHAT); }
 function admitChat(key, id, session) {
   state.layout = layout.replaceChat(state.layout, key, id);
   syncLayout(session);
@@ -1658,12 +1645,8 @@ function showShellView(destination) {
         dashboardsButton.setAttribute('aria-expanded', 'true');
       }
       break;
-    case 'chats':
-      showPopover(destination);
-      break;
   }
 }
-chatsButton.onclick = () => togglePopover('chats');
 threadsButton.setAttribute('aria-controls', popover.id); threadsButton.setAttribute('aria-expanded', 'false');
 threadsButton.onclick = () => { togglePopover('threads'); threadsButton.setAttribute('aria-expanded', String(state.popover === 'threads')); };
 questionsButton.onclick = () => seatButton('questions');
@@ -1683,8 +1666,8 @@ document.addEventListener('keydown', event => {
   }
   if (event.key === 'Escape' && state.popover && (chatList || threadSwitch)) {
     if (chatList?.escape()) return;
-    const anchor = threadSwitch?.title || (switchSeat ? cards[switchSeat].title : chatsButton);
-    closePopover(); anchor.focus(); return;
+    const anchor = threadSwitch?.title || cards[switchSeat]?.title;
+    closePopover(); anchor?.focus(); return;
   }
   if (event.key === 'Escape' && state.layout.overlay) { event.preventDefault(); dismissOverlay(); return; }
   if (state.popover && event.key === 'Escape') { closePopover(); return; }

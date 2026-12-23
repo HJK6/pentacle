@@ -1,6 +1,7 @@
 'use strict';
 const { execFileSync } = require('node:child_process');
 const path = require('path');
+const { openLinkedChat, openChatList } = require('./next_linked_chat');
 function isolated(run) { return async ctx => { try { await run(ctx); } finally { await ctx.session.send('Emulation.clearDeviceMetricsOverride'); await ctx.session.send('Page.navigate', { url: ctx.url }); await ctx.session.waitFor("document.readyState === 'complete' && !!document.getElementById('session-list')", { timeoutMs: ctx.timeoutMs }); } }; }
 const chatHistoryWindow = async ctx => {
   const { promisify } = require('node:util');
@@ -24,7 +25,7 @@ const chatHistoryWindow = async ctx => {
     }
   }
 };
-const normalRail = `document.querySelectorAll('.rail-button').length === 8
+const normalRail = `document.querySelectorAll('.rail-button').length === 7
   && document.querySelectorAll('.rail-button[aria-label="Threads"]').length === 1`;
 
 async function visit(ctx, width = 1440) {
@@ -46,14 +47,14 @@ async function homeRail(ctx) {
       return new Set(open.map(question => question.question_id)).size;
     })()`);
     const expectedLabel = expectedCount ? `Questions (${expectedCount})` : 'Questions';
-    const expectedNames = ['Assistant Fixture', 'Lanes', 'Dashboards', 'Chats', 'Threads', expectedLabel, 'Limits and machines', 'Settings'];
-    await session.waitFor(`document.querySelectorAll('.rail-button')[5]?.getAttribute('aria-label') === ${JSON.stringify(expectedLabel)}
-      && document.querySelectorAll('.rail-button')[5]?.dataset.count === ${JSON.stringify(String(expectedCount))}`,
+    const expectedNames = ['Assistant Fixture', 'Lanes', 'Dashboards', 'Threads', expectedLabel, 'Limits and machines', 'Settings'];
+    await session.waitFor(`document.querySelectorAll('.rail-button')[4]?.getAttribute('aria-label') === ${JSON.stringify(expectedLabel)}
+      && document.querySelectorAll('.rail-button')[4]?.dataset.count === ${JSON.stringify(String(expectedCount))}`,
       { timeoutMs: ctx.timeoutMs, label: `home rail hydrates the daemon's ${expectedCount} open questions at ${width}` });
     const info = await session.eval(`(() => {
       const rail = document.querySelector('.rail');
       const buttons = [...rail.querySelectorAll('.rail-button')];
-      const yarn = buttons[4]?.querySelector('svg[aria-hidden="true"]');
+      const yarn = buttons[3]?.querySelector('svg[aria-hidden="true"]');
       const iconBounds = yarn?.getBoundingClientRect();
       const threadYarnIcon = Boolean(
         yarn?.querySelector('circle[cx="10.5"][cy="10.5"][r="8.1"]')
@@ -69,13 +70,13 @@ async function homeRail(ctx) {
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
         assistant: document.querySelector('.pane .thread-inner').dataset.streamId,
         lit: rail.querySelector('.brand').classList.contains('on'),
-        chatLit: rail.querySelector('.chats-button').classList.contains('on'),
+        retiredChats: !!rail.querySelector('.chats-button'),
       };
     })()`);
-    report.ok(`rail has eight icon-only controls at ${width}`, JSON.stringify(info.names) === JSON.stringify(expectedNames)
+    report.ok(`rail has seven icon-only controls at ${width}`, JSON.stringify(info.names) === JSON.stringify(expectedNames)
       && JSON.stringify(info.counts) === JSON.stringify([[expectedLabel, String(expectedCount)]])
       && info.threadYarnIcon && info.text.trim() === ''
-      && !info.input && !info.overflow && info.assistant === 'local:web-gate-assistant' && info.lit && !info.chatLit,
+      && !info.input && !info.overflow && info.assistant === 'local:web-gate-assistant' && info.lit && !info.retiredChats,
       { ...info, expectedCount });
     if (width === 1440) await session.screenshot(path.join(report.dir, 'next-home.png'));
     if (width === 440) await session.screenshot(path.join(report.dir, 'next-phone-home.png'));
@@ -93,12 +94,14 @@ async function homeRail(ctx) {
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth };
     })()`);
     const updatedNames = [...expectedNames.slice(0, -2), 'Load the latest version', ...expectedNames.slice(-2)];
-    report.ok(`a newer build adds a ninth rail control above Limits at ${width}`, JSON.stringify(update.names) === JSON.stringify(updatedNames)
+    report.ok(`a newer build adds an eighth rail control above Limits at ${width}`, JSON.stringify(update.names) === JSON.stringify(updatedNames)
       && update.next === 'Limits and machines' && update.accent && update.inside && !update.overflow, update);
     if (width === 440) await session.screenshot(path.join(report.dir, 'next-phone-update.png'));
     await served('window.__PENTACLE_CONFIG__.buildId');
     await session.waitFor(`!document.querySelector('.rail .update-button') && ${normalRail}`, { timeoutMs: ctx.timeoutMs, label: `update control leaves at ${width}` });
   }
+  await openLinkedChat(session, 'local:web-gate-1', true);
+  report.ok('Questions opens its linked chat with no Chats rail control', await session.eval("!!document.querySelector('.chat-card:not([hidden]) .thread-inner[data-stream-id=\"local:web-gate-1\"]') && !document.querySelector('.chats-button') && document.querySelector('.popover').hidden"));
   await session.send('Emulation.clearDeviceMetricsOverride');
 }
 // Runs in the page. Real transcript rows that are wider than any pane: an unbroken
@@ -204,13 +207,10 @@ const shortCells = layout => JSON.stringify(layout.short) === JSON.stringify(['0
   && layout.shortWrap.every(value => value === (layout.frame > 520 ? 'nowrap' : 'normal'));
 async function chatCard(ctx) {
   const { session, report } = ctx; await visit(ctx);
-  await session.click('.chats-button');
-  report.ok('open chats popover lights its rail control', await session.eval("document.querySelector('.chats-button').classList.contains('open')"));
-  await session.waitFor(`!!document.querySelector('.popover [data-stream-id="local:web-gate-1"]')`, { timeoutMs: ctx.timeoutMs });
-  await session.click('.popover [data-stream-id="local:web-gate-1"]');
+  await openLinkedChat(session, 'local:web-gate-1');
   await session.waitFor("!document.querySelector('.card').hidden && document.querySelector('.card-title').textContent.length>0", { timeoutMs: ctx.timeoutMs });
   report.ok('opening a seeded chat displays its card beside Assistant', await session.eval("!document.querySelector('.card').hidden && !document.querySelector('.pane').hidden"));
-  report.ok('the visible chat lights the chats control', await session.eval("document.querySelector('.chats-button').classList.contains('on')"));
+  report.ok('the visible chat has a title switch and no retired rail control', await session.eval("!!document.querySelector('.card .next-chat-title') && !document.querySelector('.chats-button')"));
   report.ok('the two chat panes share the stage evenly', await session.eval("Math.abs(document.querySelector('.pane').getBoundingClientRect().width-document.querySelector('.card').getBoundingClientRect().width)<20"));
   await session.click('.card [aria-label="Full screen"]'); report.ok('full screen hides Assistant', await session.eval("document.querySelector('.pane').hidden"));
   await session.screenshot(path.join(report.dir, 'next-full.png'));
@@ -219,7 +219,7 @@ async function chatCard(ctx) {
   await session.click('.card [aria-label="Full screen"]'); await session.click('.rail .brand');
   report.ok('logo brings Assistant out over full screen', await session.eval("!!document.querySelector('.assistant-overlay:not([hidden])') && !!document.querySelector('.chat-card:not([hidden]) [aria-label=\"Leave full screen\"]')"));
   await session.click('.assistant-keep');
-  await session.click('.chats-button'); await session.click('.popover [data-stream-id="local:web-gate-survivor"]');
+  await openLinkedChat(session, 'local:web-gate-survivor');
   report.ok('a second chat replaces the first after Assistant was last used', await session.eval("document.querySelector('.card .thread-inner').dataset.streamId === 'local:web-gate-survivor'"));
   await session.screenshot(path.join(report.dir, 'next-chat.png'));
   for (const width of [1440, 760, 440]) {
@@ -249,7 +249,7 @@ async function chatCard(ctx) {
   const grows = await session.eval(`(${openGroupGrows})()`);
   report.ok('an opened agent row stays shown as a group forms, and open groups stay open as items join at either end', /4 subagent updates/.test(grows.label) && grows.formed && [...grows.appended, ...grows.prepended].every(Boolean), grows);
   await session.click('[aria-label="Close"]'); report.ok('closing the card returns to Assistant', await session.eval("document.querySelector('.card').hidden && !document.querySelector('.pane').hidden"));
-  await session.click('.chats-button'); report.ok('closing the card leaves the session in the list', await session.eval("!!document.querySelector('.popover [data-stream-id=\"local:web-gate-survivor\"]')"));
+  await openChatList(session); report.ok('closing the card leaves the session in the title switch', await session.eval("!!document.querySelector('.popover [data-stream-id=\"local:web-gate-survivor\"]')"));
   report.ok('closing the card does not close its daemon session', await session.eval("window.cc.getChatStreamState().then(s=>(s.sessions||[]).some(x=>x.stream_id==='local:web-gate-survivor' && x.status!=='closed' && !x.closed_at))"));
 }
 module.exports = { homeRail: isolated(homeRail), chatCard: isolated(chatCard), chatHistoryWindow };
@@ -265,8 +265,7 @@ async function attachmentThumbnail(ctx) {
     '--blob-root', path.join(scratch, 'blobs'), '--next-thumbnail',
   ], { encoding: 'utf8' }));
   await visit(ctx);
-  await session.click('.rail .chats-button');
-  await session.click(`.popover [data-stream-id="${seeded.stream_id}"]`);
+  await openLinkedChat(session, seeded.stream_id);
   const thumbnail = JSON.stringify(`.card .slot-chat-media-button[data-attachment-key="${seeded.digest}"]`);
   await session.waitFor(`!!document.querySelector(${thumbnail})`, { timeoutMs: ctx.timeoutMs, label: 'persisted attachment shown in chat' });
   await session.eval(`document.querySelector(${thumbnail}).scrollIntoView({ block: 'center' }); true`);
@@ -297,8 +296,7 @@ module.exports.attachmentThumbnail = isolated(attachmentThumbnail);
 async function fixedLanesWidth(ctx) {
   const { session, report } = ctx;
   await visit(ctx);
-  await session.click('.rail .chats-button');
-  await session.click('.popover [data-stream-id="local:web-gate-1"]');
+  await openLinkedChat(session, 'local:web-gate-1');
   const readPanes = `(() => {
     const stage = document.querySelector('.stage');
     const bounds = node => node?.getBoundingClientRect().toJSON();
@@ -337,7 +335,7 @@ async function newChat(ctx) {
     window.__nextRequests=[]; window.__pentacleNextAdmitted=[]; window.__nextReply={ok:false,error:'Fixture refusal'};
     window.cc.chatSpawnV2=async req=>{window.__nextRequests.push(req);const reply=window.__nextReply;if(reply.ok&&reply.streamId)window.__pentacleNextAdmitted.push(reply.streamId);return reply}; return true;
   })()`);
-  await session.click('.chats-button'); await session.click('[aria-label="New chat"]');
+  await openChatList(session); await session.click('[aria-label=\"New chat\"]');
   await session.waitFor("!!document.querySelector('[data-testid=\"set-provider-claude\"]')", { timeoutMs: ctx.timeoutMs });
   report.ok('provider tiles show catalog counts and Start is disabled', await session.eval("document.querySelector('[data-testid=\"set-provider-claude\"]').textContent.includes('1 model') && document.querySelector('[data-testid=\"set-provider-codex\"]').textContent.includes('1 model') && document.querySelector('[data-testid=\"start-chat\"]').disabled"));
   await session.click('[data-testid="set-provider-claude"]'); await session.click('[data-testid="set-model-fixture-model"]'); await session.click('[data-testid="set-account-ours"]');
@@ -348,7 +346,7 @@ async function newChat(ctx) {
   await session.click('[data-testid="start-chat"]'); await session.waitFor("document.querySelector('[data-testid=\"start-chat\"]')?.textContent === 'Starting'", { timeoutMs: ctx.timeoutMs });
   await session.eval("document.querySelector('[data-testid=\"start-chat\"]').click(),true");
   report.ok('queued admission holds the disabled form and records its stream', await session.eval("document.querySelector('[data-testid=\"start-chat\"]').disabled && window.__pentacleNextAdmitted.includes('local:not-listed') && window.__nextRequests.length === 2"));
-  await session.click('.card [aria-label="Close"]'); await session.click('.chats-button'); await session.click('[aria-label="New chat"]');
+  await session.click('.card [aria-label="Close"]'); await openChatList(session); await session.click('[aria-label=\"New chat\"]');
   await session.waitFor("!!document.querySelector('[data-testid=\"set-provider-claude\"]')", { timeoutMs: ctx.timeoutMs });
   report.ok('leaving and reopening shows a fresh form', await session.eval("!!document.querySelector('[data-testid=\"set-provider-claude\"]') && !document.querySelector('.start-error')"));
   await session.screenshot(path.join(report.dir, 'next-new-chat.png'));
@@ -357,7 +355,8 @@ async function newChat(ctx) {
   await session.click('[data-testid="start-chat"]');
   await session.waitFor("!document.querySelector('.card').hidden && !!document.querySelector('.card [data-next-composer]')", { timeoutMs: ctx.timeoutMs });
   report.ok('an admitted listed session opens its ordinary chat and is recorded', await session.eval("window.__pentacleNextAdmitted.includes('local:web-gate-1') && !!document.querySelector('.card [aria-label=\"Terminal\"]')"));
-  await session.click('.chats-button'); await session.click('[aria-label="New chat"]'); await session.waitFor("!!document.querySelector('[data-testid=\"set-provider-claude\"]')", { timeoutMs: ctx.timeoutMs }); await session.click('[data-testid="set-provider-claude"]'); await session.click('[data-testid="set-model-fixture-model"]'); await session.click('[data-testid="set-account-ours"]');
+  await openLinkedChat(session, 'local:web-gate-survivor');
+  await session.click('[data-pane=chat2] .next-chat-title'); await session.click('[aria-label=\"New chat\"]'); await session.waitFor("!!document.querySelector('[data-testid=\"set-provider-claude\"]')", { timeoutMs: ctx.timeoutMs }); await session.click('[data-testid="set-provider-claude"]'); await session.click('[data-testid="set-model-fixture-model"]'); await session.click('[data-testid="set-account-ours"]');
   await session.eval(`window.__nextReply={ok:true,streamId:'local:web-gate-empty',session:{...window.PentacleChatStore.getState().sessions.find(s=>s.stream_id==='local:web-gate-empty'),state:'ready'}}; true`);
   await session.click('[data-testid="start-chat"]');
   const empty = '.chat-card:not([hidden]):has(.thread-inner[data-stream-id="local:web-gate-empty"])';
@@ -414,7 +413,7 @@ async function limitsSettings(ctx) {
   await session.click('[aria-label="Settings"]'); report.ok('settings presents three tiles and the selected theme', await session.eval("document.querySelector('.theme-heading').textContent==='Theme' && document.querySelectorAll('.theme-choice').length===3 && document.querySelector('[aria-label=dark]').getAttribute('aria-pressed')==='true'")); await session.screenshot(path.join(report.dir, 'next-settings.png')); await session.click('[aria-label="light"]');
   const light = await session.eval("getComputedStyle(document.body).backgroundColor");
   await session.click('[aria-label="cosmic"]');
-  const cosmic = await session.eval("(() => {const label=document.createElement('span');label.className='status-age';document.body.append(label);const result={bg:getComputedStyle(document.body).backgroundColor,title:getComputedStyle(document.querySelector('.card-title')).fontFamily,body:getComputedStyle(document.body).fontFamily,label:getComputedStyle(label).fontFamily,lit:getComputedStyle(document.querySelector('.rail-button.on')).color,idle:getComputedStyle(document.querySelector('.chats-button')).color};label.remove();return result})()");
+  const cosmic = await session.eval("(() => {const label=document.createElement('span');label.className='status-age';document.body.append(label);const result={bg:getComputedStyle(document.body).backgroundColor,title:getComputedStyle(document.querySelector('.card-title')).fontFamily,body:getComputedStyle(document.body).fontFamily,label:getComputedStyle(label).fontFamily,lit:getComputedStyle(document.querySelector('.rail-button.on')).color,idle:getComputedStyle(document.querySelector('.rail [aria-label=Threads]')).color};label.remove();return result})()");
   report.ok('light and cosmic themes change the page and cosmic type', light !== cosmic.bg && cosmic.bg !== 'rgba(0, 0, 0, 0)' && cosmic.title.includes('Rajdhani') && !cosmic.body.includes('Rajdhani') && cosmic.label.includes('JetBrains Mono') && cosmic.lit !== cosmic.bg && cosmic.idle !== cosmic.bg, { light, cosmic });
   await session.send('Page.reload'); await session.waitFor("document.documentElement.dataset.theme === 'cosmic'", { timeoutMs: ctx.timeoutMs });
   report.ok('theme persists across reload', true);
@@ -423,11 +422,11 @@ async function limitsSettings(ctx) {
 module.exports.limitsSettings = isolated(limitsSettings);
 async function composer(ctx) {
   const { session, report, cdp } = ctx; await visit(ctx);
-  await session.click('.chats-button'); await session.click('.popover [data-stream-id="local:web-gate-1"]');
+  await openLinkedChat(session, 'local:web-gate-1');
   await session.waitFor("!!document.querySelector('.card [data-next-message]')", { timeoutMs: ctx.timeoutMs });
   await session.eval(`(() => { window.__nextSends=[]; window.PentacleChatStore.setSendBridge(async args => { window.__nextSends.push(args); if(window.__nextSends.length===1) await new Promise(resolve=>window.__releaseNextSend=resolve); return {ok:true}; }); const e=document.querySelector('.card [data-next-message]'); e.value='draft to keep'; e.dispatchEvent(new Event('input',{bubbles:true})); return true; })()`);
   report.ok('typing replaces the microphone with send', await session.eval("document.querySelector('.card [data-next-mic]').hidden && !document.querySelector('.card [data-next-send]').hidden"));
-  await session.click('[aria-label="Close"]'); await session.click('.chats-button'); await session.click('.popover [data-stream-id="local:web-gate-1"]');
+  await session.click('[aria-label="Close"]'); await openLinkedChat(session, 'local:web-gate-1');
   report.ok('the draft survives closing and reopening', await session.eval("document.querySelector('.card [data-next-message]').value === 'draft to keep'"));
   const shiftPass = await session.eval(`(() => { const e=document.querySelector('.card [data-next-message]');const k=new KeyboardEvent('keydown',{key:'Enter',shiftKey:true,bubbles:true,cancelable:true}); return e.dispatchEvent(k); })()`);
   report.ok('Shift+Enter remains a line break', shiftPass);
@@ -511,11 +510,11 @@ async function terminalStatus(ctx) {
   try {
     await session.send('Network.enable'); session.ws.on('message', observeFrame);
     await session.eval(`(() => {const original=window.cc.createPty;window.__nextPtyReady=false;window.cc.createPty=async(...args)=>{const pane=await original(...args);window.__nextPtyReady=!!pane;return pane};return true})()`);
-    await session.click('.chats-button'); await session.click('.popover [data-stream-id="local:web-gate-survivor"]');
+    await openLinkedChat(session, 'local:web-gate-survivor');
     report.ok('a session without a status card has no status button', await session.eval("document.querySelector('.card [aria-label=\"Status\"]').hidden"));
     await session.click('.card [aria-label="Close"]');
     await session.eval(`(() => { const store=window.PentacleChatStore; const rows=store.getState().sessions.map(s=>s.stream_id==='local:web-gate-1'?{...s,session_name:${JSON.stringify(name)},status_card:{goal:'Fixture goal',plan:[{text:'First',status:'done'},{text:'Second',status:'active'}],update:'Fixture update',updated_at:new Date().toISOString()}}:s);store.applyFrame({type:'session.inventory',sessions:rows});return true;})()`);
-    await session.click('.chats-button'); await session.click('.popover [data-stream-id="local:web-gate-1"]');
+    await openLinkedChat(session, 'local:web-gate-1');
     await session.click('.card [aria-label="Terminal"]');
     await session.waitFor("!!document.querySelector('.terminal .xterm-screen')", { timeoutMs:ctx.timeoutMs });
     await session.waitFor("window.__nextPtyReady === true", { timeoutMs:ctx.timeoutMs });
@@ -552,7 +551,7 @@ async function terminalStatus(ctx) {
 module.exports.terminalStatus = isolated(terminalStatus);
 async function voice(ctx) {
   const {session, report, cdp} = ctx; await visit(ctx);
-  await session.click('.chats-button'); await session.click('.popover [data-stream-id="local:web-gate-1"]');
+  await openLinkedChat(session, 'local:web-gate-1');
   await session.eval(`(() => { window.__nextVoice={media:[],sends:[]}; const original=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices); const transcribe=window.cc.chatTranscribeBlob; window.__nextVoice.restore=async()=>{window.__nextVoice.release?.();navigator.mediaDevices.getUserMedia=original;window.cc.chatTranscribeBlob=transcribe;for(const m of window.__nextVoice.media){m.osc.stop();m.stream.getTracks().forEach(t=>t.stop());await m.context.close()}}; navigator.mediaDevices.getUserMedia=async()=>{const context=new AudioContext();await context.resume();const osc=context.createOscillator(),gain=context.createGain(),dest=context.createMediaStreamDestination();gain.gain.value=.05;osc.connect(gain).connect(dest);osc.start();setTimeout(()=>gain.gain.value=.9,500);window.__nextVoice.media.push({context,osc,stream:dest.stream});return dest.stream};window.cc.chatTranscribeBlob=async payload=>{await new Promise(resolve=>window.__nextVoice.release=resolve);return transcribe(payload)};window.cc.chatOutboundCommit=async()=>({ok:false,error_code:'unsupported'});window.PentacleChatStore.setSendBridge(async args=>{window.__nextVoice.sends.push(args);return {ok:true}});return true})()`);
   try {
     await session.send('Runtime.evaluate',{expression:"document.querySelector('.card [data-next-mic]').click()",userGesture:true});
@@ -591,10 +590,10 @@ module.exports.voice=isolated(voice);
 async function narrowPhone(ctx) {
   const {session,report}=ctx;
   for (const width of [1010,702,440]) {
-    await visit(ctx,width); await session.click('.chats-button'); await session.click('.popover [data-stream-id="local:web-gate-1"]');
+    await visit(ctx,width); await openLinkedChat(session, 'local:web-gate-1');
     const result=await session.eval("({overflow:document.documentElement.scrollWidth>document.documentElement.clientWidth,assistant:!document.querySelector('.pane').hidden,full:getComputedStyle(document.querySelector('.fullscreen')).display})");
     report.ok(`chat layout fits at ${width}`,!result.overflow && (width>599 || (!result.assistant&&result.full==='none')),result);
-    if(width===440){await session.screenshot(path.join(report.dir, 'next-phone-chat.png'));await session.click('.chats-button');await session.screenshot(path.join(report.dir, 'next-phone-chats.png'));await session.click('.popover [data-stream-id="local:web-gate-survivor"]');await session.click('.card [aria-label="Close"]');report.ok('phone closes newest card to Assistant',await session.eval("!document.querySelector('.pane').hidden && document.querySelector('.card').hidden"));await session.click('.chats-button');await session.click('.popover [data-stream-id="local:web-gate-1"]');await session.click('.rail .brand');report.ok('phone logo returns to the assistant',await session.eval("!document.querySelector('.pane').hidden && document.querySelector('.card').hidden"));}
+    if(width===440){await session.screenshot(path.join(report.dir, 'next-phone-chat.png'));await openChatList(session);await session.screenshot(path.join(report.dir, 'next-phone-chat-switch.png'));await session.click('.popover [data-stream-id="local:web-gate-survivor"]');await session.click('.card [aria-label="Close"]');report.ok('phone closes newest card to Assistant',await session.eval("!document.querySelector('.pane').hidden && document.querySelector('.card').hidden"));await openLinkedChat(session, 'local:web-gate-1');await session.click('.rail .brand');report.ok('phone logo returns to the assistant',await session.eval("!document.querySelector('.pane').hidden && document.querySelector('.card').hidden"));}
   }
   await session.send('Emulation.clearDeviceMetricsOverride');
 }
@@ -702,7 +701,7 @@ async function newChatParity(ctx) {
     }
     await session.screenshot(path.join(report.dir,`current-repair-choices-${width}.png`));
     await visit(ctx,width); await session.eval(install);
-    await session.click('.chats-button'); await session.click('[aria-label="New chat"]');
+    await openChatList(session); await session.click('[aria-label=\"New chat\"]');
     await session.waitFor("!!document.querySelector('[data-set=provider]')",{timeoutMs:ctx.timeoutMs});
     const actual=await session.eval("[...document.querySelectorAll('[data-set=provider]')].map(x=>x.dataset.val)");
     report.ok(`new chat providers match the current web at ${width}`,JSON.stringify(actual)===JSON.stringify(expected),{actual,expected});
@@ -741,7 +740,7 @@ async function restrictedDefaultAccount(ctx) {
   report.ok('fixture.html names the untouched restricted default on the spawn request',olderRequest.account==='fixture-default',olderRequest);
   await session.screenshot(path.join(report.dir,'current-restricted-default-account.png'));
   await visit(ctx,1440); await session.eval(install);
-  await session.click('.chats-button'); await session.click('[aria-label="New chat"]');
+  await openChatList(session); await session.click('[aria-label=\"New chat\"]');
   await session.waitFor("!!document.querySelector('[data-set=provider]')",{timeoutMs:ctx.timeoutMs});
   await session.click('[data-testid="set-provider-codex"]');
   await session.click('[data-testid="set-model-allowed-codex"]');
@@ -761,8 +760,8 @@ const fluidB = 'local:web-gate-survivor';
 const pane = key => `.stage>[data-pane="${key}"]:not([hidden])`;
 const activeChats = '.stage>.chat-card:not([hidden])';
 const bounds = (s, selector) => s.eval(`document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect().toJSON()`);
-const railClick = (s, name) => name === 'Chats' ? s.click('.rail .chats-button') : s.click(`.rail [aria-label="${name}"]`);
-const chooseChat = async (s, id) => { await railClick(s, 'Chats'); await s.click(`.popover [data-stream-id="${id}"]`); };
+const railClick = (s, name) => s.click(`.rail [aria-label="${name}"]`);
+const chooseChat = openLinkedChat;
 const chooseDashboard = async s => { await railClick(s, 'Dashboards'); await s.click('.popover [aria-label=Design]'); };
 const closeFluid = (s, key) => s.click(`${pane(key)} [aria-label=Close]`);
 const esc = s => s.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
@@ -804,7 +803,7 @@ module.exports.fluidRail = isolated(async ctx => {
   const { session: s } = ctx;
   try {
     await fluidVisit(ctx);
-    await railClick(s, 'Chats');
+    await railClick(s, 'Threads');
     const left = {rail: await bounds(s,'.rail'), popover: await bounds(s,'.popover')};
     fluidCheck(ctx, 'left rail is 60 px, and list is to its right', left.rail.left === 0 && left.rail.width === 60 && left.popover.left >= left.rail.right, left);
     await railClick(s, 'Settings');
@@ -812,8 +811,8 @@ module.exports.fluidRail = isolated(async ctx => {
     const top = {rail: await bounds(s,'.rail'), settings: await bounds(s,'.popover')};
     fluidCheck(ctx, 'Top is a 48 px full-width rail with settings below and at right',
       top.rail.top === 0 && top.rail.height === 48 && top.rail.width === 1440 && top.settings.top >= top.rail.bottom && top.settings.right >= 1420, top);
-    await railClick(s, 'Chats');
-    const list = {anchor: await bounds(s, '.rail .chats-button'), list: await bounds(s,'.popover')};
+    await railClick(s, 'Threads');
+    const list = {anchor: await bounds(s, '.rail [aria-label="Threads"]'), list: await bounds(s,'.popover')};
     fluidCheck(ctx, 'Top list drops under its own button', list.list.top >= list.anchor.bottom && Math.abs(list.anchor.left-list.list.left) <= 2, list);
     await s.send('Page.reload');
     await s.waitFor("document.documentElement.dataset.rail==='top' && !!document.querySelector('.assistant-head')", { timeoutMs:ctx.timeoutMs });
@@ -958,8 +957,8 @@ module.exports.fluidTwoChats = isolated(async ctx => {
   await chooseChat(s, third);
   fluidCheck(ctx, 'choosing another chat exits full screen and preserves both pane assignments', (await fluidRead(s)).streams.chat2 === fluidA && (await fluidRead(s)).streams.chat === third);
   await useFluid(s,`${pane('chat2')} .card-title`);
-  await railClick(s,'Chats'); await s.click('.popover [aria-label="New chat"]');
-  await railClick(s,'Chats'); await s.click('.popover [aria-label="New chat"]');
+  await openChatList(s); await s.click('.popover [aria-label=\"New chat\"]');
+  await openChatList(s); await s.click('.popover [aria-label=\"New chat\"]');
   fluidCheck(ctx,'only one new-chat form is admitted',await s.eval("document.querySelectorAll('.chat-card:not([hidden])>.new-chat-host:not([hidden])').length===1"));
   await fluidVisit(ctx);
   await chooseChat(s, fluidA); await chooseChat(s, fluidB);
@@ -1082,7 +1081,7 @@ module.exports.fluidMove = isolated(async ctx => {
       fluidCheck(ctx,`${label} does not lift`, !(await fluidRead(s)).zone);
       await mouse(s,'mouseReleased',a[0]+60,a[1]+80);
     }
-    for (const trigger of ['Chats','Settings']) {
+    for (const trigger of ['Threads','Settings']) {
       await railClick(s,trigger);
       await mouse(s,'mousePressed',...point);
       await mouse(s,'mouseMoved',point[0]+36,point[1]+110);
@@ -1231,9 +1230,9 @@ module.exports.headCopyMachine = isolated(async ctx => {
   fluidCheck(ctx,'delete drawing remains inside its viewbox',iconBounds);
   const contained = await s.eval(`(() => {const b=document.querySelector('${card} [aria-label="Delete"]'),a=b.getBoundingClientRect(),r=b.querySelector('svg').getBoundingClientRect();return r.left>=a.left && r.right<=a.right && r.top>=a.top && r.bottom<=a.bottom})()`);
   fluidCheck(ctx,'delete picture fits its head button',contained);
-  await railClick(s,'Chats');
+  await openChatList(s);
   const rowBounds = await s.eval(`(() => {const b=document.querySelector('.popover .next-chat-delete');b.focus();const a=b.getBoundingClientRect(),r=b.querySelector('svg').getBoundingClientRect(),p=b.querySelector('path').getBBox();return {inside:r.left>=a.left&&r.right<=a.right&&r.top>=a.top&&r.bottom<=a.bottom,path:p.x-.8>=0&&p.y-.8>=0&&p.x+p.width+.8<=24&&p.y+p.height+.8<=24}})()`);
-  fluidCheck(ctx,'list delete picture and path fit',rowBounds.inside && rowBounds.path,rowBounds); await railClick(s,'Chats');
+  fluidCheck(ctx,'list delete picture and path fit',rowBounds.inside && rowBounds.path,rowBounds); await openChatList(s);
   await s.eval(`(() => {const store=window.PentacleChatStore;const rows=store.getState().sessions.map(r=>r.stream_id===${JSON.stringify(fluidA)}?{...r,display_name:'A deliberately very long chat title '.repeat(8)}:r);store.applyFrame({type:'session.inventory',sessions:rows});})()`);
   for (const width of [1440,760,440]) {
     await s.send('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
@@ -1293,10 +1292,10 @@ module.exports.assistantCarry = isolated(async ctx => {
   await mouse(s,'mouseReleased',...right);
   const after=await fluidRead(s); fluidCheck(ctx,'Assistant takes the right half',after.keys.at(-1)==='assistant' && after.keys.length===2 && after.lastFocus==='assistant' && Math.abs(after.sizes.assistant-(stage.width-12)/2)<1 && Object.values(after.streams).includes(fluidA),after);
   fluidCheck(ctx,'Assistant unread mark clears on carry',await s.eval("!document.querySelector('.rail .brand').classList.contains('assistant-unread')"));
-  await railClick(s,'Chats');
+  await openChatList(s);
   const listed=await s.eval(`!!document.querySelector('.popover [data-stream-id="${fluidB}"]')`);
-  fluidCheck(ctx,'displaced chat remains in Chats',listed);
-  await railClick(s,'Chats');
+  fluidCheck(ctx,'displaced chat remains in the title switch',listed);
+  await openChatList(s);
   await fluidVisit(ctx); await chooseChat(s,fluidA); await chooseChat(s,fluidB);
   let mark=await bounds(s,'.rail .brand'), box=await bounds(s,'.stage');
   let origin=[mark.left+mark.width/2,mark.top+mark.height/2];
@@ -1346,7 +1345,7 @@ module.exports.assistantCarry = isolated(async ctx => {
   await s.send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
   await s.eval(`(() => {const b=document.querySelector('.rail .brand');b.dispatchEvent(new PointerEvent('pointerdown',{pointerId:7,pointerType:'touch',button:0,bubbles:true,clientX:80,clientY:80}));b.dispatchEvent(new PointerEvent('pointermove',{pointerId:7,pointerType:'touch',bubbles:true,clientX:400,clientY:300}));b.dispatchEvent(new PointerEvent('pointerup',{pointerId:7,pointerType:'touch',bubbles:true,clientX:400,clientY:300}));})()`);
   fluidCheck(ctx,'touch never carries',!(await fluidRead(s)).zone && !(await s.eval("!!document.querySelector('.assistant-carry-tag:not([hidden])')")));
-  await railClick(s,'Chats');
+  await railClick(s,'Threads');
   await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+160,box.top+200);
   fluidCheck(ctx,'starting carry closes the open list',await s.eval("document.querySelector('.popover').hidden"));
   await esc(s); await mouse(s,'mouseReleased',box.left+160,box.top+200);
@@ -1383,9 +1382,7 @@ module.exports.headOneMachine = isolated(async ctx => {
   if (!ctx.configureSingleHost) throw new Error('single-host scratch profile required');
   await ctx.configureSingleHost();
   await fluidVisit(ctx);
-  await railClick(ctx.session, 'Chats');
-  await ctx.session.waitFor(`!!document.querySelector('.popover [data-stream-id="${fluidB}"]')`, { timeoutMs: ctx.timeoutMs });
-  if (!await ctx.session.click(`.popover [data-stream-id="${fluidB}"]`)) throw new Error('single-host fixture chat is missing');
+  await openLinkedChat(ctx.session, fluidB);
   await ctx.session.waitFor("!!document.querySelector('.chat-card:not([hidden]) .card-head')", { timeoutMs: ctx.timeoutMs });
   const one = await ctx.session.eval("(() => {const h=document.querySelector('.chat-card:not([hidden]) .card-head'),m=h.querySelector('.next-chat-machine'),t=h.querySelector('.next-chat-title');return {hidden:m.hidden,left:t.getBoundingClientRect().left-h.getBoundingClientRect().left}})()");
   fluidCheck(ctx,'one known machine has no mark and title begins at the mark position',one.hidden && Math.abs(one.left-18)<.5,one);

@@ -307,3 +307,56 @@ test('one scoped denial retires mounted rows, fences delayed rows, and permits a
   assert.deepEqual(detail.snapshot().list.map(row => row.id), ['b']);
   detail.destroy(); browser.destroy(); pending.destroy();
 });
+
+test('the scoped read cache retains only the last twenty newest pages', async () => {
+  const {createThreadReadCache}=require('../renderer/next/thread_read_session');
+  const {createFilingFreshness}=require('../renderer/next/thread_filing');
+  const cache=createThreadReadCache(),filings=createFilingFreshness();
+  const adapter=createFixtureReadAdapter({cache,filings,request:async payload=>{
+    if(payload.type==='thread_ledger.thread.show')return {...row,type:'thread_ledger.thread.show.ok',thread_id:payload.thread_id,canonical_thread_id:payload.thread_id};
+    if(payload.type==='thread_ledger.timeline')return page;
+    throw new Error('Unexpected request');
+  }});
+  const sizes=[];
+  for(let i=0;i<1024;i++){
+    await adapter.select('thread-'+i);adapter.deselect();
+    if([255,511,1023].includes(i))sizes.push(cache.pages.size);
+  }
+  assert.deepEqual(sizes,[20,20,20]);
+  assert.deepEqual([...cache.pages.keys()], Array.from({length:20}, (_, i) => 'thread-' + (1004 + i)));
+  adapter.destroy();
+});
+
+test('an older timeline reply cannot replace a newer accepted page from a sibling reader', async () => {
+  const { createThreadReadCache } = require('../renderer/next/thread_read_session');
+  const { createFilingFreshness } = require('../renderer/next/thread_filing');
+  const cache = createThreadReadCache(), filings = createFilingFreshness();
+  let release;
+  const old = createFixtureReadAdapter({ cache, filings, request: async payload => payload.type === 'thread_ledger.thread.show'
+    ? { type: 'thread_ledger.thread.show.ok', ...row }
+    : new Promise(resolve => { release = resolve; }) });
+  const newerPage = { ...page, entries: [{ ...event, text: 'Newer confirmed reply' }] };
+  const newer = createFixtureReadAdapter({ cache, filings, request: async payload => payload.type === 'thread_ledger.thread.show'
+    ? { type: 'thread_ledger.thread.show.ok', ...row } : newerPage });
+  const pending = old.select('a'); await flush();
+  await newer.select('a');
+  release(page); await pending;
+  assert.equal(old.snapshot().history[0].text, 'Newer confirmed reply');
+  assert.equal(cache.pages.get('a').page.entries[0].text, 'Newer confirmed reply');
+  old.destroy(); newer.destroy();
+});
+
+test('evicting a confirmed page fences an older in-flight page until it returns', () => {
+  const { createThreadReadCache } = require('../renderer/next/thread_read_session');
+  const cache = createThreadReadCache();
+  const finish = cache.beginPage('old', 1);
+  cache.savePage('old', { ticket: 2 });
+  for (let i = 0; i < 20; i++) cache.savePage('other-' + i, { ticket: i + 3 });
+  assert.equal(cache.pages.size, 20);
+  assert.equal(cache.pages.has('old'), false);
+  cache.savePage('old', { ticket: 1 }); finish();
+  assert.equal(cache.pages.has('old'), false);
+  cache.savePage('old', { ticket: 23 });
+  assert.equal(cache.pages.get('old').ticket, 23);
+  assert.equal(cache.pages.size, 20);
+});

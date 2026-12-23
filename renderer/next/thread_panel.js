@@ -30,7 +30,7 @@ const filingBindingKey = show => show && JSON.stringify([show.state, bindingPair
 async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
   icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor, browseStateFor,
-  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions } = {}) {
+  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, cacheFor, ownsCache, readList } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
   if (!namespace) throw new Error('Threads unavailable');
@@ -316,14 +316,14 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       loseScope(); throw new Error('Thread scope unavailable');
     }
   }
-  const request = async (payload, passive = false, filingOnly = false) => {
+  const request = async (payload, passive = false, filingOnly = false, listTicket = null) => {
     const started = boundary.current();
     const showRequest = payload.type === 'thread_ledger.thread.show';
     const factsTicket = showRequest && !filingOnly ? ++factsShowEpoch : null;
     const filingTicket = showRequest ? ++filingShowEpoch : null;
     try {
       if (payload.type === 'thread_ledger.thread.list') {
-        const reply = await cc.threadList(namespace, payload.view, ...(passive ? ['refresh'] : []));
+        const reply = await (readList ? readList(initial, passive, listTicket) : cc.threadList(namespace, payload.view, ...(passive ? ['refresh'] : [])));
         assertConnection(); return reply;
       }
       if (payload.type === 'thread_ledger.thread.show') {
@@ -444,11 +444,15 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       linkedFrom: state.context && lastShow?.linked_from,
       canLink: state.context && selectionRecord && opening.canLink(),
       history: withThreadSends(threadChatEntries(state.history), sends, state.latestAccepted), historyError: !!state.error,
-      historyRevoked: state.denied, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
+      historyRevoked: state.denied, historyPosition: state.cachedPosition, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }), { filingOnly });
     if (state.selected && selectedAuthorized(state.selected)) onSummary?.(state.selected, summaryModel(state), summaryActions);
   }
-  session = createFixtureReadAdapter({ request, onChange: refresh, getInventory, filings: filingsFor?.(initial), factsCurrent(reply, threadId) {
+  session = createFixtureReadAdapter({ request, onChange: refresh, getInventory, filings: filingsFor?.(initial),
+    cache: cacheFor?.(initial), ownsCache,
+    requestList: readList && ((ticket, passive) => request({ type: 'thread_ledger.thread.list', view: 'open_attention' }, passive, false, ticket)),
+    onScopeLost: loseScope, onSelectionLost(id) { if (boundary.current().threadId === id) revokeHistory(id); },
+    factsCurrent(reply, threadId) {
     const current = boundary.current();
     const connection = cc.webConnectionState?.();
     return !disposed && factsAcceptedShow?.reply === reply && current.threadId === threadId && current.scope === namespace
@@ -556,6 +560,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       markers.showHistory(node, 'thread', boundary.current().threadId, entries);
     },
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
+    onHistoryPosition: (id, position) => session.rememberPosition(id, position),
     onOrder: scheduleBrowse,
     onSelect(id) {
       stopRefresh(); markers.clear(); sends = new Map(); native = false; change = null;
@@ -565,7 +570,13 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       boundary.select(id); lastShow = null; clearSummary(id);
       if (!id) { session.deselect(); selectedReady = Promise.resolve(); return; }
       const epoch = refreshEpoch;
-      selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
+      let showReady;
+      const cached = session.hasCachedPage(id);
+      if (cached) selectedReady = new Promise(resolve => { showReady = resolve; });
+      const complete = Promise.resolve().then(() => session.select(id, showReady)).finally(() => {
+        showReady?.(); scheduleRefresh(id, epoch);
+      });
+      if (!cached) selectedReady = complete;
     } });
   const unsubscribeInventory = subscribeInventory(() => {
     if (disposed) return;
@@ -584,15 +595,21 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   }
   host.ownerDocument.addEventListener('visibilitychange', refreshOnFocus);
   host.ownerDocument.defaultView?.addEventListener('focus', refreshOnFocus);
+  if (session.hasCachedList()) refresh(session.snapshot());
+  const openedCachedThread = initialThreadId && session.hasCachedPage(initialThreadId);
+  if (openedCachedThread) {
+    refresh({ ...session.snapshot(), selected: initialThreadId });
+    view.open(initialThreadId);
+  }
   await loadList();
-  if (!disposed && initialThreadId && !boundary.current().threadId && !session.snapshot().error) {
+  if (!disposed && initialThreadId && !openedCachedThread && !boundary.current().threadId && !session.snapshot().error) {
     refresh({ ...session.snapshot(), selected: initialThreadId });
     view.open(initialThreadId);
   }
   if (!switchFrom && !initialThreadId) scheduleBrowse();
   void opening.restore().then(() => { if (boundary.current().threadId) refresh(session.snapshot()); });
-  return { invalidateFiling: id => session.invalidateFiling(id), destroy() {
-    if (disposed) return; disposed = true; unsubscribeInventory(); stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
+  return { invalidateFiling: id => session.invalidateFiling(id), rememberPosition: () => view.rememberHistoryPosition(), destroy() {
+    if (disposed) return; view.rememberHistoryPosition(); disposed = true; unsubscribeInventory(); stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
     host.ownerDocument.removeEventListener('visibilitychange', refreshOnFocus);
     host.ownerDocument.defaultView?.removeEventListener('focus', refreshOnFocus);
     session.destroy();
