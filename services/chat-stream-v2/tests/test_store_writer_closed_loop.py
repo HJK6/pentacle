@@ -10,25 +10,40 @@ from loop_watchdog import RequestTiming, request_timing
 from store import Store
 
 WAIT_S = 5.0
+SELF_RELEASE_S = 30.0  # only so a broken test cannot hold the writer for ever
 
 
 def _hold_then_close(store, fn):
-    """Submit `fn` from a loop that is closed before the write finishes."""
+    """Submit `fn` from a loop that is closed before the write finishes.
+
+    Returns what the held write saw: whether the test released it, and whether
+    the caller's loop was already closed when the write returned its result.
+    """
     entered, release = threading.Event(), threading.Event()
+    seen = {}
 
     def held(conn):
         entered.set()
-        release.wait(WAIT_S)
+        seen["released"] = release.wait(SELF_RELEASE_S)
+        seen["loop_closed"] = seen["loop"].is_closed()
         return fn(conn)
 
     async def submit_then_close_loop():
+        seen["loop"] = asyncio.get_running_loop()
         task = asyncio.ensure_future(store.submit(held))
         assert await asyncio.to_thread(entered.wait, WAIT_S)
         task.cancel()
 
-    asyncio.run(submit_then_close_loop())  # the caller's loop is now closed
-    release.set()
-    return held
+    try:
+        asyncio.run(submit_then_close_loop())  # the caller's loop is now closed
+    finally:
+        release.set()
+    return seen
+
+
+def _assert_held_until_closed(seen):
+    """The write was released by the test, after its caller's loop had closed."""
+    assert seen.get("released") is True and seen.get("loop_closed") is True, seen
 
 
 def _drain(store):
@@ -49,7 +64,7 @@ def test_write_from_a_closed_loop_commits_and_the_next_loop_writes():
             conn.commit()
             return "done"
 
-        _hold_then_close(store, write)
+        seen = _hold_then_close(store, write)
 
         async def next_loop():
             await asyncio.wait_for(store.put("k", "v"), WAIT_S)
@@ -57,6 +72,7 @@ def test_write_from_a_closed_loop_commits_and_the_next_loop_writes():
             return await asyncio.wait_for(store.submit(
                 lambda conn: [r[0] for r in conn.execute("SELECT x FROM closed_loop_rows")]), WAIT_S)
         assert asyncio.run(next_loop()) == ["first"]
+        _assert_held_until_closed(seen)
         assert store._thread is worker and worker.is_alive() and not store._closing
     finally:
         assert store.stop(timeout=WAIT_S) is True
@@ -69,8 +85,9 @@ def test_failed_write_from_a_closed_loop_is_still_recorded():
         def failing_write(conn):
             raise ValueError("write failed")
 
-        _hold_then_close(store, failing_write)
+        seen = _hold_then_close(store, failing_write)
         assert _drain(store) is True
+        _assert_held_until_closed(seen)
         recorded = [name for name in store.call_diag.ops if "_hold_then_close" in name]
         assert recorded and store.call_diag.ops[recorded[0]][0] == 1, store.call_diag.ops
 
@@ -85,14 +102,15 @@ def test_failed_write_from_a_closed_loop_is_still_recorded():
 def test_timing_for_a_closed_loop_is_dropped_and_the_writer_serves_on():
     store = Store(":memory:")
     store.start()
-    timing = RequestTiming()
-    token = request_timing.set(timing)  # asyncio.run copies this context into its task
     try:
-        _hold_then_close(store, lambda conn: "done")
-    finally:
-        request_timing.reset(token)
-    try:
+        timing = RequestTiming()
+        token = request_timing.set(timing)  # asyncio.run copies this context into its task
+        try:
+            seen = _hold_then_close(store, lambda conn: "done")
+        finally:
+            request_timing.reset(token)
         assert _drain(store) is True and store._thread.is_alive() and timing.calls == 0
+        _assert_held_until_closed(seen)
     finally:
         assert store.stop(timeout=WAIT_S) is True
 
