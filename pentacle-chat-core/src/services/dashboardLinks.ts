@@ -109,10 +109,13 @@ function parseCatalogLink(link: Record<string, unknown>): CatalogDashboardLink |
     if (!target) return null;
     result.target = target;
   }
-  const title = displayText(ownValue(link, 'title'));
-  const subtitle = displayText(ownValue(link, 'subtitle'));
-  if (title !== undefined) result.title = title;
-  if (subtitle !== undefined) result.subtitle = subtitle;
+  // A present title or subtitle must be non-blank text, as the daemon refuses anything else.
+  for (const key of ['title', 'subtitle'] as const) {
+    if (!hasOwn(link, key)) continue;
+    const text = displayText(link[key]);
+    if (text === undefined) return null;
+    result[key] = text;
+  }
   return result;
 }
 

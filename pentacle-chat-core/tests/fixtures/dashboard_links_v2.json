@@ -194,11 +194,11 @@
       "embed_path": "/next/embed/dashboard/sample-adapter/sample-shelf/sample-item"
     },
     {
-      "name": "catalog-three-segments-and-bad-display-text-dropped",
+      "name": "catalog-three-segments",
       "event": {
         "kind": "ASSIST",
         "text": "Sample view caption",
-        "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf", "sample-item", "0"] }, "title": [], "subtitle": "  " } }
+        "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf", "sample-item", "0"] } } }
       },
       "link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf", "sample-item", "0"] } },
       "paths": { "workspace": null, "embed": null },
@@ -255,6 +255,42 @@
     {
       "name": "catalog-revision-id-is-design-only",
       "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "revision_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-blank-title",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "title": "  " } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-null-title",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "title": null } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-non-string-title",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "title": [] } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-blank-subtitle",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "subtitle": "" } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-null-subtitle",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "subtitle": null } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-non-string-subtitle",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "subtitle": 7 } } },
       "link": null,
       "paths": { "workspace": null, "embed": null }
     },
