@@ -19,7 +19,7 @@ const summary = (revision, text) => ({ text, revision });
 test('a thread history row carries its summary on his message only', () => {
   const entries = readTimelinePage(page([{ ...input, summary: summary(1, 'one point') }])).entries;
   assert.deepEqual(entries[0].summary, summary(1, 'one point'));
-  for (const patch of [{ source_missing: true }, { subject_kind: 'publication' }, { summary: { text: '', revision: 1 } }]) {
+  for (const patch of [{ source_missing: true }, { full_text: false, text: undefined }, { subject_kind: 'publication' }, { summary: { text: '', revision: 1 } }]) {
     const row = readTimelinePage(page([{ ...input, summary: summary(1, 'one point'), ...patch }])).entries[0];
     assert.equal(row.summary, undefined, JSON.stringify(patch));
   }
@@ -70,4 +70,22 @@ test('a push while the thread pane is hidden keeps the newer read that is waitin
   chat.resume();
   assert.match(host.textContent, /A later message/);
   assert.match(host.textContent, /pushed point/);
+});
+
+test('a pushed summary is left off a preview or missing source, as a read leaves it off', t => {
+  const dom = new JSDOM('<section><div id="chat"></div></section>');
+  const env = dom.window;
+  installSharedChatView(env);
+  env.PentacleChatStore = { subscribe: () => () => {},
+    getState: () => ({ messageSummaries: { 'thread:alpha': { 'send-thread-1': summary(2, 'pushed point') } } }) };
+  const host = env.document.querySelector('#chat');
+  const chat = mountChat(host);
+  t.after(() => { chat.destroy(); env.close(); });
+  for (const patch of [{ full_text: false, text: undefined }, { source_missing: true }]) {
+    chat.ledger({ history: readTimelinePage(page([{ ...input, ...patch }])).entries });
+    assert.equal(host.querySelector('[data-summary-flip]'), null, JSON.stringify(patch));
+    assert.doesNotMatch(host.textContent, /pushed point/);
+  }
+  chat.ledger({ history: readTimelinePage(page([input])).entries });
+  assert.ok(host.querySelector('[data-summary-flip]'));
 });

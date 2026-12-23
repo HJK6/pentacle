@@ -99,7 +99,9 @@ function sharedView(host) {
 
 function ledgerDetail(entries, summaries) {
   return { transcriptItems: entries.map(entry => ({
-    summary: entry.kind === 'input' ? resolveMessageSummary(summaries, entry.subjectStream, [entry.subjectId], entry.summary) : undefined,
+    // A summary needs his full words behind it, so a preview or missing source shows none.
+    summary: entry.kind === 'input' && !entry.preview && !entry.sourceMissing
+      ? resolveMessageSummary(summaries, entry.subjectStream, [entry.subjectId], entry.summary) : undefined,
     id: threadChatEntryKey(entry),
     timestamp: entry.happenedAt, timestampLabel: '',
     attachments: entry.attachments, voice: entry.voice, dashboardLink: entry.dashboardLink,

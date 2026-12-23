@@ -72,7 +72,7 @@ function presentTimelinePage(page, threadMedia = false) {
       const milestone = threadMedia && !body.sourceMissing ? decodeThreadMilestone(row.milestone) : null;
       const dashboardLink = presentation === 'reply' && body.full && !body.sourceMissing
         ? parseDashboardLinkEvent({ raw: { dashboard_link: row.dashboard_link } }) : null;
-      const summary = presentation === 'input' && !body.sourceMissing ? decodeMessageSummary(row.summary) : undefined;
+      const summary = presentation === 'input' && body.full && !body.sourceMissing ? decodeMessageSummary(row.summary) : undefined;
       return {
         ...(summary && { summary }),
         identity: [row.subject_kind, row.subject_stream, row.subject_id],
