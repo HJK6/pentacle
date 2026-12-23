@@ -2703,7 +2703,8 @@ test('registered thread Status chip opens the single side panel without replacin
   assert.equal(card.querySelector('[data-next-message]'), input);
   assert.equal(card.querySelector('.thread-status-ask'), null);
   assert.equal(card.querySelector('nav[aria-label="Thread views"]'), null);
-  assert.equal(chip.querySelector('.thread-status-ring-progress').style.display, '');
+  assert.equal(chip.querySelector('svg, [class*=ring]'), null);
+  assert.equal(chip.querySelector('.thread-status-chip-close').hidden, false);
   chip.click(); assert.equal(card.querySelector('.thread-status-panel').hidden, true);
   assert.equal(input.value, 'Draft stays');
 });

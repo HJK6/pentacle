@@ -1,6 +1,6 @@
 'use strict';
 const { revealChatRow } = require('./chat');
-const { renderThreadStatusContent, statusProgress, statusDate } = require('./thread_status_content');
+const { renderThreadStatusContent, statusDate } = require('./thread_status_content');
 
 // Status is an extra on the mounted Chat. Its scroll area remains independent
 // of the conversation, and a source tap remembers both reading positions.
@@ -14,21 +14,11 @@ function mountThreadStatus(root, { head, body, onOpen = () => {}, onFilter = () 
   const button = (cls, label, click) => {
     const el = node('button', cls, label); el.type = 'button'; el.addEventListener('click', click); return el;
   };
-  const svg = (tag, attrs) => {
-    const el = doc.createElementNS('http://www.w3.org/2000/svg', tag);
-    for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, String(value));
-    return el;
-  };
   const chip = button('thread-status-chip', '', () => open ? close() : show());
   chip.setAttribute('aria-label', 'Status');
-  const badge = node('span', 'thread-status-chip-ring');
-  const ring = svg('svg', { viewBox: '0 0 20 20', 'aria-hidden': true });
-  const track = svg('circle', { cx: 10, cy: 10, r: 8, class: 'thread-status-ring-track' });
-  const progress = svg('circle', { cx: 10, cy: 10, r: 8, pathLength: 1, transform: 'rotate(-90 10 10)', class: 'thread-status-ring-progress' });
-  ring.append(track, progress); badge.append(ring);
-  const attention = node('span', 'thread-status-chip-attention'); attention.setAttribute('aria-hidden', 'true'); badge.append(attention);
+  const attention = node('span', 'thread-status-chip-attention'); attention.setAttribute('aria-hidden', 'true');
   const cross = node('span', 'thread-status-chip-close', '×'); cross.setAttribute('aria-hidden', 'true');
-  chip.append(badge, node('span', '', 'Status'), cross);
+  chip.append(attention, node('span', '', 'Status'), cross);
   (head || root.querySelector('header') || root).append(chip);
   const panel = node('aside', 'thread-status-panel'); panel.setAttribute('aria-label', 'Thread status');
   const tools = node('div', 'thread-status-tools');
@@ -60,8 +50,6 @@ function mountThreadStatus(root, { head, body, onOpen = () => {}, onFilter = () 
   }
   function clearHighlight() { highlighted?.classList.remove('thread-source-highlight'); highlighted = null; }
   function paint(force = false) {
-    const ratio = statusProgress(model.summary?.current).ratio;
-    progress.style.display = ratio === null ? 'none' : ''; progress.setAttribute('stroke-dasharray', `${ratio ?? 0} 1`);
     attention.hidden = model.waiting !== true;
     chip.title = 'Status' + (model.waiting ? ' · Needs you' : '');
     chip.hidden = !enabled; chip.setAttribute('aria-pressed', String(open)); chip.setAttribute('aria-expanded', String(open));

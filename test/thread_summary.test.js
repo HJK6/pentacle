@@ -134,7 +134,8 @@ test('view preserves mounted draft, exact source return and freshness states', a
   view.update({ summary: { current, freshness, events: events.slice(0, 25), decisions, moreEvents: true }, generation: 1 });
   view.show(); assert.match(view.panel.textContent, /2 messages since save/); assert.doesNotMatch(view.panel.textContent, /May be behind/);
   view.update({ summary: { current, freshness: { ...freshness, operator_messages_since_save: 3 } }, generation: 1 }); assert.match(view.panel.textContent, /May be behind/);
-  view.update({ summary: { current, freshness: { ...freshness, operator_messages_since_save: null } }, generation: 1 }); assert.match(view.panel.textContent, /Message count unknown/);
+  view.update({ summary: { current, freshness: { ...freshness, operator_messages_since_save: null } }, generation: 1 }); assert.doesNotMatch(view.panel.textContent, /Message count unknown/);
+  assert.equal(root.querySelector('.thread-status-chip svg, .thread-status-chip [class*=ring]'), null, 'the Status button has no ring');
   const row = body.querySelector('.row'); row.getBoundingClientRect = () => ({ height: 20, top: 30, bottom: 50 }); body.getBoundingClientRect = () => ({ height: 100, top: 0, bottom: 100 });
   assert.equal(await view.jump(() => row), true); assert.ok(row.classList.contains('thread-source-highlight')); assert.equal(view.open, true);
   view.back(); assert.equal(view.open, true); assert.equal(row.classList.contains('thread-source-highlight'), false); assert.equal(draft.value, 'Draft');
