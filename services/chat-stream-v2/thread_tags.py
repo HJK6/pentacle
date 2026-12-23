@@ -297,10 +297,6 @@ def set_setting(conn, name, value, *, host=None):
             resolve_fresh_spawn(provider=provider, model=model, effort=effort, host=host)
         except SpawnProfileError as exc:
             raise ValueError("thread_setting_invalid") from exc
-    if name in CHECK_SETTINGS and CHECK_SETTINGS[name][0] == "guidance":
-        from learning_migration import producer
-        if producer(conn):
-            raise ValueError("learning_use_learning_settings")
     if name in RETIRED and value != DEFAULTS[name]:
         raise ValueError("thread_setting_retired")
     if name == HEARTBEAT_MODE and value == "passive":
@@ -346,10 +342,6 @@ def remove_check(conn, key):
     """Clear a check's override so it reads as the default off; its state and evidence stay."""
     if not isinstance(key, str) or key not in CHECK_KEYS:
         raise ValueError("heartbeat_check_unknown")
-    if key == "guidance":
-        from learning_migration import producer
-        if producer(conn):
-            raise ValueError("learning_use_learning_settings")
     removed = conn.execute("DELETE FROM kv WHERE k IN (?,?)", (f"check.{key}.mode", f"check.{key}.interval_s")).rowcount
     check_changed(conn, key, stop=True)
     return bool(removed)

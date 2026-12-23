@@ -112,8 +112,7 @@ def plan(conn, cfg, now, name=NAME):
             gaps.append({'kind': 'carry_incomplete', 'ref': g['gap_id'], 'source_batch': g['source_batch'],
                          'reason': 'deferred revisions not all found in their recorded span'})
     carried = whole
-    from learning_migration import remaining
-    cases = remaining(conn, merge([*groups, fresh]))
+    cases = merge([*groups, fresh])
     ranges = [{'from': g['from_sha'], 'to': g['to_sha']} for g in carried] + [{'from': base, 'to': to}]
     # Every still-open lost-range or incomplete-carry gap is shown, not only ones found this run.
     shown = {(g['kind'], g['ref']) for g in gaps}
@@ -215,11 +214,8 @@ def prepare(conn, now, mode, *, cfg, name=NAME):
         return {'status': 'off'}
     if mode not in ('observe', 'on'):
         raise ValueError('guidance_mode_invalid')
-    from learning_migration import last, producer
-    if producer(conn):
-        raise ValueError('learning_use_learning_settings')
     p = plan(conn, cfg, now, name)
-    p['epoch'] = (last(conn) or {}).get('ticket')
+    p['epoch'] = None
     if p['status'] != 'ok':
         return p
     retry = many(conn, "SELECT batch_id,attempt,parts FROM v2_guidance_batch WHERE name=? AND state='failed' ORDER BY seq", (name,))
@@ -244,8 +240,6 @@ def apply(conn, now, prepared, target, *, name=NAME):
     The caller owns BEGIN and COMMIT. A moved read cursor returns {'status': 'raced'} before any write.
     """
     p, retry, path = prepared['plan'], prepared['retry'], prepared['path']
-    from learning_migration import fence
-    fence(conn, p.get('epoch'))
     if cursor(conn)['read_sha'] != p['read_was']:
         return {'status': 'raced'}
     stamped = stamp(now)
@@ -322,7 +316,7 @@ def load_packet(conn, batch_id):
 
 
 def record_review(conn, batch_id, *, status, now, covered_parts=(), cost=None, findings=0, context_gaps=0, name=NAME,
-                  epoch=None, _reconcile=False):
+                  _reconcile=False):
     """Record what the reviewer actually covered. Uncovered parts stay pending as deferred gaps."""
     if status not in ('reviewed', 'failed'):
         raise ValueError('guidance_review_status_invalid')
@@ -330,9 +324,6 @@ def record_review(conn, batch_id, *, status, now, covered_parts=(), cost=None, f
     if not _reconcile:
         conn.execute('BEGIN IMMEDIATE')
     try:
-        if not _reconcile:
-            from learning_migration import fence
-            fence(conn, epoch)
         # Read under the lock: a review that landed first is seen, never overwritten from a stale read.
         batch = one(conn, 'SELECT * FROM v2_guidance_batch WHERE batch_id=?', (batch_id,))
         if batch is None:

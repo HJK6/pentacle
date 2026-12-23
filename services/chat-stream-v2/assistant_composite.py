@@ -1283,8 +1283,7 @@ class AssistantComposite:
         import retro_proposals
         stream = self.config.stream_id
         def probe(conn):
-            from learning_loops import recorded_reply
-            return retro_proposals.report_for(conn, stream, reply_id) is not None or recorded_reply(conn, stream, reply_id)
+            return retro_proposals.report_for(conn, stream, reply_id) is not None
         try:
             return bool(await self.store.read_feature(probe))
         except Exception:  # noqa: BLE001 - retro tables not initialised or a reader error: nothing is admitted
