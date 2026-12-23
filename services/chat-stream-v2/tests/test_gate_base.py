@@ -347,33 +347,32 @@ _ADDRESSES = [
     "https://invented%40user:invented%3Apass@example.test/r",
     "https://invented-a@one.test/r,https://invented-b@two.test/r",
     "https://invented-a@one.test/rhttps://invented-b@two.test/r",
+    "invented-user\n@host.example.test:r.git",
+    "/private/invented-owner's-invented-path",
+    "/private/invented \\' invented-path",
 ]
 
 
 @pytest.mark.parametrize("quote", ["'", ""], ids=["quoted", "bare"])
 @pytest.mark.parametrize("address", _ADDRESSES)
-def test_git_failure_text_leaves_addresses_out(monkeypatch, address, quote):
-    message = _git_failure(monkeypatch, f"fatal: unable to access {quote}{address}{quote}: 403")
-    assert message.startswith("git fetch failed (exit 128): fatal: unable to access ")
-    assert "invented" not in message and "example" not in message
-    assert all(" " <= c <= "~" for c in message)
+def test_git_failure_text_never_repeats_git(monkeypatch, address, quote):
+    message = _git_failure(monkeypatch, f"fatal: unable to access {quote}{address}{quote}: Permission denied (publickey).")
+    assert message == "git fetch failed (exit 128): permission denied"
 
 
-@pytest.mark.parametrize("stderr, kept", [
+@pytest.mark.parametrize("stderr, reason", [
     ("fatal: unable to access 'https://invented-secret@example.test/r.git/': Could not resolve host: example.test\n",
-     "fatal: unable to access '<removed>': Could not resolve host: example.test"),
-    ("fatal: couldn't find remote ref main\n", "fatal: couldn't find remote ref main"),
+     ": could not resolve host"),
+    ("fatal: couldn't find remote ref main\n", ": couldn't find remote ref"),
+    ("fatal: unable to access 'https://example.test/r.git/': The requested URL returned error: 403\n",
+     ": the requested url returned error: 403"),
+    ("fatal: Could not read from\n    remote repository.\n", ": could not read from remote repository"),
+    ("fatal: unable to access 'https://example.test/r.git/': Failed to connect to example.test port 443 after 10 ms: "
+     "Couldn't connect to server\n", ": failed to connect; couldn't connect to server"),
+    ("fatal: unable to access 'https://example.test/r.git/': server certificate verification failed. "
+     "CAfile: none CRLfile: none\n", ": server certificate verification failed"),
+    ("fatal: something invented\n", ": a reason this check does not print"),
+    ("", ""),
 ])
-def test_real_git_messages_keep_their_reason(monkeypatch, stderr, kept):
-    assert _git_failure(monkeypatch, stderr) == "git fetch failed (exit 128): " + kept
-
-
-def test_git_failure_text_is_one_bounded_line_cleaned_before_the_cut(monkeypatch):
-    # A cut made first would leave the start of the token with no '@' left to find it by.
-    stderr = "first\r\n\x1b[31m" + "x" * 470 + " https://invented-secret-" + "s" * 200 + "@example.test/r\x00"
-    message = _git_failure(monkeypatch, stderr)
-    assert message.startswith("git fetch failed (exit 128): first [31m")
-    assert "invented" not in message
-    assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in message)
-    assert len(message) <= len("git fetch failed (exit 128): ") + 500
-    assert _git_failure(monkeypatch, "") == "git fetch failed (exit 128)"
+def test_real_git_messages_keep_their_reason(monkeypatch, stderr, reason):
+    assert _git_failure(monkeypatch, stderr) == "git fetch failed (exit 128)" + reason
