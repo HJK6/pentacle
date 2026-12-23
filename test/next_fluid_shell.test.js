@@ -586,6 +586,28 @@ test('U3: shell attention counts newly unread chats offstage and does not mark a
   assert.equal(s.$('.brand').classList.contains('assistant-unread'), false);
 });
 
+test('unread browser fixture puts Assistant aside from either a visible or covered pane', async t => {
+  const { putAssistantAside } = require('./e2e/lib/next_chat_tools_scenarios');
+  const s = openShell(t, 1440);
+  await flush();
+  const assistant = s.$('[data-pane=assistant]');
+  const context = shell => ({ session: {
+    async eval(expression) { return shell.window.eval(expression); },
+    async click(selector) { shell.$(selector).click(); },
+    async waitFor(expression, options) { assert.equal(shell.window.eval(expression), true, options.label); },
+  } });
+  s.choose('a');
+  assert.equal(assistant.hidden, false);
+  await putAssistantAside(context(s));
+  assert.equal(assistant.hidden, true);
+  const covered = openShell(t, 1440);
+  await flush();
+  covered.choose('a'); covered.choose('b');
+  assert.equal(covered.$('[data-pane=assistant]').hidden, true, 'two linked chat cards cover Assistant');
+  await putAssistantAside(context(covered));
+  assert.equal(covered.$('[data-pane=assistant]').hidden, true);
+});
+
 test('U4: effective model and effort appear on a chat card but not in the new form', async t => {
   const s = openShell(t);
   const [, a, b] = s.rows;

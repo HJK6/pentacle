@@ -345,6 +345,18 @@ const snapshotThenOmission = kind => isolated(async ctx => {
 const headerSnapshot = snapshotThenOmission('full');
 const headerBareSnapshot = snapshotThenOmission('bare');
 
+async function putAssistantAside(ctx) {
+  const hidden = `${query('[data-pane=assistant]')}.hidden`;
+  // Two linked chat cards already cover Assistant. Start with it visible so
+  // the brand click always exercises putting it aside, not opening it.
+  if (await ctx.session.eval(hidden)) {
+    await ctx.session.click('.brand');
+    await wait(ctx, `!${hidden}`, 'Assistant visible before aside');
+  }
+  await ctx.session.click('.brand');
+  await wait(ctx, hidden, 'Assistant aside');
+}
+
 const unread = isolated(async ctx => {
   await select(ctx, A);
   await command(ctx, { settings:{ rows:{[B]: {last_kind:'ASSIST',last_text:'New offstage answer'} } } });
@@ -359,8 +371,7 @@ const unread = isolated(async ctx => {
   await ctx.session.click(title('chat2'));
   await wait(ctx, `!!${query(row(B))} && !${query(action(B,'.next-chat-dot'))}`, 'opening the linked chat clears its unread dot');
   await ctx.session.click(title('chat2'));
-  await ctx.session.click('.brand');
-  await wait(ctx, `${query('[data-pane=assistant]')}.hidden`, 'Assistant aside');
+  await putAssistantAside(ctx);
   await command(ctx, { settings:{ rows:{[B]: {last_kind:'ASSIST',last_text:'New offstage answer'}, [ASSISTANT]: {last_kind:'ASSIST',last_text:'Assistant aside update'} } } });
   await wait(ctx, `${query('.brand')}.classList.contains('assistant-unread')`, 'assistant mark gets unread dot');
   await ctx.session.click('.brand');
@@ -575,4 +586,4 @@ const phone = isolated(async ctx => {
   await wait(ctx, shown('[data-pane=chat] .slot-chat-send-status .stream'), 'phone send status visible');
 }, { width: 440 });
 
-module.exports = { switching, head, renaming, deleting, headerTools, headerCover, headerSnapshot, headerBareSnapshot, unread, work, sendStatus, sendDelivery, phone };
+module.exports = { switching, head, renaming, deleting, headerTools, headerCover, headerSnapshot, headerBareSnapshot, unread, work, sendStatus, sendDelivery, phone, putAssistantAside };
