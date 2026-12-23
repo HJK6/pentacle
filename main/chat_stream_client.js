@@ -35,15 +35,22 @@ const RESTART_RECOVERY_MS = 5000;
 // client, so a 500-event read is 63 pages. Every tab's read passes through
 // here, including tabs still running older script that ask with no limit.
 const HISTORY_REQUEST_MAX_EVENTS = 64;
+const HISTORY_READ_TIMEOUT_MS = 120000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const { nullLimits, validatedLimits, limitsHealthFromFrame } = require('./limits_contract');
 
 // Origin facts are private to an exact authorized history RPC. Ordinary
 // frames and the shared host cache keep the underlying chat event only.
-function stripSharedThreadFacts(event) {
+// The daemon keeps these copies of an event's source for its own proofs. No renderer reads
+// them, and they are most of a tool result's size.
+const UNREAD_RAW_COPIES = ['source_record', 'legacy_input_events', 'tool_content'];
+
+function rendererEvent(event) {
   const raw = event?.raw;
-  if (!raw || (!Object.hasOwn(raw, 'thread_origin') && !(raw.assistant_composite === true && Object.hasOwn(raw, 'thread')))) return event;
+  if (!raw || (!Object.hasOwn(raw, 'thread_origin') && !(raw.assistant_composite === true && Object.hasOwn(raw, 'thread'))
+    && !UNREAD_RAW_COPIES.some(key => Object.hasOwn(raw, key)))) return event;
   const safe = { ...raw };
+  for (const key of UNREAD_RAW_COPIES) delete safe[key];
   delete safe.thread_origin;
   if (safe.assistant_composite === true) delete safe.thread;
   return { ...event, raw: safe };
@@ -548,8 +555,15 @@ try {
   }
 
   _handleCommandResponse(msg) {
-    if (msg?.type === 'request_stream_events.chunk' && typeof msg.request_id === 'string') {
-      if (!this._pending.has(msg.request_id) || this._pending.get(msg.request_id).expired) return true;
+    if (String(msg?.type || '').startsWith('request_stream_events.')) {
+      // A history answer belongs to the one read that asked for it. One with a
+      // spent, unknown or missing id, or for another chat, goes nowhere.
+      const read = this._pending.get(msg.request_id);
+      if (read?.prefix !== 'request_stream_events' || (msg.stream_id != null && msg.stream_id !== read.stream_id)
+        || !/\.(chunk|ok|error)$/.test(msg.type)) return true;
+    }
+    if (msg?.type === 'request_stream_events.chunk') {
+      if (this._pending.get(msg.request_id).expired) return true;
       const chunks = this._streamEventChunks.get(msg.request_id) || [];
       if (Array.isArray(msg.events)) chunks.push(...msg.events);
       this._streamEventChunks.set(msg.request_id, chunks);
@@ -655,7 +669,7 @@ try {
       const settleResolve = value => { clear(); release(); retryDiagnostic('resolved'); resolve(value); };
       const settleReject = error => { clear(); release(); retryDiagnostic('rejected'); reject(error); };
       const pending = {
-        prefix, resolve: settleResolve, reject: settleReject, expired: false,
+        prefix, resolve: settleResolve, reject: settleReject, expired: false, stream_id: payload.stream_id,
         rawResponse: options?.rawResponse === true,
       };
       const timeout = () => {
@@ -1066,7 +1080,8 @@ try {
     payload.limit = effectiveLimit;
     if (Number.isFinite(beforeDaemonSeq)) payload.before_daemon_seq = Number(beforeDaemonSeq);
     if (Number.isFinite(chunkLimit)) payload.chunk_limit = Number(chunkLimit);
-    return this.sendCommand(payload, 'request_stream_events', { rawResponse: true });
+    // A read whose answer never ends must fail, so the renderer's bounded retry can ask again.
+    return this.sendCommand(payload, 'request_stream_events', { rawResponse: true, timeoutMs: HISTORY_READ_TIMEOUT_MS });
   }
 
   _primaryHistoryStream() {
@@ -1075,7 +1090,8 @@ try {
     return composites.length === 1 ? composites[0].stream_id : null;
   }
 
-  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins } = {}) {
+  // `deliver` receives the page for the renderer that asked; without it every renderer gets the page.
+  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins } = {}, deliver = undefined) {
     const stream_id = String(streamId || '');
     const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
     const origins = includeThreadOrigins === true && !generation && this._primaryHistoryStream() === stream_id;
@@ -1087,7 +1103,7 @@ try {
       const received = Array.isArray(reply?.events) ? reply.events : [];
       // Origins are an opt-in read-time association. Only the requesting
       // renderer receives them; never keep or broadcast them with ordinary history.
-      const events = received.map(stripSharedThreadFacts);
+      const events = received.map(rendererEvent);
       const complete = reply?.complete === true && Array.isArray(reply.events);
       let originEvents;
       if (origins && complete && socketGeneration === this._socketGeneration && this._primaryHistoryStream() === stream_id
@@ -1104,7 +1120,7 @@ try {
         }));
       }
       const merged = this._mergeStreamEvents(events);
-      if (events.length > 0) this._forwardFrame({ type: 'stream_events', stream_id, events });
+      if (events.length > 0) this._forwardFrame({ type: 'stream_events', stream_id, events }, deliver);
       const exhausted = events.length < effectiveLimit;
       return { ok: true, stream_id, count: merged, received: events.length, complete, exhausted,
         nextBeforeDaemonSeq: events.length ? Math.min(...events.map(event => Number(event?.daemon_seq)).filter(Number.isFinite)) : null,
@@ -1612,19 +1628,19 @@ try {
   }
 
   _push(event) {
-    this._events.push(stripSharedThreadFacts(event));
+    this._events.push(rendererEvent(event));
     if (this._events.length > this._recentLimit) {
       this._events.splice(0, this._events.length - this._recentLimit);
     }
   }
 
-  _forwardFrame(msg) {
-    if (!this._emitFrame) return;
+  _forwardFrame(msg, emit = this._emitFrame) {
+    if (!emit) return;
     const frame = { ...msg, state_version: this._stateVersion };
-    if (frame.type === 'chat.event') frame.event = stripSharedThreadFacts(frame.event);
-    if (Array.isArray(frame.events)) frame.events = frame.events.map(stripSharedThreadFacts);
+    if (frame.type === 'chat.event') frame.event = rendererEvent(frame.event);
+    if (Array.isArray(frame.events)) frame.events = frame.events.map(rendererEvent);
     delete frame.originEvents;
-    this._emitFrame(frame);
+    emit(frame);
   }
 
   // User sends are a focused interaction. If a socket has silently missed its
@@ -1778,9 +1794,9 @@ try {
           events: Array.isArray(msg.events) ? msg.events.length : 0,
           sessions: Array.isArray(msg.sessions) ? msg.sessions.length : 0,
         });
-        this._events = Array.isArray(msg.events) ? msg.events.slice(-this._recentLimit).map(stripSharedThreadFacts) : [];
+        this._events = Array.isArray(msg.events) ? msg.events.slice(-this._recentLimit).map(rendererEvent) : [];
         this._drafts = Object.fromEntries(Object.entries(msg.drafts || {}).map(([streamId, event]) =>
-          [streamId, stripSharedThreadFacts(event)]));
+          [streamId, rendererEvent(event)]));
         this._sessions = Array.isArray(msg.sessions) ? msg.sessions : [];
         this._capabilities = msg.capabilities && typeof msg.capabilities === 'object' ? { ...msg.capabilities } : {};
         this._hostedDashboardPolicy = msg.hostedDashboardPolicy || null;
@@ -1836,7 +1852,7 @@ try {
       } else if (msg.type === 'chat.event' && msg.event) {
         this._forwardFrame(msg);
         if (msg.event.kind === 'DRAFT' && msg.event.stream_id) {
-          this._drafts[msg.event.stream_id] = stripSharedThreadFacts(msg.event);
+          this._drafts[msg.event.stream_id] = rendererEvent(msg.event);
         }
         this._push(msg.event);
       } else {

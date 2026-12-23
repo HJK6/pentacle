@@ -138,7 +138,14 @@ Each connection gets its own `event.sender` interface for handler routing. `main
 another's — no slot bookkeeping lives in the bridge. Closing a socket fires the
 adapter's `destroyed` hook, the same signal a closing window gives, so a reload
 cannot leak attachments; the tmux session itself is untouched. Daemon frames
-(`chat-stream:frame`) are broadcast to every connection.
+(`chat-stream:frame`) are broadcast to every connection, except a requested history
+page: it goes only to the connection that asked for it.
+
+### Slow links
+
+Socket messages from 1 KB up are compressed for browsers that offer it, with no state kept
+between messages. The page's scripts and styles are sent compressed with an `ETag`: the
+browser still asks on every load, and an unchanged file is answered with 304.
 
 ### Reconnect after a host restart
 
@@ -236,7 +243,7 @@ on the tailnet (or an equivalent private transport) as the encryption boundary,
 or on a TLS-terminating proxy in front of a loopback bind (below). Auth gates *who* connects; it does not partition
 *what* a connected operator can do — every authenticated connection is equally
 the operator, and daemon `chat-stream:frame` traffic is broadcast to all of
-them by design. Terminal slots and their pty output are still isolated per
+them by design (a history page goes to the one that asked). Terminal slots and their pty output are still isolated per
 connection (§ Push routing), so two connections never see each other's
 terminals.
 

@@ -288,7 +288,9 @@ function createCcHandlers({
       }));
     target.handle('chat-stream:send-receipt', (_event, streamId, requestId, originalRequest) =>
       command(() => chatStreamClient.getSendReceipt({ streamId, requestId, originalRequest })));
-    target.handle('chat-stream:request-stream-events', (_event, args) => command(() => chatStreamClient.requestStreamEvents(args)));
+    // A history page can be large: it goes to the renderer that asked, not to every open one.
+    target.handle('chat-stream:request-stream-events', (event, args) => command(() => chatStreamClient.requestStreamEvents(
+      args, event?.sender ? frame => { if (!event.sender.isDestroyed?.()) event.sender.send('chat-stream:frame', frame); } : undefined)));
     target.handle('chat-stream:work-lanes-show', (event, laneId, options = {}) => {
       const page = options || {};
       const sender = event?.sender;
