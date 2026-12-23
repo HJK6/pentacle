@@ -206,3 +206,124 @@ def test_unnamed_replay_keeps_its_surface_after_a_named_surface_appears():
             store.stop()
 
     asyncio.run(run())
+
+
+# --- Named target on a review that carries several specs ------------------- #
+
+from store_qa import QaError  # noqa: E402
+
+MULTI = ['spec_fixture__alpha', 'spec_fixture__beta', 'spec_fixture__gamma']
+ALIASES = {'spec_fixture__beta_renamed': 'spec_fixture__beta'}
+
+
+async def multi_spec_store(assigned='spec_fixture__elsewhere'):
+    known = {*MULTI, 'spec_fixture__elsewhere', 'spec_fixture__outside'}
+    store = Store(':memory:')
+    store.set_spec_identity_resolver(lambda value: ALIASES.get(value, value if value in known else None))
+    store.start()
+    owner = await store.open_session('fixture', 'coordinator', role='lead', spec_id=assigned,
+                                     spec_ids=[assigned], assigned_spec_id=assigned)
+    return store, owner
+
+
+def multi_admission(owner, named, **overrides):
+    return {'scope': {'spec_id': named, 'surface': 'implementation', 'cycle': 1},
+            'actor': 'fixture:coordinator', 'actor_generation': owner['session_generation'],
+            'reviewer': 'fixture:review', 'generation': 'review-generation', 'msg_id': 0,
+            'payload_hash': 'a' * 64, 'target_specs': list(MULTI), **overrides}
+
+
+@pytest.mark.parametrize('assigned', ['spec_fixture__elsewhere', 'spec_fixture__alpha'])
+@pytest.mark.parametrize('named', ['spec_fixture__beta', 'spec_fixture__beta_renamed'])
+def test_named_target_in_the_review_set_is_used_before_the_assignment(assigned, named):
+    async def go():
+        store, owner = await multi_spec_store(assigned)
+        try:
+            result = await store.qa_admit(**multi_admission(owner, named))
+            assert result['spec_id'] == 'spec_fixture__beta' and result['surface'] == 'implementation'
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize('named', ['spec_fixture__outside', 'unresolved-alias'])
+def test_named_target_outside_the_review_set_is_refused(named):
+    async def go():
+        store, owner = await multi_spec_store('spec_fixture__alpha')
+        try:
+            with pytest.raises(QaError) as refused:
+                await store.qa_admit(**multi_admission(owner, named))
+            assert refused.value.code == 'qa_spec_mismatch'
+            assert await store.submit(lambda conn: conn.execute(
+                'SELECT count(*) FROM v2_qa_commissions').fetchone()[0]) == 0
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_exact_replay_keeps_its_spec_after_tags_and_assignment_change():
+    async def go():
+        store, owner = await multi_spec_store()
+        try:
+            first = await store.qa_admit(**multi_admission(owner, 'spec_fixture__beta'))
+            assert first['spec_id'] == 'spec_fixture__beta'
+            await store.update_session('fixture', 'coordinator', assigned_spec_id='spec_fixture__alpha')
+            replay = await store.qa_admit(**multi_admission(
+                owner, 'spec_fixture__beta', target_specs=['spec_fixture__alpha', 'spec_fixture__gamma']))
+            assert (replay['spec_id'], replay['surface']) == (first['spec_id'], first['surface'])
+            other = await store.open_session('fixture', 'other', role='lead', spec_id='spec_fixture__beta',
+                                             spec_ids=['spec_fixture__beta'])
+            for named, changed in (('spec_fixture__beta', {'payload_hash': 'b' * 64}),
+                                   ('spec_fixture__beta', {'actor': 'fixture:other',
+                                                           'actor_generation': other['session_generation']}),
+                                   ('spec_fixture__alpha', {})):
+                with pytest.raises(QaError) as conflict:
+                    await store.qa_admit(**multi_admission(owner, named, **changed))
+                assert conflict.value.code == 'qa_commission_conflict'
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize('targets', [MULTI, ['spec_fixture__beta']], ids=['several', 'single'])
+def test_unknown_named_alias_is_refused_on_a_first_request(targets):
+    async def go():
+        store, owner = await multi_spec_store()
+        try:
+            with pytest.raises(QaError) as refused:
+                await store.qa_admit(**multi_admission(owner, 'spec_fixture__unknown_alias', target_specs=targets))
+            assert refused.value.code == 'qa_spec_mismatch'
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_replay_with_an_unknown_alias_is_refused_not_admitted_as_the_stored_item():
+    """Same reviewer, message, body and actor, but the named target changed to
+    a name that does not resolve: not an exact replay."""
+    async def go():
+        store, owner = await multi_spec_store()
+        try:
+            first = await store.qa_admit(**multi_admission(owner, 'spec_fixture__beta'))
+            assert first['spec_id'] == 'spec_fixture__beta'
+            with pytest.raises(QaError) as refused:
+                await store.qa_admit(**multi_admission(owner, 'spec_fixture__unknown_alias'))
+            assert refused.value.code == 'qa_spec_mismatch'
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize('named', [123, ['spec_fixture__beta'], '!!!'], ids=['number', 'list', 'junk'])
+def test_malformed_named_target_on_several_specs_never_falls_back(named):
+    async def go():
+        store, owner = await multi_spec_store('spec_fixture__alpha')
+        try:
+            with pytest.raises(QaError) as refused:
+                await store.qa_admit(**multi_admission(owner, named))
+            assert refused.value.code == 'qa_spec_mismatch'
+            assert await store.submit(lambda conn: conn.execute(
+                'SELECT count(*) FROM v2_qa_commissions').fetchone()[0]) == 0
+        finally:
+            store.stop()
+    asyncio.run(go())
