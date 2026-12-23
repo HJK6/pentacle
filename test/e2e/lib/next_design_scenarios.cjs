@@ -814,6 +814,8 @@ async function designLinkJourney(ctx) {
   await click(ctx, linkSelector(missingScreen));
   await atPath(ctx, missingScreen);
   await wait(ctx, 'document.querySelector(".design-home").textContent.includes("requested board or screen is unavailable")', 'missing saved screen');
+  // The unavailable text draws before the catalog arrives; the current-board button needs the catalog.
+  await wait(ctx, '!!document.querySelector(".design-current-board")', 'current board button');
   await check(ctx, 'current fallback names the board', 'document.querySelector(".design-current-board").textContent === "Open current board: Delivery board"');
   await click(ctx, '.design-current-board');
   await atPath(ctx, design + route);
@@ -839,6 +841,7 @@ async function designLinkJourney(ctx) {
   await click(ctx, phonePreview);
   await atPath(ctx, pinnedPhone);
   await wait(ctx, 'document.querySelector(".design-home").textContent.includes("revision is no longer available")', 'missing saved phone revision');
+  await wait(ctx, '!!document.querySelector(".design-current-board")', 'current board button on the phone revision');
   await check(ctx, 'the unavailable phone revision names its current board', 'document.querySelector(".design-current-board").textContent === "Open current board: Phone orders"');
   await click(ctx, '.design-current-board');
   await boardReady(ctx);
