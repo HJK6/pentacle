@@ -2996,7 +2996,7 @@ function streamContentFingerprint(events: PentacleEvent[], streamId: string): st
     count += 1;
     lastSeq = Number(item.correlatedDaemonSeq ?? item.daemon_seq);
     lastTextLen = typeof item.text === 'string' ? item.text.length : 0;
-    receiptFingerprint += `${item.receiptDirectMatch ? 1 : 0}:${String(item.raw?.receipt_state ?? '')}:${String(item.raw?.receipt_delivery ?? '')}|`;
+    receiptFingerprint += `${item.receiptDirectMatch ? 1 : 0}:${String(item.raw?.receipt_state ?? '')}:${String(item.raw?.receipt_delivery ?? '')}:${item.summary?.revision ?? ''}|`;
   }
   return `${count}|${lastSeq ?? ''}|${lastTextLen}|${receiptFingerprint}`;
 }

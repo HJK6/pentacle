@@ -1,6 +1,7 @@
 'use strict';
 
 const { compareTranscriptTimes } = require('../../pentacle-chat-core/src/services/transcriptTime.ts');
+const { resolveMessageSummary } = require('../../pentacle-chat-core/src/services/messageSummary.ts');
 
 // Project registry facts in the Chat face only. Keep the ledger identities and
 // raw source rows for paging and audit, including rows with no visible bubble.
@@ -96,8 +97,9 @@ function sharedView(host) {
   return renderer;
 }
 
-function ledgerDetail(entries) {
+function ledgerDetail(entries, summaries) {
   return { transcriptItems: entries.map(entry => ({
+    summary: entry.kind === 'input' ? resolveMessageSummary(summaries, entry.subjectStream, [entry.subjectId], entry.summary) : undefined,
     id: threadChatEntryKey(entry),
     timestamp: entry.happenedAt, timestampLabel: '',
     attachments: entry.attachments, voice: entry.voice, dashboardLink: entry.dashboardLink,
@@ -171,9 +173,18 @@ const chatMounts = new WeakMap();
 function mountChat(host, conversation = {}) {
   if (chatMounts.has(host)) throw new Error('Chat is already mounted in this pane');
   let current = conversation, pending = null, paintedHistory = [], paintedSummary = null, pendingPosition = null, restoredPosition = false;
+  let paintedThread = null, unwatch = null, paintedSummaries;
   let scroll = null, destroyed = false, questionHost = null, questionUnmount = null, questionContext = null, questionController = null, questionKey = null;
   const doc = host.ownerDocument, scroller = host.parentElement;
   const view = () => sharedView(host);
+  const messageSummaries = () => doc.defaultView?.PentacleChatStore?.getState?.().messageSummaries;
+  // A pushed message summary redraws a saved thread without waiting for its next read.
+  function watchSummaries() {
+    unwatch ??= doc.defaultView?.PentacleChatStore?.subscribe?.(() => {
+      // A read still waiting to draw is newer than what is painted.
+      if (paintedThread && messageSummaries() !== paintedSummaries) paintLedger(pending || { ...paintedThread, summary: paintedSummary }, true);
+    });
+  }
   function markup({ source, extras = {} } = current) {
     return (source.note || '') + (view().renderTranscriptTimelineHtml(source.detail, undefined, {
       showDashboardLinks: true, pictureCards: true, ...extras.renderOptions,
@@ -204,7 +215,8 @@ function mountChat(host, conversation = {}) {
     const anchorKey = anchor?.getAttribute('data-transcript-key'), anchorTop = anchor?.getBoundingClientRect().top;
     const anchorIndex = anchorKey ? oldKeys.findIndex(key => JSON.stringify(['', key]) === anchorKey) : -1;
     const anchorEntry = anchorIndex >= 0 ? history[newIds.indexOf(oldIds[anchorIndex])] : null;
-    const detail = ledgerDetail(history);
+    paintedThread = thread; paintedSummaries = messageSummaries(); watchSummaries();
+    const detail = ledgerDetail(history, paintedSummaries);
     replace(markup({ source: { detail, note: ledgerNote(thread) }, extras: { renderOptions: { allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: true } } }));
     decorateSendLines(host);
     paintedHistory = history;
@@ -278,7 +290,7 @@ function mountChat(host, conversation = {}) {
     markup(next) { current = next; return markup(); },
     replace,
     clear(message = '') {
-      pending = null; paintedHistory = []; paintedSummary = null; clearQuestions();
+      pending = null; paintedHistory = []; paintedSummary = null; paintedThread = null; clearQuestions();
       host.textContent = message;
     },
     setScroll(control) { scroll = control; },
@@ -299,7 +311,8 @@ function mountChat(host, conversation = {}) {
     setQuestions, clearQuestions, findQuestion, openQuestion,
     destroy() {
       if (destroyed) return;
-      destroyed = true; pending = null; paintedHistory = []; paintedSummary = null; clearQuestions();
+      destroyed = true; pending = null; paintedHistory = []; paintedSummary = null; paintedThread = null; clearQuestions();
+      unwatch?.();
       doc.removeEventListener('selectionchange', resume); host.removeEventListener('click', click);
       scroll?.dispose(); chatMounts.delete(host);
     },
@@ -321,7 +334,8 @@ function renderLedgerDelivery(host, history, sends, latestAccepted) {
 }
 function renderLedgerHistory(host, entries, { exactSource = false } = {}) {
   const chat = chatFor(host);
-  chat.replace(chat.markup({ source: { detail: ledgerDetail(exactSource ? entries : entries.filter(meaningfulChatEntry)) },
+  const summaries = host.ownerDocument.defaultView?.PentacleChatStore?.getState?.().messageSummaries;
+  chat.replace(chat.markup({ source: { detail: ledgerDetail(exactSource ? entries : entries.filter(meaningfulChatEntry), summaries) },
     extras: { renderOptions: { allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: true } } }));
   decorateSendLines(host);
 }
@@ -689,7 +703,7 @@ function createChatWindow({ source, actions, extras, env }) {
     observer?.observe(transcript);
     observer?.observe(scroller);
     transcript.addEventListener('click', event => {
-      if (event.target.closest('summary')) pane.touched = Date.now();
+      if (event.target.closest('summary, [data-summary-flip]')) pane.touched = Date.now();
     });
     return {
       atLatest: () => scroller.clientHeight ? atLatest(scroller) : pane.pinned,

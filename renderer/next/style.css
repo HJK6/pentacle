@@ -595,6 +595,15 @@ body :where(*:not(.terminal,.terminal *))::-webkit-scrollbar-thumb:active{
 .thread-inner>*,.slot-chat-v3-turn>*{min-width:0;max-width:100%}
 .slot-chat-v3-turn{display:flex;flex-direction:column;gap:16px}
 .slot-chat-user-bubble{white-space:pre-wrap}
+/* A summarized message: the bubble holds the text, the icon and the word sit outside it. */
+.slot-chat-row.is-user.is-summarized{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:6px;row-gap:5px;align-items:end;max-width:calc(78% + 34px);padding:0;border-radius:0;background:none}
+.slot-chat-summary-bubble{grid-column:2;grid-row:1;justify-self:end;min-width:0;padding:9px 16px;border-radius:20px 20px 6px 20px;background:var(--raised)}
+/* A message taller than the screen keeps its icon in view at the lower edge. */
+.slot-chat-summary-flip{grid-column:1;grid-row:1;position:sticky;bottom:6px;width:28px;height:28px;padding:0;display:grid;place-items:center;border-radius:8px;color:var(--dim)}
+.slot-chat-summary-flip:hover{background:var(--hover);color:var(--text)}
+.slot-chat-summary-flip[aria-pressed="true"]{color:var(--accent)}
+.slot-chat-summary-points{margin:0;padding-left:18px}.slot-chat-summary-points li{margin:0 0 5px}.slot-chat-summary-points li:last-child{margin-bottom:0}
+.slot-chat-summary-tag{grid-column:2;grid-row:2;justify-self:end;font:11px var(--mono);color:var(--dim)}
 .slot-chat-assistant-card{line-height:1.6}
 .slot-chat-assistant-card>:not(:first-child){margin-top:10px}
 .slot-chat-assistant-card strong{font-weight:650}

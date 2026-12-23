@@ -28,6 +28,7 @@ import {
   selectChatList,
   selectSessionDetail,
   selectPentacleDerivedEventIndex,
+  applyPentacleMessageSummary,
   optimisticMatchesServerUser,
   OPTIMISTIC_RECONCILE_WINDOW_MS,
   logTelemetry,
@@ -1874,6 +1875,12 @@ export class ChatStoreController {
         this.armStaleTurnSettle(wsStreamId);
       }
       this.setState(applyPentacleWorkingState(this.state, frame as unknown as WorkingStateData));
+      return this.state;
+    }
+
+    if (type === 'message.summary') {
+      const next = applyPentacleMessageSummary(this.state, frame);
+      if (next !== this.state) this.setState(next);
       return this.state;
     }
 

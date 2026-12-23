@@ -158,6 +158,13 @@ like the rest in a narrower frame. A table with more columns than fit scrolls
 inside its own frame. On a phone, agent, daemon and report rows hide their time.
 **Loading messages…** or **Retry** alone in a chat sits mid-pane.
 
+A message with a saved agent summary shows only the summary in its bubble, one
+point a line, with **Summarized** under it. The expand control beside the bubble
+shows the exact sent text in place and holds the top of the bubble where it was.
+The choice is per bubble and is not saved. Copy takes the sent text. A
+`message.summary` frame updates an open chat or thread without a history read;
+when a read and a frame disagree, the higher `revision` wins.
+
 Terminal output reaches both cards through one listener in
 `renderer/next/entry.js`, because the web bridge keeps a single listener per
 event.

@@ -3,6 +3,7 @@ import type {
   AssistantInputActivity,
   ChatAttachment,
   PentacleEvent,
+  PentacleMessageSummary,
   PentacleHostStatus,
   PentacleMachineStats,
   PentacleSendState,
@@ -14,6 +15,7 @@ import type {
 } from '../types/pentacle';
 import { getHostOrder, getHostTheme } from './hostConfig';
 import { compareTranscriptTimes } from './transcriptTime';
+import { resolveMessageSummary } from './messageSummary';
 import { logTelemetry } from '../utils/telemetry';
 import { TELEMETRY_EVENTS } from '../utils/telemetryEvents';
 import { normalizePentacleHost } from './pentacleHosts';
@@ -188,6 +190,8 @@ export type PentacleTranscriptItem = {
   voiceAnswersStatus?: { state: 'bound' | 'dropped'; reason?: string; staleKeys: string[] };
   voiceAnswersItemCount?: number;
   voiceAnswersInvalid?: boolean;
+  /** Present on an operator row only while the agent's summary of it is saved. */
+  summary?: PentacleMessageSummary;
 };
 
 /** A summary-only row that is safe to paint before transcript derivation. */
@@ -824,7 +828,9 @@ function sameTranscriptItem(a: PentacleTranscriptItem, b: PentacleTranscriptItem
     a.voiceAnswersInvalid === b.voiceAnswersInvalid &&
     a.voiceAnswersStatus?.state === b.voiceAnswersStatus?.state &&
     a.voiceAnswersStatus?.reason === b.voiceAnswersStatus?.reason &&
-    JSON.stringify(a.voiceAnswersStatus?.staleKeys) === JSON.stringify(b.voiceAnswersStatus?.staleKeys)
+    JSON.stringify(a.voiceAnswersStatus?.staleKeys) === JSON.stringify(b.voiceAnswersStatus?.staleKeys) &&
+    a.summary?.revision === b.summary?.revision &&
+    a.summary?.text === b.summary?.text
   );
 }
 
@@ -1676,6 +1682,7 @@ function sessionDetailInputSignature(
     .join('|');
   return JSON.stringify({
     contentVersion: currentContentVersion,
+    summaries: Object.entries(state.messageSummaries?.[streamId] ?? {}).map(([id, summary]) => [id, summary.revision]),
     session: {
       stream_id: session.stream_id,
       host: session.host,
@@ -1911,6 +1918,9 @@ function buildSessionTranscriptRows(
       }
       const answerItems = event.meta?.voice_answers?.items;
       if (Array.isArray(answerItems) && answerItems.length > 0) nextItem.voiceAnswersItemCount = answerItems.length;
+      // The assistant composite names a message by its message ID, an ordinary chat by its request ID.
+      const summary = resolveMessageSummary(state.messageSummaries, streamId, [event.message_id, request], event.summary);
+      if (summary) nextItem.summary = summary;
     }
     if (send?.queued_at !== undefined || event.queued_at !== undefined) {
       nextItem.queuedWhileWorking = true;

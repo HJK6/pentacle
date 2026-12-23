@@ -11,6 +11,8 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+- Show the answering agent's summary on a long or spoken message once one is saved, with the exact sent text one click away. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
+
 - Retire classic web and its popout windows. Open Pentacle at `/`. Catalog boards that require additional host actions are unavailable on web. Their adapters and data are preserved. See [Web](docs/WEB_NEXT.md).
 
 - Open a design review in Design as its own screens: a Design address may carry `?set=` with up to twelve screens, the Questions card opens its review that way, and the review is approved or sent back from a bar under its screens. Design's Home starts with the reviews that are waiting, and on a phone a board of more than 24 screens in sections opens as its list of sections. See [Design in the new web](docs/WEB_NEXT.md).
