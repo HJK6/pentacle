@@ -35,6 +35,7 @@ const RESTART_RECOVERY_MS = 5000;
 // client, so a 500-event read is 63 pages. Every tab's read passes through
 // here, including tabs still running older script that ask with no limit.
 const HISTORY_REQUEST_MAX_EVENTS = 64;
+const HISTORY_READ_TIMEOUT_MS = 120000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const { nullLimits, validatedLimits, limitsHealthFromFrame } = require('./limits_contract');
 
@@ -554,8 +555,15 @@ try {
   }
 
   _handleCommandResponse(msg) {
-    if (msg?.type === 'request_stream_events.chunk' && typeof msg.request_id === 'string') {
-      if (!this._pending.has(msg.request_id) || this._pending.get(msg.request_id).expired) return true;
+    if (String(msg?.type || '').startsWith('request_stream_events.')) {
+      // A history answer belongs to the one read that asked for it. One with a
+      // spent, unknown or missing id, or for another chat, goes nowhere.
+      const read = this._pending.get(msg.request_id);
+      if (read?.prefix !== 'request_stream_events' || (msg.stream_id != null && msg.stream_id !== read.stream_id)
+        || !/\.(chunk|ok|error)$/.test(msg.type)) return true;
+    }
+    if (msg?.type === 'request_stream_events.chunk') {
+      if (this._pending.get(msg.request_id).expired) return true;
       const chunks = this._streamEventChunks.get(msg.request_id) || [];
       if (Array.isArray(msg.events)) chunks.push(...msg.events);
       this._streamEventChunks.set(msg.request_id, chunks);
@@ -661,7 +669,7 @@ try {
       const settleResolve = value => { clear(); release(); retryDiagnostic('resolved'); resolve(value); };
       const settleReject = error => { clear(); release(); retryDiagnostic('rejected'); reject(error); };
       const pending = {
-        prefix, resolve: settleResolve, reject: settleReject, expired: false,
+        prefix, resolve: settleResolve, reject: settleReject, expired: false, stream_id: payload.stream_id,
         rawResponse: options?.rawResponse === true,
       };
       const timeout = () => {
@@ -1072,7 +1080,8 @@ try {
     payload.limit = effectiveLimit;
     if (Number.isFinite(beforeDaemonSeq)) payload.before_daemon_seq = Number(beforeDaemonSeq);
     if (Number.isFinite(chunkLimit)) payload.chunk_limit = Number(chunkLimit);
-    return this.sendCommand(payload, 'request_stream_events', { rawResponse: true });
+    // A read whose answer never ends must fail, so the renderer's bounded retry can ask again.
+    return this.sendCommand(payload, 'request_stream_events', { rawResponse: true, timeoutMs: HISTORY_READ_TIMEOUT_MS });
   }
 
   _primaryHistoryStream() {

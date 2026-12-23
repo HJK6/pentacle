@@ -454,6 +454,72 @@ test('a history page goes to the caller that asked, without the copies no render
   assert.deepEqual(frames.map(frame => frame.event.raw), [kept], 'a live row is broadcast without them');
 });
 
+// Two tabs on the real handlers and the real bridge, one shared daemon connection.
+function openTwoTabs(t) {
+  const { createWsBridge } = require('../server/ws_bridge');
+  const { createCcHandlers, createCollector } = require('../main/cc_handlers');
+  const { client, ws } = openClient();
+  t.after(() => client.destroy());
+  sendFrame(ws, { type: 'snapshot', events: [] });
+  const collector = createCollector();
+  createCcHandlers({ CONFIG: { chatStream: {} }, chatStreamClient: client }).register(collector);
+  const bridge = createWsBridge({ table: collector.table, logger: { warn() {} } });
+  client._emitFrame = frame => bridge.broadcast('chat-stream:frame', frame);
+  const tab = () => { const frames = []; const socket = { frames, send: text => frames.push(JSON.parse(text)) };
+    bridge.addSocket(socket); return socket; };
+  const a = tab(), b = tab();
+  const read = (socket, id, streamId = 'stream-a') => {
+    void bridge.handleMessage(socket, JSON.stringify({ id, method: 'chat-stream:request-stream-events', args: [{ streamId }] }));
+    return ws.sent.at(-1).request_id;
+  };
+  const answer = (part, request_id, seq, stream_id = 'stream-a') => sendFrame(ws, { type: `request_stream_events.${part}`,
+    ...(request_id && { request_id }), stream_id, complete: true, events: [{ daemon_seq: seq, stream_id, kind: 'USER', text: `row ${seq}` }] });
+  return { a, b, read, answer };
+}
+const pushedRows = tab => tab.frames.flatMap(frame => frame.event ? frame.args[0].events.map(event => event.daemon_seq) : []);
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('a history answer reaches only the tab whose read is open, whatever its id says', async (t) => {
+  const { a, b, read, answer } = openTwoTabs(t);
+  const first = read(a, 1);
+  answer('ok', first, 1);
+  await settle();
+  assert.deepEqual([pushedRows(a), pushedRows(b)], [[1], []]);
+  const second = read(a, 2);
+  for (const part of ['ok', 'chunk', 'error', 'other']) {
+    answer(part, first, 2); // already used
+    answer(part, 'unknown', 3);
+    answer(part, undefined, 4);
+    answer(part, second, 5, 'stream-b'); // the open read, but another chat
+  }
+  answer('other', second, 6);
+  await settle();
+  assert.deepEqual([a.frames.length, b.frames.length], [2, 0], 'none of them reaches a tab or ends the open read');
+  answer('chunk', second, 7);
+  answer('ok', second, 8);
+  await settle();
+  assert.deepEqual([pushedRows(a), pushedRows(b)], [[1, 7, 8], []]);
+  assert.equal(a.frames.at(-1).result.received, 2);
+});
+
+test('a history read without an end fails after its limit and the tab can ask again', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { a, b, read, answer } = openTwoTabs(t);
+  const lost = read(a, 1);
+  answer('chunk', lost, 1);
+  t.mock.timers.tick(119000);
+  await settle();
+  assert.equal(a.frames.length, 0);
+  t.mock.timers.tick(1000);
+  await settle();
+  assert.deepEqual(a.frames.map(frame => [frame.id, frame.result]), [[1, { ok: false, error: 'timed_out' }]]);
+  answer('ok', read(a, 2), 2);
+  await settle();
+  answer('ok', lost, 1); // too late
+  await settle();
+  assert.deepEqual([pushedRows(a), pushedRows(b)], [[2], []]);
+});
+
 test('ChatStreamClient accepts an explicit complete valid-null limits update', (t) => {
   const { client, emitted, ws } = openClient();
   t.after(() => client.destroy());

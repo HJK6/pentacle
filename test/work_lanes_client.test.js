@@ -47,7 +47,7 @@ test('raw history read returns the wire generation and event without merging the
   assert.deepEqual(calls, [[{
     type: 'request_stream_events', stream_id: 'fixture-host:v2-lead0003', generation: 'gen-lead-0003',
     limit: 1, before_daemon_seq: 44,
-  }, 'request_stream_events', { rawResponse: true }]]);
+  }, 'request_stream_events', { rawResponse: true, timeoutMs: 120000 }]]);
 });
 
 test('work_lanes.inventory pushes and the snapshot work_lanes field reach the renderer unchanged', async (t) => {
