@@ -1520,8 +1520,9 @@ def record_member_receipts(conn, stream_id, event_id, closing, *, stamp=None, pu
         dispatches = [row["dispatch_id"] for row in closing]
         if saved:
             dispatches.append(canonical_payload["dispatch_id"])
+        guard = (f" AND {SAVED_PENDING} AND error_code IS NOT 'thread_work_security_refused'"
+                 if saved else " AND answered_by_event_id IS NULL")
         for dispatch in dispatches:
-            guard = f" AND {SAVED_PENDING} AND error_code IS NOT 'thread_work_security_refused'" if saved else ""
             changed = conn.execute(
                 "UPDATE v2_assistant_composite_routes SET answered_by_event_id=?,updated_at=? "
                 "WHERE stream_id=? AND dispatch_id=?" + guard, (event_id, stamp, stream_id, dispatch))

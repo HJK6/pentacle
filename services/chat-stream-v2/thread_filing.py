@@ -283,7 +283,7 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
             import thread_native
             rows = tags.receipt_rows(conn, identity, stream).fetchall()
             if thread_native.registration(conn, stream, rows):
-                original = thread_native.admission(conn, stream, rows)
+                original = thread_native.admission(conn, stream, rows, for_filing=True)
                 if not original:
                     return
                 direct = original["thread_id"]

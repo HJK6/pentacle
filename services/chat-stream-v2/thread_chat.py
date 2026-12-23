@@ -61,12 +61,15 @@ def _plus(conn, identity):
           AND l.lead_stream_id=c.stream_id AND l.lead_generation=c.generation""", (identity,)).fetchone()
 
 
-def _human_operator(actor):
-    return (isinstance(actor, str) and actor.startswith("operator:") and len(actor) > len("operator:")
-            and desk_stamp.principal_label(actor) == (None, True))
+def _human_operator(actor) -> bool | None:
+    """None means the desk map could not be read. Only True grants input."""
+    if not isinstance(actor, str) or not actor.startswith("operator:") or not actor.removeprefix("operator:"):
+        return False
+    label, available = desk_stamp.principal_label(actor)
+    return label is None if available else None
 
 
-def plus_operator(conn, identity, actor):
+def plus_operator(conn, identity, actor) -> bool | None:
     # The opener and sender may be different credentials of the same operator.
     # Authentication and receipt ownership stay bound to the sending device.
     return _human_operator(actor) and _plus(conn, identity) is not None

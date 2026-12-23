@@ -21,7 +21,12 @@ VISIBLE_SOURCE = """NOT EXISTS (
 
 
 def unanswered(conn, stream, actor):
-    """Physical threads with work awaiting a reply, before canonical folding."""
+    """Return candidate physical thread IDs before canonical folding.
+
+    Saved routes and unfiled Chat receipts span all streams. Callers must
+    intersect with their authorized thread sources or visible registry rows.
+    The stream and actor arguments filter tagged inputs below.
+    """
     from thread_record import OUTSTANDING
 
     # V2 ownership follows the work tag on merge undo. A failed V1 launch
@@ -39,8 +44,7 @@ def unanswered(conn, stream, actor):
     """)}
     from thread_native import unfiled
     result.update(unfiled(conn))
-    # Acknowledgement is not a final. Keep the original audience predicates
-    # on tagged assistant inputs and registered native Chat receipts.
+    # Acknowledged inputs still await a final. Apply the audience checks to live tags.
     result.update(row[0] for row in conn.execute(f"""
         SELECT DISTINCT t.target_id FROM v2_thread_tags t
         JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
