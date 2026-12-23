@@ -200,6 +200,55 @@ def _reason(conn, store, route, thread, acknowledged, now):
         return "lead_silent"
 
 
+def check_notice(owner, conn, tell_id, delivery):
+    """Recheck the original duty and its audience in the tell reservation."""
+    import thread_leads
+    import thread_tags as tags
+    from sessions import VerbError
+    from store_host_transfer import successor
+    from store_routing import _member_answered_conn, _member_finalized_conn
+
+    def stale():
+        raise VerbError("thread_reply_superseded", phase="not_started")
+
+    generation = delivery.get("notification_answer_generation") or delivery.get("proof_generation")
+    recipient = delivery["to_stream_id"], generation
+    notice = conn.execute("""SELECT * FROM v2_outbound_notices WHERE notice_id=? AND tell_id=?
+        AND lease_owner=? AND recipient_stream_id=? AND terminal_at IS NULL AND delivered_at IS NULL""",
+        (tell_id, tell_id, owner, recipient[0])).fetchone()
+    if not notice or not thread_leads.seat_active(conn, *recipient):
+        stale()
+    if notice["kind"] == "thread_delivery":
+        row = conn.execute("SELECT * FROM v2_thread_lead_deliveries WHERE notice_id=?", (tell_id,)).fetchone()
+        if (not row or "thread" not in tags.routing_kinds(conn)
+                or not thread_leads.lead_may_read(conn, *recipient, row["thread_id"])):
+            stale()
+        stream, key = row["stream_id"], row["message_id"]
+        if (not matches(tags.live_tags(conn, ("operator_message", stream, key)), row["thread_id"])
+                or row["duty"] == "lead" and (not held(conn, stream, key) or _member_finalized_conn(conn, stream, key))):
+            stale()
+        return
+    kind, _, dispatch = tell_id.partition(":")
+    route = conn.execute("""SELECT * FROM v2_assistant_composite_routes
+        WHERE dispatch_id=? AND routing_state='resolved'""", (dispatch,)).fetchone()
+    if (not route or kind != notice["kind"]
+            or successor(conn, route["route_target"], route["route_target_generation"]) != recipient):
+        stale()
+    stream, key = route["stream_id"], route["input_identity"]
+    if kind == RETURN_KIND:
+        if not returned(conn, stream, key) or _member_finalized_conn(conn, stream, key):
+            stale()
+    elif (kind != "dispatch_no_reply" or held(conn, stream, key) or returned(conn, stream, key)
+          or _member_answered_conn(conn, stream, key)):
+        stale()
+    # A transfer readdresses the notice and restarts delivery of the original
+    # dispatch at intent. Keep its first attempt until that input lands.
+    if route["delivery_state"] in ("intent", "committed_pending", "uncertain"):
+        raise VerbError("thread_reply_waiting", phase="not_started")
+    if route["delivery_state"] != "landed":
+        stale()
+
+
 def _notify(conn, route, thread, reason, acknowledged):
     from outbound_notices import ensure_notice_marker
     from store_host_transfer import successor
@@ -212,7 +261,7 @@ def _notify(conn, route, thread, reason, acknowledged):
     notice = RETURN_KIND + ":" + dispatch
     lines = [f"Thread {thread['thread_id']}",
              f"Message {route['input_identity']} returned to you ({reason}). Lead acknowledged: "
-             + ("yes" if acknowledged else "no")]
+             + ("yes" if acknowledged else "no"), "A final answer is still due, even after acknowledgment."]
     if not acknowledged and _requires_classification_conn(conn, route):
         lines.append(pending_replies_command(stream, dispatch))
     else:
@@ -269,16 +318,6 @@ async def return_due(composite):
         f"SELECT d.message_id {open_inputs()} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
     for message in messages:
         await ledger.write(lambda conn: _return_one(conn, ledger.store, stream, message))
-    from answer_notices import due_dispatches, claim_dispatch
-
-    def remind(conn):
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            for route in due_dispatches(conn, stream, time.time()):
-                claim_dispatch(conn, route)
-
-    if await ledger.store.read_feature(lambda conn: bool(next(due_dispatches(conn, stream, time.time()), None))):
-        await ledger.write(remind)
     from thread_work_notice import tick
     from work_lane_vacancy import tick as tick_lane_vacancies
     await tick_lane_vacancies(ledger)

@@ -171,7 +171,7 @@ async def send_and_answer(h, client, tid, lead, filing, args):
 
 
 @pytest.mark.parametrize("case", [
-    "confirmed", "live", "unknown", "closed", "operator", "before", "claimed", "landed",
+    "unsent", "retry-claim", "confirmed", "live", "unknown", "closed", "operator", "before", "claimed", "landed",
     "revived", "lost-b", "stale-b", "detached", "late", "offline-b", "other-origin",
     "protected", "unlinked", "moved", "hidden", "generation", "pointer", "reply-pointer",
     "resume", "resume-claim", "resume-missing", "resume-reply", "resume-protected",
@@ -205,7 +205,17 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             await filing.tick()
             if case == "landed":
                 assert (await send("unanswered"))["submission_confirmed"]
-            interrupted = case in {"claimed", "late", "resume-claim"}
+            if case in {"unsent", "retry-claim"}:
+                from sessions import VerbError
+
+                async def fail(*args, **kwargs):
+                    raise VerbError("paste_failed", "load-buffer failed", phase="not_started")
+
+                with monkeypatch.context() as staging:
+                    staging.setattr(h.tmux, "paste", fail)
+                    failed = await send("unanswered")
+                assert not failed["submission_confirmed"] and h.inputs_at(sid) == 1
+            interrupted = case in {"retry-claim", "claimed", "late", "resume-claim"}
             if interrupted:
                 submitted, resume = asyncio.Event(), asyncio.Event()
                 original = h.comms._submit_send_plan
@@ -221,6 +231,20 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 claim = await h.store.get_send_receipt(sid, "unanswered")
                 assert claim["state"] == "accepted" and not claim["submission_confirmed"]
 
+            if case in {"claimed", "resume-claim"}:
+                # Fail with unknown submission while A is still assigned. Once
+                # dead, the delivery fence proves non-submission before paste.
+                async def missing(name, text, **kwargs):
+                    from sessions import VerbError
+                    raise VerbError("paste_failed", "transport lost", phase="body_maybe_pasted")
+
+                with monkeypatch.context() as transport:
+                    transport.setattr(h.tmux, "paste", missing)
+                    resume.set()
+                    outcome = await send_task
+                assert not outcome["submission_confirmed"] and h.inputs_at(sid) == 1
+                assert outcome["receipt_id"] == claim["receipt_id"]
+
             desk = seat(h, SEAT_A)
             if case == "unknown":
                 await h.store.update_session(*sid.split(":"), pane_status="pane_dead")
@@ -228,20 +252,6 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 await close_lead(h, old)
             elif case not in {"live", "before"}:
                 await die(h, pane, old)
-            if interrupted:
-                paste = h.tmux.paste
-
-                async def missing(name, text, **kwargs):
-                    if name == sid.split(":")[1]:
-                        raise OSError("pane gone")
-                    await paste(name, text, **kwargs)
-
-                monkeypatch.setattr(h.tmux, "paste", missing)
-                if case in {"claimed", "resume-claim"}:
-                    resume.set()
-                    outcome = await send_task
-                    assert not outcome["submission_confirmed"] and h.inputs_at(sid) == 1
-                    assert outcome["receipt_id"] == claim["receipt_id"]
             async def archive():
                 from retention import RetentionJob, Schema, ensure_archive
                 await ledger.write(lambda c: ensure_archive(c.history_archive_path, Schema(c)))
@@ -259,7 +269,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             result = await command(h, "lead.set", tid, stream=SEAT_B, **options)
             lead = {"stream_id": SEAT_B, "generation": h.gen[SEAT_B]}
             assert result["lead"] == lead
-            if case == "late":
+            if case in {"late", "retry-claim"}:
                 resume.set()
                 outcome = await send_task
                 assert not outcome["submission_confirmed"] and outcome["receipt_id"] == claim["receipt_id"]
@@ -284,17 +294,23 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                     dict(r) for r in tags.receipt_rows(c, "unanswered", sid)], slow=True)
                 landed = next((r for r in rows if tags.direct_receipt(r) and r["submission_confirmed"]), None)
                 assert (landed is not None) == (case == "landed")
-                expected = landed or rows[0]
+                expected = landed or next(r for r in rows if r["receipt_id"] == claim["receipt_id"])
+                if case == "retry-claim":
+                    assert claim["receipt_id"] != failed["receipt_id"]
                 assert unmatched[0]["pointer"] == {"request_id": "unanswered",
                                                    "receipt_rowid": expected["receipt_rowid"]}
                 if landed:
                     assert unmatched[0]["detail"] != "unanswered"
                 else:
-                    assert rows[0]["state"] == "accepted" and rows[0]["receipt_id"] == claim["receipt_id"]
+                    assert expected["state"] == "accepted" and expected["receipt_id"] == claim["receipt_id"]
                     assert unmatched[0]["detail"] == "unanswered"
                     receipt = await h.store.get_send_receipt(sid, "unanswered")
                     assert receipt["receipt_id"] == claim["receipt_id"] and not receipt["submission_confirmed"]
                 assert await h.store.read_feature(lambda c: tid in thread_organization.unanswered(
+                    c, ledger.composite_stream, "operator:fixture"))
+            if case == "unsent":
+                assert all(r["subject_id"] != "unanswered" for r in page["entries"])
+                assert not await h.store.read_feature(lambda c: tid in thread_organization.unanswered(
                     c, ledger.composite_stream, "operator:fixture"))
             if case == "archive":
                 await archive()

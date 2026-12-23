@@ -59,7 +59,7 @@ def _unsubmitted(rows):
                  or _attachment_failure_identity(rows) is not None))
 
 
-def winning_claim(conn, rows):
+def winning_claim(conn, rows, *, interrupted=False):
     """Use only a unique winning physical claim after witnessed pre-input failures."""
     from store import _send_is_alias, _send_logical_identity, _send_attempt_lifecycle
 
@@ -71,6 +71,10 @@ def winning_claim(conn, rows):
     if not attempts:
         return None
     *prior, winner = attempts.values()
+    # At replacement only a possible input creates work. Once recorded,
+    # its immutable interruption pointer survives a later transport result.
+    if interrupted and _unsubmitted(winner):
+        return None
     claim = winner[0]
     if claim["state"] != "accepted" or claim["delivery"] != "accepted":
         return None
@@ -89,7 +93,8 @@ def winning_claim(conn, rows):
 
 def _at_admission(conn, chat, claim):
     """Old claims can predate assignment stamps. Reject gaps and coarse-time ties."""
-    from thread_lifecycle import LEAD_RELEASE_EVENTS
+    from thread_leads import BINDING_DECISION
+    from thread_lifecycle import STATE_EVENTS
 
     original = json.loads(claim["meta_json"]).get("_registered_chat")
     if original:
@@ -104,11 +109,15 @@ def _at_admission(conn, chat, claim):
             (chat["thread_id"], sequence, chat["stream_id"], chat["generation"])).fetchone()
         return original if match else None
     admitted = tags.instant(claim["created_at"])
-    decisions = conn.execute(f"""SELECT e.sequence,e.created_at,e.operation,l.lead_stream_id,l.lead_generation
-        FROM v2_thread_events e LEFT JOIN v2_thread_lead_events l USING(sequence)
-        WHERE e.thread_id=? AND e.operation IN ('lead_set','lead_cleared',{LEAD_RELEASE_EVENTS})
-        ORDER BY e.sequence""", (chat["thread_id"],))
+    # A scheduled park can keep staffing. Admission still requires an
+    # open thread at that instant, independent of the last binding decision.
+    decisions = conn.execute(f"""SELECT b.sequence,b.created_at,b.operation,l.lead_stream_id,l.lead_generation,
+            ({BINDING_DECISION}) AS binding, b.operation IN ({STATE_EVENTS}) AS transition
+        FROM v2_thread_events b LEFT JOIN v2_thread_lead_events l USING(sequence)
+        LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+        WHERE b.thread_id=? AND (binding OR transition) ORDER BY b.sequence""", (chat["thread_id"],))
     active = None
+    opened = False
     for decision in decisions:
         stamp = tags.instant(decision["created_at"])
         # The opening assignment is witnessed by the registration floor.
@@ -118,8 +127,11 @@ def _at_admission(conn, chat, claim):
                 return None
         if stamp > admitted and (active is not None or stamp.replace(microsecond=0) > admitted):
             break
-        active = decision
-    if (not active or active["operation"] != "lead_set" or active["lead_stream_id"] != chat["stream_id"]
+        if decision["transition"]:
+            opened = decision["operation"] in ("opened", "reopened", "merge_undo_open")
+        if decision["binding"]:
+            active = decision
+    if (not opened or not active or active["operation"] != "lead_set" or active["lead_stream_id"] != chat["stream_id"]
             or active["lead_generation"] != chat["generation"]):
         return None
     return dict(stream_id=chat["stream_id"], generation=chat["generation"], thread_id=chat["thread_id"],

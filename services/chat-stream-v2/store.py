@@ -110,7 +110,6 @@ from store_routing import (
     ROUTING_INTEGRITY_NOTICE_DDL,
     ModelRoutingHooks,
     _RoutingStoreMixin,
-    _end_return_notices_conn,
     _routing_iso_now,
 )
 from store_specs import (
@@ -4602,8 +4601,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
              canonical_json, dispatch_id, reply_to_message_id, reply_to_question_id, "status", "[]", "[]",
              int(cur.lastrowid), _routing_iso_now()),
         )
-        if route["turn_reply"] == "returned":
-            _end_return_notices_conn(conn, composite_stream_id, int(cur.lastrowid), _routing_iso_now())
         log.info(
             "assistant_mirror_turnfinal_projected source_event_id=%s trigger_event_id=%s "
             "dispatch_id=%s composite_event_id=%s",
@@ -4712,21 +4709,17 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if route is None:
                 return
             payload = json.loads(route["route_json"] or "{}")
-            if payload.get("turn_reply") in ("returned", "held"):
-                continue
-            from store_routing import _member_answered_conn, _member_finalized_conn
-            if _member_finalized_conn(conn, composite_stream_id, route["input_identity"]):
-                continue
-            if _member_answered_conn(conn, composite_stream_id, route["input_identity"]):
-                from answer_notices import claim_dispatch
-                claim_dispatch(conn, route)
-                continue
-            if payload.get("desk_dispatch"):
+            if payload.get("desk_dispatch") or payload.get("turn_reply") == "returned":
+                return
+            if payload.get("turn_reply") == "held":
                 continue
             dispatch_id = route["dispatch_id"]
             notice_id = "dispatch_no_reply:" + dispatch_id
             if conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone():
-                continue
+                return
+            from store_routing import _member_answered_conn
+            if _member_answered_conn(conn, composite_stream_id, route["input_identity"]):
+                return
             from outbound_notices import ensure_notice_marker
             from store_routing import _insert_outbound_notice_conn, direct_reply_commands
             ack, final = direct_reply_commands(route)
@@ -4742,6 +4735,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             _insert_outbound_notice_conn(conn, notice_id=notice_id, kind="dispatch_no_reply",
                                          dedupe_key=notice_id, recipient_stream_id=source_stream_id,
                                          tell_id=notice_id, body=ensure_notice_marker(notice_id, body))
+            return
 
     def _mirror_source_event_for_binding(
         self, conn: sqlite3.Connection, binding: tuple[str, str, str, bool, str], *,

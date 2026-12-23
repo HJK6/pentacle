@@ -194,9 +194,6 @@ def request(conn, ledger, args, desk):
     changed, skipped, next_cursor = [], [], None
     conn.execute("SAVEPOINT reconciliation")
     try:
-        if mode in ("hold", "restore") and cursor == 0:
-            import answer_notices
-            answer_notices.quiesce(conn, ledger, downgrade=mode == "hold")
         if mode in ("reverse", "restore"):
             if mode == "reverse":
                 key = args.get("journal_id")

@@ -123,12 +123,6 @@ def test_native_coverage(tmp_path, monkeypatch, case, provider):
                                           text="Question " + key)
                 assert result["submission_confirmed"], result
 
-            if case in {"declared", "subset", "undeclared", "delayed-filing"}:
-                import test_thread_status_enforcement as status_tests
-                await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
-                await status_tests.enable(h)
-                h.source = sid, chat["generation"]
-                h.sessions.apply_live(sid, working=True)
             await send("a")
             singleton = case in {"single", "delayed-filing", "legacy-link"}
             if not singleton:
@@ -172,8 +166,6 @@ def test_native_coverage(tmp_path, monkeypatch, case, provider):
                             (sid,))
                 await h.store.submit(delay)
             await ingest("assistant", "Answer", "final")
-            if case in {"declared", "subset", "undeclared", "delayed-filing"}:
-                await status_tests.finish_turn(h)
             for _ in range(2):
                 await filing.tick()
             states = await h.store.read_feature(lambda c: dict(c.execute("""SELECT subject_id,reply_state
@@ -185,30 +177,6 @@ def test_native_coverage(tmp_path, monkeypatch, case, provider):
             expected = {"single": ["a"], "legacy-link": ["a"], "delayed-filing": ["a"], "declared": ["a", "b"], "subset": ["a"],
                         "restart": ["a", "b"], "archive": ["a", "b"]}.get(case, [])
             assert sorted(k for k in states if states[k] == "filed") == expected
-            if case in {"declared", "subset", "undeclared", "delayed-filing"}:
-                import json
-                notices = await status_tests.notice_rows(h)
-                assert sorted(item["source"]["subject_id"] for row in notices
-                              for item in json.loads(row["metadata"])["items"]) == expected
-            if case in {"subset", "undeclared", "declared"}:
-                import answer_notices
-                from test_outbound_notices import _DelayedUserProof
-                from test_thread_work_notice import queue
-                due = await delegated.notices(h, answer_notices.DUE)
-                assert {json.loads(n["metadata"])["subject"][2] for n in due} == {"a", "b"} - set(expected)
-                assert len(due) == 2 - len(expected)
-                monkeypatch.setattr(h.tmux, "paste", paste)
-                proof = h.comms.submission_proof = _DelayedUserProof()
-                for notice in due:
-                    assert notice["recipient_stream_id"] == SEAT_A
-                    assert "Question" not in notice["body"]
-                    assert not await queue(h).deliver_now(notice["notice_id"])
-                proof.landed = True
-                for notice in due:
-                    assert await queue(h).deliver_now(notice["notice_id"])
-                await filing.tick()
-                await queue(h).drain_once(kinds=[answer_notices.DUE], force=True)
-                assert h.inputs_at(SEAT_A) == len(due)
             if expected:
                 if case == "legacy-link":
                     def unlink(conn):
@@ -237,57 +205,6 @@ def test_native_coverage(tmp_path, monkeypatch, case, provider):
             if expected:
                 assert replies[0]["text"] == "Answer"
                 assert replies[0]["reply_to_message_ids"] == expected
-    _run(tmp_path, journey, front_desk=True)
-
-
-def test_seventeen_status_claims(tmp_path, monkeypatch):
-    from test_assistant_composite_addressing import SEAT_B
-    import test_thread_status_enforcement as status_tests
-    import thread_status as coverage
-
-    monkeypatch.chdir(tmp_path)
-
-    async def journey(h):
-        await prepare(h)
-        identity = await opened(h)
-        await enable(h)
-        await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
-        sequence = await bind(h, identity)
-        await status_tests.enable(h)
-        inputs = [await save(h, identity, f"request-{i}") for i in range(17)]
-        h.source = SEAT_B, h.gen[SEAT_B]
-        h.sessions.apply_live(SEAT_B, working=True)
-        await status_tests.provider_event(h, "USER", "real turn")
-        group, = (await rpc(h, PENDING, seat(h), thread_id=identity))["reply_sets"]
-        result = await rpc(h, ANSWER, seat(h), request_id="combined", reply_set=group["digest"],
-                           **answer(inputs[0], sequence))
-        notice, = await status_tests.notice_rows(h)
-        import json
-        assert len(json.loads(notice["metadata"])["items"]) == 17
-        def read(conn):
-            ids = {r[0] for r in conn.execute(f"SELECT subject_id FROM {coverage.TABLE} WHERE reminder_claim=?",
-                                               (notice["notice_id"],))}
-            keys = {r[0] for r in conn.execute("SELECT reply_to_message_id FROM v2_assistant_composite_publications WHERE event_id=?",
-                                                (result["event_id"],))}
-            return ids, keys
-        claims, receipts = await h.store.read_feature(read)
-        assert len(claims) == 17 and claims == receipts == set(group["members"])
-
-        def downgrade(conn):
-            import answer_notices
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                for old in (True, True, False):
-                    answer_notices.quiesce(conn, h.ledger, downgrade=old)
-                rows = conn.execute("SELECT * FROM v2_outbound_notices WHERE kind=?",
-                                    (answer_notices.KIND,)).fetchall()
-                assert sorted(len(json.loads(r["metadata"])["items"]) for r in rows) == [7, 10]
-                assert all(answer_notices.notice_current(conn, h.ledger, r, *h.source) for r in rows)
-                keys = [item["source"]["subject_id"] for r in rows for item in json.loads(r["metadata"])["items"]]
-                assert len(keys) == 17 and set(keys) == claims
-
-        await h.ledger.write(downgrade)
-
     _run(tmp_path, journey, front_desk=True)
 
 
@@ -423,7 +340,7 @@ def test_reviewed_reconciliation_and_downgrade(tmp_path, monkeypatch, preserve):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("case", ["alias", "voice", "send-now", "hidden", "revoked", "handoff", "fenced", "stage", "prefile", "retry", "old-floor", "lead-gap"])
+@pytest.mark.parametrize("case", ["alias", "voice", "send-now", "hidden", "revoked", "handoff", "fenced", "stage", "prefile", "retry", "old-floor", "lead-gap", "retained"])
 def test_same_generation_delivery(tmp_path, monkeypatch, case):
     from types import SimpleNamespace
     from test_assistant_composite_addressing import SEAT_A, SEAT_B
@@ -466,6 +383,36 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
             async def send(key):
                 return await client.rpc("send", to_stream_id=SEAT_B, request_id=key, optimistic_id="same", text="Question")
 
+            if case == "retained":
+                import thread_native
+                import thread_tags as tags
+                from datetime import timedelta
+                from test_thread_wake import decide, FUTURE
+                from test_thread_direct import native_event
+                await rpc(h, "setting.set", name="thread.evolution.writes", value="on")
+                await decide(h, identity, "defer", "wait", due_at=FUTURE)
+                await decide(h, identity, "reopen", "resume")
+                assert (await send("past"))["submission_confirmed"]
+
+                def legacy(conn):
+                    with conn:
+                        conn.execute("""UPDATE v2_send_receipts SET meta_json=json_remove(meta_json,'$._registered_chat')
+                            WHERE to_stream_id=? AND request_id='past'""", (SEAT_B,))
+                        rows = tags.receipt_rows(conn, "past", SEAT_B).fetchall()
+                        when = tags.instant(rows[0]["created_at"])
+                        for operation, delta in (("opened", -5), ("lead_set", -4), ("parked", -3), ("reopened", -2)):
+                            conn.execute("UPDATE v2_thread_events SET created_at=? WHERE thread_id=? AND operation=?",
+                                         (tags.timestamp(when + timedelta(seconds=delta)), identity, operation))
+                        parked = dict(rows[0], created_at=tags.timestamp(when - timedelta(seconds=2.5)))
+                        assert not thread_native.admission(conn, SEAT_B, [parked])
+                        assert thread_native.admission(conn, SEAT_B, rows)
+                await ledger.write(legacy)
+                await filing.tick()
+                await native_event(h, SEAT_B, "Answer", "assistant", "retained-final")
+                await filing.tick()
+                assert await h.store.read_feature(lambda c: c.execute("""SELECT reply_state FROM v2_thread_filing_state
+                    WHERE source='reply' AND subject_stream=? AND subject_id='past'""", (SEAT_B,)).fetchone()[0]) == "filed"
+                return
             if case in ("old-floor", "lead-gap"):
                 import thread_native
                 from test_thread_direct import native_event

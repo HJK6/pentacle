@@ -1037,7 +1037,7 @@ def file_classification(conn, stream_id, inputs, actor, generation, *, correctio
             if target not in targets:
                 apply_tag(conn, entry, target, "remove", origin="correction", actor=actor, generation=generation)
         if ledger is not None and decision.get("status_by_thread"):
-            from thread_status import file_desk_labels
+            from thread_status_enforcement import file_desk_labels
             file_desk_labels(conn, ledger, entry.subject, decision["status_by_thread"], actor, generation)
 
 

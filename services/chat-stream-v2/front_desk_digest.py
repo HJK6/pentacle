@@ -643,7 +643,7 @@ class FrontDeskDigest:
         # A previously fenced draft can become unattempted again after a
         # definite no-input outcome. Merge those drafts before any delivery.
         nid = reservations[0][0]['notice_id'] if reservations else 'd2:' + secrets.token_hex(32)
-        from answer_notices import desk_references
+        from thread_status_reminders import desk_references
 
         body = self._block(rows, nid)
         tail = []

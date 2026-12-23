@@ -1721,7 +1721,7 @@ class NudgeJob:
         ledger = getattr(self.outbound, "thread_ledger", None)
         if ledger is None or not ledger.available:
             return False
-        from thread_status import card_exempt
+        from thread_status_enforcement import card_exempt
 
         return await self.store.read_feature(lambda conn: card_exempt(
             conn, ledger, row["stream_id"], row.get("session_generation")))

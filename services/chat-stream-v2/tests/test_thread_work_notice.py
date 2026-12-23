@@ -184,16 +184,6 @@ def test_delivered_work_escalates_once_if_still_unanswered(tmp_path, monkeypatch
             await return_due(h.composite)
             await drain(h)
             assert len(await notices(h)) == 2 and h.inputs_at(SEAT_A) == 1
-            await bind(h, SENDER)
-            await return_due(h.composite)
-            await drain(h)
-        if resolution != "answered":
-            now += 3600
-            await return_due(h.composite)
-            await drain(h)
-            await return_due(h.composite)
-            await drain(h)
-            assert h.inputs_at(SEAT_A) == 1
 
     _run(tmp_path, journey, front_desk=True)
 

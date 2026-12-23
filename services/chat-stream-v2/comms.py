@@ -202,6 +202,10 @@ class AttachmentFetchError(RuntimeError):
     pass
 
 
+class _RestageNotice(Exception):
+    """The attachment was refused before reservation. Stage only the original notice."""
+
+
 class AttachmentStageError(RuntimeError):
     pass
 
@@ -1091,6 +1095,8 @@ class Comms:
             wire = body
             msg.pop("_front_desk_attachment", None)
             msg.pop("_front_desk_wire", None)
+            if callable(msg.get("_thread_work_check")):
+                raise _RestageNotice(wire)
             return wire
 
         async def before_paste(watermark):
@@ -1260,7 +1266,8 @@ class Comms:
         else:
             # Only the stored delivery carries the boot; the reply never does.
             delivery["prepared_boot_id"] = self.store.boot_id
-            await self.store.put_tell_delivery(tell_id, envelope)
+            check = msg.get("_thread_work_check")
+            await self.store.put_tell_delivery(tell_id, envelope, thread_work_check=check if callable(check) else None)
 
     def _tell_reply(
         self,
@@ -1758,7 +1765,7 @@ class Comms:
         provider = str((row or {}).get("provider") or "")
         advisor_rule = msg.get("_advisor_rule_dispatch") is True
         proof_provider = provider in SUBMIT_PREDICATES
-        if msg.get("_notification_answer_generation") and not proof_provider:
+        if (msg.get("_notification_answer_generation") or callable(msg.get("_thread_work_check"))) and not proof_provider:
             raise VerbError("bad_request", "answer delivery requires a supported USER-proof provider")
         if advisor_rule and not proof_provider:
             raise VerbError("advisor_rule_advisor_unverified", "advisor delivery requires USER-event proof")
@@ -1907,10 +1914,21 @@ class Comms:
             proof = EventProof("proven" if confirmed else "pending", stream_id, watermark.daemon_seq)
             return confirmed, 1, proof, watermark, None
         async with self._account_input_guard(stream_id, claim=True, execution=preserve_newlines, recovery_verb=recovery_verb):
-            if before_paste is not None and isinstance(replacement := await before_paste(watermark), str):
-                body = replacement
             msg = _POOL_INPUT_MESSAGE.get()
-            if msg and callable(msg.get("_promise_admission")):
+            staged = msg and callable(msg.get("_thread_work_check"))
+            if not staged and before_paste is not None and isinstance(replacement := await before_paste(watermark), str):
+                body = replacement
+            if staged:
+                # Commit the check and tell reservation together after load-buffer.
+                # A refusal leaves neither an input nor a possible-input receipt.
+                async def reserve():
+                    await before_paste(watermark)
+                try:
+                    await tmux.paste(name, body, before_body=reserve)
+                except _RestageNotice as retry:
+                    body, = retry.args
+                    await tmux.paste(name, body, before_body=reserve)
+            elif msg and callable(msg.get("_promise_admission")):
                 await msg["_promise_paste"](msg, tmux, name, body)
             elif preserve_newlines:
                 if urgent:

@@ -189,6 +189,8 @@ def _file_completion(conn, row, state):
 
 def file_interrupted(conn, chat, old):
     """Preserve A's operator claims as unanswered. This never writes a transport result."""
+    from thread_native import winning_claim
+
     sid, tid = chat["stream_id"], chat["thread_id"]
     floor = conn.execute("""SELECT position FROM v2_thread_filing_state
         WHERE source='plus_started' AND subject_stream=? AND subject_id=?""", (sid, tid)).fetchone()
@@ -206,6 +208,11 @@ def file_interrupted(conn, chat, old):
                 or tags.resolve(conn, "direct_message", key, sid) is not None
                 or conn.execute("""SELECT 1 FROM v2_thread_filing_state
                     WHERE source='reply' AND subject_stream=? AND subject_id=?""", (sid, key)).fetchone()):
+            continue
+        history = tags.receipt_rows(conn, key, sid).fetchall()
+        claim = winning_claim(conn, history, interrupted=True)
+        if (not claim or claim["receipt_rowid"] != row["receipt_rowid"]
+                or floor and history[0]["receipt_rowid"] <= floor[0]):
             continue
         entry = tags.Entry(subject, "direct_message", row["created_at"], "operator", row["display_text"],
                            {"request_id": key, "receipt_rowid": row["receipt_rowid"]}, "unanswered")
@@ -416,18 +423,11 @@ def _reply_decision(conn, row, now, archived, ledger):
         return ("direct_answer", None) if answer is not None else None
     import thread_native
     rows = tags.receipt_rows(conn, identity, stream).fetchall()
-    if chat := thread_native.registration(conn, stream, rows):
+    if thread_native.registration(conn, stream, rows):
         decision = thread_native.decision(conn, row, archived)
         if decision:
             return decision
-        import answer_notices
-        expired = now >= tags.instant(row["happened_at"]) + REPLY_WINDOW
-        notice = answer_notices.due_id(("direct_message", stream, identity))
-        if not answer_notices._claimed(conn, notice):
-            source = _proven_input(conn, rows, stream, archived)
-            if expired or source and first_native_final(conn, source, archived):
-                return "native_missed", (chat["thread_id"], expired)
-        return ("no_reply", None) if expired else None
+        return ("no_reply", None) if now >= tags.instant(row["happened_at"]) + REPLY_WINDOW else None
     source = _proven_input(conn, rows, stream, archived, strict=False)
     if source is not None:
         final = first_native_final(conn, source, archived)
@@ -443,19 +443,9 @@ def _reply_decision(conn, row, now, archived, ledger):
 def _file_reply(conn, row, decision, ledger=None):
     stream, identity = row["subject_stream"], row["subject_id"]
     state, entry = decision
-    if state == "native_missed":
-        from answer_notices import claim_native
-        thread, expired = entry
-        claimed = claim_native(conn, ledger, row, thread)
-        if not claimed or not expired:
-            return
-        state, entry = "no_reply", None
     if state == "native":
         import thread_native
         thread_native.commit(conn, *entry)
-        if ledger:
-            from answer_notices import registered_final
-            registered_final(conn, ledger, entry[0], entry[1])
         return
     record = thread_composite.route(conn,identity)
     if record and record["route_target"] != stream:

@@ -262,24 +262,11 @@ An intervening input or uncertain turn leaves the work for desk review.
 A retry alias carries the original send's assignment. The daemon can only
 verify the binding from authenticated ingress onward.
 
-### Missed answers and status facts
-
-The assistant checks first responses within 60 seconds of each landing.
-At the end of a proved turn, every uncovered dispatch still needs a reply.
 An acknowledgment stops the first-response alert and leaves the final
-open. The existing return scan also checks acknowledged inputs at 300
-seconds from landing. Silent delegations return to the desk. A saved
-request still open 300 seconds after confirmed wake delivery goes to the
-desk. For registered Chats the desk reviews omitted inputs at a proved
-final and unresolved turns at filing expiry. A deferred request waits for
-its scheduled return. Do not resend an uncertain input.
-
-The queue keeps the claim for each original input and purpose across
-handoff. It rechecks authority and outstanding work before delivery.
-A status classification or saved decision does not answer a request.
-Finalizing a request does not close a promise. Use the existing Promises
-commands for due dates, handoff and closure. This change leaves the status
-setting and its activation boundary in place.
+open. A returned delegation stays with the desk until the final. A status
+classification or saved decision does not answer a request. Finalizing a
+request does not close a promise. Use the existing Promises commands for
+due dates, handoff and closure.
 
 ### Reconcile Chat receipts and roll back
 
@@ -306,12 +293,7 @@ manifest as a unit.
 Before changing versions, quiesce input, notice delivery and background
 ticks. Drain in-flight deliveries and filing and preserve a database
 snapshot. Reconcile leases and uncertain tells through the original
-receiver proof. A `thread_notice_uncertain` refusal blocks the version
-change until reconciliation. Never clear a claim to force delivery.
-The first hold or restore page checks each eligible subject in an
-unsent status batch and preserves delivered claims. A downgrade caps
-old batches at ten per notice and suspends reminders the old daemon
-cannot check. The first restore page enables those checks again.
+receiver proof. Never clear a claim to force delivery.
 On upgrade run restore before resuming delivery. Before downgrade, page through
 `--mode hold` while quiescent and verify a second pass changes nothing.
 This journals waiting registered rows as `no_reply`, preserving attention

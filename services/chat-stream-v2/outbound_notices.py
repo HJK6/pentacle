@@ -126,7 +126,7 @@ def recipient_generation_key(kind: str) -> str | None:
     if kind in ACCOUNT_NOTICE_KINDS or kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS or kind == "title_nudge":
         return "recipient_generation"
     if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
-                "thread_delivery", "thread_lead_return", "error_alert", "thread_status_reminder", "answer_due"}:
+                "thread_delivery", "thread_lead_return", "error_alert", "thread_status_reminder"}:
         return "root_generation"
     if kind == "spawn_delivery_failed":
         return "parent_generation"
@@ -155,7 +155,7 @@ _PRODUCER = ("producer_stream_id", "producer_session_generation")
 # (notifications store owner of record); a cap reminder and a revoked screen
 # lease are about that seat itself.
 HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder", "screen_lease_revoked",
-                          "thread_lead_return", PROMISE_REFUSAL, "thread_status_reminder", "answer_due", "title_nudge"})
+                          "thread_lead_return", PROMISE_REFUSAL, "thread_status_reminder", "title_nudge"})
 # Delivery forwards these fences only when present (legacy rows lack them).
 _OPTIONAL_FENCES = frozenset({"spawn_delivery_failed", "gate_queue", "screen_lease_contended"})
 # Fences only the kind's registered guard checks; delivery forwards no wire field for them.
@@ -487,39 +487,20 @@ class OutboundNoticeQueue:
         metadata = row.get("metadata") or {}
         metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
         from work_item_tracking import resolved_notice
-        import answer_notices
+        import thread_status_reminders as status_reminders
 
-        status_reminder = kind in (answer_notices.KIND, answer_notices.DUE)
+        status_reminder = kind == status_reminders.KIND
         if status_reminder:
             prior = await self.store.get_tell_delivery(row["tell_id"])
             if prior is None and row["attempts"] > 1:
-                # A lease timeout cannot prove that the previous sender stopped.
-                # Retain that attempt for reconciliation and the downgrade guard.
-                await self.store.fail_outbound_notice(row["notice_id"], owner=self.owner,
-                    error="thread_notice_uncertain", next_attempt_at=time.time() + NOTICE_INTERVAL_S,
-                    next_action="reconcile the original tell and receiver proof", count_attempt=False)
-                return "retry"
+                await self._terminal(row, status_reminders.STALE, "retain pending status references")
+                return "terminal"
             if self.thread_ledger is None or not self.thread_ledger.available:
                 await self.store.fail_outbound_notice(row["notice_id"], owner=self.owner,
                     error="thread_status_not_ready", next_attempt_at=time.time() + NOTICE_INTERVAL_S,
                     next_action="wait for the thread ledger", count_attempt=False)
                 return "retry"
             if prior is None:
-                def prepare(conn):
-                    with conn:
-                        conn.execute("BEGIN IMMEDIATE")
-                        return answer_notices.refresh(conn, self.thread_ledger, row["notice_id"], owner=self.owner)
-                try:
-                    projected = await self.thread_ledger.write(prepare)
-                except answer_notices.SOURCE_ERRORS:
-                    await self.store.fail_outbound_notice(row["notice_id"], owner=self.owner,
-                        error="thread_notice_unavailable", next_attempt_at=time.time() + NOTICE_INTERVAL_S,
-                        next_action="recheck original notice subjects", count_attempt=False)
-                    return "retry"
-                if projected is None:
-                    return "retry"
-                row = projected
-                metadata = json.loads(row["metadata"])
                 sessions = getattr(self.comms, "sessions", None)
                 live = sessions.get(row["recipient_stream_id"]) if sessions is not None else None
                 if live and live.get("working") is True:
@@ -528,12 +509,12 @@ class OutboundNoticeQueue:
                         next_action="wait for the current turn to finish", count_attempt=False)
                     return "retry"
                 try:
-                    current = await self.store.read_feature(lambda conn: answer_notices.notice_current(
+                    current = await self.store.read_feature(lambda conn: status_reminders.notice_current(
                         conn, self.thread_ledger, row, row["recipient_stream_id"], metadata["root_generation"]), slow=True)
-                except answer_notices.SOURCE_ERRORS:
+                except status_reminders.SOURCE_ERRORS:
                     current = False
                 if not current:
-                    await self._terminal(row, answer_notices.STALE, "retain pending status references")
+                    await self._terminal(row, status_reminders.STALE, "retain pending status references")
                     return "terminal"
 
         if kind in outcome_custody.KINDS:
@@ -660,6 +641,10 @@ class OutboundNoticeQueue:
                 check = (work_lane_vacancy.check_input if row["notice_id"].startswith(work_lane_vacancy.PREFIX)
                          else thread_work_notice.check_input)
                 message["_thread_work_check"] = partial(check, self.thread_ledger, self.owner)
+            if (kind in {"thread_lead_return", "dispatch_no_reply"}
+                    or kind == "thread_delivery" and metadata.get("delivery_path") == "thread_lead"):
+                from thread_reply_duty import check_notice
+                message["_thread_work_check"] = partial(check_notice, self.owner)
             if kind in {"account_cap_reminder","account_cap_blocker"}:
                 from account_pool_control import NOTICE_TOKEN
                 message.update(_pool_notice_token=NOTICE_TOKEN,_pool_notice_metadata=metadata,_pool_notice_kind=kind)
@@ -704,7 +689,7 @@ class OutboundNoticeQueue:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
                 message["_notification_answer_generation"] = metadata["root_generation"]
-            if kind in {"dispatch_no_reply", "assistant_filing_deferred", answer_notices.DUE}:
+            if kind in {"dispatch_no_reply", "assistant_filing_deferred"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS or kind in (NOTICE_KIND_GUIDANCE_BATCH, "learning_due", "review_due"):
@@ -716,9 +701,9 @@ class OutboundNoticeQueue:
                 message["_notification_answer_generation"] = metadata["parent_generation"]
             if status_reminder:
                 message["_notification_answer_generation"] = metadata["root_generation"]
-                message["_thread_work_check"] = partial(answer_notices.check_input, self.thread_ledger, self.owner)
+                message["_thread_work_check"] = partial(status_reminders.check_input, self.thread_ledger, self.owner)
             if legacy_card and first_input and self.thread_ledger is not None:
-                from thread_status import legacy_generation, check_legacy_card
+                from thread_status_enforcement import legacy_generation, check_legacy_card
 
                 generation = await self.store.read_feature(lambda conn: legacy_generation(
                     conn, self.thread_ledger, row["recipient_stream_id"]))
@@ -843,15 +828,15 @@ class OutboundNoticeQueue:
                     error=code, next_attempt_at=time.time() + NOTICE_INTERVAL_S,
                     next_action="recheck card eligibility", count_attempt=False)
                 return "retry"
-            if status_reminder and code == answer_notices.STALE:
-                # A changed projection at reservation refused the first input.
-                # Return its lease so dispatch can trim or retarget the claim.
-                if (row["attempts"] == 1 and getattr(exc, "extra", {}).get("phase") == "not_started"
-                        and not await self.store.get_tell_delivery(row["tell_id"])):
-                    await self.store.fail_outbound_notice(row["notice_id"], owner=self.owner,
-                        error=code, next_attempt_at=time.time() + NOTICE_INTERVAL_S,
-                        next_action="recheck the current recipients and subjects", count_attempt=False)
-                    return "retry"
+            if code == "thread_reply_waiting":
+                await self.store.fail_outbound_notice(row["notice_id"], owner=self.owner,
+                    error=code, next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                    next_action="wait for the transferred dispatch to land", count_attempt=False)
+                return "retry"
+            if code == "thread_reply_superseded":
+                await self._terminal(row, code, "check the current reply duty", failure_code=code)
+                return "terminal"
+            if status_reminder and code == status_reminders.STALE:
                 await self._terminal(row, code, "retain pending status references")
                 return "terminal"
             if work_notice and code in thread_work_notice.STOPS:

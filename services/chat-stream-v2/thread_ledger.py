@@ -52,7 +52,8 @@ import thread_source_audit
 import thread_tags as tags
 import thread_work
 import thread_status
-import answer_notices
+import thread_status_enforcement
+import thread_status_reminders
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
@@ -778,7 +779,7 @@ class ThreadLedger:
             return await self.store.submit(fn, settle_on_cancel=settle_on_cancel)
 
     async def proven_turn_ended(self, stream_id, generation, observed_start, observed_end):
-        await answer_notices.turn_ended(self, stream_id, generation, observed_start, observed_end)
+        await thread_status_reminders.turn_ended(self, stream_id, generation, observed_start, observed_end)
 
     async def verify_home_history_operator(self, auth):
         await asyncio.to_thread(thread_record.operator, self, auth)
@@ -844,7 +845,7 @@ class ThreadLedger:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                thread_status.require_desk(conn, self, inputs, actor_stream_id, actor_generation)
+                thread_status_enforcement.require_desk(conn, self, inputs, actor_stream_id, actor_generation)
                 def file_tags(decisions):
                     with thread_lead_delivery.first_tags(conn, stream_id, classified=True, store=self.store):
                         tags.file_classification(conn, stream_id, decisions, actor_stream_id, actor_generation, ledger=self)
@@ -869,7 +870,7 @@ class ThreadLedger:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                thread_status.require_desk(conn, self, corrections, actor_stream_id, actor_generation)
+                thread_status_enforcement.require_desk(conn, self, corrections, actor_stream_id, actor_generation)
                 result = _correct_classification_conn(
                     conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
                     corrections=corrections, expected_revision=expected_revision, actor_stream_id=actor_stream_id,
@@ -935,6 +936,7 @@ class ThreadLedger:
                 thread_public_append.initialize(conn)
                 organization.initialize(conn)
                 thread_status.initialize(conn)
+                thread_status_enforcement.initialize(conn)
                 initialize_about_links(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
@@ -1444,7 +1446,7 @@ class ThreadLedger:
                                      tags.STATUS_ENFORCEMENT)
                 value = args.get("value")
                 if name == tags.STATUS_ENFORCEMENT and role == "desk":
-                    if not thread_status.authorize_desk_setting(conn, self, args, actor, generation):
+                    if not thread_status_enforcement.authorize_desk_setting(conn, self, args, actor, generation):
                         return {"name": name, "value": value, "text": f"{name} {value}"}
                 else:
                     if name in (*operator_settings, tags.EVOLUTION) and role != "operator":
@@ -1452,18 +1454,18 @@ class ThreadLedger:
                     if name in operator_settings:
                         thread_record.operator(self, auth)
                     if name == tags.STATUS_ENFORCEMENT and value != tags.setting(conn, name):
-                        thread_status.record_setting(conn, actor, generation, tags.setting_value(name, value))
+                        thread_status_enforcement.record_setting(conn, actor, generation, tags.setting_value(name, value))
                 if name == tags.PROTECTED_HOME:
                     value = thread_home.configure(conn, self, tags.setting_value(name, value), args, actor, external)
                 if name == tags.SHARED_HOME_HISTORY and value == "on" and tags.setting(conn, tags.PROTECTED_HOME) == "off":
                     raise ValueError("assistant_home_unavailable")
                 activating_status = (name == tags.STATUS_ENFORCEMENT and value == "on"
-                                     and not thread_status.enabled(conn))
+                                     and not thread_status_enforcement.enabled(conn))
                 value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))
                 if activating_status:
-                    thread_status.activate(conn)
+                    thread_status_enforcement.activate(conn)
                 elif name == tags.STATUS_ENFORCEMENT and value == "off":
-                    answer_notices.retire_unsent(conn)
+                    thread_status_reminders.retire_unsent(conn)
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
                     text += (" — classify pending inputs before first reply" if value == "on" else

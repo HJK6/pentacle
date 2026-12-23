@@ -333,7 +333,8 @@ def answer(conn, ledger, args, auth, *, delegated=False):
             for route in routes.values():
                 record.settle_wake(conn, identity, route["event_id"], actor, generation, stay_active_reason=reason)
         if not ack:
-            from answer_notices import explicit_final
-            explicit_final(conn, ledger, effective, actor, generation,
-                           {("operator_message", stream, member) for member in members}, stored["event_id"])
+            from thread_status_reminders import explicit_final
+            for member in members:
+                explicit_final(conn, ledger, effective, actor, generation,
+                               ("operator_message", stream, member), stored["event_id"])
     return stored if delegated else dict(result, state="answered", **publish.receipt(stored))

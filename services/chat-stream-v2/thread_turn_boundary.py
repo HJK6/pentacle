@@ -225,24 +225,7 @@ def _control_turn(row, state):
     return None
 
 
-def turn(conn, stream, birth):
-    """Current native turn for status. A multi-input turn requires committed coverage."""
-    rows = events(conn, stream, birth, f"{INPUT} OR {FINAL} OR {CONTROL}", 2)
-    completed = rows.pop(0) if rows and _control_turn(rows[0], "task_complete") else None
-    if not rows or not _is_final(rows[0]):
-        return None
-    final = rows[0]
-    interval = input_window(conn, stream, birth, final=final, completed=completed)
-    if not interval:
-        return None
-    inputs, previous = interval
-    if len(inputs) != 1 and not conn.execute("SELECT 1 FROM v2_thread_native_finals WHERE event_id=? AND stream=?",
-                                             (final["event_id"], stream)).fetchone():
-        return None
-    return inputs[-1], final, previous
-
-
-def input_window(conn, stream, birth, *, final=None, completed=None, same_transcript=False):
+def input_window(conn, stream, birth, *, final=None, same_transcript=False):
     """All mainline inputs since the preceding final, or no proof for an incomplete interval."""
     frontier = final["event_id"] - 1 if final else 2**63 - 1
     rows = events(conn, stream, birth, f"{INPUT} OR {FINAL} OR {CONTROL}", 105, through=frontier)
@@ -272,9 +255,6 @@ def input_window(conn, stream, birth, *, final=None, completed=None, same_transc
             return None
     if (not inputs or len(inputs) > 100 or prior_completion and not previous
             or previous is None and len(rows) == 105):
-        return None
-    if completed and (not started or _transcript(completed) != transcript
-                      or _control_turn(completed, "task_complete") != _control_turn(started, "task_started")):
         return None
     ordered = [r for r in (previous, *reversed(inputs), final) if r is not None]
     if any(not r["event_ts"] for r in ordered) or any(

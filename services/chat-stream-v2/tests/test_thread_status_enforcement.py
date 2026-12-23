@@ -478,8 +478,6 @@ def test_registered_native_chat_uses_distinct_receipts_and_proven_current_final(
                         assert reply["changed"] == 0
                     await native_event(h, sid, "Final response", "assistant", "final-" + key)
                     await finish_turn(h)
-                    # A native final can only claim its filed, proven members.
-                    await filing.tick()
                     assert len(await notice_rows(h)) == int(not marked)
                 row, = await notice_rows(h)
                 item, = json.loads(row["metadata"])["items"]
@@ -547,10 +545,7 @@ async def test_late_filing_waits_and_claim_survives_lead_replacement(tmp_path):
         queue = OutboundNoticeQueue(h.store, h.server.comms)
         queue.thread_ledger = h.ledger
         assert not await queue.deliver_now(row["notice_id"])
-        moved, = await notice_rows(h)
-        assert moved["notice_id"] == row["notice_id"]
-        assert moved["recipient_stream_id"] == h.source[0]
-        assert json.loads(moved["metadata"])["lead_generation"] == h.source[1]
+        assert (await notice_rows(h))[0]["terminal_reason"] == "thread_status_reminder_stale"
         h.server.sessions.apply_live(h.source[0], working=True)
         await provider_event(h, "USER", "successor turn")
         await provider_event(h, "ASSIST_TEXT", "successor final")
@@ -1024,30 +1019,6 @@ def test_delegated_native_final_requires_committed_reply(tmp_path, monkeypatch, 
         claims = [item["source"]["subject_id"] for row in await notice_rows(h)
                   for item in json.loads(row["metadata"])["items"]]
         assert claims == (["ask"] if state == "final" else [])
-
-        import answer_notices
-        import thread_reply_duty
-        from unittest.mock import patch
-        from test_assistant_composite_addressing import SENDER
-        from test_thread_answer import bind
-
-        landed = thread_reply_duty.landed_at(json.loads(route["route_json"]))
-        with patch("thread_reply_duty.time.time", return_value=landed + 301):
-            await thread_reply_duty.return_due(h.composite)
-        if state == "final":
-            assert not await notices(h, answer_notices.DUE)
-            return
-        due, = await notices(h, answer_notices.DUE)
-        assert due["recipient_stream_id"] == SEAT_B
-        await bind(h, identity, SENDER)
-        assert await queue.deliver_now(due["notice_id"])
-        with patch("thread_reply_duty.time.time", return_value=landed + 302):
-            await thread_reply_duty.return_due(h.composite)
-        await queue.drain_once(kinds=[answer_notices.DUE], force=True)
-        delivered, = await notices(h, answer_notices.DUE)
-        assert delivered["delivered_at"] and delivered["recipient_stream_id"] == SENDER
-        assert h.inputs_at(SEAT_B) == 1 and h.inputs_at(SENDER) == 1
-        assert "Exact delegated question" not in delivered["body"]
 
     _run(tmp_path, journey, front_desk=True)
 
