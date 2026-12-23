@@ -4267,7 +4267,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                           name=f"store-{reader.diag.worker}", daemon=True)
                 thread.start()
                 reader.thread = thread
-            timing = request_timing.get() if reader is self._history else None
+            timing = request_timing.get() if reader in (self._history, self._slow) else None
             reader.queue.append((fn, fut, loop, time.monotonic(), name, quiet, caller, deadline, timing))
             self._read_ready.notify_all()
         return await fut

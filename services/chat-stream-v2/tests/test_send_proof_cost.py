@@ -10,6 +10,7 @@ import pytest
 
 import tell_proof
 from claude_jsonl_norm import normalize_claude_jsonl_record
+from loop_watchdog import RequestTiming, request_timing
 from retention import (DELIVERY_PROOF_TARGET, DELIVERY_PROOF_VALID, DELIVERY_PROOF_WIRE,
                        initialize_history_pair)
 from submission_events import provider_text_digest
@@ -68,6 +69,12 @@ def test_queued_proof_does_not_read_unrelated_events_or_deliveries(tmp_path, mon
             await store.submit(noise)
             # Two readings of the interval decide a queued send. Neither may grow with other traffic.
             assert await decoded() == alone < 20
+
+            def malformed(conn):
+                with conn:
+                    conn.execute("UPDATE session_event_tail SET event_json=? WHERE identity='n-7'", (json.dumps({"kind": []}),))
+            await store.submit(malformed)
+            assert await store.read_history(resolve) is None  # an event nobody can classify still holds the send
         finally:
             store.stop()
 
@@ -157,6 +164,8 @@ def _answer(read):
     {"kind": "USER", "text": "before " + WIRE}, {"kind": "USER", "raw": {"peer_wire_text": WIRE}},
     {"kind": "USER", "text": "shown", "provider_text_digest": provider_text_digest(WIRE)},
     {"kind": None, "text": WIRE}, {"text": WIRE}, {"kind": "user", "text": WIRE},
+    {"kind": [], "text": "noise"}, {"kind": ["USER"], "text": WIRE}, {"kind": {}, "text": "noise"},
+    {"kind": {"USER": 1}, "text": WIRE}, {"kind": 7, "text": WIRE}, {"kind": True, "text": WIRE},
     "[]", "null", "7", "not json", '{"kind": "USER", ', "",
 ])
 def test_input_identities_match_a_full_read(monkeypatch, odd, limit):
@@ -185,13 +194,18 @@ async def test_slow_feature_read_never_waits_for_or_blocks_the_history_reader(db
     await db.submit(pair)
     entered, release, hold = rendezvous()
     opening = asyncio.create_task(db.read_history(lambda conn: hold()))
+    timing = RequestTiming()
+    token = request_timing.set(timing)
     try:
         await asyncio.wait_for(entered.wait(), 10)
         # With an opening chat on the history reader, the slow read still finishes, archive included.
         archived = await asyncio.wait_for(db.read_feature(
             lambda conn: (conn.history_reader, str(conn.history_archive_path)), slow=True), 4)
         assert archived[0] and archived[1].endswith("sessions_archive.db")
+        await asyncio.sleep(0)
+        assert timing.calls == 1  # the request that waited for the slow read is charged once
     finally:
+        request_timing.reset(token)
         release.set()
         await opening
     entered, release, hold = rendezvous()
