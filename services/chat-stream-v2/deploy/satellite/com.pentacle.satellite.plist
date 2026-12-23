@@ -3,7 +3,7 @@
 <!--
   launchd agent for the chat_streamd v2 per-host ingest satellite (workstation/macOS).
 
-  Install (per README.md in this dir): replace the __CHECKOUT__, __HOST__ and __COORDINATOR_WS__ placeholders, then
+  Install (per README.md in this dir): replace the __CHECKOUT__, __HOST__, __COORDINATOR_WS__, __PUSH_SECRET_REF__ and __HOST_SECRET_REF__ placeholders (the two refs come from tools/event_push_keys.py launcher, given the staged refs file and this host), then
     cp com.pentacle.satellite.plist ~/Library/LaunchAgents/
     launchctl unload  ~/Library/LaunchAgents/com.pentacle.satellite.plist 2>/dev/null || true
     launchctl load -w ~/Library/LaunchAgents/com.pentacle.satellite.plist
@@ -40,11 +40,11 @@
     <string>__HOST__</string>
     <key>PENTACLE_SATELLITE_WS</key>
     <string>__COORDINATOR_WS__</string>
-    <!-- References (names), never values: ssm:<SecureString name> or file:<0600 file in a 0700 folder>. -->
+    <!-- References (names), never values, pinned to the staged version: ssm:<name>:<version> or file:<0600 file in a 0700 folder>. -->
     <key>PENTACLE_EVENT_PUSH_SECRET_REF</key>
-    <string>ssm:/pentacle/event_push/secret</string>
+    <string>__PUSH_SECRET_REF__</string>
     <key>PENTACLE_EVENT_PUSH_HOST_SECRET_REF</key>
-    <string>ssm:/pentacle/event_push/host_secret/__HOST__</string>
+    <string>__HOST_SECRET_REF__</string>
   </dict>
 
   <key>RunAtLoad</key>

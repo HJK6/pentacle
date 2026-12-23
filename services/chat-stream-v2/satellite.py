@@ -191,7 +191,7 @@ class SatelliteConfig:
     host: str = ""                      # this machine's fleet name; MUST match registry host
     push_secret: str = ""               # values: loaded in process by load_keys(), never from env
     host_secret: str = ""               # per-host HMAC proof for usage/event.push
-    push_secret_ref: str = ""           # push_keys reference (ssm:<name> or file:<path>), not a value
+    push_secret_ref: str = ""           # push_keys reference (ssm:<name>:<version> or file:<path>), not a value
     host_secret_ref: str = ""
     checkout: str = ""                  # git checkout root for auto-update
     session_glob: str = "v2-*"          # tmux session-name filter (pentacle sessions)
@@ -264,6 +264,10 @@ class SatelliteConfig:
             raise push_keys.PushKeyError(
                 "retired key variable present (%s): remove it and set PENTACLE_EVENT_PUSH_SECRET_REF "
                 "and PENTACLE_EVENT_PUSH_HOST_SECRET_REF" % ", ".join(retired))
+        for ref, role in ((self.push_secret_ref, "bearer"), (self.host_secret_ref, "host proof")):
+            if push_keys.is_reference(ref) and not push_keys.is_pinned(ref):
+                raise push_keys.PushKeyError(
+                    f"{role}: the SSM reference must name a version (ssm:<name>:<version>), as staged")
         return replace(
             self,
             push_secret=push_keys.load(self.push_secret_ref, role="bearer", ssm=ssm),

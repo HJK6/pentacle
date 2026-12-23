@@ -4,6 +4,8 @@ A key is named by a reference, never carried as a value: `ssm:<parameter name>`
 (an AWS SSM SecureString, optionally `name:version`) or `file:<absolute path>`
 (a regular file owned by this user, mode 0600, in a folder of mode 0700; `~/`
 expands to this user's home). Exactly one reference per key and no fallback.
+Satellites and the kv reference row accept SSM references only when pinned to a
+version (`is_pinned`), so a later stage never changes what a restart loads.
 
 The value is returned to the caller only. It never goes into the environment,
 an argument, a log line or an error: every error here is `PushKeyError` with a
@@ -15,6 +17,7 @@ that finds one of them set refuses to use any key until it is removed.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -48,8 +51,18 @@ def is_reference(ref: Any) -> bool:
     return False
 
 
+def is_pinned(ref: Any) -> bool:
+    """A reference that always names the same value: a file, or an SSM name with `:<version>`."""
+    return is_reference(ref) and (ref.startswith("file:") or ":" in ref[4:])
+
+
+def refs_digest(row: Any) -> str:
+    """A short digest of the reference row (names only), to match the daemon's key-state line."""
+    return hashlib.sha256(row.encode("utf-8")).hexdigest()[:16] if isinstance(row, str) and row else "none"
+
+
 def parse_refs_row(row: Any) -> dict[str, Any] | None:
-    """The kv reference row `{"secret": ref, "host_secret": {host: ref}}`, every ref well formed
+    """The kv reference row `{"secret": ref, "host_secret": {host: ref}}`, every ref pinned
     and each key stored on its own; else None."""
     try:
         refs = json.loads(row) if row else None
@@ -58,8 +71,8 @@ def parse_refs_row(row: Any) -> dict[str, Any] | None:
     if not isinstance(refs, dict) or set(refs) != {"secret", "host_secret"}:
         return None
     hosts = refs["host_secret"]
-    if (not is_reference(refs["secret"]) or not isinstance(hosts, dict)
-            or not all(isinstance(h, str) and h and is_reference(r) for h, r in hosts.items())
+    if (not is_pinned(refs["secret"]) or not isinstance(hosts, dict)
+            or not all(isinstance(h, str) and h and is_pinned(r) for h, r in hosts.items())
             or len({refs["secret"], *hosts.values()}) != 1 + len(hosts)):
         return None
     return refs

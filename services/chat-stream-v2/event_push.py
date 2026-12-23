@@ -32,6 +32,8 @@ same authenticate-before-side-effect ordering as the fleet stream_token verbs
 (`ledger.ingest`), adapted for a host-level, multi-session agent that is not
 itself a registered session. Fail-closed: with no secret configured coordinator refuses
 every push (`event_push_unconfigured`) rather than accept unauthenticated bytes.
+While kv `event_push.hold` exists (the key switch), every push is refused
+(`event_push_held`) before any key load or side effect.
 
 LOOP RULE / kill switch: `--disable-event-push-ingest` (main.py) makes this verb
 return `event.push.error` `ingest_disabled`; the satellite backs off and keeps
@@ -46,6 +48,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -58,8 +61,8 @@ from ingest import (_identity_key, broadcast_assistant_mirror, codex_source_pane
                     report_broadcast_failure, validate_event_payload)
 from machine_stats import WIRE_VERSION as STATS_WIRE_VERSION, validate_machine_stats
 from message_envelopes import annotate_message_envelope
-from store import (ENTRY_DROPPED, EVENT_PUSH_KEY_REFS_KEY, EVENT_PUSH_LITERAL_HOST_PREFIX,
-                   EVENT_PUSH_LITERAL_SECRET_KEY)
+from store import (ENTRY_DROPPED, EVENT_PUSH_HOLD_KEY, EVENT_PUSH_KEY_REFS_KEY,
+                   EVENT_PUSH_LITERAL_HOST_PREFIX, EVENT_PUSH_LITERAL_SECRET_KEY)
 from tell_proof import is_native_input_event
 
 log = logging.getLogger("chat_streamd_v2.event_push")
@@ -163,6 +166,11 @@ class EventPush:
         self._resolved_keys: dict[str, str] = {}
         self._key_failures: dict[str, float] = {}
         self._key_problem_logged: str | None = None
+        self._key_held = False
+        self._key_row_seen: str | None = None
+        self._key_reported: tuple[Any, ...] | None = None
+        #: The last key-state line's facts (names and booleans only).
+        self.key_report: dict[str, Any] = {}
         #: `usage_provenance.ProvenanceSink`; metadata only, never token admission.
         self.provenance = provenance
         self.hooks = EventPushHooks()
@@ -197,6 +205,8 @@ class EventPush:
 
         if not self.enabled:
             return err("ingest_disabled")
+        if await self._held():
+            return err("event_push_held")
         secret = await self._secret()
         if not secret:
             return err("event_push_unconfigured")
@@ -261,13 +271,47 @@ class EventPush:
             return self._key_state[1]
         refs = await self._check_key_state()
         self._key_state = (now, refs)
+        fingerprint = (self._key_row_seen, self._key_held, refs is not None)
+        if fingerprint != self._key_reported:
+            self._key_reported = fingerprint
+            await self._report_key_state(refs)
         return refs
 
+    async def _held(self) -> bool:
+        await self._key_refs()
+        return self._key_held
+
+    async def report_key_state(self) -> dict[str, Any]:
+        """Check now (start, or on demand) and log the key-state line; see `_report_key_state`."""
+        self._key_state = None
+        self._key_reported = None
+        await self._key_refs()
+        return self.key_report
+
+    async def _report_key_state(self, refs: dict[str, Any] | None) -> None:
+        """One log line, names and booleans only, whenever the row, hold or validity changes:
+        each referenced key loaded or unreadable here, through the admission path. The key
+        switch's `open` reads it as this daemon's own proof before it lifts the hold."""
+        status: dict[str, str] = {"bearer": "unconfigured"}
+        if refs is not None:
+            status["bearer"] = "loaded" if await self._resolve_key(refs["secret"], "bearer") else "unreadable"
+            for host, ref in sorted(refs["host_secret"].items()):
+                loaded = await self._resolve_key(ref, f"host proof ({host})")
+                status[f"host.{host}"] = "loaded" if loaded else "unreadable"
+        digest = self.keys.refs_digest(self._key_row_seen) if self.keys is not None else "none"
+        ok = refs is not None and all(v == "loaded" for v in status.values())
+        self.key_report = {"pid": os.getpid(), "refs": digest, "held": self._key_held, **status}
+        (log.info if ok else log.error)(
+            "event.push keys: pid=%d refs=%s held=%s %s", os.getpid(), digest,
+            "yes" if self._key_held else "no", " ".join(f"{k}={v}" for k, v in status.items()))
+
     async def _check_key_state(self) -> dict[str, Any] | None:
+        self._key_held = await self.store.get(EVENT_PUSH_HOLD_KEY) is not None
         if self.keys is None:
             self._key_problem("event.push refused: no key loader wired")
             return None
         row = await self.store.get(EVENT_PUSH_KEY_REFS_KEY)
+        self._key_row_seen = row
         refs = self.keys.parse_refs_row(row)
         names = [EVENT_PUSH_LITERAL_SECRET_KEY,
                  *(EVENT_PUSH_LITERAL_HOST_PREFIX + h for h in sorted((refs or {}).get("host_secret", {})))]
@@ -590,6 +634,9 @@ class EventPush:
             # Kill switch: refuse without side effects. The satellite keeps its
             # in-memory offsets and backs off, so nothing is lost or duplicated.
             return err("ingest_disabled")
+        if await self._held():
+            # Key switch in progress: refuse before any key load or side effect.
+            return err("event_push_held")
 
         # AUTH before any side effect (fleet authenticate-before-write order).
         secret = await self._secret()

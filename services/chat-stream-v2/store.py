@@ -145,6 +145,9 @@ EVENT_PUSH_KEY_REFS_KEY = "event_push.key_refs"
 #: Retired rows that held key values. Their presence refuses admission until they are deleted.
 EVENT_PUSH_LITERAL_SECRET_KEY = "event_push.secret"
 EVENT_PUSH_LITERAL_HOST_PREFIX = "event_push.host_secret."
+#: While present, every push is refused; set by the key switch, removed only after the
+#: running daemon has reported every referenced key loaded.
+EVENT_PUSH_HOLD_KEY = "event_push.hold"
 EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY = "event_push.target_sha.previous"
 EVENT_PUSH_OBLIGATION_PREFIX = "event_push.obligation."
 # Recovery ranges a host has not drained on this side; unreadable bounds count as undrained.

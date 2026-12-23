@@ -18,8 +18,8 @@ proof key per satellite host. Each key is a separate AWS SSM `SecureString`:
 - `/pentacle/event_push/host_secret/<host>` (one per satellite, never shared)
 
 Every process loads the keys it needs itself, in process (`push_keys.py`), from a
-**reference**, never a value: `ssm:<parameter name>` (optionally `name:version`)
-or, where a host cannot reach SSM at start, `file:<path>` naming a single-line
+**reference**, never a value: `ssm:<parameter name>:<version>`, pinned to the
+staged version (satellites and the reference row refuse an unpinned SSM name), or, where a host cannot reach SSM at start, `file:<path>` naming a single-line
 file owned by the user, mode `0600`, in a folder of mode `0700`
 (e.g. `file:~/.config/pentacle/event_push/secret`). One reference per key; there
 is no fallback.
@@ -35,14 +35,20 @@ refuses every push and logs which source to remove.
   three switch together:
 
   ```json
-  {"secret": "ssm:/pentacle/event_push/secret",
-   "host_secret": {"<host>": "ssm:/pentacle/event_push/host_secret/<host>"}}
+  {"secret": "ssm:/pentacle/event_push/secret:<v>",
+   "host_secret": {"<host>": "ssm:/pentacle/event_push/host_secret/<host>:<v>"}}
   ```
 
-  A changed row is picked up on the next push; values it no longer names leave
-  the process. Write and check it only with `tools/event_push_keys.py` (§0.1).
+  A changed row is picked up within 5 s; values it no longer names leave the
+  process. At start and on every change the daemon logs one line, names and
+  booleans only: `event.push keys: pid=<pid> refs=<digest> held=yes|no bearer=loaded
+  host.<h>=loaded|unreadable …` (ERROR if anything is not loaded). While kv
+  `event_push.hold` exists every push is refused (`event_push_held`). Write and
+  check these rows only with `tools/event_push_keys.py` (§0.1).
 - **Satellite**: the launcher sets `PENTACLE_EVENT_PUSH_SECRET_REF` and
-  `PENTACLE_EVENT_PUSH_HOST_SECRET_REF` beside `PENTACLE_SATELLITE_HOST` and
+  `PENTACLE_EVENT_PUSH_HOST_SECRET_REF` (the `__PUSH_SECRET_REF__` and
+  `__HOST_SECRET_REF__` placeholders, filled with the two lines
+  `event_push_keys.py launcher --refs <staged refs> --host <host>` prints) beside `PENTACLE_SATELLITE_HOST` and
   `PENTACLE_SATELLITE_WS` (see the two templates in this folder). The satellite
   needs read access to its own two parameters only.
 
@@ -51,26 +57,37 @@ stores them in process, so no value passes through a command argument or a shell
 
 ### 0.1 Replacing all three keys
 
-Replace the three together; there is no dual-key period. Use
-`tools/event_push_keys.py`, which prints names, versions and yes/no only:
+Replace the three together; there is no dual-key period. **Never restore a
+database copy from before the switch**: it brings the retired literal rows back,
+and older code would admit the old keys again. Recovery is forward only.
+`tools/event_push_keys.py` prints names, versions and yes/no only:
 
-1. Stop both satellites (`launchctl bootout` / `systemctl --user stop`) after their
-   acknowledged offsets cover their sources; confirm each is inactive.
-2. `event_push_keys.py stage --hosts <h1>,<h2> --refs <new file>` — generates the
-   three keys in process, stores each as a new SecureString version and writes a
-   refs file pinned to those versions (names and versions only).
-3. `event_push_keys.py check --db <sessions.db> --refs <file>` — each reference is
-   well formed and loads, all three differ, none equals a retired literal; lists
-   any retired source that remains (booleans and names only).
-4. `event_push_keys.py switch --db <sessions.db> --refs <file>` — one transaction writes the
-   reference row and deletes the retired literal rows, then an in-memory,
-   non-writing admission check proves the old bearer is refused (`unauthorized`)
-   and each old proof key is refused with the new bearer (`unauthorized_source_host`).
-   The deleted rows are zeroed in place (`secure_delete`) and the WAL is truncated.
-5. Start the satellites one after the other and verify fresh stats and events. A
-   satellite that is offline stays refused with its old keys and catches up from
-   its kept offsets once its launcher names its new key and it is started.
+1. `stage --hosts <h1>,<h2> --refs <new file>`: generates the keys in process,
+   stores each as a new SecureString version, writes the refs file pinned to them.
+2. `launcher --refs <file> --host <h>`: the two lines for that host's template.
+3. Stop the satellites after their acknowledged offsets cover their sources, and
+   let their last observations age past 60 s.
+4. `check --db <sessions.db> --refs <file>`, then `switch` with the same arguments.
+   `switch` needs a retired row for the bearer and every host, loads every new key,
+   and runs six admission checks through `EventPush.handle_push` over a read-only
+   view of the database after the switch: old bearer `unauthorized`, new bearer
+   admitted, per host new proof admitted and old proof `unauthorized_source_host`.
+   Only if all are true does one transaction set `event_push.hold`, write the
+   reference row and delete the retired rows (zeroed in place, `secure_delete`;
+   WAL truncated, `wal_truncated`). A retry finds no retired rows and exits 2.
+   Older code, which cannot read the hold, now finds no key and refuses everything.
+5. Release the daemon. Its pin step finds no recent observation and exits 8 with
+   the pin unchanged; read back the serving SHA and the pin.
+6. `open --db … --refs … --log <PENTACLE_LOG_PATH> --pid <serving pid>`: removes the
+   hold only if the row equals the refs file and that daemon's newest key-state line
+   names this row, `held=yes`, and every key `loaded`.
+7. Start each required satellite at the release with
+   `PENTACLE_SATELLITE_NO_AUTOUPDATE=1` (its mismatched pushes count as
+   observations), run the pin step `--stage <release>`, confirm the pin reads the
+   release, then restart the satellite without that line during the 420 s wait.
+   An optional satellite starts with its new launcher whenever it is back.
 
+`hold --db …` sets the hold at any time (no checks), to stop all admission.
 Rollback restores only non-secret configuration and repairs forward with fresh
 keys. Never put an exposed key back.
 

@@ -1473,6 +1473,11 @@ async def run(args: argparse.Namespace) -> int:
         except Exception:  # noqa: BLE001 - stay closed rather than stop the daemon
             log.exception("retro guidance tables could not be initialised; its verbs stay unavailable")
     log.info("startup phase=store_start duration_s=%.6f", time.monotonic() - startup_phase_started)
+    # Load every referenced push key now, so a refusal is logged at start rather than on first traffic.
+    key_state_task = asyncio.create_task(event_push.report_key_state())
+    key_state_task.add_done_callback(
+        lambda task: task.cancelled() or task.exception() is None
+        or log.error("event.push keys: start check failed (%s)", type(task.exception()).__name__))
     if server.authority_restore is not None:
         await server.authority_restore.initialize()
     await store.mark_work_index_pending()
