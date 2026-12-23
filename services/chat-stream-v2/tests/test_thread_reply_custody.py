@@ -18,7 +18,7 @@ from test_thread_post_wire import daemon, grant
 from test_thread_publish_tags import run
 from test_thread_registry import command
 from test_thread_replies import MODE, notices, prepare, setting, tick
-from test_thread_reply_wire import BODY, cli, setup
+from test_thread_reply_wire import assert_return_reference, cli, setup
 
 RETURN = "thread_lead_return"
 
@@ -123,7 +123,7 @@ async def test_return_follows_route_across_transfer(tmp_path, monkeypatch, when)
         await command(h, "lead.clear", h.thread)
         await tick(h)
         notice, = await notices(h, RETURN)
-        assert BODY in notice["body"]
+        assert_return_reference(notice, h.thread, "lead_silent" if when == "before" else "no_lead")
         assert (notice["recipient_stream_id"], json.loads(notice["metadata"])["root_generation"]) == h.desk
         if when == "second_transfer":
             actor, generation = h.desk
@@ -162,6 +162,7 @@ def test_copy_custody_does_not_decide_reply_custody(tmp_path, change):
         proof = _DelayedUserProof()
         proof.landed = change != "unproved"
         queue = OutboundNoticeQueue(h.store, Comms(h.store, sessions, _CodexNoticeSpawn(tmux), submission_proof=proof))
+        suppressed = change in {"final", "retagged", "replace"}
         if change == "failed":
             assert await h.store.claim_outbound_notice(identity, owner=queue.owner, lease_s=30)
             assert await h.store.terminal_outbound_notice(identity, owner=queue.owner, reason="failed",
@@ -176,11 +177,19 @@ def test_copy_custody_does_not_decide_reply_custody(tmp_path, change):
                 assert not landed
                 queue._past_settle_deadline = lambda _: True
                 assert not await queue.deliver_now(identity)
+            elif suppressed:
+                assert not landed
+                assert not await h.store.get_tell_delivery(notice["tell_id"])
             else:
-                assert landed
-            assert len(tmux.pastes) == 1
+                # Changing the mode leaves the original duty held until the return tick.
+                assert change == "mode_off" and landed
+            assert len(tmux.pastes) == (0 if suppressed else 1)
         view = await command(h, "show", h.thread)
-        assert view["delivery"]["copy"]["state"] == (change if change in {"failed", "unproved"} else "landed")
+        copy = view["delivery"]["copy"]
+        if suppressed:
+            assert copy["state"] == "failed" and copy["reason"] == "thread_reply_superseded"
+        else:
+            assert copy["state"] == ("landed" if change == "mode_off" else change)
         assert view["delivery"]["copy"]["stream_id"] == h.lead["stream_id"]
         if change == "replace":
             with pytest.raises(ValueError, match="thread_lead_unverified"):

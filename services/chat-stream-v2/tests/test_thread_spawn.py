@@ -181,25 +181,31 @@ def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(
                 install_transcript(h, monkeypatch)
                 sent = await client.rpc("send", to_stream_id=SEAT_B, request_id="registered-input",
                                         optimistic_id="registered-input", text=question)
+                if timing in {"detached", "during-gap"}:
+                    assert sent.get("error_code") == "thread_chat_stale" and h.inputs_at(SEAT_B) == 0
+                    if timing == "during-gap":
+                        await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+                    await filing.tick()
+                    assert not await h.store.get_send_receipt(SEAT_B, "registered-input")
+                    return
                 assert sent["submission_confirmed"] and h.inputs_at(SEAT_B) == 1
                 await native_event(h, SEAT_B, answer, "assistant", "new-final")
                 # Delay filing across a registration or reassignment of the very same generation.
                 if timing in {"before-registration", "retry"}:
                     await register()
-                if timing == "during-gap":
-                    await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
                 original = await h.store.fetch_session_event_tail(SEAT_B, limit=10)
                 await filing.tick()
                 assert await h.store.fetch_session_event_tail(SEAT_B, limit=10) == original
                 if timing == "returned-lead":
-                    # A turn filed before the lead left stays. One sent in the gap never joins.
+                    # A turn filed before the lead left stays. A send in the gap is refused.
                     await rpc(h, "thread.lead.clear", desk, thread_id=identity)
-                    for key in ("gap", "later"):
-                        if key == "later":
-                            await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
-                        assert (await client.rpc("send", to_stream_id=SEAT_B, request_id=key, optimistic_id=key,
-                                                 text=key + question))["submission_confirmed"]
-                        await native_event(h, SEAT_B, key + answer, "assistant", key + "-final")
+                    refused = await client.rpc("send", to_stream_id=SEAT_B, request_id="gap", optimistic_id="gap",
+                                               text="gap" + question)
+                    assert refused.get("error_code") == "thread_chat_stale"
+                    await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+                    assert (await client.rpc("send", to_stream_id=SEAT_B, request_id="later", optimistic_id="later",
+                                             text="later" + question))["submission_confirmed"]
+                    await native_event(h, SEAT_B, "later" + answer, "assistant", "later-final")
                     await filing.tick()
                 if timing == "unconfirmed-close":
                     await close_lead(h, binding)

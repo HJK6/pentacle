@@ -202,6 +202,10 @@ class AttachmentFetchError(RuntimeError):
     pass
 
 
+class _RestageNotice(Exception):
+    """The attachment was refused before reservation. Stage only the original notice."""
+
+
 class AttachmentStageError(RuntimeError):
     pass
 
@@ -1091,6 +1095,8 @@ class Comms:
             wire = body
             msg.pop("_front_desk_attachment", None)
             msg.pop("_front_desk_wire", None)
+            if callable(msg.get("_thread_work_check")):
+                raise _RestageNotice(wire)
             return wire
 
         async def before_paste(watermark):
@@ -1260,7 +1266,8 @@ class Comms:
         else:
             # Only the stored delivery carries the boot; the reply never does.
             delivery["prepared_boot_id"] = self.store.boot_id
-            await self.store.put_tell_delivery(tell_id, envelope)
+            check = msg.get("_thread_work_check")
+            await self.store.put_tell_delivery(tell_id, envelope, thread_work_check=check if callable(check) else None)
 
     def _tell_reply(
         self,
@@ -1758,7 +1765,7 @@ class Comms:
         provider = str((row or {}).get("provider") or "")
         advisor_rule = msg.get("_advisor_rule_dispatch") is True
         proof_provider = provider in SUBMIT_PREDICATES
-        if msg.get("_notification_answer_generation") and not proof_provider:
+        if (msg.get("_notification_answer_generation") or callable(msg.get("_thread_work_check"))) and not proof_provider:
             raise VerbError("bad_request", "answer delivery requires a supported USER-proof provider")
         if advisor_rule and not proof_provider:
             raise VerbError("advisor_rule_advisor_unverified", "advisor delivery requires USER-event proof")
@@ -1907,10 +1914,21 @@ class Comms:
             proof = EventProof("proven" if confirmed else "pending", stream_id, watermark.daemon_seq)
             return confirmed, 1, proof, watermark, None
         async with self._account_input_guard(stream_id, claim=True, execution=preserve_newlines, recovery_verb=recovery_verb):
-            if before_paste is not None and isinstance(replacement := await before_paste(watermark), str):
-                body = replacement
             msg = _POOL_INPUT_MESSAGE.get()
-            if msg and callable(msg.get("_promise_admission")):
+            staged = msg and callable(msg.get("_thread_work_check"))
+            if not staged and before_paste is not None and isinstance(replacement := await before_paste(watermark), str):
+                body = replacement
+            if staged:
+                # Commit the check and tell reservation together after load-buffer.
+                # A refusal leaves neither an input nor a possible-input receipt.
+                async def reserve():
+                    await before_paste(watermark)
+                try:
+                    await tmux.paste(name, body, before_body=reserve)
+                except _RestageNotice as retry:
+                    body, = retry.args
+                    await tmux.paste(name, body, before_body=reserve)
+            elif msg and callable(msg.get("_promise_admission")):
                 await msg["_promise_paste"](msg, tmux, name, body)
             elif preserve_newlines:
                 if urgent:
@@ -2395,6 +2413,8 @@ class Comms:
                     await qa_dispatch.start_existing_review(
                         self.store, plan.message, target, plan.qa_commission, continuing=entered)
                     entered = True
+                if plan.meta.get("_registered_chat"):
+                    self.store.registered_chat.check_operator(self, plan.message["_auth_context"])
                 yield
 
         before: str | None = None
@@ -2414,10 +2434,18 @@ class Comms:
         plan.use_transcript_proof = provider in ("codex", "claude") and self._ingest_reads(target)
         if not plan.use_transcript_proof:
             before = before if before is not None else await tmux.capture(name)
+        async def before_body():
+            if plan.receiver is not None:
+                await plan.receiver.arm()
+            if plan.meta.get("_registered_chat"):
+                self.store.registered_chat.check_operator(self, plan.message["_auth_context"])
+
+        # load-buffer can yield after the account guard. Recheck just before paste-buffer.
+        staged = {"before_body": before_body} if plan.receiver is not None or plan.meta.get("_registered_chat") else {}
         observation: list[str] = []
         if provider not in SUBMIT_PREDICATES:
             async with input_guard(claim=True, recovery_verb="send"):
-                pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
+                pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text, **staged)
             confirmed = await measure("proof_poll_ms", self.spawnctl._await_marker,
                 name, receipt_needle(plan.wire_text), RECEIPT_TIMEOUT_S, since=before, tmux=tmux, observation=observation,
             )
@@ -2441,9 +2469,7 @@ class Comms:
 
         async def submit_once(on_enter=None):
             options = {"on_enter": on_enter} if on_enter is not None else {}
-            if plan.receiver is not None:
-                options["before_body"] = plan.receiver.arm
-            result = await measure("paste_ms", tmux.paste, name, plan.wire_text, **options)
+            result = await measure("paste_ms", tmux.paste, name, plan.wire_text, **staged, **options)
             if plan.receiver is not None:
                 await plan.receiver.release()
             return result
@@ -2653,12 +2679,13 @@ class Comms:
                 if delivery is None:
                     raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
                 await delivery.check(public, locked=False)
+            chat = plan.meta.get("_registered_chat")
             queued_binding = (getattr(self, "queued_send_now", None) is not None
                 and (plan.message.get("_auth_context") or {}).get("operator_authenticated"))
             lifecycle = (
                 self.sessions._lifecycle_lock(host, name)
                 if qa_generation is not None or assistant_generation is not None or voice_generation is not None
-                or direct is not None or public is not None or queued_binding
+                or direct is not None or public is not None or chat or queued_binding
                 or (row or {}).get("provider") == "claude" else nullcontext()
             )
             # An alias send holds the FD gate through physical input, so a
@@ -2668,6 +2695,9 @@ class Comms:
                             if isinstance(plan.message.get("_assistant_alias_binding"), dict) else nullcontext())
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
             input_fence = delivery.fence(public, receipt_id) if public is not None else nullcontext()
+            if chat:
+                input_fence = self.store.registered_chat.input_guard(
+                    self, target, request_id, self._send_provenance(plan.message)[1], chat)
             async with binding_gate, lifecycle, self._pane_input_lock(target), input_fence as receiver:
                 plan.receiver = receiver
                 if public is not None:
@@ -3050,8 +3080,19 @@ class Comms:
         # Store binds a new alias or claims input in the same serialized decision.
         from_stream_id, actor_stream_id, actor_trusted = self._send_provenance(plan.message)
         public_claim = msg.get("_thread_public_delivery")
+        plan.meta.pop("_registered_chat", None)
         if public_claim is not None:
             plan.meta["_thread_public_append"] = public_claim
+        elif actor_trusted and str(actor_stream_id).startswith("operator:") and not msg.get("_thread_direct_delivery"):
+            binding = msg.get("_registered_chat")
+            if "_registered_chat" not in msg and self.store.registered_chat is not None:
+                binding = await self.store.registered_chat.ingress(
+                    self.store, target, actor_stream_id, msg.get("expected_session_generation"))
+            if (binding and binding["stream_id"] != target or
+                    "_voice_chat_assignment" in msg and msg["_voice_chat_assignment"] != binding):
+                raise VerbError("thread_chat_stale", "The registered Chat assignment changed", phase="not_started")
+            if binding:
+                plan.meta["_registered_chat"] = binding
         if self.front_desk_digest is not None:
             fact = self.front_desk_digest.delivery(target, msg, "send", request_id)
             if fact is not None:

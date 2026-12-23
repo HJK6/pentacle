@@ -311,7 +311,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
             if action == "thread.finish":
                 from store_work_lanes import require_accountable_source_retained
                 require_accountable_source_retained(conn, identity)
-                lifecycle.check_close(conn, identity, questions_path, report_error)
+                lifecycle.check_close(conn, identity, questions_path, report_error, return_delegations=True)
 
     event = conn.execute("""INSERT INTO v2_thread_events
         (thread_id,operation,title,actor,actor_generation,created_at) VALUES (?,?,?,?,?,?)""",

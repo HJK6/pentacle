@@ -73,7 +73,8 @@ def instructions(message, start, acknowledged=False):
 
 
 def instruction_text(item):
-    lines = [item["instruction"]]
+    lines = [item["instruction"], "To cover a set, run agent-orch thread-ledger thread pending-replies "
+             "THREAD_ID and add --reply-set DIGEST to the reply."]
     if "return_at" in item:
         lines.append(f"{assistant_title()} takes over at {item['return_at']} if you have not replied.")
     return "\n".join([*lines, item["ack_command"], item["final_command"]])
@@ -144,12 +145,11 @@ def matches(targets, thread_id):
     return [value for kind, value in targets if kind == "thread"] == [thread_id]
 
 
-_OPEN = """FROM v2_thread_lead_deliveries d JOIN v2_assistant_composite_routes r
+def open_inputs():
+    from store_routing import pending_input
+    return f"""FROM v2_thread_lead_deliveries d JOIN v2_assistant_composite_routes r
             ON r.stream_id=d.stream_id AND r.input_identity=d.message_id
-         WHERE d.stream_id=? AND r.delivery_state='landed' AND NOT EXISTS (
-             SELECT 1 FROM v2_assistant_composite_publications p
-             WHERE p.stream_id=d.stream_id AND p.reply_to_message_id=d.message_id
-             AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final'))"""
+         WHERE d.stream_id=? AND r.delivery_state='landed' AND {pending_input()}"""
 
 
 def show(conn, stream, thread_id):
@@ -157,7 +157,7 @@ def show(conn, stream, thread_id):
 
     now = time.time()
     current, previous, lines = [], [], []
-    rows = conn.execute(f"""SELECT d.message_id,r.route_json {_OPEN}
+    rows = conn.execute(f"""SELECT d.message_id,r.route_json {open_inputs()}
         AND d.thread_id=? AND d.duty='lead' ORDER BY r.created_at,r.rowid""", (stream, thread_id))
     for row in rows:
         message = row["message_id"]
@@ -200,6 +200,55 @@ def _reason(conn, store, route, thread, acknowledged, now):
         return "lead_silent"
 
 
+def check_notice(owner, conn, tell_id, delivery):
+    """Recheck the original duty and its audience in the tell reservation."""
+    import thread_leads
+    import thread_tags as tags
+    from sessions import VerbError
+    from store_host_transfer import successor
+    from store_routing import _member_answered_conn, _member_finalized_conn
+
+    def stale():
+        raise VerbError("thread_reply_superseded", phase="not_started")
+
+    generation = delivery.get("notification_answer_generation") or delivery.get("proof_generation")
+    recipient = delivery["to_stream_id"], generation
+    notice = conn.execute("""SELECT * FROM v2_outbound_notices WHERE notice_id=? AND tell_id=?
+        AND lease_owner=? AND recipient_stream_id=? AND terminal_at IS NULL AND delivered_at IS NULL""",
+        (tell_id, tell_id, owner, recipient[0])).fetchone()
+    if not notice or not thread_leads.seat_active(conn, *recipient):
+        stale()
+    if notice["kind"] == "thread_delivery":
+        row = conn.execute("SELECT * FROM v2_thread_lead_deliveries WHERE notice_id=?", (tell_id,)).fetchone()
+        if (not row or "thread" not in tags.routing_kinds(conn)
+                or not thread_leads.lead_may_read(conn, *recipient, row["thread_id"])):
+            stale()
+        stream, key = row["stream_id"], row["message_id"]
+        if (not matches(tags.live_tags(conn, ("operator_message", stream, key)), row["thread_id"])
+                or row["duty"] == "lead" and (not held(conn, stream, key) or _member_finalized_conn(conn, stream, key))):
+            stale()
+        return
+    kind, _, dispatch = tell_id.partition(":")
+    route = conn.execute("""SELECT * FROM v2_assistant_composite_routes
+        WHERE dispatch_id=? AND routing_state='resolved'""", (dispatch,)).fetchone()
+    if (not route or kind != notice["kind"]
+            or successor(conn, route["route_target"], route["route_target_generation"]) != recipient):
+        stale()
+    stream, key = route["stream_id"], route["input_identity"]
+    if kind == RETURN_KIND:
+        if not returned(conn, stream, key) or _member_finalized_conn(conn, stream, key):
+            stale()
+    elif (kind != "dispatch_no_reply" or held(conn, stream, key) or returned(conn, stream, key)
+          or _member_answered_conn(conn, stream, key)):
+        stale()
+    # A transfer readdresses the notice and restarts delivery of the original
+    # dispatch at intent. Keep its first attempt until that input lands.
+    if route["delivery_state"] in ("intent", "committed_pending", "uncertain"):
+        raise VerbError("thread_reply_waiting", phase="not_started")
+    if route["delivery_state"] != "landed":
+        stale()
+
+
 def _notify(conn, route, thread, reason, acknowledged):
     from outbound_notices import ensure_notice_marker
     from store_host_transfer import successor
@@ -210,9 +259,9 @@ def _notify(conn, route, thread, reason, acknowledged):
     stream, dispatch = route["stream_id"], route["dispatch_id"]
     recipient, generation = successor(conn, route["route_target"], route["route_target_generation"])
     notice = RETURN_KIND + ":" + dispatch
-    lines = [f"Thread {thread['thread_id']} {thread['title']}",
+    lines = [f"Thread {thread['thread_id']}",
              f"Message {route['input_identity']} returned to you ({reason}). Lead acknowledged: "
-             + ("yes" if acknowledged else "no"), route["body"]]
+             + ("yes" if acknowledged else "no"), "A final answer is still due, even after acknowledgment."]
     if not acknowledged and _requires_classification_conn(conn, route):
         lines.append(pending_replies_command(stream, dispatch))
     else:
@@ -233,7 +282,7 @@ def _return_one(conn, store, stream, message):
 
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        route = conn.execute(f"SELECT r.*,d.thread_id {_OPEN} AND d.message_id=? AND {HELD}",
+        route = conn.execute(f"SELECT r.*,d.thread_id {open_inputs()} AND d.message_id=? AND {HELD}",
                              (stream, message)).fetchone()
         if not route:
             return
@@ -266,7 +315,7 @@ async def return_due(composite):
     if await ledger.store.read_feature(lambda conn: bool(thread_lifecycle.due_returns(conn, stream))):
         await ledger.write(resume)
     messages = await ledger.store.read_feature(lambda conn: [row[0] for row in conn.execute(
-        f"SELECT d.message_id {_OPEN} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
+        f"SELECT d.message_id {open_inputs()} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
     for message in messages:
         await ledger.write(lambda conn: _return_one(conn, ledger.store, stream, message))
     from thread_work_notice import tick
