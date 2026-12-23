@@ -1,5 +1,6 @@
 'use strict';
 const { setLaneHue } = require('./thread_filing');
+const { threadFactLabel } = require('../../pentacle-chat-core/src/services/threadFactLabels.ts');
 
 function statusDate(value) {
   if (!value) return '';
@@ -43,7 +44,7 @@ function statusHistory(model, decisionsOnly) {
   const authored = (decisionsOnly ? state.decisions : state.events) || [];
   const rows = authored.map(row => ({
     row, key: 'record:' + row.sequence, when: row.saved_at,
-    label: { objective: 'Objective', check: row.state === 'met' ? 'Criterion met' : 'Criterion open', decision: 'Decision', progress: 'Status updated' }[row.kind],
+    label: threadFactLabel(row) ?? { check: row.state === 'met' ? 'Criterion met' : 'Criterion open', progress: 'Status updated' }[row.kind],
     keyEvent: row.kind === 'decision',
   }));
   for (const row of model.eventHistory || []) {
@@ -195,7 +196,7 @@ function renderThreadStatusContent(root, model, {
       : toggle ? button('thread-status-event-copy', '', () => onToggle(item.key))
         : node('div', 'thread-status-event-copy');
     if (toggle && !item.question) copy.setAttribute('aria-expanded', String(isOpen));
-    copy.append(node('small', '', item.label + (isSuperseded ? ' · Superseded' : '')),
+    copy.append(node('small', '', item.label),
       node('b', '', eventText(row) || item.question?.title || item.label));
     const time = node('time', '', date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }));
     time.setAttribute('datetime', item.when);

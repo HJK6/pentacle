@@ -204,7 +204,7 @@ const chatWindow = createChatWindow({
       const seat = threadSeat();
       const bound = seat && element === cards[seat].transcript && threadContext?.id && threadStream() === id;
       return { home: element === assistantInner,
-        thread: bound ? { id: threadContext.id, receipts: threadContext.receipts, summary: threadContext.summaryModel?.summary } : null };
+        thread: bound ? { id: threadContext.id, receipts: threadContext.receipts, summary: threadContext.summaryModel?.summary, hue: threadContext.summaryModel?.hue } : null };
     },
   },
   actions: { cc },
@@ -410,7 +410,7 @@ function updateThreadSummary(control, id, model, actions) {
   if (seat && stream && cards[seat].id === stream) {
     const card = cards[seat]; card.updateThreadSummary(model, actions);
     chatFor(card.transcript).setQuestions(questionsControl, { threadId: id, questions: model.questions, verify: actions.verifyQuestion });
-    chatWindow.updateNativeSummary(card.transcript, stream, model.summary);
+    chatWindow.updateNativeSummary(card.transcript, stream, model.summary, model.hue);
   }
 }
 function colorThreadMark(control, id, hue) {
