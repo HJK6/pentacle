@@ -1074,3 +1074,45 @@ test('a prepared page that cannot be written still publishes the named source pi
   const [view] = x.revision(published.revision_id).manifest.views;
   assert.deepEqual([view.compatibility.status, view.screenshots[0].path, view.prepared], ['screenshot/video-only', 'source/still.png', undefined]);
 });
+
+// A finished revision with one recorded flow, made with the same profile a re-record will use.
+async function recordedFlow(root) {
+  const made = await fixture.revision(root, { mediaBytes: 10, configure: d => { d.flows[0].steps = [{ action: 'click', name: 'Open', selector: '#session' }, { action: 'assert', name: 'Opened', selector: '#state' }]; } });
+  const file = path.join(made.dir, 'manifest.json'), manifest = L.readJson(file), flow = manifest.flows[0];
+  fs.renameSync(path.join(made.dir, 'videos/large.mp4'), path.join(made.dir, 'videos/media.mp4'));
+  fs.renameSync(path.join(made.dir, 'videos/raw.webm'), path.join(made.dir, 'videos/media.webm'));
+  fs.writeFileSync(path.join(made.dir, 'screenshots/media-00.png'), 'earlier flow picture');
+  Object.assign(manifest.profile, { capture: fixture.PROFILE, recorder_sha256: L.sha256(fs.readFileSync(require.resolve('../lib/design_record.cjs'))), playwright: require('playwright/package.json').version });
+  manifest.input_id = L.inputIdentity(manifest.provenance, manifest.profile);
+  Object.assign(flow, { video: 'videos/media.mp4', recording: 'videos/media.webm', screenshots: [{ name: 'Initial state', path: 'screenshots/media-00.png' }], compatibility: { status: 'offline-interactive', reason: 'recorded earlier' }, generated: R.binding(manifest, flow, fixture.PROFILE.browser, flow.viewport) });
+  delete manifest.revision_id; L.atomicJson(file, manifest);
+  return { dir: made.dir, manifest: L.finalize(made.dir) };
+}
+// Takes the flow's first picture, then has nothing to click.
+function browserFailingAtClick() {
+  const locator = { first: () => locator, waitFor: async () => {}, evaluate: async () => {}, click: async () => { throw new Error('nothing to click'); } };
+  const page = { on() {}, setContent: async () => {}, locator: () => ({ evaluate: async () => {} }), frameLocator: () => ({ locator: () => locator }), screenshot: async ({ path: file }) => fs.writeFileSync(file, 'half a flow'), video: () => ({ path: async () => '' }) };
+  const context = { on() {}, route: async () => {}, newPage: async () => page, close: async () => {} };
+  return { version: () => 'fake-1', isConnected: () => true, close: async () => {}, newContext: async () => context };
+}
+
+test('a flow that fails to record again keeps no earlier recording and cannot be selected', async t => {
+  const root = scratch(t), library = path.join(root, 'library'), earlier = await recordedFlow(path.join(root, 'earlier'));
+  L.publishRevision({ dir: earlier.dir, library });
+  const dir = path.join(root, 'derived'); fs.cpSync(earlier.dir, dir, { recursive: true });
+  const copy = L.readJson(path.join(dir, 'manifest.json')); delete copy.revision_id; delete copy.files; L.atomicJson(path.join(dir, 'manifest.json'), copy);
+  t.mock.method(require('playwright').chromium, 'launch', async () => browserFailingAtClick());
+  await assert.rejects(R.recordRevision(dir, { profile: fixture.PROFILE, capture: async ({ file }) => fs.writeFileSync(file, fixture.PNG) }), /nothing to click/);
+  const [flow] = L.readJson(path.join(dir, 'manifest.json')).flows;
+  assert.deepEqual(flow.compatibility, { status: 'incomplete', reason: 'nothing to click' });
+  for (const key of ['video', 'recording', 'screenshots', 'generated', 'media_info']) assert.equal(flow[key], undefined, key);
+  assert.equal(fs.readFileSync(path.join(dir, 'screenshots/media-00.png'), 'utf8'), 'earlier flow picture');
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'videos')).sort(), ['media.mp4', 'media.webm']);
+  const failed = L.finalize(dir), refused = /flow media is incomplete: nothing to click/;
+  assert.throws(() => L.publishRevision({ dir, library }), refused);
+  // Held in a library as another writer could leave it: still readable, never selectable.
+  fs.cpSync(dir, path.join(library, 'projects/example/revisions', failed.revision_id), { recursive: true });
+  assert.equal(L.createLibraryReader(library).revision('example', failed.revision_id).manifest.revision_id, failed.revision_id);
+  assert.throws(() => L.rollback({ library, project: 'example', revision: failed.revision_id }), refused);
+  assert.equal(L.createLibraryReader(library).selected('example').manifest.revision_id, earlier.manifest.revision_id);
+});
