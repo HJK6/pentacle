@@ -265,8 +265,11 @@ the shared normalizer emits an `ERROR` event. Local ingestion and satellite
 ingestion retain it in the ordinary event tail, so chat and inspection show why
 a turn stopped even when Codex emitted no final assistant message.
 
-Capacity failures use fixed text identifying `server_overloaded`; other errors
-use a fixed generic message. Arbitrary provider messages and details are not
+Capacity failures use fixed text identifying `server_overloaded`. Provider
+policy refusals use fixed text identifying `cyber_policy` and advise against
+resubmitting the same request, since a retry draws the same refusal; they are
+not capacity failures and never start a capacity retry. Other errors use a
+fixed generic message. Arbitrary provider messages and details are not
 copied. The event includes the turn ID and an allowlisted error code. Turn IDs
 provide replay identity, so re-reading a completion does not duplicate it.
 Successful completions and token bookkeeping remain excluded. This visibility

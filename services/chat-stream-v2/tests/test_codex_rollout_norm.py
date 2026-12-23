@@ -18,7 +18,9 @@ SERVICE_DIR = Path(__file__).resolve().parents[1]
 from claude_jsonl_norm import normalize_claude_jsonl_records  # noqa: E402
 from codex_rollout_norm import (  # noqa: E402
     codex_session_identity,
+    normalize_codex_rollout_record,
     normalize_codex_rollout_records,
+    normalize_codex_rollout_records_grouped,
 )
 from store import INBOUND_TURN_KINDS  # noqa: E402
 
@@ -93,6 +95,57 @@ def test_capacity_error_does_not_copy_provider_message_or_extra_fields() -> None
     events = normalize_codex_rollout_records([record], host="h", session_name="v2-codex")
     assert len(events) == 1
     assert "private-provider-detail" not in json.dumps(events)
+
+
+def _policy_refusal(turn_id: str, ordinal: int) -> dict:
+    record = copy.deepcopy(_records("codex_terminal_error.jsonl")[-1])
+    record["ordinal"] = ordinal
+    record["payload"]["turn_id"] = turn_id
+    record["payload"]["error"] = {"message": "private-provider-detail", "details": "private-provider-detail",
+                                  "codex_error_info": "cyber_policy"}
+    return record
+
+
+def _ingest_both_paths(records: list[dict]) -> dict[str, list[dict]]:
+    """Local ingest normalizes per record; satellite ingest uses the grouped span."""
+    local = [event for record in records for event in normalize_codex_rollout_record(
+        record, host="h", session_name="v2-codex", session_id="fixture-native")]
+    satellite = [event for group in normalize_codex_rollout_records_grouped(
+        records, host="h", session_name="v2-codex", session_id="fixture-native") for event in group]
+    return {"local": local, "satellite": satellite}
+
+
+def test_policy_refusal_is_named_once_per_turn_and_advises_stopping_on_both_paths() -> None:
+    first, second = _policy_refusal("turn-public-1", 4), _policy_refusal("turn-public-2", 9)
+    replay = copy.deepcopy(first)
+    replay.pop("ordinal")
+    for path, events in _ingest_both_paths([first, replay, second]).items():
+        assert [e["kind"] for e in events] == ["ERROR"] * 3, path
+        assert all(e["raw"]["provider_error_code"] == "cyber_policy" for e in events), path
+        assert all("cyber_policy" in e["text"] and "Do not resubmit" in e["text"] for e in events), path
+        assert [e["raw"]["turn_id"] for e in events] == ["turn-public-1", "turn-public-1", "turn-public-2"]
+        # A replay of the same turn dedups durably; a distinct turn stays distinct.
+        identities = {e["raw"]["jsonl_record_uuid"] for e in events}
+        assert len(identities) == 2, path
+        assert "private-provider-detail" not in json.dumps(events), path
+        assert all(e["kind"] not in INBOUND_TURN_KINDS for e in events), path
+
+
+@pytest.mark.parametrize("native_code,expected", [
+    ("server_overloaded", "server_overloaded"),
+    ({"response_too_many_failed_attempts": {"http_status_code": 429}}, "provider_throttled"),
+    ("future-error-code", "unknown"),
+    ("CYBER_POLICY", "unknown"),
+    ({"cyber_policy": "private-provider-detail"}, "unknown"),
+])
+def test_policy_label_leaves_other_terminal_error_labels_unchanged(native_code, expected) -> None:
+    record = _policy_refusal("turn-public-1", 4)
+    record["payload"]["error"]["codex_error_info"] = native_code
+    for path, events in _ingest_both_paths([record]).items():
+        assert len(events) == 1, path
+        assert events[0]["raw"]["provider_error_code"] == expected, path
+        assert "Do not resubmit" not in events[0]["text"], path
+        assert "private-provider-detail" not in json.dumps(events), path
 
 
 @pytest.mark.parametrize("record", [None, [], {}, {"type": "event_msg", "payload": None}])

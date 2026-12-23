@@ -213,6 +213,11 @@ def normalize_codex_rollout_record(
         code = error.get("codex_error_info") if isinstance(error, dict) else None
         if code == "server_overloaded":
             text = "Codex turn failed: selected model is at capacity (server_overloaded)."
+        elif code == "cyber_policy":
+            # A policy refusal is not an outage: resubmitting the same request
+            # draws the same refusal, so the fixed text advises stopping.
+            text = ("Codex turn refused by provider policy (cyber_policy). "
+                    "Do not resubmit the same request.")
         elif (
             isinstance(code, dict)
             and isinstance(code.get("response_too_many_failed_attempts"), dict)
