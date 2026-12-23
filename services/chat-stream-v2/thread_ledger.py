@@ -1385,14 +1385,17 @@ class ThreadLedger:
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
                                      tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
                                      tags.STATUS_ENFORCEMENT)
+                value = args.get("value")
                 if name == tags.STATUS_ENFORCEMENT and role == "desk":
-                    thread_status_enforcement.authorize_desk_setting(conn, self, args, actor, generation)
+                    if not thread_status_enforcement.authorize_desk_setting(conn, self, args, actor, generation):
+                        return {"name": name, "value": value, "text": f"{name} {value}"}
                 else:
                     if name in (*operator_settings, tags.EVOLUTION) and role != "operator":
                         raise ValueError(UNAUTHORIZED)
                     if name in operator_settings:
                         thread_record.operator(self, auth)
-                value = args.get("value")
+                    if name == tags.STATUS_ENFORCEMENT and value != tags.setting(conn, name):
+                        thread_status_enforcement.record_setting(conn, actor, generation, tags.setting_value(name, value))
                 if name == tags.PROTECTED_HOME:
                     value = thread_home.configure(conn, self, tags.setting_value(name, value), args, actor, external)
                 if name == tags.SHARED_HOME_HISTORY and value == "on" and tags.setting(conn, tags.PROTECTED_HOME) == "off":
