@@ -314,6 +314,12 @@ keys and public hash URLs refer to complete HTML. Board history continues to
 use the content digest taken before adding navigation. Recording a retained
 revision verifies a private copy and restores its pages before running the
 recorder. The derivative stays plain. Allow temporary space for that expansion.
+A compact revision can fit the 512 MiB limit on a complete stored revision
+while its plain form does not. Recording it again is then refused when the
+derivative is finalized (`expanded drop limit exceeded`). In that case export
+its source, reduce it if needed, and publish it with `--storage shared-data.v1`.
+The publication checks the limit after compaction and can reuse matching
+captures.
 
 Before enabling any compact output, verify both formats on every reader,
 including the web server, preview and review-card tools and nightly maintenance.

@@ -1486,3 +1486,21 @@ test('a compact publish whose screen or flow fails is refused like a plain one a
     assert.equal(await refusal(compactStorage, fault), reason);
   }
 });
+
+test('a compact publish of picture-only views is reused when its empty prepared folder is gone', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: '<img src="missing.png">' }, files: { 'still.png': 'picture' } });
+  x.edit(d => { d.views[0].fallback = 'still.png'; });
+  const first = x.revision((await x.publish(...compactStorage)).revision_id);
+  assert.equal(first.manifest.views[0].prepared, undefined);
+  assert.equal(first.manifest.files.some(f => f.path.startsWith('prepared/')), false);
+  // Empty folders are not listed, so a copy or a sync can leave this one out.
+  fs.rmSync(path.join(first.dir, 'prepared'), { recursive: true, force: true });
+  assert.equal(x.reader().revision('example', first.manifest.revision_id).manifest.revision_id, first.manifest.revision_id);
+  const again = await x.publish(...compactStorage);
+  assert.equal(again.reused, true);
+  assert.equal(again.revision_id, first.manifest.revision_id);
+  // A listed page without its folder is still refused.
+  const { canReuse } = require('../scripts/design-compact.cjs');
+  const listed = { ...structuredClone(first.manifest), views: [{ ...first.manifest.views[0], prepared: 'prepared/a.html' }] };
+  assert.throws(() => canReuse({ dir: first.dir, manifest: listed }, 'shared-data.v1'), /ENOENT/);
+});

@@ -10,6 +10,9 @@ const storage = 'shared-data.v1';
 // payloads, between passes. Latin-1 gives one string index per original byte.
 function sharedPages(dir, manifest) {
   const pages = new Map(), seen = new Set(), repeated = new Set();
+  // A revision with no prepared page may have no prepared folder; any listed page must be there.
+  const listed = manifest.views.some(v => v.prepared) || (manifest.files || []).some(f => f.path.startsWith('prepared/'));
+  if (!listed && !fs.existsSync(path.join(dir, 'prepared'))) return pages;
   const prepared = contained(dir, 'prepared');
   // Bound the logical HTML independently of source and final physical bytes.
   // This also counts plain files left without a view after a failed capture.
