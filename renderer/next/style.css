@@ -3,7 +3,7 @@
 @font-face{font-family:Rajdhani;src:url('fonts/Rajdhani_700Bold.woff2') format('woff2');font-weight:700;font-display:block}
 @font-face{font-family:'JetBrains Mono';src:url('fonts/JetBrainsMono_400Regular.woff2') format('woff2');font-weight:400;font-display:block}
 :root,.sw-dark{
-  --thread-neutral:#939d98;--thread-light-neutral:#5a655f;
+  --thread-neutral:#939d98;--thread-light-neutral:#5a655f;--thread-marker-shade:#000;
   --stop:#ff6b6b;--stop-ink:#fff;
   /* the count badge on a filled button, and a report part picked for a comment */
   --count-bg:rgba(0,0,0,.22);--pick:#6aa8ff;--pick-soft:rgba(106,168,255,.06);--pick-ink:#0d1117;
@@ -1036,7 +1036,7 @@ html[data-theme=light] :is(.rv-review,.nq-report-counts){--rv-info:color-mix(in 
 
 /* The canonical hue is supplied by the authorized thread read. Only the transcript is tinted. */
 .threads-view,.threads-row{--thread-hue:var(--thread-lane-color,var(--thread-neutral))}
-html[data-theme=light] :is(.threads-view,.threads-row){--thread-hue:color-mix(in srgb,var(--thread-lane-color,var(--thread-light-neutral)) 35%,black)}
+html[data-theme=light] :is(.threads-view,.threads-row){--thread-hue:color-mix(in srgb,var(--thread-lane-color,var(--thread-light-neutral)) 35%,var(--thread-marker-shade))}
 html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=neutral]{--thread-hue:var(--thread-light-neutral)}
 .thread[data-thread-lane-hue]{background:color-mix(in srgb,var(--surface) 92%,var(--thread-lane-color) 8%);--faint:var(--dim)}
 .threads-list{align-self:flex-start;max-height:calc(100vh - 48px)}
