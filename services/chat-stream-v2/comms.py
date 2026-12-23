@@ -2446,7 +2446,13 @@ class Comms:
                 self.store.registered_chat.check_operator(self, plan.message["_auth_context"], chat)
             if opening := (plan.message.get("_auth_context") or {}).get("home_opening"):
                 # The Home opening rechecks its claim, generation and first position at the pane.
-                await self.store.read_history(lambda c: opening[0](c, target, plan.message["request_id"]))
+                try:
+                    await self.store.read_history(lambda c: opening[0](c, target, plan.message["request_id"]))
+                except ValueError as exc:
+                    # Only the Home guard's own refusal. It runs before paste-buffer, so nothing reached the pane.
+                    if not str(exc).startswith("home_discussion_"):
+                        raise
+                    raise VerbError(str(exc), str(exc), phase="not_started") from None
 
         # load-buffer can yield after the account guard. Recheck just before paste-buffer.
         staged = ({"before_body": before_body}

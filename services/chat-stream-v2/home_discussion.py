@@ -508,10 +508,14 @@ async def open_chat(composite, msg, dispatch, actor, generation):
         step = "opening"
         # The principal is the author of this exact, server-resolved selection.
         # This internal call has no operator credential or operator privileges.
-        await server.comms.send(dict(to_stream_id=session["stream_id"], request_id=send_key, optimistic_id=key,
+        sent = await server.comms.send(dict(to_stream_id=session["stream_id"], request_id=send_key, optimistic_id=key,
             text=body, attachments=attachments, meta={"voice": voice} if voice else {},
             _auth_context=dict(service_authenticated=True, operator_principal=principal,
                                home_opening=(guard, send_key))))
+        reason = str(sent.get("reason") or "")
+        if sent.get("delivery") == "not_landed" and reason.startswith("home_discussion_"):
+            # The pane guard refused before paste-buffer. Nothing reached the planner.
+            raise ValueError(reason)
         return await server.sessions.expose_chat(
             session["stream_id"], lambda: _write(ledger, lambda conn: _expose(conn, ledger, current(conn), actor, generation)))
     except (Exception, asyncio.CancelledError):

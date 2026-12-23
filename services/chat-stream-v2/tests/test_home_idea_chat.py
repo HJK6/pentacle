@@ -351,6 +351,7 @@ def test_a_tell_after_the_opening_claim_adds_no_home_paste(tmp_path, monkeypatch
 
     Physical input is checked first, then USER events and Chats, and the failure code is printed."""
     import comms
+    import home_discussion as discussion
     import test_thread_direct
     from sessions import VerbError
 
@@ -392,7 +393,15 @@ def test_a_tell_after_the_opening_claim_adds_no_home_paste(tmp_path, monkeypatch
             "SELECT state,delivery,reason FROM v2_send_receipts WHERE to_stream_id=? AND request_id LIKE 'home-input-%'"
             " ORDER BY rowid DESC LIMIT 1", (target,)).fetchone() or {}))
         print(f"pane diagnostic: failure_code={code} home_receipt={receipt}")
-        assert code in {"home_discussion_opening_blocked", "home_discussion_delivery_unconfirmed"}, code
+        # A known guard refusal before paste-buffer is not_started: the receipt never claims possible input.
+        assert receipt == dict(state="not_landed", delivery="not_landed", reason="home_discussion_opening_blocked")
+        assert code == "home_discussion_opening_blocked", code
+        item, = (await h.store.read_history(lambda c: discussion.lookup(
+            c, COMPOSITE_CHAT, SEAT_A, h.gen[SEAT_A], dispatch)))["home_handoffs"]
+        assert (item["missing"], item["failure"]) == ("opening", "opening") and "command" not in item, item
+        with pytest.raises(ValueError):
+            await open_one("repeat")
+        assert h.inputs_at(target) == 1, h.tmux.inputs
 
     home(tmp_path, monkeypatch, journey)
 
