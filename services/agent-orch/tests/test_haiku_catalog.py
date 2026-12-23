@@ -32,7 +32,7 @@ def test_haiku_unknown_efforts_refuse_in_client_and_daemon(effort):
 
 
 def test_existing_defaults_luna_qa_and_unknown_id_behavior_are_preserved():
-    assert resolve_spawn(provider="claude")["model"] == "claude-opus-4-8"
+    assert resolve_spawn(provider="claude")["model"] == "claude-opus-5-6"
     assert resolve_spawn(provider="claude", model="sonnet")["model"] == "claude-sonnet-5-6"
     qa = resolve_spawn(provider="codex", model="gpt-6-luna", effort="max")
     assert (qa["model"], qa["effort"]) == ("gpt-6-luna", "max")

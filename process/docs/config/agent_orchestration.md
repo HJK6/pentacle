@@ -39,18 +39,19 @@ Prefer an existing suitable coordinator for lanes that share a real need: a prod
 
 ## Recommended operating profile
 
-As of 2026-10-08. This profile assigns by task class and risk, without requiring an escalation ladder. It is a dated process recommendation, not a guarantee of provider/account availability. Check `agent-orch models --help` and the installed model catalog, then verify the requested account supports the tuple. Unsupported choices must fail explicitly rather than silently substitute. Operator overrides and available providers govern each deployment; private quota/reset policies do not travel with this kit. The public CLI catalog is in [spawn_profiles.py](../../../services/_shared/spawn_profiles.py).
+As of 2026-12-23. This profile assigns by task class and risk, without requiring an escalation ladder. It is a dated process recommendation, not a guarantee of provider/account availability. Check `agent-orch models --help` and the installed model catalog, then verify the requested account supports the tuple. Unsupported choices must fail explicitly rather than silently substitute. Operator overrides and available providers govern each deployment; private quota/reset policies do not travel with this kit. The public CLI catalog is in [spawn_profiles.py](../../../services/_shared/spawn_profiles.py).
 
 | Work | Implementation | Independent QA |
 | --- | --- | --- |
-| Routine: bounded scope, clear method, objective acceptance | `codex / gpt-6-luna / max` | `codex / gpt-6-luna / max` |
-| Implementation judgment: accepted design, cross-file interactions, bounded failure | `claude / claude-sonnet-5-5 / high` or `codex / gpt-6.2-sol / medium` | `codex / gpt-6.2-sol / medium` or `claude / claude-opus-5-5 / medium`, independent of the implementer |
-| Demanding reasoning: competing causes, subtle invariants, hard regressions | `claude / claude-opus-5-5 / medium` or `codex / gpt-6.2-sol / high` | As for implementation judgment, or the hard-problem path when the risk warrants it |
+| Routine: bounded scope, clear method, objective acceptance | `claude / claude-sonnet-5-6 / high` or `codex / gpt-6-luna / max` | `codex / gpt-6-luna / max` |
+| Implementation judgment: accepted design, cross-file interactions, bounded failure | `claude / claude-opus-5-6 / high` or `codex / gpt-6.2-sol / medium` | `codex / gpt-6.2-sol / medium` or `claude / claude-opus-5-6 / medium`, independent of the implementer |
+| Demanding reasoning: competing causes, subtle invariants, hard regressions | `claude / claude-opus-5-6 / high` or `codex / gpt-6.2-sol / high` | As for implementation judgment, or the hard-problem path when the risk warrants it |
 | Hard problem: reframing, deep root cause, substantial investigation and fix | `codex / gpt-6.3-astra / high` as a scoped lead | A reviewer from the other provider, named explicitly in the commission |
-| Planning and bounded advice | `codex / gpt-6.3-astra / high` or `claude / claude-fable-5-2 / high` | Spec QA chosen by the class of the work being specified |
-| Multi-lane coordinator | `claude / claude-opus-5-5 / high` | None of its own; each lane carries its QA |
+| Planning and bounded advice | `claude / claude-opus-5-6 / high`, `codex / gpt-6.3-astra / high` or `claude / claude-fable-5-2 / high` | Spec QA chosen by the class of the work being specified |
+| Multi-lane coordinator | `claude / claude-opus-5-6 / high` | None of its own; each lane carries its QA |
 
 - Complexity and risk choose the row. File count or patch size alone is not a reason to escalate, and you select the required row directly rather than failing at lower rows first.
+- Claude Sonnet 5.6 at high takes prescribed work with a checkable result. Claude plans, judgment, diagnosis and leads use Claude Opus 5.6 at high. Routine checks use Luna at max.
 - The two columns are independent. The implementation tuple never selects or limits the QA tuple; record the QA tuple and its risk rationale separately.
 - Effort is part of the tuple. Name it for the actual task; do not inherit it from the implementer or the author.
 - If a chosen tuple is unavailable, record the constraint and the authorized substitute. Do not silently lower the tier.

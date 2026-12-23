@@ -142,7 +142,7 @@ def test_spawn_handoff_at_carries_claude_model(monkeypatch, tmp_path, capsys):
 
     assert rc == 0
     assert captured["payload"]["type"] == "schedule.insert"
-    assert captured["payload"]["model"] == "claude-opus-4-8"
+    assert captured["payload"]["model"] == "claude-opus-5-6"
     assert captured["payload"]["effort"] == "high"
     json.loads(capsys.readouterr().out)
 

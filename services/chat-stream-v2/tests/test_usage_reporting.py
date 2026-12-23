@@ -86,6 +86,28 @@ def test_completed_item_and_fleet_share_provider_totals_and_dated_price(ledger):
     assert CODEX_ACCOUNT not in redacted
 
 
+@pytest.mark.parametrize(('model', 'proxy', 'api'), [
+    # uncached_input, cache_write, cache_read, output (ur.BUCKETS), USD per million tokens
+    ('claude-opus-5-6', (15, 18.75, 1.5, 75), (4, 5, 0.2, 20)),
+    ('claude-sonnet-5-6', (3, 3.75, 0.3, 15), (2, 2.5, 0.1, 10)),
+    ('claude-opus-5-5', (15, 18.75, 1.5, 75), (4, 5, 0.2, 20)),
+    ('claude-sonnet-5-5', (3, 3.75, 0.3, 15), (2, 2.5, 0.1, 10)),
+    ('claude-opus-4-8', (15, 18.75, 1.5, 75), (5, 6.25, 0.5, 25)),
+])
+def test_claude_generations_keep_proxy_weights_apart_from_api_prices(ledger, model, proxy, api):
+    for name, bucket in zip('abcd', ur.BUCKETS):
+        stream = seat(ledger, name, role=bucket)
+        ledger.rec(stream, {**out(0), bucket: 1_000_000}, host=HOST, observed=at(0), native=name, model=model)
+    spec = ledger.run('--spec', SPEC)['specs'][0]
+    roles = by(spec['usage']['by_role_model'], 'role')
+    assert {role: row['model'] for role, row in roles.items()} == dict.fromkeys(ur.BUCKETS, model)
+    assert [roles[b]['estimated_api_price_usd'] for b in ur.BUCKETS] == pytest.approx(api)
+    assert spec['claude']['dollars'] == pytest.approx(sum(proxy))
+    assert spec['claude']['unpriced_tokens'] == spec['usage']['unpriced_tokens'] == 0
+    weights = ur.Pricing.load(ur.PRICING_PATH).rates[model]
+    assert [weights[b] for b in ur.BUCKETS] == pytest.approx(proxy)
+
+
 def test_coordination_stays_out_of_items_and_seat_query_includes_generations(ledger):
     lead = seat(ledger, 'lead', role='lead')
     fd = seat(ledger, 'front-desk', role='lead')
