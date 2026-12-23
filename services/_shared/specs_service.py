@@ -46,6 +46,11 @@ SPEC_DOCUMENT_PREFIXES = ("spec_", "work_")
 SOURCE_READ_ERRORS = (OSError, ValueError, UnicodeError, yaml.YAMLError)
 # Standalone SpecReaders use the same identity walker with their own roots and policies.
 _IDENTITY_WALK_LOCK = threading.RLock()
+# Parsed identity per spec path, shared by every walker and guarded by the walk
+# lock. A standalone SpecReader starts with an empty cache, so without this each
+# admission or report check parses the whole board again. The walk still reads
+# and digests every file; an entry only replaces parsing the same bytes.
+_PARSED_IDENTITIES: dict[Path, tuple[bytes, str, bool]] = {}
 
 
 def _content_digest(content):
@@ -946,12 +951,17 @@ class SpecsSubsystem:
                             token = _input_token(captured)
                             digest = token[1]
                             prior = self._identity_cache.get(path)
+                            parsed = _PARSED_IDENTITIES.get(path)
                             if prior is not None and prior[3] == digest:
                                 declared_id, has_id = prior[1:3]
+                            elif parsed is not None and parsed[0] == digest:
+                                declared_id, has_id = parsed[1:]
                             else:
                                 front = _parse_identity_bytes(path, content)
                                 has_id = bool(front.get("id"))
                                 declared_id = str(front.get("id") or child.name)
+                                if digest is not None:
+                                    _PARSED_IDENTITIES[path] = (digest, declared_id, has_id)
                         except SOURCE_READ_ERRORS:
                             if strict:
                                 raise SpecResolutionUnavailable("spec_identity_unavailable") from None
@@ -1000,6 +1010,9 @@ class SpecsSubsystem:
                         raise SpecResolutionUnavailable("spec_identity_changed")
             if probe:
                 return
+            for path in [path for path in _PARSED_IDENTITIES if path.parent.parent in directories
+                         and path not in inputs.get(path.parent.parent, ())]:
+                del _PARSED_IDENTITIES[path]
             index = _IdentityIndex(folders, identities)
             if manifest is not None:
                 index.inputs = MappingProxyType({path: token for paths in inputs.values() for path, token in paths.items()})
