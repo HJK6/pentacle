@@ -8,12 +8,12 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
     "request", "rows.list", "rows.set", "rows.remove",
     "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list", "thread.file",
-    "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply",
+    "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply", "thread.take-back", "home.routes",
     "thread.read.v2", "thread.answer.v2", "thread.pending-replies", "thread.reconcile-replies", "thread.update", "thread.status",
     "thread.merge.preview", "thread.merge", "thread.merge.undo.preview", "thread.merge.undo",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
-          "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
+          "since", "until", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
           "manifest", "mode", "journal_id", "cursor",
           "reply_set", "reply_subset", "next_final", "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
           "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
@@ -160,11 +160,17 @@ def register(subparsers, handler):
     state = reply.add_mutually_exclusive_group(required=True)
     state.add_argument("--ack", dest="state", action="store_const", const="acknowledged")
     state.add_argument("--final", dest="state", action="store_const", const="final")
+    state.add_argument("--return", dest="state", action="store_const", const="returned",
+                       help="Hand a marked message back to the desk with --reason")
     state.add_argument("--next-final", action="store_true", default=None, help="Bind the next native final")
     reply.add_argument("--message")
+    reply.add_argument("--reason", help="Why this message is not for you, with --return")
     reply.add_argument("--reply-subset", action="append", help="Include a native input ID, repeat for each")
     for command in (answer, reply):
         command.add_argument("--reply-set", help="Frozen digest from thread pending-replies")
+    taking = verb(threads, "take-back", "Take an unanswered message back from its lead as the desk", "thread.take-back")
+    taking.add_argument("message_id")
+    taking.add_argument("--reason", required=True, choices=("wrong_mark", "lead_unreachable", "cross_lane_ruling"))
     post = verb(threads, "post", "Post to the assistant chat as this thread's lead", "thread.post")
     post.add_argument("thread_id")
     post.add_argument("--key", required=True, help="Retry key for this thread, 1 to 120 characters without whitespace")
@@ -183,6 +189,10 @@ def register(subparsers, handler):
     audit.add_argument("--since")
     audit.add_argument("--outbox", action="store_true", default=None,
                        help="List terminal outbox rows since --since and pending rows past their deadline")
+    routes = verb(actions, "home-routes", "List who answered each assistant chat message in a period", "home.routes")
+    routes.add_argument("--since", required=True, help="UTC start of the period")
+    routes.add_argument("--until", help="UTC end of the period. Defaults to now")
+    routes.add_argument("--limit", type=int, help="Messages to list, 1 to 500")
     verb(actions, "rebuild", "Reconstruct the timeline from its source records")
     brief = verb(actions, "brief", "Read a goal or lane briefing").add_mutually_exclusive_group(required=True)
     brief.add_argument("--goal")

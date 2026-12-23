@@ -203,13 +203,14 @@ def classify(conn, store, stream, message, spec):
             initial_about(conn, stream, message, spec["about_thread_ids"])
         return
     prior = saved(conn, stream, message)
+    sequence = _about_source(conn, stream, message)
+    revision, before = _about_revision(conn, stream, message, sequence)
     if prior is None:
-        initial_about(conn, stream, message, spec["about_thread_ids"])
+        # A label corrected before this first pass already has a revision.
+        _save_about(conn, stream, message, sequence, spec["about_thread_ids"], revision + 1)
         decide(conn, store, stream, message, spec["about_thread_ids"], spec["answer"], spec.get("answer_reason"),
                set_by="desk")
         return
-    sequence = _about_source(conn, stream, message)
-    revision, before = _about_revision(conn, stream, message, sequence)
     ids = spec.get("about_thread_ids", before)
     answer, reason = ((spec["answer"], spec.get("answer_reason")) if "answer" in spec
                       else (prior["answer"], prior["answer_reason"]))

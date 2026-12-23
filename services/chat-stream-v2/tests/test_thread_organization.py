@@ -254,7 +254,7 @@ def test_desk_registers_only_requested_live_chat_on_initial_filing(tmp_path, alr
         await h.store.submit(lanes)
         desk, agent = auth(h), await seat(h)
         tid = (await command(h, "open", caller=desk, title="Existing Chat"))["thread_id"]
-        await command(h, "lead.set", tid, caller=desk, stream=agent["stream_id"])
+        await command(h, "lead.set", tid, stream=agent["stream_id"])
         request = dict(thread_id=tid, home_lane=LANE, expected_filing=0)
         if already_filed:
             prior = await rpc(h, "thread.file", desk, **request)
@@ -277,6 +277,72 @@ def test_desk_registers_only_requested_live_chat_on_initial_filing(tmp_path, alr
     run(tmp_path, body)
 
 
+@pytest.mark.parametrize("filed", [False, True])
+def test_desk_setting_a_lead_registers_its_visible_chat(tmp_path, filed):
+    import thread_chat
+    from test_thread_leads import NEXT, seat, binding
+    from test_thread_record import rpc, enable
+
+    async def body(h):
+        await configure(h)
+        await enable(h)
+        await h.store.submit(lanes)
+        desk, agent = auth(h), await seat(h)
+        tid = (await command(h, "open", caller=desk, title="A subject"))["thread_id"]
+        if filed:
+            await rpc(h, "thread.file", desk, thread_id=tid, home_lane=LANE, expected_filing=0)
+
+        async def chat():
+            return (await command(h, "show", tid, include_context=True)).get("chat")
+
+        def hide(conn, value):
+            with conn:
+                conn.execute("UPDATE sessions SET visibility=? WHERE host=? AND session_name=?",
+                             (value, *agent["stream_id"].split(":")))
+
+        await h.store.submit(lambda conn: hide(conn, "hidden"))
+        shown = await command(h, "lead.set", tid, caller=desk, stream=agent["stream_id"])
+        assert shown["lead"] == binding(agent) and await chat() is None
+        await h.store.submit(lambda conn: hide(conn, "default"))
+        # The same step again gives the now visible lead its Chat, once.
+        for _ in range(2):
+            await command(h, "lead.set", tid, caller=desk, stream=agent["stream_id"])
+        assert await chat() == binding(agent)
+
+        second = await seat(h, NEXT)
+        await h.store.submit(lambda conn: waiting(conn, tid, agent["stream_id"], True))
+        await command(h, "lead.set", tid, caller=desk, stream=NEXT)
+        assert await chat() is None  # An unanswered message still belongs to the former Chat.
+        await h.store.submit(lambda conn: waiting(conn, tid, agent["stream_id"], False))
+        await command(h, "lead.set", tid, caller=desk, stream=NEXT)
+        assert await chat() == binding(second)
+        former = await h.store.submit(lambda conn: thread_chat.history_chat(conn, tid, agent["stream_id"])["generation"])
+        assert former == agent["session_generation"]
+        # The first lead can return. An operator's own assignment registers nothing.
+        await command(h, "lead.set", tid, caller=desk, stream=agent["stream_id"])
+        assert await chat() == binding(agent)
+        await command(h, "lead.clear", tid, caller=desk)
+        await command(h, "lead.set", tid, stream=NEXT)
+        assert await chat() is None
+
+    run(tmp_path, body)
+
+
+def waiting(conn, thread, stream, present):
+    """One filed direct message of the Chat that has no reply yet."""
+    import thread_tags as tags
+    subject = ("direct_message", stream, "waiting-input")
+    with conn:
+        if not present:
+            conn.execute("DELETE FROM v2_thread_filing_state WHERE source='reply' AND subject_id='waiting-input'")
+            return
+        entry = tags.Entry(subject, "direct_message", tags.timestamp(), "operator", "Still open", {})
+        tags.ensure_entry(conn, entry)
+        tags.add_tags(conn, entry, [("thread", thread)], origin="default")
+        conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,happened_at,reply_state)
+            VALUES ('reply',?,'waiting-input',?,'waiting')""", (stream, tags.timestamp()))
+
+
 def test_desk_chat_registration_refuses_mismatch_and_rolls_back_lane(tmp_path):
     from sessions import VerbError
     from test_thread_leads import seat, binding
@@ -288,7 +354,7 @@ def test_desk_chat_registration_refuses_mismatch_and_rolls_back_lane(tmp_path):
         await h.store.submit(lanes)
         desk, agent = auth(h), await seat(h)
         tid = (await command(h, "open", caller=desk, title="Not registered"))["thread_id"]
-        await command(h, "lead.set", tid, caller=desk, stream=agent["stream_id"])
+        await command(h, "lead.set", tid, stream=agent["stream_id"])
         request = dict(thread_id=tid, home_lane=LANE, expected_filing=0)
         for invalid in (None, True, {}, binding(agent) | {"generation": "stale"},
                         binding(agent) | {"stream_id": ROOT}):
@@ -333,7 +399,7 @@ def test_recent_counts_only_visible_messages_in_the_registered_chat(tmp_path):
         desk, agent = auth(h), await seat(h)
         sid = agent["stream_id"]
         tid = (await command(h, "open", caller=desk, title="Existing Chat"))["thread_id"]
-        await command(h, "lead.set", tid, caller=desk, stream=sid)
+        await command(h, "lead.set", tid, stream=sid)
         sessions = assemble_sessions(h.store, local_host="fixture-root")
         await sessions.refresh()
         h.ledger.server = SimpleNamespace(sessions=sessions)
