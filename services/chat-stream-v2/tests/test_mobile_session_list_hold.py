@@ -147,6 +147,64 @@ def test_a_dropped_phone_leaves_nothing_behind_and_a_new_one_starts_at_once(flee
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("last", [{"last_text": "last"}, {"working": True}])
+def test_a_phone_whose_last_list_could_not_be_sent_is_disconnected(fleet, last) -> None:
+    daemon, _rows, _clients, connect, change = fleet
+
+    async def run() -> None:
+        phone = connect("phone")
+        closed = []
+
+        async def close(**kwargs: object) -> None:
+            closed.append(kwargs)
+
+        async def fail(_frame: str) -> None:
+            raise RuntimeError("injected")
+
+        await change()
+        phone.close, phone.send = close, fail
+        await change(1, **last)  # nothing changes after this one
+        await asyncio.sleep(HOLD + 0.1)
+        assert closed == [{"code": 1011, "reason": "send_failed"}]
+        again = connect("phone")
+        await change()
+        assert next(iter(last.items())) in _lists(again)[0][1].items()
+        await daemon.close()
+
+    asyncio.run(run())
+
+
+def test_a_phone_whose_held_list_could_not_be_built_is_disconnected(fleet) -> None:
+    daemon, _rows, _clients, connect, change = fleet
+
+    async def run() -> None:
+        phone = connect("phone")
+        closed = []
+
+        async def close(**kwargs: object) -> None:
+            closed.append(kwargs)
+
+        phone.close = close
+        await change()
+        await change(1, last_text="held")  # nothing changes after this one
+        build = daemon.sessions.list_open
+
+        def fail() -> list[dict]:
+            raise RuntimeError("injected")
+
+        daemon.sessions.list_open = fail
+        await asyncio.sleep(HOLD + 0.1)
+        assert closed == [{"code": 1011, "reason": "session_list_failed"}]
+        assert phone not in daemon._clients and not daemon._mobile_list_held
+        daemon.sessions.list_open = build
+        again = connect("phone")
+        await change()
+        assert _lists(again)[0][1]["last_text"] == "held"
+        await daemon.close()
+
+    asyncio.run(run())
+
+
 def test_the_phone_list_leaves_out_what_the_app_never_reads(fleet) -> None:
     daemon, _rows, clients, connect, change = fleet
 

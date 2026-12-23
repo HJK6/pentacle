@@ -527,7 +527,7 @@ _MOBILE_LIST_HELD_FIELDS = frozenset({
     "context_tokens", "context_level", "context_updated_at", "busy",
     "model", "effort", "eta_at", "eta_set_at", "draft", "spec_issues", "objective", "objective_source",
 })
-MOBILE_LIST_HOLD_S = 10.0
+MOBILE_LIST_HOLD_S = 5.0
 INSPECT_DEFAULT_EVENT_TAIL = 50
 INSPECT_TERMINAL_STATUSES = tuple(sorted(TERMINAL_REPORT_STATUSES))
 # v2's send path deliberately has no durable send-frame source. Returning a
@@ -2328,7 +2328,10 @@ class Server:
                         self._enqueue_changed(self._mobile_lists_due([websocket], projected),
                                               "session.inventory", _encode_frame(projected))
                 except Exception:  # noqa: BLE001 - one client must not stop the others
+                    # Without this list the phone would keep an old one until the next
+                    # change. A new connection starts with a complete list.
                     log.exception("held mobile session list failed")
+                    self._drop_slow_consumer(websocket, "session_list_failed")
 
     def _register_client(self, websocket: Any, *, broadcast: bool = True) -> None:
         websocket._pentacle_registration_live = True
@@ -2438,7 +2441,11 @@ class Server:
                 state.writer_failed = True
                 if isinstance(exc, ConnectionClosed):
                     state.close_exception = exc
+            phone = self._uses_mobile_summary(websocket)
             self._unregister_client(websocket)
+            if phone and not isinstance(exc, ConnectionClosed):
+                # Left open, the phone would keep an old list without noticing.
+                asyncio.create_task(self._close_ws(websocket, 1011, "send_failed"))
 
     @staticmethod
     def _coalesce_frame_key(frame_type: str, frame: str) -> tuple:
