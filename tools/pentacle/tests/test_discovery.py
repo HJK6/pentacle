@@ -76,6 +76,10 @@ class DiscoveryTest(unittest.TestCase):
                 ("launchd relative", "darwin", launchd, plist([sys.executable, script]), "fail"),
                 ("systemd relative", "linux", systemd, unit([sys.executable, script]), "fail"),
                 ("launchd malformed", "darwin", launchd, b"<plist>not a property list", "fail"),
+                ("launchd integer directory", "darwin", launchd, plist([sys.executable, str(local / script)], WorkingDirectory=7), "fail"),
+                ("launchd arguments not a list", "darwin", launchd, plist(sys.executable + " " + str(local / script)), "fail"),
+                ("launchd non-string argument", "darwin", launchd, plist([sys.executable, 7, str(local / script)]), "fail"),
+                ("launchd non-string environment", "darwin", launchd, plist([sys.executable, str(local / script)], EnvironmentVariables={"A": 1}), "fail"),
                 ("systemd malformed", "linux", systemd, b"[Service]\nWorkingDirectory=" + str(local).encode() + b"\n", "fail"),
                 ("launchd relative with directory", "darwin", launchd, plist([sys.executable, script], WorkingDirectory=str(local)), "ok"),
             ]
