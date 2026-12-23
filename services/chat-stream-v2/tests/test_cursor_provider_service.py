@@ -452,3 +452,17 @@ def test_mobile_accept_providers(monkeypatch):
     for client in ('pentacle', 'web', None):
         assert reply(client, accept_providers=['cursor']) == reply(client)
         assert list(reply(client)['available_models']) == ['claude', 'codex', 'gemini', 'cursor']
+
+
+def test_resume_uses_the_stored_model_unless_one_is_given(stub, seats):
+    ctl = ctl_for(machine_for(stub, seats))
+    stored = {'chat_id': str(uuid.uuid4()), 'cwd': str(seats.resolve()), 'model': 'cursor-extra'}
+    command, resolution, overrides = resolve(ctl, {'_cursor_resume': stored})
+    assert option(argv_of(command), '--model') == 'cursor-extra'
+    assert option(argv_of(command), '--chat-id') == stored['chat_id']
+    assert resolution['actual_launch_tuple']['model'] == 'cursor-extra'
+    assert not stub.calls('create-chat')
+    command, _, _ = resolve(ctl, {'_cursor_resume': stored, 'model': 'auto'})
+    assert option(argv_of(command), '--model') == 'auto'
+    command, _, _ = resolve(ctl, {'_cursor_resume': {**stored, 'model': None}})
+    assert option(argv_of(command), '--model') == 'auto'
