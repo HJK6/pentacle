@@ -160,7 +160,7 @@ def _mark(conn, thread_id, subject, classification, writer_kind, actor, generati
         (thread_id, *subject, classification, writer_kind, actor, generation))
 
 
-def file_bart(conn, ledger, subject, hints, actor, generation):
+def file_desk_labels(conn, ledger, subject, hints, actor, generation):
     if not enabled(conn):
         return
     for identity, label in hints.items():

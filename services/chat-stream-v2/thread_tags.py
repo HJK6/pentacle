@@ -1037,8 +1037,8 @@ def file_classification(conn, stream_id, inputs, actor, generation, *, correctio
             if target not in targets:
                 apply_tag(conn, entry, target, "remove", origin="correction", actor=actor, generation=generation)
         if ledger is not None and decision.get("status_by_thread"):
-            from thread_status_enforcement import file_bart
-            file_bart(conn, ledger, entry.subject, decision["status_by_thread"], actor, generation)
+            from thread_status_enforcement import file_desk_labels
+            file_desk_labels(conn, ledger, entry.subject, decision["status_by_thread"], actor, generation)
 
 
 def validate_publication_tags(conn, tags, *, tags_present, none_reason, none_reason_present, required,

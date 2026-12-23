@@ -1103,7 +1103,7 @@ update command:
 ```
 
 A mark may be `query`, `decision` or `objective`. A decision or objective
-mark still needs its corresponding sourced fact. A lead can correct Bart's
+mark still needs its corresponding sourced fact. A lead can correct the desk's
 classification without removing a saved fact. A mark-only batch has no
 initial-objective requirement and returns a null-sequence receipt. It
 changes no visible status history or freshness. Progress alone provides no
@@ -1122,7 +1122,7 @@ late arrivals. One combined internal reminder can claim each source once.
 The delivery fence rechecks source access, current lead, activity and missing
 work. A retry recovers existing delivery evidence. Uncertain sends are never
 repeated. A source remains readable when its reminder is suppressed. For
-threads without a live lead, Bart receives authorized references in an
+threads without a live lead, the desk receives authorized references in an
 otherwise-due existing desk digest. The old session status-card reminder is
 exempt for eligible leads, including before their first fact save. Ordinary
 title, context and compaction behavior continues.

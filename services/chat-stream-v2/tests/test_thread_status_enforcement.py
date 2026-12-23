@@ -1,4 +1,4 @@
-"""Coverage labels use the real thread CLI and existing Bart classification call."""
+"""Coverage labels use the real thread CLI and existing desk classification call."""
 
 import asyncio
 import json
@@ -38,7 +38,7 @@ async def desk_classify(h, desk, key, dispatch, inputs, *, error=None, extra=())
     return result
 
 
-async def bart_input(h, key, words="Question"):
+async def desk_input(h, key, words="Question"):
     await h.composite.accept_input({"message": words, "msg_id": key, "request_id": key},
                                    operator_principal="operator:fixture", desk_dispatch=False,
                                    operator_admission=lambda: "operator:fixture")
@@ -84,13 +84,13 @@ async def test_mark_only_query_never_creates_status_fact(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_bart_labels_inside_existing_classification_cli(tmp_path, monkeypatch):
+async def test_desk_labels_inside_existing_classification_cli(tmp_path, monkeypatch):
     monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "fixture")
     async with daemon(tmp_path) as h:
         desk = await public_thread(h)
         await enable(h)
         other = (await command(h, "open", caller=desk, title="Other thread"))["thread_id"]
-        route = await bart_input(h, "input")
+        route = await desk_input(h, "input")
         inputs = {"input": {"tags": ["thread:" + h.thread, "thread:" + other],
                             "status_by_thread": {h.thread: "decision", other: "query"}}}
         result = await desk_classify(h, desk, "classify-input", route["dispatch_id"], inputs)
@@ -155,14 +155,14 @@ async def test_fact_labels_activation_boundary_and_mark_conflict(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_invalid_bart_hints_are_atomic_and_non_desk_cannot_set_them(tmp_path, monkeypatch):
+async def test_invalid_desk_hints_are_atomic_and_non_desk_cannot_set_them(tmp_path, monkeypatch):
     from test_thread_registry import timeline
 
     monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "fixture")
     async with daemon(tmp_path) as h:
         desk = await public_thread(h)
         await enable(h)
-        route = await bart_input(h, "message")
+        route = await desk_input(h, "message")
         for hints in ({"thr-" + "0" * 32: "query"}, {h.thread: "unknown"}, {h.thread: []}):
             result = await desk_classify(h, desk, "key", route["dispatch_id"], {
                 "message": {"tags": ["thread:" + h.thread], "status_by_thread": hints}
@@ -367,7 +367,7 @@ async def test_delegated_ack_is_not_final_and_final_replay_does_not_claim_twice(
         await h.store.put("assistant.strict_publication.enabled", "on")
         for name, value in [("thread.tags.required", "on"), (ENFORCE, "on"), (MODE, "reply"), (DELIVERY, "on")]:
             await setting(h, name, value)
-        route = await bart_input(h, "first")
+        route = await desk_input(h, "first")
         view = await cli(h, f"agent-orch assistant pending-replies --composite-stream-id {CHAT} --dispatch-id {route['dispatch_id']}")
         result = await cli(h, view["classify_command"], stdin={"first": {"tags": ["thread:" + h.thread]}})
         assert result["delegated"]
@@ -521,7 +521,7 @@ async def test_late_filing_waits_and_claim_survives_lead_replacement(tmp_path):
     async with daemon(tmp_path) as h:
         await public_thread(h)
         # An admitted message before the activation cannot enter through late tagging.
-        await bart_input(h, "old-admission")
+        await desk_input(h, "old-admission")
         await enable(h)
         await tag(h, "old-admission", h.thread)
         h.server.sessions.apply_live(h.source[0], working=True)
@@ -637,7 +637,7 @@ def test_copy_requires_exact_delivery_proof_before_native_final(tmp_path, monkey
         await enable(h)
         h.source = SEAT_B, h.gen[SEAT_B]
         await h.ledger.request("setting.set", {"name": "thread.delivery.lead.mode", "value": "on"}, OPERATOR)
-        await h.composite.accept_input({"message": "Original message through Bart", "msg_id": "copy-input", "request_id": "copy-input"},
+        await h.composite.accept_input({"message": "Original message through the desk", "msg_id": "copy-input", "request_id": "copy-input"},
                                       operator_principal="operator:fixture", desk_dispatch=False, operator_admission=lambda: "operator:fixture")
         async with asyncio.timeout(3):
             while True:
@@ -649,7 +649,7 @@ def test_copy_requires_exact_delivery_proof_before_native_final(tmp_path, monkey
         copy, = await h.store.submit(lambda conn: [dict(row) for row in conn.execute("SELECT * FROM v2_outbound_notices WHERE kind='thread_delivery'")])
         await h.composite.publish({"request_id": "publish:" + route["dispatch_id"], "composite_stream_id": h.composite.config.stream_id,
             "dispatch_id": route["dispatch_id"], "reply_to_message_id": "copy-input", "publish_kind": "prose",
-            "response_state": "final", "message": "Bart answered", "tags": ["thread:" + identity],
+            "response_state": "final", "message": "Desk answered", "tags": ["thread:" + identity],
             "_auth_context": h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])}, actor_stream_id=SEAT_A)
         h.sessions.apply_live(SEAT_B, working=True)
         await native_event(h, SEAT_B, copy["body"], "user", "forged-copy-without-receipt")
@@ -782,7 +782,7 @@ async def test_deferred_classification_preserves_verified_hint_and_replay(tmp_pa
     async with daemon(tmp_path) as h:
         desk = await public_thread(h)
         await enable(h)
-        route = await bart_input(h, "deferred")
+        route = await desk_input(h, "deferred")
         inputs = {"deferred": {"tags": ["thread:" + h.thread], "status_by_thread": {h.thread: "objective"}}}
         h.ledger.available = False
         result = await desk_classify(h, desk, "deferred-pass", route["dispatch_id"], inputs)

@@ -516,7 +516,7 @@ before answering. An acknowledgment removes the silence deadline.
    `--from-receipt` to reuse its upload. Preserve the original key and payload
    on a retry. New arrivals wait for their own pass.
 
-When thread status enforcement is enabled, Bart also classifies each
+When thread status enforcement is enabled, the front desk also classifies each
 ordinary thread tag on the existing classify member. Use the optional
 `status_by_thread` map on the input, for example:
 
