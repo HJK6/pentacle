@@ -444,7 +444,7 @@ async def test_page_straddles_archive_move(db, monkeypatch, phase):
             await page(db, history=True)
 
 
-async def test_history_delivery_lookup_reuses_main_version(db):
+async def test_history_delivery_lookup_reuses_delivery_revision(db):
     expected = await receipt_page(db)
     statements = []
     await db.read_history(lambda conn: conn.set_trace_callback(statements.append))
@@ -456,6 +456,9 @@ async def test_history_delivery_lookup_reuses_main_version(db):
     assert await page(db, history=True) == expected
     assert lookup_builds() == 1
     await put(db, fact="new main commit")
+    assert await page(db, history=True) == expected
+    assert lookup_builds() == 1
+    await db.submit(lambda conn: (conn.execute("INSERT INTO v2_tell_deliveries VALUES('new','{}',1)"), conn.commit()))
     assert await page(db, history=True) == expected
     assert lookup_builds() == 2
 
