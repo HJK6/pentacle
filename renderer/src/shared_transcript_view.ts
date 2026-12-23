@@ -165,6 +165,40 @@ function escapeHtml(str: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
+// These visual extras receive the already-authorized full-list projection.
+// Source keys are resolved by the shared Chat reader before a quote is offered.
+export type BartThreadLabel = { id: string; title: string; mark: string; hue: string; writable: boolean };
+export type BartThreadQuote = { text: string; sourceKey: string };
+const bartLaneColors = new Map<string, string>(require('../../pentacle-chat-core/lane_hues.json').palette
+  .map((lane: { key: string; hex: string }) => [lane.key, lane.hex]));
+
+function bartThreadColor(hue: string) {
+  return bartLaneColors.get(hue) || 'var(--dim)';
+}
+
+function bartThreadMark(label: BartThreadLabel) {
+  return `<svg class="bart-thread-mark" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${escapeHtml(label.mark)}"/></svg>`;
+}
+
+function bartThreadOpen(label: BartThreadLabel, text = '') {
+  return `<button type="button" class="bart-thread-open" data-bart-thread-open="${escapeHtml(label.id)}" aria-label="${escapeHtml('Open thread ' + label.title)}" title="${escapeHtml(label.title)}" style="--bart-thread-lane:${bartThreadColor(label.hue)}">${bartThreadMark(label)}${text ? `<span>${escapeHtml(text)}</span>` : ''}</button>`;
+}
+
+export function renderBartInputLabels(labels: readonly BartThreadLabel[], multiple = labels.length > 1): string {
+  if (!labels.length) return '';
+  return `<div class="bart-thread-input-labels${multiple ? ' multiple' : ''}">${labels.map(label => bartThreadOpen(label, multiple ? '' : label.title)).join('')}</div>`;
+}
+
+export function renderBartThreadReply(label: BartThreadLabel, quote: BartThreadQuote | null, bodyHtml: string): string {
+  const hasQuote = !!quote?.text.trim() && !!quote.sourceKey;
+  const origin = hasQuote
+    ? `${bartThreadOpen(label)}<button type="button" class="bart-thread-quote" data-bart-thread-source="${escapeHtml(quote.sourceKey)}" title="${escapeHtml(quote.text)}" aria-label="${escapeHtml('Show original message in ' + label.title)}">“${escapeHtml(quote.text)}”</button>`
+    : bartThreadOpen(label, label.title);
+  const reply = label.writable
+    ? `<button type="button" class="bart-thread-reply-action" data-bart-thread-reply="${escapeHtml(label.id)}" aria-label="${escapeHtml('Reply in ' + label.title)}" title="${escapeHtml('Reply in ' + label.title)}">↶</button>` : '';
+  return `<div class="bart-thread-reply" style="--bart-thread-lane:${bartThreadColor(label.hue)}"><div class="bart-thread-reply-header">${origin}${reply}</div><div class="bart-thread-reply-body">${bodyHtml}</div></div>`;
+}
+
 function renderCopyButton(text: string, label: string, className = ''): string {
   const classes = ['slot-chat-copy-btn', className].filter(Boolean).join(' ');
   return `<button type="button" class="${classes}" data-copy-text="${escapeHtml(text)}" aria-label="${escapeHtml(label)}">Copy</button>`;
