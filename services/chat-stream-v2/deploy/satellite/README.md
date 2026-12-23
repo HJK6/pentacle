@@ -9,30 +9,70 @@ without a second watcher. It retains atomic native-source/cursor metadata,
 is supervised, and updates to the exact SHA coordinator pins. See
 `satellite.py`'s module docstring for the design.
 
-## 0. Shared push secret (both ends)
+## 0. Push keys (both ends)
 
-`event.push` fails closed: coordinator refuses every push unless a secret is configured
-on BOTH ends and they match.
+`event.push` fails closed. Three keys authenticate it: one shared bearer and one
+proof key per satellite host. Each key is a separate AWS SSM `SecureString`:
 
-- **coordinator** daemon env: `PENTACLE_EVENT_PUSH_SECRET=<secret>` (or kv
-  `event_push.target_sha`'s sibling key `event_push.secret`). Set it in coordinator's
-  chat_streamd launchd plist / deploy env.
-- **Satellite host**: write `~/.config/pentacle/satellite.env` (mode 600):
+- `/pentacle/event_push/secret` (bearer, every satellite and the coordinator)
+- `/pentacle/event_push/host_secret/<host>` (one per satellite, never shared)
 
+Every process loads the keys it needs itself, in process (`push_keys.py`), from a
+**reference**, never a value: `ssm:<parameter name>` (optionally `name:version`)
+or, where a host cannot reach SSM at start, `file:<path>` naming a single-line
+file owned by the user, mode `0600`, in a folder of mode `0700`
+(e.g. `file:~/.config/pentacle/event_push/secret`). One reference per key; there
+is no fallback.
+
+No key value goes into an environment variable, an env file, a launcher, a
+process argument, the coordinator's kv table, a log line or an error. The retired
+value variables `PENTACLE_EVENT_PUSH_SECRET` and `PENTACLE_EVENT_PUSH_HOST_SECRET`
+are refused: a satellite that sees either one refuses to start, and a coordinator
+that sees either one, or a kv row `event_push.secret` / `event_push.host_secret.<host>`,
+refuses every push and logs which source to remove.
+
+- **Coordinator**: kv `event_push.key_refs` holds the names only, one row, so all
+  three switch together:
+
+  ```json
+  {"secret": "ssm:/pentacle/event_push/secret",
+   "host_secret": {"<host>": "ssm:/pentacle/event_push/host_secret/<host>"}}
   ```
-  PENTACLE_SATELLITE_HOST=workstation
-  PENTACLE_SATELLITE_WS=ws://coordinator.example:7791
-  PENTACLE_EVENT_PUSH_SECRET=<the same secret>
-  PENTACLE_EVENT_PUSH_HOST_SECRET=<this host's per-host HMAC secret>
-  ```
 
-Replace `workstation` with this satellite's registered machine name and
-`coordinator.example` with the reachable daemon address before installation.
+  A changed row is picked up on the next push; values it no longer names leave
+  the process. Write and check it only with `tools/event_push_keys.py` (§0.1).
+- **Satellite**: the launcher sets `PENTACLE_EVENT_PUSH_SECRET_REF` and
+  `PENTACLE_EVENT_PUSH_HOST_SECRET_REF` beside `PENTACLE_SATELLITE_HOST` and
+  `PENTACLE_SATELLITE_WS` (see the two templates in this folder). The satellite
+  needs read access to its own two parameters only.
 
-Generate the bearer once with `openssl rand -hex 32` and share it across the
-fleet. Generate a distinct host proof secret for each satellite and provision
-the matching coordinator key `event_push.host_secret.<host>`; the host proof
-secret must not be shared across hosts.
+Create keys only with `tools/event_push_keys.py stage` (§0.1): it generates and
+stores them in process, so no value passes through a command argument or a shell.
+
+### 0.1 Replacing all three keys
+
+Replace the three together; there is no dual-key period. Use
+`tools/event_push_keys.py`, which prints names, versions and yes/no only:
+
+1. Stop both satellites (`launchctl bootout` / `systemctl --user stop`) after their
+   acknowledged offsets cover their sources; confirm each is inactive.
+2. `event_push_keys.py stage --hosts <h1>,<h2> --refs <new file>` — generates the
+   three keys in process, stores each as a new SecureString version and writes a
+   refs file pinned to those versions (names and versions only).
+3. `event_push_keys.py check --db <sessions.db> --refs <file>` — each reference is
+   well formed and loads, all three differ, none equals a retired literal; lists
+   any retired source that remains (booleans and names only).
+4. `event_push_keys.py switch --db <sessions.db> --refs <file>` — one transaction writes the
+   reference row and deletes the retired literal rows, then an in-memory,
+   non-writing admission check proves the old bearer is refused (`unauthorized`)
+   and each old proof key is refused with the new bearer (`unauthorized_source_host`).
+   The deleted rows are zeroed in place (`secure_delete`) and the WAL is truncated.
+5. Start the satellites one after the other and verify fresh stats and events. A
+   satellite that is offline stays refused with its old keys and catches up from
+   its kept offsets once its launcher names its new key and it is started.
+
+Rollback restores only non-secret configuration and repairs forward with fresh
+keys. Never put an exposed key back.
 
 ## 1. Dedicated checkout (do NOT use a dev worktree)
 
@@ -236,8 +276,9 @@ reason=over_send_cap`.
 - `PENTACLE_SATELLITE_DISABLE=1` — kill switch: stay connected, push nothing.
 - `PENTACLE_SATELLITE_NO_AUTOUPDATE=1` — never git-checkout/exec-restart (stay on the running SHA;
   a configured exact pin rejects mismatched pushes and requests an update).
-- `PENTACLE_EVENT_PUSH_HOST_SECRET` — this satellite's per-host HMAC secret;
-  usage-bearing pushes sign `event.push.v1\0<host>\0<satellite-sha>\0<satellite-pid>`.
+- `PENTACLE_EVENT_PUSH_SECRET_REF`, `PENTACLE_EVENT_PUSH_HOST_SECRET_REF` — references (§0) to the
+  bearer and this satellite's proof key; usage-bearing pushes sign
+  `event.push.v1\0<host>\0<satellite-sha>\0<satellite-pid>` with the proof key.
 - `PENTACLE_SATELLITE_CHAT_CHECKPOINT_PATH` — override the metadata file for an owned service/test instance.
 - `PENTACLE_SATELLITE_UPDATE_ORIGIN` — expected exact origin URL; configure only the authoritative release repository.
 - `PENTACLE_SATELLITE_INTERVAL_S`, `PENTACLE_SATELLITE_MAX_EVENTS`, `PENTACLE_SATELLITE_MAX_READ_BYTES`, `PENTACLE_SATELLITE_UPDATE_MIN_INTERVAL_S` — existing loop knobs.

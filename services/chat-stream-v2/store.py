@@ -140,6 +140,11 @@ _WRITER_CACHE_KIB = 64 * 1024
 _READER_CALLBACK: ContextVar[Any] = ContextVar("store_reader_callback", default=None)
 
 EVENT_PUSH_TARGET_SHA_KEY = "event_push.target_sha"
+#: The one kv row naming where the three event-push keys are stored (references, never values).
+EVENT_PUSH_KEY_REFS_KEY = "event_push.key_refs"
+#: Retired rows that held key values. Their presence refuses admission until they are deleted.
+EVENT_PUSH_LITERAL_SECRET_KEY = "event_push.secret"
+EVENT_PUSH_LITERAL_HOST_PREFIX = "event_push.host_secret."
 EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY = "event_push.target_sha.previous"
 EVENT_PUSH_OBLIGATION_PREFIX = "event_push.obligation."
 # Recovery ranges a host has not drained on this side; unreadable bounds count as undrained.
@@ -4444,6 +4449,39 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         def _op(conn: sqlite3.Connection) -> str | None:
             row = conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
             return None if row is None else row[0]
+
+        return await self.submit(_op)
+
+    async def event_push_key_state(self) -> tuple[str | None, list[str]]:
+        """The event-push key reference row and the names (never values) of retired literal rows."""
+        def _op(conn: sqlite3.Connection) -> tuple[str | None, list[str]]:
+            row = conn.execute("SELECT v FROM kv WHERE k = ?", (EVENT_PUSH_KEY_REFS_KEY,)).fetchone()
+            literals = [r[0] for r in conn.execute(
+                "SELECT k FROM kv WHERE k = ? OR k GLOB ? ORDER BY k",
+                (EVENT_PUSH_LITERAL_SECRET_KEY, EVENT_PUSH_LITERAL_HOST_PREFIX + "*"),
+            )]
+            return (None if row is None else row[0]), literals
+
+        return await self.submit(_op)
+
+    async def switch_event_push_key_refs(self, row: str) -> tuple[dict[str, str], bool]:
+        """Write the key reference row and delete the retired literal rows in one transaction.
+
+        Returns the retired values (held in memory only, for the caller's refusal
+        probe) and whether the WAL was checkpointed and truncated. `secure_delete`
+        zeroes the deleted cells in place, so the live file keeps no freed copy.
+        """
+        def _op(conn: sqlite3.Connection) -> tuple[dict[str, str], bool]:
+            conn.execute("PRAGMA secure_delete = ON")
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                where = "k = ? OR k GLOB ?"
+                args = (EVENT_PUSH_LITERAL_SECRET_KEY, EVENT_PUSH_LITERAL_HOST_PREFIX + "*")
+                retired = {k: v for k, v in conn.execute(f"SELECT k, v FROM kv WHERE {where}", args)}
+                conn.execute("DELETE FROM kv WHERE " + where, args)
+                conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (EVENT_PUSH_KEY_REFS_KEY, row))
+            busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return retired, bool(busy) and busy[0] == 0
 
         return await self.submit(_op)
 

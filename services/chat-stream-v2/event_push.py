@@ -25,8 +25,9 @@ match ingests, while any unequal SHA is told to update to the target. coordinato
 names a SHA; code only ever comes from git origin (the satellite never runs
 coordinator-supplied code).
 
-AUTH: a bearer push-secret (env `PENTACLE_EVENT_PUSH_SECRET`, kv fallback
-`event_push.secret`) verified constant-time BEFORE any insert/broadcast — the
+AUTH: a bearer push-secret, loaded in process (`push_keys.py`) from the SSM
+parameter or owner-only file that kv `event_push.key_refs` names (references
+only, never values), verified constant-time BEFORE any insert/broadcast — the
 same authenticate-before-side-effect ordering as the fleet stream_token verbs
 (`ledger.ingest`), adapted for a host-level, multi-session agent that is not
 itself a registered session. Fail-closed: with no secret configured coordinator refuses
@@ -45,7 +46,6 @@ import hashlib
 import hmac
 import json
 import logging
-import os
 import re
 import time
 from dataclasses import dataclass
@@ -58,7 +58,8 @@ from ingest import (_identity_key, broadcast_assistant_mirror, codex_source_pane
                     report_broadcast_failure, validate_event_payload)
 from machine_stats import WIRE_VERSION as STATS_WIRE_VERSION, validate_machine_stats
 from message_envelopes import annotate_message_envelope
-from store import ENTRY_DROPPED
+from store import ENTRY_DROPPED, EVENT_PUSH_KEY_REFS_KEY
+import push_keys
 from tell_proof import is_native_input_event
 
 log = logging.getLogger("chat_streamd_v2.event_push")
@@ -77,6 +78,26 @@ WIRE_VERSION = 2
 MAX_BATCH = 2000
 
 _FULL_GIT_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
+#: After a key fails to load, wait this long before asking its store again.
+KEY_RETRY_S = 30.0
+
+
+def _parse_key_refs(row: str | None) -> dict[str, Any] | None:
+    """`{"secret": ref, "host_secret": {host: ref}}` with every ref well formed, else None."""
+    try:
+        refs = json.loads(row) if row else None
+    except ValueError:
+        return None
+    if not isinstance(refs, dict) or set(refs) != {"secret", "host_secret"}:
+        return None
+    hosts = refs["host_secret"]
+    if (not push_keys.is_reference(refs["secret"]) or not isinstance(hosts, dict)
+            or not all(isinstance(h, str) and h and push_keys.is_reference(r) for h, r in hosts.items())
+            or len({refs["secret"], *hosts.values()}) != 1 + len(hosts)):
+        return None  # each of the keys is stored on its own
+    return refs
+
+
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _USAGE_REQUIRED_FIELDS = frozenset({
     "stream_id", "provider", "session_generation", "source_pane_pid",
@@ -143,10 +164,15 @@ class EventPush:
         self.inventory_emitter = inventory_emitter
         self.daemon_sha = daemon_sha.strip()
         self.host_stats_handler = host_stats_handler
+        #: In-process injection for tests and embedders; production names keys in kv.
         self.host_secrets = {
             str(host): str(secret) for host, secret in (host_secrets or {}).items()
             if str(host) and str(secret)
         }
+        self._key_refs_row: str | None = None
+        self._resolved_keys: dict[str, str] = {}
+        self._key_failures: dict[str, float] = {}
+        self._key_problem_logged: str | None = None
         #: `usage_provenance.ProvenanceSink`; metadata only, never token admission.
         self.provenance = provenance
         self.hooks = EventPushHooks()
@@ -222,23 +248,67 @@ class EventPush:
     # -- config -------------------------------------------------------------
 
     async def _secret(self) -> str | None:
-        env = os.environ.get("PENTACLE_EVENT_PUSH_SECRET")
-        if env:
-            return env
-        return await self.store.get("event_push.secret")
+        refs = await self._key_refs()
+        return None if refs is None else await self._resolve_key(refs["secret"], "bearer")
 
     async def _host_secret(self, host: str) -> str | None:
         """Resolve the per-host proof secret without accepting a caller secret."""
-        value = await self.store.get(f"event_push.host_secret.{host}")
-        if value:
-            return str(value)
         value = self.host_secrets.get(host)
         if value:
             return value
-        # A single-host test/deployment can use the satellite's documented
-        # environment value; durable per-host keys take precedence above.
-        value = os.environ.get("PENTACLE_EVENT_PUSH_HOST_SECRET")
-        return value or None
+        refs = await self._key_refs()
+        ref = None if refs is None else refs["host_secret"].get(host)
+        return None if ref is None else await self._resolve_key(ref, f"host proof ({host})")
+
+    async def _key_refs(self) -> dict[str, Any] | None:
+        """The current reference row, or None (admission refused) with one clear log line.
+
+        Retired sources are refused, never used: a value variable in this process's
+        environment or a literal kv row. The message names the source, never a value.
+        """
+        row, literals = await self.store.event_push_key_state()
+        env = push_keys.literal_env_names()
+        if env or literals:
+            self._key_problem(
+                "event.push refused: retired key source present (%s); remove it and name the keys "
+                "in kv %s" % (", ".join([f"env {n}" for n in env] + [f"kv {k}" for k in literals]),
+                              EVENT_PUSH_KEY_REFS_KEY))
+            return None
+        refs = _parse_key_refs(row)
+        if refs is None:
+            self._key_problem(
+                "event.push refused: no valid key reference row (kv %s)" % EVENT_PUSH_KEY_REFS_KEY)
+            return None
+        if row != self._key_refs_row:
+            # A switched row retires the values it no longer names from this process.
+            named = {refs["secret"], *refs["host_secret"].values()}
+            self._resolved_keys = {r: v for r, v in self._resolved_keys.items() if r in named}
+            self._key_failures.clear()
+            self._key_refs_row = row
+        self._key_problem(None)
+        return refs
+
+    async def _resolve_key(self, ref: str, role: str) -> str | None:
+        value = self._resolved_keys.get(ref)
+        if value:
+            return value
+        failed_at = self._key_failures.get(ref)
+        if failed_at is not None and time.monotonic() - failed_at < KEY_RETRY_S:
+            return None
+        try:
+            value = await asyncio.to_thread(push_keys.load, ref, role=role)
+        except push_keys.PushKeyError as exc:
+            self._key_failures[ref] = time.monotonic()
+            log.error("event.push refused: %s", exc)
+            return None
+        self._key_failures.pop(ref, None)
+        self._resolved_keys[ref] = value
+        return value
+
+    def _key_problem(self, message: str | None) -> None:
+        if message is not None and message != self._key_problem_logged:
+            log.error("%s", message)
+        self._key_problem_logged = message
 
     @staticmethod
     def _host_proof_message(host: str, satellite_sha: str, satellite_pid: int) -> bytes:
@@ -521,8 +591,8 @@ class EventPush:
         secret = await self._secret()
         if not secret:
             log.error(
-                "event.push refused: no push secret configured "
-                "(set PENTACLE_EVENT_PUSH_SECRET or kv event_push.secret)"
+                "event.push refused: no push secret loaded "
+                "(name the keys in kv %s)" % EVENT_PUSH_KEY_REFS_KEY
             )
             return err("event_push_unconfigured")
         presented = str(msg.get("push_secret") or "")

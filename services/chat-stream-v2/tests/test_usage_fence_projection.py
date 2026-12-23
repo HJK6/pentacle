@@ -269,7 +269,11 @@ def test_missing_created_time_is_rejected_by_actual_schema(tmp_path):
 
 def test_real_host_stats_preserves_auth_empty_and_projection_failure(tmp_path, monkeypatch):
     from machine_stats import WIRE_VERSION
-    monkeypatch.setenv("PENTACLE_EVENT_PUSH_SECRET", "fixture-secret")
+    monkeypatch.delenv("PENTACLE_EVENT_PUSH_SECRET", raising=False)
+    keys = tmp_path / "keys"
+    keys.mkdir(mode=0o700)
+    (keys / "secret").write_text("fixture-secret\n")
+    (keys / "secret").chmod(0o600)
     async def run():
         store = Store(str(tmp_path / "sessions.db"))
         store.start()
@@ -277,6 +281,8 @@ def test_real_host_stats_preserves_auth_empty_and_projection_failure(tmp_path, m
         async def stats(host, value):
             samples.append((host, value))
         try:
+            await store.put("event_push.key_refs", json.dumps(
+                {"secret": f"file:{keys / 'secret'}", "host_secret": {}}))
             await store.put("event_push.target_sha", "a" * 40)
             await _add_session(store, "seat")
             sink = EventPush(store, None, None, recent_limit=20, host_stats_handler=stats)

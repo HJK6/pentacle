@@ -93,6 +93,33 @@ class SsmSecretStore:
             self._client = boto3.client("ssm", region_name=os.environ.get("AWS_REGION") or DEFAULT_REGION)
         return self._client
 
+    def read_parameter(self, parameter: str) -> str:
+        """One SecureString by its full name (`name` or `name:version`), decrypted, outside the prefix."""
+        pin_library_loggers()
+        value = None
+        try:
+            value = self.client.get_parameter(Name=parameter, WithDecryption=True)["Parameter"]["Value"]
+        except BaseException as exc:  # noqa: BLE001
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, SecretStoreError)):
+                raise
+        if not isinstance(value, str) or not value:
+            raise SecretStoreError("the secret store could not be read")
+        return value
+
+    def write_parameter(self, parameter: str, value: str) -> int:
+        """Store one SecureString by its full name as a new version; returns the version number."""
+        pin_library_loggers()
+        version = None
+        try:
+            version = self.client.put_parameter(Name=parameter, Value=value, Type="SecureString",
+                                                Overwrite=True)["Version"]
+        except BaseException as exc:  # noqa: BLE001 - the library's text may hold the value
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, SecretStoreError)):
+                raise
+        if type(version) is not int:
+            raise SecretStoreError("the secret store refused the write")
+        return version
+
     def put(self, name: str, field_id: str, value: str) -> None:
         """Write one field, replacing any earlier value. No description and no tags are sent."""
         pin_library_loggers()
