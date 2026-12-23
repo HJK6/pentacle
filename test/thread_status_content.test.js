@@ -115,3 +115,19 @@ test('unknown denominator has no arc, waiting without an exact card has no amber
   [...root.querySelectorAll('button')].find(b => b.textContent === 'Retry thread history').click();
   assert.deepEqual(retry, [true, 'older']);
 });
+
+test('empty Event log is asserted only after both selected feeds complete successfully', t => {
+  const root = fixture(t);
+  const unresolved = { summary: { events: [], decisions: [], error: true, decisionsError: true }, eventHistory: [], timelineStarted: false, timelineError: true };
+  for (const decisionsOnly of [false, true]) {
+    renderThreadStatusContent(root, unresolved, { decisionsOnly });
+    assert.doesNotMatch(root.textContent, /No events yet/);
+    assert.match(root.textContent, /Status unavailable/);
+    assert.match(root.textContent, /History unavailable/);
+    const settled = { ...unresolved, summary: { events: [], decisions: [], eventsLoaded: true, decisionsLoaded: true }, timelineStarted: true, timelineError: false };
+    renderThreadStatusContent(root, settled, { decisionsOnly });
+    assert.match(root.textContent, /No events yet/);
+    renderThreadStatusContent(root, { ...settled, hasOlder: true }, { decisionsOnly });
+    assert.doesNotMatch(root.textContent, /No events yet/);
+  }
+});

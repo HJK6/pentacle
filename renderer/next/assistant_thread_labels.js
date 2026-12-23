@@ -15,6 +15,13 @@ function replyRoute(show, id) {
   }
   if (canWriteThreadRecord(show, id, true)) return { kind: 'record' };
   if (hasThreadAppendTarget(show, id, true)) return { kind: 'append', binding: { stream_id: show.append_target.stream_id, generation: show.append_target.generation } };
+  // Passive Web reads deliberately withhold the capability fields. The
+  // bridge's read-only route fact is enough for a label; selecting the
+  // thread's composer still obtains its own fresh foreground write grant.
+  const evidence = show.read_reply_route;
+  if (evidence?.kind === 'record' && canWriteThreadRecord({ ...show, append_protocol: 'composite_v2' }, id, true)) return { kind: 'record' };
+  if (evidence?.kind === 'append' && hasThreadAppendTarget({ ...show, append_protocol: 'composite_v1', append_target: evidence.binding }, id, true))
+    return { kind: 'append', binding: { stream_id: evidence.binding.stream_id, generation: evidence.binding.generation } };
   return null;
 }
 

@@ -113,7 +113,7 @@ test('assistant history associations are scoped to the requesting Web operator a
     isOperator:viewer=>viewer===operator,isAuthorizedSender:sender=>bridge.isAuthorizedSender(sender),readScope:()=>namespace});
   const a=socket(),b=socket();
   viewers.set(bridge.addSocket(a),operator);viewers.set(bridge.addSocket(b),{});
-  const evidence=[{daemon_seq:2,raw:{thread_origin:{direction:'from',thread_id:'thr-'+'a'.repeat(32)}}}];
+  const evidence=[{daemon_seq:2,raw:{thread_origin:{direction:'from',thread_id:'thr-'+'a'.repeat(32),parent:{stream_id:'assistant:assistant',message_id:'synthetic-parent',daemon_seq:1,preview:'Synthetic private quote'}}}}];
   table['chat-stream:request-stream-events']={mode:'invoke',async handler(_event,args){
     calls.push(args);
     if(delayed)await new Promise(resolve=>{release=resolve;});

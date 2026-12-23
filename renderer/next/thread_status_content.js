@@ -167,7 +167,11 @@ function renderThreadStatusContent(root, model, {
   let day;
   const renderedReviews = new Set();
   const history = statusHistory(model, decisionsOnly);
-  if (!history.length && !model.timelineLoading && !(decisionsOnly ? state.loadingDecisions : state.loading)) log.append(node('p', 'thread-status-notice', 'No events yet'));
+  const statusComplete = decisionsOnly
+    ? state.decisionsLoaded && !state.decisionsError && !state.loadingDecisions && !state.moreDecisions
+    : state.eventsLoaded && !state.error && !state.loading && !state.moreEvents;
+  const timelineComplete = model.timelineStarted && !model.timelineLoading && !model.timelineError && !model.hasOlder;
+  if (!history.length && statusComplete && timelineComplete) log.append(node('p', 'thread-status-notice', 'No events yet'));
   for (const item of history) {
     const row = item.row;
     const date = new Date(item.when);

@@ -2835,10 +2835,12 @@ test('Assistant saved-thread reply preserves its draft through Cancel and writes
     Object.assign(window.cc,{
       threadScopeGet:async()=>authorized?scope:null,
       threadList:async()=>wire.list,
-      threadShow:async(_,requested)=>{
+      threadShow:async(_,requested,protocol,mode)=>{
         assert.equal(requested,id);
         if(!authorized)throw Object.assign(new Error('Thread unavailable'),{code:'thread_unavailable'});
-        return {...wire.show,append_protocol:'composite_v2',append_target:null};
+        assert.equal(protocol,'composite_v2');
+        const shown={...wire.show,append_protocol:'composite_v2',append_target:null};
+        return mode==='refresh' ? {...shown,append_protocol:undefined,read_reply_route:{kind:'record'}} : shown;
       },
       threadTimeline:async()=>wire.timeline,
       threadPending:async(_,requested,requestId)=>({type:'thread_ledger.thread.pending.v2.ok',thread_id:requested,request_id:requestId,records:[],next_key:null}),
