@@ -1481,10 +1481,8 @@ def spawn(args: argparse.Namespace) -> int:
                     )
         else:
             resolved_spawn = resolve_fresh_spawn(provider=provider, model=model, effort=effort, host=host)
-            if model is None and provider == "cursor" and resume_session_id is not None:
-                # The daemon resumes with the model stored for this chat.
-                resolved_spawn.pop("model", None)
-            elif model is None:
+            if model is None and not (provider == "cursor" and resume_session_id is not None):
+                # A Cursor resume without --model keeps the chat's stored model.
                 print(
                     "agent-orch spawn: WARNING: no --model given; using the "
                     f"{resolved_spawn['provider']} default "

@@ -464,5 +464,8 @@ def test_resume_uses_the_stored_model_unless_one_is_given(stub, seats):
     assert not stub.calls('create-chat')
     command, _, _ = resolve(ctl, {'_cursor_resume': stored, 'model': 'auto'})
     assert option(argv_of(command), '--model') == 'auto'
+    # The CLI fills in the default when --model is omitted and says so.
+    command, _, _ = resolve(ctl, {'_cursor_resume': stored, 'model': 'auto', 'resolution_source': 'profile_default'})
+    assert option(argv_of(command), '--model') == 'cursor-extra'
     command, _, _ = resolve(ctl, {'_cursor_resume': {**stored, 'model': None}})
     assert option(argv_of(command), '--model') == 'auto'
