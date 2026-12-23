@@ -75,6 +75,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       && Array.isArray(questionShow.waiting_for_operator) ? questionShow.waiting_for_operator : [];
     const candidate = acceptedDesign(state.history, catalog);
     return { generation: summaryGeneration, design: candidate && !hiddenDesigns.has(candidate.questionId) ? candidate : null, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'), hasOlder: state.started && state.nextKey !== null,
+      timelineStarted: state.started, timelineLoading: state.loading, timelineError: !!state.error,
       waiting: state.list.find(row => row.id === state.selected)?.waiting === true,
       questions: questionRows.filter(row => ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1).map(row => ({ id: row.question_id, title: row.envelope?.title || row.title })),
       canvasHue: state.context?.hue, title: state.context?.title, lane: state.context?.lane, threadState: state.context?.threadState };
@@ -111,6 +112,15 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       questionRows = reply?.type === 'prompt.list.ok' && Array.isArray(reply.questions) ? reply.questions.filter(q => q?.state === 'open' && Array.isArray(shown?.waiting_for_operator) && shown.waiting_for_operator.includes(q.question_id)) : [];
     } catch (_) { if (ticket === questionEpoch) { questionRows = []; questionShow = null; } }
     if (ticket === questionEpoch) publishSummary();
+  }
+  async function checkTapAccess(id, valid) {
+    if (!valid()) return false;
+    try { await checkScope(); }
+    catch (_) { if (valid()) loseScope(); return false; }
+    if (!valid()) return false;
+    try { await session.readShow(id, true); }
+    catch (_) { return valid(); } // The existing show path revokes actual refusal.
+    return valid();
   }
   const summaryActions = {
     onTab(tab, decisions) {
@@ -150,8 +160,12 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           return { title: screen.title, blob: await response.blob() };
         }));
         await checkScope(); if (!valid()) return;
-        control.showDesign({ title: review.title, screens: images }, () => { if (valid()) { hiddenDesigns.add(target.questionId); publishSummary(); control.back(); } }, target.questionId);
-      } catch (_) { if (valid()) { hiddenDesigns.add(target.questionId); publishSummary(); } }
+        control.showDesign({ title: review.title, screens: images }, async () => {
+          if (await checkTapAccess(id, valid)) { hiddenDesigns.add(target.questionId); control.back(); publishSummary(); }
+        }, target.questionId);
+      } catch (_) {
+        if (await checkTapAccess(id, valid)) { hiddenDesigns.add(target.questionId); publishSummary(); }
+      }
     },
     async onSource(source, control) {
       const id = boundary.current().threadId;
@@ -166,8 +180,10 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       const requestId = env.crypto.randomUUID();
       try {
         const reply = await cc.threadSource(namespace, id, requestId, key); await checkScope();
-        if (valid()) control.showSource(decodeThreadSource(reply, key, requestId));
-      } catch (_) { if (valid()) control.showSource(null); }
+        const exact = decodeThreadSource(reply, key, requestId);
+        if (exact && valid()) control.showSource(exact);
+        else if (await checkTapAccess(id, valid)) control.showSource(null);
+      } catch (_) { if (await checkTapAccess(id, valid)) control.showSource(null); }
     },
   };
   let refreshTimer = null, refreshEpoch = 0;

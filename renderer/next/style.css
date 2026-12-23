@@ -1104,3 +1104,6 @@ html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=neutral]{--threa
 .thread-source-marker{margin-top:7px;color:var(--dim);font-size:12px}.thread-source-marker summary{color:var(--accent);cursor:pointer}.thread-source-highlight{outline:2px solid var(--accent);outline-offset:3px}.thread-summary-back{margin-left:auto}
 
 .thread-summary-review{margin:16px 0}.thread-summary-review img{display:block;max-width:100%;max-height:72vh;object-fit:contain;margin:auto;border:1px solid var(--line);border-radius:12px}.thread-summary-review figcaption{color:var(--dim);font-size:13px;text-align:center;margin-top:6px}
+
+.thread-summary-day{margin:16px 0 7px!important;color:var(--dim);font:11px/1.5 var(--mono)}
+.thread-summary-record time{margin-left:10px;color:var(--dim);font:inherit}
