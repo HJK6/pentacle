@@ -6,7 +6,7 @@ const { createThreadReplayBackoff, decodeThreadRecord, threadRecordLookup, threa
 const { prepareThreadAppend, createThreadStatusPreparer } = require('./thread_commands');
 
 function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRead = isCurrent,
-  online = () => true, captureWrite = () => isCurrent, allowDetachedReceipts = false } = {}) {
+  online = () => true, captureWrite = () => isCurrent, allowDetachedReceipts = false, latestRead = () => 0, onConfirmed = () => {} } = {}) {
   if (!outbox || typeof transport !== 'function' || typeof nextId !== 'function' || typeof isCurrent !== 'function'
     || typeof isCurrentRead !== 'function' || typeof captureWrite !== 'function') {
     throw new TypeError('Thread action dependencies are required');
@@ -27,7 +27,9 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
       if ((!active && !allowDetachedReceipts) || isCurrentRead(saved) !== true) throw new Error('Thread scope unavailable');
       let state;
       if (command.prefix === 'thread_ledger.thread.append.v2') {
+        const receiptRead = latestRead();
         state = await outbox.records.accept(command.payload, response, { replay });
+        if (['saved', 'answered', 'dropped'].includes(state.state)) onConfirmed(saved.request_id, receiptRead);
       } else {
         const evidence = { threadId: saved.thread_id, requestId: saved.request_id, response };
         state = response?.type === 'thread_ledger.thread.append.v1.error'
@@ -75,7 +77,9 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
     const request = threadRecordLookup(item.intent, nextId());
     const response = await transport(request.type, request);
     checkRead(item.intent);
+    const receiptRead = latestRead();
     const result = await outbox.records.accept(request, response);
+    if (item.state === 'unknown' && ['saved', 'answered', 'dropped'].includes(result.state)) onConfirmed(item.intent.request_id, receiptRead);
     checkRead(item.intent);
     const missing = result.state === 'unknown' && decodeThreadRecord(response, request)?.state === 'unknown';
     if (replayDue(request.original_request_id, missing) && getShow && online() && isCurrent(result.intent)) {
@@ -95,7 +99,7 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
     checkRead(request);
     const page = decodeThreadPending(response, request);
     if (!page) throw new Error('Invalid pending thread page');
-    return page;
+    return { ...page, receiptRead: latestRead() };
   }
   async function restore(threadId) { const identity = { thread_id: threadId }; checkRead(identity); const saved = await outbox.listIntents(threadId); checkRead(identity); return saved; }
   async function reconcile(threadId, requestId) {

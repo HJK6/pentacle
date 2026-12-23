@@ -438,7 +438,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       ...summaryModel(state), hue: canvasHue, canvasHue, title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
       linkedFrom: state.context && lastShow?.linked_from,
       canLink: state.context && selectionRecord && opening.canLink(),
-      history: withThreadSends(threadChatEntries(state.history), sends), historyError: !!state.error,
+      history: withThreadSends(threadChatEntries(state.history), sends, state.latestAccepted), historyError: !!state.error,
       historyRevoked: state.denied, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }), { filingOnly });
     if (state.selected && selectedAuthorized(state.selected)) onSummary?.(state.selected, summaryModel(state), summaryActions);
@@ -462,6 +462,9 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       started = true;
       hostNode.hidden = false;
       const readCurrent = boundary.captureRead();
+      const confirmationReads = new Map();
+      const latestRead = () => session.snapshot().latestRequested;
+      const onConfirmed = (id, position) => { if (!confirmationReads.has(id)) confirmationReads.set(id, position); };
       let writeCapability = null;
       try { if (!selectionLocked) writeCapability = boundary.capture(); } catch (_) {}
       const outbox = createThreadOutbox({ store: scopedStore, scope: namespace, clientId: 'web-profile' });
@@ -469,7 +472,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         && (!change || !!currentChange());
       const actions = createThreadActions({ outbox, isCurrent: intent => canWrite(writeCapability, intent),
         captureWrite: () => { const captured = writeCapability; return intent => canWrite(captured, intent); },
-        isCurrentRead: readCurrent, allowDetachedReceipts: true, nextId: () => env.crypto.randomUUID(),
+        isCurrentRead: readCurrent, allowDetachedReceipts: true, latestRead, onConfirmed, nextId: () => env.crypto.randomUUID(),
         online: () => env.navigator?.onLine !== false,
         transport(prefix, payload) {
           const { thread_id, original_request_id, request_id } = payload;
@@ -484,7 +487,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         } });
       const selectedState = session.snapshot();
       const composerThread = selectedState.error && !selectedState.context ? { ...thread, title: 'Thread unavailable' } : thread;
-      const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env, recorderOptions,
+      const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env, recorderOptions, confirmationReads, latestRead,
         leadChange: change ? currentChange : null,
         recordEnabled: selectionRecord, cc: media, mediaEnabled: selectionRecord && lastShow?.media_protocol === 'thread_media_v1',
         closedRevision: closedRevision(lastShow, threadId), destinations: selectedState.list,
@@ -493,7 +496,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           if (closed || disposed || !readCurrent()) return;
           if (sends.size === next.size && [...next].every(([id, turn]) => {
             const prior = sends.get(id);
-            return prior && prior.local === turn.local && prior.happenedAt === turn.happenedAt && prior.sendState === turn.sendState
+            return prior && prior.local === turn.local && prior.happenedAt === turn.happenedAt && prior.confirmedAfter === turn.confirmedAfter && prior.sendState === turn.sendState
               && prior.receiptCaption === turn.receiptCaption && prior.optimisticId === turn.optimisticId;
           })) return;
           sends = next;
@@ -524,7 +527,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       if (closed || disposed || !readCurrent()) { actions.invalidate(); await mounted.dispose(); }
       else {
         composer = { async dispose() { actions.invalidate(); await mounted.dispose(); },
-          async refreshStatuses() { await mounted.refreshStatuses(); } };
+          async refreshStatuses() { await mounted.refreshStatuses(); },
+          historyRendered(node) { mounted.historyRendered(node, session.snapshot().latestAccepted); } };
         if (host.ownerDocument.activeElement === host.ownerDocument.body && !host.closest('[hidden]'))
           hostNode.querySelector('[data-next-message]')?.focus();
       }
@@ -534,12 +538,14 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     });
     reveal();
     const control = { reveal, async dispose() { closed = true; if (activeComposer === control) activeComposer = null; await composer?.dispose(); },
-      async refreshStatuses() { await composer?.refreshStatuses?.(); } };
+      async refreshStatuses() { await composer?.refreshStatuses?.(); },
+      historyRendered(node) { composer?.historyRendered?.(node); } };
     activeComposer = control; return control;
   }
   const markers = promiseMarkers(cc, env);
   view = mountThreads(host, { summaryActions, icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
       renderThreadHistory(node, entries, transcriptView, { chat: true });
+      activeComposer?.historyRendered(node);
       hydrateDesignPreviews(node, fetchBlob);
       images.hydrate(node);
       markers.showHistory(node, 'thread', boundary.current().threadId, entries);

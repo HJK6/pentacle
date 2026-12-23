@@ -7,6 +7,9 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
   factsCurrent = () => true, filings = createFilingFreshness() }) {
   if (typeof request !== 'function') throw new TypeError('fixture request required');
   let listEpoch = 0, selectionEpoch = 0, refreshEpoch = 0;
+  // A latest read can retire a confirmed projection only if it was issued
+  // after that receipt. Older continuation pages never advance this fence.
+  let latestRequested = 0, latestAccepted = 0;
   let list = [], selected = null, context = null, entries = [], nextKey = null;
   let listSource = null, contextSource = null, factsShow = null, factsEpoch = 0;
   let listFilings = new Map(), filingShow = null;
@@ -37,7 +40,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     return { list: list.map(row => ({ ...row, hue: filings.hue(row.id, listFilings.get(row.id), inventory) })), selected,
       context: !denied && context ? { ...context, hue: filings.hue(selected, filingShow, inventory) } : null,
       history: entries.slice().reverse().map(row => ({ ...row, identity: row.identity.slice() })),
-      nextKey: nextKey && nextKey.slice(), loading, error: denied ? 'Thread unavailable' : error, started, denied };
+      nextKey: nextKey && nextKey.slice(), latestRequested, latestAccepted, loading, error: denied ? 'Thread unavailable' : error, started, denied };
   }
   const notify = (filingOnly = false) => onChange(state(), { filingOnly });
   const unsubscribe = filings.subscribe(() => notify(true));
@@ -76,14 +79,14 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     clearFacts(); listSource = null; contextSource = null;
     listFilings.clear(); filingShow = null;
     listEpoch++; selectionEpoch++; list = []; selected = null; context = null;
-    entries = []; nextKey = null; initialPage = null; loading = false; error = ''; started = false; denied = false;
+    entries = []; nextKey = null; initialPage = null; latestAccepted = 0; loading = false; error = ''; started = false; denied = false;
     filings.invalidateAll(); filings.publish(); notify();
   }
   function deselect() {
     clearFacts(); contextSource = null;
     filingShow = null;
     selectionEpoch++; selected = null; context = null; entries = []; nextKey = null;
-    initialPage = null; loading = false; error = ''; started = false; denied = false; notify();
+    initialPage = null; latestAccepted = 0; loading = false; error = ''; started = false; denied = false; notify();
   }
   function invalidateSelection(retainSelection = false) {
     // Invalidate in-flight show and timeline requests without choosing a
@@ -92,7 +95,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     filingShow = null;
     selectionEpoch++; clearFacts(); contextSource = null;
     if (!retainSelection) selected = null;
-    context = null; entries = []; initialPage = null; nextKey = null;
+    context = null; entries = []; initialPage = null; nextKey = null; latestAccepted = 0;
     loading = false; started = false; denied = retainSelection; error = 'Thread unavailable';
     filings.publish();
   }
@@ -183,6 +186,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     try {
       const payload = { type: 'thread_ledger.timeline', thread: threadId, full: true,
         ...(cursor ? { after_key: cursor } : {}) };
+      const latest = cursor ? null : ++latestRequested;
       const reply = await request(payload);
       if (epoch !== selectionEpoch || selected !== threadId) return;
       const page = readTimelinePage(reply);
@@ -190,6 +194,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       // The decoder verifies next_key against the final source row before
       // the view reverses ledger order. Never derive it from displayed rows.
       nextKey = page.nextKey; started = true;
+      if (latest !== null) latestAccepted = latest;
     } catch (_) { if (epoch === selectionEpoch) {
       if (factsTicket === factsEpoch) clearFacts();
       error = 'History unavailable';
@@ -200,7 +205,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     if (typeof threadId !== 'string' || !threadId) throw new TypeError('threadId required');
     const epoch = ++selectionEpoch;
     const factsTicket = clearFacts(); contextSource = null; filingShow = null;
-    selected = threadId; context = null; entries = []; initialPage = null; nextKey = null;
+    selected = threadId; context = null; entries = []; initialPage = null; nextKey = null; latestAccepted = 0;
     started = false; loading = false; denied = false; error = ''; notify();
     try {
       const shown = await show(threadId);
@@ -240,6 +245,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       // Publish only a complete bridge between the latest and loaded windows.
       const known = new Set(entries.map(id)), fresh = [], cursors = new Set();
       let cursor = null, firstPage = null;
+      const latest = ++latestRequested;
       do {
         const reply = await request({ type: 'thread_ledger.timeline', thread: threadId, full: true,
           ...(cursor ? { after_key: cursor } : {}) });
@@ -253,6 +259,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
         cursors.add(token); cursor = page.nextKey;
       } while (true);
       merge(fresh, started);
+      latestAccepted = latest;
       // A successful empty initial load has no older cursor to preserve.
       if (!started || !known.size) { nextKey = firstPage.nextKey; started = true; }
       if (shown && refreshShow) acceptFacts(shown.reply, factsTicket);

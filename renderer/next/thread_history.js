@@ -37,7 +37,7 @@ function threadChatEntryKey(entry) {
 
 // Join by request, never by text. The ledger owns order, authorship and media
 // as soon as a saved row arrives, even if its receipt is still in flight.
-function withThreadSends(history, sends) {
+function withThreadSends(history, sends, latestAccepted = 0) {
   if (!sends.size) return history;
   const remaining = new Map(sends);
   const counts = new Map();
@@ -53,13 +53,19 @@ function withThreadSends(history, sends) {
       chatIdentity: ['outgoing', entry.requestId], arrived: false,
     }) };
   });
+  const confirmed = [];
   for (const [requestId, turn] of remaining) {
-    if (turn.local) rows.push({ ...turn, kind: 'input', requestId, identity: ['outgoing', requestId] });
+    if (!turn.local) continue;
+    const entry = { ...turn, kind: 'input', requestId, identity: ['outgoing', requestId] };
+    if (turn.receiptCaption === 'sent' || turn.sendState === 'sent') {
+      // The receipt proves that a subsequent latest page covers the saved
+      // input. Until that page arrives, keep one untimed row at the tail.
+      if (latestAccepted <= (turn.confirmedAfter ?? 0)) confirmed.push({ ...entry, happenedAt: undefined });
+    } else rows.push(entry);
   }
-  // Ledger rows already have an exact cursor order. A stable chronological
-  // merge places retained sends by their original time and keeps ledger ties.
+  // Ledger order and provisional local times use the shared Chat comparison.
   if (rows.length > history.length) rows.sort((a, b) => compareTranscriptTimes(Date.parse(a.happenedAt), Date.parse(b.happenedAt)));
-  return rows;
+  return rows.concat(confirmed);
 }
 
 const renderedMarkup = new WeakMap();
