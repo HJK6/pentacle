@@ -226,6 +226,67 @@ Only the operator can drop a security-stopped request via `thread.answer.v2`
 with `state: "dropped"`, a distinct stable operation ID in `request_id`,
 the original request ID, thread ID, dispatch ID and reason.
 
+### Answer several inputs together
+
+As the current lead, run `agent-orch thread-ledger thread pending-replies THREAD --json`.
+Read the inputs before answering. Each set lists its original thread, kind,
+members, assignment sequence and digest. Choose a member as the anchor.
+Use the matching command for that set.
+
+```sh
+agent-orch thread-ledger thread answer THREAD INPUT --assignment-sequence N --dispatch-id DISPATCH --reply-set DIGEST --message "Both files landed."
+agent-orch thread-ledger thread reply INPUT --reply-set DIGEST --final --message "Both files landed."
+agent-orch thread-ledger thread reply INPUT --reply-set DIGEST --next-final
+```
+
+The first command uses the saved anchor's dispatch. The second answers
+delegated messages. Delegated leads may use `--ack` before the final.
+Acknowledging stops first-response alerts. Work stays open until final.
+Saved requests and native Chats accept finals only. Each input keeps its
+own receipt and any classification, status, decision or promise duties.
+
+Saved and delegated sets cover exactly the listed inputs. Later arrivals
+stay open. Check for more after answering. A retry uses the same anchor,
+digest and text. If the assignment or a member changes, read again.
+Existing single-message commands still work without a digest.
+
+The last command reserves the next native Chat final without posting.
+To answer a subset, repeat `--reply-subset INPUT` for each selected input,
+including the anchor. Then answer in the Chat. An uninterrupted singleton
+can settle automatically. Multiple inputs require a declaration. A queue
+receipt needs the corresponding stamped USER in the same generation.
+An intervening input or uncertain turn leaves the work for desk review.
+A retry alias carries the original send's assignment. The daemon can only
+verify the binding from authenticated ingress onward.
+
+### Reconcile Chat receipts and roll back
+
+Only the bound desk can run `agent-orch thread-ledger thread reconcile-replies --json`.
+Preview is the default. Inspect the proposed events and unresolved IDs.
+Use `--mode apply` to revalidate and record proven singletons without
+sending anything. For each mode, start at zero and pass each returned
+`next_cursor` as `--cursor` until null. Keep the applied journal IDs.
+Use `--mode reverse --journal-id N` to undo an unchanged repair.
+
+To resolve ambiguous history, pass the same reviewed JSON file with
+`--manifest FILE` to preview and apply. Supply `stream`, `thread`,
+`generation`, session `birth` and `members`. Each member needs
+`receipt_row`, `receipt_id`, `request_id` and two objects, `user` and
+`final`, each with numeric event `id` and `body_sha256` of the exact
+stored UTF-8 event JSON. List rejected final IDs in `excluded`. Include
+any previously filed members of a shared final in `prior` in the same
+format. Their original projection stays intact. A mismatch rejects the
+manifest as a unit.
+
+Before downgrade, quiesce input and background ticks, drain in-flight
+deliveries and filing, and preserve a database snapshot. Page through
+`--mode hold` while quiescent and verify a second pass changes nothing.
+This journals waiting registered rows as `no_reply`, preserving attention
+while preventing old filing from guessing a final. Keep completed keys and
+the journal. On re-upgrade, before resuming ticks, page through
+`--mode restore`. Only unchanged rows return to waiting. Review conflicts
+at the desk. The next filing pass rechecks authority and evidence.
+
 ### Follow up in an existing public thread
 
 For V2, opt into `append_protocol: "composite_v2"` on contextual
@@ -932,8 +993,9 @@ and `held` otherwise. A timeline rebuild leaves these records intact.
 
 Read `held` in `thread show` when taking over a thread. It lists messages
 oldest first, even while a copy is queued. Acknowledge or answer within
-60 seconds of **receiving** the message. Run one command per message from
-the current lead seat. An acknowledgement is optional.
+60 seconds of **receiving** the message. Use the current lead seat. An
+acknowledgement is optional. For a group, follow
+[Answer several inputs together](#answer-several-inputs-together).
 
 ```sh
 agent-orch thread-ledger thread reply <message-id> --ack --message "Checking the delivery log."

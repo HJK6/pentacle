@@ -137,6 +137,8 @@ def _decision(conn, ledger, row):
             return
     body = (f"Pending thread work. Check prior results before continuing any consequential action.\n"
             f"agent-orch thread-ledger thread read {thread} {key} --assignment-sequence {sequence} --json\n"
+            f"To cover several requests, run agent-orch thread-ledger thread pending-replies {thread} "
+            "and add --reply-set DIGEST to the answer.\n"
             "Use the returned dispatch_id to publish the final answer. For a temporary wake, "
             "include --stay-active-reason only if further work requires it.\n"
             f'agent-orch thread-ledger thread answer {thread} {key} --assignment-sequence {sequence} '

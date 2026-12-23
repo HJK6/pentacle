@@ -348,17 +348,11 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 if case in {"resume-generation", "resume-hidden", "resume-pointer"}:
                     return await deny_unverified(h, client, tid, sid, answer, case.removeprefix("resume-"))
                 if case == "resume-later":
-                    # Even a default tag cannot join another generation's input to A's history.
+                    # A retained registration must not turn a stale Chat send into an ordinary send.
                     later = "A different generation. " * 12 + "END-LATER"
                     result = await client.rpc("send", to_stream_id=sid, request_id="later", text=later)
-                    assert result["submission_confirmed"], result
-
-                    def tag_later(conn):
-                        with conn:
-                            entry = tags.resolve(conn, "direct_message", "later", sid)
-                            tags.add_tags(conn, entry, [("thread", tid)], origin="default")
-                            assert tags.live_tags(conn, entry.subject) == [("thread", tid)]
-                    await ledger.write(tag_later)
+                    assert result.get("error_code") == "thread_chat_stale"
+                    assert not await h.store.get_send_receipt(sid, "later")
                 if case == "resume-missing":
                     def lose_history(conn):
                         with conn:
@@ -402,8 +396,8 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                     assert await h.store.read_feature(lambda c: [
                         dict(r) for r in tags.receipt_rows(c, "unanswered", sid)], slow=True) == rows
             if case == "resume-later":
-                newer, = [r for r in history["entries"] if r["subject_id"] == "later"]
-                assert not newer.get("full_text") and "END-LATER" not in json.dumps(history)
+                assert not any(r["subject_id"] == "later" for r in history["entries"])
+                assert "END-LATER" not in json.dumps(history)
             if case in {"detached", "revived"} or case.startswith("resume"):
                 full_native(history, sid, "first", FIRST)
                 full_native(history, sid, str(answer), REPLY)

@@ -11,89 +11,13 @@ import thread_registry
 import thread_status as status
 import thread_status_enforcement as coverage
 import thread_tags as tags
+from thread_turn_boundary import INPUT, events as _events, turn as _turn
 
 log = logging.getLogger(__name__)
 KIND = "thread_status_reminder"
 STALE = "thread_status_reminder_stale"
 CURSOR = "thread_status_checked_final"
 SOURCE_ERRORS = (TimeoutError, *coverage.SOURCE_ERRORS)
-INPUT = "json_extract(event_json,'$.kind') IN ('USER','TELL')"
-FINAL = """(json_extract(event_json,'$.kind')='ASSIST_TEXT' AND
-    ((json_extract(event_json,'$.raw.transport')='claude-jsonl' AND json_extract(event_json,'$.raw.stop_reason')='end_turn')
-    OR (json_extract(event_json,'$.raw.transport')='codex-rollout' AND json_extract(event_json,'$.raw.phase')='final_answer')))"""
-CONTROL = "json_extract(event_json,'$.raw.subtype') IN ('provider-turn-error','provider-turn-control')"
-
-
-def _events(conn, stream, birth, predicate, limit):
-    tables = ["main.session_event_tail"]
-    archived = tags.archived_event_table(conn)
-    if archived:
-        tables.append(archived)
-    rows = {}
-    for table in tables:
-        for row in conn.execute(f"""SELECT * FROM {table} WHERE stream_id=? AND session_created_at=?
-                AND ({predicate}) AND coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0
-                ORDER BY event_id DESC LIMIT ?""", (stream, birth, limit)):
-            prior = rows.setdefault(row["event_id"], row)
-            if any(prior[field] != row[field] for field in ("event_json", "event_key", "identity")):
-                raise ValueError("thread_status_event_proof_conflict")
-    return sorted(rows.values(), key=lambda row: row["event_id"], reverse=True)[:limit]
-
-
-def _kind(row):
-    return json.loads(row["event_json"])["kind"]
-
-
-def _is_final(row):
-    event = json.loads(row["event_json"])
-    raw = event.get("raw") or {}
-    return event["kind"] == "ASSIST_TEXT" and (
-        (raw.get("transport") == "claude-jsonl" and raw.get("stop_reason") == "end_turn")
-        or (raw.get("transport") == "codex-rollout" and raw.get("phase") == "final_answer"))
-
-
-def _transcript(row):
-    return (json.loads(row["event_json"]).get("raw") or {}).get("source_session_identity")
-
-
-def _control_turn(row, state):
-    event = json.loads(row["event_json"])
-    raw = event.get("raw") or {}
-    if (event["kind"] == "SYSTEM" and raw.get("transport") == "codex-rollout"
-            and raw.get("subtype") == "provider-turn-control" and raw.get("native_turn_state") == state
-            and isinstance(raw.get("turn_id"), str) and raw["turn_id"]):
-        return raw["turn_id"]
-    return None
-
-
-def _turn(conn, stream, birth):
-    rows = _events(conn, stream, birth, f"{INPUT} OR {FINAL} OR {CONTROL}", 8)
-    # A Codex task_complete with no error is bookkeeping after its final.
-    # Require the native start when it is present, and reject any other
-    # intervening or subsequent control rather than guessing a turn boundary.
-    completed = rows.pop(0) if rows and _control_turn(rows[0], "task_complete") else None
-    if not rows or not _is_final(rows[0]):
-        return None
-    final = rows.pop(0)
-    started = rows.pop(0) if rows and _control_turn(rows[0], "task_started") else None
-    if not rows or _kind(rows[0]) not in {"USER", "TELL"}:
-        return None
-    source = rows.pop(0)
-    if started is None and rows and _control_turn(rows[0], "task_started"):
-        started = rows.pop(0)
-    transcript = _transcript(source)
-    if (not isinstance(transcript, str) or not transcript or _transcript(final) != transcript
-            or started is not None and _transcript(started) != transcript
-            or completed is not None and (started is None or _transcript(completed) != transcript
-                or _control_turn(started, "task_started") != _control_turn(completed, "task_complete"))):
-        return None
-    previous_completion = rows.pop(0) if rows and _control_turn(rows[0], "task_complete") else None
-    previous = rows[0] if rows else None
-    if (previous is not None and (not _is_final(previous) or _transcript(previous) != transcript)
-            or previous_completion is not None and (previous is None or _transcript(previous_completion) != transcript)
-            or tags.instant(final["event_ts"]) < tags.instant(source["event_ts"])):
-        return None
-    return source, final, previous
 
 
 def _lead(conn, ledger, stream, generation):
@@ -178,7 +102,7 @@ def _copy(conn, identity, subject, stream, generation):
 def _direct_event(conn, row, stream, generation):
     if row["subject_kind"] != "direct_message" or row["subject_stream"] != stream:
         return None
-    from store import physical_send_user_occurrence
+    from thread_filing import _proven_input
 
     pointer = row["pointer"]
     if pointer.get("tell_id"):
@@ -192,9 +116,8 @@ def _direct_event(conn, row, stream, generation):
     wire, birth = proof.get("wire_text"), proof.get("proof_session_created_at")
     if proof.get("proof_generation") != generation or not isinstance(wire, str) or not birth:
         return None
-    occurrence = physical_send_user_occurrence(conn, stream, (selected["request_id"], selected["receipt_id"]),
-                                               wire, scope=(birth, generation))
-    return occurrence.anchor if occurrence else None
+    source = _proven_input(conn, receipts, stream, tags.archived_event_table(conn), strict=True)
+    return source["event_id"] if source else None
 
 
 def _filed_by(conn, identity, row, cutoff):
@@ -230,12 +153,17 @@ def _available(conn, ledger, identity, stream, generation, source, final, previo
     if not genuine:
         return []
 
+    covered = {r[0] for r in conn.execute("""SELECT request_id FROM v2_thread_native_members
+        WHERE event_id=? AND stream=?""", (final["event_id"], stream))}
+
     def available(row):
         subject = tuple(row[field] for field in status.SOURCE_FIELDS)
         if subject[0] == "operator_message" and (subject[1] == "thread:" + identity or conn.execute(
                 """SELECT 1 FROM v2_thread_lead_deliveries WHERE thread_id=? AND stream_id=?
                    AND message_id=? AND duty='lead'""", (identity, subject[1], subject[2])).fetchone()):
             return False
+        if covered and subject[:2] == ("direct_message", stream):
+            return subject[2] in covered and _filed_by(conn, identity, row, final_at)
         copy = _copy(conn, identity, subject, stream, generation)
         copied_at = _tell_event(conn, copy[0], stream, generation) if copy else None
         # An older filed source can be reviewed in a genuine active turn.
@@ -246,7 +174,9 @@ def _available(conn, ledger, identity, stream, generation, source, final, previo
             return not copy or copied_at is not None and copied_at < event_id
         return _direct_event(conn, row, stream, generation) == event_id and _filed_by(conn, identity, row, final_at)
 
-    return coverage.pending(conn, ledger, identity, stream, history, available=available, unclaimed=True)
+    subjects = {("direct_message", stream, k) for k in covered} if covered else None
+    return coverage.pending(conn, ledger, identity, stream, history, available=available, unclaimed=True,
+                            subjects=subjects)
 
 
 def _save_position(conn, identity):
@@ -392,6 +322,50 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final
     return notice_id
 
 
+def _claim_turn(conn, ledger, stream, generation, observed_start, observed_end):
+    lead = _lead(conn, ledger, stream, generation)
+    if lead is None:
+        return
+    identity, seat = lead
+    turn = _turn(conn, stream, seat["created_at"])
+    if turn is None:
+        return
+    source, final, previous = turn
+    start = coverage.activation(conn)
+    if (not observed_start <= tags.instant(final["event_ts"]).timestamp() <= observed_end
+            or tags.instant(source["event_ts"]) <= tags.instant(start["saved_at"])):
+        return
+    old = conn.execute("""SELECT position FROM v2_thread_filing_state WHERE source=?
+        AND subject_stream=? AND subject_id=?""", (CURSOR, stream, generation)).fetchone()
+    if old and old[0] >= final["event_id"]:
+        return
+    conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
+        VALUES (?,?,?,?) ON CONFLICT(source,subject_stream,subject_id) DO UPDATE SET position=excluded.position""",
+        (CURSOR, stream, generation, final["event_id"]))
+    history, _ = status._history(conn, identity)
+    items = _available(conn, ledger, identity, stream, generation, source, final, previous, history)
+    if not items or not _native_final_current(conn, identity, stream, generation, final):
+        return
+    return _claim(conn, ledger, identity, stream, generation, items,
+                  {"input_event": source["event_id"], "final_event": final["event_id"]},
+                  final_at=tags.instant(final["event_ts"]).timestamp())
+
+
+def registered_final(conn, ledger, assignment, final):
+    """Filing can finish after the native turn hook. Reuse its cursor and freshness checks."""
+    if not coverage.enabled(conn):
+        return
+    conn.execute("SAVEPOINT registered_status")
+    try:
+        timestamp = tags.instant(final["event_ts"]).timestamp()
+        _claim_turn(conn, ledger, assignment["stream_id"], assignment["generation"], timestamp, timestamp)
+    except Exception:
+        conn.execute("ROLLBACK TO registered_status")
+        log.warning("registered final status check unavailable", exc_info=True)
+    finally:
+        conn.execute("RELEASE registered_status")
+
+
 async def turn_ended(ledger, stream, generation, observed_start, observed_end):
     if not ledger or not ledger.available:
         return
@@ -399,32 +373,7 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end):
     def visit(conn):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            lead = _lead(conn, ledger, stream, generation)
-            if lead is None:
-                return
-            identity, seat = lead
-            turn = _turn(conn, stream, seat["created_at"])
-            if turn is None:
-                return
-            source, final, previous = turn
-            start = coverage.activation(conn)
-            if (not observed_start <= tags.instant(final["event_ts"]).timestamp() <= observed_end
-                    or tags.instant(source["event_ts"]) <= tags.instant(start["saved_at"])):
-                return
-            old = conn.execute("""SELECT position FROM v2_thread_filing_state WHERE source=?
-                AND subject_stream=? AND subject_id=?""", (CURSOR, stream, generation)).fetchone()
-            if old and old[0] >= final["event_id"]:
-                return
-            conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
-                VALUES (?,?,?,?) ON CONFLICT(source,subject_stream,subject_id) DO UPDATE SET position=excluded.position""",
-                (CURSOR, stream, generation, final["event_id"]))
-            history, _ = status._history(conn, identity)
-            items = _available(conn, ledger, identity, stream, generation, source, final, previous, history)
-            if not items or not _native_final_current(conn, identity, stream, generation, final):
-                return
-            return _claim(conn, ledger, identity, stream, generation, items,
-                          {"input_event": source["event_id"], "final_event": final["event_id"]},
-                          final_at=tags.instant(final["event_ts"]).timestamp())
+            return _claim_turn(conn, ledger, stream, generation, observed_start, observed_end)
     try:
         if not await ledger.store.read_feature(coverage.enabled):
             return
@@ -433,13 +382,13 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end):
         log.warning("thread status turn check unavailable stream=%s", stream, exc_info=True)
 
 
-def explicit_final(conn, ledger, identity, stream, generation, subject, event_id):
+def explicit_final(conn, ledger, identity, stream, generation, subjects, event_id):
     """A failed coverage read never undoes an otherwise valid final reply."""
     if not coverage.enabled(conn):
         return
     conn.execute("SAVEPOINT thread_status_final")
     try:
-        _explicit_final(conn, ledger, identity, stream, generation, subject, event_id)
+        _explicit_final(conn, ledger, identity, stream, generation, subjects, event_id)
     except Exception:
         conn.execute("ROLLBACK TO thread_status_final")
         log.warning("thread status final check unavailable stream=%s", stream, exc_info=True)
@@ -447,12 +396,12 @@ def explicit_final(conn, ledger, identity, stream, generation, subject, event_id
         conn.execute("RELEASE thread_status_final")
 
 
-def _explicit_final(conn, ledger, identity, stream, generation, subject, event_id):
+def _explicit_final(conn, ledger, identity, stream, generation, subjects, event_id):
     lead = _lead(conn, ledger, stream, generation)
     if lead is None or lead[0] != identity:
         return
     history, _ = status._history(conn, identity)
-    items = coverage.pending(conn, ledger, identity, stream, history, subjects={subject}, unclaimed=True)
+    items = coverage.pending(conn, ledger, identity, stream, history, subjects=subjects, unclaimed=True)
     inputs = _events(conn, stream, lead[1]["created_at"], INPUT, 1)
     return _claim(conn, ledger, identity, stream, generation, items,
                   {"input_event": inputs[0]["event_id"] if inputs else None, "publication_event": event_id})

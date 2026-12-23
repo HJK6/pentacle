@@ -1,6 +1,9 @@
-"""Read and settle one saved request under the current thread assignment."""
+"""Prove thread authority and publish through the composite reply writer."""
 
 import json
+
+import store_routing as routing
+import thread_reply_duty as duty
 
 import thread_composite as composite
 import thread_direct
@@ -33,7 +36,7 @@ def _source(conn, ledger, identity, key):
 
 def _request(conn, ledger, args, auth, *, final=False):
     writer = publish.writer(auth)
-    fields = ("dispatch_id", "state", "message", "stay_active_reason") if final else ("limit", "after_key")
+    fields = ("dispatch_id", "state", "message", "stay_active_reason", "reply_set") if final else ("limit", "after_key")
     identity, request = record._fields(args, "original_request_id", "assignment_sequence", *fields)
     key = thread_direct._key(args.get("original_request_id"))
     sequence = args.get("assignment_sequence")
@@ -114,58 +117,203 @@ def _drop(conn, ledger, args, auth):
     return dict(result, duplicate=False)
 
 
-def answer(conn, ledger, args, auth):
-    if args.get("state") == "dropped":
+PENDING = "thread.pending-replies"
+
+
+def initialize(conn):
+    import thread_native
+    thread_native.initialize(conn)
+    # Immutable selector preimages. These record neither duty nor settlement.
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_reply_sets (
+        digest TEXT PRIMARY KEY, snapshot TEXT NOT NULL)""")
+
+
+def _revision(conn, route):
+    subject = ("operator_message", route["stream_id"], route["input_identity"])
+    return [route["dispatch_id"], route["event_id"], route["actor_stream_id"], conn.execute(
+        f"SELECT MAX(id) FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH}", subject).fetchone()[0]]
+
+
+def freeze(conn, kind, thread, assignment, stream, revisions, labels):
+    members = sorted(revisions)
+    snapshot = json.dumps(dict(kind=kind, thread=thread, stream=stream, assignment=assignment,
+                               revisions=revisions, labels=sorted(labels)), sort_keys=True, separators=(",", ":"))
+    digest = routing._reply_set_digest(snapshot, assignment["assignment_sequence"], labels, members)
+    conn.execute("INSERT OR IGNORE INTO v2_thread_reply_sets VALUES (?,?)", (digest, snapshot))
+    return dict(kind=kind, thread_id=thread, members=members, digest=digest,
+                assignment_sequence=assignment["assignment_sequence"])
+
+
+def select(conn, args, kind, anchor):
+    if "reply_set" not in args and kind != "native":
+        return [anchor], None
+    digest = args.get("reply_set")
+    row = isinstance(digest, str) and conn.execute(
+        "SELECT snapshot FROM v2_thread_reply_sets WHERE digest=?", (digest,)).fetchone()
+    if not row or (snapshot := json.loads(row[0]))["kind"] != kind:
+        raise ValueError("thread_reply_set_unknown")
+    members = sorted(snapshot["revisions"])
+    expected = routing._reply_set_digest(row[0], snapshot["assignment"]["assignment_sequence"],
+                                         snapshot["labels"], members)
+    group = dict(members=members, splittable=kind == "native", digest=expected)
+    return sorted(routing.select_reply_members(group, anchor, args)), snapshot
+
+
+def _delegated(conn, ledger, writer, message_id):
+    stream = ledger.composite_stream
+    if (tags.setting(conn, tags.LEAD_PUBLISH_MODE) != "reply"
+            or not ledger.store._strict_publication_state_conn(conn, stream)["enabled"]):
+        raise ValueError("thread_lead_publish_off")
+    decision = conn.execute("""SELECT thread_id FROM v2_thread_lead_deliveries
+        WHERE stream_id=? AND message_id=? AND duty='lead'""", (stream, message_id)).fetchone()
+    if not decision:
+        raise ValueError("thread_reply_not_delegated")
+    thread = decision[0]
+    if not thread_leads.lead_may_read(conn, writer["stream_id"], writer["generation"], thread):
+        raise ValueError("thread_lead_unverified")
+    if back := duty.returned(conn, stream, message_id):
+        raise ValueError("thread_reply_returned: " + back["reason"])
+    route = conn.execute(f"""SELECT * FROM {tags.ROUTE_TABLE}
+        WHERE stream_id=? AND input_identity=? AND delivery_state='landed'""", (stream, message_id)).fetchone()
+    if not route:
+        raise ValueError("thread_reply_route_failed")
+    targets = tags.live_tags(conn, ("operator_message", stream, message_id))
+    if not duty.matches(targets, thread):
+        raise ValueError("thread_reply_retagged")
+    return route, thread, targets
+
+
+def pending(conn, ledger, args, auth):
+    registry.require_enabled(conn)
+    writer = publish.writer(auth)
+    thread = composite._identity(args)
+    assignment = thread_leads.current_assignment(conn, thread, settling=True)
+    if (not assignment or any(assignment[k] != v for k, v in writer.items())
+            or not thread_leads.seat_active(conn, **writer)):
+        raise ValueError("thread_lead_unverified")
+    groups = {}
+
+    def add(kind, origin, binding, route, targets):
+        labels = tuple(sorted(tags.tag_text(t) for t in targets))
+        group = (kind, origin, binding["assignment_sequence"], route["stream_id"], route["actor_stream_id"], labels)
+        groups.setdefault(group, {})[route["input_identity"]] = _revision(conn, route)
+
+    sources = registry.thread_source_ids(conn, thread)
+    for row in record.pending_rows(conn, sources, 0, 100, skip_stop=True):
+        origin = row["stream_id"][7:]
+        key = row["input_request_id"]
+        binding = thread_leads.current_assignment(conn, origin, key, settling=True)
+        if not binding or binding != dict(writer, assignment_sequence=binding["assignment_sequence"]):
+            continue
+        source, route, assigned = _source(conn, ledger, origin, key)
+        if composite._admission_proven(conn, route, source):
+            add("saved", origin, binding, route, tags.live_tags(conn, ("operator_message", source.stream, key)))
+    stream = ledger.composite_stream
+    for row in conn.execute(f"""SELECT d.message_id {duty.open_inputs()} AND {duty.HELD}
+            AND d.thread_id=? ORDER BY r.rowid LIMIT 100""", (stream, thread)):
+        route, origin, targets = _delegated(conn, ledger, writer, row[0])
+        add("delegated", origin, assignment, route, targets)
+    sets = [freeze(conn, kind, origin, dict(writer, assignment_sequence=seq), stream, revisions, labels)
+            for (kind, origin, seq, stream, actor, labels), revisions in groups.items()]
+    import thread_native
+    if group := thread_native.pending(conn, thread, writer):
+        sets.append(group)
+    return dict(thread_id=thread, reply_sets=sets)
+
+
+def answer(conn, ledger, args, auth, *, delegated=False):
+    if not delegated and args.get("state") == "dropped":
         return _drop(conn, ledger, args, auth)
-    source, saved, assignment, result, assigned = _request(conn, ledger, args, auth, final=True)
-    if args.get("state") != "final" or args.get("dispatch_id") != source.route_id:
-        raise ValueError("thread_reply_invalid")
-    message = record.text(args.get("message"))
-    reason = args.get("stay_active_reason", "")
-    if not isinstance(reason, str):
-        raise ValueError("thread_reply_invalid")
-    reason = record.text(reason.strip()) if reason.strip() else None
-    if not composite._admission_proven(conn, saved, source):
-        raise ValueError("thread_ledger_source_unavailable")
-    key = "thread-answer-" + source.route_id
-    if saved["answered_by_event_id"] is not None:
-        # Retention may have moved the answer event out of the live tail.
-        prior = conn.execute(f"""SELECT canonical_payload_json FROM {tags.PUBLICATION_TABLE}
-            WHERE publication_key=? AND stream_id=? AND dispatch_id=? AND reply_to_message_id=?
-              AND event_id=?""",
-            (key, source.stream, source.route_id, source.key, saved["answered_by_event_id"])).fetchone()
-        payload = json.loads(prior[0]) if prior else {}
-        if (payload.get("published_by") != assignment or payload.get("message") != message
-                or payload.get("response_state") != "final" or payload.get("stay_active_reason") != reason):
+    registry.require_enabled(conn)
+    writer = publish.writer(auth)
+    state = args.get("state")
+    reason = source = classified = None
+    if delegated:
+        fields = publish.data_fields(args)
+        if args.get("next_final") is True:
+            import thread_native
+            return thread_native.declare(conn, ledger, fields, writer)
+        anchor, message = args.get("message_id"), args.get("message")
+        if (fields.keys() - {"message_id", "message", "state", "reply_set"}
+                or state not in ("acknowledged", "final") or not isinstance(anchor, str)
+                or not isinstance(message, str) or not message):
+            raise ValueError("thread_reply_invalid")
+    else:
+        anchor = thread_direct._key(args.get("original_request_id"))
+        message = record.text(args.get("message"))
+        reason = args.get("stay_active_reason", "")
+        if state != "final" or not isinstance(reason, str):
+            raise ValueError("thread_reply_invalid")
+        reason = record.text(reason.strip()) if reason.strip() else None
+    members, frozen = select(conn, args, "delegated" if delegated else "saved", anchor)
+    routes = {}
+    ack = state == "acknowledged"
+    for member in members:
+        if delegated:
+            route, identity, targets = _delegated(conn, ledger, writer, member)
+            effective = identity
+            assignment = thread_leads.current_assignment(conn, identity)
+        else:
+            src, route, assignment, ref, assigned = _request(
+                conn, ledger, dict(args, original_request_id=member), auth, final=True)
+            if member == anchor:
+                source, result = src, ref
+                if args.get("dispatch_id") != src.route_id:
+                    raise ValueError("thread_reply_invalid")
+            if not composite._admission_proven(conn, route, src):
+                raise ValueError("thread_ledger_source_unavailable")
+            identity, effective = src.identity, registry.canonical_thread_id(conn, assigned)
+            targets = tags.live_tags(conn, ("operator_message", src.stream, member))
+        stream = route["stream_id"]
+        if frozen and (frozen["thread"] != identity or frozen["stream"] != stream
+                       or frozen["assignment"] != assignment or frozen["revisions"][member] != _revision(conn, route)
+                       or frozen["labels"] != sorted(tags.tag_text(t) for t in targets)):
+            raise ValueError("thread_reply_set_stale")
+        routes[member] = route
+
+    dispatch = routes[anchor]["dispatch_id"]
+    key = ("publish:" + dispatch + (":ack" if ack else "")) if delegated else "thread-answer-" + dispatch
+    prior = conn.execute(f"SELECT * FROM {tags.PUBLICATION_TABLE} WHERE publication_key=?", (key,)).fetchone()
+    if prior:
+        classified = json.loads(prior["canonical_payload_json"]).get("classified_set")
+        linked = {r[0] for r in conn.execute(f"""SELECT reply_to_message_id FROM {tags.PUBLICATION_TABLE}
+            WHERE event_id=? AND stream_id=?""", (prior["event_id"], stream))}
+        if (linked != set(routes) or not delegated and any(
+                route["answered_by_event_id"] != prior["event_id"] for route in routes.values())):
             raise ValueError("thread_reply_conflict")
-        return dict(result, state="answered", publication_key=key, event_id=saved["answered_by_event_id"], duplicate=True)
-
-    thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (source.composite, source.identity)).fetchone()
-    effective = registry.canonical_thread_id(conn, assigned)
-    current = thread if effective == source.identity else conn.execute(
-        registry.CURRENT + " AND t.thread_id=?", (source.composite, effective)).fetchone()
-    if not thread or not current or (current["state"] != "open"
-                                    and not thread_lifecycle.scheduled_deferral(conn, effective)):
-        raise ValueError("thread_transition_invalid")
-    stored = publish.record(conn, stream=source.stream, thread=thread, writer=assignment, key=key,
-                            message=message, dispatch_id=source.route_id, message_id=source.key,
-                            state="final", destination=source, stay_active_reason=reason)
-    if stored["duplicate"]:
-        raise ValueError("thread_reply_conflict")
-    # An answer belongs with its original request after Undo. An independent
-    # post to the combined timeline still belongs to the destination.
-    tags.apply_tag(conn, tags.publication_entry(conn, stored, event=stored["event"]),
-                   ("thread", source.identity), "add", origin="publish", actor=assignment["stream_id"],
-                   generation=assignment["generation"], preserve_source=True)
-    changed = conn.execute(f"""UPDATE {tags.ROUTE_TABLE} SET answered_by_event_id=?,updated_at=?
-        WHERE route_id=? AND {record.OUTSTANDING} AND error_code IS NOT ?""",
-        (stored["event_id"], tags.timestamp(), source.route_id, STOP))
-    if changed.rowcount != 1:
-        raise ValueError("thread_reply_conflict")
-    record.settle_wake(conn, source.identity, saved["event_id"], assignment["stream_id"],
-                       assignment["generation"], stay_active_reason=reason)
-    from thread_status_reminders import explicit_final
-
-    explicit_final(conn, ledger, effective, assignment["stream_id"], assignment["generation"],
-                   ("operator_message", source.stream, source.key), stored["event_id"])
-    return dict(result, state="answered", **publish.receipt(stored))
+    else:
+        for member, route in routes.items():
+            if delegated and routing._member_answered_conn(conn, stream, member) and ack:
+                raise ValueError("thread_reply_already_answered")
+            if route["answered_by_event_id"] or routing._member_finalized_conn(conn, stream, member):
+                raise ValueError("thread_reply_conflict")
+        if delegated and not routing._member_answered_conn(conn, stream, anchor):
+            classified = routing._classified_set_digest([tags.tag_text(t) for t in targets])
+        current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (ledger.composite_stream, effective)).fetchone()
+        if not current or (current["state"] != "open" and not thread_lifecycle.scheduled_deferral(conn, effective)):
+            raise ValueError("thread_transition_invalid")
+    thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (ledger.composite_stream, identity)).fetchone()
+    try:
+        stored = publish.record(conn, stream=stream, thread=thread, writer=writer if delegated else assignment,
+                                key=key, message=message, dispatch_id=dispatch, message_id=anchor, state=state,
+                                classified_set=classified, destination=source, stay_active_reason=reason,
+                                members=list(routes.values()), selector=args.get("reply_set"))
+    except ValueError as exc:
+        if str(exc) == "assistant_publication_idempotency_conflict":
+            raise ValueError("thread_reply_conflict") from exc
+        raise
+    if not stored["duplicate"]:
+        entry = tags.publication_entry(conn, stored, event=stored["event"])
+        actor, generation = writer["stream_id"], writer["generation"]
+        if delegated:
+            tags.add_tags(conn, entry, targets, origin="publish", actor=actor, generation=generation)
+        else:
+            tags.apply_tag(conn, entry, ("thread", identity), "add", origin="publish", actor=actor,
+                           generation=generation, preserve_source=True)
+            for route in routes.values():
+                record.settle_wake(conn, identity, route["event_id"], actor, generation, stay_active_reason=reason)
+        if not ack:
+            from thread_status_reminders import explicit_final
+            explicit_final(conn, ledger, effective, actor, generation,
+                           {("operator_message", stream, member) for member in members}, stored["event_id"])
+    return stored if delegated else dict(result, state="answered", **publish.receipt(stored))

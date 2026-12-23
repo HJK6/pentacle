@@ -277,7 +277,7 @@ def pending(conn, ledger, identity, actor, history, *, subjects=None, unclaimed=
         if source is not None and (available is None or available(row)):
             result.append({"source": source, "classification": label,
                            "missing_action": f"save_{label}" if label else "classify"})
-            if len(result) == 10:
+            if subjects is None and len(result) == 10:
                 break
     return result
 

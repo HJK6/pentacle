@@ -194,9 +194,28 @@ def initialize(conn):
     for name, row in (("transfer_attempt_insert", "NEW"), ("transfer_attempt_update", "NEW")):
         operation, table, predicate = predicates[name]
         predicates[name] = (operation, table, f"({predicate}) OR ({unsafe_attempt(row)})")
+    # A native Chat has no V1 public append. Its physical critical section uses
+    # the same mutation guards, without inventing an append or a delivery row.
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_chat_send_fences (
+        request_id TEXT PRIMARY KEY, thread_id TEXT UNIQUE, lead_stream_id TEXT,
+        lead_generation TEXT, dispatching INTEGER NOT NULL DEFAULT 1)""")
     for name, (operation, table, predicate) in predicates.items():
+        if not name.startswith(("tag_", "turn_", "attempt_")):
+            guard = predicate.replace("v2_thread_public_send_fences", "v2_chat_send_fences").replace(
+                "v2_thread_public_appends", "v2_chat_send_fences")
+            conn.execute(f"""CREATE TRIGGER IF NOT EXISTS v2_chat_send_fence_{name} BEFORE {operation} ON {table}
+                WHEN {guard} BEGIN SELECT RAISE(ABORT,'thread_public_append_inflight'); END""")
         conn.execute(f"""CREATE TRIGGER IF NOT EXISTS v2_public_send_fence_{name} BEFORE {operation} ON {table}
             WHEN {predicate} BEGIN SELECT RAISE(ABORT,'thread_public_append_inflight'); END""")
+
+    for op in ("UPDATE", "DELETE"):
+        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS v2_chat_registration_{op} BEFORE {op} ON v2_thread_chats
+            WHEN EXISTS (SELECT 1 FROM v2_chat_send_fences WHERE thread_id=OLD.thread_id)
+            BEGIN SELECT RAISE(ABORT,'thread_public_append_inflight'); END""")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS v2_chat_visibility BEFORE UPDATE OF visibility,role ON sessions
+        WHEN EXISTS (SELECT 1 FROM v2_chat_send_fences WHERE lead_stream_id=OLD.host||':'||OLD.session_name)
+          AND (OLD.visibility IS NOT NEW.visibility OR OLD.role IS NOT NEW.role)
+        BEGIN SELECT RAISE(ABORT,'thread_public_append_inflight'); END""")
 
 
 def record_public_open(conn, stream, identity, actor, generation):
@@ -523,27 +542,45 @@ def _plus_history_source(conn, chat, birth):
 
 def _plus_body(conn, identity, operator, row):
     """Read only the original Plus operator's filed claim or its proven native turn."""
-    from receipt_proof import bound_input_proof
-    from store import _send_lifecycle_marker, _send_metadata
-    from store_work_lanes import _binding_streams_conn, _is_composite, _protected
+    import thread_native
+    from store_work_lanes import _binding_streams_conn
     from thread_chat import _plus
-    from thread_filing import find_reply
 
     stream, key = row["subject_stream"], row["subject_id"]
     chat = _plus(conn, identity)
     if (not chat or chat["stream_id"] != stream or chat["actor"] != operator
             or row["source_missing"] or stream in _binding_streams_conn(conn, None)):
         return None
-    reply = row["subject_kind"] == "direct_reply"
-    if reply:
-        event = tags.bound_event(conn, row["pointer"]["event_id"])
-        if not event or event["stream_id"] != stream:
+    if row["subject_kind"] == "direct_message":
+        return _plus_input(conn, chat, key, operator)
+    event_id = row["pointer"]["event_id"]
+    event = tags.bound_event(conn, event_id)
+    if (not event or event["stream_id"] != stream or not (entry := tags.direct_reply_entry(event))
+            or entry.pointer != row["pointer"]):
+        return None
+    links = conn.execute("""SELECT m.* FROM v2_thread_native_members m JOIN v2_thread_native_finals f USING(event_id)
+        WHERE m.event_id=? AND f.stream=? AND f.thread_id=? AND f.generation=? AND f.event_hash=?
+        ORDER BY m.request_id""", (event_id, stream, identity, chat["generation"], thread_native.body_hash(event))).fetchall()
+    if not links:
+        return None
+    for link in links:
+        key = link["request_id"]
+        if _plus_input(conn, chat, key, operator) is None:
             return None
-        prior = boundary._neighbors(conn, event, before=True)
-        if not prior or prior[0].get("kind") != "USER":
+        _, source = thread_native._proof(conn, stream, key)
+        if (source is None or source["event_id"] != link["source_event"]
+                or source["session_created_at"] != event["session_created_at"]
+                or thread_native.body_hash(source) != link["source_hash"]):
             return None
-        key = prior[0].get("request_id")
+    row["reply_to_message_ids"] = [link["request_id"] for link in links]
+    return entry.text
 
+
+def _plus_input(conn, chat, key, operator):
+    from store import _send_lifecycle_marker, _send_metadata
+    from store_work_lanes import _is_composite, _protected
+
+    stream, identity = chat["stream_id"], chat["thread_id"]
     # Require the automatic filing on this thread, including the input behind a reply.
     message = conn.execute("""SELECT e.pointer_json,e.detail FROM v2_thread_entries e
         JOIN v2_thread_tags t USING(subject_kind,subject_stream,subject_id)
@@ -559,7 +596,6 @@ def _plus_body(conn, identity, operator, row):
         return None
     birth, generation = _send_lifecycle_marker(_send_metadata(claim) or {}) or (None, None)
     if (generation != chat["generation"] or not birth
-            or (reply and event["session_created_at"] != birth)
             or not (source := _plus_history_source(conn, chat, birth))
             or _protected(dict(source)) or _is_composite(dict(source))):
         return None
@@ -574,14 +610,7 @@ def _plus_body(conn, identity, operator, row):
         proof = json.loads(receipt["meta_json"])["_input_proof"]
         if (proof["proof_generation"], proof["proof_session_created_at"]) != (generation, birth):
             return None
-    if not reply:
-        return receipt["display_text"]
-    if (not receipt["submission_confirmed"] or prior[0].get("receipt_id") != receipt["receipt_id"]
-            or not bound_input_proof(receipt, birth, generation)):
-        return None
-    answer = find_reply(conn, stream, [receipt], receipt["created_at"], archived=tags.archived_event_table(conn))
-    if answer and answer.pointer == row["pointer"]:
-        return answer.text
+    return receipt["display_text"]
 
 
 def timeline_body(conn, identity, operator, row):
@@ -642,7 +671,7 @@ def reconcile(conn, ledger, args, auth, *, is_standing=None):
         except (TypeError, ValueError, AttributeError):
             continue
     from thread_filing import _proven_input
-    proof = _proven_input(conn, proof_rows, row["lead_stream_id"], tags.archived_event_table(conn)) if proof_rows else None
+    proof = _proven_input(conn, proof_rows, row["lead_stream_id"], tags.archived_event_table(conn), strict=False) if proof_rows else None
     result = {"thread_id": row["thread_id"], "request_id": key,
               "state": "landed" if landed is not None and proof else "unresolved"}
     if row["reply_event_id"] is not None and row["reply_stream_id"] is not None:
@@ -848,6 +877,17 @@ async def recover_send_fences(ledger):
     """An idle sender alone cannot rule out a partial draft at the receiver."""
     from thread_public_transport import dispatch_barrier, local_barrier
 
+    # Exclusive directory ownership proves every native input section has ended.
+    # The receipt, including an uncertain result, stays with its original assignment.
+    if await ledger.store.read_feature(lambda c: c.execute("SELECT 1 FROM v2_chat_send_fences").fetchone() is not None):
+        try:
+            with dispatch_barrier(ledger.store.path, exclusive=True):
+                def retire(conn):
+                    with conn:
+                        conn.execute("DELETE FROM v2_chat_send_fences")
+                await ledger.write(retire)
+        except OSError:
+            pass
     rows = await ledger.store.read_feature(lambda conn: [dict(row) for row in conn.execute("""SELECT
         p.request_id,p.thread_id,p.lead_stream_id,p.lead_generation,min(f.lock_device) AS lock_device,
         min(f.lock_inode) AS lock_inode,count(*) AS fence_count,
@@ -890,7 +930,7 @@ async def recover_send_fences(ledger):
             except OSError:
                 continue
     return await ledger.store.read_feature(lambda conn: conn.execute(
-        "SELECT count(*) FROM v2_thread_public_send_fences").fetchone()[0])
+        "SELECT (SELECT count(*) FROM v2_thread_public_send_fences)+count(*) FROM v2_chat_send_fences").fetchone()[0])
 
 
 def filing_held(conn, thread_id):
@@ -957,7 +997,7 @@ def find_unambiguous_reply(conn, ledger, filing_row, archived):
             return None
         valid = [r for r in valid if r["receipt_id"] == landed["receipt_id"] and
                  (json.loads(r["meta_json"] or "{}").get("_input_proof") or {}).get("proof_generation") == reservation["lead_generation"]]
-        source = _proven_input(conn, valid, reservation["lead_stream_id"], archived)
+        source = _proven_input(conn, valid, reservation["lead_stream_id"], archived, strict=False)
         if source is None:
             return None
         transcript = (json.loads(source["event_json"]).get("raw") or {}).get("source_session_identity")

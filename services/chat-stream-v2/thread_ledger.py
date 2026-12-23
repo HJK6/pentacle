@@ -30,7 +30,6 @@ import thread_lead_publish
 import thread_leads
 import thread_lead_delivery
 import thread_reply_duty
-import thread_lead_reply
 import thread_registry
 import thread_direct
 import thread_home
@@ -45,6 +44,8 @@ import thread_record
 import thread_start
 import thread_chat
 import thread_answer
+import thread_reconciliation
+import store_routing as routing
 import thread_subscription
 import thread_source_events as source_events
 import thread_source_audit
@@ -57,11 +58,11 @@ import thread_status_reminders
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
            | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS | thread_status.ACTIONS
-           | {thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.ANSWER,
+           | {thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
                "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {thread_status.UPDATE}
-          | {thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.ANSWER,
+          | {thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
@@ -388,10 +389,17 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
             if row["subject_kind"] == "operator_message":
                 row["request_id"] = row["subject_id"]
             elif row["subject_kind"] == "publication":
-                ref = conn.execute("""SELECT reply_to_message_id FROM v2_assistant_composite_publications
+                ref = conn.execute("""SELECT reply_to_message_id,event_id FROM v2_assistant_composite_publications
                     WHERE stream_id=? AND publication_key=?""", (row["subject_stream"], row["subject_id"])).fetchone()
                 if ref and ref[0]:
                     row["request_id"] = ref[0]
+                    links = [m[0] for m in conn.execute("""SELECT reply_to_message_id
+                        FROM v2_assistant_composite_publications WHERE stream_id=? AND event_id=?
+                        ORDER BY reply_to_message_id""", (row["subject_stream"], ref[1]))]
+                    if len(links) > 1 and all(thread_record.authorize_subject(
+                            conn, ledger, ("operator_message", row["subject_stream"], m), role, auth,
+                            history=True) for m in links):
+                        row["reply_to_message_ids"] = links
             stream = row["subject_stream"]
             if stream not in checked and row.get("request_id") and thread_record.authorize_subject(
                     conn, ledger, ("operator_message", stream, row["request_id"]), role, auth, history=True):
@@ -457,9 +465,7 @@ def rollback_wait(conn):
     dispatches = tags.history_query(conn, f"""SELECT r.dispatch_id FROM {tags.ROUTE_TABLE} r
         WHERE r.dispatch_id IS NOT NULL
         AND instr(json_extract(r.route_json,'$.direct_envelope.publish_command'),' --tag ')>0
-        AND NOT EXISTS (SELECT 1 FROM {tags.PUBLICATION_TABLE} p
-            WHERE p.stream_id=r.stream_id AND p.dispatch_id=r.dispatch_id AND p.publish_kind='prose'
-            AND json_extract(p.canonical_payload_json,'$.response_state')='final')
+        AND {routing.DISPATCH_PENDING}
         ORDER BY r.dispatch_id""").fetchall()
     notices = conn.execute("""SELECT notice_id,body FROM v2_outbound_notices
         WHERE kind='dispatch_no_reply' AND delivered_at IS NULL AND terminal_at IS NULL
@@ -508,7 +514,7 @@ def audit_rows(conn, since):
             WHERE t.subject_kind=e.subject_kind AND t.subject_stream=e.subject_stream
             AND t.subject_id=e.subject_id)""" + boundary, args),
         "no_reply": _audit_category(conn, join_replies,
-                                    "e.entry_kind='direct_message' AND f.reply_state='no_reply'" + boundary, args),
+                                    f"e.entry_kind='direct_message' AND {routing.DIRECT_PENDING} AND f.reply_state='no_reply'" + boundary, args),
         "unknown_target": _audit_category(conn, join_tags,
                                           f"(({unknown_goal}) OR ({unknown_lane}) OR ({unknown_thread}))" + boundary,
                                           (*known_goals, *args), extra=",t.target_kind,t.target_id"),
@@ -924,6 +930,8 @@ class ThreadLedger:
                 thread_registry.initialize(conn)
                 thread_direct.initialize(conn)
                 thread_record.initialize(conn)
+                thread_answer.initialize(conn)
+                thread_reconciliation.initialize(conn)
                 thread_chat.initialize(conn)
                 thread_public_append.initialize(conn)
                 organization.initialize(conn)
@@ -1209,6 +1217,13 @@ class ThreadLedger:
                         "entries": rows, "next_key": timeline_key(rows[-1]) if rows else None}
             if action == thread_start.STATUS:
                 return thread_start.status(conn, self, args, auth)
+            if action == thread_reconciliation.ACTION:
+                role, actor, generation = self._authorize(conn, action, auth)
+                if role != "desk":
+                    raise ValueError(UNAUTHORIZED)
+                return thread_reconciliation.request(conn, self, args, (actor, generation))
+            if action == thread_answer.PENDING:
+                return thread_answer.pending(conn, self, args, auth)
             if action == thread_answer.READ:
                 return thread_answer.read(conn, self, args, auth)
             if action == thread_answer.ANSWER:
@@ -1222,7 +1237,7 @@ class ThreadLedger:
             if action == "thread.reply":
                 if promise_intent:
                     raise ValueError("thread_promise_direct_required")
-                return thread_lead_reply.reply(conn, self, args, auth)
+                return thread_answer.answer(conn, self, args, auth, delegated=True)
             if action == "thread.post":
                 return thread_lead_publish.post(conn, self.composite_stream, args, auth, ledger=self, design=design)
             if action == "thread.file" and "filing_mode" in args:
@@ -1642,6 +1657,8 @@ class ThreadLedger:
                         result = await self.write(mutate, settle_on_cancel=True)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
+            if action == "thread.reply" and args.get("next_final"):
+                return result
             if action in {"thread.post", "thread.reply"}:
                 if result["stream_id"] == self.composite_stream:
                     await thread_lead_publish.fanout(self.composite, result)

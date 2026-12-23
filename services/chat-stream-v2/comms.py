@@ -2395,6 +2395,9 @@ class Comms:
                     await qa_dispatch.start_existing_review(
                         self.store, plan.message, target, plan.qa_commission, continuing=entered)
                     entered = True
+                if plan.meta.get("_registered_chat"):
+                    from thread_chat import check_operator
+                    check_operator(self, plan.message["_auth_context"])
                 yield
 
         before: str | None = None
@@ -2653,12 +2656,13 @@ class Comms:
                 if delivery is None:
                     raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
                 await delivery.check(public, locked=False)
+            chat = plan.meta.get("_registered_chat")
             queued_binding = (getattr(self, "queued_send_now", None) is not None
                 and (plan.message.get("_auth_context") or {}).get("operator_authenticated"))
             lifecycle = (
                 self.sessions._lifecycle_lock(host, name)
                 if qa_generation is not None or assistant_generation is not None or voice_generation is not None
-                or direct is not None or public is not None or queued_binding
+                or direct is not None or public is not None or chat or queued_binding
                 or (row or {}).get("provider") == "claude" else nullcontext()
             )
             # An alias send holds the FD gate through physical input, so a
@@ -2668,6 +2672,9 @@ class Comms:
                             if isinstance(plan.message.get("_assistant_alias_binding"), dict) else nullcontext())
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
             input_fence = delivery.fence(public, receipt_id) if public is not None else nullcontext()
+            if chat:
+                from thread_chat import input_guard
+                input_fence = input_guard(self, target, request_id, self._send_provenance(plan.message)[1], chat)
             async with binding_gate, lifecycle, self._pane_input_lock(target), input_fence as receiver:
                 plan.receiver = receiver
                 if public is not None:
@@ -3050,8 +3057,18 @@ class Comms:
         # Store binds a new alias or claims input in the same serialized decision.
         from_stream_id, actor_stream_id, actor_trusted = self._send_provenance(plan.message)
         public_claim = msg.get("_thread_public_delivery")
+        plan.meta.pop("_registered_chat", None)
         if public_claim is not None:
             plan.meta["_thread_public_append"] = public_claim
+        elif actor_trusted and str(actor_stream_id).startswith("operator:") and not msg.get("_thread_direct_delivery"):
+            from thread_chat import ingress
+            binding = (msg["_registered_chat"] if "_registered_chat" in msg else
+                       await ingress(self.store, target, actor_stream_id, msg.get("expected_session_generation")))
+            if (binding and binding["stream_id"] != target or
+                    "_voice_chat_assignment" in msg and msg["_voice_chat_assignment"] != binding):
+                raise VerbError("thread_chat_stale", "The registered Chat assignment changed", phase="not_started")
+            if binding:
+                plan.meta["_registered_chat"] = binding
         if self.front_desk_digest is not None:
             fact = self.front_desk_digest.delivery(target, msg, "send", request_id)
             if fact is not None:

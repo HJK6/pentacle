@@ -1,5 +1,7 @@
 """Start the standard operator Chat with an empty transcript and bind it to a thread."""
 import asyncio
+from contextlib import asynccontextmanager
+import json
 import hashlib
 
 from store_assistant_binding import _seat_conn
@@ -271,3 +273,124 @@ async def spawn(ledger, args, auth):
             return {"thread_id": identity, "chat": {"stream_id": sid, "generation": generation}}
 
     return await ledger.write(bind, settle_on_cancel=True)
+
+
+def send_binding(conn, stream, generation=None, *, actor=None):
+    """None means unregistered. A retained, stale registration never grants an ordinary send."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_thread_chats'").fetchone():
+        return None
+    rows = conn.execute("""SELECT c.*,t.stream_id AS parent FROM v2_thread_chats c
+        LEFT JOIN v2_threads t USING(thread_id) WHERE c.stream_id=?""", (stream,)).fetchall()
+    if not rows:
+        return None
+    row = next((r for r in rows if r["generation"] == generation), None) if generation else None
+    if row is None and generation is None:
+        seat = _seat_conn(conn, stream)
+        row = next((r for r in rows if seat and r["generation"] == seat["session_generation"]), None)
+    if not row or not row["parent"]:
+        raise ValueError("thread_chat_stale")
+    identity = row["thread_id"]
+    binding = dict(stream_id=stream, generation=row["generation"])
+    registry.require_enabled(conn)
+    if (tags.setting(conn, tags.FILING) != "on" or not _visible_lead(conn, row["parent"], identity, binding)
+            or registry.canonical_thread_id(conn, identity) != identity):
+        raise ValueError("thread_chat_stale")
+    if actor and not row["spawn_key"].startswith(DESK_CHAT):
+        origin = _plus(conn, identity)
+        if not origin or origin["actor"] != actor:
+            raise ValueError("thread_chat_unauthorized")
+    assignment = thread_leads.current_assignment(conn, identity)
+    if not assignment or any(assignment[k] != v for k, v in binding.items()):
+        raise ValueError("thread_chat_stale")
+    return dict(assignment, thread_id=identity, parent=row["parent"], registration=row["spawn_key"])
+
+
+def verify_binding(conn, stream, original, actor):
+    if send_binding(conn, stream, actor=actor) != original:
+        raise ValueError("thread_chat_stale")
+
+
+async def ingress(store, stream, actor, generation=None):
+    from sessions import VerbError
+
+    try:
+        return await store.read_feature(lambda c: send_binding(c, stream, generation, actor=actor))
+    except ValueError as exc:
+        raise VerbError(str(exc), "The registered Chat assignment changed", phase="not_started") from exc
+
+
+@asynccontextmanager
+async def input_guard(comms, stream, request, actor, original=None, *, queued=False):
+    """Under lifecycle and pane locks, keep registration stable through physical input."""
+    from sessions import VerbError
+    from thread_public_transport import dispatch_barrier
+
+    delivery = getattr(getattr(comms, "hooks", None), "public_delivery", None)
+    if queued:
+        def read(conn):
+            if send_binding(conn, stream, actor=actor) is None:
+                return None
+            claim = tags.receipt_rows(conn, request, stream).fetchone()
+            binding = json.loads(claim["meta_json"]).get("_registered_chat") if claim else None
+            verify_binding(conn, stream, binding, actor)
+            return binding
+        try:
+            original = await comms.store.read_history(read)
+        except ValueError as exc:
+            raise VerbError(str(exc), "The queued Chat assignment changed", phase="not_started") from exc
+        if not original:
+            yield
+            return
+    if not delivery or not delivery._current():
+        raise VerbError("thread_chat_stale", "Chat registration unavailable", phase="not_started")
+    ledger = delivery.ledger
+    key = hashlib.sha256(json.dumps([stream, request]).encode()).hexdigest()
+
+    def acquire(conn):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            verify_binding(conn, stream, original, actor)
+            if not conn.execute("""INSERT OR IGNORE INTO v2_chat_send_fences
+                    (request_id,thread_id,lead_stream_id,lead_generation) VALUES (?,?,?,?)""",
+                    (key, original["thread_id"], stream, original["generation"])).rowcount:
+                raise ValueError("thread_chat_busy")
+
+    def release(conn):
+        with conn:
+            conn.execute("DELETE FROM v2_chat_send_fences WHERE request_id=?", (key,))
+
+    with dispatch_barrier(ledger.store.path):
+        try:
+            try:
+                await ledger.write(acquire, settle_on_cancel=True)
+            except ValueError as exc:
+                raise VerbError(str(exc), "Chat assignment unavailable", phase="not_started") from exc
+            try:
+                yield original if queued else None
+            finally:
+                await asyncio.shield(ledger.write(release, settle_on_cancel=True))
+        except asyncio.CancelledError:
+            ledger.schedule_public_fence_recovery()
+            raise
+
+
+def check_operator(comms, auth):
+    """The transport can outlive its credential. Call inside the physical input guard."""
+    from sessions import VerbError
+
+    delivery = getattr(comms.hooks, "public_delivery", None)
+    try:
+        if not delivery or not delivery._current():
+            raise ValueError("thread_chat_stale")
+        ledger = delivery.ledger
+        if auth.get("outbound_finisher"):
+            # A server-owned voice mandate has no live client connection.
+            actor = thread_direct.operator(auth)
+            credential = auth.get("credential_id")
+            record = ledger.server.operator_credential_registry.load().credentials.get(credential)
+            if not record or record.get("revoked_at") or record.get("scope") or actor != "operator:" + credential:
+                raise ValueError("credential_revoked")
+        else:
+            thread_record.operator(ledger, auth)
+    except (OSError, ValueError) as exc:
+        raise VerbError("thread_chat_unauthorized", "Chat credential unavailable", phase="not_started") from exc

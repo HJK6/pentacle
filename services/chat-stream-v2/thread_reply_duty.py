@@ -73,7 +73,8 @@ def instructions(message, start, acknowledged=False):
 
 
 def instruction_text(item):
-    lines = [item["instruction"]]
+    lines = [item["instruction"], "To cover a set, run agent-orch thread-ledger thread pending-replies "
+             "THREAD_ID and add --reply-set DIGEST to the reply."]
     if "return_at" in item:
         lines.append(f"{assistant_title()} takes over at {item['return_at']} if you have not replied.")
     return "\n".join([*lines, item["ack_command"], item["final_command"]])
@@ -144,12 +145,11 @@ def matches(targets, thread_id):
     return [value for kind, value in targets if kind == "thread"] == [thread_id]
 
 
-_OPEN = """FROM v2_thread_lead_deliveries d JOIN v2_assistant_composite_routes r
+def open_inputs():
+    from store_routing import pending_input
+    return f"""FROM v2_thread_lead_deliveries d JOIN v2_assistant_composite_routes r
             ON r.stream_id=d.stream_id AND r.input_identity=d.message_id
-         WHERE d.stream_id=? AND r.delivery_state='landed' AND NOT EXISTS (
-             SELECT 1 FROM v2_assistant_composite_publications p
-             WHERE p.stream_id=d.stream_id AND p.reply_to_message_id=d.message_id
-             AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final'))"""
+         WHERE d.stream_id=? AND r.delivery_state='landed' AND {pending_input()}"""
 
 
 def show(conn, stream, thread_id):
@@ -157,7 +157,7 @@ def show(conn, stream, thread_id):
 
     now = time.time()
     current, previous, lines = [], [], []
-    rows = conn.execute(f"""SELECT d.message_id,r.route_json {_OPEN}
+    rows = conn.execute(f"""SELECT d.message_id,r.route_json {open_inputs()}
         AND d.thread_id=? AND d.duty='lead' ORDER BY r.created_at,r.rowid""", (stream, thread_id))
     for row in rows:
         message = row["message_id"]
@@ -233,7 +233,7 @@ def _return_one(conn, store, stream, message):
 
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        route = conn.execute(f"SELECT r.*,d.thread_id {_OPEN} AND d.message_id=? AND {HELD}",
+        route = conn.execute(f"SELECT r.*,d.thread_id {open_inputs()} AND d.message_id=? AND {HELD}",
                              (stream, message)).fetchone()
         if not route:
             return
@@ -266,7 +266,7 @@ async def return_due(composite):
     if await ledger.store.read_feature(lambda conn: bool(thread_lifecycle.due_returns(conn, stream))):
         await ledger.write(resume)
     messages = await ledger.store.read_feature(lambda conn: [row[0] for row in conn.execute(
-        f"SELECT d.message_id {_OPEN} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
+        f"SELECT d.message_id {open_inputs()} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
     for message in messages:
         await ledger.write(lambda conn: _return_one(conn, ledger.store, stream, message))
     from thread_work_notice import tick

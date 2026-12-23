@@ -272,7 +272,14 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
         if not direct and row["submission_confirmed"]:
             generation = (json.loads(row["meta_json"]).get("_input_proof") or {}).get("proof_generation")
             from thread_chat import receipt_target
-            direct = receipt_target(conn, stream, generation, request_id=identity)
+            original = json.loads(row["meta_json"]).get("_registered_chat")
+            if original:
+                direct = original["thread_id"]
+                if not conn.execute("""SELECT 1 FROM v2_thread_chats WHERE thread_id=? AND stream_id=?
+                        AND generation=? AND spawn_key=?""", (direct, stream, generation, original["registration"])).fetchone():
+                    return
+            else:
+                direct = receipt_target(conn, stream, generation, request_id=identity)
         targets = [("thread", direct)] if direct else tags.seat_targets(conn, stream, front_desk=front_desk, snapshot=snapshot)
         tags.add_tags(conn, entry, targets, origin="default")
     conn.execute("""INSERT INTO v2_thread_filing_state
@@ -280,14 +287,44 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
                  (stream, identity, tags.timestamp(tags.instant(entry.happened_at))))
 
 
-def _proven_input(conn, rows, stream, archived):
+def _proven_input(conn, rows, stream, archived, *, allow_queued=True, strict=True):
+    """Resolve exactly one physical input. Old private and V1 rows can predate wire proofs."""
+    if strict:
+        from store import physical_send_user_occurrence
+        proofs = {}
+        for row in rows:
+            if not (row["submission_confirmed"] and tags.direct_receipt(row) and row["to_stream_id"] == stream
+                    and row["actor_trusted"] and str(row["actor_stream_id"]).startswith("operator:")):
+                continue
+            proof = json.loads(row["meta_json"]).get("_input_proof") or {}
+            scope = proof.get("proof_session_created_at"), proof.get("proof_generation")
+            wire = proof.get("wire_text")
+            if not all(scope) or not isinstance(wire, str) or not wire:
+                return None
+            proofs[(row["request_id"], row["receipt_id"], *scope, wire)] = proof
+        if len(proofs) != 1:
+            return None
+        request, receipt, birth, generation, wire = next(iter(proofs))
+        occurrence = physical_send_user_occurrence(conn, stream, (request, receipt), wire,
+                                                  scope=(birth, generation), allow_queued=allow_queued)
+        if not occurrence or tuple(occurrence.member_ids) != (occurrence.anchor,):
+            return None
+        source = tags.bound_event(conn, occurrence.anchor)
+        if source and source["stream_id"] == stream and source["session_created_at"] == birth:
+            event = json.loads(source["event_json"])
+            if event.get("kind") == "USER" and (event.get("request_id"), event.get("receipt_id")) == (request, receipt):
+                return source
+        return None
     candidates = {}
-    for row in rows:
+    evidence = list(rows)
+    for row in evidence:
         proof = json.loads(row["meta_json"]).get("_input_proof") or {}
         anchor = proof.get("proof_event_id")
         birth = proof.get("proof_session_created_at")
         if type(anchor) is int and 0 < anchor < 2**63 and isinstance(birth, str) and birth:
             candidates.setdefault(anchor, set()).add(birth)
+    if not candidates and allow_queued and any(r["reason"] == "provider_queued" for r in evidence):
+        return _proven_input(conn, evidence, stream, archived)
     for anchor in sorted(candidates, reverse=True):
         event = find_bound_event(conn, anchor)
         if event is None and archived:
@@ -312,7 +349,7 @@ def private_question_input(conn, question, input_id, owner, origin):
         return False
     rows = [row for row in rows if (json.loads(row["meta_json"]).get("_input_proof") or {}).get(
         "proof_generation") == generation]
-    source = _proven_input(conn, rows, producer, tags.archived_event_table(conn))
+    source = _proven_input(conn, rows, producer, tags.archived_event_table(conn), strict=False)
     if source is None or not source["event_ts"]:
         return False
     try:
@@ -335,20 +372,12 @@ def _first_final(conn, table, source, transcript):
         {clause} ORDER BY event_id LIMIT 1""", (*args, transcript) if transcript else args).fetchone()
 
 
-def find_reply(conn, stream, rows, first_landed, *, archived):
-    """The proven USER occurrence is the only lower bound on the reply."""
-    source = _proven_input(conn, rows, stream, archived)
-    if source is None:
-        return None
+def first_native_final(conn, source, archived):
+    """Earliest final in the source transcript, across live and retained history."""
     transcript = (json.loads(source["event_json"]).get("raw") or {}).get("source_session_identity")
     hot = _first_final(conn, "main.session_event_tail", source, transcript)
     cold = _first_final(conn, archived, source, transcript) if archived else None
-    row = min((r for r in (hot, cold) if r is not None), key=lambda r: r["event_id"], default=None)
-    if row is not None:
-        entry = tags.direct_reply_entry(row)
-        if tags.instant(entry.happened_at) <= tags.instant(first_landed) + REPLY_WINDOW:
-            return entry
-    return None
+    return min((r for r in (hot, cold) if r is not None), key=lambda r: r["event_id"], default=None)
 
 
 def _reply_decision(conn, row, now, archived, ledger):
@@ -385,10 +414,20 @@ def _reply_decision(conn, row, now, archived, ledger):
         latest = thread_direct._attempts(conn, turn["turn_id"])[-1]
         answer = thread_direct._answer(conn, turn, latest, thread_direct.audience(conn, direct))
         return ("direct_answer", None) if answer is not None else None
+    import thread_native
+    if thread_native._registered(conn, stream):
+        decision = thread_native.decision(conn, row, archived)
+        if decision:
+            return decision
+        return ("no_reply", None) if now >= tags.instant(row["happened_at"]) + REPLY_WINDOW else None
     rows = tags.receipt_rows(conn, identity, stream)
-    entry = find_reply(conn, stream, rows, row["happened_at"], archived=archived)
-    if entry is not None:
-        return "filed", entry
+    source = _proven_input(conn, rows, stream, archived, strict=False)
+    if source is not None:
+        final = first_native_final(conn, source, archived)
+        if final and tags.instant(final["event_ts"]) <= tags.instant(row["happened_at"]) + REPLY_WINDOW:
+            interval = thread_turn_boundary.input_window(conn, stream, source["session_created_at"], final=final, same_transcript=True)
+            if interval and [user["event_id"] for user in interval[0]] == [source["event_id"]]:
+                return "filed", tags.direct_reply_entry(final)
     if now >= tags.instant(row["happened_at"]) + REPLY_WINDOW:
         return "no_reply", None
     return None
@@ -397,6 +436,13 @@ def _reply_decision(conn, row, now, archived, ledger):
 def _file_reply(conn, row, decision, ledger=None):
     stream, identity = row["subject_stream"], row["subject_id"]
     state, entry = decision
+    if state == "native":
+        import thread_native
+        thread_native.commit(conn, *entry)
+        if ledger:
+            from thread_status_reminders import registered_final
+            registered_final(conn, ledger, entry[0], entry[1])
+        return
     record = thread_composite.route(conn,identity)
     if record and record["route_target"] != stream:
         record = None
@@ -598,10 +644,15 @@ class ThreadLedgerFiling:
         changes = []
         if rows:
             archived = tags.archived_event_table(conn)
+            covered = set()
             for row in rows:
+                if (row["subject_stream"], row["subject_id"]) in covered:
+                    continue
                 decision = _reply_decision(conn, row, now, archived, self.ledger)
                 if decision is not None:
                     changes.append((row, decision))
+                    if decision[0] == "native":
+                        covered.update((row["subject_stream"], member) for member in decision[1][-1])
                     if probe:
                         break
         return rows, changes, end

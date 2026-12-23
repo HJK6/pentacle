@@ -5315,6 +5315,11 @@ class Server:
         direct_msg = dict(msg)
         direct_msg.pop("_assistant_composite_backend_dispatch", None)
         direct_msg.pop("_thread_public_delivery", None)
+        direct_msg.pop("_registered_chat", None)
+        if auth.get("operator_authenticated") and auth.get("operator_principal"):
+            from thread_chat import ingress
+            direct_msg["_registered_chat"] = await ingress(
+                self.store, stream_id, auth["operator_principal"], msg.get("expected_session_generation"))
         direct_msg[_INGRESS_ROUTE] = True
         # Routine backend-ingress suppression applies to a composite's hidden
         # backend seats (the primary's astra/luna); resolve the owning composite for the

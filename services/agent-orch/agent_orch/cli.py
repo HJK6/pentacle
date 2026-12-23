@@ -2109,6 +2109,23 @@ def thread_ledger(args):
     from .thread_ledger_cli import FIELDS
     payload = {"type": "thread_ledger." + args.ledger_action}
     payload.update({key: getattr(args, key) for key in FIELDS if getattr(args, key, None) is not None})
+    if args.ledger_action == "thread.reconcile-replies" and args.manifest is not None:
+        try:
+            with open(args.manifest, "rb") as evidence:
+                data = evidence.read(128 * 1024 + 1)
+                if len(data) > 128 * 1024:
+                    raise ValueError()
+                payload["manifest"] = json.loads(data)
+            if not isinstance(payload["manifest"], dict):
+                raise ValueError()
+        except (ValueError, OSError, RecursionError):
+            print("A reviewed JSON manifest is required", file=sys.stderr)
+            return 2
+    if args.ledger_action == "thread.reply":
+        if (args.next_final and (not args.reply_set or args.message is not None)
+                or not args.next_final and (not args.message or args.reply_subset)):
+            print("Use --next-final with --reply-set or supply a reply message", file=sys.stderr)
+            return 2
     if args.ledger_action == "thread.file":
         payload["home_lane"] = args.home_lane  # Explicit null distinguishes a clear from omission.
     if args.ledger_action == "thread.update":
