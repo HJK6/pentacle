@@ -709,7 +709,7 @@ function mountComposer({
       }, {
         upload: blob => uploadVoiceBlob(cc, blob),
         transcribe: payload => cc.chatTranscribeBlob(payload),
-        send: scoped ? ({ text, meta }) => submitMedia(text, meta, takeId)
+        send: scoped ? ({ text, meta }) => submitMedia(text, meta, takeId, clearPendingBubble)
           : ({ streamId: target, text, meta, identity }) => chatStore.sendTurn(target, text, [], { meta, identity }),
         telemetry: (event, tags) => env.PentacleChatCore?.logTelemetry?.(event, tags),
         commit: scoped ? undefined : unit => cc.chatOutboundCommit?.(unit),

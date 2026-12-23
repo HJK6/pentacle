@@ -15,7 +15,11 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   const restored = await actions.restore(thread.id);
   if (isCurrentRead() !== true) throw new Error('Thread scope unavailable');
   const drafts = new Map([[`thread:${thread.id}`, { text: draft.text ?? '', attachments: [], version: 0 }]]);
-  const composer = mountComposer({ host, cc, streamId: mediaEnabled ? `thread:${thread.id}` : '', draftKey: `thread:${thread.id}`, drafts,
+  const transcript = host.parentElement?.querySelector('.threads-history');
+  const voice = host.ownerDocument.createElement('div');
+  voice.className = 'voice-host';
+  transcript?.append(voice);
+  const composer = mountComposer({ host, transcript: transcript ? voice : undefined, cc, streamId: mediaEnabled ? `thread:${thread.id}` : '', draftKey: `thread:${thread.id}`, drafts,
     placeholder: `Message ${thread.title}`, env, submitText: submit,
     submitMedia: mediaEnabled ? submit : undefined, onImagesChanged: () => changed() });
   const input = host.querySelector('[data-next-message]');
@@ -43,7 +47,6 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   }
   status.className = 'next-working';
   host.append(status, saveAgain, recovery);
-  const transcript = host.parentElement?.querySelector('.threads-history');
   const sendAction = async event => {
     const button = event.target.closest('.slot-chat-send-retry,.slot-chat-send-discard');
     if (!button || button.disabled || !records) return;
@@ -343,7 +346,7 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
     transcript?.removeEventListener('click', sendAction);
     input.removeEventListener('input', changed);
     saveAgain.removeEventListener('click', saveCurrent);
-    await composer.dispose(); await pending.catch(() => {});
+    await composer.dispose(); voice.remove(); await pending.catch(() => {});
     notice?.remove(); status.remove(); saveAgain.remove(); recovery.remove(); recordHost.remove(); }, flush: () => pending,
   async refreshStatuses() {
     if (leadChange && readable()) {

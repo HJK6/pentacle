@@ -113,3 +113,18 @@ test('backfilled events evict chronological oldest while preserving protected ev
   state = mutatePentacleEventBuckets(initialPentacleStreamState, { type: 'append', events: protectedOnly }, { perStreamMaxEvents: 2 });
   assert.deepEqual(state.eventBucketsByStream?.[target]?.events.map(event => event.text), ['pending 2', 'pending 3']);
 });
+
+test('registered Chat history keeps older photo and messages above the newer reply after a restart', () => {
+  const store = fixture();
+  const reply = { ...row(target, 106, 'ASSIST_TEXT', 'Newer reply'), timestamp: '2026-12-23T00:41:00Z', raw: { stop_reason: 'end_turn' } };
+  const photo = { ...row(target, 101, 'USER', 'Older photo'), timestamp: '2026-12-22T18:30:00Z', attachments: [{ key: 'a'.repeat(64), mime: 'image/png' }] };
+  const earlier = { ...row(target, 102, 'ASSIST_TEXT', 'Older reply'), timestamp: '2026-12-22T18:30:10Z', raw: { stop_reason: 'end_turn' } };
+  store.setFocusedChatStreams([target]);
+  store.applyFrame({ type: 'stream_events', stream_id: target, events: [reply] });
+  store.applyFrame({ type: 'snapshot', sessions: store.getState().sessions.map(s => ({ ...s, session_generation: 'after-restart' })), events: [reply] });
+  store.setHistoryExpanded(target);
+  store.applyFrame({ type: 'stream_events', stream_id: target, events: [photo, earlier] });
+  const items = store.selectSessionDetail(target, { visibleCount: 'all', includeDraft: false })!.transcriptItems;
+  assert.deepEqual(items.filter(item => ['Older photo', 'Older reply', 'Newer reply'].includes(item.text)).map(item => item.text), ['Older photo', 'Older reply', 'Newer reply']);
+  assert.equal(items.find(item => item.text === 'Older photo')?.attachments?.length, 1);
+});

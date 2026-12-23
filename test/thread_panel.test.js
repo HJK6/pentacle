@@ -1137,12 +1137,7 @@ test('media withdrawal at fresh show never sends the caption alone or loses the 
   assert.match(page.doc.body.textContent, /unavailable|could not save/i);
 });
 
-test('voice is transcribed into a single saved thread request and leaves subsequent typing alone', async t => {
-  let finish;
-  const page = await recordPanel(t, { show: withMedia, reply: savedMedia, media: {
-    chatUploadBlob: async () => uploaded,
-    chatTranscribeBlob: () => new Promise(resolve => { finish = resolve; }),
-  }});
+function installVoiceCapture(page) {
   const env = page.doc.defaultView;
   env.isSecureContext = true;
   env.navigator.mediaDevices = {getUserMedia: async () => ({getTracks: () => []})};
@@ -1156,19 +1151,77 @@ test('voice is transcribed into a single saved thread request and leaves subsequ
     start() {}
     stop() { this.ondataavailable({data: new Blob(['audio'])}); this.onstop(); }
   };
+  return env;
+}
+
+test('voice is transcribed into a single saved thread request and leaves subsequent typing alone', async t => {
+  let finish, completeAppend;
+  const page = await recordPanel(t, { show: withMedia, reply: frame => frame.type === appendV2
+    ? new Promise(resolve => { completeAppend = resolve; }) : savedMedia(), media: {
+    chatUploadBlob: async () => uploaded,
+    chatTranscribeBlob: () => new Promise(resolve => { finish = resolve; }),
+  }});
+  const env = installVoiceCapture(page);
   page.input.dispatchEvent(new env.Event('input')); await flush();
   page.doc.querySelector('[data-next-mic]').click(); await flush();
   page.doc.querySelector('[data-next-voice-send]').click(); await flush();
   assert.equal(typeof finish, 'function', page.doc.body.textContent);
+  const voicePending = page.doc.querySelector('.threads-history [data-next-voice-pending]');
+  assert.ok(voicePending, 'A scoped thread voice recording must appear in the conversation like ordinary Chat');
+  assert.equal(voicePending.querySelector('[data-next-voice-status]').textContent, 'Sending');
+  assert.match(voicePending.querySelector('[data-next-voice-duration]').textContent, /^0:\d{2}$/);
   page.input.value = 'Keep this'; page.input.dispatchEvent(new env.Event('input'));
   finish({ ok: true, text: 'Spoken words' }); await flush();
+  assert.equal(typeof completeAppend, 'function');
+  assert.equal(page.doc.querySelector('[data-next-voice-pending]'), null, 'The saved optimistic row replaces voice preparation feedback');
+  const voiceRows = [...page.doc.querySelectorAll('.threads-history .slot-chat-row.is-user')].filter(row => row.textContent.includes('Spoken words'));
+  assert.equal(voiceRows.length, 1);
+  assert.match(voiceRows[0].querySelector('.slot-chat-voice-caption').textContent, /^0:\d{2}$/);
+  assert.match(voiceRows[0].textContent, /Sending/i);
   const calls = page.calls(appendV2);
   assert.equal(calls.length, 1, page.doc.body.textContent);
   assert.equal(calls[0].input, 'Spoken words');
   assert.ok(calls[0].voice.duration_s >= 1);
-  const [saved] = await page.box.records.list(threadId);
-  assert.equal(saved.intent.request_id, calls[0].request_id);
   assert.equal(page.input.value, 'Keep this');
+  await page.close();
+  let echoed = false;
+  const restored = await recordPanel(t, { store: page.store, show: withMedia,
+    reply: frame => frame.type === lookupV2 ? { original_request_id: calls[0].request_id, state: 'unknown' } : {},
+    timeline: () => echoed ? timelinePage([{ ...wire.timeline.entries[1], subject_id: calls[0].request_id,
+      request_id: calls[0].request_id, text: calls[0].input, voice: calls[0].voice }]) : wire.timeline });
+  const restoredRows = () => [...restored.doc.querySelectorAll('.threads-history .slot-chat-row.is-user')].filter(row => row.textContent.includes('Spoken words'));
+  assert.equal(restoredRows().length, 1);
+  assert.match(restoredRows()[0].textContent, /Sending/i);
+  assert.ok(restoredRows()[0].querySelector('.slot-chat-voice-caption'));
+  assert.equal(restored.input.value, 'Keep this');
+  completeAppend(savedMedia()); await flush();
+  echoed = true; await restored.refresh();
+  assert.equal(restoredRows().length, 1);
+  assert.ok(restoredRows()[0].querySelector('.slot-chat-voice-caption'));
+  assert.equal(restored.calls(appendV2).length, 0);
+});
+
+test('scoped thread voice upload retry stays in the conversation and produces one transcript', async t => {
+  let uploads = 0, transcriptions = 0;
+  const page = await recordPanel(t, { show: withMedia, reply: savedMedia, media: {
+    chatUploadBlob: async () => ++uploads === 1 ? { ok: false } : uploaded,
+    chatTranscribeBlob: async () => { transcriptions++; return { ok: true, text: 'Retried voice' }; },
+  }});
+  const env = installVoiceCapture(page);
+  page.input.dispatchEvent(new env.Event('input')); await flush();
+  page.doc.querySelector('[data-next-mic]').click(); await flush();
+  page.doc.querySelector('[data-next-voice-send]').click(); await flush();
+  const pending = page.doc.querySelector('.threads-history [data-next-voice-pending]');
+  assert.equal(pending.querySelector('[data-next-voice-status]').textContent, 'Failed to send');
+  assert.equal(page.calls(appendV2).length, 0);
+  pending.querySelector('[data-next-voice-retry]').click(); await flush();
+  assert.equal(uploads, 2);
+  assert.equal(transcriptions, 1);
+  assert.equal(page.calls(appendV2).length, 1);
+  assert.equal(page.doc.querySelector('[data-next-voice-pending]'), null);
+  const rows = [...page.doc.querySelectorAll('.threads-history .slot-chat-row.is-user')].filter(row => row.textContent.includes('Retried voice'));
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].querySelector('.slot-chat-voice-caption'));
 });
 
 test('a stale connection cannot upload the selected image using a replacement account', async t => {
@@ -2054,4 +2107,21 @@ test('selected detail reads supplemental status, revalidates the linked question
   button('‹ Back').click(); button('Thread').click(); assert.equal(doc.querySelector('[data-next-message]'), draft); assert.equal(draft.value, 'Keep my draft');
   denied = true; button('Status').click(); await flush(); await flush(); assert.match(content.textContent, /Status unavailable/);
   button('Thread').click(); assert.equal(doc.querySelector('[data-next-message]'), draft); assert.equal(draft.value, 'Keep my draft');
+});
+
+test('ledger conversation prepends an older photo page around a lead change without duplicating recent messages', async t => {
+  const newer = { ...wire.timeline.entries[0], subject_id: 'new-reply', happened_at: '2026-12-23T00:41:00Z', text: 'Newer reply' };
+  const photo = { ...wire.timeline.entries[1], subject_id: 'early-photo', request_id: 'early-photo', happened_at: '2026-12-22T18:30:00Z', text: 'Older photo', attachments: [{ key: 'a'.repeat(64), mime: 'image/png' }] };
+  const oldReply = { ...wire.timeline.entries[0], subject_id: 'early-reply', request_id: 'early-photo', happened_at: '2026-12-22T18:30:10Z', text: 'Older reply' };
+  const lead = threadEvent('lead_set', 20, 'fixture:new @ new-generation replaces fixture:old @ old-generation', '2026-12-22T19:00:00Z');
+  const page = await recordPanel(t, { timeline: ({ after_key: after }) => after ? timelinePage([lead, oldReply, photo]) : timelinePage([newer]) });
+  const history = page.doc.querySelector('.thread-inner');
+  assert.match(history.textContent, /Newer reply/);
+  page.button('Show earlier messages').click(); await flush();
+  const texts = [...history.querySelectorAll('[data-transcript-key]')].map(row => row.textContent);
+  const index = text => texts.findIndex(row => row.includes(text));
+  assert.ok(index('Older photo') >= 0 && index('Older photo') < index('Older reply'));
+  assert.ok(index('Older reply') < index('Thread lead changed') && index('Thread lead changed') < index('Newer reply'));
+  assert.equal(texts.filter(text => text.includes('Newer reply')).length, 1);
+  assert.ok(history.querySelector('[data-attachment-key]') || history.querySelector('img'), 'photo is still rendered');
 });
