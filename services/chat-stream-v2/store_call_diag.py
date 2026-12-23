@@ -343,9 +343,9 @@ class StoreCallDiag:
              "instrumentation_failures": self.failures, "worker": self.worker, "expired": self.expired,
              **({"queue_ms": round(self._queue_wait * 1000, 3), "queue_max_ms": round(self._queue_max * 1000, 3)}
                 if self.worker != "writer" else {}),
-             **({"queue_depth_max": self.queue_depth_max} if self.worker == "feature" else {}),
+             **({"queue_depth_max": self.queue_depth_max} if self.worker in ("feature", "slow") else {}),
              **({"timeouts": {"queued": queued, "running": running}}
-                if self.worker in ("feature", "history") else {})},
+                if self.worker in ("feature", "slow", "history") else {})},
             separators=(",", ":")))
         self._totals, self._window_start = {}, self._window_boundary(now)
         self.expired, self._queue_wait, self._queue_max, self._ungrouped = 0, 0.0, 0.0, [0, 0.0]
