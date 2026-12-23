@@ -2417,10 +2417,19 @@ class Comms:
         plan.use_transcript_proof = provider in ("codex", "claude") and self._ingest_reads(target)
         if not plan.use_transcript_proof:
             before = before if before is not None else await tmux.capture(name)
+        async def before_body():
+            if plan.receiver is not None:
+                await plan.receiver.arm()
+            if plan.meta.get("_registered_chat"):
+                from thread_chat import check_operator
+                check_operator(self, plan.message["_auth_context"])
+
+        # load-buffer can yield after the account guard. Recheck just before paste-buffer.
+        staged = {"before_body": before_body} if plan.receiver is not None or plan.meta.get("_registered_chat") else {}
         observation: list[str] = []
         if provider not in SUBMIT_PREDICATES:
             async with input_guard(claim=True, recovery_verb="send"):
-                pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
+                pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text, **staged)
             confirmed = await measure("proof_poll_ms", self.spawnctl._await_marker,
                 name, receipt_needle(plan.wire_text), RECEIPT_TIMEOUT_S, since=before, tmux=tmux, observation=observation,
             )
@@ -2444,9 +2453,7 @@ class Comms:
 
         async def submit_once(on_enter=None):
             options = {"on_enter": on_enter} if on_enter is not None else {}
-            if plan.receiver is not None:
-                options["before_body"] = plan.receiver.arm
-            result = await measure("paste_ms", tmux.paste, name, plan.wire_text, **options)
+            result = await measure("paste_ms", tmux.paste, name, plan.wire_text, **staged, **options)
             if plan.receiver is not None:
                 await plan.receiver.release()
             return result

@@ -31,8 +31,146 @@ def body_hash(row):
     return hashlib.sha256(row["event_json"].encode()).hexdigest()
 
 
-def _registered(conn, stream):
-    return conn.execute("SELECT 1 FROM v2_thread_chats WHERE stream_id=?", (stream,)).fetchone() is not None
+def registration(conn, stream, rows):
+    """Registration is bounded by the first admission, including failed attempts."""
+    from store import _send_attempt_lifecycle, _send_is_alias
+
+    if not rows or _send_is_alias(rows[0]):
+        return None
+    first = rows[0]
+    scope = _send_attempt_lifecycle(conn, [r for r in rows if r["receipt_id"] == first["receipt_id"]])
+    if not scope:
+        return None
+    return conn.execute("""SELECT c.*, f.position AS floor,t.stream_id AS parent
+        FROM v2_thread_chats c JOIN v2_threads t USING(thread_id)
+        JOIN v2_thread_filing_state f ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
+        WHERE c.stream_id=? AND c.generation=? AND f.source IN ('desk_chat_started','plus_started')
+        AND f.position<?""", (stream, scope[1], first["receipt_rowid"])).fetchone()
+
+
+def _unsubmitted(rows):
+    from store import _attachment_failure_identity
+
+    last = rows[-1]
+    return (last["state"] == last["delivery"] == "not_landed"
+            and all(not r["submission_confirmed"] and r["attempts"] in (None, 0)
+                    and r["delivery"] in ("accepted", "not_landed") for r in rows)
+            and (json.loads(last["meta_json"]).get("pool_input_not_started") is True
+                 or _attachment_failure_identity(rows) is not None))
+
+
+def winning_claim(conn, rows):
+    """Use only a unique winning physical claim after witnessed pre-input failures."""
+    from store import _send_is_alias, _send_logical_identity, _send_attempt_lifecycle
+
+    attempts = {}
+    for row in rows:
+        if _send_is_alias(row):
+            return None
+        attempts.setdefault(row["receipt_id"], []).append(row)
+    if not attempts:
+        return None
+    *prior, winner = attempts.values()
+    claim = winner[0]
+    if claim["state"] != "accepted" or claim["delivery"] != "accepted":
+        return None
+    scope = _send_attempt_lifecycle(conn, winner)
+    for earlier in prior:
+        first = earlier[0]
+        if (not _unsubmitted(earlier) or earlier[-1]["receipt_rowid"] >= claim["receipt_rowid"]
+                or first["state"] != "accepted" or _send_attempt_lifecycle(conn, earlier) != scope
+                or _send_logical_identity(first) != _send_logical_identity(claim)
+                or first["wire_digest"] != claim["wire_digest"]
+                or json.loads(first["meta_json"]).get("_registered_chat") !=
+                   json.loads(claim["meta_json"]).get("_registered_chat")):
+            return None
+    return claim
+
+
+def _at_admission(conn, chat, claim):
+    """Old claims can predate assignment stamps. Reject gaps and coarse-time ties."""
+    from thread_lifecycle import LEAD_RELEASE_EVENTS
+
+    original = json.loads(claim["meta_json"]).get("_registered_chat")
+    if original:
+        if (original.get("stream_id"), original.get("generation"), original.get("thread_id"),
+                original.get("registration"), original.get("parent")) != (
+                chat["stream_id"], chat["generation"], chat["thread_id"], chat["spawn_key"], chat["parent"]):
+            return None
+        sequence = original["assignment_sequence"]
+        match = conn.execute("""SELECT 1 FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
+            WHERE e.thread_id=? AND e.sequence=? AND e.operation='lead_set'
+            AND l.lead_stream_id=? AND l.lead_generation=?""",
+            (chat["thread_id"], sequence, chat["stream_id"], chat["generation"])).fetchone()
+        return original if match else None
+    admitted = tags.instant(claim["created_at"])
+    decisions = conn.execute(f"""SELECT e.sequence,e.created_at,e.operation,l.lead_stream_id,l.lead_generation
+        FROM v2_thread_events e LEFT JOIN v2_thread_lead_events l USING(sequence)
+        WHERE e.thread_id=? AND e.operation IN ('lead_set','lead_cleared',{LEAD_RELEASE_EVENTS})
+        ORDER BY e.sequence""", (chat["thread_id"],))
+    active = None
+    for decision in decisions:
+        stamp = tags.instant(decision["created_at"])
+        # The opening assignment is witnessed by the registration floor.
+        # Subsequent changes in the same low-resolution second are ambiguous.
+        if active is not None and stamp.replace(microsecond=0) == admitted.replace(microsecond=0):
+            if "." not in claim["created_at"] or stamp == admitted:
+                return None
+        if stamp > admitted and (active is not None or stamp.replace(microsecond=0) > admitted):
+            break
+        active = decision
+    if (not active or active["operation"] != "lead_set" or active["lead_stream_id"] != chat["stream_id"]
+            or active["lead_generation"] != chat["generation"]):
+        return None
+    return dict(stream_id=chat["stream_id"], generation=chat["generation"], thread_id=chat["thread_id"],
+                registration=chat["spawn_key"], parent=chat["parent"], assignment_sequence=active["sequence"])
+
+
+def admission(conn, stream, rows, *, claim=None):
+    chat = registration(conn, stream, rows)
+    if not chat:
+        return None
+    original = _at_admission(conn, chat, rows[0])
+    winner = claim or winning_claim(conn, rows)
+    if not original or not winner or (winner is not rows[0] and _at_admission(conn, chat, winner) != original):
+        return None
+    if not chat["spawn_key"].startswith(thread_chat.DESK_CHAT):
+        plus = thread_chat._plus(conn, chat["thread_id"])
+        if not plus or plus["actor"] != winner["actor_stream_id"]:
+            return None
+    return original
+
+
+def unfiled(conn):
+    """Close the gap between receipt commit and filing, without another pending bit."""
+    # Use only claims in this generation above its registration watermark.
+    # An uncertain attempt remains work until the receiver outcome is known.
+    if not conn.execute("SELECT 1 FROM v2_thread_chats LIMIT 1").fetchone():
+        return
+    rows = tags.history_query(conn, f"""SELECT DISTINCT c.thread_id, r.to_stream_id, r.request_id
+        FROM v2_thread_chats c JOIN v2_thread_filing_state f
+        ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
+        AND f.source IN ('desk_chat_started','plus_started')
+        JOIN {tags.RECEIPT_TABLE} r ON r.to_stream_id=c.stream_id AND r.rowid>f.position
+        WHERE r.actor_trusted=1 AND r.actor_stream_id LIKE 'operator:%'
+        AND COALESCE(r.reason,'') NOT LIKE 'coalesced_replay:%'
+        AND json_valid(r.meta_json)
+        AND COALESCE(json_extract(r.meta_json,'$._send_lifecycle[1]'),
+                     json_extract(r.meta_json,'$._input_proof.proof_generation'))=c.generation
+        AND NOT EXISTS (SELECT 1 FROM v2_thread_filing_state p WHERE p.source='reply'
+            AND p.subject_stream=c.stream_id AND p.subject_id=r.request_id)
+        AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends a
+            WHERE a.lead_stream_id=c.stream_id AND a.request_id=r.request_id)""")
+    for thread, stream, request in rows:
+        history = tags.receipt_rows(conn, request, stream).fetchall()
+        chat = registration(conn, stream, history)
+        if not chat or chat["thread_id"] != thread or not _at_admission(conn, chat, history[0]):
+            continue
+        attempts = {}
+        for row in history:
+            attempts.setdefault(row["receipt_id"], []).append(row)
+        if any(not _unsubmitted(attempt) for attempt in attempts.values()):
+            yield thread
 
 
 def _binding(conn, stream, generation=None):
@@ -46,33 +184,19 @@ def _revision(conn, assignment, request, source, receipts, *, historical=False):
     stream, thread = assignment["stream_id"], assignment["thread_id"]
     event = json.loads(source["event_json"])
     receipt = next((r for r in receipts if tags.direct_receipt(r) and r["submission_confirmed"]), None)
-    if not receipt or not receipts or receipt["receipt_id"] != receipts[0]["receipt_id"]:
+    claim = winning_claim(conn, receipts)
+    original = admission(conn, stream, receipts, claim=claim)
+    if not claim or not original or not receipt or receipt["receipt_id"] != claim["receipt_id"]:
         return None
     meta = json.loads(receipt["meta_json"])
-    original = json.loads(receipts[0]["meta_json"]).get("_registered_chat")
-    if (original != meta.get("_registered_chat") or original and (
-            original["thread_id"] != thread or original["generation"] != assignment["generation"]
-            or original["stream_id"] != stream or original["registration"] != assignment["registration"]
-            or original["parent"] != assignment["parent"] or not historical and original != assignment)):
-        return None
-    if not assignment["registration"].startswith(thread_chat.DESK_CHAT):
-        chat = thread_chat._plus(conn, thread)
-        if not chat or chat["actor"] != receipt["actor_stream_id"]:
-            return None
     proof = meta.get("_input_proof") or {}
-    if (proof.get("proof_generation") != assignment["generation"] or event.get("receipt_id") != receipt["receipt_id"]
-            or event.get("request_id") != request or receipt["actor_stream_id"] != receipts[0]["actor_stream_id"]):
+    if (any(original.get(k) != v for k, v in assignment.items())
+            or not historical and original != assignment
+            or json.loads(claim["meta_json"]).get("_registered_chat") != meta.get("_registered_chat")
+            or proof.get("proof_generation") != assignment["generation"]
+            or event.get("receipt_id") != receipt["receipt_id"] or event.get("request_id") != request
+            or receipt["actor_stream_id"] != claim["actor_stream_id"]):
         return None
-    if not original:
-        # For old claims require a witnessed registration predating admission.
-        start = conn.execute("""SELECT position FROM v2_thread_filing_state
-            WHERE source IN ('plus_started','desk_chat_started') AND subject_stream=? AND subject_id=?""",
-            (stream, thread)).fetchone()
-        if not start or receipts[0]["receipt_rowid"] <= start[0]:
-            return None
-        if not historical and conn.execute("""SELECT count(*) FROM v2_thread_events
-                WHERE thread_id=? AND operation='lead_set'""", (thread,)).fetchone()[0] != 1:
-            return None
     subject = ("direct_message", stream, request)
     if tags.live_tags(conn, subject) != [("thread", thread)]:
         return None
@@ -92,16 +216,31 @@ def _proof(conn, stream, request):
 def _complete(conn, assignment, birth, previous, final, revisions):
     """A landed queue row without its USER can still change the apparent interval."""
     stream = assignment["stream_id"]
-    for row in tags.history_query(conn, f"""SELECT request_id,meta_json FROM {tags.RECEIPT_TABLE}
-            WHERE to_stream_id=? AND actor_trusted=1 AND actor_stream_id LIKE 'operator:%'
-            AND state='landed' AND submission_confirmed=1 AND reason='provider_queued'""",
-            (stream,), receipt_stream=stream):
+    start = conn.execute("""SELECT position FROM v2_thread_filing_state
+        WHERE source IN ('plus_started','desk_chat_started') AND subject_stream=? AND subject_id=?""",
+        (stream, assignment["thread_id"])).fetchone()
+    if not start:
+        return False
+    # Do not re-prove earlier settled turns or unregistered queue entries.
+    # Refuse an overfull unresolved window instead of inferring a singleton.
+    queued = tags.history_query(conn, f"""SELECT r.request_id FROM {tags.RECEIPT_TABLE} r
+        WHERE r.to_stream_id=? AND r.rowid>? AND r.actor_trusted=1 AND r.actor_stream_id LIKE 'operator:%'
+          AND r.state='landed' AND r.submission_confirmed=1 AND r.reason='provider_queued'
+          AND json_extract(r.meta_json,'$._input_proof.proof_generation')=?
+          AND json_extract(r.meta_json,'$._input_proof.proof_session_created_at')=?
+          AND (typeof(json_extract(r.meta_json,'$._input_proof.proof_watermark'))<>'integer'
+               OR json_extract(r.meta_json,'$._input_proof.proof_watermark')<?)
+          AND NOT EXISTS (SELECT 1 FROM v2_thread_native_members m WHERE m.stream=r.to_stream_id
+                            AND m.request_id=r.request_id AND m.receipt_id=r.receipt_id)
+          AND NOT EXISTS (SELECT 1 FROM {tags.RECEIPT_TABLE} old WHERE old.to_stream_id=r.to_stream_id
+                            AND old.request_id=r.request_id AND old.rowid<=?)
+        ORDER BY r.rowid DESC LIMIT 101""",
+        (stream, start[0], assignment["generation"], birth, final["event_id"] if final else 2**63 - 1, start[0]),
+        receipt_stream=stream).fetchall()
+    if len(queued) > 100:
+        return False
+    for row in queued:
         if row["request_id"] in revisions:
-            continue
-        proof = json.loads(row["meta_json"]).get("_input_proof") or {}
-        if (proof.get("proof_session_created_at"), proof.get("proof_generation")) != (birth, assignment["generation"]):
-            continue
-        if final and (proof.get("proof_watermark") or 0) >= final["event_id"]:
             continue
         _, user = _proof(conn, stream, row["request_id"])
         if not user or not previous or user["event_id"] > previous["event_id"]:
@@ -109,16 +248,22 @@ def _complete(conn, assignment, birth, previous, final, revisions):
     return True
 
 
-def window(conn, assignment, *, final=None):
+def window(conn, assignment, *, final=None, legacy=False, interval=None):
     stream = assignment["stream_id"]
-    seat = thread_chat._seat_conn(conn, stream)
-    if not seat:
-        return None
-    birth = seat["created_at"]
-    interval = boundary.input_window(conn, stream, birth, final=final)
+    if legacy:
+        birth = final["session_created_at"]
+    else:
+        seat = thread_chat._seat_conn(conn, stream)
+        if not seat:
+            return None
+        birth = seat["created_at"]
+    interval = interval or boundary.input_window(conn, stream, birth, final=final)
     if interval is None:
         return None
     inputs, previous = interval
+    if legacy and len(inputs) != 1:
+        return None
+    state = "f.reply_state='filed'" if legacy else routing.DIRECT_PENDING
     revisions = {}
     for user in inputs:
         event = json.loads(user["event_json"])
@@ -126,7 +271,7 @@ def window(conn, assignment, *, final=None):
         if event["kind"] != "USER" or not request or request in revisions:
             return None
         if not conn.execute(f"""SELECT 1 FROM v2_thread_filing_state f WHERE source='reply'
-                AND subject_stream=? AND subject_id=? AND {routing.DIRECT_PENDING}""", (stream, request)).fetchone():
+                AND subject_stream=? AND subject_id=? AND {state}""", (stream, request)).fetchone():
             return None
         rows, source = _proof(conn, stream, request)
         if source is None or source["event_id"] != user["event_id"]:
@@ -203,6 +348,34 @@ def decision(conn, row, archived):
     if has_projection(conn, stream, final["event_id"]):
         return None
     return "native", (assignment, final, selector, {k: revisions[k] for k in members})
+
+
+def legacy_singleton(conn, thread, final):
+    """Authorize a pre-link read and a silent backfill from the same singleton proof."""
+    stream = final["stream_id"]
+    if not thread_chat._plus(conn, thread) or conn.execute(
+            "SELECT 1 FROM v2_thread_native_finals WHERE event_id=?", (final["event_id"],)).fetchone():
+        return None
+    interval = boundary.input_window(conn, stream, final["session_created_at"], final=final)
+    if not interval or len(interval[0]) != 1:
+        return None
+    key = json.loads(interval[0][0]["event_json"]).get("request_id")
+    if not key:
+        return None
+    rows, source = _proof(conn, stream, key)
+    original = admission(conn, stream, rows)
+    if not source or not original or original["thread_id"] != thread:
+        return None
+    turn = window(conn, original, final=final, legacy=True, interval=interval)
+    if not turn or conn.execute("""SELECT 1 FROM v2_thread_native_declarations
+            WHERE stream=? AND birth=? AND previous=?""", turn[0]).fetchone():
+        return None
+    from thread_reconciliation import _check_projection
+    try:
+        _check_projection(conn, original, final, {key})
+    except ValueError:
+        return None
+    return original, final, "legacy-singleton", turn[1], {key}
 
 
 def has_projection(conn, stream, event):

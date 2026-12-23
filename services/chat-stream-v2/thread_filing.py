@@ -216,6 +216,9 @@ def file_interrupted(conn, chat, old):
 
 
 def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
+    from store import _send_is_alias
+    if _send_is_alias(row):
+        return
     stream, identity = row["to_stream_id"], row["request_id"]
     composite = thread_composite.route(conn, identity)
     if composite and stream == composite["stream_id"]:
@@ -270,16 +273,13 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
     if not tags.live_tags(conn, entry.subject):
         # Only the registered Chat generation can supply a native receipt.
         if not direct and row["submission_confirmed"]:
-            generation = (json.loads(row["meta_json"]).get("_input_proof") or {}).get("proof_generation")
-            from thread_chat import receipt_target
-            original = json.loads(row["meta_json"]).get("_registered_chat")
-            if original:
-                direct = original["thread_id"]
-                if not conn.execute("""SELECT 1 FROM v2_thread_chats WHERE thread_id=? AND stream_id=?
-                        AND generation=? AND spawn_key=?""", (direct, stream, generation, original["registration"])).fetchone():
+            import thread_native
+            rows = tags.receipt_rows(conn, identity, stream).fetchall()
+            if thread_native.registration(conn, stream, rows):
+                original = thread_native.admission(conn, stream, rows)
+                if not original:
                     return
-            else:
-                direct = receipt_target(conn, stream, generation, request_id=identity)
+                direct = original["thread_id"]
         targets = [("thread", direct)] if direct else tags.seat_targets(conn, stream, front_desk=front_desk, snapshot=snapshot)
         tags.add_tags(conn, entry, targets, origin="default")
     conn.execute("""INSERT INTO v2_thread_filing_state
@@ -415,12 +415,19 @@ def _reply_decision(conn, row, now, archived, ledger):
         answer = thread_direct._answer(conn, turn, latest, thread_direct.audience(conn, direct))
         return ("direct_answer", None) if answer is not None else None
     import thread_native
-    if thread_native._registered(conn, stream):
+    rows = tags.receipt_rows(conn, identity, stream).fetchall()
+    if chat := thread_native.registration(conn, stream, rows):
         decision = thread_native.decision(conn, row, archived)
         if decision:
             return decision
-        return ("no_reply", None) if now >= tags.instant(row["happened_at"]) + REPLY_WINDOW else None
-    rows = tags.receipt_rows(conn, identity, stream)
+        import answer_notices
+        expired = now >= tags.instant(row["happened_at"]) + REPLY_WINDOW
+        notice = answer_notices.due_id(("direct_message", stream, identity))
+        if not answer_notices._claimed(conn, notice):
+            source = _proven_input(conn, rows, stream, archived)
+            if expired or source and first_native_final(conn, source, archived):
+                return "native_missed", (chat["thread_id"], expired)
+        return ("no_reply", None) if expired else None
     source = _proven_input(conn, rows, stream, archived, strict=False)
     if source is not None:
         final = first_native_final(conn, source, archived)
@@ -436,11 +443,18 @@ def _reply_decision(conn, row, now, archived, ledger):
 def _file_reply(conn, row, decision, ledger=None):
     stream, identity = row["subject_stream"], row["subject_id"]
     state, entry = decision
+    if state == "native_missed":
+        from answer_notices import claim_native
+        thread, expired = entry
+        claimed = claim_native(conn, ledger, row, thread)
+        if not claimed or not expired:
+            return
+        state, entry = "no_reply", None
     if state == "native":
         import thread_native
         thread_native.commit(conn, *entry)
         if ledger:
-            from thread_status_reminders import registered_final
+            from answer_notices import registered_final
             registered_final(conn, ledger, entry[0], entry[1])
         return
     record = thread_composite.route(conn,identity)

@@ -31,14 +31,20 @@ def _filing_sequence(value):
     return sequence
 
 
-def _after_key(value):
-    try:
-        key = json.loads(value)
-    except ValueError:
-        key = None
-    if not isinstance(key, list):
-        raise argparse.ArgumentTypeError("expected the JSON next_key list from a --json timeline page")
-    return key
+def _json_list(message):
+    def parse(value):
+        try:
+            key = json.loads(value)
+        except ValueError:
+            key = None
+        if not isinstance(key, list):
+            raise argparse.ArgumentTypeError(message)
+        return key
+    return parse
+
+
+_after_key = _json_list("expected the JSON next_key list from a --json timeline page")
+_cursor = _json_list("expected the JSON next_cursor list from a --json pending-replies page")
 
 
 def register(subparsers, handler):
@@ -136,6 +142,7 @@ def register(subparsers, handler):
     repair.add_argument("--journal-id", type=int)
     pending = verb(threads, "pending-replies", "Freeze the current answerable inputs", "thread.pending-replies")
     pending.add_argument("thread_id")
+    pending.add_argument("--cursor", type=_cursor, help="JSON next_cursor from the previous page; repeat until null")
     read = verb(threads, "read", "Read a pending request and its thread history", "thread.read.v2")
     answer = verb(threads, "answer", "Publish a final answer to a saved thread request", "thread.answer.v2")
     for command in (read, answer):

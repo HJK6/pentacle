@@ -82,7 +82,7 @@ def _reviewed(conn, ledger, manifest):
     """The desk may explicitly bridge a turn or closed generation, never a transcript or audience."""
     stream, thread, generation, birth = (manifest[k] for k in ("stream", "thread", "generation", "birth"))
     prior = manifest.get("prior", [])
-    if not isinstance(manifest["members"], list) or not manifest["members"] or not isinstance(prior, list):
+    if not isinstance(manifest["members"], list) or not isinstance(prior, list):
         raise ValueError("thread_reply_manifest_invalid")
     members = manifest["members"] + prior
     if (not 1 <= len(members) <= 100
@@ -91,9 +91,8 @@ def _reviewed(conn, ledger, manifest):
     chat = conn.execute("""SELECT c.* FROM v2_thread_chats c JOIN v2_threads t USING(thread_id)
         WHERE c.stream_id=? AND c.thread_id=? AND c.generation=? AND t.stream_id=?""",
         (stream, thread, generation, ledger.composite_stream)).fetchone()
-    if (not chat or registry.canonical_thread_id(conn, thread) != thread
-            or not conn.execute("""SELECT 1 FROM v2_thread_lead_events l JOIN v2_thread_events e USING(sequence)
-                WHERE thread_id=? AND lead_stream_id=? AND lead_generation=?""", (thread, stream, generation)).fetchone()):
+    # Every member must still prove the assignment at its own first claim.
+    if not chat or registry.canonical_thread_id(conn, thread) != thread:
         raise ValueError("thread_reply_manifest_scope")
     assignment = dict(stream_id=stream, thread_id=thread, generation=generation,
                       registration=chat["spawn_key"], parent=ledger.composite_stream)
@@ -123,8 +122,11 @@ def _reviewed(conn, ledger, manifest):
     for event, revisions in groups.items():
         preserved = {r["request_id"] for r in prior if r["final"]["id"] == event}
         if preserved:
-            if preserved == revisions.keys():
-                raise ValueError("thread_reply_manifest_invalid")
+            if preserved == revisions.keys() and not conn.execute(
+                    "SELECT 1 FROM v2_thread_native_finals WHERE event_id=?", (event,)).fetchone():
+                proof = native.legacy_singleton(conn, thread, events[event])
+                if not proof or proof[3] != revisions:
+                    raise ValueError("thread_reply_manifest_invalid")
             _check_projection(conn, assignment, events[event], preserved)
         yield assignment, events[event], "reviewed:" + _digest(manifest), revisions, preserved
 
@@ -172,7 +174,9 @@ def _apply(conn, desk, assignment, target, selector, revisions, prior=()):
 
 def _pending(conn, composite, cursor, limit):
     return conn.execute(f"""SELECT f.rowid AS cursor,f.* FROM v2_thread_filing_state f
-        WHERE f.rowid>? AND source='reply' AND {routing.DIRECT_PENDING}
+        WHERE f.rowid>? AND source='reply' AND ({routing.DIRECT_PENDING} OR
+            (f.reply_state='filed' AND NOT EXISTS (SELECT 1 FROM v2_thread_native_members m
+                WHERE m.stream=f.subject_stream AND m.request_id=f.subject_id)))
         AND EXISTS(SELECT 1 FROM v2_thread_chats c JOIN v2_threads t USING(thread_id)
                    WHERE c.stream_id=f.subject_stream AND t.stream_id=?)
         AND NOT EXISTS(SELECT 1 FROM v2_thread_public_appends p WHERE p.lead_stream_id=f.subject_stream
@@ -190,6 +194,9 @@ def request(conn, ledger, args, desk):
     changed, skipped, next_cursor = [], [], None
     conn.execute("SAVEPOINT reconciliation")
     try:
+        if mode in ("hold", "restore") and cursor == 0:
+            import answer_notices
+            answer_notices.quiesce(conn, ledger, downgrade=mode == "hold")
         if mode in ("reverse", "restore"):
             if mode == "reverse":
                 key = args.get("journal_id")
@@ -219,6 +226,19 @@ def request(conn, ledger, args, desk):
             rows = _pending(conn, ledger.composite_stream, cursor, limit)
             for row in rows:
                 stream, key = row["subject_stream"], row["subject_id"]
+                receipts = tags.receipt_rows(conn, key, stream).fetchall()
+                chat = native.registration(conn, stream, receipts)
+                if not chat or chat["parent"] != ledger.composite_stream:
+                    continue
+                if row["reply_state"] == "filed":
+                    if mode == "hold":
+                        continue
+                    _, user = native._proof(conn, stream, key)
+                    final = user and native.filing.first_native_final(conn, user, tags.archived_event_table(conn))
+                    plan = final and native.legacy_singleton(conn, chat["thread_id"], final)
+                    if plan and key in plan[4] and (journal := _apply(conn, desk, *plan)):
+                        changed.append(dict(journal_id=journal, event_id=final["event_id"], members=[], preserved=[key]))
+                    continue
                 if mode == "hold":
                     if row["reply_state"] == "waiting":
                         conn.execute("UPDATE v2_thread_filing_state SET reply_state='no_reply' WHERE rowid=?", (row["cursor"],))

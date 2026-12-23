@@ -210,9 +210,9 @@ def _notify(conn, route, thread, reason, acknowledged):
     stream, dispatch = route["stream_id"], route["dispatch_id"]
     recipient, generation = successor(conn, route["route_target"], route["route_target_generation"])
     notice = RETURN_KIND + ":" + dispatch
-    lines = [f"Thread {thread['thread_id']} {thread['title']}",
+    lines = [f"Thread {thread['thread_id']}",
              f"Message {route['input_identity']} returned to you ({reason}). Lead acknowledged: "
-             + ("yes" if acknowledged else "no"), route["body"]]
+             + ("yes" if acknowledged else "no")]
     if not acknowledged and _requires_classification_conn(conn, route):
         lines.append(pending_replies_command(stream, dispatch))
     else:
@@ -269,6 +269,16 @@ async def return_due(composite):
         f"SELECT d.message_id {open_inputs()} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
     for message in messages:
         await ledger.write(lambda conn: _return_one(conn, ledger.store, stream, message))
+    from answer_notices import due_dispatches, claim_dispatch
+
+    def remind(conn):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for route in due_dispatches(conn, stream, time.time()):
+                claim_dispatch(conn, route)
+
+    if await ledger.store.read_feature(lambda conn: bool(next(due_dispatches(conn, stream, time.time()), None))):
+        await ledger.write(remind)
     from thread_work_notice import tick
     from work_lane_vacancy import tick as tick_lane_vacancies
     await tick_lane_vacancies(ledger)

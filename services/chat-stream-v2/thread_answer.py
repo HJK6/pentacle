@@ -84,7 +84,9 @@ def read(conn, ledger, args, auth):
     rows = timeline_rows(conn, ("thread", assigned), limit=limit, after_key=args.get("after_key"),
                          actor=assignment["stream_id"], work=True)
     enrich_timeline(conn, ledger, rows, assigned, "seat", auth, True, byte_budget=WS_MAX_SIZE)
-    return dict(result, state="saved", input=saved["body"], entries=rows, **record.media(conn, saved),
+    return dict(result, state="saved", input=saved["body"], entries=rows,
+                pending_replies=f"agent-orch thread-ledger thread pending-replies {assigned} --json",
+                **record.media(conn, saved),
                 next_key=timeline_key(rows[-1]) if rows else None)
 
 
@@ -118,6 +120,7 @@ def _drop(conn, ledger, args, auth):
 
 
 PENDING = "thread.pending-replies"
+PAGE = 100
 
 
 def initialize(conn):
@@ -183,10 +186,21 @@ def _delegated(conn, ledger, writer, message_id):
     return route, thread, targets
 
 
+def _cursor(value):
+    """Saved event and delegated route positions; None marks a finished source."""
+    if value is None:
+        return 0, 0
+    if (not isinstance(value, list) or len(value) != 2 or value == [None, None] or not all(
+            v is None or type(v) is int and 0 <= v <= record.SAFE_INTEGER for v in value)):
+        raise ValueError("thread_cursor_invalid")
+    return value
+
+
 def pending(conn, ledger, args, auth):
     registry.require_enabled(conn)
     writer = publish.writer(auth)
     thread = composite._identity(args)
+    saved_after, delegated_after = _cursor(args.get("cursor"))
     assignment = thread_leads.current_assignment(conn, thread, settling=True)
     if (not assignment or any(assignment[k] != v for k, v in writer.items())
             or not thread_leads.seat_active(conn, **writer)):
@@ -198,8 +212,11 @@ def pending(conn, ledger, args, auth):
         group = (kind, origin, binding["assignment_sequence"], route["stream_id"], route["actor_stream_id"], labels)
         groups.setdefault(group, {})[route["input_identity"]] = _revision(conn, route)
 
+    # Each page scans at most PAGE rows per source kind. Positions advance past
+    # rows another owner holds, so later pages neither skip nor repeat inputs.
     sources = registry.thread_source_ids(conn, thread)
-    for row in record.pending_rows(conn, sources, 0, 100, skip_stop=True):
+    rows = [] if saved_after is None else record.pending_rows(conn, sources, saved_after, PAGE, skip_stop=True)
+    for row in rows:
         origin = row["stream_id"][7:]
         key = row["input_request_id"]
         binding = thread_leads.current_assignment(conn, origin, key, settling=True)
@@ -209,16 +226,19 @@ def pending(conn, ledger, args, auth):
         if composite._admission_proven(conn, route, source):
             add("saved", origin, binding, route, tags.live_tags(conn, ("operator_message", source.stream, key)))
     stream = ledger.composite_stream
-    for row in conn.execute(f"""SELECT d.message_id {duty.open_inputs()} AND {duty.HELD}
-            AND d.thread_id=? ORDER BY r.rowid LIMIT 100""", (stream, thread)):
+    held = [] if delegated_after is None else conn.execute(f"""SELECT d.message_id,r.rowid
+        {duty.open_inputs()} AND {duty.HELD} AND d.thread_id=? AND r.rowid>?
+        ORDER BY r.rowid LIMIT ?""", (stream, thread, delegated_after, PAGE)).fetchall()
+    for row in held:
         route, origin, targets = _delegated(conn, ledger, writer, row[0])
         add("delegated", origin, assignment, route, targets)
     sets = [freeze(conn, kind, origin, dict(writer, assignment_sequence=seq), stream, revisions, labels)
             for (kind, origin, seq, stream, actor, labels), revisions in groups.items()]
     import thread_native
-    if group := thread_native.pending(conn, thread, writer):
+    if args.get("cursor") is None and (group := thread_native.pending(conn, thread, writer)):
         sets.append(group)
-    return dict(thread_id=thread, reply_sets=sets)
+    after = [rows[-1]["event_id"] if len(rows) == PAGE else None, held[-1][1] if len(held) == PAGE else None]
+    return dict(thread_id=thread, reply_sets=sets, next_cursor=None if after == [None, None] else after)
 
 
 def answer(conn, ledger, args, auth, *, delegated=False):
@@ -313,7 +333,7 @@ def answer(conn, ledger, args, auth, *, delegated=False):
             for route in routes.values():
                 record.settle_wake(conn, identity, route["event_id"], actor, generation, stay_active_reason=reason)
         if not ack:
-            from thread_status_reminders import explicit_final
+            from answer_notices import explicit_final
             explicit_final(conn, ledger, effective, actor, generation,
                            {("operator_message", stream, member) for member in members}, stored["event_id"])
     return stored if delegated else dict(result, state="answered", **publish.receipt(stored))

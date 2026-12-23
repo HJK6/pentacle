@@ -478,6 +478,8 @@ def test_registered_native_chat_uses_distinct_receipts_and_proven_current_final(
                         assert reply["changed"] == 0
                     await native_event(h, sid, "Final response", "assistant", "final-" + key)
                     await finish_turn(h)
+                    # A native final can only claim its filed, proven members.
+                    await filing.tick()
                     assert len(await notice_rows(h)) == int(not marked)
                 row, = await notice_rows(h)
                 item, = json.loads(row["metadata"])["items"]
@@ -545,7 +547,10 @@ async def test_late_filing_waits_and_claim_survives_lead_replacement(tmp_path):
         queue = OutboundNoticeQueue(h.store, h.server.comms)
         queue.thread_ledger = h.ledger
         assert not await queue.deliver_now(row["notice_id"])
-        assert (await notice_rows(h))[0]["terminal_reason"] == "thread_status_reminder_stale"
+        moved, = await notice_rows(h)
+        assert moved["notice_id"] == row["notice_id"]
+        assert moved["recipient_stream_id"] == h.source[0]
+        assert json.loads(moved["metadata"])["lead_generation"] == h.source[1]
         h.server.sessions.apply_live(h.source[0], working=True)
         await provider_event(h, "USER", "successor turn")
         await provider_event(h, "ASSIST_TEXT", "successor final")

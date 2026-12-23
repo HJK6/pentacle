@@ -37,6 +37,8 @@ def unanswered(conn, stream, actor):
           AND answered_by_event_id IS NULL
           AND (error_code IS NULL OR error_code NOT IN ('not_delivered','failed_after_delivery'))
     """)}
+    from thread_native import unfiled
+    result.update(unfiled(conn))
     # Acknowledgement is not a final. Keep the original audience predicates
     # on tagged assistant inputs and registered native Chat receipts.
     result.update(row[0] for row in conn.execute(f"""

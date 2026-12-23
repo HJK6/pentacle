@@ -562,7 +562,10 @@ def _plus_body(conn, identity, operator, row):
         WHERE m.event_id=? AND f.stream=? AND f.thread_id=? AND f.generation=? AND f.event_hash=?
         ORDER BY m.request_id""", (event_id, stream, identity, chat["generation"], thread_native.body_hash(event))).fetchall()
     if not links:
-        return None
+        plan = thread_native.legacy_singleton(conn, identity, event)
+        if not plan:
+            return None
+        links = [dict(request_id=k, source_event=v[1], source_hash=v[2]) for k, v in plan[3].items()]
     for link in links:
         key = link["request_id"]
         if _plus_input(conn, chat, key, operator) is None:
@@ -589,8 +592,9 @@ def _plus_input(conn, chat, key, operator):
         AND e.source_missing=0""", (stream, key, identity)).fetchone()
     if not message or tags.live_tags(conn, ("direct_message", stream, key)) != [("thread", identity)]:
         return None
-    rows = tags.receipt_rows(conn, key, stream)
-    claim = next(rows, None)
+    from thread_native import winning_claim
+    rows = tags.receipt_rows(conn, key, stream).fetchall()
+    claim = winning_claim(conn, rows)
     if (not claim or claim["state"] != "accepted" or claim["delivery"] != "accepted" or claim["actor_trusted"] != 1
             or claim["actor_stream_id"] != operator or not claim["receipt_id"]):
         return None

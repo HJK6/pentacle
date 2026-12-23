@@ -130,15 +130,24 @@ def _decision(conn, ledger, row):
                 except (TypeError, ValueError, OverflowError, OSError):
                     return escalate("delivery_time_unavailable", sequence)
                 if time() - delivered >= UNANSWERED_AFTER_SECONDS:
-                    return escalate("unanswered", sequence)
+                    # Old escalations used the sequence in the id. Reuse the
+                    # first exact envelope for this purpose across reassignments.
+                    from outbound_notices import ensure_notice_marker
+                    decision = escalate("unanswered", sequence)
+                    for prior in conn.execute("""SELECT notice_id,body FROM v2_outbound_notices
+                            WHERE notice_id GLOB ? ORDER BY rowid""", (HELP + token + "*",)):
+                        if prior["body"] == ensure_notice_marker(prior["notice_id"], decision[2]):
+                            return prior["notice_id"], decision[1], decision[2]
+                    return decision
         elif not previous["terminal_at"] and not previous["delivered_at"] and (
                 previous["lease_owner"] or metadata.get("thread_work_prepared") or conn.execute(
                     "SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (previous["tell_id"],)).fetchone()):
             return
+    # check_input compares these exact bytes on either side of a deploy, so a
+    # queued wake would be superseded and escalated by any edit. Teach new
+    # answer options through the read result or the docs, never this text.
     body = (f"Pending thread work. Check prior results before continuing any consequential action.\n"
             f"agent-orch thread-ledger thread read {thread} {key} --assignment-sequence {sequence} --json\n"
-            f"To cover several requests, run agent-orch thread-ledger thread pending-replies {thread} "
-            "and add --reply-set DIGEST to the answer.\n"
             "Use the returned dispatch_id to publish the final answer. For a temporary wake, "
             "include --stay-active-reason only if further work requires it.\n"
             f'agent-orch thread-ledger thread answer {thread} {key} --assignment-sequence {sequence} '
@@ -151,7 +160,23 @@ def _schedule(conn, ledger, row):
     if not decision:
         return
     identity, recipient, body = decision
-    if not recipient or _notice(conn, identity):
+    if not recipient:
+        return
+    if prior := _notice(conn, identity):
+        # A transfer can supersede the desk escalation before input. Only
+        # the typed pre-input refusal permits returning the same claim.
+        if identity.startswith(HELP) and prior["terminal_reason"] == STALE:
+            from answer_notices import _project
+            meta = json.loads(prior["metadata"])
+            reset = conn.execute("""UPDATE v2_outbound_notices SET terminal_at=NULL,terminal_reason=NULL,
+                attempts=0,next_attempt_at=0,last_error=NULL,next_action=NULL
+                WHERE notice_id=? AND lease_owner IS NULL AND delivered_at IS NULL
+                AND json_extract(metadata,'$.terminal_transport_code')=?
+                AND json_extract(metadata,'$.thread_work_prepared') IS NULL AND NOT EXISTS
+                (SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?)""", (identity, STALE, identity))
+            if reset.rowcount:
+                meta.pop("terminal_transport_code")
+                _project(conn, identity, "thread_delivery", recipient, body, meta, existing=prior)
         return
     subject = (("thread_event", "", identity.rsplit(":", 1)[1]) if identity.startswith(ASSIGNMENT)
                else ("operator_message", row["stream_id"], row["input_request_id"]))

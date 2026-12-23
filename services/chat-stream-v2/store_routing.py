@@ -992,7 +992,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     tag parser, exclusivity rule and single-line reason validator. Raises on any
     invalid member so a classify request validates atomically."""
     import thread_tags
-    from thread_status_enforcement import enabled
+    from thread_status import enabled
     fields = {"tags", "none_reason"}
     if not correction:
         fields.add("about_thread_ids")
@@ -1037,7 +1037,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
         if reason is not None:
             entry["none_reason"] = reason
         if "status_by_thread" in spec:
-            from thread_status_enforcement import LABELS, ordinary_scope
+            from thread_status import LABELS, ordinary_scope
             hints = spec["status_by_thread"]
             threads = {key for kind, key in targets if kind == "thread"}
             if (not isinstance(hints, dict) or not set(hints).issubset(threads)
@@ -1734,6 +1734,12 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
                         AND notice_id IN (SELECT 'dispatch_no_reply:' || dispatch_id
                             FROM v2_assistant_composite_publications WHERE event_id=? AND stream_id=?)""",
                      (stamp, event_id, stream_id))
+    if canonical_payload.get("response_state") == "final" or publish_kind == "result":
+        from answer_notices import due_id
+        for member in canonical_payload.get("reply_to_message_ids") or [reply_to_message_id]:
+            conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='reply_received'
+                WHERE notice_id=? AND delivered_at IS NULL AND terminal_at IS NULL AND attempts=0""",
+                (stamp, due_id(("operator_message", stream_id, member))))
     for attachment in event.get('attachments') or []:
         conn.execute("INSERT INTO v2_attachment_refs(owner_kind,owner_id,stream_id,upload_id,blob_sha) VALUES ('publication',?,?,?,?)",
             (publication_key, stream_id, attachment['upload_id'], attachment['key']))

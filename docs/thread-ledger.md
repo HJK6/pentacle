@@ -246,8 +246,11 @@ Saved requests and native Chats accept finals only. Each input keeps its
 own receipt and any classification, status, decision or promise duties.
 
 Saved and delegated sets cover exactly the listed inputs. Later arrivals
-stay open. Check for more after answering. A retry uses the same anchor,
-digest and text. If the assignment or a member changes, read again.
+stay open. If the result includes a non-null `next_cursor`, pass its JSON
+array unchanged, for example `--cursor '[41,null]'`. Continue until null,
+even if a page contains no eligible set. Each page has its own digests.
+The wake text stays compatible with old daemons. Its read result includes
+the `pending_replies` command. A retry uses the same anchor, digest and text. If the assignment or a member changes, read again.
 Existing single-message commands still work without a digest.
 
 The last command reserves the next native Chat final without posting.
@@ -259,12 +262,34 @@ An intervening input or uncertain turn leaves the work for desk review.
 A retry alias carries the original send's assignment. The daemon can only
 verify the binding from authenticated ingress onward.
 
+### Missed answers and status facts
+
+The assistant checks first responses within 60 seconds of each landing.
+At the end of a proved turn, every uncovered dispatch still needs a reply.
+An acknowledgment stops the first-response alert and leaves the final
+open. The existing return scan also checks acknowledged inputs at 300
+seconds from landing. Silent delegations return to the desk. A saved
+request still open 300 seconds after confirmed wake delivery goes to the
+desk. For registered Chats the desk reviews omitted inputs at a proved
+final and unresolved turns at filing expiry. A deferred request waits for
+its scheduled return. Do not resend an uncertain input.
+
+The queue keeps the claim for each original input and purpose across
+handoff. It rechecks authority and outstanding work before delivery.
+A status classification or saved decision does not answer a request.
+Finalizing a request does not close a promise. Use the existing Promises
+commands for due dates, handoff and closure. This change leaves the status
+setting and its activation boundary in place.
+
 ### Reconcile Chat receipts and roll back
 
 Only the bound desk can run `agent-orch thread-ledger thread reconcile-replies --json`.
 Preview is the default. Inspect the proposed events and unresolved IDs.
 Use `--mode apply` to revalidate and record proven singletons without
-sending anything. For each mode, start at zero and pass each returned
+sending anything. An already filed Plus singleton with an exact original
+assignment, claim and uninterrupted turn may gain its missing member link.
+Its old projection and receipt stay intact. The `preserved` field lists
+these links. For each mode, start at zero and pass each returned
 `next_cursor` as `--cursor` until null. Keep the applied journal IDs.
 Use `--mode reverse --journal-id N` to undo an unchanged repair.
 
@@ -278,8 +303,16 @@ any previously filed members of a shared final in `prior` in the same
 format. Their original projection stays intact. A mismatch rejects the
 manifest as a unit.
 
-Before downgrade, quiesce input and background ticks, drain in-flight
-deliveries and filing, and preserve a database snapshot. Page through
+Before changing versions, quiesce input, notice delivery and background
+ticks. Drain in-flight deliveries and filing and preserve a database
+snapshot. Reconcile leases and uncertain tells through the original
+receiver proof. A `thread_notice_uncertain` refusal blocks the version
+change until reconciliation. Never clear a claim to force delivery.
+The first hold or restore page checks each eligible subject in an
+unsent status batch and preserves delivered claims. A downgrade caps
+old batches at ten per notice and suspends reminders the old daemon
+cannot check. The first restore page enables those checks again.
+On upgrade run restore before resuming delivery. Before downgrade, page through
 `--mode hold` while quiescent and verify a second pass changes nothing.
 This journals waiting registered rows as `no_reply`, preserving attention
 while preventing old filing from guessing a final. Keep completed keys and

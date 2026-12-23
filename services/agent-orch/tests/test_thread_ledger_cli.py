@@ -95,6 +95,8 @@ def test_publish_parser_supports_repeated_tag(tail):
      {"thread_id": "key", "original_request_id": "a", "assignment_sequence": 1, "dispatch_id": "dispatch",
       "message": "Done", "state": "final", "reply_set": "rs-123"}),
     (["thread", "pending-replies", "key"], "thread.pending-replies", {"thread_id": "key"}),
+    (["thread", "pending-replies", "key", "--cursor", "[41, null]"], "thread.pending-replies",
+     {"thread_id": "key", "cursor": [41, None]}),
     (["thread", "reply", "a", "--reply-set", "rs-123", "--next-final", "--reply-subset", "a",
       "--reply-subset", "b"], "thread.reply", {"message_id": "a", "reply_set": "rs-123",
       "next_final": True, "reply_subset": ["a", "b"]}),
@@ -264,6 +266,11 @@ def test_timeline_after_key_must_be_the_printed_next_key():
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["thread-ledger", "timeline", "--lane", "wl-example",
                                        "--after-key", "2026-12-13T05:00:00Z"])
+
+
+def test_pending_cursor_must_be_the_printed_next_cursor():
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["thread-ledger", "thread", "pending-replies", "key", "--cursor", "41"])
 
 
 @pytest.mark.parametrize("action", ["finish", "park"])
