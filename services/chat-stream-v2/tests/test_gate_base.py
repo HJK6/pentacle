@@ -308,3 +308,45 @@ def test_authority_failure_does_not_fall_back_to_origin(tmp_path, history, obser
     pin = receipt["base_pin"]
     assert pin["candidate_sha"] == history.candidate and pin["target_ref"] == "refs/heads/main"
     assert pin["remote"] == gate_base.AUTHORITY and pin["target_tip"] is None and pin["merge_base"] is None
+
+
+def test_a_failed_authoritative_fetch_says_why(history, tmp_path, monkeypatch):
+    monkeypatch.setattr(gate_base, "AUTHORITY", str(tmp_path / "no-such-repository"))
+    with pytest.raises(gate_base.BaseError) as raised:
+        gate_base.fetch_pin(history.repo, history.candidate, 20.0)
+    assert "git fetch failed (exit 128): " in str(raised.value)
+    assert "does not appear to be a git repository" in str(raised.value)
+
+
+def _git_failure(monkeypatch, stderr):
+    monkeypatch.setattr(gate_base.subprocess, "run",
+                        lambda args, **kwargs: subprocess.CompletedProcess(args, 128, "", stderr))
+    with pytest.raises(ValueError) as raised:
+        gate_base._git(Path("."), gate_base.time.monotonic() + 10, "fetch")
+    return str(raised.value)
+
+
+@pytest.mark.parametrize("stderr", [
+    "fatal: unable to access 'https://invented-user:invented-secret@example.test/r.git/': 403",
+    "fatal: unable to access 'https://invented-secret@example.test/r.git/': 403",
+    "fatal: unable to access 'HTTP://invented@user:invented-secret@example.test/r.git/': 403",
+    "fatal: unable to access 'https://example.test/r.git?access_token=invented-secret&x=1': 403",
+    "fatal: unable to access 'https://example.test/r.git?x=1&sig=invented-secret': 403",
+    "fatal: unable to access 'https://invented-\x1bsecret@example.test/r.git/': 403",
+])
+def test_git_failure_text_carries_no_credentials(monkeypatch, stderr):
+    message = _git_failure(monkeypatch, stderr)
+    assert "invented" not in message
+    assert message.startswith("git fetch failed (exit 128): fatal: unable to access ")
+    assert "example.test/r.git" in message and message.endswith("403")
+
+
+def test_git_failure_text_is_one_bounded_line_cleaned_before_the_cut(monkeypatch):
+    # A cut made first would leave the start of the token with no '@' left to find it by.
+    stderr = "first\r\n\x1b[31m" + "x" * 470 + " https://invented-secret-" + "s" * 200 + "@example.test/r\x00"
+    message = _git_failure(monkeypatch, stderr)
+    assert message.startswith("git fetch failed (exit 128): first ")
+    assert "invented" not in message
+    assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in message)
+    assert len(message) <= len("git fetch failed (exit 128): ") + 500
+    assert _git_failure(monkeypatch, "") == "git fetch failed (exit 128)"

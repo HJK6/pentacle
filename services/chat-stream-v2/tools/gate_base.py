@@ -18,6 +18,7 @@ AUTHORITY = "https://github.com/HJK6/pentacle.git"
 TARGET_REF = "refs/heads/main"
 PIN_PREFIX = "refs/pentacle/gate-targets/"
 BASE_TIMEOUT_S = 20.0
+STDERR_LIMIT = 500
 WINDOW_ENV = "PENTACLE_GATE_WINDOW"
 SHA = re.compile(r"[0-9a-f]{40}")
 PIN_REF = re.compile(PIN_PREFIX + r"[0-9a-f]{32}")
@@ -39,6 +40,14 @@ def _provenance(candidate: str | None) -> BasePin:
     }
 
 
+def _clean_stderr(text: str) -> str:
+    """Make git's own words safe to record: no userinfo, query values or control characters."""
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", lambda run: " " if set(run[0]) & set("\t\r\n") else "", text)
+    text = re.sub(r"(?i)(https?://)\S*@", r"\1", text)
+    text = re.sub(r"([?&][^=&\s]*=)[^&\s]+", r"\1<removed>", text)
+    return " ".join(text.split())[:STDERR_LIMIT]
+
+
 def _git(repo: Path, deadline: float, *args: str) -> str:
     timeout = deadline - time.monotonic()
     if timeout <= 0:
@@ -49,7 +58,8 @@ def _git(repo: Path, deadline: float, *args: str) -> str:
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
     )
     if result.returncode:
-        raise ValueError(f"git {args[0]} failed (exit {result.returncode})")
+        detail = _clean_stderr(result.stderr)
+        raise ValueError(f"git {args[0]} failed (exit {result.returncode})" + (f": {detail}" if detail else ""))
     return result.stdout.strip()
 
 
