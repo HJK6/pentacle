@@ -14,8 +14,8 @@ import pytest
 
 import cursor_admission
 import launch
-from cursor_admission import REFUSALS, cursor_refusal
-from cursor_stream_norm import TURN_REFUSED, normalize_cursor_stream_records
+import cursor_stream_norm
+from cursor_stream_norm import normalize_cursor_stream_records
 from sessions import VerbError
 from spawnctl import SpawnCtl
 from test_cursor_provider import FIXTURES, SID, install_stub, stub_calls, stub_state
@@ -81,8 +81,8 @@ SENTENCES = {
 
 
 def test_refusal_table_is_the_spec_table():
-    assert REFUSALS == SENTENCES
-    assert cursor_refusal('spawn_model_unsupported') == 'spawn_model_unsupported'
+    assert cursor_admission.REFUSALS == SENTENCES
+    assert cursor_admission.cursor_refusal('spawn_model_unsupported') == 'spawn_model_unsupported'
 
 
 @pytest.mark.parametrize('state,code', [
@@ -308,9 +308,9 @@ def test_plan_notice_and_one_refusal_notice():
         {'type': 'result', 'subtype': 'error', 'is_error': True},
         {'type': 'pentacle_repl', 'event': 'turn_failed', 'stderr_class': 'other'},
     ])
-    assert [e['text'] for e in events] == [FREE, TURN_REFUSED, UNKNOWN, 'Cursor turn failed']
+    refused = 'Cursor refused this turn. The plan does not cover it or its allowance is used up.'
+    assert [e['text'] for e in events] == [FREE, refused, UNKNOWN, 'Cursor turn failed']
     assert all('provider detail' not in json.dumps(e) for e in events)
-    assert TURN_REFUSED == 'Cursor refused this turn. The plan does not cover it or its allowance is used up.'
 
 
 def test_native_usage_takes_the_four_fields_as_reported():
