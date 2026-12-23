@@ -110,6 +110,12 @@ test('a time inside emphasis, code or a link sees the text before it, across inl
   assert.equal(proseOf('ok **18:30 UTC**', 'Asia/Kolkata'), 'ok 12:00 AM GMT+5:30');
 });
 
+test('chat renders prose colons following UTC times, including bold and ranges', () => {
+  assert.equal(proseOf('about 2026-12-23T07:05Z: the list'), 'about Dec 23, 1:05 AM CST: the list');
+  assert.equal(proseOf('about **2026-12-23T07:05Z: the list**'), 'about Dec 23, 1:05 AM CST: the list');
+  assert.equal(proseOf('window 07:05Z–08:05Z: the list'), 'window 1:05 AM CST–2:05 AM CST: the list');
+});
+
 test('chat prose converts an undated range whose last end is marked, with the zone shown, in the device zone', () => {
   // The operator's own forms: en dash, hyphen and `to`, with Z or UTC, and a single time.
   const cases: Array<[string, string, string]> = [
