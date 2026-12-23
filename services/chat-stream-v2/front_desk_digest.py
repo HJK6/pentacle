@@ -643,18 +643,21 @@ class FrontDeskDigest:
         # A previously fenced draft can become unattempted again after a
         # definite no-input outcome. Merge those drafts before any delivery.
         nid = reservations[0][0]['notice_id'] if reservations else 'd2:' + secrets.token_hex(32)
-        body = self._block(rows, nid)
+        from thread_status_reminders import desk_references
+
+        references = desk_references(conn, self.thread_ledger, binding) if lane is None else ""
+        body = self._block(rows, nid) + references
         tail = []
         if (self.mode == 'on' and not due and len(rows) > 1
                 and len(self._context_block(body).encode()) > CONTEXT_BYTES):
             def prefix_bytes(count):
-                return len(self._context_block(self._block(rows[:count], nid)).encode())
+                return len(self._context_block(self._block(rows[:count], nid) + references).encode())
 
             # Leave a too-large oldest member in deadline custody. It still
             # joins the tail if the timer wins before any attachment.
             count = max(1, bisect_right(range(1, len(rows)), CONTEXT_BYTES, key=prefix_bytes))
             rows, tail = rows[:count], rows[count:]
-            body = self._block(rows, nid)
+            body = self._block(rows, nid) + references
         target, generation = binding
         ids = [row['notice_id'] for row in rows]
         metadata = {'root_generation': generation, 'front_desk_digest': True,

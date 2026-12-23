@@ -48,6 +48,7 @@ from store import (
 from outbound_notices import (
     NOTICE_KIND_STATUS_CARD,
     NOTICE_KIND_STATUS_CARD_COMBINED,
+    NoticeDecision,
     OutboundNoticeQueue,
 )
 from message_envelopes import build_notice_body
@@ -1706,12 +1707,57 @@ class NudgeJob:
         if self.outbound is not None:
             self.outbound.register_kind(
                 NOTICE_KIND_STATUS_CARD,
+                guard=self._status_notice_guard,
                 on_delivered=self._status_notice_delivered,
             )
             self.outbound.register_kind(
                 NOTICE_KIND_STATUS_CARD_COMBINED,
+                guard=self._status_notice_guard,
                 on_delivered=self._status_notice_delivered,
             )
+            self.outbound.register_kind("title_nudge", guard=self._title_notice_guard)
+
+    async def _card_exempt(self, row: dict[str, Any]) -> bool:
+        ledger = getattr(self.outbound, "thread_ledger", None)
+        if ledger is None or not ledger.available:
+            return False
+        from thread_status_enforcement import card_exempt
+
+        return await self.store.read_feature(lambda conn: card_exempt(
+            conn, ledger, row["stream_id"], row.get("session_generation")))
+
+    async def _status_notice_guard(self, notice: dict[str, Any]) -> NoticeDecision | None:
+        # A possibly pasted legacy card still uses its original receipt path.
+        if (notice["attempts"] > 1 or await self.store.get_tell_delivery(notice["tell_id"])):
+            return None
+        row = self.sessions.get(notice["recipient_stream_id"])
+        if row is None or not await self._card_exempt(row):
+            return None
+        if (notice["kind"] == NOTICE_KIND_STATUS_CARD_COMBINED and self._eligible(row)
+                and self._known_capture(row) and row.get("working") is False
+                and self._needs_title(row) and self._has_activity_floor(row, now=time.time())
+                and await self._passes_user_turn_grace(row)):
+            # A stable child notice preserves the title that had already passed
+            # the ordinary cooldown. It cannot be interpreted as a status card.
+            title_id = notice["notice_id"] + ":title"
+            await self.outbound.enqueue(kind="title_nudge", dedupe_key=title_id,
+                tell_id=title_id, recipient_stream_id=row["stream_id"], body=NUDGE_TITLE_TEXT,
+                metadata={"recipient_generation": row["session_generation"]})
+        return NoticeDecision.terminal("thread_status_card_exempt", "use thread status coverage")
+
+    async def _title_notice_guard(self, notice: dict[str, Any]) -> NoticeDecision | None:
+        if notice["attempts"] > 1 or await self.store.get_tell_delivery(notice["tell_id"]):
+            return None
+        row = self.sessions.get(notice["recipient_stream_id"])
+        metadata = json.loads(notice["metadata"]) if isinstance(notice["metadata"], str) else notice["metadata"]
+        if (not row or row.get("session_generation") != metadata["recipient_generation"]
+                or not self._eligible(row) or not self._needs_title(row)):
+            return NoticeDecision.terminal("title_nudge_stale", "title is no longer due")
+        if not self._known_capture(row) or row.get("working") is not False:
+            return NoticeDecision.defer("title_nudge_waiting", "wait for the ordinary title reminder conditions")
+        if not self._has_activity_floor(row, now=time.time()) or not await self._passes_user_turn_grace(row):
+            return NoticeDecision.terminal("title_nudge_stale", "title is no longer due")
+        return None
 
     async def _status_notice_delivered(self, row: dict[str, Any]) -> None:
         if self.broadcast is None:
@@ -2389,7 +2435,8 @@ class NudgeJob:
                 if not self._within_cooldown(row, NUDGE_KIND_TITLE, states.get((sid, NUDGE_KIND_TITLE)), now=now):
                     due.append(NUDGE_KIND_TITLE)
             card_state = states.get((sid, NUDGE_KIND_CARD))
-            if self._needs_card(row, now=now) and self._status_engaged(row, card_state, now=now):
+            if (self._needs_card(row, now=now) and self._status_engaged(row, card_state, now=now)
+                    and not await self._card_exempt(row)):
                 if not self._within_cooldown(row, NUDGE_KIND_CARD, card_state, now=now):
                     # A status update, reminder, or quiet stretch restarts the two-turn grace.
                     # The session-lifetime check above still governs title nudges.
@@ -2412,7 +2459,14 @@ class NudgeJob:
         remaining = max(0, self.config.max_per_pass - result.attempted)
         result.candidates += len(candidates)
         result._capped = result._capped or len(candidates) > remaining
-        for sid, kinds, row in candidates[:remaining]:
+        for sid, kinds, row in candidates:
+            if remaining <= 0:
+                break
+            if NUDGE_KIND_CARD in kinds and await self._card_exempt(row):
+                kinds = tuple(kind for kind in kinds if kind != NUDGE_KIND_CARD)
+                if not kinds:
+                    continue
+            remaining -= 1
             result.attempted += 1
             combined = len(kinds) == 2
             text = (

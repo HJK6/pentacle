@@ -858,7 +858,7 @@ def _home_thread_tags(conn, stream, members):
 
 def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, unavailable=False, replay=False,
                                     stream=None, correction=False) -> dict[str, dict]:
-    """Normalize each input's exact tags and optional none reason, reusing the
+    """Normalize each input's exact tags, optional status hints and none reason, reusing the
     tag parser, exclusivity rule and single-line reason validator. Raises on any
     invalid member so a classify request validates atomically."""
     import thread_tags
@@ -911,7 +911,8 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
                 import thread_home
                 import thread_direct
                 for thread in hints:
-                    if thread_home.protected(conn, thread) or thread_direct.audience(conn, thread) is not None:
+                    if (not conn.execute("SELECT 1 FROM v2_threads WHERE thread_id=? AND stream_id=?", (thread, stream)).fetchone()
+                            or thread_home.protected(conn, thread) or thread_direct.audience(conn, thread) is not None):
                         raise ValueError("assistant_classify_tags_invalid")
             entry["status_by_thread"] = hints
         classification[input_id] = entry

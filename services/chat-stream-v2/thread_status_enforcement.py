@@ -83,47 +83,57 @@ def ordinary_scope(conn, ledger, identity):
 def _eligible(conn, ledger, thread_id, actor, row, start):
     from thread_status import _input_position, _resolve_row
 
-    source = _resolve_row(conn, ledger, actor, row)
-    if source is None:
-        return None
     if row["subject_kind"] in INPUT_KINDS:
         if row["author"] != "operator":
             return None
         try:
             position = _input_position(conn, row)
             if position is not None and position[0] == "receipts":
+                from store import _send_is_alias
+
                 receipts = tags.receipt_rows(conn, row["subject_id"], row["subject_stream"]).fetchall()
                 landed = next((receipt for receipt in receipts if receipt["receipt_rowid"] == position[1]), None)
-                if not landed or not tags.direct_receipt(landed) or not landed["receipt_id"]:
+                if not landed or not tags.direct_receipt(landed) or not landed["receipt_id"] or _send_is_alias(landed):
                     return None
                 claims = [receipt["receipt_rowid"] for receipt in receipts
-                          if receipt["receipt_id"] == landed["receipt_id"]
-                          and receipt["actor_trusted"] == 1 and receipt["actor_stream_id"] == landed["actor_stream_id"]]
+                          if receipt["actor_trusted"] == 1 and receipt["actor_stream_id"] == landed["actor_stream_id"]]
                 position = ("receipts", min(claims)) if claims else None
+            elif position is not None and position[0] != "routes":
+                # A tell's earliest durable reservation, rather than its later
+                # landed timestamp, fixes which side of activation it belongs to.
+                from thread_peer_ingress import retained_tell
+                receipt = retained_tell(conn, row["pointer"]["tell_id"], row["pointer"].get("receipt_source"))
+                if (receipt is None or receipt["filing_rowid"] != position[1]
+                        or receipt["created_at"] <= tags.instant(start["saved_at"]).timestamp()):
+                    return None
             if position is not None and position[1] > start["frontier"][position[0]]:
+                return _resolve_row(conn, ledger, actor, row)
+        except SOURCE_ERRORS:
+            return None
+        return None
+    if tags.instant(row["happened_at"]) <= tags.instant(start["saved_at"]):
+        return None
+    source = _resolve_row(conn, ledger, actor, row)
+    if source is None:
+        return None
+    if row["subject_kind"] == "answer":
+        from thread_milestones import _question_page, _review
+        question = _question_page(ledger, [row]).get(row["subject_id"])
+        try:
+            result = _review(conn, ledger, row, question, thread_id)
+            if result and result["kind"] == "design_result" and result["outcome"] == "approved":
                 return source
         except SOURCE_ERRORS:
-            pass
-    elif tags.instant(source["happened_at"]) > tags.instant(start["saved_at"]):
-        if row["subject_kind"] == "answer":
-            from thread_milestones import _question_page, _review
-            question = _question_page(ledger, [row]).get(row["subject_id"])
-            try:
-                result = _review(conn, ledger, row, question, thread_id)
-                if result and result["kind"] == "design_result" and result["outcome"] == "approved":
-                    return source
-            except SOURCE_ERRORS:
-                pass
-        elif row["subject_kind"] == "report":
-            from thread_source_events import report_source, report_entry
-            report = report_source(conn, row["subject_id"])
-            entry = report_entry(report)
-            if (report and entry and entry.kind == "report" and entry.detail == "done"
-                    and report["provenance_version"] == "v1" and report["session_generation"]
-                    and report["session_generation"] == report["provenance_generation"]
-                    and entry.subject == tuple(row[field] for field in
-                                               ("subject_kind", "subject_stream", "subject_id"))):
-                return source
+            return None
+    elif row["subject_kind"] == "report":
+        from thread_source_events import report_source, report_entry
+        report = report_source(conn, row["subject_id"])
+        entry = report_entry(report)
+        if (report and entry and entry.kind == "report" and entry.detail == "done"
+                and report["provenance_version"] == "v1" and report["session_generation"]
+                and report["session_generation"] == report["provenance_generation"]
+                and entry.subject == tuple(row[field] for field in ("subject_kind", "subject_stream", "subject_id"))):
+            return source
     return None
 
 
@@ -195,7 +205,7 @@ def record_lead(conn, ledger, identity, actor, generation, marks, accepted, hist
         _mark(conn, identity, subject, label, "lead", actor, generation)
 
 
-def pending(conn, ledger, identity, actor, history):
+def pending(conn, ledger, identity, actor, history, *, subjects=None, unclaimed=False, available=None):
     from thread_status import SOURCE_FIELDS, _rows
 
     if not ordinary_scope(conn, ledger, identity):
@@ -204,18 +214,63 @@ def pending(conn, ledger, identity, actor, history):
     if start is None:
         return []
     facts = _fact_labels(history)
-    marks = {tuple(row[field] for field in SOURCE_FIELDS): row["classification"]
+    marks = {tuple(row[field] for field in SOURCE_FIELDS): row
              for row in conn.execute(f"SELECT * FROM {TABLE} WHERE thread_id=?", (identity,))}
     result = []
-    for row in _rows(conn, identity, actor, kinds=COVERAGE_KINDS):
+    for row in _rows(conn, identity, actor, kinds=COVERAGE_KINDS, subjects=list(subjects) if subjects is not None else None):
         subject = tuple(row[field] for field in SOURCE_FIELDS)
-        label = marks.get(subject)
+        if subjects is not None and subject not in subjects:
+            continue
+        mark = marks.get(subject)
+        if unclaimed and mark is not None and mark["reminder_claim"]:
+            continue
+        label = mark["classification"] if mark is not None else None
         if label == "query" or label in facts.get(subject, ()):
             continue
         source = _eligible(conn, ledger, identity, actor, row, start)
-        if source is not None:
+        if source is not None and (available is None or available(row)):
             result.append({"source": source, "classification": label,
                            "missing_action": f"save_{label}" if label else "classify"})
             if len(result) == 10:
                 break
     return result
+
+
+def card_exempt(conn, ledger, stream, generation):
+    from thread_status import authorize_write
+    from thread_ledger import _actor_role
+
+    if not enabled(conn) or not generation:
+        return False
+    identity = thread_leads.lead_thread_of(conn, stream)
+    if identity is None:
+        return False
+    try:
+        role, actor, current_generation = _actor_role(conn, ledger.composite, ledger.server,
+            {"token_verified": True, "stream_id": stream, "session_generation": generation})
+        authorize_write(conn, ledger, identity, role, actor, current_generation)
+        return True
+    except SOURCE_ERRORS:
+        return False
+
+
+CARD_EXEMPT = "thread_status_card_exempt"
+
+
+def legacy_generation(conn, ledger, stream):
+    from store_assistant_binding import _seat_conn
+
+    if not ledger or not ledger.available or not enabled(conn):
+        return None
+    seat = _seat_conn(conn, stream)
+    return seat.get("session_generation") if seat and seat["status"] == "open" else None
+
+
+def check_legacy_card(ledger, owner, conn, tell_id, delivery):
+    from sessions import VerbError
+
+    row = conn.execute("SELECT lease_owner,delivered_at,terminal_at FROM v2_outbound_notices WHERE tell_id=?",
+                       (tell_id,)).fetchone()
+    if (row is None or row["lease_owner"] != owner or row["delivered_at"] or row["terminal_at"]
+            or card_exempt(conn, ledger, delivery["to_stream_id"], delivery["notification_answer_generation"])):
+        raise VerbError(CARD_EXEMPT, CARD_EXEMPT, phase="not_started")

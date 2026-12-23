@@ -1085,6 +1085,56 @@ native Chat input occurrences are filed after the landed receipt and can
 be referenced before a final reply, once the source is visible. The exact
 read preserves the existing full-text audience checks.
 
+### Message coverage and reminders
+
+The operator setting `thread.status.enforcement.enabled` defaults to `off`.
+When enabled, coverage begins at the original input admission boundary, so
+filing an older message later creates no obligation. Coverage applies to
+open ordinary singleton threads with verified public sources. It includes
+operator inputs, verified approved Designs and linked completed reports.
+
+Each source has one effective classification for its thread. A sourced
+`decision`, `objective` or `check` save records coverage automatically. For
+an unchanged question, acknowledgment or correction use a mark in the same
+update command:
+
+```json
+[{"kind":"mark","classification":"query","source":{"subject_kind":"direct_message","subject_stream":"host:seat","subject_id":"request-id"}}]
+```
+
+A mark may be `query`, `decision` or `objective`. A decision or objective
+mark still needs its corresponding sourced fact. A lead can correct Bart's
+classification without removing a saved fact. A mark-only batch has no
+initial-objective requirement and returns a null-sequence receipt. It
+changes no visible status history or freshness. Progress alone provides no
+classification. Existing fact saves retain their objective requirement.
+
+The first status read for the exact lead or desk includes `pending`, up to
+ten newest visible source references with `classification` (null when
+missing) and `missing_action` (`classify`, `save_decision` or
+`save_objective`). Resolved references disappear. Operator reads and later
+history pages omit this field.
+
+A verified finished provider turn or newly committed assigned or delegated
+final checks the already available sources. The daemon uses exact input,
+transcript and generation evidence and declines ambiguous, interrupted or
+late arrivals. One combined internal reminder can claim each source once.
+The delivery fence rechecks source access, current lead, activity and missing
+work. A retry recovers existing delivery evidence. Uncertain sends are never
+repeated. A source remains readable when its reminder is suppressed. For
+threads without a live lead, Bart receives authorized references in an
+otherwise-due existing desk digest. The old session status-card reminder is
+exempt for eligible leads, including before their first fact save. Ordinary
+title, context and compaction behavior continues.
+
+The operator can disable enforcement with
+`agent-orch thread-ledger setting set thread.status.enforcement.enabled off`.
+Unsent coverage reminders are suppressed and the ordinary card policy resumes.
+Before rolling back to a daemon that predates the optional classification
+field, stop emitting that field and drain passes using it. A later enable
+establishes a new admission boundary. Previously claimed sources keep their
+claim.
+
 ## Read the ledger
 
 ```sh

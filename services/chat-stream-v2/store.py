@@ -974,7 +974,7 @@ def _legacy_send_has_unique_owner(conn, row, birth, *, through_rowid=None):
 
 
 def _send_user_stamp_row(conn, target, digest, event):
-    from receipt_proof import epoch
+    from receipt_proof import bound_input_proof, epoch
 
     live = _history_lifecycle_conn(conn, target, None)
     event_at = epoch(event.get("timestamp"))
@@ -997,7 +997,14 @@ def _send_user_stamp_row(conn, target, digest, event):
             historical.append(row)
         elif (anchor.get("proof_event_id") is None and
                 (event_at is None or event_at >= (epoch(physical[0]["created_at"]) or 0))):
-            candidates.append(row)
+            # A later landed receipt can carry the original pre-input metadata
+            # after ingest has already bound an earlier row of this attempt.
+            # That confirmed occurrence still owns its USER. It must not make
+            # a second identical, newly admitted input ambiguous.
+            consumed = any(record["submission_confirmed"] and (proof := bound_input_proof(record, *live))
+                           and _bound_send_user_is_valid(conn, record, proof) for record in physical)
+            if not consumed:
+                candidates.append(row)
     if len(candidates) == 1:
         return candidates[0]
     if not candidates and len(historical) == 1:
