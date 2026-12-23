@@ -148,7 +148,8 @@ helper (`npx playwright install ffmpeg`). System `ffmpeg` / `ffprobe` must be
 installed. `PENTACLE_CHROME`, `PENTACLE_FFMPEG`, `PENTACLE_FFPROBE` and
 `PENTACLE_PYTHON` can name the provisioned executables.
 
-Capture uses `PENTACLE_CHROME` when set. Otherwise it uses one pinned build,
+Capture uses `PENTACLE_CHROME` when set; a browser named that way is not checked
+against the pin. Otherwise it uses one pinned build,
 Chrome for Testing 153.0.8010.12, from Playwright's browser cache. Install it
 with `npx playwright@1.63.0 install chromium` (the repository's own Playwright
 installs a different build). The version and SHA-256 are in
@@ -177,8 +178,9 @@ capture key and viewport match. Reselecting an older revision checks its changed
 screens first. A mismatch or failed check preserves current. Failed flows preserve current. Incomplete drops remain indexed
 drafts and never select current. A complete drop with any `incomplete` view, from
 a failed preparation or capture, is refused with that view's ID and reason, and
-current is unchanged. A browser that goes away stops the recording at the first
-failure. An identical input with verified retained
+current is unchanged. A failed capture leaves any earlier picture file as it was
+and is not reused from. A browser that cannot start, or goes away, stops the
+recording at the first view. An identical input with verified retained
 output is reused. Tool/dependency/output changes produce a new revision.
 
 Preparation runs for every view on every publish; it needs no browser. Only a
