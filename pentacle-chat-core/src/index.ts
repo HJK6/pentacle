@@ -60,5 +60,6 @@ export type { SpawnCatalog, SpawnRequest } from './services/spawnIntent.cjs';
 export * from './services/threadTimeline';
 export * from './services/threadRecord';
 export * from './services/threadLaneGroups';
+export * from './services/threadMarks';
 export * from './services/threadStatusFacts';
 export * from './services/threadSummary';
