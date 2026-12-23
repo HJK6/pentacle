@@ -531,6 +531,41 @@ test('the bar shows for a set opened from the card, from a tile, and from an add
   assert.equal(address.ui.$('.design-project-crumb').textContent, 'In review');
 });
 
+test('a saved review cannot approve while its current catalog read is outstanding', async t => {
+  const w = workspace(t, [reviewNotice('q-test', ['s1', 's2'])]);
+  w.respond();
+  await w.ui.open();
+  let release;
+  w.ui.raw(new Promise(resolve => { release = resolve; }));
+  const pinned = { ...big, revision_id: SHA('c'), view_id: 's2', view_ids: ['s1', 's2'] };
+  const opening = w.ui.view.open(pinned);
+  await flush(12);
+  const approve = w.bar('.design-answer-approve');
+  assert.ok(approve, 'the saved review is already shown');
+  const disabled = approve.disabled;
+  approve.click();
+  approve.dispatchEvent(new w.window.MouseEvent('click', { bubbles: true }));
+  await flush();
+  const earlyCalls = w.calls.length;
+  release(Response.json(catalog({ big: board({ changed_at: '2026-12-17T10:00:00Z' }) }, 2)));
+  await opening;
+  assert.equal(earlyCalls, 0, 'no approval while the newer listing is still outstanding');
+  assert.equal(disabled, true);
+  assert.equal(w.bar('.design-answer-approve').hidden, true);
+  assert.equal(w.bar('.design-answer-open').hidden, false);
+});
+
+test('an old review tile offers Show when the known current catalog returns 304', async t => {
+  const w = workspace(t, [reviewNotice('q-test', ['s1', 's2'])]);
+  w.ui.respond(catalog({ big: board() }, 2), '2');
+  await w.ui.open();
+  w.ui.raw(new Response(null, { status: 304 }));
+  w.ui.$('.design-review-tile').click();
+  await flush(12);
+  assert.equal(w.ui.handled.at(-1).revision_id, SHA('c'));
+  assert.equal(w.ui.$('.design-update').hidden, false);
+});
+
 test('no bar for two matching reviews, a set off by one id or in order, no open review, Whole board, a section or a board', async t => {
   const absent = async (notifications, target, width = 1440) => {
     const w = workspace(t, notifications, { width });
@@ -765,6 +800,8 @@ test('a card step never rebinds another review\'s set: card A, Back, tile B on t
   await flush(12);
   assert.deepEqual(w.ui.shown(), ['s1', 's2']);
   w.ui.$('.design-board-bar [aria-label="Back"]').click();
+  assert.equal(w.ui.handled.at(-1).revision_id, SHA('c'));
+  w.ui.$('.design-board-bar [aria-label="Back"]').click();
   w.ui.$('.design-review-tile[data-question="b"]').click();
   await flush(12);
   assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'b');
@@ -798,6 +835,7 @@ test('a Design opened from the card closes with its question after Whole board, 
   home.card('.nq-shot').click();
   await flush(12);
   home.ui.$('.design-board-bar [aria-label="Back"]').click();
+  home.ui.$('.design-board-bar [aria-label="Back"]').click();
   home.card('.nq-approve').click();
   await flush();
   assert.equal(home.closed.length, 0);
@@ -810,6 +848,7 @@ test('identical screens: tile B stays B\'s when card A steps, and B leaving neve
   w.respond();
   w.card('.nq-shot').click();
   await flush(12);
+  w.ui.$('.design-board-bar [aria-label="Back"]').click();
   w.ui.$('.design-board-bar [aria-label="Back"]').click();
   w.ui.$('.design-review-tile[data-question="b"]').click();
   await flush(12);
@@ -1021,7 +1060,10 @@ for (const origin of ORIGINS) {
         }
         assert.equal(w.bar('.design-answer-bar')?.dataset.questionId, 'a', label + ': opened');
         if (exit === 'whole') w.ui.$('.design-whole').click();
-        if (['home', 'other tile', 'other board'].includes(exit)) w.ui.$('.design-board-bar [aria-label="Back"]').click();
+        if (['home', 'other tile', 'other board'].includes(exit)) {
+          w.ui.$('.design-board-bar [aria-label="Back"]').click();
+          if (origin === 'card') w.ui.$('.design-board-bar [aria-label="Back"]').click();
+        }
         if (exit === 'other tile') w.ui.$('.design-review-tile[data-question="b"]').click();
         await flush(12);
         if (exit === 'other board') w.ui.$('.design-tile[aria-label="Board other"]').click();

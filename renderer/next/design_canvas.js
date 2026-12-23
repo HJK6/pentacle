@@ -550,7 +550,7 @@ function mountDesignCanvas(root, options) {
   fillOutline(); paintControls(); resize();
   if (current) void loadFrame();
   return {
-    handleKey, resize, selectScreen,
+    handleKey, resize, selectScreen, overviewBoard,
     snapshot: () => ({ camera: { ...camera }, current, overview }),
     focus: () => viewport.focus({ preventScroll: true }),
     destroy() { lifecycle.abort(); stopAnimation(); dropFrame(); root.replaceChildren(); },

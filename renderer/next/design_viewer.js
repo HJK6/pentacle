@@ -475,6 +475,7 @@ function createDesignViewer(root, options = {}) {
       else scope = { kind: 'sections' };
     }
     active = { project, design, shown, scope };
+    update.hidden = !pendingUpdate();
     if (want.owner) owner = { id: want.owner.id, origin: want.owner.origin, project_id: project.id, design_id: design.id, ids: want.owner.ids ? [...want.owner.ids] : null };
     else if (owner && (owner.project_id !== project.id || owner.design_id !== design.id ||
       (scope.kind === 'set' && owner.ids?.join(',') !== scope.ids.join(',')))) owner = null;
@@ -544,6 +545,13 @@ function createDesignViewer(root, options = {}) {
 
   // Back and Escape from the overview: a section returns to its list, anything else to Home.
   function back() {
+    const snapshot = canvas?.snapshot();
+    if (pinnedTarget && snapshot?.current && !snapshot.overview && active.scope.kind !== 'section') {
+      canvas.overviewBoard();
+      // A single-screen canvas keeps its current frame in the overview.
+      if (canvas.snapshot().current) navigate();
+      return;
+    }
     if (active?.scope.kind === 'section') showSections();
     else goHome();
   }
@@ -595,6 +603,7 @@ function createDesignViewer(root, options = {}) {
       answerBar = reviews.mountBar(answer, id, {
         origin,
         changedAt: () => answerSet && listedChange(answerSet),
+        approvalReady: () => !pinnedTarget || !!catalog,
         openQuestion: () => reviews.openQuestion(id),
         // After the receipt: a set opened from the Questions card closes with its question; any other returns Home.
         done: () => { if (answerSet && active === answerSet && origin !== 'card') goHome(); },
@@ -687,7 +696,11 @@ function createDesignViewer(root, options = {}) {
       const response = await fetch('/api/designs', {
         headers: etag ? { 'If-None-Match': etag } : {}, signal: pending.signal,
       });
-      if (pending.signal.aborted || response.status === 304) return;
+      if (pending.signal.aborted) return;
+      if (response.status === 304) {
+        if (active) { update.hidden = !pendingUpdate(); paintAnswer(); }
+        return;
+      }
       if (!response.ok) throw new Error('Design catalog unavailable');
       const next = await response.json();
       if (pending.signal.aborted) return;
@@ -777,7 +790,7 @@ function createDesignViewer(root, options = {}) {
     const scope = active?.scope;
     if (scope?.kind === 'set' && scope.phone !== phone()) {
       const snapshot = canvas?.snapshot();
-      const screen = snapshot?.current ? boardScreens(active.design).find(node => node.view === snapshot.current) : null;
+      const screen = snapshot?.current && !(pinnedTarget && snapshot.overview) ? boardScreens(active.design).find(node => node.view === snapshot.current) : null;
       openDesign(active.project, active.design, screen, null, false, { set: { ids: scope.ids } });
       return;
     }
@@ -808,6 +821,11 @@ function createDesignViewer(root, options = {}) {
       return true;
     }
     if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return false;
+    const snapshot = canvas?.snapshot();
+    if (event.key === 'Escape' && pinnedTarget && snapshot?.current && !snapshot.overview && active.scope.kind === 'set' && active.shown.nodes.length === 1) {
+      back();
+      return true;
+    }
     // The list of sections, and a set of one screen, go Home on Escape.
     if (event.key === 'Escape' && (active?.scope.kind === 'sections' || active?.scope.kind === 'set' && active.shown.nodes.length === 1)) {
       goHome();

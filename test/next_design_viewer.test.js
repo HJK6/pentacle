@@ -112,11 +112,28 @@ test('a pinned set keeps its revision through stepping and only an explicit Show
   assert.deepEqual(ui.handled.at(-1), { ...target, view_id: 'first', view_ids: pinned.view_ids });
 });
 
+test('Back from a pinned screen returns to the same saved board or set', async t => {
+  for (const view_ids of [undefined, ['first', 'second'], ['second']]) {
+    const ui = setup(t);
+    const pinned = { ...target, revision_id: oldRevision, ...(view_ids ? { view_ids } : {}) };
+    ui.revision(oldRevision, () => Response.json(retainedRevision()));
+    ui.response(sample(2), 2);
+    await ui.viewer.open(pinned);
+    ui.root.querySelector('.design-board-bar [aria-label="Back"]').click();
+    const { view_id, ...overview } = pinned;
+    assert.deepEqual(ui.handled.at(-1), overview);
+    assert.equal(ui.root.querySelector('.design-home').hidden, true);
+    assert.equal(ui.root.querySelector('.design-board').hidden, false);
+  }
+});
+
 test('a late saved revision response cannot repaint a different open address', async t => {
   const ui = setup(t);
   let complete;
   ui.revision(oldRevision, () => new Promise(resolve => { complete = resolve; }));
   const old = ui.viewer.open({ ...target, revision_id: oldRevision });
+  assert.ok(ui.requests.some(r => r.url === '/api/designs/delivery/' + oldRevision), 'the retained request started');
+  assert.equal(typeof complete, 'function', 'the old response is still held');
   ui.response(sample(2, ['next']), 2);
   const next = { project_id: 'delivery', design_id: 'next', view_id: 'first' };
   await ui.viewer.open(next);
