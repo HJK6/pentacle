@@ -535,6 +535,9 @@ _MOBILE_LIST_HELD_FIELDS = frozenset({
     "model", "effort", "eta_at", "eta_set_at", "draft", "spec_issues", "objective", "objective_source",
 })
 MOBILE_LIST_HOLD_S = 5.0
+# A mobile client that announces `status_log_v1` gets this many of a chat's newest
+# status updates in each row, and reads the whole log with `inspect_stream`.
+MOBILE_STATUS_LOG_ENTRIES = 5
 INSPECT_DEFAULT_EVENT_TAIL = 50
 INSPECT_TERMINAL_STATUSES = tuple(sorted(TERMINAL_REPORT_STATUSES))
 # v2's send path deliberately has no durable send-frame source. Returning a
@@ -582,6 +585,15 @@ def _check_frame_origins(frame: _EncodedFrame) -> _EncodedFrame:
             raw.pop("thread_origin", None)
     payload = _json_bytes(value)
     return _EncodedFrame(frame.frame_type, payload.decode("utf-8"), frame.event_count, len(payload))
+
+
+def _short_status_log(row: dict[str, Any]) -> dict[str, Any]:
+    card = row.get("status_card")
+    updates = card.get("updates") if isinstance(card, dict) else None
+    if not isinstance(updates, list) or len(updates) <= MOBILE_STATUS_LOG_ENTRIES:
+        return row
+    return {**row, "status_card": {**card, "updates": updates[-MOBILE_STATUS_LOG_ENTRIES:],
+                                   "updates_total": len(updates)}}
 
 
 def _encode_frame(payload: Any) -> str:
@@ -991,6 +1003,7 @@ class Server:
         self._client_snapshot_requested: dict[Any, bool] = {}
         self._client_assistant_composite_v1: dict[Any, bool] = {}
         self._client_work_lanes_v1: dict[Any, bool] = {}
+        self._client_status_log_v1: set[Any] = set()
         #: Per-client last-sent digest, keyed by coalescing key, of the most
         #: recent COALESCIBLE broadcast frame handed to that client. A frame
         #: byte-identical to the last one is suppressed (zero new visible state):
@@ -2257,6 +2270,7 @@ class Server:
                 # Never reuse an unsupported client's projection for a capable one.
                 bool(self._client_assistant_composite_v1.get(websocket, False)),
                 bool(self._client_work_lanes_v1.get(websocket, False)),
+                websocket in self._client_status_log_v1,
                 frame_type in {"session.inventory", "working.state"} and self._uses_mobile_summary(websocket),
             )
             groups.setdefault(key, []).append(websocket)
@@ -2380,6 +2394,7 @@ class Server:
         self._client_snapshot_requested.pop(websocket, None)
         self._client_assistant_composite_v1.pop(websocket, None)
         self._client_work_lanes_v1.pop(websocket, None)
+        self._client_status_log_v1.discard(websocket)
         if self.work_lanes is not None:
             self.work_lanes.update_clients.discard(websocket)
         self._client_last_sent_digest.pop(websocket, None)
@@ -4038,6 +4053,8 @@ class Server:
                 projected = self._summary_snapshot_sessions(projected, mobile=mobile)
                 if mobile:
                     projected = [public_session_usage(row) for row in projected]
+                    if websocket in self._client_status_log_v1:
+                        projected = [_short_status_log(row) for row in projected]
             return {**payload, "sessions": projected}
         if frame_type == "chat.event":
             event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
@@ -4329,8 +4346,12 @@ class Server:
             self._client_snapshot_requested[websocket] = snapshot_requested
             self._client_assistant_composite_v1[websocket] = self._client_wants_assistant_composite(msg)
             self._client_work_lanes_v1[websocket] = self._client_wants_work_lanes(msg)
+            caps = msg.get("capabilities")
+            if isinstance(caps, dict) and caps.get("status_log_v1") is True:
+                self._client_status_log_v1.add(websocket)
+            else:
+                self._client_status_log_v1.discard(websocket)
             if self.work_lanes is not None:
-                caps = msg.get("capabilities")
                 if (self._work_lanes_capable_for_message(msg) and isinstance(caps, dict)
                         and caps.get("work_lane_updates_v1") is True):
                     self.work_lanes.update_clients.add(websocket)
@@ -4421,6 +4442,8 @@ class Server:
             )
             if mobile_summary:
                 snapshot_sessions = [public_session_usage(row) for row in snapshot_sessions]
+                if websocket in self._client_status_log_v1:
+                    snapshot_sessions = [_short_status_log(row) for row in snapshot_sessions]
         snapshot: dict[str, Any] = {
             "type": "snapshot",
             "events_mode": events_mode,

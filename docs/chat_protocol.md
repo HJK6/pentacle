@@ -35,6 +35,11 @@ clients may ignore them:
   for ordered pages and `work_lanes.updates.seen` for operator-only marks.
   [Lane update fields, examples and visit rules](../services/chat-stream-v2/docs/work-lanes.md#lane-updates-and-shared-seen-marks)
   apply to opted-in connections.
+- A mobile summary client that can expand a chat's update log offers
+  `status_log_v1` in hello. Its session rows then carry the five newest
+  `status_card.updates`, oldest first. `status_card.updates_total` is present
+  only when there are more. Read the whole log with `inspect_stream` and
+  `event_tail: 0`. Other clients keep the complete log.
 - `session_generation` on `request_stream_events` success frames
   ([Event backfill](#event-backfill)), advertised by the snapshot capability
   `history_session_generation: true`.
