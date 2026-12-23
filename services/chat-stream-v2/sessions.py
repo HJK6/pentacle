@@ -461,9 +461,11 @@ class Sessions:
                 return False
         return True
 
-    def _fence_detail(self, stream_id: str, row: dict[str, Any] | None) -> dict[str, Any]:
+    def _fence_detail(self, stream_id: str, row: dict[str, Any] | None, *,
+                      ambiguous: bool = False) -> dict[str, Any]:
         """Name why a `requires_idle` close was fenced, by the same tests as
-        `_capture_is_idle`: capture liveness first, then the working flag."""
+        `_capture_is_idle`: capture liveness first, then the working flag.
+        `ambiguous` is the current probe's running-subagent finding."""
         liveness = self._capture_liveness(stream_id, row) or "unknown"
         working, label = False, ""
         for candidate in (self._inv.get(stream_id), row):
@@ -471,7 +473,11 @@ class Sessions:
                 working = True
                 label = str(candidate.get("working_label") or "")
                 break
-        if liveness != "idle":
+        if liveness == "idle" and not working and ambiguous:
+            cause, alert_reason = "subagent_running", "subagent_running"
+            text = ("seat may still be working (a running subagent hides whether it is replying); "
+                    "not closed. Retry the same close when it is idle.")
+        elif liveness != "idle":
             cause, alert_reason = "capture_unproven", "capture_unproven"
             text = (f"could not prove the seat idle (capture_liveness={liveness}); not closed. "
                     "Retry the same close; if it repeats, check the pane and host.")
@@ -489,6 +495,7 @@ class Sessions:
 
     async def _probe_capture_liveness(
         self, host: str, session_name: str, row: dict[str, Any] | None,
+        facts: dict[str, Any] | None = None,
     ) -> str:
         """Refresh capture truth immediately before an idle-dependent close.
 
@@ -497,6 +504,7 @@ class Sessions:
         is the close-time lease check shared by local and peer close paths:
         capture is bounded, a successful blank gets one retry, and every result
         replaces the stale liveness/working overlay before the gate reads it.
+        A `facts` dict receives this probe's running-subagent finding.
         """
         stream_id = f"{host}:{session_name}"
 
@@ -558,6 +566,9 @@ class Sessions:
                 or "claude"
             )
             live = _extract_live_state(pane, provider)
+            if facts is not None:
+                # Only this probe's finding; nothing is kept between probes.
+                facts["interrupt_ambiguous"] = bool(live.get("interrupt_ambiguous"))
             return stamp(
                 "idle",
                 working=bool(live.get("working")),
@@ -567,6 +578,37 @@ class Sessions:
             raise
         except Exception:  # noqa: BLE001 - close must fence ambiguous capture
             return stamp("transport_unknown")
+
+    @staticmethod
+    def _busy_check_ran(attribution: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Mark an attributed close audit as checked only once the probe runs."""
+        if attribution and "busy_check" in attribution:
+            return {**attribution, "busy_check": "ran"}
+        return attribution
+
+    async def _host_unreachable_refusal(
+        self, host: str, session_name: str, row: dict[str, Any] | None, *,
+        close_kind: str, attribution: dict[str, Any] | None,
+        defer_if_working: bool, audit_deferred: bool,
+    ) -> dict[str, Any]:
+        """Refuse a guarded close whose host cannot show the seat idle or gone."""
+        if defer_if_working:
+            return await self._close_deferred(
+                host, session_name, row, close_kind=close_kind,
+                attribution=attribution, audit_deferred=audit_deferred,
+            )
+        detail = {
+            "cause": "host_unreachable", "alert_reason": "host_unreachable",
+            "reason": ("reap_fenced: host is unreachable, so the seat cannot be shown idle or gone; "
+                       "not closed. Retry when the host is back, close with force, or ask the "
+                       "operator to confirm the close."),
+            "capture_liveness": "transport_unknown", "working": False, "working_label": "",
+        }
+        await self.store.record_close_audit(
+            host=host, session_name=session_name, close_kind=close_kind,
+            disposition="fenced", attribution=attribution, reason=detail["reason"],
+        )
+        return await self._reap_fenced(host, session_name, row, detail)
 
     async def _reap_fenced(
         self, host: str, session_name: str, row: dict[str, Any] | None,
@@ -1750,8 +1792,16 @@ class Sessions:
         attribution: dict[str, Any] | None = None,
         admission_guard: Any = None,
         front_desk_override: bool = False,
+        guarded: bool = False,
     ) -> dict[str, Any]:
         """Serialize one lifecycle operation for this host/session name.
+
+        `guarded` marks a parent, front desk or unattended-sweep close that
+        must not kill a busy seat, whichever guard it chose. A running
+        subagent's ambiguous screen refuses it even when it defers; liveness
+        that is neither alive nor proven gone stays unconfirmed; an unreachable
+        host refuses it before any retirement. A pane proven gone on its own
+        host is not busy and needs no capture.
 
         `admission_guard(row)`, when given, runs under the lifecycle lock after
         the authoritative re-read and before any kill; raising refuses the close.
@@ -1884,7 +1934,7 @@ class Sessions:
                         operator_confirm=operator_confirm,
                         attendance_guard=check_attendance,
                         defer_if_working=defer_if_working, audit_deferred=audit_deferred, attribution=attribution,
-                        allow_absent_pane=allow_absent_pane,
+                        allow_absent_pane=allow_absent_pane, guarded=guarded,
                     )
                     if warnings:
                         result["warnings"] = warnings
@@ -1929,6 +1979,7 @@ class Sessions:
         allow_absent_pane: bool = False,
         attendance_guard=None,
         attribution: dict[str, Any] | None = None,
+        guarded: bool = False,
     ) -> dict[str, Any]:
         """Bounded, idempotent close with separate durable process cleanup.
 
@@ -1960,7 +2011,7 @@ class Sessions:
                 operator_confirm=operator_confirm,
                 attendance_guard=attendance_guard,
                 defer_if_working=defer_if_working, audit_deferred=audit_deferred, attribution=attribution,
-                allow_absent_pane=allow_absent_pane,
+                allow_absent_pane=allow_absent_pane, guarded=guarded,
             )
         self.assert_local(host, "close")
         sid = f"{host}:{session_name}"
@@ -2008,7 +2059,7 @@ class Sessions:
             pane_live = False
         pane_gone = pane_unconfirmed = False
         require_liveness = close_kind in {"manager_close", "account_control"}
-        if (require_liveness or allow_absent_pane) and not pane_live:
+        if (require_liveness or allow_absent_pane or guarded) and not pane_live:
             probe = getattr(self.tmux, "session_state", None)
             try:
                 state = await probe(session_name) if callable(probe) else "unreachable"
@@ -2016,13 +2067,19 @@ class Sessions:
                 state = "unreachable"
             if require_liveness and state not in {"alive", "gone"}:
                 return self._close_failed(row, "local_liveness_unproven")
-            pane_unconfirmed = allow_absent_pane and callable(probe) and state not in {"alive", "gone"}
+            # A guarded close needs proof of death: unknown stays unconfirmed.
+            pane_unconfirmed = state not in {"alive", "gone"} and (
+                guarded or (allow_absent_pane and callable(probe)))
             pane_live, pane_gone = state == "alive", state == "gone"
         if row is None and not pane_live:
             raise VerbError("unknown_session", "Unknown session")
         if (requires_idle or defer_if_working) and not operator_override and not pane_gone:
-            await self._probe_capture_liveness(host, session_name, row)
-            if not self._capture_is_idle(sid, row) or pane_unconfirmed:
+            attribution = self._busy_check_ran(attribution)
+            facts: dict[str, Any] = {}
+            await self._probe_capture_liveness(host, session_name, row, facts)
+            # A genuine deferred self-close keeps reading the hint as idle.
+            ambiguous = (requires_idle or guarded) and facts.get("interrupt_ambiguous", False)
+            if not self._capture_is_idle(sid, row) or pane_unconfirmed or ambiguous:
                 # The client's `defer_if_working` guard means "do not kill a busy
                 # seat" — refuse with a distinct deferred outcome. A `reap`/
                 # `requires_idle` close keeps the existing reap_fenced refusal.
@@ -2031,7 +2088,7 @@ class Sessions:
                         host, session_name, row, close_kind=close_kind,
                         attribution=attribution, audit_deferred=audit_deferred,
                     )
-                detail = self._fence_detail(sid, row)
+                detail = self._fence_detail(sid, row, ambiguous=ambiguous)
                 await self.store.record_close_audit(
                     host=host, session_name=session_name, close_kind=close_kind,
                     disposition="fenced", attribution=attribution,
@@ -2390,6 +2447,7 @@ class Sessions:
         allow_absent_pane: bool = False,
         attendance_guard=None,
         attribution: dict[str, Any] | None = None,
+        guarded: bool = False,
     ) -> dict[str, Any]:
         """Close a PEER row over SSH, degrading honestly.
 
@@ -2442,7 +2500,13 @@ class Sessions:
             return self._visibility_fenced_result(row)
         manager_close = close_kind == "manager_close"
         pane_gone = False
-        if manager_close or allow_absent_pane:
+        if manager_close or allow_absent_pane or guarded:
+            if manager_close and guarded and not await self.hosts.probe_once(host):
+                # Offline retirement kills on the host's return without a
+                # capture; a guarded close needs force or the operator.
+                return await self._host_unreachable_refusal(
+                    host, session_name, row, close_kind=close_kind, attribution=attribution,
+                    defer_if_working=defer_if_working, audit_deferred=audit_deferred)
             if manager_close and not await self.hosts.probe_once(host):
                 if attendance_guard:
                     await attendance_guard("offline_retirement")
@@ -2455,15 +2519,19 @@ class Sessions:
                 return self._close_failed(row, "ssh_unreachable")
             pane_gone = state == "gone"
         if (requires_idle or defer_if_working) and not operator_override and not pane_gone:
-            await self._probe_capture_liveness(host, session_name, row)
-            if not self._capture_is_idle(sid, row) or (allow_absent_pane and state != "alive"):
+            attribution = self._busy_check_ran(attribution)
+            facts: dict[str, Any] = {}
+            await self._probe_capture_liveness(host, session_name, row, facts)
+            ambiguous = (requires_idle or guarded) and facts.get("interrupt_ambiguous", False)
+            if (not self._capture_is_idle(sid, row) or ((allow_absent_pane or guarded) and state != "alive")
+                    or ambiguous):
                 # Same guard as the local arm: defer a busy seat, fence a reap.
                 if defer_if_working:
                     return await self._close_deferred(
                         host, session_name, row, close_kind=close_kind,
                         attribution=attribution, audit_deferred=audit_deferred,
                     )
-                detail = self._fence_detail(sid, row)
+                detail = self._fence_detail(sid, row, ambiguous=ambiguous)
                 await self.store.record_close_audit(
                     host=host, session_name=session_name, close_kind=close_kind,
                     disposition="fenced", attribution=attribution,

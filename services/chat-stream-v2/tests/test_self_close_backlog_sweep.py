@@ -25,15 +25,19 @@ class _NoHosts:
     peers: dict = {}
 
 
-def _install_idle_capture(sessions: Sessions, working_streams: object = ()) -> None:
+def _install_idle_capture(sessions: Sessions, working_streams: object = (),
+                          ambiguous_streams: object = ()) -> None:
     """Stub the close-time capture probe (no tmux in tests): every seat reads
     `idle` unless named in `working_streams`, which read `working=True`. The
     sweep's `defer_if_working` gate closes an idle seat and defers a working one,
     so the harness must supply the same overlay the real probe would stamp."""
     working = {str(s) for s in working_streams}
+    ambiguous = {str(s) for s in ambiguous_streams}
 
-    async def _probe(host: str, name: str, row: object) -> str:
+    async def _probe(host: str, name: str, row: object, facts: object = None) -> str:
         sid = f"{host}:{name}"
+        if isinstance(facts, dict):
+            facts["interrupt_ambiguous"] = sid in ambiguous
         overlay = {"capture_liveness": "idle", "working": sid in working, "working_label": ""}
         if isinstance(row, dict):
             row.update(overlay)
@@ -525,6 +529,35 @@ def test_sweep_defers_working_seat_with_terminal_report() -> None:
             counters = await reconciler.reconcile_once()
             assert counters["self_close_swept"] == 1
             assert (await store.fetch_session("hosta", "worker-busy"))["status"] == "closed"
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_sweep_defers_seat_whose_screen_shows_a_running_subagent() -> None:
+    """A running subagent keeps `esc to interrupt` on screen, so the sweep
+    cannot prove the seat idle: it defers and closes once the screen is clear."""
+
+    async def go() -> None:
+        store = Store(":memory:")
+        store.start()
+        try:
+            sessions, reconciler = _build(store)
+            _install_idle_capture(sessions, ambiguous_streams={"hosta:worker-sub"})
+            await store.open_session("hosta", "leader-sub", visibility="hidden")
+            await store.open_session(
+                "hosta", "worker-sub", parent_stream_id="hosta:leader-sub",
+                visibility="hidden", self_close_on_completion=True,
+            )
+            await sessions.refresh()
+            await _seed_terminal_report(sessions, store, "hosta:worker-sub")
+            counters = await reconciler.reconcile_once()
+            assert counters["self_close_swept"] == 0
+            assert (await store.fetch_session("hosta", "worker-sub"))["status"] == "open"
+            _install_idle_capture(sessions)
+            counters = await reconciler.reconcile_once()
+            assert counters["self_close_swept"] == 1
         finally:
             store.stop()
 

@@ -2745,6 +2745,7 @@ _CLOSE_ACTOR_BY_KIND = {
     "session_close": "self_or_parent",
     "reconciler_dead": "reconciler_dead",
 }
+CLOSE_BUSY_CHECKS = ("ran", "forced", "skipped")
 _CLOSE_AUDIT_COLUMNS = (
     "audit_id, stream_id, host, session_name, close_kind, disposition, "
     "actor_kind, closed_by, auth_kind, peer, reason, request_id, "
@@ -2769,6 +2770,10 @@ def _close_audit_payload(
     def _clean(value: Any) -> str | None:
         text = str(value or "").strip()
         return text or None
+
+    # Whether the busy check ran, was forced or was skipped, as a fixed suffix.
+    if attribution.get("busy_check") in CLOSE_BUSY_CHECKS:
+        reason = f"{reason or ''} [busy_check={attribution['busy_check']}]"
 
     return {
         "audit_id": uuid.uuid4().hex,
