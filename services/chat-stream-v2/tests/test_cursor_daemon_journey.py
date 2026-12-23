@@ -173,6 +173,8 @@ def test_turns_stop_refusals_usage_and_restart(cell):
     assert texts(cell, 'cj-seat').count(REFUSED) == 2
     assert 'Cursor turn failed' not in texts(cell, 'cj-seat')
     assert all('stub provider detail' not in json.dumps(e) for _, e in events(cell, 'cj-seat'))
+    transcript = Path(row(cell, 'cj-seat')['observer_binding']['cursor']['jsonl_path']).read_text()
+    assert 'stub provider detail' not in transcript, 'no provider text on disk for either refusal shape'
     totals = plus(AUTO, TOOL, AUTO, AUTO)  # alpha, tool, beta, gamma; refusals add nothing
     wait(lambda: inspect_usage(cell, 'cj-seat')['tokens'] == totals, what='usage after refusals')
 

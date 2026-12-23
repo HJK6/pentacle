@@ -386,6 +386,19 @@ def test_plan_notice_and_one_refusal_notice():
     assert all('provider detail' not in json.dumps(e) for e in events)
 
 
+def test_failed_result_keeps_only_structural_fields():
+    import cursor_repl
+    import usage_accounting
+    record = {'type': 'result', 'subtype': 'error: see https://cursor.example/login?token=x', 'is_error': True,
+              'result': 'stub provider detail', 'error': {'message': 'stub provider detail'},
+              'session_id': SID, 'duration_ms': 42, 'usage': {'inputTokens': 5, 'note': 'stub provider detail'}}
+    kept = cursor_repl._failed_result(record)
+    assert kept == {'type': 'result', 'subtype': 'error', 'is_error': True, 'duration_ms': 42,
+                    'usage': {'inputTokens': 5}}
+    assert normalized([kept]) == []
+    assert usage_accounting.native_usage('cursor', {**kept, '_pentacle_line': 1}, native_session_id=SID) == (None, None)
+
+
 def test_native_usage_takes_the_four_fields_as_reported():
     from usage_accounting import FIELDS, native_usage
     assert FIELDS['cursor'] == {'inputTokens': 'input', 'outputTokens': 'output',

@@ -27,7 +27,7 @@ import cursor_admission
 from boot_ready import (cursor_prompt_ready, cursor_prompt_submitted,
                         cursor_prompt_in_active_draft, submission_proven_after)
 from cursor_receipts import high_water, receipt_key
-from cursor_stream_norm import normalize_cursor_stream_records
+from cursor_stream_norm import TURN_REFUSED, normalize_cursor_stream_records
 from provider_accounts import transcript_allowed
 from machines import MachineConfig
 from ingest import _provider_command_matches, _native_session_identity_from_fd, _StreamIngest, _close_stream
@@ -358,10 +358,19 @@ def test_tmux_idle_interrupt_plan_error_and_identity_mismatch(pane):
     failed=next(r for r in pane.records() if r.get('event')=='turn_failed')
     assert failed['stderr_class']=='ActionRequiredError'
     assert 'stub provider detail' not in pane.path.read_text()
+    for marker,count in (('[stub:plan-result]',2),('[stub:error]',3)):
+        pane.paste(marker);pane.wait(lambda:cursor_prompt_ready(pane.capture()) and len(pane.receipts())==count)
+    assert 'stub provider detail' not in pane.path.read_text(), 'a failed result keeps no provider text'
+    failed_results=[r for r in pane.records() if r.get('type')=='result']
+    assert failed_results==[{'type':'result','subtype':'error','is_error':True}]*2
+    classes=[r['stderr_class'] for r in pane.records() if r.get('event')=='turn_failed']
+    assert classes==['ActionRequiredError','ActionRequiredError','other']
+    texts=[e['text'] for e in normalized(pane.records())]
+    assert texts.count(TURN_REFUSED)==2 and texts.count('Cursor turn failed')==1
     pane.paste('[stub:mismatch]');pane.wait(lambda:'! identity mismatch' in pane.capture())
     before=len(pane.receipts());pane.paste('not admitted');time.sleep(.15)
     assert len(pane.receipts())==before
-    assert high_water(pane.capture())==2
+    assert high_water(pane.capture())==4
     notices=normalized(pane.records())
     assert sum('identity mismatch' in e['text'] for e in notices)==1
     pane.paste('/exit');pane.wait(pane.dead)

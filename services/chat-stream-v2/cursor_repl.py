@@ -24,6 +24,22 @@ from cursor_receipts import receipt_key
 
 
 REFUSAL_CLASS = b'ActionRequiredError'
+FAILED_SUBTYPES = ('error', 'error_during_execution', 'error_max_turns')
+
+
+def _failed_result(record: dict) -> dict:
+    """Structural fields of a failed result; Cursor's own text never reaches the transcript."""
+    subtype = record.get('subtype')
+    kept = {'type': 'result', 'subtype': subtype if subtype in FAILED_SUBTYPES else 'error', 'is_error': True}
+    for key in ('duration_ms', 'duration_api_ms'):
+        if type(record.get(key)) in (int, float):
+            kept[key] = record[key]
+    usage = record.get('usage')
+    if isinstance(usage, dict):
+        numbers = {k: v for k, v in usage.items() if isinstance(k, str) and k.isidentifier() and type(v) is int}
+        if numbers:
+            kept['usage'] = numbers
+    return kept
 
 
 def _safe(text: str) -> str:
@@ -166,6 +182,8 @@ class Repl:
                 self.stop_child()
                 self.line('! identity mismatch')
                 return
+            if record.get('type') == 'result' and (record.get('is_error') is not False or record.get('subtype') != 'success'):
+                record = _failed_result(record)
             self.record(record)
             kind = record.get('type')
             if kind == 'result':

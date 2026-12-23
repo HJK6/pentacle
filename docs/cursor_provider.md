@@ -147,7 +147,9 @@ class) shows exactly one notice: `Cursor refused this turn. The plan does not
 cover it or its allowance is used up.` The class is matched across split reads
 of Cursor's error output, and an accompanying error `result` record adds no
 second notice. Any other failed turn shows `Cursor turn failed`. Cursor's own
-error text is never copied. The next turn works.
+error text is never copied: Cursor's error output is never stored, and the
+transcript keeps only the structural fields of a failed `result` (type,
+subtype, `is_error`, durations and token counts). The next turn works.
 
 ## Resume
 
