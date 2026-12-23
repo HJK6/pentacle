@@ -1432,6 +1432,19 @@ class Sessions:
 
     async def _set_visibility_locked(self, host: str, session_name: str, visibility: str) -> dict[str, Any]:
         row = await self.store.update_session(host, session_name, visibility=visibility)
+        return await self._publish_visibility(row)
+
+    async def expose_chat(self, stream_id, commit):
+        """Serialize a registration that changes visibility with inventory updates."""
+        async def publish():
+            result = await commit()
+            await self._publish_visibility(await self.store.fetch_session(*self.split(stream_id)))
+            return result
+
+        async with self._graph_lock:
+            return await _finish_despite_cancel(publish())
+
+    async def _publish_visibility(self, row):
         updated = self._cache(row)
         if emit_if_changed := getattr(self._inventory_emitter, "emit_if_changed", None):
             await emit_if_changed(immediate=True)

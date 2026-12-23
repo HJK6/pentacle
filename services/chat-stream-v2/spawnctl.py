@@ -464,6 +464,7 @@ class SpawnCtl:
         self.token_telemetry = token_telemetry or SeatTokenTelemetry()
         self.hooks = SpawnCtlHooks()
         self.commissioner_claim = None
+        self.home_launch = None
         self.commissioner_refusal = None
         # Per-reserved-stream submit-key count used to make failure evidence
         # truthful. Stream reservations prevent two live confirmations from
@@ -3822,6 +3823,12 @@ class SpawnCtl:
         model_routing = self.store.model_routing.launch
         routing_row = {**open_flds, "stream_id": f"{host}:{name}"}
         await model_routing.effect(self, msg, routing_row)
+        auth = msg.get("_auth_context") or {}
+        if auth.get("service_authenticated") and auth.get("service_actor") == "daemon:home-discussion":
+            # The boot permit can be queued long after the initial capacity claim.
+            if self.home_launch is None:
+                raise VerbError("home_discussion_unavailable", "Home admission is unavailable")
+            await self.store.submit(lambda c: self.home_launch(c, msg))
         creation_succeeded = False
         try:
             # Inject the creation nonce into the pane's environment (spec §D1) so

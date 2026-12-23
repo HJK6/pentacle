@@ -27,7 +27,7 @@ expired; backoff on failure; kill switch `--disable-notification-expiry`.
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 
 import qa_dispatch
@@ -267,12 +267,13 @@ def validate_send_attachments(value: object, *, max_bytes: int = ATTACHMENT_MAX_
     return normalized
 
 
-def build_attachment_inject_text(paths: list[str], caption: str) -> str:
+def build_attachment_inject_text(paths: list[str], caption: str, *, exact=False) -> str:
     if not paths:
         raise AttachmentValidationError("at least one attachment path is required")
     # Native echoes can compose Unicode; keep their receipt wire identical.
     # The original operator caption remains in SendPlan.display_text.
-    caption = unicodedata.normalize("NFC", (caption or "").strip())
+    if not exact:
+        caption = unicodedata.normalize("NFC", (caption or "").strip())
     noun = "file" if len(paths) == 1 else "files"
     joined = ", ".join(paths)
     if caption:
@@ -386,6 +387,7 @@ class SendPlan:
     queued_proof: bool = False
     qa_commission: dict[str, Any] | None = None
     receiver: PublicReceiver | None = None
+    opening_fences: AsyncExitStack | None = None
 
 
 @dataclass
@@ -2249,6 +2251,9 @@ class Comms:
                      len(context["visits"]), context.get("truncated", False))
         wire_body = body + voice_context_dispatch_block(context)
         assert_injectable(wire_body)
+        if auth.get("service_authenticated") and auth.get("home_opening"):
+            meta["_home_opening"] = auth["home_opening"][1]
+            display_text = body
         ingress = self._operator_ingress(auth)
         if ingress is not None:
             # Server-derived proof that the operator sent this input; a relayed chat
@@ -2284,7 +2289,7 @@ class Comms:
             raise VerbError("attachment_stage_failed", str(exc)) from exc
         except AttachmentFetchError as exc:
             raise VerbError("attachment_fetch_failed", str(exc)) from exc
-        wire_text = build_attachment_inject_text(paths, plan.display_text)
+        wire_text = build_attachment_inject_text(paths, plan.display_text, exact="_home_opening" in plan.meta)
         wire_text += voice_context_dispatch_block(plan.meta.get("voice", {}).get("context_v1"))
         send_anchor = str(plan.message.get("request_id") or plan.message.get("msg_id") or "send")
         wire_text = self._peer_delivery_wire(plan.message, "send", send_anchor, wire_text)
@@ -2439,9 +2444,13 @@ class Comms:
                 await plan.receiver.arm()
             if chat := plan.meta.get("_registered_chat"):
                 self.store.registered_chat.check_operator(self, plan.message["_auth_context"], chat)
+            if opening := (plan.message.get("_auth_context") or {}).get("home_opening"):
+                # The Home opening rechecks its claim, generation and first position at the pane.
+                await self.store.read_history(lambda c: opening[0](c, target, plan.message["request_id"]))
 
         # load-buffer can yield after the account guard. Recheck just before paste-buffer.
-        staged = {"before_body": before_body} if plan.receiver is not None or plan.meta.get("_registered_chat") else {}
+        staged = ({"before_body": before_body}
+                  if plan.receiver is not None or plan.meta.get("_registered_chat") or "_home_opening" in plan.meta else {})
         observation: list[str] = []
         if provider not in SUBMIT_PREDICATES:
             async with input_guard(claim=True, recovery_verb="send"):
@@ -2472,6 +2481,9 @@ class Comms:
             result = await measure("paste_ms", tmux.paste, name, plan.wire_text, **staged, **options)
             if plan.receiver is not None:
                 await plan.receiver.release()
+            if plan.opening_fences is not None:
+                # Proof can lag Enter. Do not block subsequent ordinary input.
+                await plan.opening_fences.aclose()
             return result
 
         if plan.use_transcript_proof:
@@ -2685,7 +2697,7 @@ class Comms:
             lifecycle = (
                 self.sessions._lifecycle_lock(host, name)
                 if qa_generation is not None or assistant_generation is not None or voice_generation is not None
-                or direct is not None or public is not None or chat or queued_binding
+                or direct is not None or public is not None or chat or queued_binding or "_home_opening" in plan.meta
                 or (row or {}).get("provider") == "claude" else nullcontext()
             )
             # An alias send holds the FD gate through physical input, so a
@@ -2698,8 +2710,12 @@ class Comms:
             if chat:
                 input_fence = self.store.registered_chat.input_guard(
                     self, target, request_id, self._send_provenance(plan.message)[1], chat)
-            async with binding_gate, lifecycle, self._pane_input_lock(target), input_fence as receiver:
-                plan.receiver = receiver
+            async with binding_gate, AsyncExitStack() as fences:
+                await fences.enter_async_context(lifecycle)
+                await fences.enter_async_context(self._pane_input_lock(target))
+                plan.receiver = await fences.enter_async_context(input_fence)
+                if "_home_opening" in plan.meta:
+                    plan.opening_fences = fences
                 if public is not None:
                     await delivery.check(public, locked=True)
                 if direct is not None:
@@ -3111,6 +3127,7 @@ class Comms:
             actor_trusted=actor_trusted,
             meta_json=json.dumps(plan.meta, separators=(",", ":"), sort_keys=True),
             thread_public_claim=public_claim,
+            **({"home_guard": msg["_auth_context"]["home_opening"][0]} if "_home_opening" in plan.meta else {}),
         )
         if claim.get("coalesced"):
             return await self._coalesced_send_result(

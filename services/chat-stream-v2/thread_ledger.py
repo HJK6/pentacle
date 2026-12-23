@@ -1450,7 +1450,7 @@ class ThreadLedger:
                 name = args.get("name")
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
                                      tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
-                                     tags.STATUS_ENFORCEMENT)
+                                     tags.STATUS_ENFORCEMENT, tags.HOME_DISCUSSIONS)
                 value = args.get("value")
                 if name == tags.STATUS_ENFORCEMENT and role == "desk":
                     if not thread_status_enforcement.authorize_desk_setting(conn, self, args, actor, generation):
@@ -1473,6 +1473,10 @@ class ThreadLedger:
                     thread_status_enforcement.activate(conn)
                 elif name == tags.STATUS_ENFORCEMENT and value == "off":
                     thread_status_reminders.retire_unsent(conn)
+                elif name == tags.HOME_DISCUSSIONS and value == "off":
+                    # Stop new effects. Retained rows remain evidence.
+                    import home_discussion
+                    home_discussion.switched_off(conn, self.composite_stream)
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
                     text += (" — classify pending inputs before first reply" if value == "on" else

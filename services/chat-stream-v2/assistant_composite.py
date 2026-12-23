@@ -2378,6 +2378,11 @@ class AssistantComposite:
         if "correct_about" in msg and not about:
             raise ValueError("assistant_about_invalid")
         dispatch_id, actor, actor_generation = await self._classification_auth(msg, actor_stream_id, require_dispatch=not about)
+        if msg.get("type") == "assistant.open-discussion":
+            if about:
+                raise ValueError("home_discussion_request_invalid")
+            import home_discussion
+            return await home_discussion.open_chat(self, msg, dispatch_id, actor, actor_generation)
         request_id = str(msg.get("request_id") or "")
         inputs = msg.get("inputs")
         if not request_id or not isinstance(inputs, dict) or not inputs:
@@ -2422,11 +2427,23 @@ class AssistantComposite:
             result = await self.thread_ledger.read_assistant_about(
                 stream_id=self.config.stream_id, message_id=msg["about_id"], actor=actor, generation=actor_generation)
             return {"type": "assistant.pending-replies.ok", **result}
-        result = await self.store.assistant_pending_replies(
-            stream_id=self.config.stream_id, dispatch_id=dispatch_id,
-            actor_stream_id=actor, actor_generation=actor_generation,
-            defer_tag_filing=not await self.thread_ledger.wait_ready())
-        return {"type": "assistant.pending-replies.ok", **result}
+        import home_discussion
+        ready = await self.thread_ledger.wait_ready()
+        # Opening proof can sit in archived receipts, so read history for the private lookup.
+        # It is scoped to the current bound desk, which may differ from the dispatch owner.
+        handoffs = (await self.store.read_history(lambda conn: home_discussion.lookup(
+            conn, self.config.stream_id, actor, actor_generation, dispatch_id))) if ready else {}
+        try:
+            result = await self.store.assistant_pending_replies(
+                stream_id=self.config.stream_id, dispatch_id=dispatch_id,
+                actor_stream_id=actor, actor_generation=actor_generation,
+                defer_tag_filing=not ready)
+        except ValueError as exc:
+            if not handoffs or str(exc) != "assistant_dispatch_actor_unverified":
+                raise
+            # A rebound desk sees only the Home handoff, never the earlier owner's pass.
+            result = {"dispatch_id": dispatch_id}
+        return {"type": "assistant.pending-replies.ok", **result, **handoffs}
 
     async def operation(self, msg: dict[str, Any], *, actor_stream_id: str | None,
                         resolved_append: str | None = None) -> dict[str, Any]:

@@ -2284,6 +2284,17 @@ def assistant_classify(args: argparse.Namespace) -> int:
     return _assistant_call(args, payload)
 
 
+def assistant_open_discussion(args: argparse.Namespace) -> int:
+    if (args.withdraw is None) != (args.reason is None):
+        print("agent-orch assistant open-discussion: use --withdraw with --reason", file=sys.stderr)
+        return 2
+    payload = {"type": "assistant.open-discussion", "composite_stream_id": args.composite_stream_id,
+               "dispatch_id": args.dispatch_id, "expected_revision": args.expected_revision}
+    if args.withdraw is not None:
+        payload.update(withdraw=args.withdraw, reason=args.reason)
+    return _assistant_call(args, payload)
+
+
 def assistant_pending_replies(args: argparse.Namespace) -> int:
     payload = {"type": "assistant.pending-replies", "composite_stream_id": args.composite_stream_id}
     about = getattr(args, "about_id", None)
@@ -7149,7 +7160,8 @@ def build_parser() -> argparse.ArgumentParser:
     classify_parser.add_argument(
         "--inputs-json",
         help='JSON map input_id -> {"tags": ["goal:<id>"|"lane:<id>"|"thread:<id>"|"management"|"idea"|"issue"|"general_question"|"none"], '
-             '"none_reason": "...", "about_thread_ids": ["thr-..."]}; with --correct-about use only about_thread_ids; omit or pass - to read stdin')
+             '"none_reason": "...", "about_thread_ids": ["thr-..."], "home_decision": {"kind": "new_discussion|continue|direct_action|no_action"}}; '
+             'with --correct-about use only about_thread_ids; omit or pass - to read stdin')
     correction_modes = classify_parser.add_mutually_exclusive_group()
     correction_modes.add_argument(
         "--correct", action="store_true",
@@ -7160,6 +7172,17 @@ def build_parser() -> argparse.ArgumentParser:
                                  help="Required with --correct or --correct-about; use current pass or link revision")
     classify_parser.add_argument("--timeout", type=float, default=30.0)
     classify_parser.set_defaults(func=assistant_classify)
+    opening = assistant_sub.add_parser(
+        "open-discussion", help="Open the saved Home discussion once in a planner Chat, or withdraw it")
+    opening.add_argument("--dispatch-id", required=True)
+    opening.add_argument("--expected-revision", required=True, type=int,
+                         help="Current pass revision from pending-replies")
+    opening.add_argument("--withdraw", metavar="message:ID",
+                         help="Withdraw the open discussion, citing the later operator cancellation or correction")
+    opening.add_argument("--reason", help="With --withdraw, one nonblank line of up to 200 characters")
+    opening.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
+    opening.add_argument("--timeout", type=float, default=120.0)
+    opening.set_defaults(func=assistant_open_discussion)
     pending_parser = assistant_sub.add_parser(
         "pending-replies", help="list the still-unanswered operator inputs to classify before a first reply")
     pending_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")

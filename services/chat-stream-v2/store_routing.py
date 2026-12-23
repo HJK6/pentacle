@@ -829,8 +829,14 @@ def _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_genera
     return [dict(row) for row in rows if _original_owner(row) == (owner_stream_id, owner_generation)]
 
 
+def _intent(classification):
+    """Source pins are server evidence, never caller-supplied replay material."""
+    return {key: {field: value for field, value in entry.items() if field != "source"}
+            for key, entry in classification.items()}
+
+
 def _classification_digest(members: list[str], classification: dict, revision: int) -> str:
-    payload = {"members": members, "classification": classification, "revision": revision}
+    payload = {"members": members, "classification": _intent(classification), "revision": revision}
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -843,7 +849,7 @@ def _pass_view(conn: sqlite3.Connection, stream_id: str, row: dict[str, Any]) ->
         "revision": row["revision"],
         "members": json.loads(row["member_ids_json"]),
         "first_responses": json.loads(row["first_response_json"]),
-        "classification": json.loads(row["classification_json"]),
+        "classification": _intent(json.loads(row["classification_json"])),
         "dispatches": _input_dispatches(conn, stream_id, json.loads(row["member_ids_json"])),
         "reply_sets": _reply_sets_for_pass_conn(conn, stream_id, row),
         "created_at": row["created_at"],
@@ -997,10 +1003,12 @@ def _without_about(classification):
 
 
 def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, unavailable=False, replay=False,
-                                    stream=None, correction=False, ledger=None) -> dict[str, dict]:
-    """Normalize each input's exact tags, optional status hints and none reason, reusing the
-    tag parser, exclusivity rule and single-line reason validator. Raises on any
-    invalid member so a classify request validates atomically."""
+                                    stream=None, correction=False, ledger=None, previous=None) -> dict[str, dict]:
+    """Normalize each input's exact tags, optional status hints, none reason and Home decision,
+    reusing the tag parser, exclusivity rule and single-line reason validator. Raises on any
+    invalid member so a classify request validates atomically. A correction passes the
+    saved entries as ``previous`` so a tag-only edit keeps its Home decision."""
+    import home_discussion
     import thread_tags
     from thread_status_enforcement import enabled
     fields = {"tags", "none_reason"}
@@ -1008,6 +1016,9 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
         fields.add("about_thread_ids")
     if replay or enabled(conn):
         fields.add("status_by_thread")
+    discussions = not replay and home_discussion.enabled(conn)
+    if replay or discussions:
+        fields.add("home_decision")
     kinds = thread_tags.routing_kinds(conn, unavailable=unavailable)
     retain_threads_only = correction and "thread" not in kinds
     if retain_threads_only:
@@ -1061,6 +1072,15 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             entry["status_by_thread"] = hints
         if "about_thread_ids" in spec:
             entry["about_thread_ids"] = about_ids(spec["about_thread_ids"])
+        prior = (previous or {}).get(input_id)
+        if replay:
+            if "home_decision" in spec:
+                entry["home_decision"] = spec["home_decision"]
+        elif input_id in required and (discussions or prior):
+            # Off still keeps a saved decision and its idea tag on a tag-only edit.
+            home_discussion.validate(conn, stream, input_id, entry, spec, prior if previous is not None else None)
+        elif "home_decision" in spec:
+            raise ValueError("assistant_classify_tags_invalid")
         classification[input_id] = entry
     return classification
 
@@ -1093,10 +1113,12 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
          json.dumps(remaining, separators=(",", ":")),
          json.dumps(decisions, sort_keys=True, separators=(",", ":"), ensure_ascii=False), deferred, now, now,
          "pending" if remaining else "final"))
+    import home_discussion
+    home_discussion.sync(conn, stream_id, decisions)
     committed = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
     return {"status": "committed", **({"delegated": delegated} if delegated else {}),
             "receipt": {"request_id": request_id, "revision": 1,
-            "members": members, "classification": classification}, "pass": _pass_view(conn, stream_id, committed)}
+            "members": members, "classification": _intent(classification)}, "pass": _pass_view(conn, stream_id, committed)}
 
 
 def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str, request_id: str,
@@ -1153,15 +1175,18 @@ def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, di
         raise ValueError("assistant_classify_revision_conflict: refresh with "
                          + pending_replies_command(stream_id, dispatch_id))
     members = set(json.loads(pass_row["member_ids_json"]))
-    validated = _validate_classification_inputs(conn, corrections, stream=stream_id, correction=True, ledger=ledger)
     for member in corrections:
         if member not in members:
             raise ValueError("assistant_classify_correction_member_unknown")
         if _member_answered_conn(conn, stream_id, member):
             raise ValueError("assistant_classify_correction_member_answered")
+    validated = _validate_classification_inputs(conn, corrections, stream=stream_id, correction=True, ledger=ledger,
+                                                previous=json.loads(pass_row["classification_json"]))
+    import home_discussion
     import thread_tags
     thread_tags.file_classification(conn, stream_id, validated, actor_stream_id, actor_generation, correction=True, ledger=ledger)
     _revise_pass_conn(conn, pass_row, validated, now)
+    home_discussion.sync(conn, stream_id, validated)
     updated = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
     return {"status": "corrected", "pass": _pass_view(conn, stream_id, updated)}
 
@@ -1708,6 +1733,12 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
             if any(i not in open_inputs for i in others):
                 raise ValueError("assistant_publish_reply_unverified")
             closing = [open_inputs[i] for i in others]
+    if not combined_ack and (canonical_payload.get("response_state") == "final" or publish_kind == "result"):
+        # Every writer path, grouped member and result shares this one Home final guard.
+        import home_discussion
+        members = [m for m in [reply_to_message_id, *(m["input_identity"] for m in closing)] if m]
+        if members:
+            home_discussion.check_final(conn, stream_id, list(dict.fromkeys(members)), canonical_payload)
     birth = _projection_birth(conn, stream_id, destination)
     event_key = hashlib.sha256(event_json.encode("utf-8")).hexdigest()
     identity = "assistant-publish:" + publication_key
@@ -3107,6 +3138,10 @@ class _RoutingStoreMixin:
             required = _home_thread_tags(conn, stream_id, pending_ids)
             if required:
                 base["required_thread_tags"] = required
+                import home_discussion
+                classified = set(json.loads(unfinished["member_ids_json"])) if unfinished else set()
+                if home_discussion.enabled(conn) and (needed := sorted(required.keys() - classified)):
+                    base["home_decisions_required"] = needed
             if unfinished is None:
                 if pending_ids:
                     key = "classify:" + pending[0]["dispatch_id"]

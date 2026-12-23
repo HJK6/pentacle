@@ -1142,6 +1142,7 @@ class Server:
             **{f"coordination.queue.{action}": self._on_gate_queue for action in GATE_VERBS},
             "assistant.publish": self._on_assistant_publish,
             "assistant.classify": self._on_assistant_classify,
+            "assistant.open-discussion": self._on_assistant_classify,
             "assistant.pending-replies": self._on_assistant_pending_replies,
             **{"assistant.owed." + action: self._on_assistant_owed
                for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume",
@@ -2928,7 +2929,10 @@ class Server:
             # await_spawn can park at boot or on a read without blocking the actor's sends.
             unlocked_read = verb in self.lock_free_reads or (
                 verb in {"work_lanes.show", "work_lanes.list", "list_sessions"} and self._lane_updates_enabled(dispatch_msg))
-            if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
+            # A Home opening rechecks desk authority in each of its own transactions
+            # and must not hold the desk's actor lock across the planner launch.
+            if actor_reset is not None and verb not in {'spawn','assistant.open-discussion',
+                                                        'await_report','notification.await','request_stream_events',
                                                         'event.push','await_spawn'} and not unlocked_read:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)

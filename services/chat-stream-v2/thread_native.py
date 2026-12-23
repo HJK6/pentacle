@@ -32,6 +32,16 @@ def body_hash(row):
     return hashlib.sha256(row["event_json"].encode()).hexdigest()
 
 
+def _home_opening(conn, stream, claim):
+    """The one hidden Home opening precedes its atomic registration. Match only that exact claim."""
+    meta = json.loads(claim["meta_json"])
+    request = meta.get("_home_opening")
+    if not request or request != claim["request_id"] or meta.get("_registered_chat"):
+        return None
+    return conn.execute("""SELECT * FROM v2_home_discussions WHERE send_key=? AND target=? AND receipt_id=?
+        AND thread_id IS NOT NULL""", (request, stream, claim["receipt_id"])).fetchone()
+
+
 def registration(conn, stream, rows):
     """Registration is bounded by the first admission, including failed attempts."""
     from store import _send_attempt_lifecycle, _send_is_alias
@@ -42,11 +52,21 @@ def registration(conn, stream, rows):
     scope = _send_attempt_lifecycle(conn, [r for r in rows if r["receipt_id"] == first["receipt_id"]])
     if not scope:
         return None
-    return conn.execute("""SELECT c.*, f.position AS floor,t.stream_id AS parent
+    chat = conn.execute("""SELECT c.*, f.position AS floor,t.stream_id AS parent
         FROM v2_thread_chats c JOIN v2_threads t USING(thread_id)
         JOIN v2_thread_filing_state f ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
         WHERE c.stream_id=? AND c.generation=? AND f.source IN ('desk_chat_started','plus_started')
         AND f.position<?""", (stream, scope[1], first["receipt_rowid"])).fetchone()
+    home = None if chat else _home_opening(conn, stream, first)
+    if home and home["target_generation"] == scope[1]:
+        # Exposure registered this Chat in the same transaction that recorded the opening receipt.
+        chat = conn.execute("""SELECT c.*, f.position AS floor,t.stream_id AS parent
+            FROM v2_thread_chats c JOIN v2_threads t USING(thread_id)
+            JOIN v2_thread_filing_state f ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
+            WHERE c.stream_id=? AND c.generation=? AND c.thread_id=? AND c.spawn_key=?
+            AND f.source='desk_chat_started'""",
+            (stream, scope[1], home["thread_id"], thread_chat.DESK_CHAT + home["thread_id"])).fetchone()
+    return chat
 
 
 def _unsubmitted(rows):
@@ -98,6 +118,17 @@ def _at_admission(conn, chat, claim):
     from thread_lifecycle import STATE_EVENTS
 
     original = json.loads(claim["meta_json"]).get("_registered_chat")
+    home = None if original else _home_opening(conn, chat["stream_id"], claim)
+    if home:
+        # The recorded exposure assignment, never a timestamp inference.
+        if ((home["thread_id"], home["target_generation"]) != (chat["thread_id"], chat["generation"])
+                or not conn.execute("""SELECT 1 FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
+                    WHERE e.thread_id=? AND e.sequence=? AND e.operation='lead_set'
+                    AND l.lead_stream_id=? AND l.lead_generation=?""",
+                    (chat["thread_id"], home["assignment_sequence"], chat["stream_id"], chat["generation"])).fetchone()):
+            return None
+        return dict(stream_id=chat["stream_id"], generation=chat["generation"], thread_id=chat["thread_id"],
+                    registration=chat["spawn_key"], parent=chat["parent"], assignment_sequence=home["assignment_sequence"])
     if original:
         if (original.get("stream_id"), original.get("generation"), original.get("thread_id"),
                 original.get("registration"), original.get("parent")) != (
@@ -216,6 +247,9 @@ def _revision(conn, assignment, request, source, receipts, *, historical=False, 
     claim = winning_claim(conn, receipts)
     original = admission(conn, stream, receipts, claim=claim, read_only=read_only)
     if not claim or not original or not receipt or receipt["receipt_id"] != claim["receipt_id"]:
+        return None
+    home = _home_opening(conn, stream, claim)
+    if home and (home["birth"] != source["session_created_at"] or claim is not receipts[0]):
         return None
     meta = json.loads(receipt["meta_json"])
     proof = meta.get("_input_proof") or {}

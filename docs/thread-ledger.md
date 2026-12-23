@@ -842,6 +842,122 @@ that would lose its lead blocks cleanup.
 These decisions need no setting. Untouched legacy threads retain their
 original commands.
 
+### Discuss an idea from protected Home
+
+`assistant.home.discussions` is `off` by default. Only a registered
+operator can set it to `enforce`. Enforcement requires protected Home,
+first-reply enforcement, V2 append, filing and the `idea` and `thread`
+kinds. Turn the switch off before you change any of them. Status marks
+are independent. Either switch can change without the other. A
+discussion grants no authority to build.
+
+When the switch is on, `assistant pending-replies` lists the protected
+Home inputs without a decision in `home_decisions_required`. Add one
+`home_decision` to each listed member in the usual `assistant classify`
+map. Keep the required Home `thread:` tag as the only thread tag.
+A protected Home input takes no `status_by_thread` hint in any mode,
+because the Home thread is not an ordinary thread. `about_thread_ids`
+stay optional and independent. This Start selects one exact quote.
+
+```json
+{
+  "input-1": {
+    "tags": ["thread:thr-0123456789abcdef0123456789abcdef", "idea"],
+    "home_decision": {
+      "kind": "new_discussion", "title": "Color choices",
+      "quotes": ["Which blue works?"], "attachment_ids": []
+    }
+  }
+}
+```
+
+- `new_discussion` needs the `idea` tag and a short `title`. Select the
+  whole input with `"whole": true`, or give unique, ordered,
+  nonoverlapping exact `quotes`. Always include `attachment_ids`, using
+  the selected image keys or an empty list. An image alone is enough.
+  Only a whole transcript keeps its voice duration. An optional private
+  `fix_reason` records a separate clear action.
+- `continue` needs one `reference`: an earlier Home `message:ID` from the
+  same operator, or an existing ordinary `thread:ID`.
+- `direct_action` needs a private `reason` on one nonblank line of at
+  most 200 characters.
+- `no_action` takes no other fields.
+
+A missing decision, an unknown field or an invalid selection rejects the
+whole batch and writes nothing. A retry with the same request ID replays
+the saved decision, even after the switch is turned off. The daemon's
+source pin is never part of the replay. A correction can change the
+decision of an unanswered member only. A tag-only correction keeps the
+decision. Removing `idea` from a saved Start is refused in every mode.
+Turning the switch off permanently retires pending Starts. An unanswered
+input can still change to another decision. Correcting it back to a Start
+returns `home_discussion_retired`. Editing tags alone never reopens it.
+
+Each Start creates one durable duty. Acknowledge the reply set within 60
+seconds. Until the Start opens, the writer refuses any final or result
+that covers it, alone or in a group. After acknowledgment each member
+proceeds separately. Run this promptly for each Start, using the revision
+from `pending-replies`.
+
+```sh
+agent-orch assistant open-discussion --dispatch-id DISPATCH --expected-revision REVISION
+```
+
+The daemon reconstructs the selection from the original Home receipt. It
+claims the Start once, stages a private planner and sends only the
+selection as that planner's first turn. It then shows the Chat and its
+first turn together. The Chat takes the `title` from the saved decision.
+
+A repeat of the command reads back the result or finishes an already
+proven registration. It never launches or sends again. The command keeps
+the dispatch and revision only. It accepts no delivery flags.
+
+The new Chat starts without a home lane, and the daemon never guesses
+one. A Home Chat takes no title hint, since its title comes from the saved
+decision.
+
+`pending-replies` also returns `home_handoffs` to the current desk,
+including after a restart or transfer. Each item names what is still
+missing: `acknowledgment`, `start`, `planner`, `opening`, `lead`, `answer`
+or `linked_final`. Before acknowledgment the item has no command. Use the
+reply set's usual `ack_command`. The launch command appears only after
+the acknowledgment. When the planner's first answer is verified, the item
+includes the exact `final_message`. Publish it once as the Start's final.
+The writer rejects any other text, a grouped final and a result. That final
+answers the Start. While Home is on, any later final or result that covers
+it returns `home_discussion_completed`. A grouped attempt can be rejected
+earlier by the ordinary membership checks. A retry with the same request ID
+still replays the credited final.
+
+An unclaimed Start includes its `command` only for the original owner of
+the reply pass or its host-transfer successor. A desk rebound after the
+pass sees the duty with `blocked: "owner_unavailable"` and no command. It cannot start the launch. Any current desk can repeat
+the command for an already claimed Start to read back or finish its proof.
+
+After acknowledgment, withdraw a Start only for a later operator
+cancellation or correction.
+
+```sh
+agent-orch assistant open-discussion --dispatch-id DISPATCH --expected-revision REVISION \
+  --withdraw message:LATER_ID --reason "Vamshi cancelled the idea."
+```
+
+Withdrawal releases the final and keeps every delivery record. It never
+opens a replacement. Turning the switch off releases every Home final at
+once. Saved decisions and receipts stay readable.
+
+Before you start a daemon older than Home discussions, let the desk
+finish or withdraw each Start that `pending-replies` lists. Then record the
+Starts that remain, for manual recovery:
+
+```sh
+sqlite3 /path/to/sessions.db "SELECT stream_id, input_id, dispatch_id, thread_id, claimed_at, failure
+  FROM v2_home_discussions WHERE stopped IS NULL AND completed_at IS NULL"
+```
+
+The older daemon ignores `v2_home_discussions` and does not guard those
+Starts' finals.
+
 ### Start a new idea with a planner
 
 The assistant handles intake. The ledger stores a choice for the assistant

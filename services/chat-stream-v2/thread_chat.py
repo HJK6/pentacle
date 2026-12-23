@@ -458,8 +458,24 @@ async def spawn(ledger, args, auth):
     # A lost response reuses both the daemon's spawn receipt and the thread registration.
     token = "thread-chat-" + hashlib.sha256(f"{actor}/{key}".encode()).hexdigest()
     proof = {k: v for k, v in auth.items() if k != "current_operator"}
+    session = await launch(ledger, {k: args[k] for k in fields}, proof, token)
+
+    def bind(conn):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not thread_start.available(conn, ledger, auth):
+                raise ValueError("thread_spawn_unavailable")
+            return bind_ready(conn, ledger, actor, None, token, session)
+
+    result = await ledger.write(bind, settle_on_cancel=True)
+    # A title set before binding is copied now. Later titles follow from rename.
+    await follow(ledger, session["stream_id"])
+    return result
+
+
+async def launch(ledger, choices, proof, token):
     result = await ledger.server._on_spawn({
-        **{k: args[k] for k in fields}, "schema": "SpawnRequestV2", "spawn_profile": "desktop_manual",
+        **choices, "schema": "SpawnRequestV2", "spawn_profile": "desktop_manual",
         "request_id": token, "idempotency_key": token, "_auth_context": proof,
     })
     sid = result.get("stream_id")
@@ -479,43 +495,41 @@ async def spawn(ledger, args, auth):
             or session.get("status", "open") != "open"
             or result.get("stream_id") != sid or session.get("stream_id") != sid):
         raise ValueError(result.get("error_code") or "thread_spawn_unavailable")
+    return session
 
-    def bind(conn):
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if (not thread_start.available(conn, ledger, auth)
-                    or not thread_leads.seat_active(conn, sid, generation)):
-                raise ValueError("thread_spawn_unavailable")
-            parent = ledger.composite_stream
-            prior = conn.execute("SELECT * FROM v2_thread_chats WHERE spawn_key=?", (token,)).fetchone()
-            if prior:
-                if (prior["stream_id"], prior["generation"]) != (sid, generation):
-                    raise ValueError("thread_spawn_conflict")
-                identity = prior["thread_id"]
-                item = registry.request(conn, parent, "thread.show", {"thread_id": identity}, actor, None)
-                if item["state"] != "open" or item.get("merged_into"):
-                    raise ValueError("thread_spawn_unavailable")
-            else:
-                title = session.get("display_name") or session.get("title")
-                if not title or placeholder(title) or session.get("title_source") == "placeholder":
-                    title = f"New chat · {session['host']}"
-                opened = registry.request(conn, parent, "thread.open", {"title": title}, actor, None)
-                identity = opened["thread_id"]
-                registry.request(conn, parent, "thread.lead.set", {"thread_id": identity, "stream": sid},
-                                 actor, None, front_desk=front_desk_spec(ledger.composite))
-                conn.execute("INSERT INTO v2_thread_chats VALUES (?,?,?,?)", (identity, token, sid, generation))
-                conn.execute("INSERT INTO v2_thread_title_origins(thread_id,stream_id,generation) VALUES (?,?,?)",
-                             (identity, sid, generation))
-                conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
-                    VALUES ('plus_started',?,?,?)""", (sid, identity, tags.send_receipt_high_water(conn)))
-            if not thread_leads.lead_may_read(conn, sid, generation, identity):
-                raise ValueError("thread_spawn_unavailable")
-            return {"thread_id": identity, "chat": {"stream_id": sid, "generation": generation}}
-
-    result = await ledger.write(bind, settle_on_cancel=True)
-    # A title set before binding is copied now. Later titles follow from rename.
-    await follow(ledger, sid)
-    return result
+def bind_ready(conn, ledger, actor, actor_generation, token, session, *, title=None):
+    sid, generation = session["stream_id"], session["session_generation"]
+    if not thread_leads.seat_active(conn, sid, generation):
+        raise ValueError("thread_spawn_unavailable")
+    parent = ledger.composite_stream
+    prior = conn.execute("SELECT * FROM v2_thread_chats WHERE spawn_key=?", (token,)).fetchone()
+    if prior:
+        if (prior["stream_id"], prior["generation"]) != (sid, generation):
+            raise ValueError("thread_spawn_conflict")
+        identity = prior["thread_id"]
+        item = registry.request(conn, parent, "thread.show", {"thread_id": identity}, actor, actor_generation)
+        if item["state"] != "open" or item.get("merged_into"):
+            raise ValueError("thread_spawn_unavailable")
+    else:
+        if not title:
+            title = session.get("display_name") or session.get("title")
+            if not title or placeholder(title) or session.get("title_source") == "placeholder":
+                title = f"New chat · {session['host']}"
+        opened = registry.request(conn, parent, "thread.open", {"title": title}, actor, actor_generation)
+        identity = opened["thread_id"]
+        registry.request(conn, parent, "thread.lead.set", {"thread_id": identity, "stream": sid},
+                         actor, actor_generation, front_desk=front_desk_spec(ledger.composite))
+        if actor_generation is not None:
+            register_existing(conn, {"thread_id": identity, "stream_id": parent}, dict(stream_id=sid, generation=generation))
+        else:
+            conn.execute("INSERT INTO v2_thread_chats VALUES (?,?,?,?)", (identity, token, sid, generation))
+            conn.execute("INSERT INTO v2_thread_title_origins(thread_id,stream_id,generation) VALUES (?,?,?)",
+                         (identity, sid, generation))
+            conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
+                VALUES ('plus_started',?,?,?)""", (sid, identity, tags.send_receipt_high_water(conn)))
+    if not thread_leads.lead_may_read(conn, sid, generation, identity):
+        raise ValueError("thread_spawn_unavailable")
+    return {"thread_id": identity, "chat": {"stream_id": sid, "generation": generation}}
 
 
 def send_binding(conn, stream, generation=None, *, actor=None):
