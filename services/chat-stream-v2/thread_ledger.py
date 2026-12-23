@@ -1144,6 +1144,9 @@ class ThreadLedger:
                 return thread_lead_reply.reply(conn, self, args, auth)
             if action == "thread.post":
                 return thread_lead_publish.post(conn, self.composite_stream, args, auth, ledger=self)
+            if action == "thread.file" and "filing_mode" in args:
+                role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
+                return organization.file_home_lane(conn, self, args, actor, generation, role=role)
             role, actor, generation = self._authorize(conn, action, auth)
             if action.startswith("thread."):
                 thread_home.require_ordinary(conn, identity, args.get("survivor_id"))

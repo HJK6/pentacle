@@ -197,6 +197,70 @@ def filing(conn, identity):
             "color_key": (resolve_hue(hue[0]) if hue else None) or "gray", "mark": identity}
 
 
+def _home_filing_sources(conn, ledger, identity):
+    """Allow a proved ordinary Plus registration for this metadata write only."""
+    import thread_chat
+    import thread_direct
+    import thread_public_append as native
+
+    sources, missing = native._source_scope(conn, ledger, identity)
+    thread_home.require_ordinary(conn, *sources)
+    checker = getattr(ledger, "public_append_standing_checker", None)
+    if sources == [identity] and len(missing) == 1:
+        chat = thread_chat._plus(conn, identity)
+        if (chat and not thread_direct.reserved_name(chat["stream_id"])
+                and thread_direct.membership(conn, chat["stream_id"]) is None):
+            registered = conn.execute("""SELECT 1 FROM v2_thread_filing_state
+                WHERE source='plus_started' AND subject_stream=? AND subject_id=?""",
+                (chat["stream_id"], identity)).fetchone()
+            binding = {"stream_id": chat["stream_id"], "generation": chat["generation"]}
+            if registered and (thread_chat._visible_lead(conn, ledger.composite_stream, identity, binding)
+                               or thread_chat.manual_source(conn, ledger.composite_stream, identity)):
+                return native._nonstanding_sources(conn, sources, checker)
+    return native._public_sources(conn, ledger, identity, checker)
+
+
+def file_home_lane(conn, ledger, args, actor, generation, *, role):
+    """The marked route authorizes only a strict, current home-lane edit."""
+    import thread_leads
+
+    registry.require_enabled(conn)
+    transport = {"type", "request_id", "msg_id", "client", "from_stream_id", "stream_token",
+                 "_auth_context", "_client_websocket"}
+    required = {"thread_id", "filing_mode", "expected_filing", "home_lane"}
+    if args.get("filing_mode") != "home_lane_v1" or set(args) - transport != required:
+        raise ValueError("thread_filing_invalid")
+    if role not in {"desk", "seat"} or not generation or not thread_leads.seat_active(conn, actor, generation):
+        raise ValueError("thread_ledger_unauthorized")
+    if tags.setting(conn, tags.APPEND_V2) != "on" or tags.setting(conn, tags.EVOLUTION) != "off":
+        raise ValueError("thread_evolution_disabled")
+    identity, home, expected = args["thread_id"], args["home_lane"], args["expected_filing"]
+    if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
+        raise ValueError("thread_id_invalid")
+    thread_home.require_ordinary(conn, identity)
+    current = registry._show(conn, ledger.composite_stream, identity)
+    if current["state"] != "open" or current["canonical_thread_id"] != identity or current["merged_into"] is not None:
+        raise ValueError("thread_not_open")
+    if role == "seat" and (thread_leads.current_lead(conn, identity) != {"stream_id": actor, "generation": generation}
+                           or not thread_leads.lead_may_read(conn, actor, generation, identity)):
+        raise ValueError("thread_ledger_unauthorized")
+    _home_filing_sources(conn, ledger, identity)
+    prior = filing(conn, identity)
+    if prior["operator_override"]:
+        raise ValueError("thread_filing_locked")
+    if prior["linked_lanes"] or prior["goal"] is not None:
+        raise ValueError("thread_filing_invalid")
+    if home is not None and (not isinstance(home, str) or not tags.LANE_ID.fullmatch(home) or not conn.execute(
+            "SELECT 1 FROM v2_assistant_composite_lanes WHERE stream_id=? AND lane_id=?",
+            (ledger.composite_stream, home)).fetchone()):
+        raise ValueError("thread_filing_invalid")
+    if type(expected) is not int or expected < 0 or expected != prior["sequence"]:
+        raise ValueError("thread_filing_stale")
+    result = prior if prior["home_lane"] == home else _record_filing(
+        conn, identity, actor, generation, [home] if home is not None else [], None)
+    return {**result, "text": f"{identity} filed at sequence {result['sequence']}: {home or 'unassigned'}"}
+
+
 def file_thread(conn, ledger, args, actor, generation, *, role):
     """The first lane on a filing event is home. Never reassign the work or copy messages."""
     registry.require_enabled(conn)
@@ -251,6 +315,10 @@ def file_thread(conn, ledger, args, actor, generation, *, role):
     expected = args.get("expected_filing")
     if type(expected) is not int or expected != prior["sequence"]:
         raise ValueError("thread_filing_stale")
+    return _record_filing(conn, identity, actor, generation, lanes, goal)
+
+
+def _record_filing(conn, identity, actor, generation, lanes, goal):
     event = conn.execute("""INSERT INTO v2_thread_events(thread_id,operation,actor,actor_generation,created_at)
         VALUES (?,'filed',?,?,?)""", (identity, actor, generation, tags.timestamp()))
     entry = registry.resolve(conn, event.lastrowid)

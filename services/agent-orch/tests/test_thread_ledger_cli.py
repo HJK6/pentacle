@@ -60,6 +60,12 @@ def test_publish_parser_supports_repeated_tag(tail):
     (["thread", "reopen", "key"], "thread.reopen", {"thread_id": "key"}),
     (["thread", "finish", "key"], "thread.finish", {"thread_id": "key"}),
     (["thread", "show", "key"], "thread.show", {"thread_id": "key"}),
+    (["thread", "show", "key", "--include-context"], "thread.show",
+     {"thread_id": "key", "include_context": True}),
+    (["thread", "file", "key", "--expected-filing", "0", "--home-lane", "wl-example"], "thread.file",
+     {"thread_id": "key", "filing_mode": "home_lane_v1", "expected_filing": 0, "home_lane": "wl-example"}),
+    (["thread", "file", "key", "--expected-filing", "27", "--clear"], "thread.file",
+     {"thread_id": "key", "filing_mode": "home_lane_v1", "expected_filing": 27, "home_lane": None}),
     (["thread", "list", "--state", "parked"], "thread.list", {"state": "parked"}),
     (["timeline", "--thread", "key", "--kind", "thread_event"], "timeline", {"thread": "key", "kind": "thread_event"}),
     (["thread", "lead", "set", "key", "--stream", "fixture:seat"], "thread.lead.set",
@@ -97,6 +103,27 @@ def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     assert args.func(args) == 0
     assert seen == [{"type": "thread_ledger." + verb, **fields}]
     assert capsys.readouterr().out == "ledger output\n"
+
+
+@pytest.mark.parametrize("tail", [
+    ["--home-lane", "wl-example"],
+    ["--expected-filing", "0"],
+    ["--expected-filing", "0", "--home-lane", "wl-example", "--clear"],
+    ["--expected-filing", "-1", "--clear"],
+    ["--expected-filing", "1.2", "--clear"],
+    ["--expected-filing", "false", "--clear"],
+])
+def test_thread_file_parser_rejects_incomplete_or_ambiguous_mutation(tail):
+    with pytest.raises(SystemExit) as error:
+        cli.build_parser().parse_args(["thread-ledger", "thread", "file", "key", *tail])
+    assert error.value.code == 2
+
+
+def test_thread_file_is_not_a_transport_retry_verb():
+    from agent_orch.wsclient import _is_rpc_retry_eligible
+
+    assert not _is_rpc_retry_eligible({"type": "thread_ledger.thread.file", "filing_mode": "home_lane_v1",
+                                       "request_id": "lost-reply", "expected_filing": 7, "home_lane": None})
 
 
 def test_send_file_passes_daemon_tags_and_errors(monkeypatch, capsys):

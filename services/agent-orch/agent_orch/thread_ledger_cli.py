@@ -7,7 +7,7 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "tag.add", "tag.remove", "tags", "timeline", "audit", "rebuild", "brief", "setting.get", "setting.set",
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
     "request", "rows.list", "rows.set", "rows.remove",
-    "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list",
+    "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list", "thread.file",
     "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply",
     "thread.read.v2", "thread.answer.v2",
     "thread.merge.preview", "thread.merge", "thread.merge.undo.preview", "thread.merge.undo",
@@ -17,7 +17,17 @@ FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "be
           "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
           "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
           "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags",
-          "owes", "owes_due", "owes_lane", "updates", "closes")
+          "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane")
+
+
+def _filing_sequence(value):
+    try:
+        sequence = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a nonnegative filing sequence") from None
+    if sequence < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative filing sequence")
+    return sequence
 
 
 def _after_key(value):
@@ -77,6 +87,18 @@ def register(subparsers, handler):
         command.add_argument("thread_id")
         if action == "rename":
             command.add_argument("--title", required=True, help="One plain line")
+        if action == "show":
+            command.add_argument("--include-context", action="store_true", default=None,
+                                 help="Include authorized filing and thread context")
+    filing = verb(threads, "file", "Set or clear the home lane using the current filing sequence", "thread.file")
+    filing.add_argument("thread_id")
+    filing.add_argument("--expected-filing", required=True, type=_filing_sequence,
+                        help="Sequence from contextual thread show")
+    placement = filing.add_mutually_exclusive_group(required=True)
+    placement.add_argument("--home-lane", help="Existing lane ID")
+    placement.add_argument("--clear", dest="home_lane", action="store_const", const=None,
+                           help="Clear the current home lane")
+    filing.set_defaults(filing_mode="home_lane_v1")
     for name, action in (("merge", "thread.merge"), ("undo", "thread.merge.undo")):
         preview = verb(threads, name + "-preview", "Inspect revisions and affected work", action + ".preview")
         change = verb(threads, name, "Apply the reviewed " + name + " decision", action)

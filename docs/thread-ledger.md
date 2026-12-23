@@ -489,12 +489,28 @@ and the current revision. Use `file` with `thread_id`, `expected_filing`
 `linked_lanes` and `goal`. The home lane supplies the color. A null home
 clears filing. An operator override prevents later automatic changes.
 
-With `thread.evolution.writes` off and `thread.append.v2.enabled` on, only
-the current desk may file an open ordinary thread. Supply a home lane and
-`expected_filing: 0` for the initial placement or its exact retry. A retry
-after any later filing is stale, even if the lane matches. This path excludes
-private threads and the protected assistant home. Adding links or a goal,
-moving the thread and clearing the lane require evolution writes.
+With `thread.evolution.writes` off and `thread.append.v2.enabled` on,
+the current desk or the exact current active lead may assign, move or clear
+the home lane of an open ordinary thread. Read the current filing first:
+
+```sh
+agent-orch thread-ledger thread show THREAD_ID --include-context --json
+agent-orch thread-ledger thread file THREAD_ID --expected-filing 0 --home-lane LANE_ID
+agent-orch thread-ledger thread file THREAD_ID --expected-filing FILING_SEQUENCE --clear --json
+```
+
+Use the `filing.sequence` returned by the current contextual show. The file
+command sends `filing_mode: "home_lane_v1"` with precisely `thread_id`,
+`expected_filing` and `home_lane` (explicit null for clear). Each changed
+placement records a new filing sequence. A matching sequence and value add
+no event. A stale sequence conflicts even for the same value. After a lost
+reply or conflict, read again before deciding whether a change is needed.
+The narrow mode excludes protected Home, private/direct or ambiguous
+sources, merged and non-open threads, operator overrides, linked lane or
+goal filings, and unauthenticated or former leads. It accepts a proved
+ordinary Plus Chat without extending that Chat's send or append authority.
+Existing unmarked requests retain their initial-desk-placement and legacy
+evolution rules, including exact initial-placement retry and registration.
 
 To open an existing visible Chat from an ordinary thread on request, the
 current desk opens the thread and assigns the existing seat with
