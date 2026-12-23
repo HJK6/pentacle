@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -22,8 +23,12 @@ ROOT = Path(__file__).resolve().parents[3]
 
 @pytest.fixture
 def design_library(tmp_path):
+    node = shutil.which("node")
+    if node is None or not (ROOT / "node_modules" / "esbuild").is_dir():
+        # Python-only gate profiles do not install the Design bundler.
+        pytest.skip("node or node_modules/esbuild is not available")
     library = tmp_path / "library"
-    subprocess.run(["node", "-e", '''
+    subprocess.run([node, "-e", '''
       const fixture = require('./test/fixtures/design_library.cjs');
       const library = require('./lib/design_library.cjs');
       (async () => {
