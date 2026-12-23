@@ -355,6 +355,16 @@ function createCcHandlers({
       entries.set(key, entry);
       return entry.promise;
     });
+    // The lane updates feed: a daemon refusal is the caller's reply, so only a transport failure rejects.
+    const laneFeed = (method, channel) => target.handle(channel, (event, request = {}) => {
+      if (!authorizeLaneShow(event?.sender)) return Promise.reject(new Error('Lane updates unauthorized'));
+      return Promise.resolve(chatStreamClient[method](request || {})).catch(error => {
+        if (typeof error?.type === 'string' && error.type.startsWith('work_lanes.updates')) return error;
+        throw error;
+      });
+    });
+    laneFeed('workLanesUpdates', 'chat-stream:work-lanes-updates');
+    laneFeed('workLanesUpdatesSeen', 'chat-stream:work-lanes-updates-seen');
     target.handle('chat-stream:queued-send-now', (_event, host, sessionName, originalRequestId, optimisticId, expectedSessionGeneration) =>
       command(() => chatStreamClient.queuedSendNow({ host, sessionName, originalRequestId, optimisticId, expectedSessionGeneration })));
     target.handle('chat-stream:interrupt', (_event, host, sessionName, expectedSessionGeneration) =>

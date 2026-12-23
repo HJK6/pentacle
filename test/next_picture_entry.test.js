@@ -69,7 +69,7 @@ function start({ decode = async () => {} } = {}) {
       return { subscribe: noop, update: noop, mountCard: noop, leaveCard: noop, openCard: noop, showQuestion: noop };
     } },
     './question_notifications': { createQuestionNotifications: () => ({ frame: noop, refreshIdentities: async () => {} }) },
-    './lanes': { mountLanesCard: () => ({ render: noop }) },
+    './lanes': { mountLanesCard: () => ({ render: noop, visibilityChanged: noop }) },
     './design_viewer': {
       createDesignViewer(card, control) {
         card.innerHTML = '<header class="design-bar"><button class="design-full"></button><button aria-label="Close Design"></button></header>';

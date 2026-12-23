@@ -44,9 +44,9 @@ export function readableItemStage(member: WorkLaneMember | null | undefined): st
     const state = member.expected_wait?.state;
     return state === 'waiting' ? 'Waiting' : state === 'due' || state === 'ended' ? 'Review due' : 'Unverified';
   }
-  if (member?.lead_seat) return 'In progress';
   // readableWaiting in readableLanes; this file is required as source by the web renderer, so it stays import-free.
   if (member?.status === 'blocked' && member.expected_wait?.state === 'waiting') return 'Waiting';
+  if (member?.lead_seat) return 'In progress';
   const status = member?.status || member?.terminal;
   return status ? itemStageWords.get(status) ?? null : null;
 }

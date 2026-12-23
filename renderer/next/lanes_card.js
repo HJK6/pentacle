@@ -1,11 +1,10 @@
 'use strict';
 
 const { projectDotAt } = require('../../pentacle-chat-core/src/services/lanesMap.ts');
-const { readableAge, readableDay, readableHours, readableSentence, readableStopWord } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
-const { readableItemStage } = require('../../pentacle-chat-core/src/services/webLaneStatus.ts');
 
-// Drawing of the lanes card's first page and a lane's page: the phone's `LaneCard`, project group and road of stops, in the
-// card's own DOM. The view models come from `lanes.js`; this file only draws them and carries each element's test id.
+// Drawing of the lanes card's screens as the phone draws them (`ReadableLanes.tsx`, `RoadMarks.tsx`, `GoalProgress.tsx`), in
+// the card's own DOM and the Web theme's tokens. The view models come from `lanes.js`; this file only draws them and
+// carries each element's test id.
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -20,121 +19,280 @@ function actionButton(doc, label, text, className, parent, action) {
   const node = el(doc, 'button', className, parent);
   node.type = 'button';
   node.dataset.lanesAction = action;
-  node.setAttribute('aria-label', label);
+  if (label) node.setAttribute('aria-label', label);
   if (text != null) node.textContent = text;
   return node;
 }
 
-/** A goal's ring: its number among the goals not yet finished, an arc for progress, hatching for blocked work. */
-function numRing(doc, line, size) {
-  const kind = line.goalClass === 'done' ? 'done' : line.goalClass === 'working' || line.goalClass === 'moving' ? 'now'
-    : line.goalClass === 'blocked' ? 'blocked' : line.goalClass === 'waiting' ? 'waiting' : line.position === 'next' ? 'next' : 'later';
-  const ring = el(doc, 'span', `next-lanes-nr s-${kind}${line.goalClass === 'blocked' || line.needsYou ? ' warn' : ''}${line.goalClass === 'blocked' ? ' hatch' : ''}`);
-  ring.dataset.kind = line.goalClass;
-  ring.dataset.size = String(size);
-  ring.style.width = `${size}px`;
-  ring.style.height = `${size}px`;
-  const svg = doc.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('viewBox', '0 0 100 100');
-  const base = doc.createElementNS(SVG_NS, 'circle');
-  base.setAttribute('class', 'base'); base.setAttribute('cx', '50'); base.setAttribute('cy', '50'); base.setAttribute('r', '44');
-  base.setAttribute('stroke-width', kind === 'now' ? '5' : '4');
-  if (kind === 'later') base.setAttribute('stroke-dasharray', '5 9');
-  svg.appendChild(base);
-  if (kind === 'now' || kind === 'blocked') {
-    const c = 2 * Math.PI * 44;
-    const arc = doc.createElementNS(SVG_NS, 'circle');
-    arc.setAttribute('cx', '50'); arc.setAttribute('cy', '50'); arc.setAttribute('r', '44'); arc.setAttribute('fill', 'none');
-    arc.setAttribute('stroke', 'currentColor'); arc.setAttribute('stroke-width', '8'); arc.setAttribute('stroke-linecap', 'round');
-    arc.setAttribute('stroke-dasharray', `${Math.max(0.03, Math.min(1, line.fraction)) * c} ${c}`);
-    svg.appendChild(arc);
-  }
-  ring.appendChild(svg);
-  const label = el(doc, 'b', '', ring);
-  label.style.fontSize = `${Math.max(10, size * 0.44)}px`;
-  label.textContent = kind === 'done' ? '✓' : line.number != null ? String(line.number) : '';
-  return ring;
+function svgNode(doc, tag, attrs, parent) {
+  const node = doc.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
+  if (parent) parent.appendChild(node);
+  return node;
 }
 
-function pips(doc, parent, dots) {
-  const row = el(doc, 'span', 'next-lanes-pips', parent);
-  row.setAttribute('aria-hidden', 'true');
-  dots.dots.forEach((dot, index) => {
-    if (index) el(doc, 'i', `next-lanes-plink${dot === 'done' ? ' solid' : ''}`, row);
-    const pip = el(doc, 'i', `next-lanes-pip s-${dot}`, row);
-    pip.dataset.kind = dot;
-  });
-  if (dots.more > 0) el(doc, 'span', 'next-lanes-pips-more', row).textContent = `+${dots.more}`;
+function svgBox(doc, viewBox, className) {
+  const svg = svgNode(doc, 'svg', { viewBox, 'aria-hidden': 'true' });
+  if (className) svg.setAttribute('class', className);
+  return svg;
+}
+
+/* ---------- marks ---------- */
+
+/** A check, as the phone's `Check`. */
+function check(doc, className) {
+  const svg = svgBox(doc, '0 0 24 24', className);
+  svgNode(doc, 'path', { d: 'M5 12.5l4.5 4.5L19 7.5', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, svg);
+  return svg;
+}
+
+/** Blocked as a shape: a circle struck from bottom left to top right. */
+function struck(doc, className) {
+  const svg = svgBox(doc, '0 0 100 100', className);
+  const r = 41, d = r * Math.SQRT1_2;
+  svgNode(doc, 'circle', { cx: 50, cy: 50, r, fill: 'none', stroke: 'currentColor', 'stroke-width': 13 }, svg);
+  svgNode(doc, 'line', { x1: 50 - d, y1: 50 + d, x2: 50 + d, y2: 50 - d, stroke: 'currentColor', 'stroke-width': 17 }, svg);
+  return svg;
+}
+
+/** Waiting as a shape: a ring with a clock hand. */
+function clock(doc, className) {
+  const svg = svgBox(doc, '0 0 24 24', className);
+  svgNode(doc, 'circle', { cx: 12, cy: 12, r: 9.5, fill: 'none', stroke: 'currentColor', 'stroke-width': 2.4 }, svg);
+  svgNode(doc, 'path', { d: 'M12 6.5V12h4.5', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.4, 'stroke-linecap': 'round' }, svg);
+  return svg;
+}
+
+/** A decision as a shape: a diamond. */
+function diamond(doc, className) {
+  const svg = svgBox(doc, '0 0 24 24', className);
+  svgNode(doc, 'path', { d: 'M12 3.5L20.5 12 12 20.5 3.5 12z', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.4, 'stroke-linejoin': 'round' }, svg);
+  return svg;
+}
+
+/** A goal's badge glyph: a target. */
+function target(doc, className) {
+  const svg = svgBox(doc, '0 0 24 24', className);
+  svgNode(doc, 'circle', { cx: 12, cy: 12, r: 9, fill: 'none', stroke: 'currentColor', 'stroke-width': 2 }, svg);
+  svgNode(doc, 'circle', { cx: 12, cy: 12, r: 5, fill: 'none', stroke: 'currentColor', 'stroke-width': 2 }, svg);
+  svgNode(doc, 'circle', { cx: 12, cy: 12, r: 1.6, fill: 'currentColor' }, svg);
+  return svg;
+}
+
+/** An item's or a goal's mark: its kind as a shape. Only a working item's mark pulses; a goal's working mark has a halo. */
+function itemMark(doc, kind, { halo = false, pulse = false, testid } = {}) {
+  const mark = el(doc, 'span', `next-lanes-im k-${kind}${halo ? ' halo' : ''}${pulse ? ' pulse' : ''}`);
+  mark.setAttribute('aria-hidden', 'true');
+  mark.dataset.kind = kind;
+  if (testid) mark.dataset.testid = testid;
+  if (kind === 'done') mark.appendChild(check(doc));
+  else if (kind === 'needs') mark.textContent = '?';
+  else if (kind === 'blocked') mark.appendChild(struck(doc));
+  else if (kind === 'waiting') mark.appendChild(clock(doc));
+  else el(doc, 'i', '', mark);
+  return mark;
+}
+
+/** The needs-you mark: drawn as "?", spoken as "Needs your answer" in the name of the row that holds it (F8). */
+function questionMark(doc, parent, testid) {
+  const mark = el(doc, 'span', 'next-lanes-qm', parent);
+  mark.textContent = '?';
+  mark.setAttribute('role', 'img');
+  mark.setAttribute('aria-label', 'Needs your answer');
+  if (testid) mark.dataset.testid = testid;
+  return mark;
+}
+
+/** A badge with its progress as an arc from the top: the lane's goals or the goal's items done. */
+function progressBadge(doc, { size, fraction, tone = 'green', muted = false, glyph, testid }) {
+  const badge = el(doc, 'span', `next-lanes-badge t-${tone}${muted ? ' muted' : ''}`);
+  badge.style.width = `${size}px`;
+  badge.style.height = `${size}px`;
+  if (testid) badge.dataset.testid = testid;
+  const svg = svgBox(doc, '0 0 100 100', 'ring');
+  const r = 46, c = 2 * Math.PI * r, shown = Math.max(0, Math.min(1, fraction || 0));
+  svgNode(doc, 'circle', { class: 'track', cx: 50, cy: 50, r, 'stroke-width': muted ? 3 : 4 }, svg);
+  if (!muted && shown > 0) {
+    const arc = svgNode(doc, 'circle', { class: 'arc', cx: 50, cy: 50, r, fill: 'none', 'stroke-width': 6, 'stroke-linecap': 'round', 'stroke-dasharray': `${shown * c} ${c}` }, svg);
+    if (testid) arc.dataset.testid = `${testid}-arc`;
+  }
+  badge.appendChild(svg);
+  if (glyph) { glyph.classList.add('gly'); badge.appendChild(glyph); }
+  return badge;
+}
+
+/** A lane's badge: its icon inside the arc of its goals done. */
+function laneBadge(doc, deps, { lane, segments, quiet, size, testid }) {
+  return progressBadge(doc, { size, fraction: segments && segments.total ? segments.done / segments.total : 0, tone: quiet ? 'muted' : 'green', muted: quiet,
+    glyph: deps.glyph(lane), testid });
+}
+
+const GOAL_TONE = { blocked: 'yellow', queued: 'muted', waiting: 'muted' };
+/** A goal's badge: a target inside the arc of its items done. */
+function goalBadge(doc, { goal, goalClass, size, testid }) {
+  const glyph = el(doc, 'span', `next-lanes-target${goalClass === 'queued' ? ' muted' : ''}`);
+  glyph.appendChild(target(doc));
+  return progressBadge(doc, { size, fraction: goal && goal.total ? goal.done / goal.total : 0, tone: GOAL_TONE[goalClass] || 'green', muted: goalClass === 'queued', glyph, testid });
+}
+
+/** An item's badge: the page glyph in a ring of its tone. */
+function itemBadge(doc, { tone, testid }) {
+  const badge = el(doc, 'span', `next-lanes-badge plain t-${tone}`);
+  badge.style.width = '34px';
+  badge.style.height = '34px';
+  if (testid) badge.dataset.testid = testid;
+  const glyph = svgBox(doc, '0 0 24 24', 'gly');
+  svgNode(doc, 'path', { d: 'M5 3h10l4 4v14H5zM14 3v5h5M8 12h8M8 16h6', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, glyph);
+  badge.appendChild(glyph);
+  return badge;
+}
+
+/** A quiet lane's small ring with its icon, as the phone's `LaneMark`. */
+function quietMark(doc, deps, lane, size) {
+  const mark = el(doc, 'span', 'next-lanes-qring');
+  mark.style.width = `${size}px`;
+  mark.style.height = `${size}px`;
+  const glyph = deps.glyph(lane);
+  glyph.classList.add('gly');
+  mark.appendChild(glyph);
+  return mark;
+}
+
+/* ---------- bars ---------- */
+
+const part = (n, total) => `${total ? Math.max(0, Math.min(1, n / total)) * 100 : 0}%`;
+
+/** One bar in three stretches: finished, being worked on (lighter), blocked (hatched). */
+function segBar(doc, parent, segments, { width, testid } = {}) {
+  const bar = el(doc, 'span', `next-lanes-seg${width ? ' fixed' : ''}`, parent);
+  bar.setAttribute('aria-hidden', 'true');
+  if (width) bar.style.width = `${width}px`;
+  if (testid) bar.dataset.testid = testid;
+  for (const key of ['done', 'moving', 'blocked']) {
+    if (!(segments[key] > 0)) continue;
+    const stretch = el(doc, 'i', `s-${key}`, bar);
+    stretch.style.width = part(segments[key], segments.total);
+    if (testid) stretch.dataset.testid = `${testid}-${key}`;
+  }
+  return bar;
+}
+
+/** Bar, count, hours left and the likely day on one line. In a list (`cols`) bars share one width and the day sits at the right. */
+function meter(doc, parent, { segments, unit, hours, day, cols = false, hatch = false, testid }) {
+  if (!segments.total) {
+    const empty = el(doc, 'span', 'next-lanes-meter-empty', parent);
+    if (testid) empty.dataset.testid = `${testid}-empty`;
+    empty.textContent = 'no items yet';
+    return empty;
+  }
+  const row = el(doc, 'span', `next-lanes-meter${cols ? ' cols' : ''}`, parent);
+  if (testid) row.dataset.testid = testid;
+  segBar(doc, row, segments, { width: cols ? 92 : undefined, testid: testid && `${testid}-bar` });
+  const text = el(doc, 'span', 'next-lanes-meter-label', row);
+  if (testid) text.dataset.testid = `${testid}-label`;
+  el(doc, 'b', '', text).textContent = `${segments.done}/${segments.total}`;
+  text.append(`${unit ? ` ${unit}` : ''}${hours ? ` · ${hours}` : ''}`);
+  const dayNode = day ? (() => { const node = el(doc, 'span', `next-lanes-day${hatch ? ' muted' : ''}`); node.textContent = day; return node; })() : null;
+  if (dayNode && !cols) { text.append(' · '); text.appendChild(dayNode); }
+  if (dayNode && cols) { const right = el(doc, 'span', 'next-lanes-meter-day', row); right.appendChild(dayNode); }
   return row;
 }
 
+/** A checks bar; `width` gives the goal screen's short bar with its label after it in capitals. */
+function roadBar(doc, parent, { done, total, label, hatch = false, width, testid }) {
+  const row = el(doc, 'span', `next-lanes-roadbar${width ? ' short' : ''}`, parent);
+  if (testid) row.dataset.testid = testid;
+  const bar = el(doc, 'span', `next-lanes-roadbar-bar${hatch ? ' hatch' : ''}`, row);
+  bar.setAttribute('aria-hidden', 'true');
+  if (width) bar.style.width = `${width}px`;
+  const fill = el(doc, 'i', '', bar);
+  fill.style.width = part(done, total);
+  if (hatch && testid) bar.dataset.testid = `${testid}-hatch`;
+  const text = el(doc, 'span', 'next-lanes-roadbar-label', row);
+  if (testid) text.dataset.testid = `${testid}-label`;
+  el(doc, 'b', '', text).textContent = `${done}/${total}`;
+  text.append(label);
+  return row;
+}
+
+/* ---------- shared parts ---------- */
+
+/** Groups are set apart by their label and by space, never by a rule. */
+function sectionLabel(doc, parent, name, count, tone = 'muted') {
+  const title = el(doc, 'h3', `next-lanes-label t-${tone}`, parent);
+  title.dataset.testid = `next-lanes-section-${name.toLowerCase().replace(/\s+/g, '-')}`;
+  title.textContent = `${name}${count != null ? ` · ${count}` : ''}`;
+  return title;
+}
+
+const CHEVRON = 'M9 6l6 6-6 6';
+/** A fold: its name, its count and a chevron that turns when it is open. */
+function fold(doc, parent, { id, text, count, expanded, action, key }) {
+  const button = actionButton(doc, null, null, `next-lanes-fold${expanded ? ' open' : ''}`, parent, action);
+  button.dataset.testid = id;
+  if (key) button.dataset.foldKey = key;
+  if (expanded !== undefined) button.setAttribute('aria-expanded', String(!!expanded));
+  el(doc, 'span', 'next-lanes-fold-text', button).textContent = text;
+  if (count != null) el(doc, 'span', 'next-lanes-fold-count', button).textContent = String(count);
+  const chevron = svgBox(doc, '0 0 24 24', 'next-lanes-chevron');
+  svgNode(doc, 'path', { d: CHEVRON, fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, chevron);
+  button.appendChild(chevron);
+  return button;
+}
+
+/* ---------- home ---------- */
+
 /** The lane card of the first page. Pressing it opens the lane's page. */
 function laneCard(doc, parent, card, deps) {
-  const quiet = card.cls === 'idle' || card.cls === 'paused' || card.cls === 'parked';
-  const wrap = el(doc, 'div', `next-lanes-card-wrap${quiet ? ' quiet' : ''}`, parent);
+  const wrap = el(doc, 'div', `next-lanes-card-wrap${card.quiet ? ' quiet' : ''}`, parent);
   wrap.dataset.testid = `next-lanes-card-${card.laneId}`;
   wrap.dataset.laneId = card.laneId;
-  if (card.goalsReadNeeded) wrap.dataset.goalsReadNeeded = 'true';
-  const open = actionButton(doc, card.lane.title, null, `next-lanes-card next-lanes-row-${card.cls}${card.cls === 'working' ? ' working' : ''}`, wrap, 'open-lane');
+  const open = actionButton(doc, null, null, `next-lanes-card next-lanes-row-${card.cls}`, wrap, 'open-lane');
   open.dataset.laneId = card.laneId;
-  const mark = el(doc, 'span', 'next-lanes-card-mark', open);
-  mark.appendChild(deps.mark({ lane: card.lane, size: 36, on: !quiet, fracs: card.fracs }));
+  open.appendChild(laneBadge(doc, deps, { lane: card.view, segments: card.segments, quiet: card.quiet, size: 36, testid: `next-lanes-badge-${card.laneId}` }));
   const copy = el(doc, 'span', 'next-lanes-card-copy', open);
   const head = el(doc, 'span', 'next-lanes-card-head', copy);
   el(doc, 'span', 'next-lanes-row-title', head).textContent = card.lane.title;
-  if (card.question) {
-    const q = el(doc, 'span', 'next-lanes-question-mark', head);
-    q.textContent = '?';
-    q.setAttribute('aria-label', 'Needs your answer');
-    el(doc, 'span', 'next-lanes-waiting', head).textContent = 'Waiting on you';
-  }
+  if (card.question) questionMark(doc, head, `next-lanes-question-${card.laneId}`);
   if (card.age) el(doc, 'span', `next-lanes-age${card.cls === 'working' ? ' working' : ''}`, head).textContent = card.age;
-  const state = el(doc, 'span', 'next-lanes-state', copy);
-  state.dataset.testid = `next-lanes-state-${card.laneId}`;
-  state.textContent = card.lifecycle || '';
-  if (card.dots.dots.length || card.dots.more) {
-    const row = pips(doc, copy, card.dots);
-    row.dataset.testid = `next-lanes-dots-${card.laneId}`;
-  }
-  if (card.lead.length) {
-    for (const line of card.lead) {
-      const row = el(doc, 'span', `next-lanes-gline${line.goalClass === 'working' ? ' cur' : ''}`, copy);
-      row.dataset.testid = `next-lanes-goal-line-${card.laneId}-${line.goalId}`;
-      row.appendChild(numRing(doc, line, 18));
-      el(doc, 'span', 'gl', row).textContent = line.title;
-      el(doc, 'span', `gm${line.blocked ? ' blocked' : ''}`, row).textContent = `${line.blocked ? 'blocked · ' : ''}${line.done}/${line.total}`;
+  const line = el(doc, 'span', 'next-lanes-card-line', copy);
+  line.dataset.testid = `next-lanes-line-${card.laneId}`;
+  line.textContent = card.line;
+  if (card.segments) meter(doc, copy, { segments: card.segments, unit: 'goals', hours: card.hours, testid: `next-lanes-meter-${card.laneId}` });
+  for (const goal of card.lead) {
+    const row = el(doc, 'span', `next-lanes-gline${goal.goalClass === 'working' ? ' cur' : ''}`, copy);
+    row.dataset.testid = `next-lanes-goal-line-${card.laneId}-${goal.key}`;
+    row.appendChild(itemMark(doc, goal.mark, { halo: true }));
+    el(doc, 'span', 'gl', row).textContent = goal.title;
+    const right = el(doc, 'span', `gm${goal.blocked ? ' blocked' : ''}`, row);
+    if (goal.blocked) right.textContent = 'blocked';
+    else {
+      if (goal.hours) right.append(goal.hours);
+      if (goal.hours && goal.day) right.append(' · ');
+      if (goal.day) el(doc, 'span', 'next-lanes-day', right).textContent = goal.day;
     }
-  } else if (card.goalsState) {
-    const note = el(doc, 'span', 'next-lanes-goals-state', copy);
-    note.dataset.testid = `next-lanes-goals-state-${card.laneId}`;
-    note.textContent = card.goalsState;
   }
-  if (card.more > 0) el(doc, 'span', 'next-lanes-gmore', copy).textContent = `+${card.more} more in progress`;
-  if (card.retry) deps.appendRetry(doc, wrap, true, card.laneId, 'goals');
   return wrap;
 }
 
 /** A project's mark with its dotted round and one dot per lane. */
 function cluster(doc, entry, size, deps) {
-  const on = entry.cls === 'working' || entry.cls === 'moving';
-  const wrap = el(doc, 'span', `next-lanes-cluster${on ? ' on' : ''}`);
+  const quiet = entry.cls !== 'working' && entry.cls !== 'moving';
+  const wrap = el(doc, 'span', `next-lanes-pmark${quiet ? ' quiet' : ''}`);
+  wrap.dataset.testid = `next-lanes-project-mark-${entry.id}`;
   wrap.style.width = `${size}px`;
   wrap.style.height = `${size}px`;
-  wrap.appendChild(deps.mark({ project: entry.project, size, on }));
-  const halo = doc.createElementNS(SVG_NS, 'svg');
-  halo.setAttribute('class', 'halo'); halo.setAttribute('aria-hidden', 'true');
-  const h = size + 14;
-  halo.setAttribute('width', String(h)); halo.setAttribute('height', String(h)); halo.setAttribute('viewBox', `0 0 ${h} ${h}`);
-  const circle = doc.createElementNS(SVG_NS, 'circle');
-  circle.setAttribute('cx', String(h / 2)); circle.setAttribute('cy', String(h / 2)); circle.setAttribute('r', String(h / 2 - 0.5));
-  circle.setAttribute('fill', 'none'); circle.setAttribute('stroke', 'currentColor'); circle.setAttribute('stroke-dasharray', '1.5 3.5');
-  halo.appendChild(circle);
+  const glyph = deps.glyph(entry.glyphSubject);
+  glyph.classList.add('gly');
+  wrap.appendChild(glyph);
+  const halo = svgBox(doc, '0 0 38 38', 'halo');
+  const ring = svgNode(doc, 'circle', { cx: 19, cy: 19, r: 17, fill: 'none', stroke: 'currentColor', 'stroke-dasharray': '1.5 3.5' }, halo);
+  ring.dataset.testid = `next-lanes-project-ring-${entry.id}`;
   wrap.appendChild(halo);
   entry.members.forEach((member, index) => {
     const at = projectDotAt({ x: 0, y: -1 }, size, index, entry.members.length);
     const busy = member.cls === 'working' || member.cls === 'moving';
-    const dot = el(doc, 'i', `next-lanes-sat ${busy ? 'busy' : 'quiet'}${member.question ? ' q' : ''}`, wrap);
+    const dot = el(doc, 'i', `next-lanes-pdot ${member.question ? 'q' : busy ? 'busy' : 'quiet'}`, wrap);
     dot.dataset.testid = `next-lanes-project-dot-${member.lane.lane_id}`;
     dot.dataset.kind = member.question ? 'needs-you' : member.cls;
     dot.style.left = `${size / 2 + at.x}px`;
@@ -145,147 +303,268 @@ function cluster(doc, entry, size, deps) {
 
 /** A project in the list: a heading that does nothing when pressed, with its lanes under it joined by one line. */
 function projectGroup(doc, parent, entry, deps) {
-  const quiet = entry.cls === 'idle' || entry.cls === 'paused';
+  const quiet = entry.cls !== 'working' && entry.cls !== 'moving';
   const group = el(doc, 'section', `next-lanes-pgroup${quiet ? ' quiet' : ''}`, parent);
   group.dataset.testid = `next-lanes-project-${entry.id}`;
   group.dataset.projectId = entry.id;
   const head = el(doc, 'div', 'next-lanes-phead', group);
   head.appendChild(cluster(doc, entry, 20, deps));
-  el(doc, 'span', 'next-lanes-row-title', head).textContent = entry.title;
-  if (entry.age) el(doc, 'span', 'next-lanes-age', head).textContent = entry.age;
+  el(doc, 'span', 'next-lanes-ptitle', head).textContent = entry.title;
+  if (entry.age) { const age = el(doc, 'span', 'next-lanes-age', head); age.dataset.testid = `next-lanes-project-age-${entry.id}`; age.textContent = entry.age; }
   const body = el(doc, 'div', 'next-lanes-pbody', group);
-  for (const card of entry.lanes) laneCard(doc, body, card, deps);
+  body.dataset.testid = `next-lanes-project-cards-${entry.id}`;
+  const line = el(doc, 'span', 'next-lanes-pline', body);
+  line.dataset.testid = `next-lanes-project-line-${entry.id}`;
+  const cards = el(doc, 'div', 'next-lanes-pcards', body);
+  for (const card of entry.lanes) laneCard(doc, cards, card, deps);
   return group;
 }
 
-/** The first page: the map, then the sections, then the Parked fold. */
+/** A folded lane: a small mark, its title, its question mark and its age or parked day. */
+function foldRow(doc, parent, row, deps) {
+  const button = actionButton(doc, null, null, 'next-lanes-fold-row', parent, 'open-lane');
+  button.dataset.testid = `next-lanes-fold-row-${row.laneId}`;
+  button.dataset.laneId = row.laneId;
+  button.appendChild(quietMark(doc, deps, row.view, 26));
+  el(doc, 'span', 'next-lanes-fold-title', button).textContent = row.title;
+  if (row.question) questionMark(doc, button, `next-lanes-question-${row.laneId}`);
+  el(doc, 'span', 'next-lanes-fold-gap', button);
+  if (row.when) el(doc, 'span', 'next-lanes-fold-when', button).textContent = row.when;
+  return button;
+}
+
+/** The first page: the map, the updates tile, the busy sections, then the quiet and parked folds. */
 function drawHome(doc, body, model, ui, deps) {
   const home = el(doc, 'div', 'next-lanes-home', body);
   home.dataset.testid = 'next-lanes-home';
   home.appendChild(deps.map.el);
+  if (model.tile && deps.updatesTile) deps.updatesTile(home, model.tile);
+  if (model.empty) { const empty = el(doc, 'p', 'next-lanes-empty', home); empty.dataset.testid = 'next-lanes-empty'; empty.textContent = 'No open lanes'; }
   for (const section of model.sections) {
     if (!section.count) continue;
-    const wrap = el(doc, 'section', `next-lanes-section next-lanes-home-section`, home);
-    wrap.dataset.testid = `next-lanes-section-${section.cls}`;
-    const title = el(doc, 'h3', 'next-lanes-section-title', wrap);
-    title.textContent = section.name;
-    el(doc, 'span', 'next-lanes-section-count', title).textContent = String(section.count);
+    const wrap = el(doc, 'section', 'next-lanes-home-section', home);
+    wrap.dataset.testid = `next-lanes-group-${section.cls}`;
+    sectionLabel(doc, wrap, section.name, section.count, section.cls === 'working' ? 'green' : 'muted');
     const list = el(doc, 'div', 'next-lanes-list', wrap);
     for (const entry of section.entries) {
       if (entry.project) projectGroup(doc, list, entry, deps);
       else laneCard(doc, list, entry.lanes[0], deps);
     }
   }
-  if (model.parked.length) {
-    const fold = actionButton(doc, `Parked · ${model.parked.length}`, `Parked · ${model.parked.length} ${ui.parkedOpen ? '⌄' : '›'}`, 'next-lanes-parked-toggle', body, 'toggle-parked');
-    fold.setAttribute('aria-expanded', String(ui.parkedOpen));
-    if (ui.parkedOpen) {
-      const parked = el(doc, 'div', 'next-lanes-parked-list', body);
-      for (const card of model.parked) laneCard(doc, parked, card, deps);
-    }
+  const folds = el(doc, 'div', 'next-lanes-folds', home);
+  folds.dataset.testid = 'next-lanes-folds';
+  for (const [key, text, rows, open] of [['quiet', 'Quiet lanes', model.quiet, ui.folds.has('quiet')], ['parked', 'Parked lanes', model.parked, ui.folds.has('parked')]]) {
+    if (!rows.length) continue;
+    fold(doc, folds, { id: `next-lanes-fold-${key}`, text, count: rows.length, expanded: open, action: 'toggle-fold', key });
+    if (!open) continue;
+    const list = el(doc, 'div', 'next-lanes-fold-rows', folds);
+    list.dataset.testid = `next-lanes-fold-${key}-rows`;
+    for (const row of rows) foldRow(doc, list, row, deps);
   }
-  if (model.truncatedMore) el(doc, 'p', 'next-lanes-truncated', body).textContent = `+${model.truncatedMore} more lanes`;
   return home;
 }
 
-function stopLine(stop) {
-  return {
-    goalId: stop.goalId,
-    goalClass: stop.goalClass,
-    number: stop.number,
-    position: stop.position,
-    fraction: stop.goal.total ? stop.goal.done / stop.goal.total : 0,
-    needsYou: stop.question,
-  };
+/* ---------- page states ---------- */
+
+/** A still loader line: its words for a screen reader, nothing that moves. */
+function loading(doc, parent, id, text) {
+  const node = el(doc, 'p', 'next-lanes-loading', parent);
+  node.dataset.testid = id;
+  node.setAttribute('role', 'progressbar');
+  node.setAttribute('aria-busy', 'true');
+  node.setAttribute('aria-label', text);
+  node.textContent = text;
+  return node;
 }
 
-/** One item in hand under a lead goal, as the phone's `ItemRow`: title, age, stage and one sentence. Pressing it opens the item's page. */
-function itemRow(doc, parent, member, row, stop, laneId) {
-  const item = el(doc, 'article', `next-lanes-member next-lanes-member-${row.kind}`, parent);
-  const mark = el(doc, 'span', `next-lanes-member-mark next-lanes-member-mark-${row.kind}`, item);
-  mark.setAttribute('role', 'img');
-  mark.setAttribute('aria-label', row.kind);
-  const title = actionButton(doc, member.title || member.spec_id, member.title || member.spec_id, 'next-lanes-member-title', item, 'open-spec');
-  title.dataset.laneId = laneId;
-  title.dataset.specId = member.spec_id;
-  title.dataset.specTitle = member.title || member.spec_id;
-  if (stop.goalId) title.dataset.goalId = stop.goalId;
-  title.dataset.goalTitle = stop.goal.title;
-  const right = row.kind === 'done' ? readableDay(member.progress_at) : readableAge(member.progress_at);
-  if (right) el(doc, 'span', 'next-lanes-member-age', item).textContent = right;
-  const stage = readableItemStage(member);
-  if (stage) el(doc, 'span', 'next-lanes-member-stage', item).textContent = stage;
-  const sentence = readableSentence(member);
-  if (sentence) el(doc, 'div', `next-lanes-member-line${row.kind === 'needs' || row.kind === 'blocked' ? ' attention' : ''}`, item).textContent = sentence;
-  return item;
+/** "<error> · Retry" as one button. */
+function retryLine(doc, parent, { id, error, laneId, kind, goalId }) {
+  const button = actionButton(doc, null, `${error} · Retry`, 'next-lanes-retry-line', parent, 'retry');
+  button.dataset.testid = id;
+  button.dataset.laneId = laneId;
+  button.dataset.readKind = kind;
+  if (goalId) button.dataset.goalId = goalId;
+  return button;
 }
 
-/** A lane's page: its goals as stops on one road. */
+/** A labelled fact: the label in capitals on the left, its text on the right. */
+function factRow(doc, parent, { key, name, text, tone = 'green', textTone = 'text', testid }) {
+  const row = el(doc, 'div', 'next-lanes-factrow', parent);
+  if (testid) row.dataset.testid = testid;
+  row.dataset.key = key;
+  el(doc, 'span', `next-lanes-factrow-label t-${tone}`, row).textContent = name;
+  el(doc, 'span', `next-lanes-factrow-text t-${textTone}`, row).textContent = text;
+  return row;
+}
+
+/* ---------- lane: its goals by state ---------- */
+
+/** A goal of the lane screen: mark, title and age, its newest line, and the bar with hours and day. Pressing it opens the goal. */
+function goalRow(doc, parent, row, laneId) {
+  const button = actionButton(doc, null, null, `next-lanes-goalrow g-${row.goalClass}`, parent, 'open-goal');
+  button.dataset.testid = `next-lanes-goal-head-${row.key}`;
+  button.dataset.laneId = laneId;
+  if (row.goalId) button.dataset.goalId = row.goalId;
+  else button.dataset.defaultGoal = 'true';
+  button.dataset.goalTitle = row.title;
+  button.appendChild(itemMark(doc, row.mark, { halo: true, testid: `next-lanes-goal-mark-${row.key}-${row.goalClass}` }));
+  const copy = el(doc, 'span', 'next-lanes-goalrow-copy', button);
+  const head = el(doc, 'span', 'next-lanes-goalrow-head', copy);
+  el(doc, 'span', 'next-lanes-goalrow-title', head).textContent = row.title;
+  if (row.age) el(doc, 'span', `next-lanes-goalrow-age${row.goalClass === 'working' ? ' working' : ''}`, head).textContent = row.age;
+  if (row.line) { const line = el(doc, 'span', 'next-lanes-goalrow-line', copy); line.dataset.testid = `next-lanes-goal-line-${row.key}`; line.textContent = row.line; }
+  meter(doc, copy, { segments: row.segments, hours: row.hours, day: row.day, hatch: row.goalClass === 'waiting', cols: true, testid: `next-lanes-goal-meter-${row.key}` });
+  return button;
+}
+
+/** A folded list of goals: one line each with its word on the right. */
+function foldedGoals(doc, parent, { id, label, rows, open, laneId }) {
+  if (!rows.length) return;
+  fold(doc, parent, { id, text: label, count: rows.length, expanded: open, action: 'toggle-fold', key: id });
+  if (!open) return;
+  const list = el(doc, 'div', 'next-lanes-fold-rows', parent);
+  list.dataset.testid = `${id}-rows`;
+  for (const row of rows) {
+    const button = actionButton(doc, null, null, 'next-lanes-fold-row', list, 'open-goal');
+    button.dataset.testid = `${id}-row-${row.key}`;
+    button.dataset.laneId = laneId;
+    if (row.goalId) button.dataset.goalId = row.goalId;
+    else button.dataset.defaultGoal = 'true';
+    button.dataset.goalTitle = row.title;
+    button.appendChild(itemMark(doc, row.goalClass === 'done' ? 'done' : 'later'));
+    el(doc, 'span', 'next-lanes-fold-title', button).textContent = row.title;
+    el(doc, 'span', 'next-lanes-fold-gap', button);
+    el(doc, 'span', 'next-lanes-fold-when', button).textContent = row.word;
+  }
+}
+
+/** A lane's page: the lead, ownership, bar and counts, its questions and updates, then its open goals by state and the folds. */
 function drawLanePage(doc, body, model, ui, deps) {
-  const road = el(doc, 'div', 'next-lanes-road next-lanes-stops', body);
-  road.dataset.testid = 'next-lanes-road';
-  const current = model.stops.filter(stop => stop.goalClass !== 'done');
-  const finished = model.stops.filter(stop => stop.goalClass === 'done');
-  function drawStop(stop, index, group) {
-    const lead = model.leadIds.has(stop.goal.goal_id);
-    const key = stop.isDefault ? 'default' : stop.goalId;
-    const rail = stop.goalClass === 'done' ? 'solid' : stop.goalClass === 'working' ? 'live' : stop.goalClass === 'moving' ? 'open' : 'faint';
-    const wrap = el(doc, 'div', `next-lanes-stop s-${stop.goalClass}${lead ? ' big' : ''}${stop.isDefault ? ' default' : ''}`, road);
-    wrap.dataset.testid = `next-lanes-stop-${key}`;
-    if (index !== group.length - 1 || stop.goalClass === 'working') {
-      const trail = el(doc, 'span', `next-lanes-trail ${rail}`, wrap);
-      trail.dataset.testid = `next-lanes-rail-${key}`;
-      trail.dataset.kind = rail;
-    }
-    const open = actionButton(doc, stop.goal.title, null, 'next-lanes-stophead next-lanes-stop-open', wrap, 'open-goal');
-    open.dataset.laneId = model.lane.lane_id;
-    if (stop.goalId) open.dataset.goalId = stop.goalId;
-    open.dataset.goalTitle = stop.goal.title;
-    if (stop.isDefault) open.dataset.defaultGoal = 'true';
-    const ringSize = lead ? 36 : 26;
-    const node = el(doc, 'span', 'next-lanes-stopnode', open);
-    node.appendChild(numRing(doc, stopLine(stop), ringSize));
-    const title = el(doc, 'span', 'gt', open);
-    title.textContent = stop.goal.title;
-    if (stop.goal.total === 0) title.classList.add('empty');
-    const word = stop.goal.parked_at ? { text: `Parked ${stop.goal.parked_at}` } : readableStopWord(stop, { expanded: lead, needsYou: stop.question });
-    if (word) {
-      const text = el(doc, 'span', `next-lanes-stop-word${word.tone ? ` ${word.tone}` : ''}`, open);
-      text.dataset.testid = `next-lanes-stop-word-${key}`;
-      text.textContent = word.text;
-    }
-    if (!lead) return;
-    const bodyEl = el(doc, 'div', 'next-lanes-stopbody', wrap);
-    if (stop.goal.total > 0) {
-      const barline = el(doc, 'div', 'next-lanes-barline', bodyEl);
-      deps.appendProgress(doc, barline, stop.progress || {
-        done: stop.goal.done, total: stop.goal.total, blocked: 0, donePercent: stop.goal.done / stop.goal.total * 100, blockedPercent: 0, text: `${stop.goal.done}/${stop.goal.total}`,
-      });
-      const hours = readableHours(stop.goal.left_h);
-      el(doc, 'span', 'next-lanes-barline-text', barline).textContent = `${stop.goal.done}/${stop.goal.total}${hours ? ` · ${hours}` : ''}`;
-    }
-    const ordered = model.items.get(stop) || [];
-    const inHand = ordered.filter(row => ['needs', 'working', 'in_progress', 'blocked'].includes(row.kind));
-    if (inHand.length) {
-      const list = el(doc, 'div', 'next-lanes-hand', bodyEl);
-      for (const row of inHand.slice(0, 3)) itemRow(doc, list, row.member, row, stop, model.lane.lane_id);
-    }
-    const next = ordered.filter(row => row.kind === 'next').length, later = ordered.filter(row => row.kind === 'later').length;
-    const tail = [inHand.length > 3 && `+${inHand.length - 3} more`, next && `${next} next up`, later && `${later} later`].filter(Boolean).join(' · ');
-    if (model.complete && tail) {
-      const line = el(doc, 'span', 'next-lanes-tail', bodyEl);
-      line.dataset.testid = `next-lanes-tail-${key}`;
-      line.textContent = tail;
-    }
+  const laneId = model.lane.lane_id;
+  if (model.state === 'waiting') { const wait = el(doc, 'p', 'next-lanes-wait', body); wait.dataset.testid = 'next-lanes-connection-wait'; wait.textContent = 'Waiting for connection'; return; }
+  if (model.state === 'error') { retryLine(doc, body, { id: 'next-lanes-detail-retry', error: model.error, laneId, kind: 'members' }); return; }
+  if (model.state === 'loading') { loading(doc, body, 'next-lanes-lane-loading', 'Loading lane'); return; }
+  // As the phone: a failed refresh shows its retry line in place of the page, even while the detail is held (F13).
+  if (model.error) { retryLine(doc, body, { id: 'next-lanes-detail-retry', error: model.error, laneId, kind: 'members' }); return; }
+  const page = el(doc, 'div', 'next-lanes-lane', body);
+  page.dataset.testid = 'next-lanes-lane';
+  const lead = el(doc, 'p', 'next-lanes-lead', page);
+  lead.dataset.testid = 'next-lanes-lane-lead';
+  lead.textContent = model.leadText;
+  if (deps.ownership) deps.ownership(page);
+  if (model.segments) meter(doc, page, { segments: model.segments, unit: 'goals', hours: model.hours, testid: 'next-lanes-lane-meter' });
+  if (model.countsLine) { const counts = el(doc, 'p', 'next-lanes-lane-counts', page); counts.dataset.testid = 'next-lanes-lane-counts'; counts.textContent = model.countsLine; }
+  if (!model.complete) loading(doc, page, 'next-lanes-members-paging', 'Loading more specs');
+  if (deps.questions) deps.questions(page);
+  if (model.tile && deps.updatesTile) deps.updatesTile(page, model.tile);
+  for (const group of model.groups) {
+    const wrap = el(doc, 'section', 'next-lanes-goal-group', page);
+    wrap.dataset.testid = `next-lanes-lane-group-${group.goalClass}`;
+    sectionLabel(doc, wrap, group.name, group.rows.length, group.goalClass === 'working' ? 'green' : group.goalClass === 'blocked' ? 'yellow' : 'muted');
+    for (const row of group.rows) goalRow(doc, wrap, row, laneId);
   }
-  current.forEach(drawStop);
-  if (finished.length) {
-    const label = `Finished goals · ${finished.length}`;
-    const fold = actionButton(doc, label, `${label} ${ui.finishedGoalsOpen ? '⌄' : '›'}`, 'next-lanes-finished-toggle', road, 'toggle-finished-goals');
-    fold.setAttribute('aria-expanded', String(ui.finishedGoalsOpen));
-    if (ui.finishedGoalsOpen) finished.forEach(drawStop);
+  const folds = el(doc, 'div', 'next-lanes-folds', page);
+  foldedGoals(doc, folds, { id: 'next-lanes-fold-parked-goals', label: 'Parked', rows: model.parkedGoals, open: ui.folds.has('next-lanes-fold-parked-goals'), laneId });
+  foldedGoals(doc, folds, { id: 'next-lanes-fold-finished-goals', label: 'Finished', rows: model.finishedGoals, open: ui.folds.has('next-lanes-fold-finished-goals'), laneId });
+  if (model.finishedEarlierRows.length) {
+    const open = ui.folds.has('next-lanes-finished-earlier');
+    fold(doc, folds, { id: 'next-lanes-finished-earlier', text: 'Finished earlier', count: model.finishedEarlierRows.length, expanded: open, action: 'toggle-fold', key: 'next-lanes-finished-earlier' });
+    if (open) itemList(doc, folds, { id: 'next-lanes-finished-earlier', members: model.finishedEarlierRows, cap: 6, ui, laneId, goalId: null, goalTitle: null, live: false });
   }
-  return road;
 }
 
-module.exports = { drawHome, drawLanePage, laneCard, numRing, projectGroup };
+/* ---------- goal: every item it holds ---------- */
+
+/** An item row: mark, title and age or estimate, one sentence, and its checks while it is open. Pressing it opens the item. */
+function itemRow(doc, parent, row, { laneId, goalId, goalTitle, live }) {
+  const button = actionButton(doc, null, null, `next-lanes-itemrow k-${row.kind}`, parent, 'open-spec');
+  button.dataset.testid = `next-lanes-spec-row-${row.specId}`;
+  button.dataset.laneId = laneId;
+  button.dataset.specId = row.specId;
+  button.dataset.specTitle = row.title;
+  if (goalId) button.dataset.goalId = goalId;
+  if (goalTitle) button.dataset.goalTitle = goalTitle;
+  button.appendChild(itemMark(doc, row.kind, { pulse: row.kind === 'working' && live, testid: `next-lanes-item-mark-${row.specId}-${row.kind}` }));
+  const copy = el(doc, 'span', 'next-lanes-itemrow-copy', button);
+  const head = el(doc, 'span', 'next-lanes-itemrow-head', copy);
+  el(doc, 'span', 'next-lanes-itemrow-title', head).textContent = row.title;
+  if (row.right) { const right = el(doc, 'span', `next-lanes-itemrow-right${row.kind === 'working' ? ' working' : ''}`, head); right.dataset.testid = `next-lanes-spec-right-${row.specId}`; right.textContent = row.right; }
+  if (row.sentence) el(doc, 'span', `next-lanes-itemrow-line${row.yellow ? ' attention' : ''}`, copy).textContent = row.sentence;
+  if (row.checks) roadBar(doc, copy, { ...row.checks, width: 96, testid: `next-lanes-spec-checks-${row.specId}` });
+  return button;
+}
+
+/** A list that really opens: the first `cap` rows, then the rest in place. */
+function itemList(doc, parent, { id, members, cap, ui, laneId, goalId, goalTitle, live }) {
+  const all = ui.folds.has(`${id}-more`);
+  for (const row of all ? members : members.slice(0, cap)) itemRow(doc, parent, row, { laneId, goalId, goalTitle, live });
+  if (members.length > cap && !all) fold(doc, parent, { id: `${id}-more`, text: `Show ${members.length - cap} more`, action: 'toggle-fold', key: `${id}-more` });
+}
+
+/** A goal's page: its lead line, bar, meta and facts, then its items by kind, then its holds. */
+function drawGoalPage(doc, body, model, ui, deps) {
+  const laneId = model.lane.lane_id;
+  const page = el(doc, 'div', 'next-lanes-goal', body);
+  page.dataset.testid = 'next-lanes-goal';
+  if (model.parkedLine) { const parked = el(doc, 'p', 'next-lanes-parked-line', page); parked.dataset.testid = 'next-lanes-goal-parked-reason'; parked.textContent = model.parkedLine; }
+  if (model.summary) { const lead = el(doc, 'p', 'next-lanes-lead', page); lead.dataset.testid = 'next-lanes-goal-lead'; lead.textContent = model.summary; }
+  if (!model.complete) loading(doc, page, 'next-lanes-members-paging', 'Loading more specs');
+  if (model.error) retryLine(doc, page, { id: 'next-lanes-goal-retry', error: model.error, laneId, kind: model.goalId ? 'goal' : 'members', goalId: model.goalId });
+  if (model.segments && model.segments.total > 0) meter(doc, page, { segments: model.segments, unit: 'done', hours: model.hours, day: model.day, hatch: model.goalClass === 'waiting', testid: 'next-lanes-goal-bar' });
+  else { const none = el(doc, 'p', 'next-lanes-goal-none', page); none.dataset.testid = 'next-lanes-goal-no-items'; none.textContent = 'No items yet. The first one is not written.'; }
+  if (model.meta) { const meta = el(doc, 'p', 'next-lanes-goal-meta', page); meta.dataset.testid = 'next-lanes-goal-meta'; meta.textContent = model.meta; }
+  if (model.facts.length) {
+    const facts = el(doc, 'div', 'next-lanes-goal-facts', page);
+    facts.dataset.testid = 'next-lanes-goal-facts';
+    for (const fact of model.facts) factRow(doc, facts, { key: fact.key, name: fact.name, text: fact.text, tone: fact.key === 'blocked' ? 'yellow' : 'green', textTone: fact.key === 'next' ? 'dim' : 'text', testid: `next-lanes-goal-fact-${fact.key}` });
+  }
+  if (deps.questions) deps.questions(page);
+  const where = { laneId, goalId: model.goalId, goalTitle: model.title, live: model.live };
+  for (const group of model.itemGroups) {
+    const wrap = el(doc, 'section', 'next-lanes-item-group', page);
+    wrap.dataset.testid = `next-lanes-goal-group-${group.id}`;
+    sectionLabel(doc, wrap, group.name, group.rows.length, group.tone);
+    itemList(doc, wrap, { id: `next-lanes-goal-${group.id}`, members: group.rows, cap: group.cap, ui, ...where });
+  }
+  if (deps.goalHolds) deps.goalHolds(page);
+}
+
+/* ---------- item ---------- */
+
+/** An item's page: summary, stage and meta, its checks bar and trouble, its facts, checks left and passed, and its recent trail. */
+function drawItemPage(doc, body, model, ui, deps) {
+  const page = el(doc, 'div', 'next-lanes-item', body);
+  page.dataset.testid = 'next-lanes-spec';
+  if (!model.member) {
+    if (model.error) retryLine(doc, page, { id: 'next-lanes-detail-retry', error: model.error, laneId: model.lane.lane_id, kind: model.routeGoalId ? 'goal' : 'members', goalId: model.routeGoalId });
+    else loading(doc, page, 'next-lanes-item-loading', 'Loading lane');
+    return;
+  }
+  if (model.summary) { const summary = el(doc, 'p', 'next-lanes-item-summary', page); summary.textContent = model.summary; }
+  if (model.stage || model.meta) {
+    const line = el(doc, 'div', 'next-lanes-item-stageline', page);
+    if (model.stage) { const chip = el(doc, 'span', `next-lanes-item-stage t-${model.stageTone}`, line); chip.dataset.testid = 'next-lanes-item-stage'; chip.textContent = model.stage; }
+    if (model.meta) { const meta = el(doc, 'span', 'next-lanes-item-meta', line); meta.dataset.testid = 'next-lanes-item-meta'; meta.textContent = model.meta; }
+  }
+  if (model.checks) roadBar(doc, page, { ...model.checks, testid: 'next-lanes-spec-bar' });
+  if (model.trouble) { const trouble = el(doc, 'p', 'next-lanes-item-trouble', page); trouble.dataset.testid = 'next-lanes-item-trouble'; trouble.textContent = model.trouble; }
+  if (deps.questions) deps.questions(page);
+  for (const fact of model.facts) factRow(doc, page, { key: fact.key, name: fact.name, text: fact.text, tone: fact.yellow ? 'yellow' : 'green', testid: `next-lanes-spec-fact-${fact.key}` });
+  if (deps.youSaid) deps.youSaid(page);
+  if (model.checksLeft) {
+    sectionLabel(doc, page, 'Checks left', model.criteriaLeft.length, 'green');
+    for (const item of model.criteriaLeft) el(doc, 'p', 'next-lanes-check-left', page).textContent = `○  ${item.title}`;
+    if (model.criteriaPassed.length) {
+      if (ui.folds.has(`passed:${model.specId}`)) for (const item of model.criteriaPassed) el(doc, 'p', 'next-lanes-check-passed', page).textContent = `✓  ${item.title}`;
+      else fold(doc, page, { id: 'next-lanes-spec-passed-open', text: `Show ${model.criteriaPassed.length} passed`, action: 'toggle-fold', key: `passed:${model.specId}` });
+    }
+  }
+  if (model.recent.length) {
+    sectionLabel(doc, page, 'Recent');
+    for (const item of model.recent) el(doc, 'p', 'next-lanes-recent-line', page).textContent = item;
+  }
+}
+
+module.exports = {
+  drawGoalPage, drawHome, drawItemPage, drawLanePage, fold, goalBadge, itemBadge, itemMark, laneBadge, laneCard, meter, progressBadge, projectGroup, questionMark, roadBar, sectionLabel, segBar,
+};

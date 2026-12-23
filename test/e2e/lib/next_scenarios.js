@@ -619,13 +619,14 @@ async function lanesQuestions(ctx) {
       const emit=frame=>window.__fixtureSocket.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({event:'chat-stream:frame',args:[frame],fixture:true})}));
       emit(${JSON.stringify(fixture.inventory_frame)}); emit({type:'notification',notification:${JSON.stringify(notice)}}); return true;
     })()`);
-    await session.waitFor("document.querySelector('.next-lanes-row-title')?.textContent==='Mobile release' && document.querySelector('[data-count=\"1\"]')", { timeoutMs:ctx.timeoutMs });
-    report.ok('an unversioned lane push reaches the card and one question reaches the rail', await session.eval("document.querySelector('.next-lanes-row-title').textContent==='Mobile release' && document.querySelector('[data-count=\"1\"]')!==null"));
+    // A lane with no working seat sits in the Quiet lanes fold, as on the phone; open the folds before looking for it.
+    await session.waitFor("(document.querySelectorAll('[data-testid=next-lanes-fold-quiet][aria-expanded=false],[data-testid=next-lanes-fold-parked][aria-expanded=false]').forEach(b=>b.click()), [...document.querySelectorAll('[data-lanes-action=open-lane]')].some(n=>n.textContent.includes('Mobile release'))) && document.querySelector('[data-count=\"1\"]')", { timeoutMs:ctx.timeoutMs });
+    report.ok('an unversioned lane push reaches the card and one question reaches the rail', await session.eval("[...document.querySelectorAll('[data-lanes-action=open-lane]')].some(n=>n.textContent.includes('Mobile release')) && document.querySelector('[data-count=\"1\"]')!==null"));
     report.ok('desktop lanes card keeps its 480 width', await session.eval("Math.abs(document.querySelector('.lanes-card').getBoundingClientRect().width-480)<2"));
     await session.screenshot(path.join(report.dir,'next-lanes-fixture.png'));
-    await session.click('.next-lanes-card'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='lane' && !!document.querySelector('.next-lanes-stop-open')", {timeoutMs:ctx.timeoutMs});
+    await session.click('.next-lanes-scroll [data-lanes-action="open-lane"]'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='lane' && !!document.querySelector('.next-lanes-scroll [data-lanes-action=open-goal]')", {timeoutMs:ctx.timeoutMs});
     await session.screenshot(path.join(report.dir,'next-lane-fixture.png'));
-    await session.click('.next-lanes-stop-open'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='goal'", {timeoutMs:ctx.timeoutMs});
+    await session.click('.next-lanes-scroll [data-lanes-action="open-goal"]'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='goal'", {timeoutMs:ctx.timeoutMs});
     await session.screenshot(path.join(report.dir,'next-goal-fixture.png'));
     await session.click('.next-lanes-back'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='lane'", {timeoutMs:ctx.timeoutMs});
     await session.click('.next-lanes-back'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='all'", {timeoutMs:ctx.timeoutMs});
@@ -654,7 +655,7 @@ async function lanesQuestions(ctx) {
     await session.waitFor("document.querySelector('.next-lanes-scroll')?.textContent.includes('You said') && document.querySelector('.next-lanes-scroll')?.textContent.includes('Keep')", {timeoutMs:ctx.timeoutMs});
     report.ok('spec reads the stored answer back', await session.eval("document.querySelector('.next-lanes-scroll').textContent.includes('You said')"));
     await session.click('.next-lanes-back'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='goal'", {timeoutMs:ctx.timeoutMs});
-    await session.click('.next-lanes-member-title'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='spec' && document.querySelector('.next-lanes-scroll').textContent.includes('You said')", {timeoutMs:ctx.timeoutMs});
+    await session.click('.next-lanes-scroll [data-lanes-action="open-spec"]'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='spec' && document.querySelector('.next-lanes-scroll').textContent.includes('You said')", {timeoutMs:ctx.timeoutMs});
     report.ok('returning to the spec retains its stored answer', await session.eval("document.querySelector('.next-lanes-scroll').textContent.includes('Keep') && window.__fixtureAnswers.length===1"));
   } finally { await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier:capture.identifier }); }
 }

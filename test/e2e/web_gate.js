@@ -359,8 +359,11 @@ function writeProfile(scratch, daemonPort, modelerFixtureUrl = null, catalog = n
   return file;
 }
 
-function fixtureDaemonEnv(extra) {
-  const env = { ...process.env, ...extra };
+// With the scratch folder, also that folder's memory root and a 1 s work index sweep: every start of the fixture daemon,
+// the first and a same-port restart, is then the same daemon.
+function fixtureDaemonEnv(extra, scratch = null) {
+  const env = { ...process.env, ...extra,
+    ...(scratch ? { PENTACLE_MEMORY_ROOT: path.join(scratch, 'memory'), WORK_INDEX_SWEEP_S: '1' } : {}) };
   for (const key of [
     'PENTACLE_DAEMON_PROGRESS_PATH', 'PENTACLE_DAEMON_INSTANCE_ID',
     'PENTACLE_DAEMON_STDOUT_PATH', 'PENTACLE_DAEMON_STDERR_PATH',
@@ -421,8 +424,8 @@ async function startDaemon(args, scratch, runtime, fixtures = [
       // Fixture sessions have no pane; the 60 s reconciler would close them mid-gate.
       '--disable-reconciler',
     ], { cwd: ROOT, stdio: ['ignore', daemonLog, daemonLog],
-      env: fixtureDaemonEnv({ ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '',
-        PENTACLE_MEMORY_ROOT: fixtureMemory, WORK_INDEX_SWEEP_S: '1' }) });
+      env: fixtureDaemonEnv({ ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '' },
+        scratch) });
     runtime.daemonProc = proc;
     let dead = false;
     proc.once('exit', () => { dead = true; });
@@ -724,7 +727,8 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
           // Fixture sessions have no pane; the 60 s reconciler would close them mid-gate.
           '--disable-reconciler',
         ], { cwd: ROOT, stdio: ['ignore', dlog, dlog],
-          env: fixtureDaemonEnv({ ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '' }) });
+          env: fixtureDaemonEnv({ ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '' },
+            scratch) });
         runtime.daemonProc = proc;
         let dead = false;
         proc.once('exit', () => { dead = true; });
