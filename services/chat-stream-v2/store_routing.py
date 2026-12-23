@@ -857,7 +857,7 @@ def _home_thread_tags(conn, stream, members):
 
 
 def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, unavailable=False, replay=False,
-                                    stream=None, correction=False) -> dict[str, dict]:
+                                    stream=None, correction=False, ledger=None) -> dict[str, dict]:
     """Normalize each input's exact tags, optional status hints and none reason, reusing the
     tag parser, exclusivity rule and single-line reason validator. Raises on any
     invalid member so a classify request validates atomically."""
@@ -901,19 +901,17 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
         if reason is not None:
             entry["none_reason"] = reason
         if "status_by_thread" in spec:
-            from thread_status_enforcement import LABELS
+            from thread_status_enforcement import LABELS, enabled, ordinary_scope
             hints = spec["status_by_thread"]
             threads = {key for kind, key in targets if kind == "thread"}
             if (not isinstance(hints, dict) or not set(hints).issubset(threads)
                     or any(not isinstance(label, str) or label not in LABELS for label in hints.values())):
                 raise ValueError("assistant_classify_tags_invalid")
-            if not replay and not unavailable:
-                import thread_home
-                import thread_direct
-                for thread in hints:
-                    if (not conn.execute("SELECT 1 FROM v2_threads WHERE thread_id=? AND stream_id=?", (thread, stream)).fetchone()
-                            or thread_home.protected(conn, thread) or thread_direct.audience(conn, thread) is not None):
-                        raise ValueError("assistant_classify_tags_invalid")
+            if not replay and (not enabled(conn) or ledger is None
+                               or any(not conn.execute("SELECT 1 FROM v2_threads WHERE thread_id=? AND stream_id=?",
+                                                       (thread, stream)).fetchone()
+                                      or not ordinary_scope(conn, ledger, thread) for thread in hints)):
+                raise ValueError("assistant_classify_tags_invalid")
             entry["status_by_thread"] = hints
         classification[input_id] = entry
     return classification
@@ -953,7 +951,7 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
 
 
 def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str, request_id: str,
-                   inputs: dict, actor_stream_id: str, actor_generation: str, file_tags, unavailable=False) -> dict[str, Any]:
+                   inputs: dict, actor_stream_id: str, actor_generation: str, file_tags, unavailable=False, ledger=None) -> dict[str, Any]:
     """Verify the owner and recover earlier decisions before checking new arrivals."""
     owner_stream_id, owner_generation = _classification_owner_conn(
         conn, stream_id, dispatch_id, actor_stream_id, actor_generation)
@@ -974,7 +972,7 @@ def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str
     competing = _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_generation)
     if competing is not None:
         return {"status": "superseded", "pass": _pass_view(conn, stream_id, competing)}
-    classification = _validate_classification_inputs(conn, inputs, unavailable=unavailable, stream=stream_id)
+    classification = _validate_classification_inputs(conn, inputs, unavailable=unavailable, stream=stream_id, ledger=ledger)
     pending_ids = {row["input_identity"]
                    for row in _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_generation)}
     return _record_classification_pass_conn(
@@ -999,7 +997,7 @@ def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, di
         raise ValueError("assistant_classify_revision_conflict: refresh with "
                          + pending_replies_command(stream_id, dispatch_id))
     members = set(json.loads(pass_row["member_ids_json"]))
-    validated = _validate_classification_inputs(conn, corrections, stream=stream_id, correction=True)
+    validated = _validate_classification_inputs(conn, corrections, stream=stream_id, correction=True, ledger=ledger)
     for member in corrections:
         if member not in members:
             raise ValueError("assistant_classify_correction_member_unknown")
@@ -1040,12 +1038,12 @@ def sync_pending_correction_conn(conn, subject, proposed, none_reason):
     decision = {"tags": [thread_tags.tag_text(target) for target in proposed]}
     if none_reason is not None:
         decision["none_reason"] = none_reason
+    validated = _validate_classification_inputs(conn, {identity: decision}, stream=stream_id, correction=True)
     previous = json.loads(row["classification_json"])[identity].get("status_by_thread")
     if previous:
         hints = {thread: label for thread, label in previous.items() if ("thread", thread) in proposed}
         if hints:
-            decision["status_by_thread"] = hints
-    validated = _validate_classification_inputs(conn, {identity: decision}, stream=stream_id, correction=True)
+            validated[identity]["status_by_thread"] = hints
     _revise_pass_conn(conn, row, validated, _routing_iso_now())
 
 

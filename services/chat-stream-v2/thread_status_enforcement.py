@@ -1,6 +1,7 @@
 """Per-thread coverage facts for verified inputs, independently of status history."""
 
 import json
+import logging
 import sqlite3
 
 from retention import RetentionError
@@ -11,6 +12,8 @@ import thread_leads
 import thread_organization as organization
 import thread_registry as registry
 import thread_tags as tags
+
+log = logging.getLogger(__name__)
 
 LABELS = frozenset({"decision", "objective", "query"})
 ACTIVATION = "thread.status.enforcement.activation"
@@ -163,9 +166,16 @@ def _mark(conn, thread_id, subject, classification, writer_kind, actor, generati
 def file_desk_labels(conn, ledger, subject, hints, actor, generation):
     if not enabled(conn):
         return
-    for identity, label in hints.items():
-        if ordinary_scope(conn, ledger, identity) and eligible_source(conn, ledger, identity, actor, subject):
-            _mark(conn, identity, subject, label, "desk", actor, generation)
+    conn.execute("SAVEPOINT thread_status_desk_labels")
+    try:
+        for identity, label in hints.items():
+            if ordinary_scope(conn, ledger, identity) and eligible_source(conn, ledger, identity, actor, subject):
+                _mark(conn, identity, subject, label, "desk", actor, generation)
+    except Exception:
+        conn.execute("ROLLBACK TO thread_status_desk_labels")
+        log.warning("thread status desk coverage unavailable", exc_info=True)
+    finally:
+        conn.execute("RELEASE thread_status_desk_labels")
 
 
 def _fact_labels(records):

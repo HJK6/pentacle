@@ -3,6 +3,7 @@
 from hashlib import sha256
 import json
 import logging
+import time
 
 from store_assistant_binding import _seat_conn
 import thread_leads
@@ -170,7 +171,7 @@ def _copy(conn, identity, subject, stream, generation):
     if kind != "operator_message":
         return None
     return conn.execute("""SELECT notice_id FROM v2_thread_lead_deliveries WHERE thread_id=? AND stream_id=?
-        AND message_id=? AND lead_stream_id=? AND lead_generation=? AND notice_id IS NOT NULL""",
+        AND message_id=? AND lead_stream_id=? AND lead_generation=? AND duty='assistant' AND notice_id IS NOT NULL""",
         (identity, source_stream, key, stream, generation)).fetchone()
 
 
@@ -222,15 +223,19 @@ def _available(conn, ledger, identity, stream, generation, source, final, previo
     if not genuine and copy_id:
         # A typed copy must belong to this exact thread and current recipient.
         copy = conn.execute("""SELECT 1 FROM v2_thread_lead_deliveries WHERE notice_id=? AND thread_id=?
-            AND lead_stream_id=? AND lead_generation=?""", (copy_id, identity, stream, generation)).fetchone()
+            AND lead_stream_id=? AND lead_generation=? AND duty='assistant'""", (copy_id, identity, stream, generation)).fetchone()
         genuine = bool(copy and _tell_event(conn, copy_id, stream, generation) == event_id)
-    if not genuine:
+    if not genuine and not copy_id:
         genuine = _verified_tell_input(conn, source, stream, generation)
     if not genuine:
         return []
 
     def available(row):
         subject = tuple(row[field] for field in status.SOURCE_FIELDS)
+        if subject[0] == "operator_message" and (subject[1] == "thread:" + identity or conn.execute(
+                """SELECT 1 FROM v2_thread_lead_deliveries WHERE thread_id=? AND stream_id=?
+                   AND message_id=? AND duty='lead'""", (identity, subject[1], subject[2])).fetchone()):
+            return False
         copy = _copy(conn, identity, subject, stream, generation)
         copied_at = _tell_event(conn, copy[0], stream, generation) if copy else None
         # An older filed source can be reviewed in a genuine active turn.
@@ -244,6 +249,37 @@ def _available(conn, ledger, identity, stream, generation, source, final, previo
     return coverage.pending(conn, ledger, identity, stream, history, available=available, unclaimed=True)
 
 
+def _save_position(conn, identity):
+    return conn.execute("SELECT coalesce(max(rowid),0) FROM v2_thread_status_batches WHERE thread_id=?",
+                        (identity,)).fetchone()[0]
+
+
+def _new_input(conn, identity, stream, frontier, claimed_at):
+    from thread_peer_ingress import TELL_TABLE, TELL_CURSOR
+
+    if tags.history_query(conn, f"""SELECT 1 FROM {tags.ROUTE_TABLE}
+            WHERE stream_id=? AND event_id>? LIMIT 1""",
+            ("thread:" + identity, frontier["routes"])).fetchone():
+        return True
+    if tags.history_query(conn, f"""SELECT 1 FROM {tags.RECEIPT_TABLE}
+            WHERE to_stream_id=? AND rowid>? AND actor_trusted=1 AND actor_stream_id LIKE 'operator:%'
+            AND coalesce(reason,'') NOT LIKE 'coalesced_replay:%' LIMIT 1""",
+            (stream, frontier["receipts"]), receipt_stream=stream).fetchone():
+        return True
+    if conn.execute(f"""SELECT 1 FROM {TELL_TABLE}
+            WHERE (rowid>? OR created_at>?) AND json_extract(reply,'$.delivery.to_stream_id')=?
+            AND json_extract(reply,'$.delivery.sender_kind')='operator' LIMIT 1""",
+            (frontier[TELL_CURSOR], claimed_at, stream)).fetchone():
+        return True
+    for row in status._rows(conn, identity, stream, kinds=coverage.INPUT_KINDS):
+        if row["author"] != "operator":
+            continue
+        position = status._input_position(conn, row)
+        if position is None or position[1] > frontier[position[0]]:
+            return True
+    return False
+
+
 def _claim(conn, ledger, identity, stream, generation, items, boundary):
     if not items:
         return
@@ -253,6 +289,10 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary):
     def subjects(batch):
         return [tuple(item["source"][field] for field in status.SOURCE_FIELDS) for item in batch]
 
+    frontier = status._frontier(conn)
+    if frontier is None:
+        return
+    freshness = {"frontier": frontier, "save_position": _save_position(conn, identity), "claimed_at": time.time()}
     keys = subjects(items)
     notice_id = KIND + ":" + sha256(json.dumps([identity, stream, generation, keys, boundary], sort_keys=True).encode()).hexdigest()
     existing = None
@@ -268,6 +308,7 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary):
             return
         notice_id = existing["notice_id"]
         previous = json.loads(existing["metadata"])
+        freshness = {name: previous[name] for name in freshness}
         history, _ = status._history(conn, identity)
         items = coverage.pending(conn, ledger, identity, stream, history, subjects=set(keys + subjects(previous["items"])))
         keys = subjects(items)
@@ -279,7 +320,7 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary):
             (identity, *subject, notice_id))
     metadata = {"thread_id": identity, "root_generation": generation, "items": items,
                 "lead_stream": stream, "lead_generation": generation,
-                "activation": coverage.activation(conn)["saved_at"], **boundary}
+                "activation": coverage.activation(conn)["saved_at"], **freshness, **boundary}
     lines = [f"{item['source']['subject_kind']} {item['source']['subject_stream']} {item['source']['subject_id']}: {item['missing_action']}"
              for item in items]
     body = ensure_notice_marker(notice_id, f"Thread {identity}: finish the missing status coverage.\n"
@@ -388,6 +429,19 @@ def notice_current(conn, ledger, notice, stream, generation):
         if not turn or turn[1]["event_id"] != meta["final_event"]:
             return False
     identity = lead[0]
+    from ledger import NudgeConfig
+
+    frontier = meta.get("frontier")
+    claimed_at = meta.get("claimed_at")
+    now = time.time()
+    current_frontier = status._frontier(conn)
+    if (not isinstance(frontier, dict) or not isinstance(claimed_at, (int, float))
+            or not 0 <= now - claimed_at <= NudgeConfig.from_env().engaged_window_s
+            or meta.get("save_position") != _save_position(conn, identity)
+            or current_frontier is None
+            or any(current_frontier[name] < frontier[name] for name in current_frontier)
+            or _new_input(conn, identity, stream, frontier, claimed_at)):
+        return False
     subjects = {tuple(item["source"][field] for field in status.SOURCE_FIELDS) for item in meta["items"]}
     claims = {tuple(row[field] for field in status.SOURCE_FIELDS) for row in conn.execute(
         f"SELECT * FROM {coverage.TABLE} WHERE thread_id=? AND reminder_claim=?", (identity, notice["notice_id"]))}
@@ -396,15 +450,22 @@ def notice_current(conn, ledger, notice, stream, generation):
     return bool(subjects) and subjects.issubset(claims) and items == meta["items"]
 
 
+def retire_unsent(conn):
+    conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason=?
+        WHERE kind=? AND delivered_at IS NULL AND terminal_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=v2_outbound_notices.tell_id)""",
+        (tags.timestamp(), "thread_status_reminder_disabled", KIND))
+
+
 def desk_references(conn, ledger, binding):
     """Only annotate a digest that already has another cause to exist."""
     if not ledger or not ledger.available or not coverage.enabled(conn):
-        return ""
+        return []
     try:
         desk = ledger.composite.owed.binding(conn)
         if (desk.get("stream_id"), desk.get("generation")) != binding:
-            return ""
-        lines = []
+            return []
+        references = []
         for row in conn.execute(thread_registry.CURRENT + " ORDER BY t.thread_id", (ledger.composite_stream,)):
             identity = row["thread_id"]
             if row["state"] != "open" or not coverage.ordinary_scope(conn, ledger, identity):
@@ -414,12 +475,11 @@ def desk_references(conn, ledger, binding):
                 continue
             history, _ = status._history(conn, identity)
             for item in coverage.pending(conn, ledger, identity, binding[0], history):
-                source = item["source"]
-                lines.append(f"{identity} {source['subject_kind']} {source['subject_stream']} {source['subject_id']}: {item['missing_action']}")
-                if len(lines) == 10:
+                references.append({"thread_id": identity, **item})
+                if len(references) == 10:
                     break
-            if len(lines) == 10:
+            if len(references) == 10:
                 break
-        return "\n\nPending thread status without a live lead:\n" + "\n".join(lines) if lines else ""
+        return references
     except coverage.SOURCE_ERRORS:
-        return ""
+        return []

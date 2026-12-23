@@ -577,7 +577,7 @@ async def test_switch_off_suppresses_unsent_claim_and_idle_glitch_does_not_wake(
         queue = OutboundNoticeQueue(h.store, h.server.comms)
         queue.thread_ledger = h.ledger
         assert not await queue.deliver_now(row["notice_id"])
-        assert (await notice_rows(h))[0]["terminal_reason"] == "thread_status_reminder_stale"
+        assert (await notice_rows(h))[0]["terminal_reason"] == "thread_status_reminder_disabled"
         assert not await h.store.get_tell_delivery(row["tell_id"])
 
 
@@ -818,3 +818,235 @@ async def test_pending_is_bounded_and_first_page_only(tmp_path):
             for item in first["pending"]])
         remaining = await command(h, "status", h.thread, caller=auth(h.source))
         assert [item["source"]["subject_id"] for item in remaining["pending"]] == ["pending-01", "pending-00"]
+
+
+# Regression journeys for reminder custody, dispatch freshness and downgrade.
+
+async def disable_enforcement(h):
+    await h.ledger.request("setting.set", {"name": "thread.status.enforcement.enabled", "value": "off"}, OPERATOR)
+
+
+async def assigned_thread(h):
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_answer import bind
+    from test_thread_direct import prepare
+    from test_thread_record import enable as append_enabled, opened
+
+    await prepare(h)
+    identity = await opened(h)
+    await append_enabled(h)
+    await h.ledger.request("setting.set", {"name": "thread.evolution.writes", "value": "off"}, OPERATOR)
+    sequence = await bind(h, identity)
+    await enable(h)
+    h.source = SEAT_B, h.gen[SEAT_B]
+    return identity, sequence
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("case", [
+    "answered", "week-restart", "new-append", "new-save", "resolved", "rollback",
+    "unanswered", "unanswered-after-other-final", "failed", "explicit-failed",
+    "preinput-new-append", "preinput-new-save", "preinput-resolved", "preinput-rollback",
+])
+def test_assigned_final_dispatch_boundaries(tmp_path, monkeypatch, case):
+    from datetime import datetime, timezone, timedelta
+    import time
+    from outbound_notices import OutboundNoticeQueue
+    from test_assistant_composite_addressing import SEAT_B, _run
+    from test_thread_answer import ANSWER, answer, rpc, save, seat
+    from test_thread_direct import native_event
+    import thread_tags as tags
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        identity, sequence = await assigned_thread(h)
+        if case in ("new-save", "preinput-new-save"):
+            await save(h, identity, "goal")
+            await command(h, "update", identity, caller=seat(h), key="goal", changes=[
+                {"kind": "objective", "text": "Original objective", "source": {
+                    "subject_kind": "operator_message", "subject_stream": "thread:" + identity,
+                    "subject_id": "goal"}}])
+        first = await save(h, identity, "first")
+        if case in ("unanswered", "unanswered-after-other-final", "failed", "explicit-failed"):
+            h.sessions.apply_live(SEAT_B, working=True)
+            await native_event(h, SEAT_B, "Another question", "user", "other")
+            if case == "unanswered-after-other-final":
+                second = await save(h, identity, "second")
+                await rpc(h, ANSWER, seat(h), request_id="reply2", **answer(second, sequence))
+            if case == "explicit-failed":
+                await rpc(h, ANSWER, seat(h), request_id="reply1", **answer(first, sequence))
+            await native_event(h, SEAT_B, "Answer to another question", "assistant", "other-final")
+            if case in ("failed", "explicit-failed"):
+                await provider_event(h, "SYSTEM", "error", subtype="provider-turn-error")
+            await finish_turn(h)
+            actual = [item["source"]["subject_id"] for row in await notice_rows(h)
+                      for item in json.loads(row["metadata"])["items"]]
+            expected = ["second"] if case == "unanswered-after-other-final" else ["first"] if case == "explicit-failed" else []
+            assert actual == expected
+            return
+
+        await rpc(h, ANSWER, seat(h), request_id="reply1", **answer(first, sequence))
+        row, = await notice_rows(h)
+        assert row["attempts"] == 0
+
+        async def change(boundary):
+            if boundary == "new-append":
+                await save(h, identity, "new-message")
+            if boundary == "new-save":
+                await command(h, "update", identity, caller=seat(h), key="later-save",
+                              changes=[{"kind": "progress", "outcome": "Updated progress"}])
+            if boundary == "resolved":
+                await command(h, "update", identity, caller=seat(h), key="later-mark", changes=[
+                    {"kind": "mark", "classification": "query", "source": {
+                        "subject_kind": "operator_message", "subject_stream": "thread:" + identity,
+                        "subject_id": "first"}}])
+            if boundary == "week-restart":
+                clock = time.time
+                monkeypatch.setattr(time, "time", lambda: clock() + 604800)
+                stamp = tags.timestamp
+                monkeypatch.setattr(tags, "timestamp", lambda value=None:
+                                    stamp(value or datetime.now(timezone.utc) + timedelta(days=7)))
+            if boundary == "rollback":
+                await disable_enforcement(h)
+                retired, = await notice_rows(h)
+                assert retired["terminal_at"]
+
+        if case.startswith("preinput-"):
+            original = h.comms._prepare_answer_input
+
+            async def change_before_reservation(*args):
+                await change(case.removeprefix("preinput-"))
+                await original(*args)
+
+            monkeypatch.setattr(h.comms, "_prepare_answer_input", change_before_reservation)
+        else:
+            await change(case)
+        if case == "rollback":
+            assert (await notice_rows(h))[0]["attempts"] == 0
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        queue.thread_ledger = h.ledger
+        await queue.deliver_now(row["notice_id"])
+        assert h.inputs_at(SEAT_B) == int(case == "answered")
+        if case != "answered":
+            assert not await h.store.get_tell_delivery(row["tell_id"])
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["off", "unknown", "deferred-unknown", "digest", "coverage-write-failure", "off-replay"])
+async def test_desk_hint_admission_and_projection_failure(tmp_path, monkeypatch, case):
+    monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "fixture")
+    async with daemon(tmp_path) as h:
+        desk = await public_thread(h)
+        if case != "off":
+            await enable(h)
+        route = await desk_input(h, "input")
+        target = "thr-" + "a" * 32 if "unknown" in case else h.thread
+        plain = {"input": {"tags": ["thread:" + target]}}
+        inputs = {"input": {**plain["input"], "status_by_thread": {target: "query"}}}
+        if case == "deferred-unknown":
+            h.ledger.available = False
+        if case == "coverage-write-failure":
+            await h.store.submit(lambda conn: conn.execute(
+                """CREATE TRIGGER fail_coverage BEFORE INSERT ON v2_thread_status_coverage
+                   BEGIN SELECT RAISE(ABORT,'isolated coverage failure'); END""").fetchall())
+        refused = case in ("off", "unknown", "deferred-unknown")
+        result = await desk_classify(h, desk, "pass", route["dispatch_id"], plain if case == "digest" else inputs,
+                                     error="assistant_classify_tags_invalid" if refused else None)
+        rows = await h.store.submit(lambda conn: [tuple(row) for row in conn.execute(
+            "SELECT payload_digest,classification_json FROM v2_assistant_classification_passes")])
+        if refused:
+            assert not rows
+        if case == "digest":
+            assert rows[0][1] == json.dumps(plain, sort_keys=True, separators=(",", ":"))
+        if case == "coverage-write-failure":
+            assert result["status"] == "committed"
+            item, = (await status_cli(h, "status"))["pending"]
+            assert item["classification"] is None
+        if case == "off-replay":
+            await disable_enforcement(h)
+            replay = await desk_classify(h, desk, "pass", route["dispatch_id"], inputs)
+            assert replay["status"] == "replayed"
+            assert replay["receipt"] == result["receipt"]
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("state", ["acknowledged", "final"])
+def test_delegated_native_final_requires_committed_reply(tmp_path, monkeypatch, state):
+    from unittest.mock import AsyncMock
+    from outbound_notices import OutboundNoticeQueue
+    from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+    from test_thread_answer import seat
+    from test_thread_direct import install_transcript, native_event
+    from test_thread_replies import DELIVERY, ENFORCE, MODE, notices, setting
+
+    async def journey(h):
+        identity, _ = await assigned_thread(h)
+        h.composite.thread_ledger = h.ledger
+        h.composite.sessions = h.sessions
+        h.composite.dispatch = AsyncMock(return_value={"delivery": "landed"})
+        await h.store.put("assistant.strict_publication.enabled", "on")
+        for key, value in [("thread.tags.required", "on"), (ENFORCE, "on"), (MODE, "reply"), (DELIVERY, "on")]:
+            await setting(h, key, value)
+        stream = h.composite.config.stream_id
+        await h.composite.accept_input({"message": "Exact delegated question", "msg_id": "ask", "request_id": "ask"},
+                                       operator_principal="operator:fixture", desk_dispatch=False,
+                                       operator_admission=lambda: "operator:fixture")
+        async with asyncio.timeout(3):
+            while True:
+                route = await h.store.get_assistant_composite_route(stream_id=stream, input_identity="ask")
+                if route and route["delivery_state"] == "landed":
+                    break
+                await asyncio.sleep(.01)
+        result = await h.ledger.record_assistant_classification(
+            stream_id=stream, dispatch_id=route["dispatch_id"], request_id="pass",
+            inputs={"ask": {"tags": ["thread:" + identity]}},
+            actor_stream_id=SEAT_A, actor_generation=h.gen[SEAT_A])
+        assert result["delegated"]
+        copy, = await notices(h, "thread_delivery")
+        install_transcript(h, monkeypatch)
+        h.sessions.apply_live(SEAT_B, working=True)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        queue.thread_ledger = h.ledger
+        assert await queue.deliver_now(copy["notice_id"])
+        await command(h, "reply", caller=seat(h), message_id="ask", state=state,
+                      message="Working" if state == "acknowledged" else "Done")
+        assert len(await notice_rows(h)) == int(state == "final")
+        await native_event(h, SEAT_B, "I sent the " + state + " reply", "assistant", "turn-end")
+        await finish_turn(h)
+        claims = [item["source"]["subject_id"] for row in await notice_rows(h)
+                  for item in json.loads(row["metadata"])["items"]]
+        assert claims == (["ask"] if state == "final" else [])
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fits", [True, False])
+async def test_digest_contract(tmp_path, monkeypatch, fits):
+    import front_desk_digest
+    from message_envelopes import match_message_envelope
+
+    monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "fixture")
+    async with daemon(tmp_path) as h:
+        await public_thread(h)
+        await enable(h)
+        await input_source(h, "unowned")
+        await command(h, "lead.clear", h.thread)
+        digest = h.composite.front_desk_digest
+        digest.thread_ledger = h.ledger
+        digest.mode = "on"
+        if not fits:
+            monkeypatch.setattr(front_desk_digest, "CONTEXT_BYTES", 300)
+        await digest.ingress(target_stream_id=OLD, body="Routine context", msg={"tell_id": "routine"}, verb="tell")
+        await digest.tick()
+        offer, = digest.offers.values()
+        body = match_message_envelope(offer["body"])
+        assert body and body["kind"] == "lane_digest"
+        assert [row["text"] for row in body["lanes"]] == ["Routine context"]
+        if fits:
+            assert body["pending_thread_status"][0]["source"]["subject_id"] == "unowned"
+        else:
+            assert "pending_thread_status" not in body

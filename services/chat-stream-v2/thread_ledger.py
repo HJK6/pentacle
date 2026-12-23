@@ -51,6 +51,7 @@ import thread_tags as tags
 import thread_work
 import thread_status
 import thread_status_enforcement
+import thread_status_reminders
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
@@ -821,7 +822,7 @@ class ThreadLedger:
                 result = _classify_conn(
                     conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
                     inputs=inputs, actor_stream_id=actor_stream_id, actor_generation=actor_generation,
-                    unavailable=defer_tag_filing, file_tags=file_tags)
+                    unavailable=defer_tag_filing, file_tags=file_tags, ledger=self)
                 result.update(_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing,
                                                   desk_binding=desk_binding))
                 conn.commit()
@@ -1395,6 +1396,8 @@ class ThreadLedger:
                 value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))
                 if activating_status:
                     thread_status_enforcement.activate(conn)
+                elif name == tags.STATUS_ENFORCEMENT and value == "off":
+                    thread_status_reminders.retire_unsent(conn)
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
                     text += (" — classify pending inputs before first reply" if value == "on" else

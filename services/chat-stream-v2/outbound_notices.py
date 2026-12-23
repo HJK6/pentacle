@@ -512,10 +512,7 @@ class OutboundNoticeQueue:
                     current = await self.store.read_feature(lambda conn: status_reminders.notice_current(
                         conn, self.thread_ledger, row, row["recipient_stream_id"], metadata["root_generation"]), slow=True)
                 except status_reminders.SOURCE_ERRORS:
-                    await self.store.fail_outbound_notice(row["notice_id"], owner=self.owner,
-                        error="thread_status_source_unavailable", next_attempt_at=time.time() + NOTICE_INTERVAL_S,
-                        next_action="recheck the original status sources", count_attempt=False)
-                    return "retry"
+                    current = False
                 if not current:
                     await self._terminal(row, status_reminders.STALE, "retain pending status references")
                     return "terminal"

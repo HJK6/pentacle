@@ -1115,21 +1115,26 @@ missing) and `missing_action` (`classify`, `save_decision` or
 `save_objective`). Resolved references disappear. Operator reads and later
 history pages omit this field.
 
-A verified finished provider turn or newly committed assigned or delegated
-final checks the already available sources. The daemon uses exact input,
-transcript and generation evidence and declines ambiguous, interrupted or
-late arrivals. One combined internal reminder can claim each source once.
-The delivery fence rechecks source access, current lead, activity and missing
-work. A retry recovers existing delivery evidence. Uncertain sends are never
+A verified finished provider turn checks the already available sources.
+An assigned or lead-delegated input requires its own committed final reply.
+The daemon uses exact input, transcript and generation evidence and declines
+ambiguous, interrupted or late arrivals. One combined internal reminder can
+claim each source once. The delivery fence rechecks source access, current
+lead, the engagement window, newer input admissions or status saves, and
+missing work. A retry recovers existing delivery evidence. Uncertain sends are never
 repeated. A source remains readable when its reminder is suppressed. For
 threads without a live lead, the desk receives authorized references in an
-otherwise-due existing desk digest. The old session status-card reminder is
+otherwise-due existing desk digest. The references are captured inside the
+digest's JSON when they fit its existing byte budget and may be momentarily
+old. The old session status-card reminder is
 exempt for eligible leads, including before their first fact save. Ordinary
 title, context and compaction behavior continues.
 
 The operator can disable enforcement with
 `agent-orch thread-ledger setting set thread.status.enforcement.enabled off`.
-Unsent coverage reminders are suppressed and the ordinary card policy resumes.
+Definitely unsent coverage reminders are retired in the same transaction.
+Existing uncertain sends settle from their retained proof. The ordinary card
+policy resumes, and new classification hints are refused while disabled.
 Before rolling back to a daemon that predates the optional classification
 field, stop emitting that field and drain passes using it. A later enable
 establishes a new admission boundary. Previously claimed sources keep their

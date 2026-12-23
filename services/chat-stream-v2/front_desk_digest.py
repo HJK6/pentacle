@@ -456,10 +456,10 @@ class FrontDeskDigest:
             "SELECT * FROM v2_outbound_notices WHERE kind=? AND recipient_stream_id=? "
             "AND delivered_at IS NULL AND terminal_at IS NULL ORDER BY created_at,notice_id", (HELD_KIND,target))])
 
-    def _block(self, rows, nid):
+    def _block(self, rows, nid, references=None):
         return build_message_envelope('lane_digest', notice_id=nid,
             lanes=[{'stream_id':r.get('source_stream_id'), 'text':r['body']} for r in rows],
-            evaluated_at=rows[-1]['created_at'])
+            evaluated_at=rows[-1]['created_at'], **({'pending_thread_status': references} if references else {}))
 
     @staticmethod
     def _context_block(body):
@@ -645,19 +645,23 @@ class FrontDeskDigest:
         nid = reservations[0][0]['notice_id'] if reservations else 'd2:' + secrets.token_hex(32)
         from thread_status_reminders import desk_references
 
-        references = desk_references(conn, self.thread_ledger, binding) if lane is None else ""
-        body = self._block(rows, nid) + references
+        body = self._block(rows, nid)
         tail = []
         if (self.mode == 'on' and not due and len(rows) > 1
                 and len(self._context_block(body).encode()) > CONTEXT_BYTES):
             def prefix_bytes(count):
-                return len(self._context_block(self._block(rows[:count], nid) + references).encode())
+                return len(self._context_block(self._block(rows[:count], nid)).encode())
 
             # Leave a too-large oldest member in deadline custody. It still
             # joins the tail if the timer wins before any attachment.
             count = max(1, bisect_right(range(1, len(rows)), CONTEXT_BYTES, key=prefix_bytes))
             rows, tail = rows[:count], rows[count:]
-            body = self._block(rows, nid) + references
+            body = self._block(rows, nid)
+        references = desk_references(conn, self.thread_ledger, binding) if lane is None else []
+        if references:
+            annotated = self._block(rows, nid, references)
+            if len(self._context_block(annotated).encode()) <= CONTEXT_BYTES:
+                body = annotated
         target, generation = binding
         ids = [row['notice_id'] for row in rows]
         metadata = {'root_generation': generation, 'front_desk_digest': True,
