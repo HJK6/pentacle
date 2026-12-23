@@ -183,7 +183,8 @@ const assistantLabels = createAssistantThreadLabels({ cc,
   getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
   primary: () => assistantSession()?.stream_id, items: assistantItems, onChange: paintAssistantLabels,
   nativeAvailable: binding => visibleChats().some(row => row.stream_id === binding.stream_id && row.session_generation === binding.generation),
-  seats: () => visibleChats().map(row => `${row.stream_id} ${row.session_generation}`).sort().join('\n'),
+  seats: () => visibleChats().map(row => `${row.stream_id} ${row.session_generation} ${row.display_name || row.title}`).sort().join('\n'),
+  onScopeLost: () => clearAssistantQuote(),
 });
 let refreshAssistantBrowse = false;
 const historyReads = createChatHistory({ cc, store, primary: assistantSession,
@@ -1612,7 +1613,7 @@ cc.onChatStreamFrame(frame => {
   historyReads.setConnected(laneConnection.connected);
   if (reconnected) historyReads.reconnected();
   if (frame?.type === 'assistant.thread_origins.changed') historyReads.invalidateOrigins(frame.stream_id);
-  if (frame?.type === 'session.inventory') assistantLabels.sessionsChanged();
+  if (frame?.type === 'session.inventory') void assistantLabels.sessionsChanged();
   if (frame?.type === 'pong' && assistantLabels.labels().size) {
     const scope = assistantLabels.scope();
     void cc.threadScopeGet?.().then(current => {

@@ -37,9 +37,9 @@ function targets(items) {
 
 // Browse owns the complete collision population and its denial fence. Only
 // linked off-list IDs and reply destinations need an additional exact show.
-function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, items, onChange, nativeAvailable = () => true, seats = () => '' }) {
+function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, items, onChange, nativeAvailable = () => true, seats = () => '', onScopeLost = () => {} }) {
   let labels = new Map(), epoch = 0, pending = null, wanted = false, refresh = false;
-  let scope = null, browseRevision = 0, labelledSeats = null;
+  let scope = null, browseRevision = 0, labelledSeats = null, checkingScope = false;
   function publish(next) { labels = next; onChange(); }
   function clear() {
     epoch++; wanted = false; refresh = false; scope = null;
@@ -98,11 +98,20 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
     if (labels.size) publish(new Map());
     if (!pending) void request();
   }
-  // A session list arrives every few seconds. Only a chat that came, went or
-  // restarted can change where a label's reply goes.
-  function sessionsChanged() {
-    if (!labels.size || seats() === labelledSeats) return;
-    clear(); void request(true);
+  // A session list arrives every few seconds. A chat that came, went, restarted
+  // or was renamed can change a label, so it reads them again. Every other list
+  // only checks that the page may still show them; that asks the web host alone.
+  async function sessionsChanged() {
+    if (!labels.size) return;
+    if (seats() !== labelledSeats) { clear(); void request(true); return; }
+    if (checkingScope) return;
+    checkingScope = true;
+    const ticket = epoch;
+    let current = null;
+    try { current = await cc.threadScopeGet?.(); } catch (_) { /* unknown counts as lost */ }
+    checkingScope = false;
+    if (ticket !== epoch || sameScope(scope, current)) return;
+    clear(); onScopeLost(); void request(true);
   }
   return { labels: () => labels, request, clear, browseChanged, sessionsChanged, scope: () => scope };
 }
