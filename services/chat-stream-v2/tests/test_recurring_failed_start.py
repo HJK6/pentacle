@@ -10,7 +10,7 @@ import launch
 import outcome_custody
 from outbound_notices import OutboundNoticeQueue
 from sessions import VerbError
-from store import Store
+from store import FeatureReadTimeout, Store
 from window_schedule import WindowSchedule
 
 from test_assistant_composite_addressing import SEAT_A, SENDER, _run
@@ -110,6 +110,21 @@ def test_the_real_spawn_refusal_for_a_closed_parent_is_a_failure(tmp_path) -> No
         assert (rule["last_schedule_state"], rule["last_schedule_reason"]) == ("failed", CLOSED)
         assert spawnctl.fenced == []
         assert len(alerts(store)) == 1
+    finally:
+        store.stop()
+
+
+def test_settling_a_refused_start_never_waits_on_the_feature_reader(tmp_path, monkeypatch) -> None:
+    store, _sessions, _comms, _spawn, surface = harness(tmp_path)
+    surface.spawnctl = StoredOutcome(store)
+
+    async def stalled(*_args, **_kwargs):
+        raise FeatureReadTimeout("fixture reader stall")
+    try:
+        _, sid = due_occurrence(surface, store)
+        monkeypatch.setattr(store, "read_feature", stalled)
+        assert fire(surface, sid) == "failed"
+        assert [row["phase"] for row in dispatches(store)] == ["failed"]
     finally:
         store.stop()
 
@@ -305,7 +320,7 @@ def test_the_side_that_settles_second_writes_nothing(tmp_path, monkeypatch, winn
         else:
             # The live run stops before it settles; recovery stops after its scan.
             live_reached, live_resume = asyncio.Event(), asyncio.Event()
-            answer, prove = surface.spawnctl.spawn, surface._prove_start
+            answer, outcome = surface.spawnctl.spawn, store.get_spawn_outcome_by_request_id
 
             async def spawn(msg, local_host):
                 reply = await answer(msg, local_host)
@@ -313,16 +328,16 @@ def test_the_side_that_settles_second_writes_nothing(tmp_path, monkeypatch, winn
                 await live_resume.wait()
                 return reply
 
-            async def recovering(*args):
+            async def recovering(*args, **kwargs):
                 await pause()
-                return await prove(*args)
+                return await outcome(*args, **kwargs)
             surface.spawnctl.spawn = spawn
             live = asyncio.create_task(surface._fire_schedule(sid))
             await live_reached.wait()
-            monkeypatch.setattr(surface, "_prove_start", recovering)
+            monkeypatch.setattr(store, "get_spawn_outcome_by_request_id", recovering)
             late = asyncio.create_task(surface.recover())
             await reached.wait()
-            monkeypatch.setattr(surface, "_prove_start", prove)
+            monkeypatch.setattr(store, "get_spawn_outcome_by_request_id", outcome)
             live_resume.set()
             if winner == "live_gives_back":
                 assert (await live)["type"] == "schedule.run.deferred"

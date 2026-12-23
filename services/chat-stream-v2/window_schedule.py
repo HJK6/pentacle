@@ -1298,6 +1298,7 @@ class WindowSchedule:
                     ).fetchone())
                 elif dispatch["phase"] != "prepared":
                     raise VerbError("invalid_transition", "generation dispatch is already claimed")
+                dispatch["enrolled"] = self._enrolled_tx(conn, schedule_id)
                 conn.execute("UPDATE v2_schedules SET state='firing',updated_at=? WHERE schedule_id=?", (timestamp, schedule_id))
                 conn.commit()
                 schedule["state"] = "firing"
@@ -1469,7 +1470,7 @@ class WindowSchedule:
                 )
             except Exception:  # verification failure is uncertainty, never proof
                 durable_outcome = None
-            proof = await self._prove_start(schedule_id, durable_outcome, admitted, schedule, dispatch)
+            proof = self._prove_start(durable_outcome, admitted, schedule, dispatch)
             if proof and proof["state"] == "fired":
                 child, prompt_status = proof["child"], proof["prompt_status"]
                 delivered = True
@@ -1596,16 +1597,18 @@ class WindowSchedule:
                             receipt_command=self._receipt_command("schedule", op_id, "terminal"))
         return result
 
-    async def _prove_start(self, schedule_id, outcome, admitted, schedule, dispatch) -> dict[str, str] | None:
+    @staticmethod
+    def _prove_start(outcome, admitted, schedule, dispatch) -> dict[str, str] | None:
         """``_classify_start`` for one claim. An enrolled review keeps an admitted failure
-        uncertain: its own check reports it, and a settled failure would let it start again."""
+        uncertain: its own check reports it, and a settled failure would let it start again.
+        The transaction that claims or scans the dispatch reads ``enrolled``; a manual run
+        holds its caller's actor lock here, so nothing may wait on a reader."""
         proof = _classify_start(
             outcome, admitted, target_host=str(schedule["target_host"]),
             request_id=str(dispatch["spawn_request_id"]), spawn_key=str(dispatch["spawn_key"]),
             prompt_required=bool(schedule.get("prompt_sha256")),
         )
-        if proof and proof["state"] == "failed" and await self.store.submit(
-                lambda conn: self._enrolled_tx(conn, schedule_id)):
+        if proof and proof["state"] == "failed" and dispatch["enrolled"]:
             return None
         return proof
 
@@ -1676,7 +1679,7 @@ class WindowSchedule:
 
     async def recover(self) -> None:
         def scan(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            return [dict(row) for row in conn.execute(
+            return [{**dict(row), "enrolled": self._enrolled_tx(conn, row["schedule_id"])} for row in conn.execute(
                 "SELECT d.*,s.state AS schedule_state,s.target_host,s.prompt_sha256,"
                 "s.attestation_json,s.prompt_blob_id,s.target_sha "
                 "FROM v2_schedule_dispatches d "
@@ -1724,8 +1727,7 @@ class WindowSchedule:
                 admitted = None
             proof = None
             if oracle_error is None:
-                proof = await self._prove_start(
-                    str(dispatch["schedule_id"]), outcome, admitted, dispatch, dispatch)
+                proof = self._prove_start(outcome, admitted, dispatch, dispatch)
             state = "failed" if oracle_error is not None else proof["state"] if proof else "indeterminate"
             child = proof.get("child") if proof else None
             timestamp = _now()
