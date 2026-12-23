@@ -67,13 +67,16 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
         const projected = new Map(rows.map(row => [row.id, row]));
         const accepted = await Promise.all([...linked].map(async ([threadId, needsReply]) => {
           const row = projected.get(threadId);
-          if (row && (row.canonicalThreadId !== threadId || row.mergedInto !== null)) return null;
+          // A redacted shared row has no authorized contextual filing. An old
+          // origin must not give it a label or quote while history refreshes.
+          if (row && (!row.filing || row.canonicalThreadId !== threadId || row.mergedInto !== null)) return null;
           if (row && !needsReply) return [threadId, { ...row, writable: false }];
           let show;
           try { show = decodeThreadShow(await cc.threadShow(start.namespace, threadId, 'composite_v2', 'refresh'), threadId); }
           catch (_) { return null; }
           if (!show || show.canonical_thread_id !== threadId || show.merged_into !== null || show.state === 'unregistered') return null;
           const context = readThreadContext(show, threadId, getInventory());
+          if (!context.filing) return null;
           const candidate = needsReply ? replyRoute(show, threadId) : null;
           const route = candidate?.kind === 'native' && !nativeAvailable(candidate.binding) ? null : candidate;
           return [threadId, { id: threadId, title: row?.title ?? context.title, hue: row?.hue ?? context.hue,
