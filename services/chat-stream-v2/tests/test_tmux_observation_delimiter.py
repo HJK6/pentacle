@@ -165,7 +165,8 @@ def test_private_tmux_terminal_pane_refuses_anchor_and_preserves_foreign_sentine
                 rows = out.splitlines()
                 fields = rows[0].split("|") if len(rows) == 1 else []
                 assert len(fields) == 3 and fields[0] in {"0", "1"}, out
-                if fields[0] == "1":
+                # tmux marks the pane dead before it has collected the exit status.
+                if fields[0] == "1" and any(fields[1:]):
                     break
                 await asyncio.sleep(min(0.1, max(0.0, deadline - loop.time())))
             dead, terminal = out.rstrip("\n").split("|", 1)
