@@ -2501,13 +2501,13 @@ class Sessions:
         manager_close = close_kind == "manager_close"
         pane_gone = False
         if manager_close or allow_absent_pane or guarded:
-            if manager_close and guarded and not await self.hosts.probe_once(host):
-                # Offline retirement kills on the host's return without a
-                # capture; a guarded close needs force or the operator.
-                return await self._host_unreachable_refusal(
-                    host, session_name, row, close_kind=close_kind, attribution=attribution,
-                    defer_if_working=defer_if_working, audit_deferred=audit_deferred)
             if manager_close and not await self.hosts.probe_once(host):
+                if guarded:
+                    # Offline retirement kills on the host's return without a
+                    # capture; a guarded close needs force or the operator.
+                    return await self._host_unreachable_refusal(
+                        host, session_name, row, close_kind=close_kind, attribution=attribution,
+                        defer_if_working=defer_if_working, audit_deferred=audit_deferred)
                 if attendance_guard:
                     await attendance_guard("offline_retirement")
                 return await self._close_offline_locked(row, reason, expected_generation, attribution)
@@ -2542,6 +2542,11 @@ class Sessions:
         # rather than waiting out the per-call tmux timeout. `session_state`
         # below is still the correctness guard for a host that drops mid-close.
         if not manager_close and not pane_gone and not await self.hosts.probe_once(host):
+            if operator_confirm and row is not None and guarded:
+                # A guarded caller's confirmation bit is not the operator's.
+                return await self._host_unreachable_refusal(
+                    host, session_name, row, close_kind=close_kind, attribution=attribution,
+                    defer_if_working=defer_if_working, audit_deferred=audit_deferred)
             if operator_confirm and row is not None:
                 if attendance_guard:
                     await attendance_guard("offline_retirement")

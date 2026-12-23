@@ -327,3 +327,32 @@ def test_malformed_named_target_on_several_specs_never_falls_back(named):
         finally:
             store.stop()
     asyncio.run(go())
+
+
+def test_named_target_on_a_single_spec_review_must_be_that_spec():
+    async def go():
+        store, owner = await multi_spec_store()
+        try:
+            with pytest.raises(QaError) as refused:
+                await store.qa_admit(**multi_admission(owner, 'spec_fixture__outside',
+                                                       target_specs=['spec_fixture__beta']))
+            assert refused.value.code == 'qa_spec_mismatch'
+            assert await store.submit(lambda conn: conn.execute(
+                'SELECT count(*) FROM v2_qa_commissions').fetchone()[0]) == 0
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_replay_naming_an_item_on_a_commission_stored_blank_is_a_conflict():
+    async def go():
+        store, owner = await multi_spec_store()
+        try:
+            first = await store.qa_admit(**multi_admission(owner, None))
+            assert first['spec_id'] == ''
+            with pytest.raises(QaError) as conflict:
+                await store.qa_admit(**multi_admission(owner, 'spec_fixture__beta'))
+            assert conflict.value.code == 'qa_commission_conflict'
+        finally:
+            store.stop()
+    asyncio.run(go())

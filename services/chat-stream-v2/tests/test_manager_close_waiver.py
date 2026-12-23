@@ -179,6 +179,40 @@ def test_remote_manager_close_keeps_intent_distinct_from_death(case, monkeypatch
     asyncio.run(run())
 
 
+def test_remote_manager_close_asks_the_host_once(monkeypatch):
+    """The host answers yes, then no. The close acts on its one answer: a busy
+    pane is refused, never stored as an offline retirement to kill later."""
+    monkeypatch.setattr("sessions.REMOTE_CLOSE_RETRY_S", 0)
+    async def run():
+        store, peer, sessions, server, _target = await build()
+        try:
+            manager = await store.open_session("local-peer", "manager", provider="codex", role="lead",
+                                               pane_status="pane_alive", bootstrap_state="ready")
+            await store.lifecycle_authority_mutate(
+                {"action": "designate", "target_stream_id": "local-peer:manager",
+                 "target_generation": manager["session_generation"], "expected_revision": 0,
+                 "reason": "Fixture manager designation", "request_id": "fixture-grant"},
+                {**OPERATOR, "_consent_id": "fixture-consent"}, sessions.assistant.role)
+            peer.online = True
+            answers = iter([True])
+            peer.probe_once = lambda host: asyncio.sleep(0, next(answers, False))
+            peer.capture_checked = AsyncMock(return_value=(True, "Working (esc to interrupt)\n"))
+            msg = {"stream_id": "remote-peer:v2-offline", "reason": "Retire a busy target",
+                   "request_id": "manager-remote-flap", "_auth_context": {
+                       "token_verified": True, "stream_id": "local-peer:manager",
+                       "session_generation": manager["session_generation"]}}
+            with pytest.raises(VerbError) as refused:
+                await server._on_close(msg)
+            assert refused.value.code == "session_working"
+            assert refused.value.extra["fence_cause"] == "working"
+            assert (await store.fetch_session("remote-peer", "v2-offline"))["status"] == "open"
+            assert await store.get_deferred_reap("remote-peer:v2-offline") is None
+            assert peer.kills == 0
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("remote", [False, True])
 def test_unreported_offline_target_with_child_or_spawn_refuses_before_waiver(pending, remote):

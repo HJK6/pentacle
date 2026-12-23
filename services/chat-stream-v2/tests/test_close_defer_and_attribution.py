@@ -777,14 +777,12 @@ def test_guarded_close_reads_completed_subagent_footer_as_idle() -> None:
     running-subagent label makes the screen ambiguous."""
     async def go() -> None:
         tmux = _StateTmux(DONE_IDLE.read_text())
-        store, sessions, server, auth = await _parent_env(tmux, provider="claude")
+        store, _sessions, server, auth = await _parent_env(tmux, provider="claude")
         try:
-            facts: dict = {}
-            row = await store.fetch_session(HOST, "child")
-            await sessions._probe_capture_liveness(HOST, "child", row, facts)
-            assert facts == {"interrupt_ambiguous": False}
             reply = await server._on_close(_child_close(auth))
             assert reply["type"] == "close.ok" and tmux.kills == 1
+            audit = await store.latest_close_audit(f"{HOST}:child")
+            assert audit["disposition"] == "closed" and "[busy_check=ran]" in audit["reason"]
         finally:
             store.stop()
     asyncio.run(go())
@@ -802,6 +800,34 @@ def test_parent_close_with_unknown_liveness_is_refused_even_if_capture_reads_idl
             assert refused.value.code == "session_working"
             assert refused.value.extra["fence_cause"] == "pane_unconfirmed"
             assert (await store.fetch_session(HOST, "child"))["status"] == "open"
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+class _UnreachableAfterCapturePeer(_PeerHosts):
+    """tmux answers and the screen is idle, then the host probe fails."""
+
+    async def probe_once(self, host: str) -> bool:
+        return False
+
+
+def test_parent_operator_confirm_does_not_retire_an_unreachable_seat() -> None:
+    """A parent's `operator_confirm` is not the operator's confirmation: a
+    guarded close that loses the host is refused, and no offline retirement
+    or deferred kill is stored."""
+    async def go() -> None:
+        tmux = _StateTmux("ready\n")
+        store, _sessions, server, auth = await _parent_env(
+            tmux, host="hostb", hosts=_UnreachableAfterCapturePeer(tmux))
+        try:
+            with pytest.raises(VerbError) as refused:
+                await server._on_close(_child_close(auth, host="hostb", operator_confirm=True))
+            assert refused.value.code == "session_working"
+            assert refused.value.extra["fence_cause"] == "host_unreachable"
+            assert (await store.fetch_session("hostb", "child"))["status"] == "open"
+            assert await store.get_deferred_reap("hostb:child") is None
+            assert tmux.kills == 0
         finally:
             store.stop()
     asyncio.run(go())
