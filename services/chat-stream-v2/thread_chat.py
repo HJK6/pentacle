@@ -59,11 +59,12 @@ def _plus(conn, identity):
 
 
 def history_chat(conn, identity):
-    """The Chat whose filed turns a thread shows, opened by the operator or registered by the desk."""
-    return _plus(conn, identity) or conn.execute("""SELECT c.*,f.position AS started FROM v2_thread_chats c
-        JOIN v2_thread_filing_state f ON f.source='desk_chat_started'
-          AND f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
-        WHERE c.thread_id=? AND c.spawn_key=?""", (identity, DESK_CHAT + identity)).fetchone()
+    """The Chat whose filed turns a thread shows, opened by the operator or registered by the desk.
+
+    The filer alone decides which turns belong to a registered Chat. Its intake position moves
+    when a lead returns, so it says nothing about turns filed before."""
+    return _plus(conn, identity) or conn.execute("""SELECT * FROM v2_thread_chats
+        WHERE thread_id=? AND spawn_key=?""", (identity, DESK_CHAT + identity)).fetchone()
 
 
 def session_row(conn, stream):

@@ -124,6 +124,7 @@ def test_picker_does_not_bind_starting_or_failed_agents(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("timing", [
     "continuous", "detached", "before-registration", "during-gap", "after-return", "retry", "unconfirmed-close",
+    "returned-lead",
 ])
 def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(tmp_path, monkeypatch, timing):
     from test_assistant_composite_addressing import SEAT_A, SEAT_B
@@ -190,6 +191,16 @@ def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(
                 original = await h.store.fetch_session_event_tail(SEAT_B, limit=10)
                 await filing.tick()
                 assert await h.store.fetch_session_event_tail(SEAT_B, limit=10) == original
+                if timing == "returned-lead":
+                    # A turn filed before the lead left stays. One sent in the gap never joins.
+                    await rpc(h, "thread.lead.clear", desk, thread_id=identity)
+                    for key in ("gap", "later"):
+                        if key == "later":
+                            await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+                        assert (await client.rpc("send", to_stream_id=SEAT_B, request_id=key, optimistic_id=key,
+                                                 text=key + question))["submission_confirmed"]
+                        await native_event(h, SEAT_B, key + answer, "assistant", key + "-final")
+                    await filing.tick()
                 if timing == "unconfirmed-close":
                     await close_lead(h, binding)
                 else:
@@ -203,12 +214,14 @@ def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(
                 assert sorted(row["subject_kind"] for row in page["entries"]
                               if row["subject_kind"].startswith("direct_")) == (
                                   ["direct_message", "direct_reply"]
-                                  if timing in {"continuous", "after-return", "retry", "unconfirmed-close"} else [])
+                                  if timing in {"continuous", "after-return", "retry", "unconfirmed-close"} else
+                                  ["direct_message"] * 2 + ["direct_reply"] * 2 if timing == "returned-lead" else [])
             for _, device in devices:
                 async with operator(h, device) as client:
                     page = await client.rpc("thread_ledger.timeline", thread=identity, full=True)
                     assert {r["text"] for r in page["entries"] if r.get("full_text")
                             and r["subject_kind"].startswith("direct_")} == (
-                        {question, answer} if timing in {"continuous", "after-return", "retry"} else set()), timing
+                        {question, answer} if timing in {"continuous", "after-return", "retry"} else
+                        {question, answer, "later" + question, "later" + answer} if timing == "returned-lead" else set())
 
     _run(tmp_path, journey, front_desk=True)

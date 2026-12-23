@@ -594,8 +594,6 @@ def _plus_body(conn, identity, row):
     if (not claim or claim["state"] != "accepted" or claim["delivery"] != "accepted" or claim["actor_trusted"] != 1
             or not str(claim["actor_stream_id"]).startswith("operator:") or not claim["receipt_id"]):
         return None
-    if "started" in chat.keys() and claim["receipt_rowid"] <= chat["started"]:
-        return None  # Sent before the desk registered this Chat.
     birth, generation = _send_lifecycle_marker(_send_metadata(claim) or {}) or (None, None)
     if (generation != chat["generation"] or not birth
             or (reply and event["session_created_at"] != birth)
