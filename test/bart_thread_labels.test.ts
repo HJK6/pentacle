@@ -42,3 +42,38 @@ test('thread title, mark, source identity and quote are escaped in label markup'
   assert.equal(doc.querySelector('.bart-thread-quote')?.textContent, '“' + title + '”');
   assert.equal(doc.querySelector('.bart-thread-reply')?.getAttribute('style'), '--bart-thread-lane:var(--dim)');
 });
+
+import * as core from '../pentacle-chat-core/src/index';
+import { renderTranscriptTimelineHtml } from '../renderer/src/shared_transcript_view';
+import captured from './fixtures/bart-thread-origin-wire.json';
+
+test('real disposable daemon history renders exact single, older quote, correction, multi and plain rows', () => {
+  const stream = 'assistant:assistant';
+  const a = 'thr-324c4e32b31f4f9f8578418a0a9763f8', b = 'thr-f796a3d899ab489f9f7657313af005bf';
+  const labels = new Map([[a, { ...music, id: a }], [b, { ...trip, id: b }]]);
+  let state: core.PentacleStreamState = { ...core.initialPentacleStreamState,
+    sessions: [{ stream_id: stream, host: 'assistant', provider: 'composite', session_name: 'assistant',
+      session_kind: 'assistant_composite', last_event_at: '', last_text: '', last_kind: '', draft: '',
+      pending: false, working: false, online: true }] };
+  const apply = (index: number) => {
+    const events = captured[index].events as unknown as core.PentacleEvent[];
+    state = core.applyFetchedStreamEvents(state, events, { requestedStreamId: stream });
+    state = core.replaceThreadOrigins(state, stream, events);
+    const detail = core.selectSessionDetail(state, stream, { visibleCount: 'all', emitRenderTelemetry: false })!;
+    return read(renderTranscriptTimelineHtml(detail, undefined, { streamId: stream, bartThreadLabels: labels }));
+  };
+  assert.equal(apply(1).querySelector('[data-bart-thread-open]'), null);
+  assert.equal(apply(3).querySelector('.bart-thread-input-labels')?.textContent, music.title);
+  const reply = apply(6);
+  assert.ok(reply.querySelector('[data-bart-thread-source]'));
+  assert.equal(reply.querySelector('[data-bart-thread-reply]')?.getAttribute('data-bart-thread-reply'), a);
+  const corrected = apply(7);
+  assert.equal(corrected.querySelector('.bart-thread-input-labels'), null);
+  assert.equal(corrected.querySelector('[data-bart-thread-source]'), null);
+  assert.equal(corrected.querySelector('.bart-thread-reply-header')?.textContent, music.title + '↶');
+  assert.equal(apply(9).querySelector('.bart-thread-reply'), null);
+  const multi = apply(14);
+  assert.deepEqual([...multi.querySelectorAll('.bart-thread-input-labels [data-bart-thread-open]')].map(node => node.getAttribute('data-bart-thread-open')), [b, a]);
+  assert.equal(multi.querySelector('.bart-thread-input-labels')?.textContent, '');
+  assert.ok(state.events.every(event => !event.raw?.thread_origin));
+});

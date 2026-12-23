@@ -64,6 +64,7 @@ export type TranscriptRenderOptions = {
   allowQueuedSendNow?: boolean;
   allowFailedDiscard?: boolean;
   resolvedQuestions?: readonly ResolvedQuestionRecord[];
+  bartThreadLabels?: ReadonlyMap<string, BartThreadLabel>;
 };
 
 type LocalFileLinkContext = {
@@ -184,9 +185,9 @@ function bartThreadOpen(label: BartThreadLabel, text = '') {
   return `<button type="button" class="bart-thread-open" data-bart-thread-open="${escapeHtml(label.id)}" aria-label="${escapeHtml('Open thread ' + label.title)}" title="${escapeHtml(label.title)}" style="--bart-thread-lane:${bartThreadColor(label.hue)}">${bartThreadMark(label)}${text ? `<span>${escapeHtml(text)}</span>` : ''}</button>`;
 }
 
-export function renderBartInputLabels(labels: readonly BartThreadLabel[], multiple = labels.length > 1): string {
+export function renderBartInputLabels(labels: readonly BartThreadLabel[], multiple = labels.length > 1, key?: string): string {
   if (!labels.length) return '';
-  return `<div class="bart-thread-input-labels${multiple ? ' multiple' : ''}">${labels.map(label => bartThreadOpen(label, multiple ? '' : label.title)).join('')}</div>`;
+  return `<div class="bart-thread-input-labels${multiple ? ' multiple' : ''}"${key ? ` data-chat-control-key="${escapeHtml(key)}"` : ''}>${labels.map(label => bartThreadOpen(label, multiple ? '' : label.title)).join('')}</div>`;
 }
 
 export function renderBartThreadReply(label: BartThreadLabel, quote: BartThreadQuote | null, bodyHtml: string): string {
@@ -752,7 +753,7 @@ function renderTranscriptItemBodyHtml(
       options.pictureCards ? item.id : undefined);
   const blocks = display.presentation === 'assistant-card' ? display.blocks : [];
   const localFiles = webLocalFileContext(item, options);
-  return `<article class="slot-chat-row" data-copy-kind="message"><div class="slot-chat-assistant-card">
+  const answerHtml = `<div class="slot-chat-assistant-card">
     ${blocks.map((block, index) => {
       if (block.type === 'edit') {
         return `<article class="slot-chat-file-card" aria-label="File ${escapeHtml(block.action)} ${escapeHtml(block.title)}" style="--machine:${escapeHtml(chrome.accent)};--machine-surface:${escapeHtml(chrome.surface)};--machine-border:${escapeHtml(chrome.border)};"><b>${escapeHtml(block.action)} ${escapeHtml(block.title)}</b>${block.meta ? `<p>${escapeHtml(block.meta)}</p>` : ''}${block.body ? `<details class="slot-chat-file-body" data-disclosure-key="${disclosureKey(item, options, String(index))}"><summary aria-label="Show file body"><span>File details</span><pre>${escapeHtml(block.body.split('\n').slice(0, 6).join('\n'))}</pre></summary>${renderCodeBody(block.body)}</details>` : ''}</article>`;
@@ -762,7 +763,13 @@ function renderTranscriptItemBodyHtml(
       }
       return renderAssistantTextParts(block.parts, localFiles, item.timestamp);
     }).join('')}${assistantAttachments}
-  </div>${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}</article>`;
+  </div>`;
+  const origin = item.threadOrigin;
+  const label = origin?.direction === 'from' ? options.bartThreadLabels?.get(origin.threadId) : undefined;
+  const parent = origin?.direction === 'from' ? origin.parent : undefined;
+  const quote = label && parent && parent.streamId === options.streamId && parent.messageId === item.replyToMessageId
+    ? { text: parent.preview, sourceKey: JSON.stringify([parent.streamId, parent.messageId, parent.daemonSeq, label.id, item.messageId, item.daemonSeq]) } : null;
+  return `<article class="slot-chat-row" data-copy-kind="message">${label ? renderBartThreadReply(label, quote, answerHtml) : answerHtml}${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}</article>`;
 }
 
 export function renderTranscriptItemHtml(
@@ -786,8 +793,13 @@ export function renderTranscriptItemHtml(
   const description = response === 'acknowledged' ? 'Acknowledgment' : response === 'final' ? 'Final reply' : undefined;
   const rendered = html.replace(/^(<(?:article|div)\b[^>]*)(>)/, (_match, open, close) =>
     `${open} data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}"${item.timestamp ? ` title="${escapeHtml(item.timestamp)}"` : ''}${description ? ` aria-description="${description}"` : ''}${item.threadRequestId ? ` data-thread-request-id="${escapeHtml(item.threadRequestId)}"` : ''}${close}`);
+  const origin = item.threadOrigin;
+  const labels = item.isUser && origin?.direction === 'for' && options.bartThreadLabels
+    ? renderBartInputLabels(origin.threadIds.flatMap(id => {
+      const label = options.bartThreadLabels?.get(id); return label ? [label] : [];
+    }), origin.threadIds.length > 1, JSON.stringify([options.streamId, item.id, 'bart-labels'])) : '';
   const note = item.threadSourceMissing ? 'Source unavailable' : item.threadPreview ? 'Preview' : '';
-  return rendered + (note ? `<div class="threads-entry-label">${note}</div>` : '');
+  return rendered + labels + (note ? `<div class="threads-entry-label">${note}</div>` : '');
 }
 
 type DisplayedRow = { item: PentacleTranscriptItem; display: WebTranscriptDisplayBody };

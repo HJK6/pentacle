@@ -2652,3 +2652,103 @@ test('registered thread Status chip opens the single side panel without replacin
   chip.click(); assert.equal(card.querySelector('.thread-status-panel').hidden, true);
   assert.equal(input.value, 'Draft stays');
 });
+
+test('Bart mounted reply labels use the real history fixture, exact older source and addressed native composer', async t => {
+  const core = require('../pentacle-chat-core/src/index.ts');
+  const capture = require('./fixtures/bart-thread-origin-wire.json');
+  const initial = capture[6], older = capture[3], correction = capture[14];
+  const threadId = initial.events[0].raw.thread_origin.thread_id;
+  const secondId = correction.events.at(-2).raw.thread_origin.thread_ids[0];
+  const stream = initial.stream_id, native = {stream_id:'fixture:registered',generation:'generation-registered'};
+  const lookup = id => ({
+    ...threadWire.list.threads[0], thread_id:id, canonical_thread_id:id,
+    title:id===threadId?'Music composer':'Weekend in Taos', filing:{...threadWire.list.threads[0].filing,mark:id},
+  });
+  const namespace = 'a'.repeat(64), scope = {namespace,connectionGeneration:'1'};
+  const sessions = [
+    { stream_id:stream, session_kind:'assistant_composite', session_generation:initial.session_generation,
+      title:'Bart', provider:'composite', host:'assistant', session_name:'assistant', online:true },
+    { stream_id:native.stream_id, session_generation:native.generation, session_kind:'session',
+      title:'Registered', provider:'codex', host:'fixture', session_name:'registered', online:true },
+  ];
+  let model = {...core.initialPentacleStreamState,sessions};
+  let allowed = true, changed = false, listReads = 0, nativeSends = [], historyCalls = [];
+  const latestEvents = [initial.events[0], ...Array.from({length:63}, (_,index) => ({
+    ...older.events[0], daemon_seq:index+5, message_id:'extra-'+index, optimistic_id:'extra-'+index, text:'Other input '+index,
+    raw:{assistant_composite:true},
+  }))];
+  const strip = event => {const {thread_origin,...raw}=event.raw||{};return {...event,raw};};
+  const s = openShell(t, 1440, null, false, window => {
+    useRealChatView(window);
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    const store = window.PentacleChatStore;
+    Object.assign(store,{
+      getState:()=>model, applyFrame(){}, selectSessionDetail:(id,opts)=>core.selectSessionDetail(model,id,{...opts,emitRenderTelemetry:false}),
+      replaceThreadOrigins(id,page){model=core.replaceThreadOrigins(model,id,page);},
+      sendTurn(id,text,attachments,options){
+        nativeSends.push([id,text,options]); options?.registered?.onAdmitted(); return 'synthetic-optimistic';
+      },
+      setHistoryExpanded(){},setFocusedChatStreams(){},
+    });
+    Object.assign(window.cc,{
+      getChatStreamState:async()=>({connected:true,sessions}),
+      threadScopeGet:async()=>allowed?scope:null,
+      threadList:async (_,view)=>{listReads++;return {...threadWire.list,view,threads:[lookup(threadId),lookup(secondId)]};},
+      threadShow:async (_,id)=>{
+        if(!allowed) throw new Error('Thread unavailable');
+        return {...threadWire.show,...lookup(id),type:'thread_ledger.thread.show.ok',
+          chat:native,lead:native,append_protocol:'composite_v2',append_target:null};
+      },
+      threadTimeline:async()=>threadWire.timeline,
+      requestStreamEvents:async args=>{
+        historyCalls.push(args);
+        if(args.streamId!==stream) return {ok:true,complete:true,received:0,stream_id:args.streamId,exhausted:true};
+        const events=args.beforeDaemonSeq?older.events:changed?correction.events:latestEvents;
+        model=core.applyFetchedStreamEvents(model,events.map(strip),{requestedStreamId:stream});
+        return {ok:true,complete:true,received:events.length,stream_id:stream,exhausted:events.length<64,
+          nextBeforeDaemonSeq:Math.min(...events.map(event=>event.daemon_seq)),
+          ...(args.includeThreadOrigins&&{originEvents:events})};
+      },
+    });
+  });
+  const quote = await eventually(()=>s.$('[data-bart-thread-source]'));
+  assert.equal(listReads,1);
+  assert.equal(historyCalls[0].includeThreadOrigins,true);
+  const scroller=s.$('[data-pane=assistant] .thread');
+  reader(s,scroller)(177);
+  quote.click();
+  await eventually(()=>s.$('.thread-source-highlight'));
+  assert.ok(historyCalls.some(call=>call.beforeDaemonSeq===4 && call.includeThreadOrigins));
+  s.$('.bart-thread-source-back').click();
+  assert.equal(scroller.scrollTop,177);
+  assert.equal(s.$('.thread-source-highlight'),null);
+  const homeDraft=draft(s,'[data-pane=assistant]','Bart ordinary draft');
+  s.$('[data-bart-thread-reply]').click();
+  const addressed=await eventually(()=>s.$('.bart-thread-address [data-next-message]'));
+  assert.notEqual(addressed,homeDraft);
+  assert.equal(addressed.value,'');
+  addressed.value='Native thread draft';addressed.dispatchEvent(new s.window.Event('input',{bubbles:true}));
+  s.$('[aria-label="Cancel thread reply"]').click();
+  await eventually(()=>s.$('[data-pane=assistant] [data-next-message]'));
+  assert.equal(s.$('[data-pane=assistant] [data-next-message]').value,'Bart ordinary draft');
+  s.$('[data-bart-thread-reply]').click();
+  const reopened=await eventually(()=>s.$('.bart-thread-address [data-next-message]'));
+  assert.equal(reopened.value,'Native thread draft');
+  s.$('.bart-thread-address [data-next-send]').click();
+  await eventually(()=>nativeSends.length);
+  assert.equal(nativeSends.length,1);
+  assert.deepEqual(nativeSends[0].slice(0,2),[native.stream_id,'Native thread draft']);
+  assert.equal(typeof nativeSends[0][2].registered.verify,'function');
+  s.$('[aria-label="Cancel thread reply"]').click();
+
+  changed=true;
+  s.frame({type:'assistant.thread_origins.changed',stream_id:stream});
+  await eventually(()=>s.$('.bart-thread-input-labels.multiple'));
+  assert.deepEqual([...s.window.document.querySelectorAll('.bart-thread-input-labels.multiple [data-bart-thread-open]')].map(node=>node.dataset.bartThreadOpen),[secondId,threadId]);
+  assert.equal(s.$('[data-bart-thread-source]'),null);
+  const selection=s.window.getSelection(), range=s.window.document.createRange();
+  range.selectNodeContents(s.$('.bart-thread-input-labels.multiple'));selection.removeAllRanges();selection.addRange(range);
+  allowed=false;s.frame({type:'assistant.thread_origins.changed',stream_id:stream});
+  await eventually(()=>!s.$('[data-bart-thread-open]'));
+  assert.equal(s.$('[data-pane=assistant] .thread-inner').dataset.rendered.includes('Music composer'),false);
+});

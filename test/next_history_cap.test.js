@@ -43,3 +43,36 @@ test('older history is read 64 events at a time', async () => {
   await requestOlderHistory(state, 'a:1', cc, { warn() {} }, { hasNewRows: () => true });
   assert.deepEqual(calls, [{ streamId: 'a:1', beforeDaemonSeq: 900, limit: 64 }]);
 });
+
+test('only an exact primary history request returns private origin evidence and never broadcasts it', async t => {
+  const frame = require('./fixtures/bart-thread-origin-wire.json')[6];
+  const primary = { stream_id: frame.stream_id, session_kind: 'assistant_composite', session_generation: frame.session_generation };
+  const before = { sessions: client._sessions, events: client._events, send: client.sendCommand, forward: client._forwardFrame };
+  const sent = [], forwarded = [];
+  client._sessions = [primary];
+  client.sendCommand = async payload => { sent.push(payload); return structuredClone(frame); };
+  client._forwardFrame = value => forwarded.push(value);
+  t.after(() => { client._sessions = before.sessions; client._events = before.events; client.sendCommand = before.send; client._forwardFrame = before.forward; });
+  const result = await client.requestStreamEvents({ streamId: frame.stream_id, includeThreadOrigins: true });
+  assert.equal(sent[0].include_thread_origins, true);
+  assert.deepEqual(result.originEvents[0].raw.thread_origin, frame.events[0].raw.thread_origin);
+  assert.equal(result.originEvents[0].text, undefined);
+  for (const event of [...client._events, ...forwarded.flatMap(value => value.events || [])])
+    assert.equal(event.raw?.thread_origin, undefined);
+  const plain = await client.requestStreamEvents({ streamId: frame.stream_id });
+  assert.equal(sent[1].include_thread_origins, undefined);
+  assert.equal(plain.originEvents, undefined);
+  const recovered = await client.requestStreamEvents({ streamId: frame.stream_id, generation: frame.session_generation, includeThreadOrigins: true });
+  assert.equal(sent[2].include_thread_origins, undefined);
+  assert.equal(recovered.originEvents, undefined);
+  const foreign = await client.requestStreamEvents({ streamId: 'fixture:other', includeThreadOrigins: true });
+  assert.equal(sent[3].include_thread_origins, undefined);
+  assert.equal(foreign.originEvents, undefined);
+
+  let finish;
+  client.sendCommand = () => new Promise(resolve => { finish = resolve; });
+  const delayed = client.requestStreamEvents({ streamId: frame.stream_id, includeThreadOrigins: true });
+  client._sessions = [{ ...primary, session_generation: 'changed' }];
+  finish(frame);
+  assert.equal((await delayed).originEvents, undefined);
+});

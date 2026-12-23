@@ -335,6 +335,12 @@ function createChatWindow({ source, actions, extras, env }) {
     if (!await revealNativeRow(host, stream, items => nativeSourceId(items, stream, source), current)) return false;
     return control.jump(() => nativeRow(host, stream, source), current);
   }
+  function revealNativeOccurrence(host, stream, messageId, daemonSeq, current) {
+    return revealNativeRow(host, stream, items => {
+      const matches = items.filter(item => item.isUser && item.messageId === messageId && item.daemonSeq === daemonSeq);
+      return matches.length === 1 ? matches[0].id : null;
+    }, current);
+  }
   function revealNativeMessage(host, stream, messageId, current) {
     return revealNativeRow(host, stream, items => {
       const matches = items.filter(item => item.messageId === messageId);
@@ -452,7 +458,7 @@ function createChatWindow({ source, actions, extras, env }) {
   }
   const homeMarkers = promiseMarkers(actions.cc, env);
   const boundMarkers = promiseMarkers(actions.cc, env);
-  function paintRows(element, id, reveal = false) {
+  function paintRows(element, id, reveal = false, flushOrigins = false) {
     const context = source.context(element, id);
     if (!reveal && context.hidden) return;
     const pane = paneFor(element);
@@ -468,7 +474,7 @@ function createChatWindow({ source, actions, extras, env }) {
       return;
     }
     // Repainting would drop a selection the reader is still making.
-    if (element.dataset.rendered !== undefined && selecting(element)) { pane.deferred = true; return; }
+    if (!flushOrigins && element.dataset.rendered !== undefined && selecting(element)) { pane.deferred = true; return; }
     pane.deferred = false;
     const scroller = element.parentElement;
     // A pane out of view has no height to measure, so it keeps what its reader last chose.
@@ -477,7 +483,7 @@ function createChatWindow({ source, actions, extras, env }) {
     if (element.dataset.rendered !== undefined && pane.pinned && scroller.clientHeight > 0 && scroller.getBoundingClientRect().width > 0
         && scroller.scrollTop < pane.lastTop && !atLatest(scroller)) pane.pinned = false;
     const stick = !element.dataset.rendered || pane.pinned;
-    if (pane.holding && !stick) return;
+    if (!flushOrigins && pane.holding && !stick) return;
     if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; }
     const oldHtml = element.dataset.rendered, oldRows = pane.rows, oldTail = pane.tail;
     const place = !stick && oldHtml !== undefined ? transcriptPlace(element) : null;
@@ -501,7 +507,7 @@ function createChatWindow({ source, actions, extras, env }) {
       markers.show(element, bound ? 'thread' : 'home', bound ? bound.id : id, publications.map(item => [item.id, item.messageId.slice(12)]));
     }
     const chat = chatFor(element);
-    const transcript = chat.markup({ source: { detail }, extras: { renderOptions: { streamId: id, allowQueuedSendNow: true, allowFailedDiscard: true } } });
+    const transcript = chat.markup({ source: { detail }, extras: { renderOptions: { streamId: id, allowQueuedSendNow: true, allowFailedDiscard: true, ...(context.home && { bartThreadLabels: extras.bartLabels?.() }) } } });
     const status = historyReads.status(id);
     pane.waiting = !!status.message;
     const note = historyNote(id, detail, status);
@@ -668,7 +674,7 @@ function createChatWindow({ source, actions, extras, env }) {
     };
   }
 
-  return { paintTranscript, paintRows, showEarlier, attachTranscriptScroll, revealNativeSource, revealNativeMessage, updateNativeSummary, clearBoundMarkers() { boundMarkers.clear(); }, clearMarkers() { homeMarkers.clear(); boundMarkers.clear(); } };
+  return { paintTranscript, paintRows, showEarlier, attachTranscriptScroll, revealNativeSource, revealNativeOccurrence, revealNativeMessage, updateNativeSummary, clearBoundMarkers() { boundMarkers.clear(); }, clearMarkers() { homeMarkers.clear(); boundMarkers.clear(); } };
 }
 
 module.exports = { createChatWindow, mountChat, chatFor, renderLedgerHistory, revealChatRow, withThreadSends, threadChatEntryKey, threadMarkSvg,

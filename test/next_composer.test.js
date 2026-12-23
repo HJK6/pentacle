@@ -12,7 +12,7 @@ const {
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { streamId = 'fixture:chat', upload, sessions } = {}) {
+function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="host"></div><div id="thread"></div></body>');
   const document = dom.window.document;
   const timers = new Map();
@@ -67,7 +67,7 @@ function fixture(t, { streamId = 'fixture:chat', upload, sessions } = {}) {
   };
   const controller = mountComposer({
     host: document.querySelector('#host'), transcript: document.querySelector('#thread'),
-    streamId, drafts, cc, chatStore, env, recorder,
+    streamId, drafts, cc, chatStore, env, recorder, registered,
   });
   t.after(async () => { await controller.dispose(); dom.window.close(); });
   return {
@@ -389,4 +389,34 @@ for (const committed of [false, true]) test(`ordinary Chat discards a failed voi
   assert.equal(u.thread.querySelector('[data-next-voice-pending]'), null);
   assert.equal(returned.snapshot().voicePhase, 'idle');
   assert.equal(u.calls.filter(call => call.type === 'sendTurn').length, 0);
+});
+
+
+test('registered draft refusal keeps the input and sends no ordinary turn', async t => {
+  const u = fixture(t, { registered: { verify: async () => { throw new Error('The thread’s agent changed.'); } } });
+  u.input.value = 'stay in this thread'; u.input.dispatchEvent(new u.dom.window.Event('input')); u.send.click();
+  await flush(); await flush();
+  assert.equal(u.calls.filter(row => row.type === 'sendTurn').length, 0);
+  assert.equal(u.input.value, 'stay in this thread');
+  assert.match(u.document.querySelector('[role="alert"]').textContent, /thread’s agent changed/);
+});
+
+test('one registered draft claim survives Back and reopen until admission, without clearing a new edit', async t => {
+  let confirm;
+  const registered = { verify: () => new Promise(resolve => { confirm = resolve; }) };
+  const u = fixture(t, { registered });
+  u.input.value = 'original'; u.input.dispatchEvent(new u.dom.window.Event('input')); u.send.click();
+  await flush(); assert.ok(confirm);
+  await u.controller.dispose();
+  const second = mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread, streamId: 'fixture:chat',
+    drafts: u.drafts, cc: u.cc, chatStore: u.chatStore, env: u.env, recorder: u.recorder, registered });
+  t.after(() => second.dispose());
+  u.send.click(); await flush();
+  assert.equal(u.calls.filter(row => row.type === 'sendTurn').length, 0);
+  confirm(); await flush(); await flush();
+  const admitted = u.calls.filter(row => row.type === 'sendTurn'); assert.equal(admitted.length, 1);
+  u.input.value = 'newer'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  admitted[0].args[3].registered.onAdmitted();
+  assert.equal(u.input.value, 'newer');
+  assert.equal(u.drafts.get('fixture:chat').text, 'newer');
 });

@@ -15,7 +15,8 @@
 const INITIAL_HISTORY_EVENTS = 64;
 
 function generationOf(options) {
-  return options && options.generation ? { generation: String(options.generation) } : {};
+  return { ...(options?.generation && { generation: String(options.generation) }),
+    ...(options?.includeThreadOrigins === true && { includeThreadOrigins: true }) };
 }
 
 function ensureChatEventsLoaded(streamState, streamId, cc, logger = console, options = {}) {
@@ -42,6 +43,7 @@ function ensureChatEventsLoaded(streamState, streamId, cc, logger = console, opt
       request.status = 'loaded';
       request.completeEmpty = reply.complete === true && reply.received === 0;
       recordInitialPaging(streamState, id, reply);
+      options.onPage?.(id, reply);
     }
     options.onChange?.(id);
   };
@@ -108,6 +110,7 @@ async function requestOlderHistory(streamState, streamId, cc, logger = console, 
         logger.warn?.('[ChatStream] older history failed:', id, reply?.error);
         return { ok: false };
       }
+      options.onPage?.(id, reply);
       paging.paged = true;
       const next = Number.isFinite(reply.nextBeforeDaemonSeq) ? reply.nextBeforeDaemonSeq : null;
       // Preserve the earliest known boundary even at the true start.
@@ -163,7 +166,7 @@ function scheduleHistoryRetry(streamState, streamId, cc, logger = console, optio
     const current = streamState.historyLoads?.[id];
     if (!current || !streamState.connected || (current !== load && (current.lineage || current) !== lineage)) return;
     if (typeof options.stillNeeded === 'function' && !options.stillNeeded(id)) return;
-    ensureChatEventsLoaded(streamState, id, cc, logger, { retry: true, attempt: attempt + 1, onChange: options.onChange, generation: options.generation });
+    ensureChatEventsLoaded(streamState, id, cc, logger, { retry: true, attempt: attempt + 1, onChange: options.onChange, onPage: options.onPage, generation: options.generation, includeThreadOrigins: options.includeThreadOrigins });
     const next = streamState.historyLoads?.[id];
     if (next && next !== load && !next.lineage) next.lineage = lineage;
   }, HISTORY_RETRY_DELAYS_MS[attempt]);

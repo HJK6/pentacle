@@ -2547,3 +2547,42 @@ test('QA history: mounted thread Design revocation leaves no scoped review/dashb
   console.log('Actual mounted panel denial after opening review',{owner:shown?.owner,resolveCalls:calls.length});
   assert.equal(shown,null,'revoked thread-owned Design review remains visible');
 });
+
+test('addressed saved-thread editor uses the scoped delivery path without mounting another thread conversation', async t => {
+  const dom = new JSDOM('<div id="home"><div id="address"></div><div id="voice"></div></div>');
+  const namespace = 'a'.repeat(64), store = storeFixture(), calls = [];
+  const scope = { namespace, connectionGeneration: '1' };
+  const boundary = createThreadShellBoundary({ readScope: async () => scope });
+  let shown = { ...wire.show, append_protocol: 'composite_v2', append_target: null };
+  const cc = {
+    threadScopeGet: async () => scope,
+    threadList: async () => { assert.fail('addressing cannot open a second list'); },
+    threadShow: async (_, id) => { assert.equal(id,wire.show.thread_id); return shown; },
+    threadTimeline: async (_, id) => { assert.equal(id,wire.show.thread_id); return wire.timeline; },
+    threadPending: async (_, id, requestId) => ({type:'thread_ledger.thread.pending.v2.ok',thread_id:id,request_id:requestId,records:[],next_key:null}),
+    threadAppend: async (_, payload) => {
+      calls.push(payload);
+      return {type:'thread_ledger.thread.append.v2.ok',thread_id:payload.thread_id,request_id:payload.request_id,state:'saved',dispatch_id:'synthetic'};
+    },
+  };
+  const host = dom.window.document.querySelector('#address');
+  const panel = await mountThreadPanel(host,{ cc,boundary,env:dom.window,openStore:async()=>store,
+    initialThreadId:wire.show.thread_id,addressedRoute:{kind:'record'},addressedVoice:dom.window.document.querySelector('#voice') });
+  t.after(async()=>{ await panel.destroy(); dom.window.close(); });
+  for(let i=0;i<30&&!host.querySelector('[data-next-message]');i++) await flush();
+  const input=host.querySelector('[data-next-message]'); assert.ok(input);
+  assert.equal(dom.window.document.querySelector('.threads-detail'),null);
+  input.value='reply through saved route'; input.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  host.querySelector('[data-next-send]').click();
+  for(let i=0;i<30&&!calls.length;i++) await flush();
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].thread_id,wire.show.thread_id);
+  assert.equal(calls[0].input,'reply through saved route');
+  assert.equal(calls[0].type,'thread_ledger.thread.append.v2');
+  for(let i=0;i<15;i++) await flush();
+  shown={...shown,canonical_thread_id:'thr-'+'b'.repeat(32),merged_into:'thr-'+'b'.repeat(32)};
+  input.value='preserve this'; input.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  host.querySelector('[data-next-send]').click();
+  for(let i=0;i<15;i++) await flush();
+  assert.equal(calls.length,1);
+});

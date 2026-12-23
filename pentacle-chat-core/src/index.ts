@@ -12,6 +12,7 @@ export * from './services/pentacleEventFlowDiagnostics';
 export * from './services/optimisticMatch';
 export * from './services/pentacleStreamReducer';
 export * from './services/pentacleChatModel';
+export { decodeThreadOrigin, type ThreadOrigin } from './services/threadOrigins';
 export * from './services/markdown';
 export * from './services/utcProse';
 export { buildWebTranscriptDisplayBody } from './services/webTranscriptDisplay.cjs';

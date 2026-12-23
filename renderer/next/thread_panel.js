@@ -18,6 +18,7 @@ const { promiseMarkers } = require('./promise_markers');
 const { createThreadDraftQueue } = require('./thread_draft_queue');
 const { createThreadChat } = require('./thread_chat');
 const { threadOpeningView } = require('./thread_opening');
+const { replyRoute } = require('./bart_thread_labels');
 
 // The web bridge deliberately collapses rejected scoped RPCs to
 // thread_unavailable. This includes denials whose daemon detail is private.
@@ -41,7 +42,7 @@ function exactThreadQuestion(reply, requestId, threadId, candidate) {
 async function mountThreadPanel(host, { cc, boundary, questionController, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
   icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor, browseStateFor,
-  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions } = {}) {
+  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, addressedRoute, addressedVoice } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
   if (!namespace) throw new Error('Threads unavailable');
@@ -458,6 +459,10 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
           }
           if (!eligible || record !== selectionRecord || (!record && (!lead || !selectionLead
             || selectionLead.stream_id !== lead.stream_id || selectionLead.generation !== lead.generation))) selectionLocked = true;
+          if (addressedRoute) {
+            const route = replyRoute(decoded, payload.thread_id);
+            if (JSON.stringify(route) !== JSON.stringify(addressedRoute)) selectionLocked = true;
+          }
           lastShow = result;
           if (switchRoute) activeComposer?.reveal();
           if (!change) native ||= binding.native || !!binding.change;
@@ -497,6 +502,11 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   };
   function refresh(state, { filingOnly = false } = {}) {
     if (disposed || !view) return;
+    if (addressedRoute) {
+      if (state.denied) { void activeComposer?.dispose(); host.textContent = 'Thread unavailable. Your draft is saved.'; }
+      else activeComposer?.historyRendered(host);
+      return;
+    }
     if (!state.selected && boundary.current().threadId) { boundary.select(null); lastShow = null; clearSummary(); }
     if (state.selected && selectedAuthorized(state.selected) && summaryBinding !== filingBinding) {
       summaryBinding = filingBinding; void summarySession.load(); void refreshQuestions(); void refreshCatalog();
@@ -536,7 +546,11 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     const activate = async () => {
       if (started) return;
       if (closed || disposed || boundary.current().threadId !== threadId) return;
-      if (native) { hostNode.hidden = true; return; }
+      if (native || (addressedRoute && (selectionLocked || !lastShow))) {
+        if (addressedRoute) hostNode.textContent = 'Thread unavailable. Your draft is saved.';
+        else hostNode.hidden = true;
+        return;
+      }
       started = true;
       hostNode.hidden = false;
       const readCurrent = boundary.captureRead();
@@ -566,7 +580,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       const selectedState = session.snapshot();
       const composerThread = selectedState.error && !selectedState.context ? { ...thread, title: 'Thread unavailable' } : thread;
       const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env, recorderOptions, confirmationReads, latestRead,
-        leadChange: change ? currentChange : null,
+        leadChange: change ? currentChange : null, transcriptHost: addressedVoice,
         recordEnabled: selectionRecord, cc: media, mediaEnabled: selectionRecord && lastShow?.media_protocol === 'thread_media_v1',
         closedRevision: closedRevision(lastShow, threadId), destinations: selectedState.list,
         pendingEnabled: selectionRecord || (selectedState.context && lastShow?.pending_protocol === 'composite_v2'),
@@ -606,6 +620,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       else {
         composer = { async dispose() { actions.invalidate(); await mounted.dispose(); },
           async refreshStatuses() { await mounted.refreshStatuses(); },
+          cancelRecording: mounted.cancelRecording,
           historyRendered(node) { mounted.historyRendered(node, session.snapshot().latestAccepted); } };
         if (host.ownerDocument.activeElement === host.ownerDocument.body && !host.closest('[hidden]'))
           hostNode.querySelector('[data-next-message]')?.focus();
@@ -617,10 +632,39 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     reveal();
     const control = { reveal, async dispose() { closed = true; if (activeComposer === control) activeComposer = null; await composer?.dispose(); },
       async refreshStatuses() { await composer?.refreshStatuses?.(); },
+      cancelRecording() { return composer?.cancelRecording?.(); },
       historyRendered(node) { composer?.historyRendered?.(node); } };
     activeComposer = control; return control;
   }
   const markers = promiseMarkers(cc, env);
+  function selectThread(id) {
+      stopRefresh(); markers.clear(); sends = new Map(); native = false; change = null;
+      selectionLead = null; selectionRecord = false; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
+      factsShowEpoch++; factsAcceptedShow = null;
+      filingBinding = null; filingBindingTicket = ++filingShowEpoch;
+      boundary.select(id); lastShow = null; clearSummary(id);
+      if (!id) { session.deselect(); selectedReady = Promise.resolve(); return; }
+      const epoch = refreshEpoch;
+      selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
+  }
+  if (addressedRoute) {
+    view = { destroy() { return activeComposer?.dispose(); } };
+    selectThread(initialThreadId);
+    const thread = { id: initialThreadId, title: '' };
+    void selectedReady.then(() => {
+      if (!disposed && boundary.current().threadId === initialThreadId) {
+        thread.title = session.snapshot().context?.title || 'Thread';
+        mountComposer(host, thread);
+      }
+    });
+    return { invalidateFiling: id => session.invalidateFiling(id),
+      cancelRecording: () => activeComposer?.cancelRecording(),
+      destroy() {
+        if (disposed) return; disposed = true; stopRefresh(); opening.dispose(); boundary.invalidate();
+        session.destroy(); clearSummary();
+        return Promise.resolve(view.destroy()).catch(() => {}).then(() => draftQueue.close()).finally(() => store.close());
+      } };
+  }
   view = mountThreads(host, { summaryActions, questionController, browseState: browseStateFor?.(initial), icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, conversation: {
       actions: { historyRendered(node) { activeComposer?.historyRendered(node); } },
       extras: { paintMedia(node, entries) {
@@ -631,16 +675,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     },
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
     onOrder: scheduleBrowse,
-    onSelect(id) {
-      stopRefresh(); markers.clear(); sends = new Map(); native = false; change = null;
-      selectionLead = null; selectionRecord = false; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
-      factsShowEpoch++; factsAcceptedShow = null;
-      filingBinding = null; filingBindingTicket = ++filingShowEpoch;
-      boundary.select(id); lastShow = null; clearSummary(id);
-      if (!id) { session.deselect(); selectedReady = Promise.resolve(); return; }
-      const epoch = refreshEpoch;
-      selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
-    } });
+    onSelect: selectThread });
   let notificationKey = '';
   const unsubscribeQuestions = questionController?.()?.subscribe?.(snapshot => {
     const ids = new Set(questionShow?.waiting_for_operator || []);

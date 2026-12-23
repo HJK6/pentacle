@@ -46,6 +46,19 @@ function makeButton(document, className, label, marker) {
   return button;
 }
 
+// A remount can share the same draft record while its first dispatch is
+// checking registration. Only a new revision can start another send.
+const draftClaims = new WeakMap();
+const draftViews = new WeakMap();
+function claimDraft(draft, revision) {
+  let claims = draftClaims.get(draft);
+  if (!claims) { claims = new Set(); draftClaims.set(draft, claims); }
+  if (claims.has(revision)) return null;
+  claims.add(revision);
+  let released = false;
+  return () => { if (!released) { released = true; claims.delete(revision); } };
+}
+
 function makeDraftRecord(drafts, key) {
   const previous = drafts.get(key);
   const record = previous && typeof previous === 'object'
@@ -124,6 +137,7 @@ function mountComposer({
   submitText,
   submitMedia,
   onImagesChanged,
+  registered,
   placeholder,
 } = {}) {
   if (!host?.ownerDocument) throw new TypeError('Composer host element is required.');
@@ -425,20 +439,24 @@ function mountComposer({
     const textAtSend = literal;
     const versionAtSend = draft.version;
     const attachmentIds = new Set(attachments.map(item => item.id));
+    const release = registered ? claimDraft(draft, versionAtSend) : () => {};
+    if (!release) return;
+    let handedOff = false;
     sendPending = true;
     setError('');
     updateControls();
-    try {
-      const descriptors = await uploadAttachments(attachments);
-      if (generation && !chatStore.getState().sessions?.some(row =>
-        row.stream_id === stream && row.session_generation === generation && !row.closed && !row.closed_at && row.status !== 'closed'))
-        throw new Error('The chat session changed. Check the conversation before sending.');
-      const optimisticId = chatStore.sendTurn(stream, text, descriptors);
-      if (!optimisticId) throw new Error('Chat send failed.');
+    const finish = () => {
+      release(); sendPending = false;
+      if (!disposed) updateControls();
+    };
+    const admitted = () => {
+      const unchanged = draft.text === textAtSend && versionAtSend === draft.version;
+      const priorCount = draft.attachments.length;
       for (const item of attachments) item.sent = true;
       draft.attachments = draft.attachments.filter(item => !attachmentIds.has(item.id));
-      if (draft.text === textAtSend && versionAtSend === draft.version) draft.text = '';
-      draft.version++;
+      if (unchanged) draft.text = '';
+      if (!registered || unchanged || draft.attachments.length !== priorCount) draft.version++;
+
       draftMap.set(key, draft);
       if (!disposed) {
         input.value = draft.text;
@@ -446,11 +464,27 @@ function mountComposer({
         updateControls();
         fitInput();
       }
+      if (registered) for (const sync of draftViews.get(draft) || []) sync();
+      finish();
+    };
+    try {
+      if (registered) await registered.verify();
+      const descriptors = await uploadAttachments(attachments);
+      if (generation && !chatStore.getState().sessions?.some(row =>
+        row.stream_id === stream && row.session_generation === generation && !row.closed && !row.closed_at && row.status !== 'closed'))
+        throw new Error(registered ? 'The thread’s agent changed.' : 'The chat session changed. Check the conversation before sending.');
+      const optimisticId = registered ? chatStore.sendTurn(stream, text, descriptors, { registered: {
+        verify: registered.verify,
+        onAdmitted: admitted,
+        onRefused(error) { setError(error?.message || 'Couldn’t verify the thread’s agent. Your draft is saved.'); finish(); },
+      } }) : chatStore.sendTurn(stream, text, descriptors);
+      if (!optimisticId) throw new Error('Chat send failed.');
+      if (registered) handedOff = true;
+      else admitted();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason || 'Chat send failed.'));
     } finally {
-      sendPending = false;
-      if (!disposed) updateControls();
+      if (!handedOff) finish();
     }
   }
 
@@ -722,9 +756,15 @@ function mountComposer({
             if (pendingTake?.snapshot()?.status === 'sent') { pendingTake = null; restoreComposer(); }
           });
         }
-          : ({ streamId: target, text, meta, identity }) => chatStore.sendTurn(target, text, [], { meta, identity }),
+          : async ({ streamId: target, text, meta, identity }) => {
+            if (registered) await registered.verify();
+            return chatStore.sendTurn(target, text, [], { meta, identity, ...(registered && { registered }) });
+          },
         telemetry: (event, tags) => env.PentacleChatCore?.logTelemetry?.(event, tags),
-        commit: scoped ? undefined : unit => cc.chatOutboundCommit?.(unit),
+        commit: scoped ? undefined : async unit => {
+          if (registered) await registered.verify();
+          return cc.chatOutboundCommit?.(unit);
+        },
         outcome: operationId => cc.chatOutboundGet?.(operationId),
         cancel: operationId => cc.chatOutboundCancel?.(operationId),
         origin: target => {
@@ -823,6 +863,11 @@ function mountComposer({
   fitInput();
   updateControls();
 
+  let mountedViews = draftViews.get(draft);
+  if (!mountedViews) { mountedViews = new Set(); draftViews.set(draft, mountedViews); }
+  const syncDraft = () => { if (!disposed) { input.value = draft.text; renderAttachments(); updateControls(); fitInput(); } };
+  mountedViews.add(syncDraft);
+
   return {
     element,
     focus() { input.focus(); },
@@ -838,6 +883,7 @@ function mountComposer({
     cancelRecording,
     async dispose() {
       if (disposed) return;
+      mountedViews.delete(syncDraft);
       await cancelRecording();
       disposed = true;
       attachmentGeneration++;
