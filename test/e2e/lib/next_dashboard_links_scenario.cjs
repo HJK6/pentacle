@@ -70,12 +70,17 @@ async function nextDashboardLinks(ctx) {
     await wait(`document.querySelector('${card}').hidden === true`, 'second click closes');
     report.ok('a second click closes it', await session.eval(`document.querySelector('${board}') === null && !(${pressed(slot('adapter:fixture-board/fixture-shelf'))})`));
 
-    await session.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
-    await wait('innerWidth === 390', 'phone width');
+    // Device metrics as the Design phone scenarios set them. With `mobile: true` Chrome reports the visual
+    // viewport as innerWidth, and widens it to fit a wider layout, so the page need not read 390.
+    await session.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    const viewport = `({ innerWidth, scrollWidth: document.documentElement.scrollWidth, scale: visualViewport?.scale })`;
+    await wait('innerWidth === 390', 'phone width').catch(async error => {
+      throw new Error(`${error.message} ${JSON.stringify(await session.eval(viewport))}`);
+    });
     await click(slot('adapter:fixture-board'));
     await wait(`document.querySelector('${board}')?.textContent === 'pong'`, 'adapter mounted at phone width');
     const phone = await session.eval(`(() => { const rect = document.querySelector('${card}').getBoundingClientRect();
-      return { full: rect.width >= innerWidth - 1, chatHidden: document.querySelector('.pane').hidden }; })()`);
+      return { full: rect.width >= innerWidth - 1, chatHidden: document.querySelector('.pane').hidden, viewport: ${viewport} }; })()`);
     await session.eval(`document.querySelector('${card} .hosted-head [aria-label="Close dashboard"]').click()`);
     await wait(`document.querySelector('${card}').hidden === true && !document.querySelector('.pane').hidden`, 'chat back after close');
     report.ok('at 390 CSS px the tap opens the board full screen and closing returns to the chat', phone.full && phone.chatHidden, phone);
