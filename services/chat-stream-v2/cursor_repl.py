@@ -182,13 +182,14 @@ class Repl:
                 self.stop_child()
                 self.line('! identity mismatch')
                 return
-            if record.get('type') == 'result' and (record.get('is_error') is not False or record.get('subtype') != 'success'):
+            failed = record.get('type') == 'result' and (bool(record.get('is_error')) or record.get('subtype') != 'success')
+            if failed:
                 record = _failed_result(record)
             self.record(record)
             kind = record.get('type')
             if kind == 'result':
                 self.result_seen = True
-                self.result_error = self.result_error or bool(record.get('is_error')) or record.get('subtype') != 'success'
+                self.result_error = self.result_error or failed
             if kind == 'assistant':
                 content = record.get('message', {}).get('content', [])
                 text = ''.join(part.get('text', '') for part in content if isinstance(part, dict) and part.get('type') == 'text') if isinstance(content, list) else ''

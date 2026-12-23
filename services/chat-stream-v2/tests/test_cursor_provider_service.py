@@ -498,6 +498,28 @@ def test_failed_result_keeps_only_structural_fields():
     assert usage_accounting.native_usage('cursor', {**kept, '_pentacle_line': 1}, native_session_id=SID) == (None, None)
 
 
+@pytest.mark.parametrize('result,failed', [
+    ({'type': 'result', 'subtype': 'success', 'result': 'OK', 'usage': {'inputTokens': 3, 'outputTokens': 1}}, False),
+    ({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'OK', 'usage': {'inputTokens': 3}}, False),
+    ({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'stub provider detail'}, True),
+    ({'type': 'result', 'subtype': 'error', 'result': 'stub provider detail'}, True),
+])
+def test_result_is_reduced_exactly_when_the_turn_counts_as_failed(tmp_path, monkeypatch, result, failed):
+    import cursor_repl
+    repl = cursor_repl.Repl(SimpleNamespace(chat_id=SID))
+    path = tmp_path / 'transcript.jsonl'
+    repl.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    monkeypatch.setattr(repl, 'line', lambda text: None)
+    try:
+        repl.output(json.dumps(result).encode() + b'\n')
+    finally:
+        os.close(repl.fd)
+    written = json.loads(path.read_text())
+    assert repl.result_error is failed
+    assert written == (cursor_repl._failed_result(result) if failed else result)
+    assert 'stub provider detail' not in path.read_text()
+
+
 def test_native_usage_takes_the_four_fields_as_reported():
     from usage_accounting import FIELDS, native_usage
     assert FIELDS['cursor'] == {'inputTokens': 'input', 'outputTokens': 'output',
