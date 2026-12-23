@@ -888,6 +888,8 @@ def _print_recurring_table(rows: list[dict[str, object]]) -> None:
         review = row.get("loop_run") or {}
         last = str(review.get("state") or row.get("last_result") or "-")
         reason = review.get("reason") if review else row.get("last_result_reason")
+        if not review and last == "fired" and row.get("last_schedule_state") == "failed":
+            last, reason = "failed", row.get("last_schedule_reason")
         if reason:
             last += f":{reason}"
         print(

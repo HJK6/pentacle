@@ -498,8 +498,10 @@ def reconcile_run(c, run, now):
         return
     if job["state"] != "fired":
         reason = job["last_error_code"] or job["state"]
-        # Only a durable no-child refusal qualifies. Never retry uncertain delivery.
+        # Only a durable no-child refusal qualifies. Never retry uncertain delivery,
+        # nor a start that failed after a seat name was admitted.
         if (sid == run["first_schedule"] and job["state"] == job["phase"] == "failed"
+                and json.loads(job["evidence_json"] or "{}").get("measured_admitted_sessions") == []
                 and reason == "commissioner_live_seat_limit" and not job["child_stream_id"]
                 and job["outcome_at"] and now < run["launch_by"]):
             retry = stamp(instant(job["outcome_at"]) + timedelta(minutes=1))

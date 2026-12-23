@@ -148,6 +148,28 @@ def test_capacity_retry_then_notice_and_desk_handoff(tmp_path, pause):
     asyncio.run(go())
 
 
+def test_an_admitted_capacity_failure_is_not_retried_and_the_review_owns_its_alert(tmp_path):
+    from sessions import VerbError
+    from test_recurring_failed_start import StoredOutcome
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            rid = await enrolled(h)
+            moment = datetime.now(timezone.utc)
+            run = await fire(h, rid, moment)
+            await set_next_due(h, rid, moment + timedelta(minutes=90))
+            h.surface.spawnctl = StoredOutcome(h.store, reason="commissioner_live_seat_limit: after admission",
+                                               type="spawn.error", error_code="commissioner_live_seat_limit")
+            with pytest.raises(VerbError, match="dispatch failed"):
+                await h.surface._fire_schedule(run["schedule"])
+            for seconds in (0, 65, 70):
+                await h.surface.reconcile_reviews(moment + timedelta(seconds=seconds))
+            failed, = (await history(h, rid))["runs"]
+            assert (failed["schedule"], failed["state"]) == (run["schedule"], "failed")
+            kinds = await h.store.submit(lambda c: [r[0] for r in c.execute("SELECT kind FROM v2_outbound_notices")])
+            assert kinds == ["review_due"]
+    asyncio.run(go())
+
+
 def test_downtime_retains_all_checks_and_stale_authority_is_refused(tmp_path):
     from test_recurring_retirement import C
     async def go():

@@ -24,12 +24,16 @@ import uuid
 from typing import Any, Awaitable, Callable
 
 import model_routing_schedule as routing_schedule
+import outcome_custody
 import question_guard
 import recurrence
 import review_runs as reviews
+from message_envelopes import build_notice_body
 from sessions import VerbError
+from store_routing import _insert_outbound_notice_conn
 from store_specs import effective_assignment, normalize_spec_ids
 from lane_execution import held_specs, schedule_spec
+from tmux_transport import sanitize_injectable
 
 
 RESOURCE_RE = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,127}\Z")
@@ -138,6 +142,28 @@ def _unproven_spawn_delivery_proof(
     if not proven:
         return None
     return f"{host}:{session_name}", prompt_status
+
+
+def _own_outcome(outcome: dict[str, Any] | None, spawn_key: str) -> dict[str, Any] | None:
+    """The outcome, unless it was stored under another start's key."""
+    if not isinstance(outcome, dict) or str(outcome.get("idempotency_key") or spawn_key) != spawn_key:
+        return None
+    return outcome
+
+
+def _start_failed(outcome: dict[str, Any] | None, admitted: list[str] | None) -> bool:
+    """Did this start end in failure? This never says that no seat was admitted."""
+    return (outcome is not None and outcome.get("state") == "failed" and admitted is not None
+            and set(admitted) <= {str(outcome.get("session_name") or "")})
+
+
+def _nothing_admitted(outcome: dict[str, Any] | None, admitted: list[str] | None) -> bool:
+    """Is it proven that nothing was admitted? Only this may release a dispatch claim."""
+    return outcome is None and admitted == []
+
+
+def _failure_code(outcome: dict[str, Any]) -> str:
+    return str(outcome.get("reason") or "").split(":", 1)[0].strip() or "spawn_failed"
 
 
 def _b64_component(value: str) -> tuple[int, str]:
@@ -278,7 +304,9 @@ def _project_recurring(row: dict[str, Any] | None, *, include_prompt: bool = Fal
 
 
 _RECURRING_SELECT = (
-    "SELECT r.*,s.state AS last_schedule_state,d.child_stream_id AS last_child_stream_id "
+    "SELECT r.*,s.state AS last_schedule_state,"
+    "CASE WHEN s.state='failed' THEN s.last_error_code END AS last_schedule_reason,"
+    "d.child_stream_id AS last_child_stream_id "
     "FROM v2_recurring_schedules r "
     "LEFT JOIN v2_schedules s ON s.schedule_id=r.last_schedule_id "
     "LEFT JOIN v2_schedule_dispatches d ON d.schedule_id=s.schedule_id AND d.generation=s.generation "
@@ -1453,9 +1481,9 @@ class WindowSchedule:
         durable_outcome = None
         if oracle_error is None and not delivered:
             try:
-                durable_outcome = await self.store.get_spawn_outcome_by_request_id(
-                    str(dispatch["spawn_request_id"])
-                )
+                durable_outcome = _own_outcome(await self.store.get_spawn_outcome_by_request_id(
+                    str(dispatch["spawn_request_id"]), host=str(schedule["target_host"]),
+                ), str(dispatch["spawn_key"]))
             except Exception:  # verification failure is uncertainty, never proof
                 durable_outcome = None
             durable_proof = _unproven_spawn_delivery_proof(
@@ -1475,11 +1503,14 @@ class WindowSchedule:
         if durable_outcome is not None:
             response["measured_spawn_outcome"] = durable_outcome
         response["measured_admitted_sessions"] = admitted
-        durable_rejection = response.get("type") == "spawn.error" and admitted == []
-        error_code = None if delivered else str(response.get("error_code") or response.get("error") or "delivery_unproved")
-        routing_pause = durable_rejection and bool(error_code and error_code.startswith(("model_routing_", "routing_")))
+        rejected = response.get("type") == "spawn.error" and _nothing_admitted(durable_outcome, admitted)
+        start_failed = not delivered and _start_failed(durable_outcome, admitted)
+        error_code = None if delivered else str(
+            response.get("error_code") or response.get("error")
+            or (_failure_code(durable_outcome) if start_failed else "delivery_unproved"))
+        routing_pause = rejected and bool(error_code and error_code.startswith(("model_routing_", "routing_")))
         recurring = schedule.get("owner_service_actor") == RECURRING_OWNER
-        if durable_rejection and (error_code in {"work_lane_closed", "work_lane_parked"}
+        if rejected and (error_code in {"work_lane_closed", "work_lane_parked"}
                                   or (routing_pause and not recurring)):
             # No launch was admitted. Revert only this generation's claim.
             def unwind(conn):
@@ -1512,10 +1543,10 @@ class WindowSchedule:
                     conn.rollback()
                     raise
             return await announce(await self.store.submit(unwind))
-        final_state = "fired" if delivered else ("failed" if durable_rejection else "indeterminate")
+        final_state = "fired" if delivered else ("failed" if rejected or start_failed else "indeterminate")
         dispatch_phase = "spawn_delivered" if delivered else final_state
         terminal_at = _now()
-        def finish(conn: sqlite3.Connection) -> tuple[dict[str, Any], str | None]:
+        def finish(conn: sqlite3.Connection) -> tuple[dict[str, Any], str | None, str | None]:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
@@ -1563,19 +1594,59 @@ class WindowSchedule:
                     result=result, measured_at=terminal_at,
                 )
                 self._pin_schedule_receipts_tx(conn, schedule_id, terminal_at)
+                failed_rule = self._alert_failed_occurrence_tx(conn, current)
                 conn.commit()
-                return result, paused_rule["recurring_id"] if paused_rule else None
+                return result, paused_rule["recurring_id"] if paused_rule else None, failed_rule
             except Exception:
                 conn.rollback()
                 raise
-        result, paused_rule_id = await self.store.submit(finish)
+        result, paused_rule_id, failed_rule_id = await self.store.submit(finish)
         await self._broadcast_schedule_lifecycle(final_state, schedule_id)
         if paused_rule_id:
             await self._broadcast_recurring("recurring_paused", paused_rule_id)
+        elif failed_rule_id:
+            await self._broadcast_recurring("recurring_updated", failed_rule_id)
         if not delivered and not routing_pause:
             raise VerbError(final_state, f"schedule dispatch {final_state}", schedule=result["schedule"], spawn=result["spawn"],
                             receipt_command=self._receipt_command("schedule", op_id, "terminal"))
         return result
+
+    def _alert_failed_occurrence_tx(self, conn: sqlite3.Connection, schedule: dict[str, Any]) -> str | None:
+        """Queue the one alert for a failed occurrence; return its rule id.
+
+        The caller settles the occurrence in this same transaction. The outbox
+        routes the alert to the rule's creator while that seat is open, else to
+        the current front desk, and holds it until one exists. An enrolled
+        review already raises its own desk check for the same failure.
+        """
+        if schedule.get("state") != "failed" or schedule.get("owner_service_actor") != RECURRING_OWNER:
+            return None
+        schedule_id = str(schedule["schedule_id"])
+        admission = conn.execute(
+            "SELECT measured_state_json FROM v2_operation_receipts WHERE request_id=? AND phase='row_committed'",
+            (schedule["request_id"],),
+        ).fetchone()
+        recurring_id = _decode(admission[0], {}).get("recurring_id") if admission else None
+        rule = conn.execute(
+            "SELECT recurring_id,name FROM v2_recurring_schedules WHERE recurring_id=? OR last_schedule_id=?",
+            (recurring_id, schedule_id),
+        ).fetchone()
+        rule_id = str(rule["recurring_id"]) if rule else None
+        if self.reviews_ready and reviews.one(conn, "SELECT 1 FROM review_runs WHERE schedule=?", schedule_id):
+            return rule_id
+        name = self._prompt_preview(sanitize_injectable(str(rule["name"]))) if rule else str(recurring_id or schedule_id)
+        notice = f"schedule-failed:{schedule_id}"
+        target = str(schedule.get("created_by_stream_id") or RECURRING_OWNER)
+        body = (f'Scheduled job "{name}" did not start for {schedule["fires_at_utc"]}. '
+                f'Reason: {schedule["last_error_code"]}. This run will not be retried.')
+        if rule_id:
+            body += f" Inspect it with agent-orch schedule recurring get {rule_id}"
+        _insert_outbound_notice_conn(
+            conn, notice_id=notice, tell_id=notice, dedupe_key=notice, kind=outcome_custody.OUTCOME,
+            recipient_stream_id=target, body=build_notice_body(notice, body),
+            metadata=outcome_custody.origin(conn, target),
+        )
+        return rule_id
 
     async def recover(self) -> None:
         def scan(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -1609,9 +1680,9 @@ class WindowSchedule:
                 outcome = (
                     None
                     if oracle_error is not None
-                    else await self.store.get_spawn_outcome_by_request_id(
-                        str(dispatch["spawn_request_id"])
-                    )
+                    else _own_outcome(await self.store.get_spawn_outcome_by_request_id(
+                        str(dispatch["spawn_request_id"]), host=str(dispatch["target_host"]),
+                    ), str(dispatch["spawn_key"]))
                 )
             except Exception:  # failed verification is never proof of absence
                 outcome = None
@@ -1642,7 +1713,7 @@ class WindowSchedule:
             ):
                 state = "fired"
                 child = durable_proof[0]
-            elif outcome and outcome.get("state") == "failed" and admitted == []:
+            elif _start_failed(outcome, admitted):
                 state = "failed"
             timestamp = _now()
             evidence = {
@@ -1655,7 +1726,7 @@ class WindowSchedule:
                 else (
                     oracle_error
                     if oracle_error is not None
-                    else "recovery_unproved"
+                    else _failure_code(outcome) if state == "failed" else "recovery_unproved"
                 )
             )
             def settle(
@@ -1667,9 +1738,15 @@ class WindowSchedule:
                 ts=timestamp,
                 measured=evidence,
                 terminal_error_code=error_code,
-            ) -> None:
+            ) -> tuple[bool, str | None]:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
+                    if not conn.execute(
+                        "SELECT 1 FROM v2_schedules WHERE schedule_id=? AND generation=? AND state='firing'",
+                        (sid, generation),
+                    ).fetchone():
+                        conn.rollback()
+                        return False, None
                     claim_receipt = _row(conn.execute(
                         "SELECT * FROM v2_operation_receipts WHERE target_id=? "
                         "AND phase='dispatch_claimed' ORDER BY measured_at DESC LIMIT 1",
@@ -1713,12 +1790,18 @@ class WindowSchedule:
                         result=result, measured_at=ts,
                     )
                     self._pin_schedule_receipts_tx(conn, sid, ts)
+                    failed_rule = self._alert_failed_occurrence_tx(conn, current)
                     conn.commit()
+                    return True, failed_rule
                 except Exception:
                     conn.rollback()
                     raise
-            await self.store.submit(settle)
+            settled, failed_rule_id = await self.store.submit(settle)
+            if not settled:
+                continue
             await self._broadcast_schedule_lifecycle(state, str(dispatch["schedule_id"]))
+            if failed_rule_id:
+                await self._broadcast_recurring("recurring_updated", failed_rule_id)
         # Same evaluation as the periodic pass, applied to every due active rule.
         while await self.materialise_due_recurring() >= RECURRING_DUE_LIMIT:
             pass
