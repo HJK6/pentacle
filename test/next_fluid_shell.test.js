@@ -44,7 +44,8 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
   const activity = {};
   const elapsed = {};
   const wireDrafts = {};
-  let notify = () => {}, frame = () => {};
+  const listeners = new Set(), notify = () => { for (const fn of listeners) fn(); };
+  let frame = () => {};
   let sendNowAllowed = false, sendStage = '';
   let onData;
   let ptyData = null;
@@ -72,7 +73,8 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
     hydrateFileAttachments: async () => {},
   };
   window.PentacleChatStore = {
-    getState: () => ({ sessions: rows, drafts: wireDrafts }), getLimits: () => [], subscribe(fn) { notify = fn; },
+    getState: () => ({ sessions: rows, drafts: wireDrafts }), getLimits: () => [],
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     getTurnPhase: id => activity[id] ?? 'idle',
     getTurnState: id => ({ phase: activity[id] ?? 'idle' }),
     getWorkingElapsedMs: id => elapsed[id] ?? null,

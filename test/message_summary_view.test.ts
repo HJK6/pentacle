@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import path from 'node:path';
 import { JSDOM } from 'jsdom';
 import { ChatStoreController } from '../renderer/src/chat_store_controller';
 import { renderTranscriptItemHtml, renderTranscriptTimelineHtml, replaceTranscriptHtml } from '../renderer/src/shared_transcript_view';
@@ -112,7 +111,7 @@ test('copy takes his words, and voice and picture details stay in the bubble', t
 });
 
 test('the icon is the Web client\'s own expand and collapse icon', () => {
-  const entry = fs.readFileSync(path.join(__dirname, '../renderer/next/entry.js'), 'utf8');
+  const entry = fs.readFileSync('renderer/next/entry.js', 'utf8');
   const paths = (svg: string) => [...svg.matchAll(/ d="([^"]+)"/g)].map(match => match[1]);
   const icons = (name: string) => paths(entry.match(new RegExp(`\\n  ${name}: '(<svg[^']+)'`))![1]);
   const doc = new JSDOM(renderTranscriptItemHtml(item({ summary: SUMMARY }))).window.document;
