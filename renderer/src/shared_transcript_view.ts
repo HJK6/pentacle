@@ -64,7 +64,7 @@ export type TranscriptRenderOptions = {
   allowQueuedSendNow?: boolean;
   allowFailedDiscard?: boolean;
   resolvedQuestions?: readonly ResolvedQuestionRecord[];
-  bartThreadLabels?: ReadonlyMap<string, BartThreadLabel>;
+  assistantThreadLabels?: ReadonlyMap<string, AssistantThreadLabel>;
 };
 
 type LocalFileLinkContext = {
@@ -168,36 +168,36 @@ function escapeHtml(str: unknown): string {
 
 // These visual extras receive the already-authorized full-list projection.
 // Source keys are resolved by the shared Chat reader before a quote is offered.
-export type BartThreadLabel = { id: string; title: string; mark: string; hue: string; writable: boolean };
-export type BartThreadQuote = { text: string; sourceKey: string };
-const bartLaneColors = new Map<string, string>(require('../../pentacle-chat-core/lane_hues.json').palette
+export type AssistantThreadLabel = { id: string; title: string; mark: string; hue: string; writable: boolean };
+export type AssistantThreadQuote = { text: string; sourceKey: string };
+const assistantLaneColors = new Map<string, string>(require('../../pentacle-chat-core/lane_hues.json').palette
   .map((lane: { key: string; hex: string }) => [lane.key, lane.hex]));
 
-function bartThreadColor(hue: string) {
-  return bartLaneColors.get(hue) || 'var(--dim)';
+function assistantThreadColor(hue: string) {
+  return assistantLaneColors.get(hue) || 'var(--dim)';
 }
 
-function bartThreadMark(label: BartThreadLabel) {
-  return `<svg class="bart-thread-mark" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${escapeHtml(label.mark)}"/></svg>`;
+function assistantThreadMark(label: AssistantThreadLabel) {
+  return `<svg class="assistant-thread-mark" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${escapeHtml(label.mark)}"/></svg>`;
 }
 
-function bartThreadOpen(label: BartThreadLabel, text = '') {
-  return `<button type="button" class="bart-thread-open" data-bart-thread-open="${escapeHtml(label.id)}" aria-label="${escapeHtml('Open thread ' + label.title)}" title="${escapeHtml(label.title)}" style="--bart-thread-lane:${bartThreadColor(label.hue)}">${bartThreadMark(label)}${text ? `<span>${escapeHtml(text)}</span>` : ''}</button>`;
+function assistantThreadOpen(label: AssistantThreadLabel, text = '') {
+  return `<button type="button" class="assistant-thread-open" data-assistant-thread-open="${escapeHtml(label.id)}" aria-label="${escapeHtml('Open thread ' + label.title)}" title="${escapeHtml(label.title)}" style="--assistant-thread-lane:${assistantThreadColor(label.hue)}">${assistantThreadMark(label)}${text ? `<span>${escapeHtml(text)}</span>` : ''}</button>`;
 }
 
-export function renderBartInputLabels(labels: readonly BartThreadLabel[], multiple = labels.length > 1, key?: string): string {
+export function renderAssistantInputLabels(labels: readonly AssistantThreadLabel[], multiple = labels.length > 1, key?: string): string {
   if (!labels.length) return '';
-  return `<div class="bart-thread-input-labels${multiple ? ' multiple' : ''}"${key ? ` data-chat-control-key="${escapeHtml(key)}"` : ''}>${labels.map(label => bartThreadOpen(label, multiple ? '' : label.title)).join('')}</div>`;
+  return `<div class="assistant-thread-input-labels${multiple ? ' multiple' : ''}"${key ? ` data-chat-control-key="${escapeHtml(key)}"` : ''}>${labels.map(label => assistantThreadOpen(label, multiple ? '' : label.title)).join('')}</div>`;
 }
 
-export function renderBartThreadReply(label: BartThreadLabel, quote: BartThreadQuote | null, bodyHtml: string): string {
+export function renderAssistantThreadReply(label: AssistantThreadLabel, quote: AssistantThreadQuote | null, bodyHtml: string): string {
   const hasQuote = !!quote?.text.trim() && !!quote.sourceKey;
   const origin = hasQuote
-    ? `${bartThreadOpen(label)}<button type="button" class="bart-thread-quote" data-bart-thread-source="${escapeHtml(quote.sourceKey)}" title="${escapeHtml(quote.text)}" aria-label="${escapeHtml('Show original message in ' + label.title)}">“${escapeHtml(quote.text)}”</button>`
-    : bartThreadOpen(label, label.title);
+    ? `${assistantThreadOpen(label)}<button type="button" class="assistant-thread-quote" data-assistant-thread-source="${escapeHtml(quote.sourceKey)}" title="${escapeHtml(quote.text)}" aria-label="${escapeHtml('Show original message in ' + label.title)}">“${escapeHtml(quote.text)}”</button>`
+    : assistantThreadOpen(label, label.title);
   const reply = label.writable
-    ? `<button type="button" class="bart-thread-reply-action" data-bart-thread-reply="${escapeHtml(label.id)}" aria-label="${escapeHtml('Reply in ' + label.title)}" title="${escapeHtml('Reply in ' + label.title)}">↶</button>` : '';
-  return `<div class="bart-thread-reply" style="--bart-thread-lane:${bartThreadColor(label.hue)}"><div class="bart-thread-reply-header">${origin}${reply}</div><div class="bart-thread-reply-body">${bodyHtml}</div></div>`;
+    ? `<button type="button" class="assistant-thread-reply-action" data-assistant-thread-reply="${escapeHtml(label.id)}" aria-label="${escapeHtml('Reply in ' + label.title)}" title="${escapeHtml('Reply in ' + label.title)}">↶</button>` : '';
+  return `<div class="assistant-thread-reply" style="--assistant-thread-lane:${assistantThreadColor(label.hue)}"><div class="assistant-thread-reply-header">${origin}${reply}</div><div class="assistant-thread-reply-body">${bodyHtml}</div></div>`;
 }
 
 function renderCopyButton(text: string, label: string, className = ''): string {
@@ -765,11 +765,11 @@ function renderTranscriptItemBodyHtml(
     }).join('')}${assistantAttachments}
   </div>`;
   const origin = item.threadOrigin;
-  const label = origin?.direction === 'from' ? options.bartThreadLabels?.get(origin.threadId) : undefined;
+  const label = origin?.direction === 'from' ? options.assistantThreadLabels?.get(origin.threadId) : undefined;
   const parent = origin?.direction === 'from' ? origin.parent : undefined;
   const quote = label && parent && parent.streamId === options.streamId && parent.messageId === item.replyToMessageId
     ? { text: parent.preview, sourceKey: JSON.stringify([parent.streamId, parent.messageId, parent.daemonSeq, label.id, item.messageId, item.daemonSeq]) } : null;
-  return `<article class="slot-chat-row" data-copy-kind="message">${label ? renderBartThreadReply(label, quote, answerHtml) : answerHtml}${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}</article>`;
+  return `<article class="slot-chat-row" data-copy-kind="message">${label ? renderAssistantThreadReply(label, quote, answerHtml) : answerHtml}${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}</article>`;
 }
 
 export function renderTranscriptItemHtml(
@@ -794,10 +794,10 @@ export function renderTranscriptItemHtml(
   const rendered = html.replace(/^(<(?:article|div)\b[^>]*)(>)/, (_match, open, close) =>
     `${open} data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}"${item.timestamp ? ` title="${escapeHtml(item.timestamp)}"` : ''}${description ? ` aria-description="${description}"` : ''}${item.threadRequestId ? ` data-thread-request-id="${escapeHtml(item.threadRequestId)}"` : ''}${close}`);
   const origin = item.threadOrigin;
-  const labels = item.isUser && origin?.direction === 'for' && options.bartThreadLabels
-    ? renderBartInputLabels(origin.threadIds.flatMap(id => {
-      const label = options.bartThreadLabels?.get(id); return label ? [label] : [];
-    }), origin.threadIds.length > 1, JSON.stringify([options.streamId, item.id, 'bart-labels'])) : '';
+  const labels = item.isUser && origin?.direction === 'for' && options.assistantThreadLabels
+    ? renderAssistantInputLabels(origin.threadIds.flatMap(id => {
+      const label = options.assistantThreadLabels?.get(id); return label ? [label] : [];
+    }), origin.threadIds.length > 1, JSON.stringify([options.streamId, item.id, 'assistant-labels'])) : '';
   const note = item.threadSourceMissing ? 'Source unavailable' : item.threadPreview ? 'Preview' : '';
   return rendered + labels + (note ? `<div class="threads-entry-label">${note}</div>` : '');
 }

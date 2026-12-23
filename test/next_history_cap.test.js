@@ -45,7 +45,7 @@ test('older history is read 64 events at a time', async () => {
 });
 
 test('only an exact primary history request returns private origin evidence and never broadcasts it', async t => {
-  const frame = require('./fixtures/bart-thread-origin-wire.json')[6];
+  const frame = require('./fixtures/assistant-thread-origin-wire.json')[6];
   const primary = { stream_id: frame.stream_id, session_kind: 'assistant_composite', session_generation: frame.session_generation };
   const before = { sessions: client._sessions, events: client._events, send: client.sendCommand, forward: client._forwardFrame };
   const sent = [], forwarded = [];

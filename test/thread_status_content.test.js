@@ -13,7 +13,7 @@ const checks = [
 ];
 const current = {
   objective: { text: 'Write a beat and melody on a phone', source },
-  progress: { result: 'The editor is ready for a phone test.', next: 'Bart will check the phone.' },
+  progress: { result: 'The editor is ready for a phone test.', next: 'Assistant will check the phone.' },
   checks,
 };
 const decision = { sequence: 2, kind: 'decision', saved_at: '2026-12-22T09:11:00Z', active: true, choice: 'Keep two tracks', reason: 'First release', source };
@@ -53,7 +53,7 @@ test('status ring, objective, progress, exact question, criteria and freshness r
   assert.equal(root.querySelector('.thread-status-ring-progress').getAttribute('stroke-dasharray'), '0.5 1');
   assert.match(root.querySelector('.thread-status-seal').getAttribute('aria-label'), /1 of 2/);
   assert.match(root.querySelector('.thread-status-objective').textContent, /Write a beat and melody/);
-  assert.match(root.querySelector('.thread-status-progress').textContent, /The editor is ready.*Next Bart will check/);
+  assert.match(root.querySelector('.thread-status-progress').textContent, /The editor is ready.*Next Assistant will check/);
   assert.equal(root.querySelector('.thread-status-count').textContent, '1 of 2');
   root.querySelector('.thread-status-ask').click();
   assert.deepEqual(questions, ['pending']);

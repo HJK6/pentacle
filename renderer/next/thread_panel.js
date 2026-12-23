@@ -18,7 +18,7 @@ const { promiseMarkers } = require('./promise_markers');
 const { createThreadDraftQueue } = require('./thread_draft_queue');
 const { createThreadChat } = require('./thread_chat');
 const { threadOpeningView } = require('./thread_opening');
-const { replyRoute } = require('./bart_thread_labels');
+const { replyRoute } = require('./assistant_thread_labels');
 
 // The web bridge deliberately collapses rejected scoped RPCs to
 // thread_unavailable. This includes denials whose daemon detail is private.

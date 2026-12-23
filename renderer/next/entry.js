@@ -46,7 +46,7 @@ const { createThreadPopover } = require('./thread_popover');
 const { decodeThreadTimelineKey, readAssistantHistoryPage } = require('./threads_read_model');
 const { createChatWindow, chatFor, renderLedgerHistory, paneFor, selecting, atLatest, moveTo, transcriptPlace, restoreTranscriptPlace } = require('./chat');
 const { createChatHistory } = require('./chat_history');
-const { createBartThreadLabels, replyRoute, sameScope } = require('./bart_thread_labels');
+const { createAssistantThreadLabels, replyRoute, sameScope } = require('./assistant_thread_labels');
 const { registeredSendGuard } = require('./thread_chat');
 const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const store = window.PentacleChatStore;
@@ -177,20 +177,20 @@ let earlierAssistantReader = null;
 const showAssistantWorking = mountWorkingRow(assistantComposer);
 const chatHistory = new Map();
 const usePane = key => { state.layout = layout.markUsed(state.layout, key); };
-const bartItems = id => id ? store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false })?.transcriptItems || [] : [];
-const bartLabels = createBartThreadLabels({ cc,
+const assistantItems = id => id ? store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false })?.transcriptItems || [] : [];
+const assistantLabels = createAssistantThreadLabels({ cc,
   readBrowse: options => mountThreadPopover.readBrowse?.(options),
   getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
-  primary: () => assistantSession()?.stream_id, items: bartItems, onChange: paintBartLabels,
+  primary: () => assistantSession()?.stream_id, items: assistantItems, onChange: paintAssistantLabels,
   nativeAvailable: binding => visibleChats().some(row => row.stream_id === binding.stream_id && row.session_generation === binding.generation),
 });
-let refreshBartBrowse = false;
+let refreshAssistantBrowse = false;
 const historyReads = createChatHistory({ cc, store, primary: assistantSession,
   onOriginsChanged: (id, evidence) => {
-    if (evidence === null) { bartLabels.clear(); clearBartQuote(); refreshBartBrowse = true; }
-    else { paintBartLabels(); const refresh = refreshBartBrowse; refreshBartBrowse = false; void bartLabels.request(refresh); }
+    if (evidence === null) { assistantLabels.clear(); clearAssistantQuote(); refreshAssistantBrowse = true; }
+    else { paintAssistantLabels(); const refresh = refreshAssistantBrowse; refreshAssistantBrowse = false; void assistantLabels.request(refresh); }
   }, onChange: () => render(), setTimer: (fn, ms) => window.setTimeout(fn, ms) });
-function paintBartLabels() {
+function paintAssistantLabels() {
   // Revocation also removes old quote markup when the reader is selecting
   // text or the viewport is held. The ordinary scroll anchor is preserved.
   chatWindow.paintRows(assistantInner, assistantSession()?.stream_id, true, true);
@@ -210,7 +210,7 @@ const chatWindow = createChatWindow({
   actions: { cc },
   extras: {
     laneTargets: laneNameTargets,
-    bartLabels: bartLabels.labels,
+    assistantLabels: assistantLabels.labels,
     paintMedia(element) {
       markDesignLinks(element, designCard.hidden ? null : currentDesignPath);
       pictures.markPictures(element, pictureCard.hidden ? null : currentPicture?.id);
@@ -452,7 +452,7 @@ function openThreads() {
   threadsButton.setAttribute('aria-expanded', 'true');
 }
 const addressedDrafts = new Map();
-const addressNotice = node('div', 'bart-thread-address-error', assistantComposer);
+const addressNotice = node('div', 'assistant-thread-address-error', assistantComposer);
 addressNotice.setAttribute('role', 'status'); addressNotice.hidden = true;
 function showAddressNotice(text = '') { addressNotice.textContent = text; addressNotice.hidden = !text; }
 let addressedThread = null, addressRevision = 0;
@@ -474,19 +474,19 @@ function refuseAddress(address) {
   if (addressedThread !== address || address.refused) return;
   address.refused = true;
   address.dispose?.();
-  address.root.querySelector('.bart-thread-address-heading span').textContent = 'Thread reply unavailable';
+  address.root.querySelector('.assistant-thread-address-heading span').textContent = 'Thread reply unavailable';
   address.editor.replaceChildren();
   address.voice.replaceChildren();
   address.editor.textContent = 'Thread unavailable. Your draft is saved.';
 }
-async function addressBartReply(id) {
-  const label = bartLabels.labels().get(id);
+async function addressAssistantReply(id) {
+  const label = assistantLabels.labels().get(id);
   if (!label?.writable || !label.route || !label.scope) return;
   const ticket = ++addressRevision; showAddressNotice();
   const failed = () => {
     if (ticket !== addressRevision) return;
     showAddressNotice('Thread unavailable. Select it again.');
-    bartLabels.clear(); void bartLabels.request(true);
+    assistantLabels.clear(); void assistantLabels.request(true);
   };
   const home = assistantSession()?.stream_id;
   let start, route;
@@ -497,16 +497,16 @@ async function addressBartReply(id) {
     if (!sameScope(start, await cc.threadScopeGet())) { failed(); return; }
   } catch (_) { failed(); return; }
   if (ticket !== addressRevision || assistantSession()?.stream_id !== home) return;
-  if (bartLabels.labels().get(id) !== label || !route || JSON.stringify(route) !== JSON.stringify(label.route)) { failed(); return; }
+  if (assistantLabels.labels().get(id) !== label || !route || JSON.stringify(route) !== JSON.stringify(label.route)) { failed(); return; }
   clearAddress();
   void assistantComposerControl?.dispose?.();
   assistantComposerStream = home;
-  const root = node('div', 'bart-thread-address', assistantComposer);
-  const heading = node('div', 'bart-thread-address-heading', root);
+  const root = node('div', 'assistant-thread-address', assistantComposer);
+  const heading = node('div', 'assistant-thread-address-heading', root);
   const name = node('span', '', heading); name.textContent = 'Reply in ' + label.title;
   const cancel = button('Cancel thread reply', icons.close, 'icon-button'); heading.append(cancel);
   cancel.onclick = cancelAddress;
-  const editor = node('div', 'bart-thread-address-editor', root);
+  const editor = node('div', 'assistant-thread-address-editor', root);
   const voice = node('div', 'voice-host', assistantThread);
   const address = { id, home, root, editor, voice, scope: start, route };
   addressedThread = address;
@@ -742,60 +742,60 @@ function openPicture(transcript, thumbnail, source) {
   }
   syncLayout();
 }
-let bartQuote = null;
-const bartQuoteBack = button('Back to reply', 'Back to reply', 'bart-thread-source-back');
-bartQuoteBack.hidden = true;
-assistantHead.append(bartQuoteBack);
-function clearBartQuote() {
-  bartQuote?.row?.classList.remove('thread-source-highlight');
-  bartQuote = null; bartQuoteBack.hidden = true;
+let assistantQuote = null;
+const assistantQuoteBack = button('Back to reply', 'Back to reply', 'assistant-thread-source-back');
+assistantQuoteBack.hidden = true;
+assistantHead.append(assistantQuoteBack);
+function clearAssistantQuote() {
+  assistantQuote?.row?.classList.remove('thread-source-highlight');
+  assistantQuote = null; assistantQuoteBack.hidden = true;
 }
-bartQuoteBack.addEventListener('click', () => {
-  const saved = bartQuote; clearBartQuote();
+assistantQuoteBack.addEventListener('click', () => {
+  const saved = assistantQuote; clearAssistantQuote();
   if (!saved) return;
   assistantThread.scrollTop = restoreTranscriptPlace(assistantInner, saved.place);
   paneFor(assistantInner).pinned = saved.pinned;
-  const control = [...assistantInner.querySelectorAll('[data-bart-thread-source]')].find(node => node.dataset.bartThreadSource === saved.key);
+  const control = [...assistantInner.querySelectorAll('[data-assistant-thread-source]')].find(node => node.dataset.assistantThreadSource === saved.key);
   control?.focus({ preventScroll: true });
 });
-async function jumpBartQuote(key) {
+async function jumpAssistantQuote(key) {
   let identity;
   try { identity = JSON.parse(key); } catch (_) { return; }
   if (!Array.isArray(identity) || identity.length !== 6) return;
   const [stream, messageId, daemonSeq, threadId, answerId, answerSeq] = identity;
-  const current = () => assistantSession()?.stream_id === stream && bartLabels.labels().has(threadId)
-    && bartItems(stream).some(item => item.messageId === answerId && item.daemonSeq === answerSeq
+  const current = () => assistantSession()?.stream_id === stream && assistantLabels.labels().has(threadId)
+    && assistantItems(stream).some(item => item.messageId === answerId && item.daemonSeq === answerSeq
       && item.threadOrigin?.direction === 'from' && item.threadOrigin.threadId === threadId
       && item.threadOrigin.parent?.streamId === stream && item.threadOrigin.parent.messageId === messageId
       && item.threadOrigin.parent.daemonSeq === daemonSeq);
   if (!current()) return;
-  clearBartQuote();
+  clearAssistantQuote();
   const saved = { key, place: transcriptPlace(assistantInner) || { top: assistantThread.scrollTop }, pinned: paneFor(assistantInner).pinned };
-  bartQuote = saved;
-  const row = await chatWindow.revealNativeOccurrence(assistantInner, stream, messageId, daemonSeq, () => bartQuote === saved && current());
-  if (bartQuote !== saved) return;
-  if (!current()) { clearBartQuote(); return; }
+  assistantQuote = saved;
+  const row = await chatWindow.revealNativeOccurrence(assistantInner, stream, messageId, daemonSeq, () => assistantQuote === saved && current());
+  if (assistantQuote !== saved) return;
+  if (!current()) { clearAssistantQuote(); return; }
   if (!row) {
-    bartQuoteBack.textContent = 'Source unavailable · Back'; bartQuoteBack.hidden = false; return;
+    assistantQuoteBack.textContent = 'Source unavailable · Back'; assistantQuoteBack.hidden = false; return;
   }
   saved.row = row; row.classList.add('thread-source-highlight');
   row.scrollIntoView?.({ block: 'center' });
-  bartQuoteBack.textContent = 'Back to reply'; bartQuoteBack.hidden = false;
+  assistantQuoteBack.textContent = 'Back to reply'; assistantQuoteBack.hidden = false;
 }
 function attachTranscript(transcript, source) {
   attachTranscriptScroll(transcript, () => paintTranscript(transcript, transcript.dataset.streamId));
   transcript.addEventListener('click', event => {
   if (transcript === assistantInner) {
-    const origin = event.target.closest('[data-bart-thread-open]');
-    if (origin && bartLabels.labels().has(origin.dataset.bartThreadOpen)) {
-      ordinaryThreadLink = origin.dataset.bartThreadOpen;
+    const origin = event.target.closest('[data-assistant-thread-open]');
+    if (origin && assistantLabels.labels().has(origin.dataset.assistantThreadOpen)) {
+      ordinaryThreadLink = origin.dataset.assistantThreadOpen;
       try { if (state.popover === 'threads') closePopover(); openThreads(); } finally { ordinaryThreadLink = null; }
       return;
     }
-    const quote = event.target.closest('[data-bart-thread-source]');
-    if (quote) { void jumpBartQuote(quote.dataset.bartThreadSource); return; }
-    const reply = event.target.closest('[data-bart-thread-reply]');
-    if (reply) { void addressBartReply(reply.dataset.bartThreadReply); return; }
+    const quote = event.target.closest('[data-assistant-thread-source]');
+    if (quote) { void jumpAssistantQuote(quote.dataset.assistantThreadSource); return; }
+    const reply = event.target.closest('[data-assistant-thread-reply]');
+    if (reply) { void addressAssistantReply(reply.dataset.assistantThreadReply); return; }
   }
   const historyButton = event.target.closest('.next-history-retry,.next-history-earlier');
   // A selection holds the transcript still; asking for history lets go of it.
@@ -1583,9 +1583,9 @@ questionsControl.mountCard(questionsFace, { onClose: () => setLanesVisible(false
 store.subscribe(() => { questionsControl.update({ sessions: sessions() }); render(); });
 laneListeners.add(() => {
   questionsControl.update({ inventory: laneInventory }); lanesControl?.render();
-  bartLabels.clear(); historyReads.invalidateOrigins(); render();
+  assistantLabels.clear(); historyReads.invalidateOrigins(); render();
 });
-mountThreadPopover.subscribeBrowse?.(bartLabels.browseChanged);
+mountThreadPopover.subscribeBrowse?.(assistantLabels.browseChanged);
 laneReads.subscribe(() => render());
 let recoveryEpoch = null; let recoveryPending = false; let readySignals = 0;
 cc.onChatStreamFrame(frame => {
@@ -1598,13 +1598,13 @@ cc.onChatStreamFrame(frame => {
   historyReads.setConnected(laneConnection.connected);
   if (reconnected) historyReads.reconnected();
   if (frame?.type === 'assistant.thread_origins.changed') historyReads.invalidateOrigins(frame.stream_id);
-  if (frame?.type === 'session.inventory' && bartLabels.labels().size) {
-    bartLabels.clear(); void bartLabels.request(true);
+  if (frame?.type === 'session.inventory' && assistantLabels.labels().size) {
+    assistantLabels.clear(); void assistantLabels.request(true);
   }
-  if (frame?.type === 'pong' && bartLabels.labels().size) {
-    const scope = bartLabels.scope();
+  if (frame?.type === 'pong' && assistantLabels.labels().size) {
+    const scope = assistantLabels.scope();
     void cc.threadScopeGet?.().then(current => {
-      if (bartLabels.scope() === scope && !sameScope(scope, current)) historyReads.invalidateOrigins();
+      if (assistantLabels.scope() === scope && !sameScope(scope, current)) historyReads.invalidateOrigins();
     }).catch(() => historyReads.invalidateOrigins());
   }
 

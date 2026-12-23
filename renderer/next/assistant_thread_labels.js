@@ -30,7 +30,7 @@ function targets(items) {
 
 // Browse owns the complete collision population and its denial fence. Only
 // linked off-list IDs and reply destinations need an additional exact show.
-function createBartThreadLabels({ cc, readBrowse, getInventory, primary, items, onChange, nativeAvailable = () => true }) {
+function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, items, onChange, nativeAvailable = () => true }) {
   let labels = new Map(), epoch = 0, pending = null, wanted = false, refresh = false;
   let scope = null, browseRevision = 0;
   function publish(next) { labels = next; onChange(); }
@@ -90,4 +90,4 @@ function createBartThreadLabels({ cc, readBrowse, getInventory, primary, items, 
   return { labels: () => labels, request, clear, browseChanged, scope: () => scope };
 }
 
-module.exports = { createBartThreadLabels, replyRoute, sameScope };
+module.exports = { createAssistantThreadLabels, replyRoute, sameScope };

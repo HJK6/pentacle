@@ -306,7 +306,7 @@ test('a pending automatic page cannot continue after the reader switches chats',
   assert.equal(calls.length,2); assert.deepEqual(expanded,[]); assert.equal(history.loadingOlder('a'),false);
 });
 
-test('Bart reads opt in only on the unique primary and replace loaded evidence after a complete refresh', async () => {
+test('Assistant reads opt in only on the unique primary and replace loaded evidence after a complete refresh', async () => {
   const stream = 'assistant:assistant', primary = { stream_id: stream, session_generation: 'exact' };
   const calls = [], updates = [], requests = [];
   let retained = [];

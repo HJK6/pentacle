@@ -507,7 +507,7 @@ function createChatWindow({ source, actions, extras, env }) {
       markers.show(element, bound ? 'thread' : 'home', bound ? bound.id : id, publications.map(item => [item.id, item.messageId.slice(12)]));
     }
     const chat = chatFor(element);
-    const transcript = chat.markup({ source: { detail }, extras: { renderOptions: { streamId: id, allowQueuedSendNow: true, allowFailedDiscard: true, ...(context.home && { bartThreadLabels: extras.bartLabels?.() }) } } });
+    const transcript = chat.markup({ source: { detail }, extras: { renderOptions: { streamId: id, allowQueuedSendNow: true, allowFailedDiscard: true, ...(context.home && { assistantThreadLabels: extras.assistantLabels?.() }) } } });
     const status = historyReads.status(id);
     pane.waiting = !!status.message;
     const note = historyNote(id, detail, status);

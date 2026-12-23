@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createBartThreadLabels, replyRoute } = require('../renderer/next/bart_thread_labels');
+const { createAssistantThreadLabels, replyRoute } = require('../renderer/next/assistant_thread_labels');
 const { readThreadList } = require('../renderer/next/threads_read_model');
 const { threadMarks } = require('../pentacle-chat-core/src/services/threadMarks.ts');
 const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
@@ -13,9 +13,9 @@ const rows = readThreadList({ ...wire.list, threads: [row(a), row(b)] });
 const input = { threadOrigin: {direction:'for', threadIds:[b,a]} };
 const answer = { threadOrigin: {direction:'from', threadId:c} };
 
-test('Bart label projection uses the whole browse population, exact off-list show and independently proven write target', async () => {
+test('Assistant label projection uses the whole browse population, exact off-list show and independently proven write target', async () => {
   const shows = [], reads = [], changes = [];
-  const projection = createBartThreadLabels({
+  const projection = createAssistantThreadLabels({
     cc:{ threadScopeGet:async () => scope, threadShow:async (_,id) => { shows.push(id); return show(id); }},
     readBrowse:async options => { reads.push(options.refresh); return rows; },
     primary:()=> 'assistant:assistant', items:()=>[input,answer], getInventory:()=>({}), onChange:()=>changes.push(true),
@@ -33,7 +33,7 @@ test('Bart label projection uses the whole browse population, exact off-list sho
 
 test('a scope change and an exact show refusal erase labels, with no substitute destination', async () => {
   let current = scope, resolve, delayed = false;
-  const projection = createBartThreadLabels({
+  const projection = createAssistantThreadLabels({
     cc:{ threadScopeGet: async()=>current, threadShow:async (_,id)=>delayed ? new Promise(done=>{resolve=done;}) : show(id) },
     readBrowse:async()=>rows, primary:()=> 'assistant:assistant', items:()=>[input,answer], getInventory:()=>({}), onChange(){},
   });
