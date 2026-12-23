@@ -862,6 +862,10 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     tag parser, exclusivity rule and single-line reason validator. Raises on any
     invalid member so a classify request validates atomically."""
     import thread_tags
+    from thread_status_enforcement import enabled
+    fields = {"tags", "none_reason"}
+    if replay or enabled(conn):
+        fields.add("status_by_thread")
     kinds = thread_tags.routing_kinds(conn, unavailable=unavailable)
     retain_threads_only = correction and "thread" not in kinds
     if retain_threads_only:
@@ -869,7 +873,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     classification: dict[str, dict] = {}
     required = {} if replay else _home_thread_tags(conn, stream, inputs)
     for input_id, spec in sorted(inputs.items()):
-        if (not isinstance(spec, dict) or set(spec) - {"tags", "none_reason", "status_by_thread"}
+        if (not isinstance(spec, dict) or set(spec) - fields
                 or not isinstance(spec.get("tags"), list) or not spec["tags"]):
             raise ValueError("assistant_classify_tags_invalid")
         if replay:
@@ -901,7 +905,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
         if reason is not None:
             entry["none_reason"] = reason
         if "status_by_thread" in spec:
-            from thread_status_enforcement import LABELS, enabled, ordinary_scope
+            from thread_status_enforcement import LABELS, ordinary_scope
             hints = spec["status_by_thread"]
             threads = {key for kind, key in targets if kind == "thread"}
             if (not isinstance(hints, dict) or not set(hints).issubset(threads)

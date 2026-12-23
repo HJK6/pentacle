@@ -280,7 +280,63 @@ def _new_input(conn, identity, stream, frontier, claimed_at):
     return False
 
 
-def _claim(conn, ledger, identity, stream, generation, items, boundary):
+def _native_final_current(conn, identity, stream, generation, final):
+    """Prove no relevant admission or save took place since the native final."""
+    from ledger import NudgeConfig
+    from thread_peer_ingress import TELL_TABLE
+
+    cutoff = tags.instant(final["event_ts"])
+    epoch = cutoff.timestamp()
+    if not 0 <= time.time() - epoch <= NudgeConfig.from_env().engaged_window_s:
+        return False
+    for row in conn.execute("SELECT saved_at FROM v2_thread_status_batches WHERE thread_id=?", (identity,)):
+        if tags.instant(row["saved_at"]) >= cutoff:
+            return False
+    for row in tags.history_query(conn, f"""SELECT created_at,event_id FROM {tags.ROUTE_TABLE}
+            WHERE stream_id=?""", ("thread:" + identity,)):
+        if row["event_id"] is None or row["event_id"] > final["event_id"] or tags.instant(row["created_at"]) >= cutoff:
+            return False
+    if conn.execute(f"""SELECT 1 FROM {TELL_TABLE} WHERE created_at>=?
+            AND json_extract(reply,'$.delivery.to_stream_id')=?
+            AND json_extract(reply,'$.delivery.sender_kind')='operator' LIMIT 1""",
+            (epoch, stream)).fetchone():
+        return False
+
+    direct = {}
+    for row in status._rows(conn, identity, stream, kinds=coverage.INPUT_KINDS):
+        if row["author"] != "operator":
+            continue
+        position = status._input_position(conn, row)
+        if position is None or tags.instant(row["happened_at"]) >= cutoff:
+            return False
+        if position[0] == "routes" and position[1] > final["event_id"]:
+            return False
+        if position[0] == "receipts" and row["subject_stream"] == stream:
+            direct[row["subject_id"]] = row
+
+    # Send receipts can have whole-second timestamps. For an ambiguous
+    # same-second admission, require its exact physical input before the final.
+    seen = set()
+    for row in tags.history_query(conn, f"""SELECT request_id,created_at FROM {tags.RECEIPT_TABLE}
+            WHERE to_stream_id=? AND actor_trusted=1 AND actor_stream_id LIKE 'operator:%'
+            AND coalesce(reason,'') NOT LIKE 'coalesced_replay:%' ORDER BY rowid""",
+            (stream,), receipt_stream=stream):
+        key = row["request_id"]
+        if key in seen:
+            continue
+        seen.add(key)
+        stamp = tags.instant(row["created_at"])
+        if stamp >= cutoff:
+            return False
+        if stamp.replace(microsecond=0) == cutoff.replace(microsecond=0):
+            anchor = _direct_event(conn, direct[key], stream, generation) if key in direct else None
+            event = tags.bound_event(conn, anchor) if anchor is not None else None
+            if not event or anchor >= final["event_id"] or tags.instant(event["event_ts"]) >= cutoff:
+                return False
+    return True
+
+
+def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final_at=None):
     if not items:
         return
     from outbound_notices import ensure_notice_marker
@@ -292,7 +348,7 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary):
     frontier = status._frontier(conn)
     if frontier is None:
         return
-    freshness = {"frontier": frontier, "save_position": _save_position(conn, identity), "claimed_at": time.time()}
+    freshness = {"frontier": frontier, "save_position": _save_position(conn, identity), "claimed_at": time.time() if final_at is None else final_at}
     keys = subjects(items)
     notice_id = KIND + ":" + sha256(json.dumps([identity, stream, generation, keys, boundary], sort_keys=True).encode()).hexdigest()
     existing = None
@@ -364,8 +420,11 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end):
                 (CURSOR, stream, generation, final["event_id"]))
             history, _ = status._history(conn, identity)
             items = _available(conn, ledger, identity, stream, generation, source, final, previous, history)
+            if not items or not _native_final_current(conn, identity, stream, generation, final):
+                return
             return _claim(conn, ledger, identity, stream, generation, items,
-                          {"input_event": source["event_id"], "final_event": final["event_id"]})
+                          {"input_event": source["event_id"], "final_event": final["event_id"]},
+                          final_at=tags.instant(final["event_ts"]).timestamp())
     try:
         if not await ledger.store.read_feature(coverage.enabled):
             return
