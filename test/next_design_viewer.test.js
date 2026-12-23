@@ -41,8 +41,10 @@ function setup(t, options = {}) {
   });
   const requests = [], handled = [];
   const queue = [];
+  const revisions = new Map();
   const fetch = async (url, opts) => {
     requests.push({ url, opts });
+    if (revisions.has(url)) return revisions.get(url)();
     if (url !== '/api/designs') return Response.json({ document: '<p>Live sample</p>' });
     assert.ok(queue.length, 'test provides a catalog response');
     return queue.shift();
@@ -53,8 +55,87 @@ function setup(t, options = {}) {
     window, root, viewer, requests, handled,
     response: (body, revision) => queue.push(Response.json(body, { headers: { ETag: '"' + revision + '"' } })),
     status: status => queue.push(new Response(null, { status })),
+    revision: (id, response) => revisions.set('/api/designs/delivery/' + id, response),
   };
 }
+
+const oldRevision = 'a'.repeat(64);
+function retainedRevision() {
+  const project = sample(1).projects[0];
+  return { project_id: project.id, title: project.title, revision_id: oldRevision, complete: true,
+    views: project.manifest.views, designs: project.designs };
+}
+
+test('a pinned screen draws the saved board when the latest no longer has it, and refresh never changes the revision', async t => {
+  const ui = setup(t);
+  const pinned = { ...target, revision_id: oldRevision };
+  ui.revision(oldRevision, () => Response.json(retainedRevision()));
+  ui.response(sample(3, ['new']), 3);
+  await ui.viewer.open(pinned);
+  await new Promise(setImmediate);
+  assert.ok(ui.requests.some(r => r.url === '/api/designs/delivery/' + oldRevision));
+  assert.equal(ui.root.querySelector('.design-board-title').textContent, 'Delivery board');
+  assert.deepEqual(ui.handled.at(-1), pinned);
+  assert.ok(ui.root.querySelector('iframe'));
+  ui.response(sample(4, ['new']), 4);
+  await ui.viewer.refresh();
+  assert.deepEqual(ui.handled.at(-1), pinned);
+  assert.equal(ui.root.querySelector('.design-update').hidden, true);
+});
+
+test('a missing pinned revision keeps its address and offers the current board by name', async t => {
+  const ui = setup(t);
+  const pinned = { ...target, revision_id: oldRevision, view_ids: ['second'] };
+  ui.revision(oldRevision, () => new Response(null, { status: 404 }));
+  ui.response(sample(3), 3);
+  await ui.viewer.open(pinned);
+  assert.deepEqual(ui.handled.at(-1), pinned);
+  assert.match(ui.root.querySelector('.design-home-contents').textContent, /revision is no longer available/i);
+  assert.equal(ui.root.querySelector('.design-grid'), null);
+  const button = [...ui.root.querySelectorAll('button')].find(b => b.textContent === 'Open current board: Delivery board');
+  assert.ok(button);
+  button.click();
+  assert.deepEqual(ui.handled.at(-1), { project_id: target.project_id, design_id: target.design_id });
+});
+
+test('a pinned set keeps its revision through stepping and only an explicit Show opens the current board', async t => {
+  const ui = setup(t);
+  const pinned = { ...target, revision_id: oldRevision, view_ids: ['first', 'second'] };
+  ui.revision(oldRevision, () => Response.json(retainedRevision()));
+  ui.response(sample(2), 2);
+  await ui.viewer.open(pinned);
+  assert.deepEqual(ui.handled.at(-1), pinned);
+  ui.root.querySelector('button[aria-label="Previous screen"]').click();
+  assert.deepEqual(ui.handled.at(-1), { ...pinned, view_id: 'first' });
+  assert.equal(ui.root.querySelector('.design-update').hidden, false);
+  ui.root.querySelector('button[aria-label="Show new version"]').click();
+  assert.deepEqual(ui.handled.at(-1), { ...target, view_id: 'first', view_ids: pinned.view_ids });
+});
+
+test('a late saved revision response cannot repaint a different open address', async t => {
+  const ui = setup(t);
+  let complete;
+  ui.revision(oldRevision, () => new Promise(resolve => { complete = resolve; }));
+  const old = ui.viewer.open({ ...target, revision_id: oldRevision });
+  ui.response(sample(2, ['next']), 2);
+  const next = { project_id: 'delivery', design_id: 'next', view_id: 'first' };
+  await ui.viewer.open(next);
+  complete(Response.json(retainedRevision()));
+  await old;
+  assert.deepEqual(ui.handled.at(-1), next);
+  assert.equal(ui.root.querySelector('.design-board-title').textContent, 'New design');
+});
+
+test('a pinned revision with a missing requested screen stays unavailable instead of opening the board', async t => {
+  const ui = setup(t);
+  const pinned = { ...target, view_id: 'gone', revision_id: oldRevision };
+  ui.revision(oldRevision, () => Response.json(retainedRevision()));
+  ui.response(sample(2), 2);
+  await ui.viewer.open(pinned);
+  assert.deepEqual(ui.handled.at(-1), pinned);
+  assert.equal(ui.root.querySelector('.design-board').hidden, true);
+  assert.match(ui.root.querySelector('.design-home-contents').textContent, /requested board or screen is unavailable/);
+});
 
 test('Design refresh updates Home conditionally and keeps its scroll and opened indicator', async t => {
   const ui = setup(t);

@@ -72,6 +72,7 @@ function sectionDesign(design, section) {
 function reviewOf(open, target) {
   const ids = target.view_ids ?? [];
   const matches = open.filter(review => review.project_id === target.project_id && review.design_id === target.design_id &&
+    (target.revision_id === undefined || review.revision_id === target.revision_id) &&
     review.screens.length === ids.length && review.screens.every((screen, index) => screen.view_id === ids[index]));
   return matches.length === 1 ? matches[0] : null;
 }

@@ -116,9 +116,7 @@ function createDesignRoutes({ libraryRoot, pollMs, sweepMs, watchFiles, workerFi
     const manifest = loaded.manifest;
     if (!isMedia) {
       if (!parts.length) {
-        const designs = resolveDesigns({ ...manifest, designs: manifest.provenance.designs }).map(({ id, title, nodes }) => ({
-          id, title, nodes: nodes.filter(node => node.type === 'screen').map(({ type, view }) => ({ type, view })),
-        }));
+        const designs = resolveDesigns({ ...manifest, designs: manifest.provenance.designs });
         json(200, { ...publicManifest(manifest), designs }); return;
       }
       const id = parts[0]; if (parts.length !== 1 || !ID.test(id)) throw new Error('invalid item');

@@ -1992,7 +1992,7 @@ test('published thread Design renders the shared button, exact screen and PNG fa
       renderThreadHistory(host, projected, env.chatView, { chat });
       const button = host.querySelector('[data-next-design-link]');
       assert.ok(button, 'Design preview button is missing');
-      assert.equal(button.dataset.nextDesignLink, '/next/design/example/orders/phone');
+      assert.equal(button.dataset.nextDesignLink, '/next/design/example/orders/phone?rev=' + dashboard_link.revision_id);
       assert.match(button.textContent, /Phone screen/);
       const img = button.querySelector('img');
       assert.equal(img.dataset.png, sha);

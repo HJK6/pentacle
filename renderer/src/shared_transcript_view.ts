@@ -552,7 +552,8 @@ const designMark = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" 
 function renderDesignLink(item: PentacleTranscriptItem): string {
   const link = item.dashboardLink;
   if (!link) return '';
-  const path = buildDesignPath(link.target, 'workspace');
+  const target = link.target && link.revision_id ? { ...link.target, revision_id: link.revision_id } : link.target;
+  const path = buildDesignPath(target, 'workspace');
   if (!path) return '';
   const button = `type="button" data-next-design-link="${escapeHtml(path)}" aria-pressed="false"`;
   if (!link.target) {

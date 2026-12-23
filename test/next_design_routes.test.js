@@ -109,6 +109,8 @@ const SETS = [
   ['/project-1/board/screen?set=screen,other', { project_id: 'project-1', design_id: 'board', view_id: 'screen', view_ids: ['screen', 'other'] }],
   ['/project-1/board?set=' + TWELVE.join(','), { project_id: 'project-1', design_id: 'board', view_ids: TWELVE }],
   ['/project-1/board?set=one', { project_id: 'project-1', design_id: 'board', view_ids: ['one'] }],
+  ['/project-1/board?rev=' + 'a'.repeat(64), { project_id: 'project-1', design_id: 'board', revision_id: 'a'.repeat(64) }],
+  ['/project-1/board/screen?rev=' + 'a'.repeat(64) + '&set=screen,other', { project_id: 'project-1', design_id: 'board', view_id: 'screen', revision_id: 'a'.repeat(64), view_ids: ['screen', 'other'] }],
 ];
 // A set that breaks its rule is dropped and the path is read as it is.
 const DROPPED_SETS = [
@@ -121,7 +123,9 @@ const DROPPED_SETS = [
 ];
 // Any other query, a second parameter, a repeated set, a fragment, or a set on Home is unreadable.
 const UNREADABLE_SETS = ['/project-1/board?x=1', '/project-1/board?set=a&x=1', '/project-1/board?x=1&set=a', '/project-1/board?set=a&set=b',
-  '/project-1/board?set=a#top', '/project-1/board#x?set=a', '?set=a', '/project-1/board?sets=a', '/project-1/board?SET=a', '/project-1/board?set=a&'];
+  '/project-1/board?set=a#top', '/project-1/board#x?set=a', '?set=a', '/project-1/board?sets=a', '/project-1/board?SET=a', '/project-1/board?set=a&',
+  '/project-1/board?rev=bad', '/project-1/board?rev=' + 'A'.repeat(64), '/project-1/board?set=a&rev=' + 'a'.repeat(64),
+  '?rev=' + 'a'.repeat(64), '/project-1/board?rev=' + 'a'.repeat(64) + '&rev=' + 'b'.repeat(64)];
 
 test('a set is read in order for both presentations, a broken set is dropped and any other query is unreadable', () => {
   const { parseDesignRoute } = require('../lib/design_routes.cjs');

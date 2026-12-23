@@ -43,6 +43,7 @@ for (const mode of ['token', 'tailscale']) test(`${mode} authenticates catalog, 
   const config = await fetch(h.url + '/api/config', { headers: h.headers }).then(r => r.json()); assert.equal(config.dashboards.designLibraryRoot, undefined);
   const item = await fetch(h.url + `/api/designs/example/${id}/home`, { headers: h.headers }).then(r => r.json()); assert.match(item.document, /connect-src 'none'/);
   const history = await fetch(h.url + `/api/designs/example/${id}`, { headers: h.headers }).then(r => r.json()); assert.equal(history.revision_id, id);
+  assert.deepEqual(history.designs, data.projects[0].designs.map(({ changed_at, ...board }) => board), 'the retained revision exposes the same resolved board geometry');
 });
 test('media supports byte ranges and HEAD; raw sources, traversal, stale revisions and mutations refuse', async t => {
   const h = await start(t), id = h.r.manifest.revision_id, route = `/design-media/example/${id}/screenshots/home.png`;
@@ -51,6 +52,22 @@ test('media supports byte ranges and HEAD; raw sources, traversal, stale revisio
   for (const range of ['bytes=999999-', 'bytes=2-1', 'bytes=-0', 'bytes=0-1,3-4']) assert.equal((await fetch(h.url + route, { headers: { ...h.headers, range } })).status, 416);
   for (const bad of [`/design-media/example/${id}/source/index.html`, `/design-media/example/${id}/screenshots/%2e%2e%2fsource/index.html`, `/api/designs/example/${'a'.repeat(64)}/home`, `/api/designs/example/${id}/missing`]) assert.equal((await fetch(h.url + bad, { headers: h.headers })).status, 404);
   const png = path.join(h.library, 'projects/example/revisions', id, 'screenshots/home.png'); fs.writeFileSync(png, 'changed'); assert.equal((await fetch(h.url + route, { headers: h.headers })).status, 404);
+});
+
+test('a retained board returns its original geometry after a different board is selected', async t => {
+  const configure = (id, x) => descriptor => {
+    descriptor.designs = [{ id, title: id, nodes: [{ type: 'screen', view: 'home', x, y: 20 }] }];
+  };
+  const h = await start(t, 'token', { configure: configure('saved-board', 10) });
+  const original = h.r.manifest.revision_id;
+  const next = await revision(path.join(h.root, 'next'), { configure: configure('current-board', 90) });
+  L.publishRevision({ dir: next.dir, library: h.library });
+  const get = route => fetch(h.url + route, { headers: h.headers }).then(r => r.json());
+  await until(async () => (await get('/api/designs')).projects[0].revision_id === next.manifest.revision_id);
+  const retained = await get(`/api/designs/example/${original}`);
+  assert.equal(retained.revision_id, original);
+  assert.deepEqual(retained.designs.map(design => [design.id, design.nodes[0].view, design.nodes[0].x]), [['saved-board', 'home', 10]]);
+  assert.deepEqual((await get('/api/designs')).projects[0].designs.map(design => design.id), ['current-board']);
 });
 test('large media HEAD and tiny ranges avoid whole-file buffering and repeated full verification', async t => {
   const h = await start(t, 'token', { mediaBytes: 8 * 1024 * 1024 }), id = h.r.manifest.revision_id;
@@ -163,7 +180,10 @@ test('retained manifest names only its own boards and screen membership after a 
   const get = route => fetch(fixture.url + route, { headers: fixture.headers });
   await until(async () => (await get('/api/designs').then(r => r.json())).projects[0]?.revision_id === next.manifest.revision_id);
   const manifest = await get(`/api/designs/example/${old}`).then(r => r.json());
-  assert.equal(manifest.complete, true); assert.deepEqual(manifest.designs, [{ id: 'original-board', title: 'Original', nodes: [{ type: 'screen', view: 'home' }] }]);
+  assert.equal(manifest.complete, true);
+  assert.deepEqual(manifest.designs.map(({ id, title, nodes }) => ({
+    id, title, nodes: nodes.filter(node => node.type === 'screen').map(({ type, view }) => ({ type, view })),
+  })), [{ id: 'original-board', title: 'Original', nodes: [{ type: 'screen', view: 'home' }] }]);
   assert.equal((await get(`/design-media/example/${old}/design-preview/original-board/home`)).headers.get('content-type'), 'image/png');
   assert.equal((await get(`/design-media/example/${old}/design-preview/new-board/home`)).status, 404);
 });

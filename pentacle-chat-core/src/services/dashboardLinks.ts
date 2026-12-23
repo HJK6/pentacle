@@ -2,6 +2,8 @@ export interface DesignTarget {
   project_id: string;
   design_id: string;
   view_id?: string;
+  /** Address only: the saved revision belongs beside the target on the wire. */
+  revision_id?: string;
   /** A set of the board's screens, 1 to 12 distinct ids. Addresses only: a chat link cannot carry one. */
   view_ids?: string[];
 }
@@ -80,15 +82,23 @@ export function parseDashboardLinkEvent(event: unknown): DashboardLink | null {
 
 // An address target is a link target that may also name a set of the board's screens.
 function parseAddressTarget(value: unknown): DesignTarget | null {
-  if (!isRecord(value) || !hasOwn(value, 'view_ids')) return parseDesignTarget(value);
-  const { view_ids: ids, ...rest } = value;
+  if (!isRecord(value)) return null;
+  const { view_ids: ids, revision_id: revision, ...rest } = value;
   const parsed = parseDesignTarget(rest);
-  if (!parsed || !Array.isArray(ids) || !ids.length || ids.length > setLimit ||
-    !ids.every(isDesignId) || new Set(ids).size !== ids.length) return null;
-  return { ...parsed, view_ids: [...ids] };
+  if (!parsed) return null;
+  if (hasOwn(value, 'revision_id')) {
+    if (typeof revision !== 'string' || !revisionId.test(revision)) return null;
+    parsed.revision_id = revision;
+  }
+  if (hasOwn(value, 'view_ids')) {
+    if (!Array.isArray(ids) || !ids.length || ids.length > setLimit ||
+      !ids.every(isDesignId) || new Set(ids).size !== ids.length) return null;
+    parsed.view_ids = [...ids];
+  }
+  return parsed;
 }
 
-/** Build a current-revision path using the presentation selected by the caller. */
+/** Build a Design address using the presentation selected by the caller. */
 export function buildDesignPath(target: DesignTarget | undefined, presentation: DesignPresentation): string | null {
   if (presentation !== 'workspace' && presentation !== 'embed') return null;
   const prefix = presentation === 'workspace' ? '/next/design' : '/next/embed/design';
@@ -98,5 +108,8 @@ export function buildDesignPath(target: DesignTarget | undefined, presentation: 
   if (!parsed) return null;
   const board = `${prefix}/${parsed.project_id}/${parsed.design_id}`;
   const path = parsed.view_id === undefined ? board : `${board}/${parsed.view_id}`;
-  return parsed.view_ids ? `${path}?set=${parsed.view_ids.join(',')}` : path;
+  const query: string[] = [];
+  if (parsed.revision_id) query.push(`rev=${parsed.revision_id}`);
+  if (parsed.view_ids) query.push(`set=${parsed.view_ids.join(',')}`);
+  return query.length ? `${path}?${query.join('&')}` : path;
 }

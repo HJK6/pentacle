@@ -11,9 +11,10 @@ test('web Design routes round-trip the released shared contract in both presenta
     assert.deepEqual(link, item.link, item.name);
     if (!link) continue;
     for (const mode of ['workspace', 'embed'] as const) {
-      const address = buildDesignPath(link.target, mode);
+      const target = link.target && link.revision_id ? { ...link.target, revision_id: link.revision_id } : link.target;
+      const address = buildDesignPath(target, mode);
       assert.equal(address, item.paths[mode], item.name);
-      assert.deepEqual(parseDesignRoute(address), { mode, target: link.target ?? null }, item.name);
+      assert.deepEqual(parseDesignRoute(address), { mode, target: target ?? null }, item.name);
     }
   }
   for (const item of fixture.rejected_paths) {
@@ -42,4 +43,21 @@ test('the builder writes the set the parser reads, and a chat link target cannot
   }
   const event = { raw: { dashboard_link: { dashboard: 'design', target: { project_id: 'p', design_id: 'b', view_ids: ['x'] } } } };
   assert.equal(parseDashboardLinkEvent(event), null);
+});
+
+test('revision addresses round-trip before the optional set without changing the wire target', () => {
+  const revision_id = 'a'.repeat(64);
+  const target = { project_id: 'p', design_id: 'b', view_id: 'screen', revision_id, view_ids: ['screen', 'other'] };
+  for (const mode of ['workspace', 'embed'] as const) {
+    const prefix = mode === 'workspace' ? '/next/design' : '/next/embed/design';
+    const address = `${prefix}/p/b/screen?rev=${revision_id}&set=screen,other`;
+    assert.equal(buildDesignPath(target, mode), address);
+    assert.deepEqual(parseDesignRoute(address), { mode, target });
+    assert.deepEqual(parseDesignRoute(`${prefix}/p/b?rev=${revision_id}`), { mode, target: { project_id: 'p', design_id: 'b', revision_id } });
+    for (const query of [`rev=bad`, `rev=${revision_id.toUpperCase()}`, `rev=${revision_id}&rev=${revision_id}`, `set=screen&rev=${revision_id}`, `rev=${revision_id}&extra=x`]) {
+      assert.equal(parseDesignRoute(`${prefix}/p/b?${query}`), null);
+    }
+    assert.equal(buildDesignPath({ ...target, revision_id: 'bad' }, mode), null);
+  }
+  assert.equal(parseDashboardLinkEvent({ raw: { dashboard_link: { dashboard: 'design', target: { project_id: 'p', design_id: 'b', revision_id } } } }), null);
 });

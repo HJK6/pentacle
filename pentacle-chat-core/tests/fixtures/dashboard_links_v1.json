@@ -53,8 +53,8 @@
         "revision_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
       "paths": {
-        "workspace": "/next/design/sample-project/sample-board/sample-screen",
-        "embed": "/next/embed/design/sample-project/sample-board/sample-screen"
+        "workspace": "/next/design/sample-project/sample-board/sample-screen?rev=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "embed": "/next/embed/design/sample-project/sample-board/sample-screen?rev=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
       "previews": [
         { "media_available": true, "attachment_available": true, "image": "revision", "title": "Sample screen" },

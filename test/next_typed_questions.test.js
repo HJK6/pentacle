@@ -684,7 +684,7 @@ test('clicking the picture opens that screen in Design beside the card; stepping
   s.$('.nq-shot').click();
   await flush();
   const set = design.screens.map(screen => screen.view_id);
-  assert.deepEqual(bridge.calls.open.at(-1), { project_id: design.project_id, design_id: design.design_id, view_ids: set, view_id: design.screens[1].view_id });
+  assert.deepEqual(bridge.calls.open.at(-1), { project_id: design.project_id, design_id: design.design_id, revision_id: design.revision_id, view_ids: set, view_id: design.screens[1].view_id });
   assert.deepEqual(bridge.calls.context.at(-1), { review: item.question.question_id });
   s.$$('.nq-nav-button')[1].click();
   assert.equal(bridge.calls.open.at(-1).view_id, design.screens[2].view_id);
@@ -721,27 +721,31 @@ test('Design closes when the question is answered, left, or sent to Later, only 
   assert.equal(again.bridge.calls.close, 1);
 });
 
-test('a newer revision shows the line, opens the board without a view, and does not move Design', async t => {
+test('a newer revision shows the line and the review opens and steps through the saved revision', async t => {
   const { s, bridge, item } = reviewSetup(t, { fresh: false, current: false });
   const design = item.question.card.design;
   assert.equal(s.$('.nq-stale').textContent, `A newer version has been published. These pictures are ${design.label}.`);
-  assert.equal(s.$('.nq-shot-chip').textContent, 'Open the newer version');
+  assert.equal(s.$('.nq-shot-chip').textContent, 'Open reviewed version');
   s.$('.nq-shot').click();
   await flush();
-  assert.deepEqual(bridge.calls.open.at(-1), { project_id: design.project_id, design_id: design.design_id });
+  assert.deepEqual(bridge.calls.open.at(-1), { project_id: design.project_id, design_id: design.design_id, revision_id: design.revision_id,
+    view_ids: design.screens.map(screen => screen.view_id), view_id: design.screens[0].view_id });
   const before = bridge.calls.open.length;
   s.$$('.nq-nav-button')[1].click();
-  assert.equal(bridge.calls.open.length, before);
+  assert.equal(bridge.calls.open.length, before + 1);
+  assert.equal(bridge.calls.open.at(-1).revision_id, design.revision_id);
+  assert.equal(bridge.calls.open.at(-1).view_id, design.screens[1].view_id);
 });
 
-test('the card opens its review as a set when the re-read gives true, null or absent, and without one when it gives false', async t => {
-  for (const [fresh, set] of [[true, true], [null, true], ['absent', true], [false, false]]) {
+test('the card opens its saved review set regardless of the re-read current flag', async t => {
+  for (const fresh of [true, null, 'absent', false]) {
     const { s, bridge, item } = reviewSetup(t, { fresh, current: true });
     s.$('.nq-shot').click();
     await flush();
     const ids = item.question.card.design.screens.map(screen => screen.view_id);
-    assert.deepEqual(bridge.calls.open.at(-1).view_ids, set ? ids : undefined, String(fresh));
-    assert.equal(bridge.calls.open.at(-1).view_id, set ? ids[0] : undefined, String(fresh));
+    assert.deepEqual(bridge.calls.open.at(-1).view_ids, ids, String(fresh));
+    assert.equal(bridge.calls.open.at(-1).view_id, ids[0], String(fresh));
+    assert.equal(bridge.calls.open.at(-1).revision_id, item.question.card.design.revision_id);
   }
 });
 
@@ -753,7 +757,7 @@ test('a missing flag becomes false after the re-read at the click; a failed re-r
   stale.s.$('.nq-shot').click();
   await flush();
   assert.equal(stale.s.$('.nq-stale').hidden, false);
-  assert.equal(stale.bridge.calls.open.at(-1).view_id, undefined);
+  assert.equal(stale.bridge.calls.open.at(-1).view_id, stale.item.question.card.design.screens[0].view_id);
 
   const failed = reviewSetup(t, { fresh: 'fail', current: true });
   failed.s.$('.nq-shot').click();

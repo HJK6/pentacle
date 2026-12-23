@@ -41,6 +41,7 @@ function createDesignViewer(root, options = {}) {
   const reviews = options.embedded ? null : options.reviews ?? null;
   let lifetime, request, timer, observer, unsubscribeReviews;
   let catalog, homeData, etag, failed, notice, requestedTarget, active, canvas, answerBar, answerSet, reviewRow = '';
+  let pinnedTarget = null, pinnedFailure = '';
   // The review that owns what Design shows: { id, origin: card | tile | address, project_id, design_id, ids }.
   // Only an explicit open makes one (the Questions card, a tile on Home, or an address whose set is exactly one
   // open review); it lasts while Design shows that board, its set or no set, and goes Home, to another board or
@@ -268,7 +269,7 @@ function createDesignViewer(root, options = {}) {
   function openReviews(project = null) {
     if (!reviews || !catalog) return [];
     return reviews.list().filter(review => (!project || review.project_id === project) &&
-      getDesignTarget(catalog.projects, { project_id: review.project_id, design_id: review.design_id }).design)
+      (review.revision_id || getDesignTarget(catalog.projects, { project_id: review.project_id, design_id: review.design_id }).design))
       .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
   }
 
@@ -291,12 +292,12 @@ function createDesignViewer(root, options = {}) {
     add(name, 'span', 'design-unread design-asks').setAttribute('aria-label', 'In review');
     add(name, 'span', '', review.title);
     const asked = relativeTime(review.created_at, Date.now());
-    add(tile, 'span', 'design-tile-meta', design.title + (asked ? ' · ' + asked : ''));
+    add(tile, 'span', 'design-tile-meta', (design?.title ?? review.design_id) + (asked ? ' · ' + asked : ''));
   }
 
   // Everything a tile draws or opens: a later list can bring a question's date, title or screens.
   function reviewSignature() {
-    return JSON.stringify(openReviews().map(review => [review.id, review.title, review.created_at, review.project_id, review.design_id,
+    return JSON.stringify(openReviews().map(review => [review.id, review.title, review.created_at, review.project_id, review.design_id, review.revision_id,
       review.screens.map(screen => [screen.view_id, screen.title, screen.blob?.sha, screen.w, screen.h])]));
   }
 
@@ -322,6 +323,25 @@ function createDesignViewer(root, options = {}) {
   function renderHome() {
     const scroll = home.scrollTop;
     homeContents.replaceChildren();
+    if (pinnedTarget && !active) {
+      const message = add(homeContents, 'div', 'design-empty');
+      add(message, 'p', '', pinnedFailure || 'Loading saved design revision…').setAttribute('role', 'status');
+      if (pinnedFailure) {
+        const current = getDesignTarget(catalog?.projects ?? [], pinnedTarget);
+        if (current.design) {
+          const label = 'Open current board: ' + current.design.title;
+          control(message, label, 'design-current-board', label, () => {
+            pinnedTarget = null;
+            pinnedFailure = '';
+            owner = null;
+            openDesign(current.project, current.design, null);
+          });
+        }
+        control(message, 'Try again', '', 'Try again', () => { pinnedFailure = ''; renderHome(); void refresh(); });
+        control(message, 'Back to designs', '', 'Back to designs', () => goHome());
+      }
+      return;
+    }
     if (notice) add(homeContents, 'p', 'design-notice', notice).setAttribute('role', 'status');
     if (!catalog) {
       const message = add(homeContents, 'div', 'design-empty');
@@ -355,7 +375,8 @@ function createDesignViewer(root, options = {}) {
 
   function renderMode() {
     const scope = active?.scope.kind;
-    homeBar.hidden = home.hidden = !!active;
+    homeBar.hidden = !!active || !!pinnedTarget;
+    home.hidden = !!active;
     boardBar.hidden = !active;
     board.hidden = !active || scope === 'sections';
     sectionList.hidden = scope !== 'sections';
@@ -388,12 +409,14 @@ function createDesignViewer(root, options = {}) {
       const match = addressMatch();
       return match?.id === owner.id ? match : null;
     }
-    return reviews.list().find(candidate => candidate.id === owner.id) ?? null;
+    return reviews.list().find(candidate => candidate.id === owner.id &&
+      (!pinnedTarget || candidate.revision_id === pinnedTarget.revision_id)) ?? null;
   }
 
   function addressMatch() {
     const { project, design, scope } = active;
-    return reviewOf(reviews.list(), { project_id: project.id, design_id: design.id, view_ids: scope.ids });
+    return reviewOf(reviews.list(), { project_id: project.id, design_id: design.id, view_ids: scope.ids,
+      ...(pinnedTarget ? { revision_id: pinnedTarget.revision_id } : {}) });
   }
 
   // An address names no question: its set is owned by the one open review whose screens are exactly the set.
@@ -419,8 +442,9 @@ function createDesignViewer(root, options = {}) {
   // What the address names: a set while one is shown, the board alone in a section or its list. It carries
   // the owner, which is not part of the address.
   function navigate(current) {
-    const target = active ? { project_id: active.project.id, design_id: active.design.id } : null;
+    const target = active ? { project_id: active.project.id, design_id: active.design.id } : pinnedTarget && { ...pinnedTarget };
     const scope = active?.scope.kind;
+    if (target && pinnedTarget) target.revision_id = pinnedTarget.revision_id;
     if (target && current && scope !== 'section' && scope !== 'sections') target.view_id = current;
     if (scope === 'set') target.view_ids = [...active.scope.ids];
     if (target && owner) target.owner = { ...owner, ids: owner.ids && [...owner.ids] };
@@ -434,7 +458,7 @@ function createDesignViewer(root, options = {}) {
   function openDesign(project, design, screen, previous = null, focus = true, want = {}) {
     notice = '';
     requestedTarget = undefined;
-    markSeen(project, design);
+    if (!pinnedTarget) markSeen(project, design);
     canvas?.destroy();
     canvas = null;
     setPopup(null);
@@ -537,6 +561,18 @@ function createDesignViewer(root, options = {}) {
   function openReview(review) {
     const { project, design } = getDesignTarget(catalog.projects, { project_id: review.project_id, design_id: review.design_id });
     const ids = review.screens.map(screen => screen.view_id);
+    if (review.revision_id) {
+      request?.abort();
+      request = null;
+      pinnedTarget = { project_id: review.project_id, design_id: review.design_id, revision_id: review.revision_id, view_ids: ids };
+      pinnedFailure = '';
+      owner = { id: review.id, origin: 'tile', project_id: review.project_id, design_id: review.design_id, ids };
+      renderMode();
+      renderHome();
+      navigate();
+      void refresh();
+      return;
+    }
     if (!design || !setDesign(design, ids, phone())) { reviews.openQuestion(review.id); return; }
     openDesign(project, design, null, null, true, { set: { ids }, owner: { id: review.id, origin: 'tile', ids } });
   }
@@ -601,6 +637,8 @@ function createDesignViewer(root, options = {}) {
     }
     dropAnswer();
     active = owner = null;
+    pinnedTarget = null;
+    pinnedFailure = '';
     requestedTarget = undefined;
     projectFilter = project;
     notice = missing ? 'This design is no longer available.' : '';
@@ -615,10 +653,12 @@ function createDesignViewer(root, options = {}) {
       project_id: active.project.id, design_id: active.design.id,
     });
     if (!design) {
+      if (pinnedTarget) return null;
       const latest = catalog.projects.find(project => project.id === active.project.id);
       if (latest && !latest.revision_id) return null;
       return { missing: true };
     }
+    if (pinnedTarget) return project.revision_id !== pinnedTarget.revision_id ? { project, design } : null;
     return design.changed_at !== active.design.changed_at ? { project, design } : null;
   }
 
@@ -632,6 +672,8 @@ function createDesignViewer(root, options = {}) {
     const screen = snapshot && pending.design.nodes.find(node => node.type === 'screen' && node.view === snapshot.current);
     const want = scope.kind === 'set' ? { set: { ids: scope.ids } }
       : scope.kind === 'section' ? { section: scope.section.title } : { whole: scope.whole };
+    pinnedTarget = null;
+    pinnedFailure = '';
     openDesign(pending.project, pending.design, scope.kind === 'sections' ? null : screen, snapshot, true, want);
   }
 
@@ -640,6 +682,8 @@ function createDesignViewer(root, options = {}) {
     const pending = new window.AbortController();
     request = pending;
     try {
+      if (pinnedTarget && !active && !pinnedFailure) await loadPinned(pending.signal);
+      if (pending.signal.aborted) return;
       const response = await fetch('/api/designs', {
         headers: etag ? { 'If-None-Match': etag } : {}, signal: pending.signal,
       });
@@ -654,7 +698,10 @@ function createDesignViewer(root, options = {}) {
       homeData = designHome(next.projects);
       etag = response.headers.get('ETag');
       failed = false;
-      if (requestedTarget) {
+      if (pinnedTarget) {
+        if (active) { update.hidden = !pendingUpdate(); paintAnswer(); }
+        else renderHome();
+      } else if (requestedTarget) {
         const found = getDesignTarget(catalog.projects, requestedTarget);
         const want = requestedTarget.view_ids ? { set: { ids: requestedTarget.view_ids } } : {};
         if (found.design) openDesign(found.project, found.design, found.screen, null, true, want);
@@ -679,6 +726,39 @@ function createDesignViewer(root, options = {}) {
       renderHome();
     } finally {
       if (request === pending) request = null;
+    }
+  }
+
+  async function loadPinned(signal) {
+    const target = pinnedTarget;
+    const missing = 'This design revision is no longer available.';
+    let failure = missing;
+    try {
+      const response = await fetch(`/api/designs/${target.project_id}/${target.revision_id}`, { signal });
+      if (signal.aborted || target !== pinnedTarget) return;
+      if (response.ok) {
+        const manifest = await response.json();
+        if (signal.aborted || target !== pinnedTarget) return;
+        if (manifest?.project_id === target.project_id && manifest.revision_id === target.revision_id &&
+            manifest.complete === true && Array.isArray(manifest.designs) && Array.isArray(manifest.views)) {
+          const project = { id: manifest.project_id, title: manifest.title, revision_id: manifest.revision_id, manifest, designs: manifest.designs };
+          const { design, screen } = getDesignTarget([project], target);
+          const ids = target.view_ids ?? [];
+          const views = new Set(design ? boardScreens(design).map(node => node.view) : []);
+          if (design && (!target.view_id || screen) && ids.every(id => views.has(id)) &&
+              (!target.view_id || !ids.length || ids.includes(target.view_id))) {
+            openDesign(project, design, screen, null, true, ids.length ? { set: { ids } } : {});
+            return;
+          }
+          failure = 'The requested board or screen is unavailable in this design revision.';
+        }
+      } else if (response.status !== 404) failure = 'Saved design revision did not load.';
+    } catch (error) {
+      failure = 'Saved design revision did not load.';
+    }
+    if (!signal.aborted && target === pinnedTarget) {
+      pinnedFailure = failure;
+      renderHome();
     }
   }
 
@@ -742,7 +822,8 @@ function createDesignViewer(root, options = {}) {
     lifetime = new window.AbortController();
     const signal = lifetime.signal;
     root.dataset.designView = options.embedded ? 'embed' : 'workspace';
-    requestedTarget = target;
+    pinnedTarget = target?.revision_id ? { ...target } : null;
+    requestedTarget = pinnedTarget ? null : target;
     // Opened from a question card, Design belongs to that question from now; from an address, to the review
     // its set matches once it shows.
     owner = context?.review && target ? {
@@ -781,7 +862,7 @@ function createDesignViewer(root, options = {}) {
     }, { signal });
     home.addEventListener('touchcancel', () => { pullStart = null; setPull(0); }, { signal });
     timer = window.setInterval(refresh, catalogInterval);
-    if (!target) navigate();
+    if (!target || pinnedTarget) navigate();
     return refresh();
   }
 
@@ -801,6 +882,8 @@ function createDesignViewer(root, options = {}) {
     sectionList.replaceChildren();
     reviewRow = '';
     active = owner = catalog = homeData = etag = requestedTarget = null;
+    pinnedTarget = null;
+    pinnedFailure = '';
     failed = false;
     notice = '';
     clearSearch();
