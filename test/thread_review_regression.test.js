@@ -18,6 +18,18 @@ function storeFixture(beforeCommit = async () => {}) {
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+function refreshTimers(env) {
+  let sequence = 0;
+  const pending = new Map(), cancelled = [];
+  env.setTimeout = callback => { const id = ++sequence; pending.set(id, callback); return id; };
+  env.clearTimeout = id => { if (pending.has(id)) cancelled.push(pending.get(id)); pending.delete(id); };
+  return { pending, cancelled, runNext() {
+    const [id, callback] = pending.entries().next().value || [];
+    assert.equal(typeof callback, 'function', 'an active timer was scheduled');
+    pending.delete(id); callback();
+  } };
+}
+
 function reviewHarness({ namespace, store = storeFixture(), show, append, timeline } = {}) {
   const dom = new JSDOM('<div id="host"></div>'), sent = [];
   const boundary = createThreadShellBoundary({ readScope: async () => ({ namespace, connectionGeneration: '1' }) });
@@ -113,11 +125,10 @@ test('review: late superseded A show must not tear down a valid B selection', as
 });
 
 test('review: an active thread receives a passive external arrival without a click', async t => {
-  const timers = [], empty = { type: 'thread_ledger.timeline.ok', entries: [], next_key: null };
+  const empty = { type: 'thread_ledger.timeline.ok', entries: [], next_key: null };
   let latest = empty, reads = 0;
   const x = reviewHarness({ namespace: '6'.repeat(64), timeline: () => { reads++; return latest; } });
-  x.dom.window.setTimeout = callback => { timers.push(callback); return timers.length; };
-  x.dom.window.clearTimeout = () => {};
+  const timers = refreshTimers(x.dom.window);
   x.options.transcriptView = { renderTranscriptTimelineHtml({ transcriptItems }) { return transcriptItems.map(item =>
     `<div data-transcript-key='${JSON.stringify(['', item.id])}'>${item.text}</div>`).join(''); } };
   const { panel } = await openReview(x); t.after(async () => { await panel.destroy(); x.dom.window.close(); });
@@ -125,19 +136,21 @@ test('review: an active thread receives a passive external arrival without a cli
     text: 'Phone arrival', opening_words: 'Phone arrival' };
   latest = { type: 'thread_ledger.timeline.ok', entries: [entry],
     next_key: [entry.happened_at, entry.subject_id, entry.subject_kind, entry.subject_stream] };
-  assert.ok(timers.length, 'active thread must schedule a bounded refresh');
-  timers.shift()(); await flush(); await flush();
+  assert.ok(timers.cancelled.length, 'selecting a thread cancels the browse poll');
+  const before = reads;
+  for (const callback of timers.cancelled) callback();
+  await flush(); assert.equal(reads, before, 'a late cancelled browse timer cannot replace the active thread poll');
+  timers.runNext(); await flush(); await flush();
   assert.ok(reads >= 2); assert.match(x.dom.window.document.querySelector('.threads-history').textContent, /Phone arrival/);
   assert.equal(x.sent.length, 0);
 });
 
 test('review: two unresolved sends and a phone input gain their correlated finals on passive refresh', async t => {
-  const timers = [], empty = { type: 'thread_ledger.timeline.ok', entries: [], next_key: null };
+  const empty = { type: 'thread_ledger.timeline.ok', entries: [], next_key: null };
   let latest = empty, answered = false, statusReads = 0;
   const x = reviewHarness({ namespace: 'b'.repeat(63) + '1', timeline: () => latest,
     append: () => new Promise(() => {}) });
-  x.dom.window.setTimeout = callback => { timers.push(callback); return timers.length; };
-  x.dom.window.clearTimeout = () => {};
+  const timers = refreshTimers(x.dom.window);
   x.cc.threadStatus = async (_scope, id, original, request) => { statusReads++; return {
     type: 'thread_ledger.thread.append.status.ok', thread_id: id, original_request_id: original, request_id: request,
     state: answered ? 'answered' : 'delivered', dispatch_id: `dispatch-${original}` }; };
@@ -157,7 +170,7 @@ test('review: two unresolved sends and a phone input gain their correlated final
   const entries = [phone, makeReply(x.sent[1], 'answer 2'), makeInput(x.sent[1]), makeReply(x.sent[0], 'answer 1'), makeInput(x.sent[0])];
   const last = entries.at(-1); latest = { type: 'thread_ledger.timeline.ok', entries,
     next_key: [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] };
-  answered = true; assert.ok(timers.length); timers.shift()();
+  answered = true; timers.runNext();
   for (let i = 0; i < 8; i++) await flush();
   const rows = [...x.dom.window.document.querySelectorAll('[data-transcript-key]')];
   assert.ok(rows.some(row => row.textContent === 'Phone input'));
