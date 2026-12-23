@@ -681,6 +681,73 @@ Unmarked requests allow only the desk's initial placement, including exact
 retry and registration. Other filing, linked lanes and goals are refused
 with `thread_evolution_disabled`.
 
+#### Plus Chat title and lane
+
+A Plus thread opens as `New chat · <host>`. While it keeps that placeholder,
+it takes its lead's durable session title once, inside one write
+transaction. The daemon's first-turn summary of the operator's message is a
+provisional copy that the agent's own title replaces once. Until then it
+still counts as a missing title for the reminder below. Before that summary
+becomes the session title, the daemon records its digest for the exact Plus
+thread and lead generation, so a missed copy, a restart or the nudge pass's
+repair keeps it provisional. The summary only fills a session title that is
+still empty in that generation, under the session lifecycle lock, so a title
+chosen meanwhile wins. An explicit rename copies only the title it committed,
+for the generation it committed it in. A thread opened before this tracking
+keeps any copy provisional until an explicit title. Renaming the seat or the thread to
+the same text chooses it without a new rename event. Any operator or desk
+rename ends copying. Later agent titles never rename the thread.
+
+When the exact current lead of an unfiled Plus thread runs `agent-orch title`
+on itself, the reply adds `thread: {thread_id, filing_sequence}`. Other
+callers and filed threads see the usual reply. The operator-facing launch
+instruction tells the agent to read `lane_choices` with the contextual show
+above and file only a fitting lane with that sequence. `lane_choices` lists
+only the ids and titles of open lanes on this desk, and only that proved
+Plus lead sees it (`LANE_CHOICE_SOURCES`). Other leads keep their filing
+authority without the list. A seat still cannot run `thread list`.
+
+After the usual two-operator-turn grace, the nudge pass sends that lead one
+private title reminder while the thread has no chosen name, in place of
+the ordinary title nudge, and one private lane reminder while the thread was
+never filed. Notice ids make each reminder once per thread and lead
+generation across restarts. The title reminder shares the ordinary title
+cooldown. It is skipped while an ordinary or combined title reminder for the
+same generation is pending, delivered or ended with a possible-input receipt.
+A reminder that failed before input stays eligible. A direct ordinary title tell counts
+once its retained delivery proof names that generation. A send without
+proof only starts the cooldown. Once it exists, a pending ordinary
+title reminder is retired, no ordinary title reminder is selected for that
+generation, even after a manual thread name, and a queued combined card keeps
+only its card reminder. Each retry without a possible-input receipt is
+rechecked like a first attempt, and the ordinary reminder's check commits with
+its tell reservation. Each reminder is rechecked before pane input and
+retired once the thread is named, filed or the lead changes. An explicit
+clear counts as filing, including that lead's clear of a lane that was never
+set, which adds no filing sequence. A reminder that ends undelivered keeps
+its terminal reason on the row and sends no delivery outcome, so nothing can
+paste it twice. Nothing is posted to the thread or chosen for the lead.
+`thread_organization.queue_lane_notice` and its `source` table let another
+producer reuse the lane reminder and its delivery fence.
+
+Before you start a daemon older than these reminders, retire them. Older
+queues deliver unknown kinds without their fences, even an already attempted
+one. Stop the current daemon, then run this once against the sessions
+database:
+
+    UPDATE v2_outbound_notices
+      SET terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), terminal_reason='retired_before_rollback',
+          next_action='kept as evidence; an older daemon cannot fence this private prompt',
+          lease_owner=NULL, lease_until=NULL
+      WHERE delivered_at IS NULL AND terminal_at IS NULL
+        AND kind IN ('thread_plus_title','thread_lane');
+
+Rows, attempt counts, errors and tell evidence stay. For a retired row with
+attempts, check the lead's transcript before assuming it was never seen. The
+older daemon ignores `v2_thread_title_origins` and the `lane_declined` and
+`plus_provisional` markers. After an upgrade, the retired notice ids keep
+each reminder from being sent again.
+
 To open an existing visible Chat from an ordinary thread on request, the
 current desk opens the thread and assigns the existing seat with
 `thread.lead.set`. Check the exact stream and generation against the

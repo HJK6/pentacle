@@ -235,6 +235,9 @@ else:
                             from thread_promises_fixture import denied_clients
                             state["denied"] = await denied_clients(server, registry_path, promises.stream, promises.thread, promises.home)
                             scratch.joinpath('promise-state.json').write_text(json.dumps(state))
+                        elif action == 'plus-journey':
+                            from plus_journey_fixture import PlusJourney, write_state
+                            write_state(scratch, await PlusJourney(server, server.thread_ledger, scratch).run())
                         else:
                             raise ValueError('unknown client seam action')
                         await emitter.emit_if_changed(immediate=True)

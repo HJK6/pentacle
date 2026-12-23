@@ -382,7 +382,14 @@ ADVERSE_TRANSPORT_CODES = frozenset({
 })
 
 
+# Private daemon prompts to a lead. A failed one keeps its terminal reason on the row and
+# never returns an outcome tell, which could paste the prompt a second time.
+PRIVATE_PROMPT_KINDS = frozenset({"thread_plus_title", "thread_lane"})
+
+
 def adverse_terminal(kind: str, reason: str, transport_code: str | None, *, notice_id: str = "") -> bool:
+    if kind in PRIVATE_PROMPT_KINDS:
+        return False
     if kind == "thread_delivery":
         from thread_work_notice import owns
         if owns(notice_id):

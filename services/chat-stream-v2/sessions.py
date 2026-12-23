@@ -1032,6 +1032,16 @@ class Sessions:
         async with self._lifecycle_lock(host, session_name):
             return await _finish_despite_cancel(self._rename_locked(host, session_name, display_name, source))
 
+    async def fill_empty_title(self, host: str, session_name: str, display_name: str, *,
+                               generation: str | None) -> dict[str, Any] | None:
+        """Set a first title only while this generation still has none, under the lifecycle lock."""
+        async with self._lifecycle_lock(host, session_name):
+            current = self._inv.get(f"{host}:{session_name}")
+            if (current is None or current.get("session_generation") != generation
+                    or str(current.get("title") or "").strip()):
+                return None
+            return await _finish_despite_cancel(self._rename_locked(host, session_name, display_name, "agent"))
+
     async def _rename_locked(self, host: str, session_name: str, display_name: str, source: str) -> dict[str, Any]:
         display_name = display_name.strip()
         if not display_name:

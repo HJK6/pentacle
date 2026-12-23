@@ -299,6 +299,9 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
         if action == "thread.rename":
             title = _title(args.get("title"))
             if title == current["title"]:
+                # Naming a Plus thread its provisional first-message copy chooses that name.
+                conn.execute("DELETE FROM v2_thread_filing_state WHERE source='plus_provisional' AND subject_id=?",
+                             (identity,))
                 return current
             operation = "renamed"
         else:

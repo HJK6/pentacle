@@ -4103,6 +4103,11 @@ def title(args: argparse.Namespace) -> int:
             value = session.get(key)
             public_session[key] = value if isinstance(value, str) else None
         public_response = {"type": "rename.ok", "session": public_session}
+        thread = response.get("thread")
+        # Present only for a current Plus lead titling itself: what it needs to file the thread.
+        if (isinstance(thread, dict) and isinstance(thread.get("thread_id"), str)
+                and type(thread.get("filing_sequence")) is int):
+            public_response["thread"] = {"thread_id": thread["thread_id"], "filing_sequence": thread["filing_sequence"]}
     else:
         public_response = {"type": reply_type if isinstance(reply_type, str) else "rename.error"}
         if "error_code" in response:

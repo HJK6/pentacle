@@ -1362,6 +1362,13 @@ class ThreadLedger:
                         if thread_direct.audience(conn, item["thread_id"]) not in (None, actor):
                             continue
                         item["filing"] = organization.filing(conn, item["thread_id"])
+                        if role == "seat" and action == "thread.show" and any(organization._lane_lead(
+                                conn, self, item["thread_id"], source) == {"stream_id": actor, "generation": generation}
+                                for source in organization.LANE_CHOICE_SOURCES):
+                            # Only a proved producer's lead that may make the first filing sees lane names, nothing more.
+                            item["lane_choices"] = organization.lane_choices(conn, self)
+                            item["text"] = item.get("text", "") + "".join(f"\nlane {lane['lane_id']} {lane['title'] or ''}".rstrip()
+                                                    for lane in item["lane_choices"])
                         if role == "operator" and action == "thread.show":
                             thread_chat.advertise(conn, item)
                             if item.get("chat") and read_promises:
