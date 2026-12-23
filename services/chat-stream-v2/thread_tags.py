@@ -73,7 +73,8 @@ DEFAULTS = {
 }
 # Managed desk copies, item reminders, parent reports and subscriber timing always use the
 # rows. The keys stay readable; a stored off is not in effect and cannot be set again.
-RETIRED = frozenset({SUBSCRIPTION_DELIVERY, PARENT_REPORT_DELIVERY, SUBSCRIBER_TIMING})
+# Evolution stays off: governed lifecycle writes keep their own authority checks without it.
+RETIRED = frozenset({SUBSCRIPTION_DELIVERY, PARENT_REPORT_DELIVERY, SUBSCRIBER_TIMING, EVOLUTION})
 TAG_ARGUMENT = " --tag <goal:id, lane:id or none> (none requires --none-reason)"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 KIND_NAME = re.compile(r"[^\x00-\x1f\x7f,:]+")

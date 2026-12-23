@@ -42,7 +42,6 @@ def _destination(conn, ledger, actor, auth, key, body, decision):
     else:
         if tags.setting(conn, tags.APPEND_V2) != "on":
             raise ValueError("thread_append_v2_disabled")
-        registry.require_evolution(conn)
         row = conn.execute(registry.CURRENT + " AND t.thread_id=?", (parent, source)).fetchone()
         if (not row or row["state"] != "finished" or registry.canonical_thread_id(conn, source) != source
                 or registry.revision(conn, source, ledger.questions_path) != decision["expected_revision"]):

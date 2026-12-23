@@ -256,11 +256,9 @@ def test_exact_retry_when_desk_action_closed_its_own_ruling_source(tmp_path, act
 async def cleanup_pair(h, *, missing_target_origin=True, missing_picker_origin=True, link_to=None):
     """Operator opens have no desk public origin. File before switching to cleanup mode."""
     from test_thread_filing import insert_receipt
-    from test_thread_registry import enable_evolution
 
     await configure(h)
     await h.store.submit(lanes)
-    await enable_evolution(h)
     desk = auth(h)
     target_actor = OPERATOR if missing_target_origin else desk
     target = (await command(h, "open", caller=target_actor, title="Filed"))["thread_id"]
@@ -287,6 +285,7 @@ async def cleanup_pair(h, *, missing_target_origin=True, missing_picker_origin=T
 
 @pytest.mark.parametrize("missing_target_origin,missing_picker_origin",
                          [(True, False), (False, True), (True, True), (False, False)])
+@pytest.mark.retired_evolution_path
 def test_cleanup_does_not_require_or_confer_public_append(tmp_path, missing_target_origin, missing_picker_origin):
     import thread_public_append
     from test_thread_direct import OPERATOR as sender
@@ -333,6 +332,7 @@ def test_cleanup_does_not_require_or_confer_public_append(tmp_path, missing_targ
     ("foreign", "thread_public_append_unauthorized"),
     ("duplicate_open", "thread_public_append_unauthorized"),
 ])
+@pytest.mark.retired_evolution_path
 def test_cleanup_checks_every_linked_source(tmp_path, linked_to, guard, error):
     import thread_registry
     from test_assistant_owed import ASSISTANT
@@ -375,6 +375,7 @@ def test_cleanup_checks_every_linked_source(tmp_path, linked_to, guard, error):
 
 @pytest.mark.usefixtures("virtual_submission_clock")
 @pytest.mark.parametrize("action", ["finish", "park"])
+@pytest.mark.retired_evolution_path
 def test_desk_cleanup_accepts_exact_same_thread_operator_ruling(tmp_path, action):
     from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
     from test_thread_answer import ANSWER, answer, bind, rpc, save, seat
@@ -442,6 +443,7 @@ def test_desk_cleanup_accepts_exact_same_thread_operator_ruling(tmp_path, action
 @pytest.mark.usefixtures("virtual_submission_clock")
 @pytest.mark.parametrize("action", ["finish", "park"])
 @pytest.mark.parametrize("fault", ["none", "delete_user", "move_user", "delete_receipt", "move_route"])
+@pytest.mark.retired_evolution_path
 def test_same_thread_cleanup_requires_retained_admission_proof(tmp_path, action, fault):
     import thread_composite
     import thread_record
@@ -504,6 +506,7 @@ def test_same_thread_cleanup_requires_retained_admission_proof(tmp_path, action,
 
 @pytest.mark.usefixtures("virtual_submission_clock")
 @pytest.mark.parametrize("removed", [False, True])
+@pytest.mark.retired_evolution_path
 def test_historical_thread_operator_ruling_follows_status_source_visibility(tmp_path, monkeypatch, removed):
     import thread_composite
     import thread_status

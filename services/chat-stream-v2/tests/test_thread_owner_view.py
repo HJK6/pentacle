@@ -11,7 +11,7 @@ from test_thread_direct import (
 )
 from test_thread_lead_delivery import mode
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = [pytest.mark.usefixtures("virtual_submission_clock"), pytest.mark.retired_evolution_path]
 
 
 async def wire(h, action, auth, **args):

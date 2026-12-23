@@ -5,7 +5,7 @@ import thread_lifecycle
 from test_thread_filing import run_with_questions, seed_question, set_stored_answer
 from test_thread_lifecycle import decision
 from test_thread_publish_tags import run
-from test_thread_registry import OPERATOR, command, configure, enable_evolution, opened, tag, timeline
+from test_thread_registry import OPERATOR, command, configure, opened, tag, timeline
 
 BROWSE = dict(overview=True, include_context=True, view="open_attention")
 
@@ -18,7 +18,6 @@ async def rows(h, **options):
 def test_opt_in_browse_preserves_full_and_state_reads_and_due_return(tmp_path):
     async def body(h):
         await configure(h)
-        await enable_evolution(h)
         active = await opened(h, "Active")
         closed = await opened(h, "Done")
         later = await opened(h, "Later")
@@ -46,7 +45,6 @@ def test_opt_in_browse_preserves_full_and_state_reads_and_due_return(tmp_path):
 def test_attention_after_transition(tmp_path, action):
     async def body(h, db):
         await configure(h)
-        await enable_evolution(h)
         tid = await opened(h, "Attention")
         fields = dict(evidence="Accepted") if action == "finish" else dict(due_at="2099-01-01T00:00:00Z")
         await decision(h, action, tid, "move", **fields)

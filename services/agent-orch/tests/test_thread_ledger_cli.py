@@ -243,7 +243,7 @@ def test_timeline_after_key_must_be_the_printed_next_key():
                                        "--after-key", "2026-12-13T05:00:00Z"])
 
 
-@pytest.mark.parametrize("action", ["finish", "park"])
+@pytest.mark.parametrize("action", ["finish", "park", "reopen"])
 def test_desk_cleanup_cli_carries_operator_ruling(monkeypatch, capsys, action):
     seen = []
 

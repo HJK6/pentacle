@@ -109,12 +109,8 @@ def test_conflicts_and_marked_payload_are_strict(tmp_path):
         for invalid in (True, False, None, -1, str(first["sequence"]), float(first["sequence"]), 0):
             with pytest.raises(VerbError, match="thread_filing_stale"):
                 await rpc(h, "thread.file", desk, **(current | {"expected_filing": invalid}))
-        await rpc(h, "setting.set", name="thread.evolution.writes", value="on")
-        with pytest.raises(VerbError, match="thread_evolution_disabled"):
-            await rpc(h, "thread.file", desk, **current)
-        with pytest.raises(VerbError, match="thread_filing_invalid"):
-            await rpc(h, "thread.file", desk, **(current | {"filing_mode": None}))
-        await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
+        with pytest.raises(VerbError, match="thread_setting_retired"):
+            await rpc(h, "setting.set", name="thread.evolution.writes", value="on")
         with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
             await rpc(h, "thread.file", lead, thread_id=identity, home_lane=LANE, expected_filing=0)
         with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
@@ -138,6 +134,7 @@ def test_conflicts_and_marked_payload_are_strict(tmp_path):
     run(tmp_path, body)
 
 
+@pytest.mark.retired_evolution_path
 def test_former_and_wrong_lead_refused_and_locked_clear_preserved(tmp_path, monkeypatch):
     import thread_leads
     from test_thread_leads import NEXT
@@ -161,11 +158,9 @@ def test_former_and_wrong_lead_refused_and_locked_clear_preserved(tmp_path, monk
         with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
             await rpc(h, "thread.file", lead, **request(identity, LANE, 0))
         first = await rpc(h, "thread.file", other, **request(identity, LANE, 0))
-        await rpc(h, "setting.set", name="thread.evolution.writes", value="on")
         locked = await rpc(h, "thread.file", OPERATOR, thread_id=identity, home_lane=None,
                            expected_filing=first["sequence"])
         assert locked["operator_override"] and locked["home_lane"] is None
-        await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
         before = await h.store.submit(lambda c: snapshot(c, identity))
         for caller in (desk, other):
             for sequence in (0, locked["sequence"]):
@@ -234,25 +229,22 @@ def test_queued_lead_change_and_failed_tag_write_are_atomic(tmp_path, monkeypatc
     run(tmp_path, body)
 
 
+@pytest.mark.retired_evolution_path
 def test_prior_linked_goal_and_closed_thread_refused(tmp_path):
     from test_thread_brief import GOAL
 
     async def body(h):
         desk, identity, lead = await home_only_setup(h)
-        await rpc(h, "setting.set", name="thread.evolution.writes", value="on")
         filed = await rpc(h, "thread.file", desk, thread_id=identity, home_lane=LANE,
                           linked_lanes=[SECOND], goal=GOAL, expected_filing=0)
-        await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
         before = await h.store.submit(lambda c: snapshot(c, identity))
         for caller in (desk, lead):
             with pytest.raises(VerbError, match="thread_filing_invalid"):
                 await rpc(h, "thread.file", caller, **request(identity, SECOND, filed["sequence"]))
         assert await h.store.submit(lambda c: snapshot(c, identity)) == before
-        await rpc(h, "setting.set", name="thread.evolution.writes", value="on")
         show = await command(h, "show", identity)
         await command(h, "finish", identity, request_id="fixture-finish", expected_revision=show["revision"],
                       reason="Fixture closed to filing", evidence="Synthetic completed work")
-        await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
         before = await h.store.submit(lambda c: snapshot(c, identity))
         with pytest.raises(VerbError, match="thread_not_open"):
             await rpc(h, "thread.file", desk, **request(identity, None, filed["sequence"]))
@@ -502,6 +494,7 @@ def test_manual_plus_replacement_filing_survives_ledger_restart(tmp_path, monkey
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.retired_evolution_path
 def test_genuine_direct_start_cannot_be_filed_by_desk_or_lead(tmp_path, monkeypatch):
     from spawnctl import SpawnCtl
     from test_assistant_composite_addressing import SEAT_A, _run

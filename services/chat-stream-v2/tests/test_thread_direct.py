@@ -7,9 +7,9 @@ import pytest
 from test_assistant_composite_addressing import _run, SEAT_A, SEAT_B
 from test_send_semantics import HOST
 from test_thread_peer_ingress import setup_filing
-from test_thread_registry import configure, enable_evolution
+from test_thread_registry import configure
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = [pytest.mark.usefixtures("virtual_submission_clock"), pytest.mark.retired_evolution_path]
 OPERATOR = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
 INPUT = "Private input marker 7g0q"
 
@@ -18,7 +18,6 @@ async def prepare(h):
     ledger, filing = await setup_filing(h)
     h.ledger = ledger
     await configure(h)
-    await enable_evolution(h)
     return ledger, filing
 
 

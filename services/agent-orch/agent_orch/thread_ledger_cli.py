@@ -87,7 +87,7 @@ def register(subparsers, handler):
         command.add_argument("thread_id")
         if action == "rename":
             command.add_argument("--title", required=True, help="One plain line")
-        if action in {"park", "finish"}:
+        if action in {"park", "reopen", "finish"}:
             command.add_argument("--request-id", help="Reuse this ID to retry the same cleanup")
             command.add_argument("--expected-revision", help="Current revision from thread show")
             command.add_argument("--reason", help="Operator's cleanup reason")
