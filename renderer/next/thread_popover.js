@@ -14,8 +14,9 @@ function createThreadPopover(cc) {
   const publishBrowse = () => { for (const listener of browseListeners) listener(); };
   function retireCache() {
     if (!cache) return;
-    cache.list = null; cache.pages.clear(); cache.pageFloors.clear();
+    const previous = cache;
     unsubscribeCache?.(); cache = null; filingScope = null;
+    previous.retire();
     publishBrowse();
   }
   function filingsFor({ scope, connectionGeneration: generation }) {
@@ -91,6 +92,7 @@ function createThreadPopover(cc) {
     }
     function destroy() {
       if (disposed) return;
+      control?.rememberPosition();
       disposed = true;
       root.removeEventListener('click', copyMessage);
       boundary.invalidate();
@@ -113,7 +115,8 @@ function createThreadPopover(cc) {
     void mountThreadPanel(root, { ...options, cc, boundary, filingsFor,
       cacheFor: initial => { mountCache = cacheFor(initial); return mountCache; },
       ownsCache: () => current() && mountCache === cache, readList,
-      browseStateFor: initial => { filingsFor(initial); return browseState; }, onScopeLost: unavailable,
+      browseStateFor: initial => { filingsFor(initial); return browseState; },
+      onScopeLost: () => { if (current() && mountCache === cache) retireCache(); unavailable(); },
       onClose: () => { if (current()) onClose?.(); },
       onNavigate: (id, picker, browseChoice) => { if (current()) options.onNavigate?.(handle, id, picker, browseChoice); },
       onRevoke: id => { if (current()) options.onRevoke?.(handle, id); },

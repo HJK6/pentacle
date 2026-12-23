@@ -339,14 +339,17 @@ trigger focus without changing the selected conversation or draft. Both tabs
 use the existing passive list refresh, with no separate per-row Status read.
 
 Within a verified account and connection generation, the Web page retains the
-last confirmed overview and newest confirmed conversation page for each read
-thread in memory. Reopening paints the retained read data after scope
-verification, while fresh list, contextual show and timeline reads proceed.
-Fresh contextual show still establishes delivery authority. An explicit denial
-removes the refused row and cached conversation, and scope or connection loss
-retires the cache. The assistant label projection reads the same `open_attention`
-population. A passive reader sharing an in-flight list keeps that request's
-original issue ticket, including across an intervening denial.
+last confirmed overview and newest confirmed conversation pages for the last
+20 read threads in memory. Reopening paints the retained read data and reading
+position after scope verification, while fresh list, contextual show and timeline
+reads proceed. Fresh contextual show establishes delivery authority and makes the
+saved draft available while the timeline refreshes. The accepted overview is
+shared by mounted browse surfaces and the assistant label projection. Denial,
+confirmed full-list removal, and scope or connection loss retire the corresponding
+cached and mounted data together. A filtered attention-list absence requires
+an exact contextual read of the selected thread. A passive reader sharing an
+in-flight list keeps that request's original issue ticket, including across an
+intervening denial.
 
 All overview views prove waiting from both open linked questions and open
 question origins, including before their tagging pass. An unavailable origin

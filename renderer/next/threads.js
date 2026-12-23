@@ -11,7 +11,7 @@ const setLaneHue = typeof module !== 'undefined' ? require('./thread_filing').se
 
 // This view consumes already-authorized thread data supplied by its owner. It
 // deliberately has no transport: list/show do not establish a writable route.
-function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOrder, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink, summaryActions = {}, browseState = {} } = {}) {
+function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOrder, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink, summaryActions = {}, browseState = {}, onHistoryPosition } = {}) {
   const doc = root.ownerDocument;
   const hostClass = root.className || '';
   const rowIds = new WeakMap(), groupKeys = new WeakMap();
@@ -23,6 +23,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
   let listBody = null, tabButtons = new Map();
   let composer = null, composerHost = null, historyHost = null, historyContent = null, historyStatus = null;
   let olderControl = null, pendingHistory = null, paintedHistory = [], scrollControl;
+  let historyThreadId = null, positionRestored = false;
   let currentSummary = null;
   let detailMark = null, detailTitle = null, detailSubtitle = null, summaryView = null;
   const el = (tag, cls, text) => {
@@ -87,6 +88,15 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
   }
   function rememberScroll() {
     if (listBody && root.isConnected !== false) listScroll[order] = root.scrollTop || 0;
+  }
+  function rememberHistoryPosition() {
+    if (!historyHost || !historyThreadId || !historyContent || !onHistoryPosition) return;
+    const top = historyHost.getBoundingClientRect().top;
+    const anchor = [...historyContent.querySelectorAll('[data-transcript-key]')]
+      .find(row => row.getBoundingClientRect().bottom > top);
+    onHistoryPosition(historyThreadId, { top: historyHost.scrollTop,
+      pinned: scrollControl?.atLatest() ?? (historyHost.scrollHeight - historyHost.clientHeight - historyHost.scrollTop <= 2),
+      key: anchor?.getAttribute('data-transcript-key'), offset: anchor && anchor.getBoundingClientRect().top - top });
   }
   function paintList() {
     if (switchFrom) {
@@ -232,7 +242,14 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     historyStatus.hidden = !thread.historyError;
     paintedHistory = history;
     paintSourceMarkers(historyContent, currentSummary, ledgerRow);
-    if (preservePlace) {
+    const savedPosition = !positionRestored && thread.historyPosition;
+    if (savedPosition) {
+      positionRestored = true;
+      historyHost.scrollTop = savedPosition.pinned ? Math.max(0, historyHost.scrollHeight - historyHost.clientHeight) : savedPosition.top;
+      const retained = !savedPosition.pinned && savedPosition.key && [...historyContent.querySelectorAll('[data-transcript-key]')]
+        .find(row => row.getAttribute('data-transcript-key') === savedPosition.key);
+      if (retained) historyHost.scrollTop += retained.getBoundingClientRect().top - historyHost.getBoundingClientRect().top - savedPosition.offset;
+    } else if (preservePlace) {
       const retainedKey = anchorEntry ? JSON.stringify(['', chatEntryKey(anchorEntry)]) : anchorKey;
       const replacement = retainedKey && [...historyContent.querySelectorAll('[data-transcript-key]')]
         .find(row => row.getAttribute('data-transcript-key') === retainedKey);
@@ -255,7 +272,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
       const added = pinned ? 0 : history.filter((entry, index) => entry.arrived && !entry.sourceMissing
         && (entry.kind === 'input' || entry.kind === 'reply') && !existing.has(newIds[index])
         && !shownKeys.has(chatEntryKey(entry))).length;
-      scrollControl.sync(pinned, added, thread.historyRevoked);
+      scrollControl.sync(savedPosition ? savedPosition.pinned : pinned, added, thread.historyRevoked);
     }
   }
   const selectionChanged = () => {
@@ -280,6 +297,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     links.hidden = !links.childElementCount;
   }
   function paintThread(thread) {
+    historyThreadId = thread.id; positionRestored = false;
     links = el('div', 'threads-links'); showLinks(thread);
     detailMark = mark(thread);
     setLaneHue(detailMark, thread.hue);
@@ -328,9 +346,9 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     compose.append(input, el('span', 'threads-compose-note', 'Sending is unavailable.'));
   }
   function paint() {
-    rememberScroll(); listBody = null; tabButtons = new Map();
+    rememberScroll(); rememberHistoryPosition(); listBody = null; tabButtons = new Map();
     void composer?.dispose?.(); composer = null; composerHost = null; historyHost = null; historyContent = null;
-    historyStatus = null; olderControl = null; pendingHistory = null; paintedHistory = [];
+    historyStatus = null; olderControl = null; pendingHistory = null; paintedHistory = []; historyThreadId = null;
     scrollControl?.dispose(); scrollControl = null;
     detailMark = null; detailTitle = null; detailSubtitle = null; summaryView?.destroy(); summaryView = null;
     root.replaceChildren();
@@ -339,6 +357,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     if (thread) paintThread(thread); else { selected = null; maximized = false; paintList(); }
   }
   return {
+    rememberHistoryPosition,
     updateSummary(model) { currentSummary = model.summary; summaryView?.update(model); if (historyContent) paintSourceMarkers(historyContent, currentSummary, ledgerRow); },
     jumpSource(source, control, valid) { const id = selected; return control.jump(() => ledgerRow(source), () => !!id && selected === id && valid()); },
     open(id) {
@@ -369,7 +388,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
       else if (!filingOnly) paint();
     },
     destroy() {
-      rememberScroll();
+      rememberScroll(); rememberHistoryPosition();
       summaryView?.destroy();
       scrollControl?.dispose();
       const cleanup = composer?.dispose?.(); doc.removeEventListener?.('selectionchange', selectionChanged);
