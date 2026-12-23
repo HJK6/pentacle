@@ -1657,7 +1657,7 @@ class ThreadLedger:
                         result = await self.write(mutate, settle_on_cancel=True)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
-            if action == "thread.reply" and args.get("next_final"):
+            if action == "thread.reply" and args.get("next_final") is True:
                 return result
             if action in {"thread.post", "thread.reply"}:
                 if result["stream_id"] == self.composite_stream:
