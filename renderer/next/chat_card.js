@@ -174,7 +174,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
       titleName.textContent = thread?.id && summaryModel.title ? summaryModel.title : getSessionName(s);
       title.setAttribute('aria-label', getSessionName(s));
       title.title = getSessionName(s);
-      model.textContent = thread?.id && summaryModel.lane ? [summaryModel.lane, summaryModel.threadState].filter(Boolean).join(' · ') : modelAndEffort(s);
+      model.textContent = thread?.id && summaryModel.lane ? summaryModel.lane : modelAndEffort(s);
       model.hidden = !model.textContent;
       if (!asking) {
         statusButton.hidden = !!thread?.id || !s.status_card;

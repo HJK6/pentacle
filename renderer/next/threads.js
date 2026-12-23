@@ -211,7 +211,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     detailTitle = frame.titleName;
     detailTitle.textContent = thread.title;
     detailSubtitle = frame.subtitle;
-    detailSubtitle.textContent = thread.subtitle || [thread.lane, thread.threadState].filter(Boolean).join(' · ');
+    detailSubtitle.textContent = thread.subtitle || thread.lane || '';
     detailSubtitle.hidden = !detailSubtitle.textContent;
     if (!icons) {
       frame.fullButton.textContent = '⛶';
@@ -276,7 +276,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
         if (summaryView) setLaneHue(summaryView.panel, current.canvasHue, true);
         if (detailTitle) detailTitle.textContent = current.title || '';
         if (detailSubtitle) {
-          detailSubtitle.textContent = current.subtitle || [current.lane, current.threadState].filter(Boolean).join(' · ');
+          detailSubtitle.textContent = current.subtitle || current.lane || '';
           detailSubtitle.hidden = !detailSubtitle.textContent;
         }
         if (filingOnly) return;
