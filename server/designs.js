@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const documents = require('../lib/design_documents.cjs');
 const { ID, HASH, designLinkPreview, resolveDesigns } = require('../lib/design_library.cjs');
 const { createLiveLibrary, compressAs, publicItem, publicManifest, MEDIA_TYPES } = require('../lib/design_live_library.cjs');
 
@@ -122,7 +123,7 @@ function createDesignRoutes({ libraryRoot, pollMs, sweepMs, watchFiles, workerFi
       const id = parts[0]; if (parts.length !== 1 || !ID.test(id)) throw new Error('invalid item');
       const item = [...manifest.views, ...manifest.flows].find(v => v.id === id);
       if (!item) throw new Error('unknown item');
-      const digests = new Map(manifest.files.map(f => [f.path, f.sha256]));
+      const digests = documents.digests(manifest);
       const value = { item: publicItem(item, manifest.views.includes(item) ? 'view' : 'flow', digests) };
       const prepared = item.prepared || manifest.views.find(v => v.entry === item.entry)?.prepared;
       if (prepared) value.document = readChecked(loaded, prepared);
@@ -146,8 +147,10 @@ function createDesignRoutes({ libraryRoot, pollMs, sweepMs, watchFiles, workerFi
   }
 
   function readChecked(record, rel) {
-    const fd = live.open(record, rel);
-    try { return fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
+    return documents.readDocument(record.manifest, rel, file => {
+      const fd = live.open(record, file);
+      try { return fs.readFileSync(fd); } finally { fs.closeSync(fd); }
+    }).toString('utf8');
   }
 
   return { handle, live, close: () => live.close() };

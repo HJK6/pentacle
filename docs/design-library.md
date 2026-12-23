@@ -274,12 +274,64 @@ projects/<project>/current.json
 projects/<project>/history/<pointer-preimage>.json
 ```
 
-`manifest.json` uses `design-library.v1`. `input_id` identifies normalized source
-inventory, view/flow definitions and preparation profile. `revision_id` hashes
+By default, `publish` writes plain `design-library.v1` pages. After the reader
+and recovery checks below, add `--storage shared-data.v1` to a publication
+to enable compaction. The writer finishes recording and making thumbnails
+before it factors repeated base64 data URL payloads of at least 4,096 encoded
+bytes. It matches the exact payload across all views in this revision, including
+repetitions on one page. Unique payloads, smaller values and data URLs with
+MIME parameters stay inline. Reserve staging space for the full prepared pages
+alongside the source and recordings.
+
+Revisions with shared data use `design-library.v2`. In either manifest,
+`input_id` identifies normalized source inventory, view and flow definitions
+and the preparation profile. `revision_id` hashes
 the final canonical source/prepared/generated inventory and metadata, excluding
 its own identity/import timestamps and generated self-references. Generated
 bindings identify their containing revision. Files and outputs are hash-checked
 before exposure; raw HTML/JS and arbitrary paths have no public file route.
+
+The writer includes `profile.storage` in the input identity before it looks
+for a verified match. Compact revisions require `shared-data.v1`. Switching
+from plain to compact therefore runs preparation again while allowing reuse
+of matching captures and thumbnails. If nothing repeats, the result is a
+v1 revision with the requested storage marker. A later compact run rechecks
+those pages for repeats before reusing it. Default publication only reuses
+verified v1 revisions without a storage marker.
+
+In a compact revision, a page can refer to repeated inline base64 payloads
+stored in `prepared/shared/<sha256>.b64`. The physical inventory covers
+the files on disk. The manifest's `documents` entry for each compact page
+contains its complete HTML digest and ordered pairs of byte offset in the
+stored page and payload digest. The verifier checks the complete expansion
+budget before restoring the first page. Each page is limited to 32 MiB and
+all prepared HTML to 512 MiB. The expanded source and the complete stored
+revision including its manifest each have an independent 512 MiB limit.
+
+The web worker and command-line verifier use the same checks. Both document
+routes restore the full bytes and check all components on every read. Capture
+keys and public hash URLs refer to complete HTML. Board history continues to
+use the content digest taken before adding navigation. Recording a retained
+revision verifies a private copy and restores its pages before running the
+recorder. The derivative stays plain. Allow temporary space for that expansion.
+A compact revision can fit the 512 MiB limit on a complete stored revision
+while its plain form does not. Recording it again is then refused when the
+derivative is finalized (`expanded drop limit exceeded`). In that case export
+its source, reduce it if needed, and publish it with `--storage shared-data.v1`.
+The publication checks the limit after compaction and can reuse matching
+captures.
+
+Before enabling any compact output, verify both formats on every reader,
+including the web server, preview and review-card tools and nightly maintenance.
+Check the nightly decision with `prune --all-projects` in preview mode. Verify
+the actual retained plain predecessor just before switching. Recheck it before
+using it for rollback. Stop if any required reader, recovery build or selection
+is unavailable. To roll back, suspend compact publications, verify the retained
+plain target with `verify --library … --project … --revision …` and run
+`rollback` with those same arguments. Omit the storage option when resuming
+plain publication. Keep dual-schema builds for automatic recovery and manual
+rollback while any compact revisions remain. Check both revision and hash
+links to a retained compact page after switching. Retention rules still apply.
 
 Keep one project writer. On each execution host, export the selected revision
 into an unsynced task workspace, edit that writable copy, refresh its file list
@@ -476,7 +528,7 @@ keys when focus is outside editable controls and the prototype has not handled
 the key. Other viewers keep their normal keyboard behavior.
 
 ```sh
-node --test test/design_library.test.js test/design_library_http.test.js
+node --test test/design_library.test.js test/design_document_compat.test.js test/design_library_http.test.js
 PENTACLE_TEST_REAL_CHROME=1 node --test --test-name-pattern 'real encoder' test/design_library.test.js
 node test/e2e/design_load_probe.cjs --url https://<web host> --out /private/load-evidence \
   --screen /next/design/<project>/<board>/<screen> --board /next/design/<project>/<board>
