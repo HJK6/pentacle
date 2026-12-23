@@ -1,6 +1,7 @@
 # Pentacle setup
 
-Follow [Quick start in README](README.md#quick-start) to install dependencies,
+Follow [Quick start in README](README.md#quick-start) to clone and select the
+latest stable release, install dependencies,
 start the daemon, build the web client with `npm run build:web` and serve it with `node server`. See
 [the web host reference](server/README.md).
 
