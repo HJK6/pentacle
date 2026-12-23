@@ -2,13 +2,17 @@
 // Injected read-side session: no web bridge, storage, identity, or send path.
 // Do not expose to a live viewer without an approved principal-bound bridge.
 const { readThreadList, readThreadContext, readTimelinePage } = require('./threads_read_model');
-function createFixtureReadAdapter({ request, onChange = () => {}, getInventory = () => ({}), factsCurrent = () => true }) {
+const { createFilingFreshness } = require('./thread_filing');
+function createFixtureReadAdapter({ request, onChange = () => {}, getInventory = () => ({}),
+  factsCurrent = () => true, filings = createFilingFreshness() }) {
   if (typeof request !== 'function') throw new TypeError('fixture request required');
   let listEpoch = 0, selectionEpoch = 0, refreshEpoch = 0;
   let list = [], selected = null, context = null, entries = [], nextKey = null;
   let listSource = null, contextSource = null, factsShow = null, factsEpoch = 0;
+  let listFilings = new Map(), filingShow = null;
   let initialPage = null;
   let loading = false, error = '', started = false, denied = false;
+  filings.observeInventory(getInventory());
   const id = item => JSON.stringify(item.identity);
   const compare = (a, b) => {
     if (a.happenedAt !== b.happenedAt) return a.happenedAt > b.happenedAt ? -1 : 1;
@@ -28,11 +32,15 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     entries = [...byId.values()].sort(compare);
   }
   function state() {
-    return { list: list.map(row => ({ ...row })), selected, context: !denied && context ? { ...context } : null,
+    const inventory = getInventory();
+    filings.observeInventory(inventory);
+    return { list: list.map(row => ({ ...row, hue: filings.hue(row.id, listFilings.get(row.id), inventory) })), selected,
+      context: !denied && context ? { ...context, hue: filings.hue(selected, filingShow, inventory) } : null,
       history: entries.slice().reverse().map(row => ({ ...row, identity: row.identity.slice() })),
       nextKey: nextKey && nextKey.slice(), loading, error: denied ? 'Thread unavailable' : error, started, denied };
   }
-  const notify = () => onChange(state());
+  const notify = (filingOnly = false) => onChange(state(), { filingOnly });
+  const unsubscribe = filings.subscribe(() => notify(true));
   function clearFacts() {
     factsShow = null;
     if (context) context = { ...context, detailFacts: null };
@@ -62,37 +70,71 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       const { lane, laneState, homeLaneId, hue } = readThreadContext(contextSource, selected, getInventory());
       context = { ...context, lane, laneState, homeLaneId, hue };
     }
-    if (listSource || context) notify();
+    if (listSource || context) notify(!!context && !invalidateFacts);
   }
   function clear() {
     clearFacts(); listSource = null; contextSource = null;
+    listFilings.clear(); filingShow = null;
     listEpoch++; selectionEpoch++; list = []; selected = null; context = null;
-    entries = []; nextKey = null; initialPage = null; loading = false; error = ''; started = false; denied = false; notify();
+    entries = []; nextKey = null; initialPage = null; loading = false; error = ''; started = false; denied = false;
+    filings.invalidateAll(); filings.publish(); notify();
   }
   function deselect() {
     clearFacts(); contextSource = null;
+    filingShow = null;
     selectionEpoch++; selected = null; context = null; entries = []; nextKey = null;
     initialPage = null; loading = false; error = ''; started = false; denied = false; notify();
   }
   function invalidateSelection(retainSelection = false) {
     // Invalidate in-flight show and timeline requests without choosing a
     // replacement. A later selection must start with a fresh show.
+    if (selected) filings.invalidate(selected);
+    filingShow = null;
     selectionEpoch++; clearFacts(); contextSource = null;
     if (!retainSelection) selected = null;
     context = null; entries = []; initialPage = null; nextKey = null;
     loading = false; started = false; denied = retainSelection; error = 'Thread unavailable';
+    filings.publish();
   }
-  async function show(threadId) {
-    const reply = await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true });
-    return { reply, detail: { ...readThreadContext(reply, threadId, getInventory()), state: reply.state ?? null,
-      canonicalThreadId: reply.canonical_thread_id ?? null, mergedInto: reply.merged_into ?? null } };
+  async function show(threadId, filingOnly = false) {
+    const ticket = filings.begin(), epoch = selectionEpoch;
+    const current = () => epoch === selectionEpoch && selected === threadId && !denied;
+    try {
+      const reply = await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true }, false, filingOnly);
+      const detail = { ...readThreadContext(reply, threadId, getInventory()), state: reply.state ?? null,
+        canonicalThreadId: reply.canonical_thread_id ?? null, mergedInto: reply.merged_into ?? null };
+      if (current()) {
+        const reading = filings.observe(threadId, detail.filing, ticket, filingShow);
+        if (reading !== filingShow) {
+          filingShow = reading;
+          contextSource = reply;
+          if (context) {
+            const { lane, laneState, homeLaneId, filing } = detail;
+            context = { ...context, lane, laneState, homeLaneId, filing };
+          }
+        }
+        filings.publish();
+      }
+      return { reply, detail };
+    } catch (error) {
+      if (current()) {
+        filingShow = filings.observe(threadId, null, ticket, filingShow);
+        filings.publish();
+      }
+      throw error;
+    }
   }
   async function loadList({ isCurrent, onAccepted, passive = false } = {}) {
-    const epoch = ++listEpoch;
+    const epoch = ++listEpoch, ticket = filings.begin();
     try {
       const reply = await request({ type: 'thread_ledger.thread.list', overview: true, view: 'open_attention' }, passive);
       if (epoch !== listEpoch || (isCurrent && !isCurrent())) return;
       const decoded = readThreadList(reply, getInventory());
+      const readings = new Map();
+      for (const row of decoded) readings.set(row.id, filings.observe(row.id, row.filing, ticket, listFilings.get(row.id)));
+      for (const id of listFilings.keys()) if (!readings.has(id)) filings.observe(id, null, ticket);
+      listFilings = readings;
+      filings.publish();
       onAccepted?.(reply);
       const previousRow = listSource?.threads.find(row => row.thread_id === selected);
       const currentRow = reply.threads.find(row => row.thread_id === selected);
@@ -108,6 +150,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       if (selected && !selectedRow && reply.view === 'open_attention') {
         // A filtered list is not an access decision. Require a current,
         // exact show and preserve the existing draft and timeline window.
+        filingShow = null; notify(true);
         const current = selectionEpoch;
         const factsTicket = clearFacts();
         let shown;
@@ -125,6 +168,8 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       notify();
     } catch (_) {
       if (epoch === listEpoch && (!isCurrent || isCurrent())) {
+        for (const id of listFilings.keys()) filings.observe(id, null, ticket);
+        listFilings.clear(); filings.publish();
         list = []; listSource = null;
         if (selected) invalidateSelection();
         error = 'List unavailable'; notify();
@@ -154,7 +199,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
   async function select(threadId) {
     if (typeof threadId !== 'string' || !threadId) throw new TypeError('threadId required');
     const epoch = ++selectionEpoch;
-    const factsTicket = clearFacts(); contextSource = null;
+    const factsTicket = clearFacts(); contextSource = null; filingShow = null;
     selected = threadId; context = null; entries = []; initialPage = null; nextKey = null;
     started = false; loading = false; denied = false; error = ''; notify();
     try {
@@ -176,7 +221,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       error = 'Thread unavailable'; notify();
     } }
   }
-  async function refreshLatest({ refreshShow = false } = {}) {
+  async function refreshLatest({ refreshShow = false, refreshFiling = false } = {}) {
     if (!selected || !context || denied) return;
     const threadId = selected, epoch = selectionEpoch, ticket = ++refreshEpoch;
     const current = () => epoch === selectionEpoch && selected === threadId && ticket === refreshEpoch;
@@ -188,8 +233,8 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       if (initialPage) await initialPage;
       if (!current()) return;
       let shown = null;
-      if (refreshShow) {
-        try { shown = await show(threadId); } catch (_) { return false; }
+      if (refreshShow || refreshFiling) {
+        try { shown = await show(threadId, !refreshShow); } catch (_) { if (refreshShow) return false; }
         if (!current()) return false;
       }
       // Publish only a complete bridge between the latest and loaded windows.
@@ -210,7 +255,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       merge(fresh, started);
       // A successful empty initial load has no older cursor to preserve.
       if (!started || !known.size) { nextKey = firstPage.nextKey; started = true; }
-      if (shown) acceptFacts(shown.reply, factsTicket);
+      if (shown && refreshShow) acceptFacts(shown.reply, factsTicket);
       error = ''; notify();
     } catch (_) {
       // Once a scoped page has been shown, a background failure leaves that
@@ -223,7 +268,15 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     invalidateSelection(true);
     notify();
   }
+  function invalidateFiling(threadId) {
+    filings.invalidate(threadId);
+    if (selected === threadId) filingShow = null;
+    filings.publish();
+  }
   return { loadList, select, deselect, denySelection, loadOlder: () => loadPage(selectionEpoch), refreshLatest,
-    refreshInventory, invalidateDetailFacts, clear, snapshot: state };
+    readShow: async threadId => (await show(threadId)).reply,
+    refreshFiling: () => selected && context && !denied ? show(selected, true) : Promise.resolve(),
+    refreshInventory, invalidateDetailFacts, invalidateFiling, clear, snapshot: state,
+    destroy() { unsubscribe(); listEpoch++; selectionEpoch++; } };
 }
 module.exports = { createFixtureReadAdapter };

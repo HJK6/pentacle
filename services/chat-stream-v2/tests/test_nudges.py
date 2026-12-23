@@ -215,6 +215,7 @@ def test_claude_nudges_wait_until_second_user_event() -> None:
 
             await h.open("second", user_event_count=2)
             await h.qualify("second")
+            await h.qualify("second")
             second = await h.job.run_pass()
             return first.sent, second.sent, list(h.tmux.pasted)
         finally:
@@ -320,6 +321,7 @@ def test_engaged_by_activity_status_nudges_once_per_cooldown() -> None:
         try:
             h = Harness(store)
             await h.open("active", title="active", status_card=_card(time.time() - 3600))
+            await h.qualify("active")
             await h.qualify("active")
             first = await h.job.run_pass()
             second = await h.job.run_pass()
@@ -448,6 +450,7 @@ def test_timestamp_cases_fail_closed_except_offset() -> None:
             h = Harness(store)
             await h.open("s1", title="named", status_card=card or _card(time.time() - 3600))
             await h.qualify("s1")
+            await h.qualify("s1")
             h.set_activity("s1", activity)
             return (await h.job.run_pass()).sent
         finally:
@@ -473,6 +476,7 @@ def test_combined_nudge_atomicity_partial_cooldown_and_cap() -> None:
             h = Harness(store)
             await h.open("both")
             await h.qualify("both")
+            await h.qualify("both")
             result = await h.job.run_pass()
             states = await store.nudge_states()
             return result.sent, list(h.tmux.pasted), states
@@ -490,6 +494,7 @@ def test_combined_nudge_atomicity_partial_cooldown_and_cap() -> None:
             h = Harness(store)
             await h.open("partial")
             await h.qualify("partial")
+            await h.qualify("partial")
             await store.record_nudge("hosta:partial", "title", time.time(), "")
             await h.job.run_pass()
             return list(h.tmux.pasted)
@@ -504,6 +509,7 @@ def test_combined_nudge_atomicity_partial_cooldown_and_cap() -> None:
             h = Harness(store, NudgeConfig(max_per_pass=1))
             await h.open("a")
             await h.open("b", status_card=_card(time.time() - 60))
+            await h.qualify("a")
             await h.qualify("a")
             await h.qualify("b")
             result = await h.job.run_pass()
@@ -538,6 +544,7 @@ def test_combined_send_failure_stamps_both_kinds() -> None:
             h = Harness(store)
             await h.open("fail")
             await h.qualify("fail")
+            await h.qualify("fail")
 
             async def _fail(_msg: dict) -> None:
                 raise RuntimeError("forced tell failure")
@@ -558,6 +565,7 @@ def test_generation_reuse_clears_state_and_successor_needs_activity() -> None:
         try:
             h = Harness(store)
             await h.open("reuse", session_generation="old")
+            await h.qualify("reuse")
             await h.qualify("reuse")
             assert (await h.job.run_pass()).sent == 1
             assert set(await store.nudge_states()) == {
@@ -649,6 +657,7 @@ def test_run_pass_population_exact_tell_set() -> None:
             await h.open("peer", host="peer", title="peer", status_card=_card(time.time() - 3600))
             await h.qualify("parked")
             await h.qualify("engaged")
+            await h.qualify("engaged")
             await h.qualify("lead")
             await h.observe()
             h.set_activity("parked", time.time() - 3600)
@@ -663,3 +672,108 @@ def test_run_pass_population_exact_tell_set() -> None:
         ("engaged", NUDGE_CARD_TEXT),
         ("parked", NUDGE_TITLE_TEXT),
     ]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+@pytest.mark.parametrize("boundary", ["card", "reminder"])
+def test_quiet_chat_needs_two_operator_turns_after_latest_card_boundary(provider, boundary):
+    async def _go():
+        store = _new_store()
+        try:
+            now = time.time()
+            week = 7 * 86400
+            h = Harness(store)
+            name = "quiet-chat"
+            sid = f"{HOST}:{name}"
+            await h.open(name, provider=provider, title="Quiet chat", user_event_count=0,
+                         created_at=_iso(now - week - 2 * 86400),
+                         status_card=_card(now - week if boundary == "card" else now - week - 2 * 86400))
+            for index in range(2):
+                old_turn = (int(now - week) + 0.1 * (index + 1) if boundary == "card"
+                            else now - week - 86400 + index)
+                await store.append_session_event(sid, {
+                    "stream_id": sid, "provider": provider, "kind": "USER", "text": f"old question {index}",
+                    "timestamp": datetime.fromtimestamp(old_turn, timezone.utc).isoformat(),
+                    "raw": {"jsonl_record_uuid": f"old-question-{index}"},
+                }, identity=f"old-question-{index}", limit=500)
+            last_reminder = now - week if boundary == "reminder" else now - week - 2 * 86400
+            await store.record_nudge(sid, "status_card", last_reminder, _iso(now - week - 2 * 86400))
+            await h.qualify(name)
+            first = await h.job.run_pass()
+            assert first.sent == 0 and h.tmux.pasted == []
+            await h.qualify(name)
+            second = await h.job.run_pass()
+            assert second.sent == 1 and h.tmux.pasted == [NUDGE_CARD_TEXT]
+        finally:
+            store.stop()
+    _run(_go())
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_quiet_chat_needs_two_turns_in_current_engagement_window(provider):
+    async def _go():
+        store = _new_store()
+        try:
+            old_card = time.time() - 7 * 86400 - 60
+            h = Harness(store)
+            name = "quiet-week"
+            sid = f"{HOST}:{name}"
+            await h.open(name, provider=provider, title="Quiet chat", user_event_count=0,
+                         created_at=_iso(old_card - 60), status_card=_card(old_card))
+            # Both turns followed the old card while it was fresh, before a quiet week.
+            for index in range(2):
+                stamp = old_card + 10 + index
+                await store.append_session_event(sid, {
+                    "stream_id": sid, "provider": provider, "kind": "USER",
+                    "text": f"old question {index}",
+                    "timestamp": datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+                    "raw": {"jsonl_record_uuid": f"pre-quiet-{index}"},
+                }, identity=f"pre-quiet-{index}", limit=500)
+            await h.observe()
+            assert (await h.job.run_pass()).sent == 0 and h.tmux.pasted == []
+            await h.qualify(name)
+            assert (await h.job.run_pass()).sent == 0 and h.tmux.pasted == []
+            await h.qualify(name)
+            assert (await h.job.run_pass()).sent == 1
+            assert h.tmux.pasted == [NUDGE_CARD_TEXT]
+        finally:
+            store.stop()
+    _run(_go())
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_fresh_chat_still_needs_two_operator_turns(provider):
+    async def _go():
+        store = _new_store()
+        try:
+            h = Harness(store)
+            await h.open("fresh", title="Fresh chat", provider=provider, user_event_count=0)
+            await h.qualify("fresh")
+            assert (await h.job.run_pass()).sent == 0
+            await h.qualify("fresh")
+            assert (await h.job.run_pass()).sent == 1
+            assert h.tmux.pasted == [NUDGE_CARD_TEXT]
+        finally:
+            store.stop()
+    _run(_go())
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_card_update_restarts_only_the_status_grace(provider):
+    async def _go():
+        store = _new_store()
+        try:
+            h = Harness(store, NudgeConfig(status_stale_s=0))
+            await h.open("updated-card", provider=provider, user_event_count=0)
+            await h.qualify("updated-card")
+            await h.qualify("updated-card")
+            await h.sessions.set_status_card(HOST, "updated-card", {"goal": "New status"})
+            await h.qualify("updated-card")
+            assert (await h.job.run_pass()).sent == 1
+            assert h.tmux.pasted == [NUDGE_TITLE_TEXT]
+            await h.qualify("updated-card")
+            assert (await h.job.run_pass()).sent == 1
+            assert h.tmux.pasted == [NUDGE_TITLE_TEXT, NUDGE_CARD_TEXT]
+        finally:
+            store.stop()
+    _run(_go())

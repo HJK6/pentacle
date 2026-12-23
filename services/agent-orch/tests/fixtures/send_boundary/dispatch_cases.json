@@ -267,6 +267,21 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread file",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "file",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--expected-filing",
+      "0",
+      "--clear"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread read",
     "argv": [
       "thread-ledger",

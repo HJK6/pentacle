@@ -103,7 +103,7 @@ function renderThreadHistory(host, entries, transcriptView, { chat = false } = {
   if (typeof transcriptView?.renderTranscriptTimelineHtml !== 'function') throw new Error('Thread history unavailable');
   const identity = chat ? threadChatEntryKey : entry => JSON.stringify(entry.identity);
   const transcriptItems = entries.map(entry => ({ id: identity(entry), timestamp: entry.happenedAt, timestampLabel: '',
-    attachments: entry.attachments, voice: entry.voice,
+    attachments: entry.attachments, voice: entry.voice, dashboardLink: entry.dashboardLink,
     sendState: entry.sendState, receiptCaption: entry.receiptCaption, optimisticId: entry.optimisticId,
     label: '', text: entry.text, kind: entry.kind === 'input' ? 'USER' : entry.kind === 'event' ? 'SYSTEM' : 'ASSIST_TEXT',
     tone: entry.kind === 'input' ? 'user' : entry.kind === 'event' ? 'system' : 'assistant', isUser: entry.kind === 'input',
@@ -112,7 +112,7 @@ function renderThreadHistory(host, entries, transcriptView, { chat = false } = {
   const template = chat ? host.ownerDocument.createElement('template') : null;
   const target = template?.content ?? host;
   (template ?? host).innerHTML = transcriptView.renderTranscriptTimelineHtml({ transcriptItems }, undefined,
-    { pictureCards: true, allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: true });
+    { showDashboardLinks: true, pictureCards: true, allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: true });
   decorateSendLines(target);
   const metadata = new Map(entries.map(entry => [identity(entry), entry]));
   for (const row of target.querySelectorAll('[data-transcript-key]')) {

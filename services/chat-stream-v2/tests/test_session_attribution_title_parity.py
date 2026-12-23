@@ -281,6 +281,7 @@ def test_reminder_responses_cannot_rearm_status(monkeypatch):
         store=Store(":memory:");store.start()
         try:
             h=Harness(store);await h.open("feedback",title="Owned goal");await h.qualify("feedback")
+            await h.qualify("feedback")
             assert (await h.job.run_pass()).sent==1
             later=time.time()+3601
             monkeypatch.setattr(ledger.time,"time",lambda:later)

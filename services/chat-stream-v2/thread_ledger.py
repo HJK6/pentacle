@@ -389,6 +389,23 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                 checked.add(stream)
         if full:
             _read_full_text(conn, row, identity, public_operator)
+            if row["subject_kind"] == "publication" and row.get("full_text") and not row["source_missing"]:
+                # The authorized timeline membership above also owns the saved
+                # publication's Design metadata and preview attachment.
+                publication = conn.execute(f"""SELECT json_extract(p.canonical_payload_json,'$.dashboard_link') AS link,
+                    u.blob_sha,u.size_bytes FROM {tags.PUBLICATION_TABLE} p
+                    LEFT JOIN v2_attachment_refs r ON r.owner_kind='publication'
+                        AND r.owner_id=p.publication_key AND r.stream_id=p.stream_id
+                    LEFT JOIN v2_attachment_uploads u ON u.upload_id=r.upload_id AND u.blob_sha=r.blob_sha
+                        AND u.state='ready' AND u.media_type='image/png'
+                    WHERE p.stream_id=? AND p.publication_key=? AND p.merged_into_event_id IS NULL
+                      AND json_extract(p.canonical_payload_json,'$.dashboard_link.dashboard')='design'""",
+                    (row["subject_stream"], row["subject_id"])).fetchone()
+                if publication:
+                    row["dashboard_link"] = json.loads(publication["link"])
+                    if publication["blob_sha"]:
+                        row["attachments"] = [{"key": publication["blob_sha"], "mime": "image/png",
+                                               "bytes": publication["size_bytes"]}]
             if (row["subject_kind"] == "operator_message" and row["subject_stream"] in checked
                     and row.get("full_text") and not row.get("source_missing")):
                 saved = thread_record.lookup(conn, row["request_id"])
@@ -1085,6 +1102,8 @@ class ThreadLedger:
         import thread_promises
         promise_intent = (action in {thread_answer.ANSWER, "thread.reply", "thread.post"}
                           and thread_promises.enabled() and thread_promises.requested(args))
+        design = (await thread_lead_publish.prepare_design(self, args, auth)
+                  if action == "thread.post" and "dashboard_link" in args else None)
 
         def operation(conn, external=None):
             if action in thread_home.READS:
@@ -1143,7 +1162,10 @@ class ThreadLedger:
                     raise ValueError("thread_promise_direct_required")
                 return thread_lead_reply.reply(conn, self, args, auth)
             if action == "thread.post":
-                return thread_lead_publish.post(conn, self.composite_stream, args, auth, ledger=self)
+                return thread_lead_publish.post(conn, self.composite_stream, args, auth, ledger=self, design=design)
+            if action == "thread.file" and "filing_mode" in args:
+                role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
+                return organization.file_home_lane(conn, self, args, actor, generation, role=role)
             role, actor, generation = self._authorize(conn, action, auth)
             if action.startswith("thread."):
                 thread_home.require_ordinary(conn, identity, args.get("survivor_id"))
@@ -1494,7 +1516,13 @@ class ThreadLedger:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 return result
             try:
-                if splitting:
+                if design is not None:
+                    from thread_promise_notices import writer
+                    async with writer(self.store):
+                        result = await self.store.commit_attachment_publication(
+                            args["attachment_ids"], self.composite_stream, design[1],
+                            thread_lead_publish.writer(auth), mutate)
+                elif splitting:
                     async with lock, AsyncExitStack() as stack:
                         try:
                             async with asyncio.timeout(0):
@@ -1521,6 +1549,11 @@ class ThreadLedger:
             if action in {"thread.post", "thread.reply"}:
                 if result["stream_id"] == self.composite_stream:
                     await thread_lead_publish.fanout(self.composite, result)
+                elif (design is not None and not result["duplicate"]
+                      and not result["stream_id"].startswith("thread:")):
+                    # The registered Chat uses ordinary live and replay events.
+                    event, = await self.store.project_session_events([result["event"]])
+                    await self.server.broadcast({"type": "chat.event", "event": event})
                 return thread_lead_publish.receipt(result)
             if action == "setting.set" and result["name"] in {tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY}:
                 if self.composite is not None and self.composite.sessions is not None:

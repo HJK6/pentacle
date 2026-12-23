@@ -303,6 +303,26 @@ authorized lane inventory. Counts and attention totals cover received rows
 only, and a lane refresh reprojects the accepted list without a list fetch.
 Recent retains its own waiting-first order.
 
+The Web conversation canvas uses the canonical `pentacle-chat-core/lane_hues.json`
+palette bundled with the renderer. A current contextual show with an assigned
+home lane and a known color key can tint the selected thread's transcript by 8%
+in sRGB over the theme surface. The same treatment applies to the registered
+Chat face and the ledger history face. A current authorized inventory must
+resolve the exact lane ID. List rows keep their ordinary background and use
+the authorized overview for lane accents.
+
+For a connection scope, overview and contextual reads share a per-thread filing
+sequence watermark. Sequences must be nonnegative safe integers, and zero is
+reserved for an unfiled thread. A newer overview immediately clears a stale
+detail tint until a current contextual show catches up. Equal-sequence hue
+resolution follows request order, and conflicting lane IDs require another
+read. Missing inventory, invalid filings, and scope or binding invalidation
+clear the tint. The selected conversation rechecks filing on the existing
+detail refresh and browser focus paths while retaining draft and history state.
+Its passive `thread-ledger:show` Web bridge mode uses the same daemon read and
+can retire a withdrawn append grant. It cannot establish or replace a grant,
+so a display refresh cannot supersede an outstanding Send preflight.
+
 The core's `threadListStatusFacts` uses the overview's exact thread ID,
 state, visible time and tri-state `waiting`. `threadDetailStatusFacts` uses
 the accepted contextual show's revision and unique open question IDs in
@@ -489,12 +509,28 @@ and the current revision. Use `file` with `thread_id`, `expected_filing`
 `linked_lanes` and `goal`. The home lane supplies the color. A null home
 clears filing. An operator override prevents later automatic changes.
 
-With `thread.evolution.writes` off and `thread.append.v2.enabled` on, only
-the current desk may file an open ordinary thread. Supply a home lane and
-`expected_filing: 0` for the initial placement or its exact retry. A retry
-after any later filing is stale, even if the lane matches. This path excludes
-private threads and the protected assistant home. Adding links or a goal,
-moving the thread and clearing the lane require evolution writes.
+With `thread.evolution.writes` off and `thread.append.v2.enabled` on,
+the current desk or the exact current active lead may assign, move or clear
+the home lane of an open ordinary thread. Read the current filing first:
+
+```sh
+agent-orch thread-ledger thread show THREAD_ID --include-context --json
+agent-orch thread-ledger thread file THREAD_ID --expected-filing 0 --home-lane LANE_ID
+agent-orch thread-ledger thread file THREAD_ID --expected-filing FILING_SEQUENCE --clear --json
+```
+
+Use the `filing.sequence` returned by the current contextual show. The file
+command sends `filing_mode: "home_lane_v1"` with precisely `thread_id`,
+`expected_filing` and `home_lane` (explicit null for clear). Each changed
+placement records a new filing sequence. A matching sequence and value add
+no event. A stale sequence conflicts even for the same value. After a lost
+reply or conflict, read again before deciding whether a change is needed.
+The narrow mode excludes protected Home, private/direct or ambiguous
+sources, merged and non-open threads, operator overrides, linked lane or
+goal filings, and unauthenticated or former leads. It accepts a proved
+ordinary Plus Chat without extending that Chat's send or append authority.
+Existing unmarked requests retain their initial-desk-placement and legacy
+evolution rules, including exact initial-placement retry and registration.
 
 To open an existing visible Chat from an ordinary thread on request, the
 current desk opens the thread and assigns the existing seat with
@@ -914,6 +950,10 @@ means assistant or fleet operations, `idea` means a new idea without a lane,
 and `issue` means an operator-reported problem with a product or delivered
 work. These three tags take no ID and can join other tags. Follow-up messages
 use the places they continue.
+
+The current lead and desk can use [send-design-link --thread](../services/agent-orch/README.md#send-a-design-link)
+to post a verified Design preview directly in an open thread. The daemon files
+the publication to that exact thread.
 
 When enabled, `general_question` stands alone for a knowledge question
 unrelated to existing work. It takes no ID. A question about work keeps

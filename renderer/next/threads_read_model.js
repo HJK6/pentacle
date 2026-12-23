@@ -8,6 +8,8 @@ const {
 } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { groupThreadsByLane } = require('../../pentacle-chat-core/src/services/threadLaneGroups.ts');
 const { threadListStatusFacts, threadDetailStatusFacts } = require('../../pentacle-chat-core/src/services/threadStatusFacts.ts');
+const { readFiling, filingHue } = require('./thread_filing');
+const { parseDashboardLinkEvent } = require('../../pentacle-chat-core/src/services/dashboardLinks.ts');
 
 function lanePresentation(filing, group) {
   if (!filing) return { lane: 'Lane unavailable', laneState: 'unknown', homeLaneId: null };
@@ -24,18 +26,26 @@ function currentInventory(inventory, inventoryCurrent) {
 }
 
 function readThreadList(reply, { inventory, inventoryCurrent = false } = {}) {
-  const list = decodeThreadList(reply);
+  // An invalid optional filing can be discarded for display. The shared
+  // decoder still validates the complete row apart from that optional field.
+  const list = decodeThreadList(reply) || (Array.isArray(reply?.threads) && decodeThreadList({ ...reply,
+    threads: reply.threads.map(row => decodeThreadList({ ...reply, threads: [row] }) ? row : { ...row, filing: undefined }),
+  }));
   if (!list) throw new TypeError('Invalid thread list response');
   const groups = groupThreadsByLane(list.threads, currentInventory(inventory, inventoryCurrent));
   const byRow = new Map(groups.flatMap(group => group.rows.map(row => [row, group])));
+  const counts = new Map();
+  for (const row of list.threads) counts.set(row.thread_id, (counts.get(row.thread_id) || 0) + 1);
   return list.threads.map(row => {
     const facts = threadListStatusFacts(row);
     const group = byRow.get(row);
+    const filing = counts.get(row.thread_id) === 1 ? readFiling(row) : null;
     const updatedAt = facts.lastVisibleAt === null ? NaN : Date.parse(facts.lastVisibleAt);
     return {
       id: row.thread_id, title: row.title, threadState: row.state,
       canonicalThreadId: row.canonical_thread_id, mergedInto: row.merged_into,
-      laneGroupKey: group.key, ...lanePresentation(row.filing, group), hue: row.filing?.color_key || 'neutral',
+      laneGroupKey: group.key, ...lanePresentation(row.filing, group),
+      filing, hue: filingHue(filing, { inventory, inventoryCurrent }),
       lastVisibleAt: facts.lastVisibleAt, waiting: facts.waiting,
       state: facts.waiting === true ? 'ask' : '', listFacts: facts,
       updatedAt: Number.isFinite(updatedAt) ? updatedAt : null,
@@ -56,12 +66,16 @@ function presentTimelinePage(page, threadMedia = false) {
   return {
     entries: page.entries.map(row => {
       const body = threadEntryBody(row), presentation = threadEntryPresentation(row);
+      const dashboardLink = presentation === 'reply' && body.full && !body.sourceMissing
+        ? parseDashboardLinkEvent({ raw: { dashboard_link: row.dashboard_link } }) : null;
       return {
         identity: [row.subject_kind, row.subject_stream, row.subject_id],
         kind: presentation === 'activity' ? 'event' : presentation,
         ...(threadMedia && presentation === 'input' && body.full && !body.sourceMissing && {
           ...(row.attachments && { attachments: row.attachments }), ...(row.voice && { voice: row.voice }),
         }),
+        ...(dashboardLink && { dashboardLink, attachments: Array.isArray(row.attachments)
+          ? row.attachments.filter(item => item?.mime === 'image/png' && /^[0-9a-f]{64}$/.test(item.key)) : undefined }),
         text: body.text, fullText: body.full, preview: presentation !== 'activity' && !body.full,
         sourceMissing: body.sourceMissing, happenedAt: row.happened_at, detail: row.detail,
         author: row.author, pointer: row.pointer, requestId: row.request_id,
@@ -74,15 +88,18 @@ function presentTimelinePage(page, threadMedia = false) {
 
 function readThreadContext(reply, threadId, { fresh = false, inventory, inventoryCurrent = false,
   factsFresh = false, currentListRow } = {}) {
-  const show = decodeThreadShow(reply, threadId);
+  const decoded = decodeThreadShow(reply, threadId);
+  const show = decoded || decodeThreadShow({ ...reply, filing: undefined }, threadId);
   if (!show) throw new TypeError('Invalid thread show response');
-  const allowed = hasThreadAppendTarget(show, threadId, fresh);
+  const allowed = hasThreadAppendTarget(decoded, threadId, fresh);
   const [group] = groupThreadsByLane([show], currentInventory(inventory, inventoryCurrent));
+  const filing = readFiling(show);
+  const listRow = currentListRow && decodeThreadList({ type: 'thread_ledger.thread.list.ok', threads: [currentListRow] });
   return {
     threadId: show.thread_id, title: show.title, threadState: show.state,
     canonicalThreadId: show.canonical_thread_id, mergedInto: show.merged_into,
-    ...lanePresentation(show.filing, group), hue: show.filing?.color_key || 'neutral',
-    detailFacts: threadDetailStatusFacts(currentListRow, show, factsFresh),
+    ...lanePresentation(show.filing, group), filing, hue: filingHue(filing, { inventory, inventoryCurrent }),
+    detailFacts: threadDetailStatusFacts(listRow?.threads[0], decoded, factsFresh),
     appendProtocol: show.append_protocol,
     appendTarget: allowed && show.append_target
       ? { stream_id: show.append_target.stream_id, generation: show.append_target.generation } : null,

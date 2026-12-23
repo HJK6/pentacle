@@ -2207,6 +2207,205 @@ test('manual lead change refresh waits for an earlier restore check and retires 
   assert.equal(s.appends.length, 0);
 });
 
+// These controls exercise the actual shell-owned Chat and ledger faces. The
+// daemon replies, socket identity, lane inventory and draft storage are synthetic.
+function filingShell(t, native, link = false) {
+  const row = threadWire.list.threads[0], id = row.thread_id;
+  const filed = (sequence, home_lane = 'lane-one', color_key = 'cyan') => ({ sequence, home_lane, color_key });
+  const inventory = (...lanes) => ({ lanes: lanes.map(lane => ({ title: 'Twin', state: 'active',
+    ...(typeof lane === 'string' ? { lane_id: lane } : lane) })) });
+  let listFiling = filed(5), showFiling = filed(5), poll, disconnect, delayed = false, epoch = 1, open = true;
+  let namespace = 'a'.repeat(64), nativeChat = binding;
+  const pending = [], appends = [], timelineRows = threadWire.timeline.entries.slice();
+  const context = () => ({ ...threadWire.show, filing: showFiling,
+    ...(native ? { ...(nativeChat ? { chat: nativeChat } : {}), lead: nativeChat, lead_qualifies: !!nativeChat,
+      append_protocol: 'composite_v2', append_target: null } : {}) });
+  const s = openShell(t, 1440, null, false, window => {
+    useRealChatView(window);
+    if (native) {
+      const nativeRows = [{ id: 'opening', kind: 'ASSIST_TEXT', tone: 'assistant', displayRule: 'bubble:assistant', text: 'Synthetic native opening' }];
+      const select = window.PentacleChatStore.selectSessionDetail, send = window.PentacleChatStore.sendTurn;
+      window.PentacleChatStore.selectSessionDetail = stream => stream === binding.stream_id
+        ? { streamId: stream, transcriptItems: nativeRows } : select(stream);
+      window.PentacleChatStore.sendTurn = (stream, text, ...args) => {
+        nativeRows.push({ id: 'message-' + nativeRows.length, kind: 'USER', isUser: true, tone: 'user', displayRule: 'bubble:user', text });
+        return send(stream, text, ...args);
+      };
+    }
+    const timeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms, ...args) => ms === 5000 ? (poll = fn, 123456) : timeout(fn, ms, ...args);
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    const sessions = window.PentacleChatStore.getState().sessions;
+    sessions[1].session_generation = binding.generation;
+    if (link) {
+      sessions[0].capabilities = { protected_home_v1: true };
+      window.history.replaceState(null, '', '/next/?thread=' + id);
+    }
+    Object.assign(window.cc, {
+      getChatStreamState: async () => ({ connected: true, state_version: 1, sessions,
+        work_lanes: inventory('lane-one', 'lane-two') }),
+      webConnectionState: () => ({ open, epoch }), onDisconnect(fn) { disconnect = fn; },
+      async threadScopeGet() { return open ? { namespace, connectionGeneration: String(epoch) } : null; },
+      async threadHomeResolve() { throw new Error('thread_not_found'); },
+      async threadList(_scope, view) {
+        return { ...threadWire.list, view, threads: [{ ...row, filing: listFiling },
+          { ...row, thread_id: 'other-thread', canonical_thread_id: 'other-thread', title: 'Other', filing: filed(1, 'lane-two', 'rose') }] };
+      },
+      async threadShow(_scope, threadId) {
+        if (threadId !== id) return { ...threadWire.show, thread_id: threadId, canonical_thread_id: threadId,
+          title: 'Other', filing: filed(1, 'lane-two', 'rose') };
+        const reply = context();
+        return delayed ? new Promise(resolve => pending.push(() => resolve(reply))) : reply;
+      },
+      async threadTimeline() { return { ...threadWire.timeline, entries: timelineRows }; },
+      async threadAppend(_scope, frame) {
+        appends.push(frame);
+        timelineRows.unshift({ ...threadWire.timeline.entries.find(row => row.subject_kind === 'operator_message'),
+          subject_id: 'input-' + frame.request_id, request_id: frame.request_id, happened_at: '2026-12-21T00:00:00Z',
+          text: frame.input, opening_words: frame.input, full_text: true, source_missing: false });
+        return { ...threadWire.append, request_id: frame.request_id };
+      },
+      async threadStatus(_scope, _id, original, request) { return { type: 'thread_ledger.thread.append.status.ok',
+        thread_id: id, original_request_id: original, request_id: request, state: 'admitted', dispatch_id: threadWire.append.dispatch_id }; },
+    });
+  });
+  const canvas = () => s.$('.chat-card:not([hidden]) .thread');
+  const hue = () => canvas()?.getAttribute('data-thread-lane-hue') || null;
+  const overview = async () => {
+    s.$('[aria-label=Threads]').click();
+    return eventually(() => s.$('.popover:not([hidden]) .threads-row'));
+  };
+  return { ...s, id, filed, pending, appends, canvas, hue, overview,
+    async select() { if (!link) (await overview()).click();
+      await eventually(() => poll && canvas() && s.$('.chat-card:not([hidden]) [data-next-message]')); },
+    setList(value) { listFiling = value; }, setShow(value) { showFiling = value; },
+    setNativeChat(value) { nativeChat = value; },
+    delay(value) { delayed = value; }, async refresh() { await poll(); await flush(); },
+    setInventory(...ids) { s.frame({ type: 'work_lanes.inventory', ...inventory(...ids) }); },
+    disconnect() { open = false; disconnect({ epoch }); epoch++; },
+    otherAccount() { namespace = 'b'.repeat(64); open = true; },
+  };
+}
+
+for (const native of [false, true]) {
+  const route = native ? 'registered Chat' : 'ledger detail';
+  for (const clear of [true, false]) {
+    test(`${route} immediately neutralizes a newer overview ${clear ? 'clear' : 'move'} before a delayed show`, async t => {
+      const s = filingShell(t, native);
+      await s.select(); await eventually(() => s.hue() === 'cyan');
+      const canvas = s.canvas(), input = draft(s, '.chat-card:not([hidden])', 'Keep this synthetic draft');
+      input.focus(); reader(s, canvas)(90);
+      const old = s.refresh; s.delay(true); const pending = old();
+      await eventually(() => s.pending.length);
+      s.setList(clear ? s.filed(6, null, 'gray') : s.filed(6, 'lane-two', 'chartreuse'));
+      const listRow = await s.overview();
+      assert.equal(listRow.hasAttribute('data-thread-lane-hue'), false);
+      assert.equal(s.hue(), null, 'overview must neutralize the still-mounted detail');
+      s.pending.shift()(); await pending;
+      assert.equal(s.hue(), null, 'late N show cannot reintroduce a stale hue');
+      s.$('[aria-label=Threads]').click();
+      s.delay(false);
+      s.setShow(clear ? s.filed(6, null, 'gray') : s.filed(6, 'lane-two', 'chartreuse'));
+      await s.refresh();
+      assert.equal(s.hue(), clear ? null : 'chartreuse');
+      assert.equal(s.canvas(), canvas);
+      assert.equal(s.$('.chat-card:not([hidden]) [data-next-message]'), input);
+      assert.equal(input.value, 'Keep this synthetic draft');
+      assert.equal(canvas.scrollTop, 90);
+      // The reverse completion order keeps the newer authorized show.
+      s.setShow(s.filed(7, 'lane-one', 'mint')); await s.refresh();
+      assert.equal(s.hue(), 'mint');
+      await s.overview(); assert.equal(s.hue(), 'mint');
+    });
+  }
+
+  test(`${route} discards late filing from another selected thread`, async t => {
+    const s = filingShell(t, native);
+    await s.select(); await eventually(() => s.hue() === 'cyan');
+    s.setShow(s.filed(6, 'lane-one', 'mint')); s.delay(true);
+    const pending = s.refresh(); await eventually(() => s.pending.length);
+    await s.overview();
+    s.$('.popover [data-thread-id=other-thread]').click();
+    await eventually(() => s.hue() === 'rose');
+    s.pending.shift()(); await pending;
+    assert.equal(s.hue(), 'rose');
+    assert.match(s.$('.chat-card:not([hidden]) .next-chat-title').textContent, /Other/);
+  });
+
+  test(`${route} direct link uses all canonical hues, retains draft/focus, and clears on invalidation`, async t => {
+    const s = filingShell(t, native, true);
+    await s.select(); await eventually(() => s.hue() === 'cyan');
+    const canvas = s.canvas(), input = draft(s, '.chat-card:not([hidden])', 'One synthetic send');
+    input.focus(); reader(s, canvas)(90);
+    const { palette } = require('../pentacle-chat-core/lane_hues.json');
+    for (const { key, hex } of palette) {
+      s.setShow(s.filed(5, 'lane-one', key)); await s.refresh();
+      assert.equal(s.hue(), key);
+      assert.equal(canvas.style.getPropertyValue('--thread-lane-color'), hex);
+      assert.equal(s.canvas(), canvas);
+      assert.equal(s.$('.chat-card:not([hidden]) [data-next-message]'), input);
+      assert.equal(input.value, 'One synthetic send');
+      assert.equal(s.window.document.activeElement, input);
+      assert.equal(canvas.scrollTop, 90);
+    }
+    const lane = hue => ({ lane_id: 'lane-one', hue });
+    s.setInventory(lane('chartreuse'), 'lane-two'); assert.equal(s.hue(), 'chartreuse');
+    s.delay(true); const oldHue = s.refresh(); await eventually(() => s.pending.length);
+    s.setInventory(lane('cyan'), 'lane-two'); assert.equal(s.hue(), null, 'new inventory hue neutralizes stale show');
+    s.pending.shift()(); await oldHue; assert.equal(s.hue(), null);
+    s.delay(false); s.setShow(s.filed(5)); await s.refresh(); assert.equal(s.hue(), 'cyan');
+    s.setShow(s.filed(5, 'lane-one', 'rose')); await s.refresh();
+    assert.equal(s.hue(), 'rose', 'new contextual resolution wins over an older inventory hue');
+    s.setInventory(lane('cyan'), { lane_id: 'lane-two', title: 'Other twin' }); assert.equal(s.hue(), 'rose');
+    s.setInventory('lane-one', 'lane-two'); assert.equal(s.hue(), null, 'withdrawn inventory hue requires a fresh read');
+    await s.refresh(); assert.equal(s.hue(), 'rose');
+    s.setInventory('lane-two'); assert.equal(s.hue(), null);
+    s.setInventory('lane-one', 'lane-two'); assert.equal(s.hue(), 'rose');
+    for (const sequence of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, undefined, true, '5']) {
+      s.setShow(s.filed(sequence)); await s.refresh(); assert.equal(s.hue(), null);
+      s.setShow(s.filed(4)); await s.refresh(); assert.equal(s.hue(), null);
+      s.setShow(s.filed(5)); await s.refresh(); assert.equal(s.hue(), 'cyan');
+    }
+    s.setShow(s.filed(5, 'lane-two', 'rose')); await s.refresh(); assert.equal(s.hue(), null);
+    await s.refresh(); assert.equal(s.hue(), 'rose');
+    // Focus refresh is a contextual read and retains the same mounted draft.
+    s.setShow(s.filed(6, 'lane-two', 'sky'));
+    s.window.dispatchEvent(new s.window.Event('focus'));
+    await eventually(() => s.hue() === 'sky');
+    const full = s.$('.chat-card:not([hidden]) .fullscreen'); full.click();
+    assert.equal(s.hue(), 'sky'); assert.equal(s.canvas(), canvas);
+    full.click(); assert.equal(s.hue(), 'sky');
+    assert.equal(s.$('[data-pane=assistant] .thread')?.hasAttribute('data-thread-lane-hue'), false);
+    if (native) input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    else s.$('.chat-card:not([hidden]) [data-next-send]').click();
+    await eventually(() => native ? s.calls.some(([kind]) => kind === 'send') : s.appends.length);
+    assert.equal(native ? s.calls.filter(([kind]) => kind === 'send').length : s.appends.length, 1);
+    if (native) s.update();
+    await s.refresh();
+    assert.equal([...canvas.querySelectorAll('.slot-chat-user-bubble')].filter(n => n.textContent === 'One synthetic send').length, 1);
+    s.delay(true); const pending = s.refresh(); await eventually(() => s.pending.length);
+    s.disconnect(); assert.equal(s.hue(), null);
+    s.otherAccount(); s.pending.shift()(); await pending;
+    assert.equal(s.hue(), null);
+    assert.equal(s.window.document.querySelector('[data-thread-lane-hue]'), null);
+    s.choose('b'); assert.equal(s.hue(), null, 'standalone Chat is neutral');
+  });
+}
+
+test('registered Chat binding loss immediately hides stale tint from both faces until a current show verifies the ledger route', async t => {
+  const s = filingShell(t, true);
+  await s.select(); await eventually(() => s.hue() === 'cyan');
+  s.delay(true); const pending = s.refresh(); await eventually(() => s.pending.length);
+  s.rows[1].session_generation = 'replacement'; s.inventory();
+  await eventually(() => s.$('.thread-card:not([hidden]) .threads-history'));
+  assert.equal(s.hue(), null);
+  s.pending.shift()(); await pending; assert.equal(s.hue(), null);
+  s.delay(false); s.setShow(s.filed(6, 'lane-one', 'mint')); await s.refresh();
+  assert.equal(s.hue(), null, 'a show still naming the missing generation cannot paint its fallback');
+  s.setNativeChat(null); await s.refresh(); assert.equal(s.hue(), null);
+  await s.refresh(); assert.equal(s.hue(), 'mint');
+});
+
 test('Threads popover immediately reprojects lane titles from authorized shell inventory', async t => {
   const reads = [];
   const row = threadWire.list.threads[0];
@@ -2236,3 +2435,60 @@ test('Threads popover immediately reprojects lane titles from authorized shell i
   assert.deepEqual(headings(), ['Lane unavailable', 'Lane unavailable']);
   assert.deepEqual(reads, ['open_attention']);
 });
+
+for (const closed of [false, true]) {
+  test(`thread Design preview opens the exact screen ${closed ? 'from a finished thread link' : 'after a live history refresh'}`, async t => {
+    const wire = threadWire, id = wire.show.thread_id, sha = 'b'.repeat(64), revision = 'a'.repeat(64);
+    const row = { ...wire.timeline.entries[0], text: 'Review the phone screen', opening_words: 'Review the phone screen',
+      dashboard_link: { dashboard: 'design', target: { project_id: 'example', design_id: 'orders', view_id: 'phone' },
+        title: 'Phone screen', subtitle: 'Orders', revision_id: revision }, attachments: [{ key: sha, mime: 'image/png' }] };
+    let entries = closed ? [row] : [], poll;
+    const fetches = [];
+    const s = openShell(t, 1440, null, false, window => {
+      useRealChatView(window);
+      Object.assign(window.PentacleChatCore, require('../pentacle-chat-core/src/services/dashboardLinks.ts'));
+      window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+      if (closed) {
+        window.history.replaceState(null, '', '/next/?thread=' + id);
+        window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true };
+      }
+      const set = window.setTimeout.bind(window);
+      window.setTimeout = (fn, ms) => { if (ms === 5000) { poll = fn; return 0; } return set(fn, ms); };
+      window.fetch = async url => {
+        if (url !== '/api/designs') throw new Error('Fixture catalog only');
+        return Response.json({ schema: 'design-catalog.v1', projects: [{ id: 'example', title: 'Example', revision_id: revision,
+          manifest: { views: ['home', 'phone'].map(view => ({ id: view, title: view, screenshots: [{ path: `screenshots/${view}.png` }] })) },
+          designs: [{ id: 'orders', title: 'Orders', nodes: ['home', 'phone'].map((view, i) => ({ type: 'screen', view,
+            title: view, x: i * 500, y: 0, w: 400, h: 800 })) }] }] });
+      };
+      Object.assign(window.cc, {
+        async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+        async threadHomeResolve() { throw new Error('thread_not_found'); },
+        async threadList(scope, view) { return closed ? { ...wire.list, view, threads: [] } : wire.list; },
+        async threadShow() { return closed ? { ...wire.show, state: 'finished' } : wire.show; },
+        async threadTimeline(_scope, _id, after) {
+          const rows = after ? [] : entries, last = rows.at(-1);
+          return { ...wire.timeline, entries: rows, next_key: last ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
+        },
+        async chatFetchBlob(key) { fetches.push(key); return { ok: true, content_b64: 'fixture' }; },
+      });
+    });
+    if (!closed) {
+      s.$('[aria-label=Threads]').click();
+      (await eventually(() => s.$('.popover .threads-row'))).click();
+      await eventually(() => poll);
+      entries = [row];
+      await poll();
+    }
+    const button = await eventually(() => s.$('.thread-card [data-next-design-link]'));
+    const image = button.querySelector('img');
+    image.dispatchEvent(new s.window.Event('error'));
+    await eventually(() => image.getAttribute('src')?.startsWith('data:image/png;base64,'));
+    image.dispatchEvent(new s.window.Event('load'));
+    assert.equal(image.parentElement.hidden, false);
+    assert.deepEqual(fetches, [sha]);
+    button.click();
+    await eventually(() => s.window.location.pathname === '/next/design/example/orders/phone');
+    assert.equal(s.$('.design-card').hidden, false);
+  });
+}
