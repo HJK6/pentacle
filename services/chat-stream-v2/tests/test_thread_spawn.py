@@ -10,6 +10,7 @@ from test_spawn_idempotency_key_honoring import _TokenTmux, _native_machine
 from test_thread_direct import close_lead, install_transcript, native_event, prepare
 from test_thread_record import enable
 from test_thread_start import clients
+from v2_runtime import iso_now
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 SPAWN = "thread_ledger.thread.spawn"
@@ -122,13 +123,15 @@ def test_picker_does_not_bind_starting_or_failed_agents(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("timing", [
-    "continuous", "detached", "before-registration", "during-gap", "after-return", "retry",
+    "continuous", "detached", "before-registration", "during-gap", "after-return", "retry", "unconfirmed-close",
+    "returned-lead",
 ])
 def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(tmp_path, monkeypatch, timing):
     from test_assistant_composite_addressing import SEAT_A, SEAT_B
     from test_thread_answer import seat
     from test_thread_brief import LANE
     from test_thread_record import opened, rpc
+    question, answer = "New input " * 30 + "END-INPUT", "New response " * 30 + "END-RESPONSE"
 
     async def journey(h):
         _, filing = await prepare(h)
@@ -177,9 +180,9 @@ def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(
             async with operator(h, devices[1][1]) as client:
                 install_transcript(h, monkeypatch)
                 sent = await client.rpc("send", to_stream_id=SEAT_B, request_id="registered-input",
-                                        optimistic_id="registered-input", text="New input")
+                                        optimistic_id="registered-input", text=question)
                 assert sent["submission_confirmed"] and h.inputs_at(SEAT_B) == 1
-                await native_event(h, SEAT_B, "New response", "assistant", "new-final")
+                await native_event(h, SEAT_B, answer, "assistant", "new-final")
                 # Delay filing across a registration or reassignment of the very same generation.
                 if timing in {"before-registration", "retry"}:
                     await register()
@@ -188,13 +191,37 @@ def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(
                 original = await h.store.fetch_session_event_tail(SEAT_B, limit=10)
                 await filing.tick()
                 assert await h.store.fetch_session_event_tail(SEAT_B, limit=10) == original
-                if timing != "detached":
+                if timing == "returned-lead":
+                    # A turn filed before the lead left stays. One sent in the gap never joins.
+                    await rpc(h, "thread.lead.clear", desk, thread_id=identity)
+                    for key in ("gap", "later"):
+                        if key == "later":
+                            await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+                        assert (await client.rpc("send", to_stream_id=SEAT_B, request_id=key, optimistic_id=key,
+                                                 text=key + question))["submission_confirmed"]
+                        await native_event(h, SEAT_B, key + answer, "assistant", key + "-final")
+                    await filing.tick()
+                if timing == "unconfirmed-close":
                     await close_lead(h, binding)
+                else:
+                    await h.store.mark_closed(*SEAT_B.split(":"), closed_at=iso_now(), pane_status="pane_dead",
+                                              expected_generation=binding["generation"], close_kind="session_close",
+                                              death_evidence="terminated")
+                    await h.sessions.refresh()
                 stale = await client.rpc("thread_ledger.thread.show", thread_id=identity, include_context=True)
                 assert "chat" not in stale and not stale["lead_qualifies"]
                 page = await client.rpc("thread_ledger.timeline", thread=identity, full=True)
                 assert sorted(row["subject_kind"] for row in page["entries"]
                               if row["subject_kind"].startswith("direct_")) == (
-                                  ["direct_message", "direct_reply"] if timing in {"continuous", "after-return", "retry"} else [])
+                                  ["direct_message", "direct_reply"]
+                                  if timing in {"continuous", "after-return", "retry", "unconfirmed-close"} else
+                                  ["direct_message"] * 2 + ["direct_reply"] * 2 if timing == "returned-lead" else [])
+            for _, device in devices:
+                async with operator(h, device) as client:
+                    page = await client.rpc("thread_ledger.timeline", thread=identity, full=True)
+                    assert {r["text"] for r in page["entries"] if r.get("full_text")
+                            and r["subject_kind"].startswith("direct_")} == (
+                        {question, answer} if timing in {"continuous", "after-return", "retry"} else
+                        {question, answer, "later" + question, "later" + answer} if timing == "returned-lead" else set())
 
     _run(tmp_path, journey, front_desk=True)

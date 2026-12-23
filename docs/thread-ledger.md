@@ -261,7 +261,8 @@ session counts only if it closed within the latest run. Otherwise those
 entries show their opening words.
 
 A Plus Chat whose original session has confirmed death evidence keeps its
-history readable in full, with or without a successor lead. This grants no
+history readable in full, with or without a successor lead. The same holds
+for a Chat the desk registered, from its registration on. This grants no
 send. A reply is returned in full when the rule that filed it links it to a
 question filed on the same thread.
 
