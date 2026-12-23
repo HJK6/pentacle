@@ -208,9 +208,13 @@ the recorded `cursor_auto.ndjson` and `cursor_tool.ndjson` streams with the chat
 id and prompt substituted. A prompt marker picks the turn: `[stub:tool]`,
 `[stub:slow]`, `[stub:plan]`, `[stub:plan-result]`, `[stub:error]`,
 `[stub:mismatch]`; any other prompt gets `OK <last word>`. Its state file and
-call log are in `$CURSOR_STUB_DIR`, else `<invoked path>.d`; copy the stub to its
-own folder, because admission resolves symlinks. Point a dev daemon at the copy
-with `--cursor-agent-bin` and `--cursor-version`.
+call log are in `$CURSOR_STUB_DIR`, else `<invoked path>.d`. Copy the stub to its
+own folder, because admission resolves symlinks, and copy `cursor_auto.ndjson`
+and `cursor_tool.ndjson` beside it; or leave them in `tests/fixtures/` and name
+that folder in `state.json` as `{"fixtures": "<absolute path>"}`, as the
+journey tests do. Without the recordings admission works but the first turn
+fails. Point a dev daemon at the copy with `--cursor-agent-bin` and
+`--cursor-version`.
 
 `tests/test_cursor_provider.py` and `tests/test_cursor_provider_service.py` cover
 framing, receipts, interrupts, admission, refusals, plan and usage.
