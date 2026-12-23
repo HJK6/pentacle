@@ -132,6 +132,12 @@ def compatible(version, specifiers):
                 return False
             continue
         need = release(want)
+        pre = lambda key: key[1][0] < 3 or key[3][0] == 0  # A pre-release or dev release.
+        earliest = (need[0], (3, 0) if need[2] >= 0 else (-1, 0), need[2], (0, 0))  # V.dev0
+        if op == "<" and pre(have) and not pre(need) and have >= earliest:
+            return False  # <V refuses pre-releases of V unless V is one.
+        if op == ">" and have[2] >= 0 and need[2] < 0 and need[3] == (1, 0) and have[:2] == need[:2]:
+            return False  # >V refuses post-releases of V unless V is one.
         upper = tuple(int(v) for v in want.split(".")[:-1]) if op == "~=" else ()
         ok = {"==": have == need, "===": version == want, "!=": have != need, "<=": have <= need, ">=": have >= need,
               "<": have < need, ">": have > need, "~=": have >= need and head(len(upper)) == upper}[op]
@@ -240,7 +246,7 @@ class Snapshot:
         facts["source.latest"] = "ok" if recent and self.identity["latest"]["commit"] == head and head else "warn"
         if facts["prereq.node"] == "ok":
             packages = d.run(["node", "-e", NODE_DEPS, self.root], cwd=self.root)
-            listing = d.run(["npm", "ls", "--all", "--json"], cwd=self.root)
+            listing = d.run(["npm", "ls", "--all", "--json"], cwd=self.root, timeout=120)  # A full tree listing can be slow.
             facts["deps.node"] = "ok" if packages.returncode == listing.returncode == 0 else "fail"
         if facts["prereq.python"] == "ok":
             result = d.run([self.python, "-c", PYTHON_DEPS, self.root / "services/chat-stream-v2/requirements.txt"], cwd=self.root)

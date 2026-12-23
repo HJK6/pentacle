@@ -37,7 +37,8 @@ never changes once published: correct a wrong entry with a higher version.
 
 ## Commits
 
-The release touches exactly three commits on a branch from N:
+The release adds two commits, C2 and C3, on a branch from N, with the native
+rehearsal between them:
 
 1. **C2, the cut.** Only these edits:
    - rename `## Unreleased` to the UTC date heading `## YYYY-MM-DD` (add ` (2)`

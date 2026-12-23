@@ -80,7 +80,7 @@ class DoctorTest(unittest.TestCase):
             python = str(venv / "bin/python")
             self.assertNotEqual(subprocess.run([python, "-c", "import pip"], capture_output=True).returncode, 0)
             site = next((venv / "lib").glob("python*/site-packages"))
-            for name, version in (("Demo_Pkg", "1.2.0"), ("other", "2.10.1"), ("early", "1.0a2"), ("local-build", "1.0+local")):
+            for name, version in (("Demo_Pkg", "1.2.0"), ("other", "2.10.1"), ("early", "1.0a2"), ("late", "1.0.post1"), ("local-build", "1.0+local")):
                 info = site / f"{name}-{version}.dist-info"
                 info.mkdir()
                 (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
@@ -93,11 +93,37 @@ class DoctorTest(unittest.TestCase):
             self.assertNotEqual(check("demo-pkg==1.3.0\n"), 0)
             self.assertNotEqual(check("other>=2.11\n"), 0)
             # Pre-release numbers count; epochs and local versions are refused without packaging.
-            self.assertEqual(check("early>=1.0a1,<1.0\n"), 0)
+            # Exclusive bounds follow PEP 440: <V refuses pre-releases of V, >V refuses post-releases of V.
+            self.assertNotEqual(check("early>=1.0a1,<1.0\n"), 0)
+            self.assertEqual(check("early>=1.0a1,<1.0b1\n"), 0)
+            self.assertEqual(check("early<1.1\n"), 0)
+            self.assertNotEqual(check("late>1.0\n"), 0)
+            self.assertEqual(check("late>1.0.post0\n"), 0)
+            self.assertEqual(check("late>0.9\n"), 0)
             self.assertNotEqual(check("early>=1.0a10\n"), 0)
             self.assertNotEqual(check("early>=1.0b1\n"), 0)
             self.assertNotEqual(check("local-build==1.0\n"), 0)
             self.assertNotEqual(check("demo-pkg>=1!1.0\n"), 0)
+
+    def test_node_dependency_listing_gets_two_minutes(self):
+        snap = object.__new__(Snapshot)
+        snap.root, snap.python = Path("/install"), sys.executable
+        snap.identity = {"install": {"commit": "a"*40, "version": None}, "latest": {"commit": None},
+                         "daemon": {"commit": None}, "web": {"build_commit": None}}
+        snap.manifest = {"source": "none"}
+        snap.daemon = snap.web = snap.daemon_process = snap.daemon_unit = snap.config = None
+        snap.web_state = "none"
+        snap.daemon_url = "ws://127.0.0.1:1"
+        snap.config_path = Path("/install/config.js")
+        calls = []
+        def run(argv, **options):
+            calls.append((list(argv), options))
+            return d.subprocess.CompletedProcess(argv, 0, "v22.12.0\n", "")
+        with patch.object(d, "run", side_effect=run), patch("shutil.which", return_value="/usr/bin/tool"):
+            snap.facts()
+        listing = [options for argv, options in calls if argv[:2] == ["npm", "ls"]]
+        self.assertEqual(len(listing), 1)
+        self.assertEqual(listing[0].get("timeout"), 120)
 
     def test_live_is_opt_in(self):
         facts = self.facts()

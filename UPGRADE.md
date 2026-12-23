@@ -41,7 +41,7 @@ open SQLite stores; backup verifies copies only after both processes stop.
    printf '%s\n' "$stable" > .pentacle-deploy/upgrade-helper/COMMIT
    ```
 
-2. Prepare, with both processes still running. Exit status 2 means it refused and nothing was changed; when it lists required actions, do them and run the second form. Preparation needs a readable web health answer: a web host with sign-in on cannot be prepared until its health is readable on loopback, for example by restarting it once without sign-in on its loopback port for the upgrade:
+2. Prepare, with both processes still running. Exit status 2 means it refused and nothing was changed; when it lists required actions, do them and run the second form. Preparation needs a readable web health answer: a web host with sign-in on cannot be prepared until its health is readable on loopback, for example by restarting it once without sign-in, listening on 127.0.0.1 only, for the upgrade, and turning sign-in back on after block 9:
 
    ```bash
    set -eu
