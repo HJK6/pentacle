@@ -72,10 +72,10 @@ effort returns `spawn_effort_unsupported`.
 
 Admission runs off the daemon event loop under one 25-second deadline. Each
 step gets what remains, capped at its own bound: `--version` (15 s),
-`status --format json` (15 s), the plan read `about --format json` (4 s), and
-`create-chat` in a pseudo-terminal (20 s). A step that runs out refuses with its
-code below. The plan read makes no model request and never refuses. No model
-request is made during admission.
+`status --format json` (15 s), `create-chat` in a pseudo-terminal (20 s), and
+last the plan read `about --format json` (4 s). A required step that runs out
+refuses with its code below. The plan read gets only the time left, makes no
+model request and never refuses. No model request is made during admission.
 
 Every refusal frame carries the code in `error_code` and the sentence in
 `error`. Web treats these codes as definite refusals: the form stays editable

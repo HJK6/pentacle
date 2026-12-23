@@ -146,8 +146,9 @@ def prepare_cursor(machine, *, cwd: str | None = None, chat_id: str | None = Non
         raise ValueError('cursor_status_unreadable') from None
     if status['isAuthenticated'] is not True:
         raise ValueError('cursor_not_authenticated')
-    plan = _read_plan(agent, min(PLAN_S, deadline - time.monotonic()))
     if chat_id is None:
         chat_id = _create_chat(agent, str(target), remaining(CREATE_S, 'cursor_chat_create_failed'))
+    # The optional plan read goes last and gets only what is left, so it can never refuse a start.
+    plan = _read_plan(agent, min(PLAN_S, deadline - time.monotonic()))
     return {'agent': agent, 'cwd': str(target), 'cli_version': machine.cursor_version,
             'chat_id': chat_id, 'plan': plan}

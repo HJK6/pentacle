@@ -240,7 +240,7 @@ def test_plan_read_names_the_plan_and_never_refuses(stub, seats, about, plan):
     stub.state(about=about)
     native = cursor_admission.prepare_cursor(machine_for(stub, seats, cursor_version=VERSION))
     assert native['plan'] == plan
-    assert [c['kind'] for c in stub.calls()] == ['version', 'status', 'about', 'create-chat']
+    assert [c['kind'] for c in stub.calls()] == ['version', 'status', 'create-chat', 'about']
     assert not stub.calls('turn'), 'no model request during admission'
 
 
@@ -270,18 +270,91 @@ def test_each_slow_step_refuses_with_its_code_inside_the_deadline(stub, seats, m
     assert time.monotonic() - started < 2.5 + 1.0
 
 
+class ScriptedCursor:
+    """A deterministic clock and a scripted Cursor command line. Each step takes its stated
+    seconds of clock time; a step stated as None hangs until its timeout."""
+
+    def __init__(self, monkeypatch, **seconds):
+        self.start = self.now = 1000.0
+        self.seconds, self.calls = seconds, []
+        monkeypatch.setattr(cursor_admission, 'time', SimpleNamespace(monotonic=lambda: self.now))
+        monkeypatch.setattr(cursor_admission.subprocess, 'run', self.run)
+        monkeypatch.setattr(cursor_admission, '_create_chat', self.create)
+
+    @property
+    def elapsed(self):
+        return self.now - self.start
+
+    def step(self, kind, timeout):
+        self.calls.append((kind, round(timeout, 3)))
+        took = self.seconds.get(kind, 0)
+        if took is None or took > timeout:
+            self.now += timeout
+            raise subprocess.TimeoutExpired(kind, timeout)
+        self.now += took
+
+    def run(self, argv, **kw):
+        kind = {'--version': 'version', 'status': 'status', 'about': 'about'}[argv[1]]
+        self.step(kind, kw['timeout'])
+        out = {'version': VERSION, 'status': json.dumps({'isAuthenticated': True}),
+               'about': json.dumps({'subscriptionTier': 'Pro'})}[kind]
+        return subprocess.CompletedProcess(argv, 0, out + '\n', '')
+
+    def create(self, agent, cwd, timeout=20):
+        try:
+            self.step('create-chat', timeout)
+        except subprocess.TimeoutExpired:
+            raise ValueError('cursor_chat_create_failed') from None
+        return str(uuid.uuid4())
+
+
+def test_slow_checks_and_a_hanging_plan_read_still_start(stub, seats, monkeypatch):
+    """11 s + 11 s leave 3 s: the chat is created first and the plan read gets what is left."""
+    cursor = ScriptedCursor(monkeypatch, version=11, status=11, about=None)
+    native = cursor_admission.prepare_cursor(machine_for(stub, seats, cursor_version=VERSION))
+    assert native['chat_id'] and native['plan'] == 'unknown'
+    assert cursor.calls == [('version', 15), ('status', 14), ('create-chat', 3), ('about', 3)]
+    assert cursor.elapsed == 25
+
+
+def test_resume_with_slow_checks_reads_the_plan_in_what_is_left(stub, seats, monkeypatch):
+    cursor = ScriptedCursor(monkeypatch, version=11, status=11, about=None)
+    native = cursor_admission.prepare_cursor(machine_for(stub, seats, cursor_version=VERSION),
+                                             chat_id=str(uuid.uuid4()))
+    assert native['plan'] == 'unknown'
+    assert cursor.calls == [('version', 15), ('status', 14), ('about', 3)]
+
+
+@pytest.mark.parametrize('seconds,calls,code', [
+    ({'version': 12, 'status': None}, [('version', 15), ('status', 13)], 'cursor_status_unreadable'),
+    ({'version': None, 'status': 0}, [('version', 15)], 'cursor_version_mismatch'),
+    ({'version': 12, 'status': 12, 'create-chat': None}, [('version', 15), ('status', 13), ('create-chat', 1)],
+     'cursor_chat_create_failed'),
+])
+def test_admission_shares_one_25_second_deadline(stub, seats, monkeypatch, seconds, calls, code):
+    cursor = ScriptedCursor(monkeypatch, **seconds)
+    with pytest.raises(ValueError, match=code):
+        cursor_admission.prepare_cursor(machine_for(stub, seats, cursor_version=VERSION))
+    assert cursor.calls == calls
+    assert cursor.elapsed <= 25
+    assert 'about' not in [kind for kind, _ in cursor.calls], 'the plan read never runs after a refusal'
+
+
 def test_whole_admission_answers_within_25_seconds(stub, seats):
-    """Real bounds: a 12 s version check leaves the slow sign-in check 13 s, not 15."""
+    """Real clock and real stub: a 12 s version check leaves the hanging sign-in check 13 s."""
     stub.state(slow='version', slow_seconds=12)
-    # The stub sleeps once per slow step, so mark status slow through a second stub copy.
-    agent = stub.agent
-    original = agent.read_text()
-    agent.write_text(original.replace("maybe_slow(state, 'status')", "time.sleep(40)"))
+    # The stub sleeps once per slow step, so make status hang by editing the copy.
+    original = stub.agent.read_text()
+    edited = original.replace("maybe_slow(state, 'status')", "time.sleep(40)")
+    assert edited != original and edited.count('time.sleep(40)') == 1, 'stub edit did not apply'
+    stub.agent.write_text(edited)
     started = time.monotonic()
     with pytest.raises(ValueError, match='cursor_status_unreadable'):
         cursor_admission.prepare_cursor(machine_for(stub, seats))
     elapsed = time.monotonic() - started
-    assert 24 <= elapsed < 27, elapsed
+    # 25 s plus 1.5 s for process start and teardown on a loaded host.
+    assert 24 <= elapsed <= 25 + 1.5, elapsed
+    assert [c['kind'] for c in stub.calls()] == ['version', 'status']
 
 
 def test_resume_admission_reuses_the_chat_and_reads_the_plan(stub, seats):
