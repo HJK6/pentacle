@@ -3249,6 +3249,9 @@ _AFTER_READY_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_v2_outbound_active_routing "
     "ON v2_outbound_notices(source_stream_id) "
     "WHERE kind='routing_integrity' AND terminal_at IS NULL",
+    # Token checks match the presented hash on open and closed seats alike. The
+    # version column makes the open-seat lookup prefer this over idx_sessions_open.
+    "CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash, token_hash_version)",
     *store_usage.LOOKUP_INDEX_DDL,
 )
 
