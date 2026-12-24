@@ -2978,6 +2978,20 @@ SCHEDULE_DDL = (
        ON v2_recurring_schedules(state,next_fire_at_utc)""",
 )
 
+# `spawn --no-connectors`. A seat's native session id can change while it runs
+# and its row can be archived, so every id the seat ever had is kept on its own:
+# resuming one of them must not bring the connectors back. Triggers, because an
+# id is stored in three places (open, update, event ingest) and one missed write
+# would open the way back unseen; an ordinary row only evaluates the WHEN.
+NO_CONNECTORS_DDL = (
+    "CREATE TABLE IF NOT EXISTS v2_no_connectors_transcripts (claude_session_id TEXT PRIMARY KEY)",
+    *(f"CREATE TRIGGER IF NOT EXISTS v2_no_connectors_transcript_{name} AFTER {event} ON sessions "
+      "WHEN NEW.no_connectors<>0 AND NEW.claude_session_id IS NOT NULL "
+      "BEGIN INSERT INTO v2_no_connectors_transcripts VALUES (NEW.claude_session_id) "
+      "ON CONFLICT(claude_session_id) DO NOTHING; END"  # an outer upsert overrides OR IGNORE
+      for name, event in (("ai", "INSERT"), ("au", "UPDATE OF claude_session_id, no_connectors"))),
+)
+
 #: v1 `STREAM_TOKEN_HASH_VERSION`. grant_token persists only the hash.
 STREAM_TOKEN_HASH_VERSION = "sha256:v1"
 SELF_CLOSE_INTENT_PREFIX = "self_close_intent:"
@@ -4037,6 +4051,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                          " AND json_array_length(spec_ids)=1")
             if "usage_snapshot" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_reports)")}:
                 conn.execute("ALTER TABLE v2_reports ADD COLUMN usage_snapshot TEXT")
+            if "no_connectors" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
+                conn.execute("ALTER TABLE sessions ADD COLUMN no_connectors INTEGER NOT NULL DEFAULT 0")
+            for ddl in NO_CONNECTORS_DDL:
+                conn.execute(ddl)
             store_exchange.repair(conn)
             history_path = None if self._path in (':memory:', '') else default_archive_path(Path(self._path).absolute())
             prepare_history_schema(conn, fresh=fresh_history, archive_path=history_path)
@@ -6116,15 +6134,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         and descriptive metadata when retention still has them. An empty result
         is not an error because the provider transcript can outlive row
         retention; the caller then uses the normal authorized spawn lifecycle.
+
+        A row whose id once belonged to a seat without connectors says so itself.
         """
         def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             rows = conn.execute(
-                "SELECT * FROM sessions WHERE claude_session_id=? "
+                "SELECT *, EXISTS (SELECT 1 FROM v2_no_connectors_transcripts AS known "
+                "WHERE known.claude_session_id=sessions.claude_session_id) AS known_no_connectors "
+                "FROM sessions WHERE claude_session_id=? "
                 "ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, "
                 "created_at DESC, host, session_name",
                 (claude_session_id,),
             ).fetchall()
-            return [_session_row(conn, row) for row in rows]
+            found = [_session_row(conn, row) for row in rows]
+            for row in found:
+                if row.pop("known_no_connectors") and row["no_connectors"] is False:
+                    row["no_connectors"] = True
+            return found
 
         return await self.submit(_op)
 

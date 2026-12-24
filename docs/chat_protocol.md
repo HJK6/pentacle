@@ -40,6 +40,12 @@ clients may ignore them:
   `status_card.updates`, oldest first. `status_card.updates_total` is present
   only when there are more. Read the whole log with `inspect_stream` and
   `event_tail: 0`. Other clients keep the complete log.
+- `no_connectors` on `spawn` starts a Claude seat without account tools; full
+  session rows show it. `schedule.insert` and the recurring verbs refuse it. Old
+  daemons ignore it and start the seat with every tool, so first offer
+  `seat_no_connectors_v1` in an RPC hello and send the start only when the `ready`
+  frame confirms it.
+  [What it does and refuses](../services/agent-orch/README.md#start-a-claude-seat-without-account-tools).
 - `session_generation` on `request_stream_events` success frames
   ([Event backfill](#event-backfill)), advertised by the snapshot capability
   `history_session_generation: true`.

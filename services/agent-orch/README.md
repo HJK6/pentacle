@@ -800,6 +800,55 @@ agent-orch model-routing approve --expected-revision 5 --host node-b \
 
 Use explicit `--visibility default` for a conversation the operator requested, including when parented to another agent; inspect the effective visibility before reporting it available. Omitted fresh parented work is hidden for every role, including Nexus and QA. Fresh parentless spawns (including `--top-level`) retain `default`. Omitted handoff and native Claude resume inherit the predecessor's stored visibility. Explicit `default`, `nested`, and `hidden` override ordinary inheritance; genuine configured FD and protected Daff seats remain hidden. Visibility changes no lifecycle or rebind authority.
 
+### Start a Claude seat without account tools
+
+`agent-orch spawn --no-connectors` starts a Claude seat without the connectors of
+its account (mail, chat, files, calendar and every other one), and without web
+search and fetch. The tools that publish pages are on the deny list too, but that
+list was not yet measured for them, nor inside a helper agent of the seat. Do not
+rely on those two before they are.
+
+**This is not a sandbox.** The seat can still run commands, and use every program
+and login on its machine. It can start another program itself, or ask another
+seat. Do not treat it as safe for text written by strangers on its own.
+
+- The option is set at the start and never removed. It stays for `--resume` and
+  for a `--handoff` (also to another account). `agent-orch inspect <stream>` shows
+  `no_connectors`.
+- A child seat gets it from its parent and from the seat that starts it. Such a
+  seat can start only Claude seats; any other provider is refused.
+- It does not work with schedules. `--at`, `--delay` and `schedule recurring add`
+  refuse the option, and such a seat cannot create or change a schedule or a
+  recurring rule. When another seat's schedule starts a child of such a seat,
+  that child starts without account tools too, or not at all.
+- Such a seat cannot become the front desk or the ruling authority; the binding is
+  refused.
+- A handoff saved by an older CLI does not carry the option. Repeating it with
+  `--no-connectors` is refused before anything is sent; pass a new
+  `--idempotency-key`.
+
+A start is refused before anything is reserved, so the same seat can try again:
+
+| Code | Reason |
+|---|---|
+| `no_connectors_unsupported_provider` | Only Claude has the option. A Codex, Cursor or Gemini start is refused, never started without it. |
+| `no_connectors_requires_native_launch` | A raw command cannot be locked. |
+| `no_connectors_claude_too_old` | The target's Claude Code is older than 2.1.321, or its version cannot be read. |
+| `no_connectors_unreadable` | A stored value cannot be read. It never counts as "with connectors". |
+| `no_connectors_protected_seat` | The assistant seat, the front desk and advisors cannot have it. |
+| `no_connectors_schedule_unsupported` | A schedule or a recurring rule, see above. Nothing was stored. |
+| `no_connectors_unsupported_daemon` | The daemon is older than the CLI and would ignore the option. Nothing was sent. |
+
+A start that waits for a ruling is checked when it is released, not when it is
+asked for.
+
+A host transfer refuses a seat with the option (`transfer_seat_no_connectors`);
+start a new seat there with `--no-connectors`.
+
+An older daemon does not know the option and starts these seats with every tool.
+Before you go back to one, close every seat with the option, and do not resume or
+continue one there.
+
 ### Open an operator standby chat
 
 From the authenticated front desk, run this once per requested chat. Substitute the requested account and model, and choose a key specific to the operator request and chat position.

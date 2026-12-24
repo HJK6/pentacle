@@ -4440,6 +4440,11 @@ class Server:
                 frames[0]["capabilities"] = {"assistant_composite_v1": True}
             if self._lane_updates_enabled(msg):
                 frames[0].setdefault("capabilities", {}).update(work_lanes_v1=True, work_lane_updates_v1=True)
+            asked = msg.get("capabilities")
+            if self.spawnctl is not None and isinstance(asked, dict) and asked.get("seat_no_connectors_v1") is True:
+                # Answered only when asked: an older daemon ignores `no_connectors`,
+                # so the CLI sends such a start only after this answer.
+                frames[0].setdefault("capabilities", {})["seat_no_connectors_v1"] = True
             if str(subscribe.get("mode") or "").lower() != "rpc" and "hosts.stats" not in exclude_event_types:
                 frames.append(self.hosts_stats_frame())
             return frames

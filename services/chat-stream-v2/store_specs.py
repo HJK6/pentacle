@@ -41,6 +41,9 @@ def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
         out["self_close_on_completion"] = bool(out["self_close_on_completion"])
     if "no_watch" in out:
         out["no_watch"] = bool(out["no_watch"])
+    # Only 0 and 1 are values here; anything else stays raw, so a start refuses it.
+    if type(out.get("no_connectors")) is int and out["no_connectors"] in (0, 1):
+        out["no_connectors"] = bool(out["no_connectors"])
     for col in (*JSON_COLUMNS, *SPEC_JSON_COLUMNS):
         raw = out.get(col)
         if isinstance(raw, str) and raw:

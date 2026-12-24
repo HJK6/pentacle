@@ -239,7 +239,10 @@ def _without_commissioner_columns(ddl: str) -> str:
         definition = f"{column} TEXT,"
         assert definition in ddl
         ddl = ddl.replace(definition, "", 1)
-    return ddl
+    # Appended after them, so an archive without them predates it too.
+    definition = "no_connectors INTEGER NOT NULL DEFAULT 0,"
+    assert definition in ddl
+    return ddl.replace(definition, "", 1)
 
 
 def test_pass_migrates_legacy_additive_sessions_archive(db: Path) -> None:
@@ -303,7 +306,7 @@ def test_pass_migrates_sessions_archive_missing_additive_columns(db: Path) -> No
     try:
         archive.execute(legacy_ddl)
         archive.commit()
-        assert len(list(archive.execute("PRAGMA table_info(sessions)"))) == len(source_columns) - 7
+        assert len(list(archive.execute("PRAGMA table_info(sessions)"))) == len(source_columns) - 8
     finally:
         archive.close()
 

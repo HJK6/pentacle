@@ -154,3 +154,28 @@ def test_unusable_executors_leave_every_start_as_it_was(executors):
             assert "search_root_guard" not in await start("host-b", "codex")
 
     asyncio.run(run())
+
+
+def test_seat_without_connectors_keeps_the_guard_of_its_own_machine(tmp_path, monkeypatch):
+    monkeypatch.setattr(launch, "NO_CONNECTORS_MIN_VERSION", (2, 1, 312))  # the version of the fixture account
+    helper = helper_tree(tmp_path / 'the peer\'s "own" $HOME `tree`; x')
+    guard = str(Path(helper["script"]).with_name("tools") / GUARD.name)
+
+    async def run():
+        async with spawn_controller() as (runtime, start):
+            runtime.policy["executors"] = {"host-b": helper}
+            plain, locked = [shlex.split(shlex.split(await start("host-b", **extra))[-1])
+                             for extra in ({}, {"_connectors_off": True})]
+            value = lambda flag: locked[locked.index(flag) + 1]  # noqa: E731
+            assert locked.count("--settings") == 1  # a second one would replace the guard
+            settings = json.loads(value("--settings"))
+            assert settings.pop("disableClaudeAiConnectors") is True
+            assert settings == json.loads(plain[plain.index("--settings") + 1])
+            assert shlex.split(hook_of(locked)) == ["test", "-f", guard, "&&", "exec", helper["python"], "-I", guard]
+            assert (hook_exit(hook_of(locked), REFUSED, tmp_path), hook_exit(hook_of(locked), ALLOWED, tmp_path)) == (2, 0)
+            assert "ENABLE_CLAUDEAI_MCP_SERVERS=false" in locked[:locked.index("--settings")]
+            assert locked.count("--strict-mcp-config") == 1 and json.loads(value("--mcp-config")) == {"mcpServers": {}}
+            assert {"mcp__*", "RemoteTrigger", "WebFetch", "Artifact"} <= set(value("--disallowed-tools").split(","))
+            assert not any("mcp" in part or "disableClaudeAi" in part for part in plain)
+
+    asyncio.run(run())
