@@ -203,6 +203,10 @@ class Repl:
     def input(self, text: str):
         render_draft = False
         for char in text:
+            if char < ' ':
+                # No paste mark holds a control key, so one ends a half-read mark: an urgent
+                # message sends Escape right before its paste, whose own Escape starts the mark.
+                self.escape = ''
             if self.escape or char == '\x1b':
                 self.escape += char
                 if self.escape in ('\x1b[200~', '\x1b[201~'):
