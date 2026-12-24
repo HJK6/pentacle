@@ -209,7 +209,7 @@ FEATURE_GROUPS = (
     "thread_promise_notices", "external_work",
     "front_desk_digest", "outbound_finisher", "voice_reconcile", "capacity_retry", "work_index_sweep",
     "nudge_history_tail", "nudge_states", "usage_provenance", "usage_accounting", "session_lineage", "composite_activity",
-    "direct_queued_delivery", "desk_child_transfer", "overdue_reminders", "work_projects", "commissioner_capacity", "question_guard",
+    "direct_queued_delivery", "desk_child_transfer", "overdue_reminders", "work_projects", "commissioner_capacity", "question_guard", "close_waiting",
 )
 
 

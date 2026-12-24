@@ -167,6 +167,7 @@ FEATURE_GROUPS = (
     ("work_projects", ("WorkProjects.",)),
     ("commissioner_capacity", ("CommissionerCapacity.",)),
     ("question_guard", ("QuestionGuard.",)),
+    ("close_waiting", ("CloseWaiting.",)),
 )
 _GROUPED = tuple(prefix for _, prefixes in GROUPS + FEATURE_GROUPS for prefix in prefixes)
 #: The chat core (see FEATURE-RULES.md). A call from any other module that matches

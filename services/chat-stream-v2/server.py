@@ -7132,6 +7132,7 @@ class Server:
             attribution=attribution,
             front_desk_override=fd_instruction,
             guarded=guarded,
+            operator_guard=guarded or direct_self,
             admission_guard=(
                 (lambda row: self._seat_close_admission(auth, caller_stream_id, target_stream_id, row))
                 if manager_generation is None and auth.get('token_verified')
@@ -7174,7 +7175,7 @@ class Server:
         # local (no deliverable signal) and remote (`ssh_unreachable`) alike.
         if busy_guard and result.get("fenced"):
             raise VerbError(
-                "session_working",
+                "operator_waiting" if result.get("fence_cause") == "operator_waiting" else "session_working",
                 f"{result.get('reason')} To close it anyway, repeat the close with --force.",
                 host=host, session_name=name,
                 **{k: result[k] for k in (

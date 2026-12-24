@@ -311,6 +311,8 @@ class SessionsHooks:
     on_row_rebuilt: Callable[[str, dict[str, Any]], Awaitable[None]] = _ignore_async
     on_offline_close: Callable[[Any, dict[str, Any]], Awaitable[None]] = _ignore_async  # (caller's notify, deferred)
     close_blocked: Callable[[str], Awaitable[bool]] | None = None
+    #: (stream, generation) -> the operator message still without a final answer, or None.
+    operator_waiting: Callable[[str, str], Awaitable[dict[str, str] | None]] | None = None
 
 
 class Sessions:
@@ -635,14 +637,14 @@ class Sessions:
             "capture_liveness": detail["capture_liveness"],
             "working": detail["working"],
             "working_label": detail["working_label"],
-            "retry_when": "idle",
+            "retry_when": "answered" if detail["cause"] == "operator_waiting" else "idle",
             "session": row,
         }
 
     async def _close_deferred(
         self, host: str, session_name: str, row: dict[str, Any] | None, *,
         close_kind: str = "session_close", attribution: dict[str, Any] | None = None,
-        audit_deferred: bool = True,
+        audit_deferred: bool = True, waiting: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Refuse a close of a working pane (the client's `defer_if_working`
         guard): the pane is NOT killed and the row stays open. Distinct from
@@ -655,6 +657,12 @@ class Sessions:
             or (row or {}).get("working")
         )
         reason = f"defer_if_working: capture_liveness={liveness} working={working}"
+        if waiting:
+            # An answer can take hours and the sweep asks every pass: one audit per message.
+            reason = f"operator_waiting: {waiting['request_id']}"
+            last = await self.store.latest_close_audit(stream_id) or {}
+            audit_deferred = audit_deferred and not (
+                last.get("disposition") == "deferred" and str(last.get("reason") or "").startswith(reason))
         if audit_deferred:
             self._alert(
                 "close_deferred", host=host, session_name=session_name,
@@ -668,9 +676,47 @@ class Sessions:
             "already_closed": False,
             "failed": False,
             "deferred": True,
-            "reason": reason,
+            "reason": waiting["reason"] if waiting else reason,
+            **({"fence_cause": "operator_waiting"} if waiting else {}),
             "session": row,
         }
+
+    async def _refuse_unanswered(
+        self, host: str, session_name: str, row: dict[str, Any] | None, *,
+        close_kind: str, attribution: dict[str, Any] | None,
+        defer_if_working: bool, audit_deferred: bool,
+    ) -> dict[str, Any] | None:
+        """Refuse a close that would leave an operator message without an answer.
+
+        Asked under the lifecycle lock, directly before the first kill. Every
+        operator send records its receipt before it takes that lock, so a
+        message is either seen here or finds the seat closed. None: go on."""
+        if self.hooks.operator_waiting is None or row is None:
+            return None
+        stream_id = f"{host}:{session_name}"
+        try:
+            waiting = await self.hooks.operator_waiting(stream_id, self._row_generation(row))
+        except Exception:  # noqa: BLE001 - an unread question is not an answered one
+            log.exception("operator message check failed stream=%s", stream_id)
+            waiting = {"request_id": "unread", "reason": (
+                "Could not check whether an operator message still waits for an answer, so the chat stays open. "
+                "Retry the same close.")}
+        if waiting is None:
+            return None
+        if defer_if_working:
+            return await self._close_deferred(
+                host, session_name, row, close_kind=close_kind, attribution=attribution,
+                audit_deferred=audit_deferred, waiting=waiting,
+            )
+        await self.store.record_close_audit(
+            host=host, session_name=session_name, close_kind=close_kind, disposition="fenced",
+            attribution=attribution, reason=f"operator_waiting: {waiting['request_id']}",
+        )
+        return await self._reap_fenced(host, session_name, row, {
+            "cause": "operator_waiting", "alert_reason": "operator_waiting", "reason": waiting["reason"],
+            "capture_liveness": self._capture_liveness(stream_id, row) or "unknown",
+            "working": False, "working_label": "",
+        })
 
     def set_awaiter_resolver(self, resolver: Any) -> None:
         """Attach the durable await resolver after both subsystems are built."""
@@ -1816,6 +1862,7 @@ class Sessions:
         admission_guard: Any = None,
         front_desk_override: bool = False,
         guarded: bool = False,
+        operator_guard: bool = False,
     ) -> dict[str, Any]:
         """Serialize one lifecycle operation for this host/session name.
 
@@ -1825,6 +1872,10 @@ class Sessions:
         that is neither alive nor proven gone stays unconfirmed; an unreachable
         host refuses it before any retirement. A pane proven gone on its own
         host is not busy and needs no capture.
+
+        `operator_guard` marks an unforced close by a parent, the front desk,
+        the seat itself or the unattended sweep: it must not end a chat whose
+        operator message has no final answer.
 
         `admission_guard(row)`, when given, runs under the lifecycle lock after
         the authoritative re-read and before any kill; raising refuses the close.
@@ -1957,7 +2008,7 @@ class Sessions:
                         operator_confirm=operator_confirm,
                         attendance_guard=check_attendance,
                         defer_if_working=defer_if_working, audit_deferred=audit_deferred, attribution=attribution,
-                        allow_absent_pane=allow_absent_pane, guarded=guarded,
+                        allow_absent_pane=allow_absent_pane, guarded=guarded, operator_guard=operator_guard,
                     )
                     if warnings:
                         result["warnings"] = warnings
@@ -2003,6 +2054,7 @@ class Sessions:
         attendance_guard=None,
         attribution: dict[str, Any] | None = None,
         guarded: bool = False,
+        operator_guard: bool = False,
     ) -> dict[str, Any]:
         """Bounded, idempotent close with separate durable process cleanup.
 
@@ -2034,7 +2086,7 @@ class Sessions:
                 operator_confirm=operator_confirm,
                 attendance_guard=attendance_guard,
                 defer_if_working=defer_if_working, audit_deferred=audit_deferred, attribution=attribution,
-                allow_absent_pane=allow_absent_pane, guarded=guarded,
+                allow_absent_pane=allow_absent_pane, guarded=guarded, operator_guard=operator_guard,
             )
         self.assert_local(host, "close")
         sid = f"{host}:{session_name}"
@@ -2118,6 +2170,12 @@ class Sessions:
                     reason=detail["reason"],
                 )
                 return await self._reap_fenced(host, session_name, row, detail)
+        if operator_guard and pane_live:
+            refused = await self._refuse_unanswered(
+                host, session_name, row, close_kind=close_kind, attribution=attribution,
+                defer_if_working=defer_if_working, audit_deferred=audit_deferred)
+            if refused:
+                return refused
 
         # No pane at entry is not a process-tree readback. Keep the close
         # unknown so descendants cannot be silently lost behind `reaped, []`.
@@ -2471,6 +2529,7 @@ class Sessions:
         attendance_guard=None,
         attribution: dict[str, Any] | None = None,
         guarded: bool = False,
+        operator_guard: bool = False,
     ) -> dict[str, Any]:
         """Close a PEER row over SSH, degrading honestly.
 
@@ -2561,6 +2620,12 @@ class Sessions:
                     reason=detail["reason"],
                 )
                 return await self._reap_fenced(host, session_name, row, detail)
+        if operator_guard and not pane_gone:
+            refused = await self._refuse_unanswered(
+                host, session_name, row, close_kind=close_kind, attribution=attribution,
+                defer_if_working=defer_if_working, audit_deferred=audit_deferred)
+            if refused:
+                return refused
         # Fast path: one bounded probe fails an offline host in ~probe_timeout
         # rather than waiting out the per-call tmux timeout. `session_state`
         # below is still the correctness guard for a host that drops mid-close.

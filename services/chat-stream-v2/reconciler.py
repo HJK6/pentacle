@@ -583,7 +583,7 @@ class SessionReconciler:
                     expected_generation=generation, requires_hidden=True,
                     # requires_idle beside defer: a running subagent's
                     # ambiguous screen defers too, never closes.
-                    defer_if_working=True, requires_idle=True,
+                    defer_if_working=True, requires_idle=True, operator_guard=True,
                     attribution={
                         "closed_by": "self_close_sweep",
                         "auth_kind": authorized_by,
@@ -594,11 +594,11 @@ class SessionReconciler:
                 log.exception("self-close sweep close failed stream=%s:%s", host, name)
                 continue
             if result.get("deferred"):
-                # Busy pane: the working gate spared it (audited as `deferred`);
-                # retried next pass once the pane goes idle.
+                # A busy pane or an unanswered operator message spared it (audited as
+                # `deferred`); retried next pass.
                 log.info(
-                    "self-close sweep deferred stream=%s:%s flagged=%s reason=working",
-                    host, name, flagged,
+                    "self-close sweep deferred stream=%s:%s flagged=%s reason=%s",
+                    host, name, flagged, result.get("fence_cause") or "working",
                 )
                 continue
             # Count only a real close: a stale-generation / already-closed /

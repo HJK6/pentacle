@@ -494,6 +494,7 @@ def assemble_sessions(store, **kwargs) -> Sessions:
     """The one construction path for Sessions, shared by `run()` and tests.
     A bare `Sessions(...)` has no assistant policy."""
     from assistant_policy import AssistantPolicy
+    from close_waiting import CloseWaiting
     from notify import offline_close_notification
     from routing_integrity import overlay_inventory_episode
     from thread_ledger import ThreadLedger
@@ -511,6 +512,7 @@ def assemble_sessions(store, **kwargs) -> Sessions:
     sessions.hooks = SessionsHooks(
         # Local close is reachable before server assembly or ledger startup.
         close_blocked=ThreadLedger(store=store).close_blocked,
+        operator_waiting=CloseWaiting(store).ask,
         on_condition=condition, on_durable_condition=durable_condition,
         on_row_rebuilt=lambda sid, row: overlay_inventory_episode(sessions.store, sid, row),
         on_offline_close=lambda notify, deferred: offline_close_notification(notify, sessions.store, deferred),
