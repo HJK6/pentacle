@@ -164,6 +164,19 @@ def test_a_malformed_expectation_is_refused(tmp_path, monkeypatch, value):
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.parametrize("target", [SEAT_B, "nowhere:nobody"])
+def test_only_the_operator_can_name_the_thread(tmp_path, monkeypatch, target):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            with pytest.raises(VerbError) as error:
+                await h.server._on_send({"to_stream_id": target, "text": WORDS, "from_stream_id": SENDER, "msg_id": 7,
+                                         "request_id": "peer", "_auth_context": h.peer(),
+                                         "expected_chat": dict(thread_id=h.thread, generation=h.binding["generation"])})
+            assert error.value.code == "thread_chat_unauthorized" and inputs(h) == (0, 0)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_without_the_field_nothing_changes(tmp_path, monkeypatch):
     async def journey(h):
         async with thread(h, tmp_path, monkeypatch):

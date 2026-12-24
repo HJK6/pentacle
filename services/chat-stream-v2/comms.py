@@ -68,7 +68,7 @@ from outbound_notices import ensure_notice_marker, notice_needle
 from receipt_proof import STALE_RECIPIENT, SWEPT_REASON
 from sessions import VerbError
 from tmux_transport import (
-    RECEIPT_TIMEOUT_S, RECIPIENT, Recipient, assert_injectable, press_escape, receipt_needle, sanitize_injectable,
+    RECEIPT_TIMEOUT_S, RECIPIENT, Recipient, _input_target, assert_injectable, press_escape, receipt_needle, sanitize_injectable,
 )
 from submission_events import (
     COMMITTED_PENDING_PROOF,
@@ -694,7 +694,9 @@ class Comms:
         try:
             route, body = await self._route(msg)
         except VerbError as exc:
-            await self._settle_unsent_tell(msg, tell_id, exc)
+            # The ID may belong to a call that is still at the pane. Its record is not ours.
+            if tell_id not in self._inflight:
+                await self._settle_unsent_tell(msg, tell_id, exc, prepared=False)
             if exc.code in {CODEX_RESET_BLOCKED, CODEX_INITIAL_PROMPT_PENDING}:
                 await self._record_blocked_input(
                     msg, tell_id, exc, verb="tell", receipt=False,
@@ -815,7 +817,7 @@ class Comms:
                 reply=await self._pool_tell_refusal(msg,tell_id,route,digest,exc)
                 outcome=("ok",reply)
                 return reply
-            await self._settle_unsent_tell(msg, tell_id, exc)
+            await self._settle_unsent_tell(msg, tell_id, exc, prepared=True)
             if isinstance(exc, VerbError) and exc.code == CODEX_RESET_BLOCKED:
                 await self._record_blocked_input(
                     msg, tell_id, exc, verb="tell", receipt=False,
@@ -827,7 +829,7 @@ class Comms:
             if not fut.done():
                 fut.set_result(outcome)
 
-    async def _settle_unsent_tell(self, msg: dict[str, Any], tell_id: str, exc: Exception) -> None:
+    async def _settle_unsent_tell(self, msg: dict[str, Any], tell_id: str, exc: Exception, *, prepared: bool) -> None:
         """A tell whose recipient is gone reached nobody: refuse its ID for good, or free it.
 
         A repeat would take the new session for the right one. Messages to the front
@@ -841,7 +843,7 @@ class Comms:
                       "submission_confirmed": False}
             envelope = {"payload_digest": "", "reply": {"type": "tell.error", "error_code": exc.code, **fields},
                         "delivery": {"text": "", "reason": exc.code, **fields}}
-        await self.store.settle_unsent_tell(tell_id, envelope)
+        await self.store.settle_unsent_tell(tell_id, envelope, prepared=prepared)
 
     def _arm_tell_ingress(self, msg: dict[str, Any], route: dict[str, Any]) -> None:
         """A server-routed external tell may spend its decision on this target."""
@@ -2402,12 +2404,13 @@ class Comms:
             sender = getattr(tmux, "send_enter", None)
             if callable(sender):
                 return await sender(name)
-            rc, output = await tmux.run("send-keys", "-t", f"={name}:", "Enter")
+            rc, output = await tmux.run("send-keys", "-t", _input_target(name), "Enter")
             if rc != 0:
                 raise VerbError("paste_failed", output.strip() or "send-keys Enter failed")
             return None
         except VerbError as exc:
-            exc.extra.setdefault("phase", "enter_failed")
+            # The text is already in the pane, also when its session is gone by now.
+            exc.extra["phase"] = "enter_failed"
             raise
         except Exception as exc:  # noqa: BLE001 - public send error is stable
             raise VerbError("paste_failed", str(exc), phase="enter_failed") from exc

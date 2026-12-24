@@ -40,7 +40,7 @@ class Pane(_CodexNoticeTmux):
             self.reached.set()
             await asyncio.wait_for(self.release.wait(), 5)
         target = args[args.index("-t") + 1] if "-t" in args else ""
-        if target.startswith("%") and target != self.pane_id:
+        if "%" in target and not target.endswith("." + self.pane_id):
             return 1, f"can't find pane: {target}"
         if verb == "display-message":
             return 0, f"0  {self.pane_id}"

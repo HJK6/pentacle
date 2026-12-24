@@ -611,11 +611,14 @@ def verify_binding(conn, stream, original, actor):
 
 
 def expected_chat(msg):
-    """The thread and agent generation a message was written for; None without the field."""
+    """The thread and agent generation the operator wrote a message for; None without the field."""
     from sessions import VerbError
 
     if "expected_chat" not in msg:
         return None
+    auth = msg.get("_auth_context") or {}
+    if not (auth.get("operator_authenticated") and auth.get("operator_principal")):
+        raise VerbError("thread_chat_unauthorized", "Only the operator's message can name its thread", phase="not_started")
     value = msg["expected_chat"]
     if (not isinstance(value, dict) or set(value) != {"thread_id", "generation"}
             or any(not isinstance(part, str) or not part.strip() for part in value.values())):

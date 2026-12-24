@@ -301,7 +301,7 @@ def test_private_refusal_is_delivered_once_to_current_desk(tmp_path, monkeypatch
         await refuse()
         row, = await private_refusals(h)
         assert row["delivered_at"] and row["recipient_stream_id"] == new
-        assert pane.inputs == [("paste-buffer", "%1"), ("send-keys", "%1")]
+        assert pane.inputs == [("paste-buffer", "=new-desk:.%1"), ("send-keys", "=new-desk:.%1")]
         assert not await h.publications(source["dispatch_id"])
 
     run(tmp_path, journey)

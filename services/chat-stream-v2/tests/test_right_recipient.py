@@ -31,6 +31,7 @@ class Panes(Tmux):
         self.active, self.typed, self.buffers, self.calls = {}, {}, {}, []
         self.swap = self.at = None
         self.after = False
+        self.mode = "0"
 
     def reopen(self, name):
         """Another pane takes the name; tmux never uses the old ID again."""
@@ -40,6 +41,9 @@ class Panes(Tmux):
     def _pane(self, target):
         if target.startswith("%"):
             return target if target in self.active.values() else None
+        name, _, pane = target[1:].partition(":.")
+        if pane:
+            return pane if self.active.get(name) == pane else None
         return self.active.setdefault(target[1:-1], None) or self.reopen(target[1:-1]) or self.active[target[1:-1]]
 
     async def run(self, verb, *args, **_options):
@@ -65,7 +69,7 @@ class Panes(Tmux):
         target = args[args.index("-t") + 1]
         pane = self._pane(target)
         if verb == "display-message":
-            values = {"pane_in_mode": "0", "pane_id": pane} if pane else {}
+            values = {"pane_in_mode": self.mode, "pane_id": pane} if pane else {}
             return 0, re.sub(r"#\{(\w+)\}", lambda m: values.get(m[1], ""), args[-1]) + "\n"
         if pane is None:
             return 1, f"can't find pane: {target}\n"
@@ -297,14 +301,107 @@ def test_a_private_note_from_the_client_is_ignored(tmp_path, monkeypatch, verb):
 
 
 @pytest.mark.parametrize("verb", ["send", "tell"])
-def test_no_pane_id_sends_nothing(tmp_path, monkeypatch, verb):
+@pytest.mark.parametrize("answer", [(0, "0\n"), (1, "no server running on /tmp/tmux-1/default\n"),
+                                    (1, "error connecting to /tmp/tmux-1/default (No such file or directory)\n"),
+                                    (255, "ssh: connect to host peer port 22: Connection refused\n")])
+def test_an_unreachable_tmux_sends_nothing_and_proves_nothing(tmp_path, monkeypatch, verb, answer):
     async def journey(h):
         await rig(h, monkeypatch)
-        answer = h.panes._answer
-        monkeypatch.setattr(h.panes, "_answer", lambda v, a: (0, "0\n") if v == "display-message" else answer(v, a))
-        reply = await deliver(h, verb)
-        assert refused(reply) == STALE and h.panes.typed[h.old] == [], reply
+        panes = h.panes._answer
+        with monkeypatch.context() as away:
+            away.setattr(h.panes, "_answer", lambda v, a: answer if v == "display-message" else panes(v, a))
+            first = await deliver(h, verb)
+        assert refused(first) == "paste_failed" and h.panes.typed[h.old] == [], first
         assert "paste-buffer" not in h.panes.calls
+        again = await deliver(h, verb)
+        assert refused(again) != STALE, again
+        # A tell reserved before the paste keeps its record; a send may land under the same ID.
+        assert h.panes.typed[h.old][1:] == ["Enter"] * (verb == "send")
+
+    _run(tmp_path, journey)
+
+
+@pytest.mark.parametrize("verb", ["send", "tell"])
+@pytest.mark.parametrize("urgent", [False, True])
+def test_a_session_missing_at_the_pane_query_is_refused_for_good(tmp_path, monkeypatch, verb, urgent):
+    """The database still says open; tmux answers the query with blanks and rc 0."""
+    async def journey(h):
+        await rig(h, monkeypatch)
+        with monkeypatch.context() as missing:
+            missing.setattr(h.panes, "_pane", lambda _target: None)
+            query = ("-p", "-t", f"={NAME}:", "#{pane_id}" if urgent else "#{pane_in_mode} #{pane_mode} #{pane_id}")
+            assert h.panes._answer("display-message", query) == (0, "\n" if urgent else "  \n")
+            first = await deliver(h, verb, urgent=urgent)
+        assert refused(first) == STALE, first
+        await h.panes.swap()
+        again = await deliver(h, verb, urgent=urgent)
+        assert refused(again) == STALE and strangers(h) == {} and h.panes.typed[h.old] == [], again
+
+    _run(tmp_path, journey)
+
+
+@pytest.mark.parametrize("verb", ["send", "tell"])
+def test_a_pane_number_reused_after_a_tmux_restart_gets_nothing(tmp_path, monkeypatch, verb):
+    """Between an urgent message's Escape and its text another session can take the number."""
+    async def journey(h):
+        await rig(h, monkeypatch)
+
+        async def restart():
+            h.panes.active = {"seat-other": h.old}
+            h.panes.typed[h.old] = []
+        h.panes.swap, h.panes.at, h.panes.after = restart, "Escape", True
+        reply = await deliver(h, verb, urgent=True)
+        assert h.panes.typed[h.old] == [] and refused(reply) == STALE, reply
+
+    _run(tmp_path, journey)
+
+
+def test_a_replacement_before_the_repeated_enter_is_not_called_unsent(tmp_path, monkeypatch):
+    async def journey(h):
+        await rig(h, monkeypatch, provider="gemini")
+        monkeypatch.setattr(h.comms, "_assert_fallback_retry_composer", lambda *_: None)
+
+        async def unproven(*_args, **_options):
+            # The pane itself stays and is in copy mode, so the look comes before the key that leaves it.
+            h.panes.mode = "1 copy-mode"
+            monkeypatch.setattr(h.panes, "reopen", lambda _name: None)
+            await h.panes.swap()
+            return False
+        monkeypatch.setattr(h.comms, "_submission_evidence", unproven)
+        reply = await deliver(h, "send")
+        assert (reply["delivery"], reply["reason"]) == ("committed_pending_proof", "enter_failed"), reply
+        assert WORDS in h.panes.typed[h.old][0] and h.panes.typed[h.old][1:] == ["Enter"]
+
+    _run(tmp_path, journey)
+
+
+@pytest.mark.parametrize("step", ["reserving", "pasted", "lost"])
+def test_a_repeat_refused_at_routing_keeps_the_record_of_the_first_tell(tmp_path, monkeypatch, step):
+    async def journey(h):
+        await rig(h, monkeypatch)
+        name = "_prepare_tell_input" if step == "reserving" else "_inject_body"
+        action, reached, go_on = getattr(h.comms, name), asyncio.Event(), asyncio.Event()
+
+        async def paused(*args, **options):
+            result = await action(*args, **options) if step != "reserving" else None
+            reached.set()
+            await go_on.wait()
+            return await action(*args, **options) if step == "reserving" else result
+        monkeypatch.setattr(h.comms, name, paused)
+        first = asyncio.create_task(deliver(h, "tell"))
+        await reached.wait()
+        record = await h.store.get_tell_delivery("one")
+        assert (record is None) == (step == "reserving")
+        if step == "lost":
+            # A restarted daemon knows the first call only by its record.
+            h.comms._inflight.clear()
+        stop(h, monkeypatch, "before-route")
+        assert refused(await deliver(h, "tell")) == STALE
+        assert await h.store.get_tell_delivery("one") == record
+        go_on.set()
+        reply = await first
+        assert refused(reply) == (STALE if step == "reserving" else False), reply
+        assert strangers(h) == {} and len(h.panes.typed[h.old]) == (0 if step == "reserving" else 2)
 
     _run(tmp_path, journey)
 
@@ -386,7 +483,7 @@ def test_a_seat_on_another_machine_is_fixed_to_its_pane(tmp_path, monkeypatch, v
           load-buffer) cp "$4" staged; exit ;;
           delete-buffer) exit ;;
         esac
-        case "$target" in %*) [ "$target" = "$pane" ] || { echo "can't find pane: $target"; exit 1; } ;; esac
+        case "$target" in *%*) [ "${target##*.}" = "$pane" ] || { echo "can't find pane: $target"; exit 1; } ;; esac
         case "$verb" in
           capture-pane) echo '❯ ' ;;
           paste-buffer) cat staged >> "typed$pane" ;;
@@ -459,7 +556,7 @@ def test_a_refused_forwarded_id_never_reaches_a_later_successor(tmp_path, monkey
 
 
 def test_a_closed_pane_takes_no_input_from_a_real_tmux(isolated_tmux_env):
-    """tmux itself refuses the old ID while another session holds the name."""
+    """tmux itself refuses the old ID while another session holds the name, and an ID of another session."""
     async def go():
         tmux = Tmux(isolated_tmux_env)
         replace_at = [None]
@@ -475,17 +572,21 @@ def test_a_closed_pane_takes_no_input_from_a_real_tmux(isolated_tmux_env):
             # A second session keeps the server, and with it the pane numbering.
             await tmux.new_session("v2-other", "exec cat")
             await tmux.new_session("v2-owned", "exec cat")
-            for step in ("look", "missing"):
+            _, other = await tmux.run("display-message", "-p", "-t", "=v2-other:", "#{pane_id}")
+            for step in ("look", "missing", "other"):
                 replace_at[0] = step
-                name = "v2-owned" if step == "look" else "v2-missing"
-                token = RECIPIENT.set(Recipient(name, look, lambda: VerbError(STALE, "gone", phase="not_started")))
+                name = "v2-missing" if step == "missing" else "v2-owned"
+                recipient = Recipient(name, look, lambda: VerbError(STALE, "gone", phase="not_started"))
+                if step == "other":
+                    recipient.pin(0, other)
+                token = RECIPIENT.set(recipient)
                 try:
                     with pytest.raises(VerbError) as error:
                         await tmux.paste(name, WORDS)
                 finally:
                     RECIPIENT.reset(token)
                 assert (error.value.code, error.value.extra["phase"]) == (STALE, "not_started")
-            assert WORDS not in await tmux.capture("v2-owned")
+            assert WORDS not in await tmux.capture("v2-owned") + await tmux.capture("v2-other")
             token = RECIPIENT.set(Recipient("v2-owned", look, None))
             try:
                 await tmux.paste("v2-owned", WORDS)

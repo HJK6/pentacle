@@ -5399,6 +5399,8 @@ class Server:
         from provider_accounts import AccountError, reject_overrides
         try: reject_overrides(msg)
         except AccountError as exc: raise VerbError(str(exc), str(exc), **exc.context) from None
+        from thread_chat import expected_chat as read_expected_chat
+        expected_chat = read_expected_chat(msg)
         msg = note_recipient(self.sessions, msg)
         msg, desk_label, desk_map_ok = desk_stamp.stamp_with_label(msg)
         desk_dispatch = desk_label is not None
@@ -5415,8 +5417,6 @@ class Server:
         if is_direct_stream(stream_id):
             raise VerbError("thread_direct_unauthorized", "Use the direct thread input operation")
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
-        from thread_chat import expected_chat as read_expected_chat
-        expected_chat = read_expected_chat(msg)
         composite = self._composite_for(stream_id)
         if composite is not None:
             if expected_chat is not None:
@@ -5510,7 +5510,7 @@ class Server:
         operator = auth.get("operator_principal") if auth.get("operator_authenticated") else None
         if expected_chat is not None and self.store.registered_chat is None:
             raise VerbError("thread_chat_stale", "Chat registration unavailable", phase="not_started")
-        if (operator or expected_chat is not None) and self.store.registered_chat is not None:
+        if operator and self.store.registered_chat is not None:
             try:
                 binding = await self.store.registered_chat.ingress(
                     self.store, stream_id, operator, msg.get("expected_session_generation"), expected_chat)
@@ -5520,8 +5520,7 @@ class Server:
                 if replay is None:
                     raise
                 return replay
-            if operator:
-                direct_msg["_registered_chat"] = binding
+            direct_msg["_registered_chat"] = binding
         direct_msg[_INGRESS_ROUTE] = True
         # Routine backend-ingress suppression applies to a composite's hidden
         # backend seats (the primary's astra/luna); resolve the owning composite for the

@@ -7309,16 +7309,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                    or promise_check is not None or thread_work_check is not None)
         return await self.submit(prepare_guarded if guarded else _op)
 
-    async def settle_unsent_tell(self, tell_id: str, envelope: dict[str, Any] | None) -> None:
-        """Replace a prepared tell that reached nobody by its refusal, or free its ID with None."""
+    async def settle_unsent_tell(self, tell_id: str, envelope: dict[str, Any] | None, *, prepared: bool) -> None:
+        """Record the refusal of a tell that reached nobody, or free its ID with None.
+
+        Only the call that `prepared` the row may replace it; any other row stays."""
         def _op(conn: sqlite3.Connection) -> None:
             with conn:
-                conn.execute(
-                    "DELETE FROM v2_tell_deliveries WHERE tell_id=? "
-                    "AND json_extract(reply,'$.delivery.delivery_status')='proof_unavailable' "
-                    "AND json_extract(reply,'$.delivery.submission_attempts')=0 "
-                    "AND json_extract(reply,'$.delivery.front_desk_attachment') IS NULL "
-                    "AND json_extract(reply,'$.advisor_rule_intent') IS NULL", (tell_id,))
+                if prepared:
+                    conn.execute(
+                        "DELETE FROM v2_tell_deliveries WHERE tell_id=? "
+                        "AND json_extract(reply,'$.delivery.delivery_status')='proof_unavailable' "
+                        "AND json_extract(reply,'$.delivery.submission_attempts')=0 "
+                        "AND json_extract(reply,'$.delivery.front_desk_attachment') IS NULL "
+                        "AND json_extract(reply,'$.advisor_rule_intent') IS NULL", (tell_id,))
                 if envelope is not None:
                     conn.execute(
                         "INSERT INTO v2_tell_deliveries (tell_id, reply, created_at) VALUES (?,?,?)"

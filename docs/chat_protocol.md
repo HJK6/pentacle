@@ -416,17 +416,22 @@ session with a new message. A message to the front desk as a role keeps
 following the role; there the refusal is `assistant_binding_stale` with
 `retryable: true`, and the same ID may be used again.
 
-Input goes to one tmux pane ID, not to a name. The daemon reads the pane ID,
-loads the text, looks at the session once more and only then pastes and presses
-Enter in that pane. An urgent message's Escape has the same look before it.
-Without a pane ID, or when the pane is gone, nothing was sent and the message
-is reported as not started. The same order applies on a remote host.
+Input goes to one tmux pane ID inside the named session, not to the name alone.
+The daemon reads the pane ID, loads the text, looks at the session once more and
+only then pastes and presses Enter in that pane. An urgent message's Escape has
+the same look before it. When tmux answers that the pane or the session is gone,
+nothing was sent and the refusal above applies; an empty answer to the pane query
+says the same. An unreachable tmux or host, or any other answer without a pane
+ID, proves nothing about the recipient: the message fails with `paste_failed`,
+and this is not final. Before the paste it also counts as not started. The same
+order applies on a remote host.
 
-A `send` written in a thread can carry
+An operator's `send` written in a thread can carry
 `expected_chat: {thread_id, generation}`. The daemon then takes it only while
 the addressed session, in that generation, is this thread's registered Chat.
 Otherwise it answers `thread_chat_stale` and sends nothing to anyone. A
-malformed field is a `bad_request`. The check runs again at the pane. A repeat
+malformed field is a `bad_request`, and from any other caller the field is
+refused with `thread_chat_unauthorized`. The check runs again at the pane. A repeat
 with the same ID, text, files and thread returns the first receipt, also after
 the thread has another lead; a receipt that says `not_landed` is no such
 answer. Without the field a session that is no thread's Chat gets the message

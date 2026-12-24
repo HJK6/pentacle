@@ -110,7 +110,7 @@ class ChatGuard:
         if args[0] in ("load-buffer", "delete-buffer") and not targets:
             return
         recipient = RECIPIENT.get()
-        pane = recipient.pane if recipient is not None and _target(recipient.name) == self.target else None
+        pane = _input_target(recipient.name) if recipient is not None and _target(recipient.name) == self.target else None
         if (args[0] not in ("capture-pane", "display-message", "paste-buffer", "send-keys")
                 or targets not in ([self.target], [pane])):
             raise VerbError("thread_chat_transport_mismatch", "Chat pane changed")
@@ -123,8 +123,8 @@ class Recipient:
     """The session one message was accepted for, and the pane tmux first named for it.
 
     Read the pane before `look`: a pane read afterwards could already be the next
-    session's. tmux never uses a pane ID again while its server runs, so input to
-    `pane` reaches this session or nobody."""
+    session's. tmux never uses a pane ID again while its server runs, and a restarted
+    server has lost the loaded text, so input to `pane` reaches this session or nobody."""
 
     def __init__(self, name: str, look: Callable[[], Awaitable[None]], gone: Callable[[], VerbError]):
         self.name = name
@@ -139,7 +139,8 @@ class Recipient:
         pane = out.split()[-1:]
         if rc == 0 and pane and re.fullmatch(r"%[0-9]+", pane[0]):
             self.pane = pane[0]
-        elif rc == 0 or _pane_gone(out):
+        elif (rc == 0 and not out.strip()) or (rc != 0 and _pane_gone(out)):
+            # For a missing session tmux fills the query with blanks and reports no error.
             raise self.gone()
         else:
             raise VerbError("paste_failed", out.strip() or "pane query failed", phase="not_started")
@@ -155,11 +156,13 @@ def _recipient(name: str) -> Recipient | None:
 
 def _input_target(name: str) -> str:
     recipient = _recipient(name)
-    return recipient.pane if recipient is not None and recipient.pane else _target(name)
+    # With the session in front, a pane number reused after a server restart is not found in another session.
+    return f"{_target(name)}.{recipient.pane}" if recipient is not None and recipient.pane else _target(name)
 
 
 def _pane_gone(out: str) -> bool:
-    return any(text in out for text in ("can't find pane", "no server running", "error connecting to"))
+    """Only a tmux that answers proves this; an unreachable one says nothing about the pane."""
+    return any(text in out for text in ("can't find pane", "can't find session", "can't find window"))
 
 
 async def press_escape(tmux: Any, name: str) -> None:
