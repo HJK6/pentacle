@@ -84,6 +84,7 @@ from seat_token_telemetry import (
     TOKEN_REASON_VERIFIED,
     TOKEN_REASON_WRONG_SEAT,
 )
+from assistant_activity import input_results
 from sessions import VerbError, _finish_despite_cancel, public_report, public_session_usage, with_bootstrap_state
 from design_links import validate_dashboard_link
 from store import FeatureReadTimeout, SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
@@ -1019,6 +1020,7 @@ class Server:
         self._client_assistant_composite_v1: dict[Any, bool] = {}
         self._client_work_lanes_v1: dict[Any, bool] = {}
         self._client_status_log_v1: set[Any] = set()
+        self._client_assistant_input_results_v1: dict[Any, bool] = {}
         #: Per-client last-sent digest, keyed by coalescing key, of the most
         #: recent COALESCIBLE broadcast frame handed to that client. A frame
         #: byte-identical to the last one is suppressed (zero new visible state):
@@ -2253,7 +2255,7 @@ class Server:
         # projected frame. Render it once per subscription group instead of
         # rebuilding and JSON-encoding a fleet inventory for every socket.
         groups: dict[
-            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool], list[Any],
+            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool], list[Any],
         ] = {}
         origin_credentials = None
         if frame_type == "assistant.thread_origins.changed":
@@ -2289,6 +2291,7 @@ class Server:
                 bool(self._client_assistant_composite_v1.get(websocket, False)),
                 bool(self._client_work_lanes_v1.get(websocket, False)),
                 websocket in self._client_status_log_v1,
+                bool(self._client_assistant_input_results_v1.get(websocket, False)),
                 frame_type in {"session.inventory", "working.state"} and self._uses_mobile_summary(websocket),
             )
             groups.setdefault(key, []).append(websocket)
@@ -2413,6 +2416,7 @@ class Server:
         self._client_assistant_composite_v1.pop(websocket, None)
         self._client_work_lanes_v1.pop(websocket, None)
         self._client_status_log_v1.discard(websocket)
+        self._client_assistant_input_results_v1.pop(websocket, None)
         if self.work_lanes is not None:
             self.work_lanes.update_clients.discard(websocket)
         self._client_last_sent_digest.pop(websocket, None)
@@ -3886,6 +3890,13 @@ class Server:
         subscribed = subscribe.get("capabilities") if isinstance(subscribe.get("capabilities"), dict) else {}
         return bool(capabilities.get("work_lanes_v1") or subscribed.get("work_lanes_v1"))
 
+    @staticmethod
+    def _client_wants_assistant_input_results(msg: dict[str, Any]) -> bool:
+        capabilities = msg.get("capabilities") if isinstance(msg.get("capabilities"), dict) else {}
+        subscribe = msg.get("subscribe") if isinstance(msg.get("subscribe"), dict) else {}
+        subscribed = subscribe.get("capabilities") if isinstance(subscribe.get("capabilities"), dict) else {}
+        return bool(capabilities.get("assistant_input_results_v1") or subscribed.get("assistant_input_results_v1"))
+
     def _lane_updates_enabled(self, msg):
         return self.work_lanes is not None and msg.get("_client_websocket") in self.work_lanes.update_clients
 
@@ -3914,6 +3925,13 @@ class Server:
             and state.client_kind == "mobile"
             and self._client_events_mode.get(websocket) == "summary"
         )
+
+    def _mobile_working_state(self, websocket: Any, state: dict[str, Any]) -> dict[str, Any]:
+        """A mobile summary client gets the failed and unconfirmed inputs, not the whole activity."""
+        projected = {key: value for key, value in state.items() if key != "assistant_activity"}
+        if "assistant_activity" in state and self._client_assistant_input_results_v1.get(websocket, False):
+            projected["assistant_input_results"] = input_results(state["assistant_activity"])
+        return projected
 
     @staticmethod
     def _summary_snapshot_sessions(
@@ -4094,7 +4112,7 @@ class Server:
         if frame_type == "work_lanes.inventory" and not self._client_work_lanes_v1.get(websocket, False):
             return None
         if frame_type == "working.state" and self._uses_mobile_summary(websocket):
-            return {key: value for key, value in payload.items() if key != "assistant_activity"}
+            return self._mobile_working_state(websocket, payload)
         return dict(payload)
 
     def _scoped_credential_revoked(self, credential_id: str, client_kind: str) -> bool:
@@ -4369,6 +4387,7 @@ class Server:
                 self._client_status_log_v1.add(websocket)
             else:
                 self._client_status_log_v1.discard(websocket)
+            self._client_assistant_input_results_v1[websocket] = self._client_wants_assistant_input_results(msg)
             if self.work_lanes is not None:
                 if (self._work_lanes_capable_for_message(msg) and isinstance(caps, dict)
                         and caps.get("work_lane_updates_v1") is True):
@@ -4502,10 +4521,7 @@ class Server:
             "updates": [],
             "hosts": hosts,
             "working_states": {
-                stream_id: (
-                    {key: value for key, value in state.items() if key != "assistant_activity"}
-                    if mobile_summary else state
-                )
+                stream_id: self._mobile_working_state(websocket, state) if mobile_summary else state
                 for stream_id, state in working_states.items()
                 if "working.state" not in exclude_event_types
                 and self._stream_is_visible_to_client(
