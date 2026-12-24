@@ -47,14 +47,14 @@ async function homeRail(ctx) {
       return new Set(open.map(question => question.question_id)).size;
     })()`);
     const expectedLabel = expectedCount ? `Questions (${expectedCount})` : 'Questions';
-    const expectedNames = ['Assistant Fixture', 'Lanes', 'Dashboards', 'Threads', expectedLabel, 'Limits and machines', 'Settings'];
+    const expectedNames = ['Assistant Fixture', 'Threads', 'Atlas', 'Dashboards', expectedLabel, 'Limits and machines', 'Settings'];
     await session.waitFor(`document.querySelectorAll('.rail-button')[4]?.getAttribute('aria-label') === ${JSON.stringify(expectedLabel)}
       && document.querySelectorAll('.rail-button')[4]?.dataset.count === ${JSON.stringify(String(expectedCount))}`,
       { timeoutMs: ctx.timeoutMs, label: `home rail hydrates the daemon's ${expectedCount} open questions at ${width}` });
     const info = await session.eval(`(() => {
       const rail = document.querySelector('.rail');
       const buttons = [...rail.querySelectorAll('.rail-button')];
-      const yarn = buttons[3]?.querySelector('svg[aria-hidden="true"]');
+      const yarn = rail.querySelector('.rail-button[aria-label="Threads"]')?.querySelector('svg[aria-hidden="true"]');
       const iconBounds = yarn?.getBoundingClientRect();
       const threadYarnIcon = Boolean(
         yarn?.querySelector('circle[cx="10.5"][cy="10.5"][r="8.1"]')
@@ -795,7 +795,7 @@ async function fluidVisit(ctx, width = 1440, lanes = false) {
   const { session: s } = ctx;
   await visit(ctx, width);
   await s.waitFor("document.querySelector('.rail .brand').getAttribute('aria-label') === 'Assistant Fixture'", { timeoutMs: ctx.timeoutMs });
-  if (!lanes && await s.eval("!document.querySelector('.lanes-card').hidden")) await railClick(s, 'Lanes');
+  if (!lanes && await s.eval("!document.querySelector('.lanes-card').hidden")) await railClick(s, 'Atlas');
 }
 const noMotion = (s, reduce = true) => s.send('Emulation.setEmulatedMedia', { features: reduce ? [{ name: 'prefers-reduced-motion', value: 'reduce' }] : [] });
 
@@ -1245,9 +1245,9 @@ module.exports.headCopyMachine = isolated(async ctx => {
 module.exports.assistantFull = isolated(async ctx => {
   const {session:s}=ctx; await fluidVisit(ctx);
   fluidCheck(ctx,'Assistant alone has no full screen action',await s.eval("document.querySelector('.assistant-head button').hidden"));
-  await railClick(s,'Lanes');
+  await railClick(s,'Atlas');
   fluidCheck(ctx,'Assistant beside lanes alone has no full screen action',await s.eval("document.querySelector('.assistant-head button').hidden"));
-  await railClick(s,'Lanes'); await chooseChat(s,fluidA);
+  await railClick(s,'Atlas'); await chooseChat(s,fluidA);
   const centers=()=>s.eval(`(() => {const a=document.querySelector('.assistant-head button').getBoundingClientRect(),b=document.querySelector('${pane('chat')} [aria-label="Full screen"]').getBoundingClientRect();return Math.abs((a.top+a.bottom-b.top-b.bottom)/2)})()`);
   let delta=await centers(); fluidCheck(ctx,'Assistant and chat buttons align with left rail',delta<=.5,{delta});
   await railClick(s,'Settings'); await s.click('.sidebar-choice[aria-label=Top]');

@@ -320,7 +320,7 @@ async function phoneScenario(ctx, ownedIds, hooks) {
     initial);
   const questionOrder = await questionListOrder(ctx, [q1.question_id, q2.question_id]);
 
-  await ctx.session.click('[aria-label="Lanes"]');
+  await ctx.session.click('[aria-label="Atlas"]');
   await wait(ctx, `!document.querySelector('.lanes-card').hidden
     && !!document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(laneId)}]')`, 'phone lanes card opens');
   const rootGeometry = await phoneGeometry(ctx);

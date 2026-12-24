@@ -945,6 +945,29 @@ test('only the title chat list opts into the narrow scrollbar', async t => {
   finally { limits.click(); }
 });
 
+test('the rail reads the assistant, Threads, Atlas, Dashboards and Questions, and Atlas draws the phone star map', async t => {
+  const s = openShell(t);
+  await flush();
+  const controls = [...s.window.document.querySelectorAll('.rail button')];
+  assert.deepEqual(controls.map(button => button.getAttribute('aria-label')),
+    [s.rows[0].assistant_display_name, 'Threads', 'Atlas', 'Dashboards', 'Questions', 'Limits and machines', 'Settings']);
+  assert.ok(controls.every(button => !button.hasAttribute('tabindex')), 'Tab follows the DOM order');
+  assert.ok(controls.every(button => !/lanes/i.test(button.getAttribute('aria-label')) && !/lanes/i.test(button.title)), 'no rail control is named Lanes');
+  const atlas = s.$('.rail [aria-label="Atlas"]');
+  assert.equal(atlas.title, 'Atlas');
+  const svg = atlas.querySelector('svg');
+  assert.deepEqual(Object.fromEntries([...svg.attributes].map(a => [a.name, a.value])), {
+    width: '22', height: '22', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+  });
+  assert.deepEqual([...svg.children].map(child => child.tagName.toLowerCase()), ['path', 'circle', 'circle', 'circle', 'circle', 'circle']);
+  assert.deepEqual([...svg.querySelectorAll('path')].map(path => path.getAttribute('d')), ['M4 16l5-9 6 6 5-9M15 13l4 7']);
+  assert.deepEqual([...svg.querySelectorAll('circle')].map(c => ['cx', 'cy', 'r', 'fill'].map(name => c.getAttribute(name))), [
+    ['4', '16', '1.5', 'currentColor'], ['9', '7', '1.5', 'currentColor'], ['15', '13', '1.5', 'currentColor'],
+    ['20', '4', '1', 'currentColor'], ['19', '20', '1', 'currentColor'],
+  ]);
+});
+
 test('a newer build on the host adds one rail control that reloads, and only while it is newer', async t => {
   const s = openShell(t, 1440, null, false, window => {
     window.__PENTACLE_CONFIG__ = { buildId: 'one' };
@@ -952,7 +975,7 @@ test('a newer build on the host adds one rail control that reloads, and only whi
   });
   const look = async () => { s.window.document.dispatchEvent(new s.window.Event('visibilitychange')); await flush(); await flush(); };
   const names = () => [...s.window.document.querySelectorAll('.rail-button')].map(button => button.getAttribute('aria-label'));
-  const normal = [s.rows[0].assistant_display_name, 'Lanes', 'Dashboards', 'Threads', 'Questions', 'Limits and machines', 'Settings'];
+  const normal = [s.rows[0].assistant_display_name, 'Threads', 'Atlas', 'Dashboards', 'Questions', 'Limits and machines', 'Settings'];
   await look();
   assert.equal(s.$('.update-button'), null, 'a page on the served build shows nothing');
   assert.deepEqual(names(), normal);
@@ -1437,10 +1460,10 @@ async function openSeatShell(t, questionCount = 2, width = 1440) {
   return { s, transport, shown, all, label: name => s.$(`button[aria-label^="${name}"]`) };
 }
 
-test('the question mark and the Lanes button open, swap and close one seat; no question popover exists', async t => {
+test('the question mark and the Atlas button open, swap and close one seat; no question popover exists', async t => {
   const { s, shown, label, all } = await openSeatShell(t);
   assert.equal(s.$('.questions-popover'), null);
-  if (shown('.lanes-card')) label('Lanes').click();
+  if (shown('.lanes-card')) label('Atlas').click();
   assert.equal(shown('.lanes-card'), false);
   label('Questions').click();
   assert.equal(shown('.lanes-card'), true);
@@ -1448,13 +1471,13 @@ test('the question mark and the Lanes button open, swap and close one seat; no q
   assert.equal(shown('.lanes-face'), false);
   assert.equal(label('Questions').classList.contains('on'), true);
   assert.equal(s.$('.popover')?.hidden !== false, true, 'no popover opens');
-  label('Lanes').click();
+  label('Atlas').click();
   assert.equal(shown('.lanes-card'), true);
   assert.equal(shown('.lanes-face'), true);
   assert.equal(shown('.questions-face'), false);
-  assert.equal(label('Lanes').classList.contains('on'), true);
+  assert.equal(label('Atlas').classList.contains('on'), true);
   assert.equal(label('Questions').classList.contains('on'), false);
-  label('Lanes').click();
+  label('Atlas').click();
   assert.equal(shown('.lanes-card'), false, 'pressing the showing face closes the seat');
   label('Questions').click();
   assert.equal(shown('.questions-face'), true);
@@ -1468,7 +1491,7 @@ test('each face keeps its place while the other shows or the seat is closed', as
   label('Questions').click();
   all('.nq-row')[1].click();
   assert.equal(s.$('.nq-title').textContent, 'Seat question 2');
-  label('Lanes').click();
+  label('Atlas').click();
   label('Questions').click();
   assert.equal(s.$('.nq-title').textContent, 'Seat question 2');
   label('Questions').click();
