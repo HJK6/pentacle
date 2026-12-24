@@ -2,6 +2,7 @@
 const { mountChat } = require('./chat');
 const { createDraftClaim, ALREADY_SENDING } = require('./draft_claim');
 const { mountDeliveryRow } = require('./delivery_controls');
+const { pagePictures } = require('./draft_records');
 const { createThreadOpening, validThreadOpening } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 
 // One blank composer per account, shared by every time it is opened.
@@ -9,7 +10,7 @@ const openingClaims = new Map();
 function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, refresh, onNew, recorderOptions }) {
   const key = JSON.stringify(['public-opening-v2', namespace]);
   if (!openingClaims.has(namespace)) openingClaims.set(namespace, createDraftClaim());
-  const claim = openingClaims.get(namespace);
+  const claim = openingClaims.get(namespace), pictures = pagePictures(env, namespace, 'opening');
   const service = createThreadOpening({
     nextId: () => env.crypto.randomUUID(), online: () => enabled && !disposed && env.navigator?.onLine !== false,
     update: change => store.transact(async tx => {
@@ -34,11 +35,12 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
   let editor, canMedia = false, box = { value: '' }, savedImages;
   function editFirst() {
     if (editor) return;
-    editor = chat.compose({ host, cc: media, env, recorderOptions, streamId: 'thread:opening',
+    editor = chat.compose({ host, cc: media, env, recorderOptions, streamId: 'thread:opening', drafts: new Map([['thread:opening', { text: '', version: 0, pictures }]]),
       submitText: text => run(true, text),
       submitMedia: canMedia ? (text, media, id, consume, claimed) => run(true, text, media, consume, claimed) : undefined,
       claimSubmission: claim.take, onClaimUnavailable: alreadySending,
-      onImagesChanged() { void service.edit(box.value, editor.savedImages()).catch(failed); render(); },
+      onImagesChanged: () => render(),
+      onSavedImageRemoved() { void service.edit(box.value, editor.savedImages()).catch(failed); },
     });
     editor.setText(box.value);
     editor.setSavedImages(savedImages);
@@ -142,7 +144,7 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
     try {
       const saved = await service.load();
       ready = true;
-      source = saved.linked_from; box.value = saved.draft; savedImages = saved.resumedMedia?.attachments; expanded = !!box.value || !!source || !!savedImages;
+      source = saved.linked_from; box.value = saved.draft; savedImages = saved.resumedMedia?.attachments; expanded = !!box.value || !!source || !!savedImages || !!pictures.items.length;
       pending = saved.pending;
       refused = saved.refused ?? [];
       if (pending?.state === 'sending') void run();

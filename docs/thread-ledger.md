@@ -2703,6 +2703,15 @@ meantime says "A message is already sending. Please wait." A second browser tab
 shares the stored draft of a saved thread, and only one tab can claim a stored
 revision. Drafts of agent chats and registered threads live in the open page.
 
+A picture belongs to its draft from the moment it is picked or pasted. It stays
+there when the conversation is left, also while it is still being read or a
+Send with it did not go out. Pictures keep the order in which they were picked,
+at most five. They live in the open page, so a reload loses the ones that were
+not sent. Send waits until every picture is read. One that cannot be read, or
+not within a minute, leaves the draft with a message; the words and the other
+pictures stay. A picture is not an edit of the words: one that is added while a
+message is on its way belongs to the next message.
+
 Immediately before a message goes to a registered thread, a fresh contextual
 `thread.show` must name the original stream and generation as both chat and
 lead. Otherwise nothing is sent and the draft stays:

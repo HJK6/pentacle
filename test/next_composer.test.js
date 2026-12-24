@@ -534,3 +534,92 @@ test('a refusal after admission says why and does not release a newer send', asy
   hold(); await waitFor(() => turns().length === 2, 'the second send');
   assert.equal(turns()[1].args[1], 'second');
 });
+
+// Each picture is read when the test says so.
+function heldReads(u) {
+  const reads = [];
+  u.env.Image = class { naturalWidth = 12; naturalHeight = 10; set src(_) { reads.push(() => this.onload()); } };
+  return {
+    pick(name) {
+      const event = new u.dom.window.Event('paste');
+      const file = new u.dom.window.File([name], name, { type: 'image/png' });
+      Object.defineProperty(event, 'clipboardData', { value: { items: [{ kind: 'file', type: file.type, getAsFile: () => file }], files: [file] } });
+      u.input.dispatchEvent(event);
+    },
+    // The first or the second that is still being read.
+    async finish(index = 0) {
+      await waitFor(() => reads[index], 'a picture to read');
+      reads.splice(index, 1)[0]();
+      for (let i = 0; i < 20; i++) await flush();
+    },
+    names: () => [...u.document.querySelectorAll('.next-composer-attachment-name')].map(node => node.textContent),
+  };
+}
+
+test('two pictures pasted one after the other both arrive, in the order they were pasted', async t => {
+  const u = fixture(t), pictures = heldReads(u);
+  pictures.pick('one.png'); pictures.pick('two.png');
+  await pictures.finish(1); await pictures.finish();
+  assert.deepEqual(pictures.names(), ['one.png', 'two.png']);
+  u.send.click();
+  await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the message');
+  assert.deepEqual(u.calls.find(call => call.type === 'sendTurn').args[2].map(item => item.name), ['one.png', 'two.png']);
+});
+
+test('a picture still being read when the chat is left is in that chat again, and in no other', async t => {
+  const u = fixture(t), pictures = heldReads(u);
+  const open = streamId => mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread, streamId,
+    drafts: u.drafts, cc: u.cc, chatStore: u.chatStore, env: u.env, recorder: u.recorder });
+  pictures.pick('one.png'); await flush(); await u.controller.dispose();
+  const other = open('fixture:other'); t.after(() => other.dispose());
+  await pictures.finish();
+  assert.deepEqual(pictures.names(), []);
+  await other.dispose();
+  const back = open('fixture:chat'); t.after(() => back.dispose());
+  assert.deepEqual(pictures.names(), ['one.png']);
+});
+
+test('a picture pasted while a message uploads goes with the next one, without the sent words', async t => {
+  let finish;
+  const u = fixture(t, { upload: () => finish ? { ok: true, blob_sha: 'b'.repeat(64) }
+    : new Promise(resolve => { finish = () => resolve({ ok: true, blob_sha: 'a'.repeat(64) }); }) }), pictures = heldReads(u);
+  u.input.value = 'first words'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  pictures.pick('one.png'); await pictures.finish();
+  u.send.click(); await waitFor(() => finish, 'the held upload');
+  pictures.pick('two.png'); await pictures.finish(); finish();
+  const sent = () => u.calls.filter(call => call.type === 'sendTurn').map(call => [call.args[1], ...call.args[2].map(item => item.name)]);
+  await waitFor(() => sent().length, 'the message');
+  assert.deepEqual([sent(), pictures.names(), u.input.value], [[['first words', 'one.png']], ['two.png'], '']);
+  u.send.click(); await waitFor(() => sent().length === 2, 'the next message');
+  assert.deepEqual(sent()[1], ['', 'two.png']);
+});
+
+test('Send waits until every picture is read', async t => {
+  const u = fixture(t), pictures = heldReads(u);
+  u.input.value = 'with both'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  pictures.pick('one.png'); pictures.pick('two.png'); await pictures.finish();
+  u.send.click(); await flush();
+  assert.equal(u.document.querySelector('[role="alert"]').textContent, 'Wait for the images to finish loading before sending.');
+  assert.equal(u.calls.length, 0);
+  await pictures.finish(); u.send.click();
+  await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the message');
+  assert.equal(u.calls.find(call => call.type === 'sendTurn').args[2].length, 2);
+});
+
+test('a picture that is never read leaves after a minute and says so, the rest of the draft stays', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const u = fixture(t), pictures = heldReads(u);
+  u.input.value = 'words'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  pictures.pick('one.png'); await pictures.finish();
+  pictures.pick('two.png'); await flush(); await u.controller.dispose();
+  t.mock.timers.tick(60000); await flush();
+  const back = mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread, streamId: 'fixture:chat',
+    drafts: u.drafts, cc: u.cc, chatStore: u.chatStore, env: u.env, recorder: u.recorder });
+  t.after(() => back.dispose());
+  const state = () => [u.input.value, pictures.names(), u.document.querySelector('[role="alert"]').textContent];
+  assert.deepEqual(state(), ['words', ['one.png'], 'This image could not be read.']);
+  await pictures.finish();
+  assert.deepEqual(state(), ['words', ['one.png'], 'This image could not be read.'], 'a late result changes nothing');
+  u.send.click(); await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the message');
+  assert.deepEqual(u.calls.find(call => call.type === 'sendTurn').args[2].map(item => item.name), ['one.png']);
+});

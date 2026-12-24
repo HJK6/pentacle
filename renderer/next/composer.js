@@ -7,15 +7,14 @@ const {
   MAX_DURATION_S,
 } = require('../web_voice');
 const { createDraftClaim, ALREADY_SENDING } = require('./draft_claim');
+const { draftRecord } = require('./draft_records');
 
 const MAX_TEXTAREA_HEIGHT = 160;
 const VOICE_SAMPLE_MS = 70;
 const HIDDEN_START = 'Recording did not start because the page was hidden.';
 const VOICE_VISIBLE_BARS = 110;
 const VOICE_BUBBLE_BARS = 22;
-const ATTACHMENT_LIMIT = 5;
-const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
-const ATTACHMENT_MIMES = new Set(['image/jpeg', 'image/png']);
+const IMAGES_LOADING = 'Wait for the images to finish loading before sending.';
 
 let captureOwner = null;
 let voiceRequest = 0;
@@ -51,57 +50,9 @@ function makeButton(document, className, label, marker) {
 // A remount shares the draft record while its first send still uploads or
 // checks registration.
 const draftClaims = new WeakMap();
-const draftViews = new WeakMap();
 function draftClaim(draft) {
   if (!draftClaims.has(draft)) draftClaims.set(draft, createDraftClaim());
   return draftClaims.get(draft);
-}
-
-function makeDraftRecord(drafts, key) {
-  const previous = drafts.get(key);
-  const record = previous && typeof previous === 'object'
-    ? previous
-    : { text: typeof previous === 'string' ? previous : '', attachments: [], version: 0 };
-  if (typeof record.text !== 'string') record.text = '';
-  if (!Array.isArray(record.attachments)) record.attachments = [];
-  if (!Number.isSafeInteger(record.version)) record.version = 0;
-  drafts.set(key, record);
-  return record;
-}
-
-function randomId(env, prefix) {
-  const uuid = env.crypto?.randomUUID?.();
-  return uuid ? `${prefix}-${uuid}` : `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-}
-
-function readFileAsDataBase64(file, env) {
-  const Reader = env.FileReader || globalThis.FileReader;
-  if (!Reader) return Promise.reject(new Error('Image reading is unavailable in this browser.'));
-  return new Promise((resolve, reject) => {
-    const reader = new Reader();
-    reader.onload = () => {
-      const value = String(reader.result || '');
-      resolve(value.includes(',') ? value.slice(value.indexOf(',') + 1) : value);
-    };
-    reader.onerror = () => reject(reader.error || new Error('Failed to read image.'));
-    reader.readAsDataURL(file);
-  });
-}
-
-function readImageDimensions(previewUrl, env) {
-  const ImageClass = env.Image || globalThis.Image;
-  if (!ImageClass) return Promise.resolve({});
-  return new Promise(resolve => {
-    const image = new ImageClass();
-    image.onload = () => resolve({ width: image.naturalWidth || undefined, height: image.naturalHeight || undefined });
-    image.onerror = () => resolve({});
-    image.src = previewUrl;
-  });
-}
-
-function decodedBase64Length(value) {
-  const padding = (String(value).match(/=+$/) || [''])[0].length;
-  return Math.floor(String(value).length * 3 / 4) - padding;
 }
 
 /**
@@ -135,6 +86,7 @@ function mountComposer({
   submitText,
   submitMedia,
   onImagesChanged,
+  onSavedImageRemoved,
   claimSubmission,
   onClaimUnavailable,
   registered,
@@ -154,10 +106,8 @@ function mountComposer({
   const initialStreamId = resolveStreamId();
   const key = String(initialStreamId || draftKey || '');
   if (!key) throw new TypeError('A stream id or draft key is required.');
-  const draft = makeDraftRecord(draftMap, key);
+  const draft = draftRecord(draftMap, key, env), pictures = draft.pictures;
   const capture = recorder || createBrowserRecorder(env, recorderOptions);
-  const maxAttachments = Math.min(ATTACHMENT_LIMIT, Math.max(1, Math.floor(Number(env.PentacleChatCore?.MAX_CHAT_ATTACHMENTS) || ATTACHMENT_LIMIT)));
-  const urlApi = env.URL || globalThis.URL;
 
   const element = document.createElement('div');
   element.className = 'next-composer';
@@ -232,7 +182,6 @@ function mountComposer({
   let pendingReply = null;
   let pendingVoiceGeneration = 0;
   let awaitingVoiceRow = false;
-  let attachmentGeneration = 0, preparing = 0;
   let fileGeneration = 0;
 
   function currentStreamId() {
@@ -248,7 +197,7 @@ function mountComposer({
   // Nothing newer waits in this box: no words, pictures or recording. A voice
   // message still on its way counts, unless it is the one just handed over.
   function isClear(takeId) {
-    return !input.value && !draft.attachments.length && !preparing && (voicePhase === 'idle'
+    return !input.value && !pictures.items.length && (voicePhase === 'idle'
       || (voicePhase === 'sending' && !!takeId && pendingTake?.snapshot().id === takeId));
   }
 
@@ -262,7 +211,7 @@ function mountComposer({
 
   function updateControls() {
     const hasText = !!input.value.trim();
-    const hasAttachments = draft.attachments.length > 0;
+    const hasAttachments = pictures.items.some(item => !item.reading);
     attachButton.hidden = textOnly;
     attachButton.disabled = textOnly;
     fileInput.disabled = textOnly;
@@ -277,14 +226,14 @@ function mountComposer({
   function setDraftText(value) {
     draft.text = String(value ?? '');
     draft.version++;
-    draftMap.set(key, draft);
     updateControls();
     fitInput();
   }
 
   function renderAttachments() {
     attachmentTray.replaceChildren();
-    for (const item of draft.attachments) {
+    for (const item of pictures.items) {
+      if (item.reading) continue;
       const chip = document.createElement('div');
       chip.className = 'next-composer-attachment';
       chip.dataset.attachmentId = item.id;
@@ -304,85 +253,18 @@ function mountComposer({
     }
   }
 
-  function releaseAttachment(item) {
-    if (!item?.sent && item?.previewUrl) urlApi?.revokeObjectURL?.(item.previewUrl);
-  }
-
   function removeAttachment(id) {
-    const index = draft.attachments.findIndex(item => item.id === id);
-    if (index < 0) return;
-    const [removed] = draft.attachments.splice(index, 1);
-    releaseAttachment(removed);
-    draft.version++;
-    draftMap.set(key, draft);
+    const removed = pictures.items.find(item => item.id === id);
+    if (!removed) return;
     setError('');
-    renderAttachments();
-    updateControls();
-    onImagesChanged?.();
+    pictures.drop([removed]);
+    if (removed.saved) onSavedImageRemoved?.();
   }
 
   async function addFiles(files) {
-    if (textOnly) return;
-    preparing++;
-    try { await prepareImages(files); }
-    finally { preparing--; }
-  }
-
-  async function prepareImages(files) {
-    const selected = Array.from(files || []);
-    if (!selected.length) return;
-    const generation = ++attachmentGeneration;
+    if (textOnly || !files?.length) return;
     setError('');
-    const accepted = selected.filter(file => file && ATTACHMENT_MIMES.has(String(file.type || '').toLowerCase()));
-    if (accepted.length !== selected.length) setError('Only JPEG and PNG image attachments are supported.');
-    for (const file of accepted) {
-      if (draft.attachments.length >= maxAttachments) {
-        setError(`At most ${maxAttachments} images can be attached.`);
-        break;
-      }
-      const bytes = Number(file.size);
-      if (!bytes || !Number.isSafeInteger(bytes) || bytes > ATTACHMENT_MAX_BYTES) {
-        setError(bytes ? 'Each image must be 25 MiB or smaller.' : 'Empty images cannot be attached.');
-        continue;
-      }
-      const previewUrl = urlApi?.createObjectURL?.(file);
-      if (!previewUrl) {
-        setError('Image preview is unavailable in this browser.');
-        continue;
-      }
-      try {
-        const [dataBase64, dimensions] = await Promise.all([
-          readFileAsDataBase64(file, env),
-          readImageDimensions(previewUrl, env),
-        ]);
-        if (disposed || generation !== attachmentGeneration) {
-          urlApi.revokeObjectURL(previewUrl);
-          continue;
-        }
-        if (!dimensions.width || !dimensions.height || decodedBase64Length(dataBase64) !== bytes) {
-          throw new Error('This JPEG or PNG image could not be decoded.');
-        }
-        if (draft.attachments.length >= maxAttachments) {
-          urlApi.revokeObjectURL(previewUrl);
-          setError(`At most ${maxAttachments} images can be attached.`);
-          break;
-        }
-        draft.attachments.push({
-          id: randomId(env, 'att'), name: file.name || 'image', mime: file.type,
-          bytes, dataBase64, previewUrl, width: dimensions.width, height: dimensions.height,
-        });
-        draft.version++;
-        draftMap.set(key, draft);
-      } catch (reason) {
-        urlApi.revokeObjectURL(previewUrl);
-        setError(reason instanceof Error ? reason.message : 'This image could not be read.');
-      }
-    }
-    if (!disposed && generation === attachmentGeneration) {
-      renderAttachments();
-      updateControls();
-      onImagesChanged?.();
-    }
+    await pictures.pick(files);
   }
 
   async function uploadAttachments(items) {
@@ -413,27 +295,21 @@ function mountComposer({
     if (disposed || draftOnly) return;
     if (scoped) {
       if (sendButton.disabled || sendPending) return;
-      if (preparing) {
-        setError('Wait for the images to finish loading before sending.');
-        return;
-      }
-      if (!draft.attachments.length) {
+      if (pictures.reading()) { setError(IMAGES_LOADING); return; }
+      if (!pictures.items.length) {
         if (input.value.trim()) await submitText(input.value);
         return;
       }
-      const images = draft.attachments.slice(), version = draft.version;
+      const images = pictures.items.slice(), version = draft.version;
       const release = claimSubmission();
       if (!release) { await onClaimUnavailable(); return; }
       sendPending = true;
       setError('');
       try {
         const attachments = await uploadAttachments(images);
-        if (disposed || preparing || version !== draft.version) throw new Error('Draft changed. Check your message and send again.');
-        const saved = await submitMedia(input.value, { attachments }, undefined, () => {
-          for (const image of images) releaseAttachment(image);
-          draft.attachments = draft.attachments.filter(item => !images.includes(item));
-          if (!disposed) { renderAttachments(); updateControls(); }
-        }, release);
+        if (disposed || version !== draft.version || images.some(item => !pictures.items.includes(item))) throw new Error('Draft changed. Check your message and send again.');
+        const saved = await submitMedia(input.value, { attachments }, undefined,
+          carried => pictures.drop(images.filter((_, index) => !carried || carried.includes(attachments[index].key))), release);
         if (!saved) throw new Error('Could not save the images. Check the thread and try again.');
       } catch (reason) {
         setError(reason.message || 'Image upload failed.');
@@ -442,7 +318,8 @@ function mountComposer({
     }
     const stream = currentStreamId();
     const literal = input.value;
-    const attachments = draft.attachments.slice();
+    if (!sendPending && pictures.reading()) { setError(IMAGES_LOADING); return; }
+    const attachments = pictures.items.slice();
     if (sendPending || (!literal.trim() && !attachments.length)) return;
     if (!stream) { setError('Select a connected chat before sending.'); return; }
     // The line this message answers is fixed here: a later label is another message's.
@@ -453,7 +330,6 @@ function mountComposer({
     const text = session?.session_kind === 'assistant_composite' ? literal : literal.trim();
     const textAtSend = literal;
     const versionAtSend = draft.version;
-    const attachmentIds = new Set(attachments.map(item => item.id));
     const claim = draftClaim(draft), release = claim.take();
     if (!release) {
       setError(ALREADY_SENDING);
@@ -471,13 +347,8 @@ function mountComposer({
     };
     const admitted = () => {
       const unchanged = draft.text === textAtSend && versionAtSend === draft.version;
-      const priorCount = draft.attachments.length;
-      for (const item of attachments) item.sent = true;
-      draft.attachments = draft.attachments.filter(item => !attachmentIds.has(item.id));
-      if (unchanged) draft.text = '';
-      if (unchanged || draft.attachments.length !== priorCount) draft.version++;
-      draftMap.set(key, draft);
-      for (const sync of draftViews.get(draft)) sync();
+      if (unchanged) { draft.text = ''; draft.version++; }
+      pictures.drop(attachments, true);
       finish();
       queueMicrotask(() => onSent?.(optimisticId, isClear(), reply));
     };
@@ -903,26 +774,21 @@ function mountComposer({
   fitInput();
   updateControls();
 
-  let mountedViews = draftViews.get(draft);
-  if (!mountedViews) { mountedViews = new Set(); draftViews.set(draft, mountedViews); }
-  const syncDraft = () => { if (!disposed) { input.value = draft.text; renderAttachments(); updateControls(); fitInput(); } };
-  mountedViews.add(syncDraft);
+  const unwatch = pictures.watch(message => {
+    if (input.value !== draft.text) input.value = draft.text;
+    renderAttachments(); updateControls(); fitInput();
+    if (message) setError(message);
+    onImagesChanged?.();
+  });
+  setError(pictures.takeNotice());
 
   return {
     element,
     focus() { input.focus(); },
     // Update only this mounted editor; no synthetic input event or persistence.
     // A recovered draft persists uploaded references only, never local preview URLs.
-    savedImages() { return draft.attachments.flatMap(item => item.saved ? [item.saved] : []); },
-    clearAttachments() {
-      for (const item of draft.attachments) releaseAttachment(item);
-      draft.attachments = []; draft.version++; renderAttachments(); updateControls();
-    },
-    setSavedImages(images) {
-      if (!scoped || !images?.length || draft.attachments.length) return;
-      draft.attachments = images.map((saved, index) => ({ saved, id: 'saved-' + index, name: 'Image ' + (index + 1) }));
-      renderAttachments(); updateControls();
-    },
+    savedImages() { return pictures.items.flatMap(item => item.saved ? [item.saved] : []); },
+    setSavedImages(images) { if (scoped) pictures.restore(images); },
     setText(value) { input.value = String(value ?? ''); setDraftText(input.value); },
     setPlaceholder(value) {
       if (input.placeholder === value) return;
@@ -936,18 +802,16 @@ function mountComposer({
     cancelRecording,
     async dispose() {
       if (disposed) return;
-      mountedViews.delete(syncDraft);
+      unwatch();
       await cancelRecording();
       disposed = true;
-      attachmentGeneration++;
-      if (scoped) draft.attachments.forEach(releaseAttachment);
       for (const [target, type, handler] of listeners) target.removeEventListener(type, handler);
       listeners.length = 0;
       element.remove();
       releaseCapture();
     },
     snapshot() {
-      return { streamId: currentStreamId(), voicePhase, draft: draft.text, attachmentCount: draft.attachments.length };
+      return { streamId: currentStreamId(), voicePhase, draft: draft.text, attachmentCount: pictures.items.length };
     },
   };
 }

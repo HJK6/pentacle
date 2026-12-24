@@ -75,7 +75,8 @@ function createThreadOutbox({ store, scope, clientId } = {}) {
     // A newer edit can already exist. Claim the exact submitted revision
     // inside the intent transaction so a stale tab cannot send it again.
     const claim = key('draft-claim', intent.thread_id, draftVersion);
-    if (await tx.get(claim)) throw Object.assign(new Error('Draft already sent'), { code: 'draft_claimed' });
+    const requestId = await tx.get(claim);
+    if (requestId) throw Object.assign(new Error('Draft already sent'), { code: 'draft_claimed', requestId });
     await tx.put(claim, intent.request_id);
     if (current.version === draftVersion) {
       if (current.text !== intent.input) throw new Error('Thread draft does not match intent');

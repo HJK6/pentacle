@@ -5,10 +5,11 @@ const { createThreadRecordRecovery } = require('./thread_record_recovery');
 const { threadMedia, closedDecision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { mountDeliveryRow, mountDeliveryWorking } = require('./delivery_controls');
 const { ALREADY_SENDING } = require('./draft_claim');
+const { createDraftPictures } = require('./draft_records');
 
 async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, actions, makeIntent, getShow, isCurrent, isCurrentRead = isCurrent,
   leadChange, transcriptHost,
-  cc, mediaEnabled = false, recordEnabled = false, pendingEnabled = false, onSends = () => {}, onSaved = () => {}, onReply = () => {}, onDelivery = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView, recorderOptions, confirmationReads, latestRead }) {
+  cc, mediaEnabled = false, recordEnabled = false, pendingEnabled = false, onSends = () => {}, onSaved = () => {}, onReply = () => {}, onDelivery = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView, pictures = createDraftPictures(env), recorderOptions, confirmationReads, latestRead }) {
   if (typeof compose !== 'function' || !thread?.id || !outbox || !draftQueue || !actions || typeof makeIntent !== 'function' || typeof getShow !== 'function'
       || typeof isCurrent !== 'function' || typeof isCurrentRead !== 'function' || typeof acquirePreparation !== 'function') throw new TypeError('Thread composer dependencies required');
   const draft = await draftQueue.load(thread.id, outbox);
@@ -20,13 +21,13 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
     resumedIntent = prior.intent;
   }
   if (isCurrentRead() !== true) throw new Error('Thread scope unavailable');
-  const drafts = new Map([[`thread:${thread.id}`, { text: draft.text ?? '', attachments: [], version: 0 }]]);
+  const drafts = new Map([[`thread:${thread.id}`, { text: draft.text ?? '', version: 0, pictures }]]);
   const transcript = transcriptHost || host.parentElement?.querySelector('.threads-history');
   const ownVoice = transcriptHost ? null : host.ownerDocument.createElement('div'), claim = draftQueue.claim(thread.id);
   if (ownVoice) ownVoice.className = 'voice-host';
   const composer = compose({ host, transcript: transcriptHost || (transcript ? ownVoice : undefined), cc, streamId: mediaEnabled ? `thread:${thread.id}` : '', draftKey: `thread:${thread.id}`, drafts,
     placeholder: `Message ${thread.title}`, env, recorderOptions, submitText: submit,
-    submitMedia: mediaEnabled ? submit : undefined, claimSubmission: claim.take, onClaimUnavailable: settleDuplicate, onImagesChanged: () => changed() });
+    submitMedia: mediaEnabled ? submit : undefined, claimSubmission: claim.take, onClaimUnavailable: settleDuplicate, onImagesChanged: () => update(), onSavedImageRemoved: () => changed() });
   if (ownVoice) transcript?.append(ownVoice);
   const input = host.querySelector('[data-next-message]');
   const send = host.querySelector('[data-next-send]');
@@ -50,9 +51,9 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
   const onWorking = id => working.update(id);
   const recordHost = host.ownerDocument.createElement('div'); recordHost.className = 'thread-recovery';
   let records;
-  let pending = Promise.resolve(draft.version), disposed = false, sending = false, storageFailed = draft.failed === true;
+  // The stored revision a Send takes. None is left once a message has taken it.
+  let pending = draft.version ? Promise.resolve(draft.version) : null, disposed = false, sending = false, storageFailed = draft.failed === true;
   let draftVersion = 0, attemptedVersion = -1, sendGeneration = 0, intentError = '';
-  composer.setSavedImages(draft.attachments ?? resumedIntent?.attachments);
   let submittingVersion;
   let voiceHandoff;
   const turnStates = new Map(restored.map(item => [item.intent.request_id, item.state]));
@@ -245,6 +246,7 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
     update();
   };
   const changed = () => { resumedIntent = null; draftVersion++; intentError = ''; saveCurrent(); };
+  composer.setSavedImages(draft.attachments ?? resumedIntent?.attachments);
   async function settleDuplicate() {
     const revision = draftVersion, settled = claim.settled();
     intentError = ALREADY_SENDING; announce();
@@ -256,7 +258,7 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
       const saved = await outbox.readDraftSnapshot(thread.id);
       if (!readable() || draftVersion !== revision) return;
       if (saved.version > version && !saved.text && !saved.attachments?.length) {
-        composer.setText(''); composer.clearAttachments(); draftVersion++; resumedIntent = null;
+        composer.setText(''); composer.setSavedImages(); draftVersion++; pending = null; resumedIntent = null;
         onSaved(); void records?.reload().catch(() => {}); update();
       }
     } catch (_) { /* The original draft remains available for a later explicit send. */ }
@@ -270,7 +272,9 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
     if (recordingId && recordEnabled) voiceHandoff = { id: recordingId, complete: consumeImages };
     const version = draftVersion, generation = ++sendGeneration;
     submittingVersion = version;
-    const prior = resumedIntent?.input === text && !recordingId ? resumedIntent : null;
+    const same = !media || JSON.stringify(threadMedia(media)) === JSON.stringify(threadMedia({ attachments: resumedIntent?.attachments }));
+    const prior = resumedIntent?.input === text && !recordingId && same ? resumedIntent : null;
+    if (!recordingId && !prior && !pending) saveCurrent();
     let intent, result, record = false, committed = false, persisting = false, release = () => {};
     const delivery = left => onDelivery({ id: intent.request_id, left, result, clear: composer.isClear(recordingId), closeBox: composer.dispose });
     try {
@@ -294,7 +298,7 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
           if (!recordingId) { attemptedVersion = version; resumedIntent = null; }
           if (record) records.track(intent.request_id);
           else turnStates.set(intent.request_id, 'pending');
-          if (!recordingId && readable() && draftVersion === version) { composer.setText(''); draftVersion++; }
+          if (!recordingId && readable() && draftVersion === version) { composer.setText(''); draftVersion++; pending = null; }
           if (sendGeneration === generation) { sending = false; update(); }
           announce();
           if (!record) void refreshRecovery().catch(() => {});
@@ -312,8 +316,10 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
       else if (record && result?.state === 'saved' && readable()) onSaved();
     } catch (error) {
       if (readable() && error?.code === 'draft_claimed') {
+        // Only the pictures that message carried are sent.
+        const sent = (await outbox.records?.list(thread.id).catch(() => []))?.find(row => row.intent.request_id === error.requestId);
         if (draftVersion === version) {
-          consumeImages?.(); composer.setText(''); draftVersion++; resumedIntent = null;
+          consumeImages?.((sent?.intent.attachments ?? []).map(image => image.key)); composer.setText(''); draftVersion++; pending = null; resumedIntent = null;
         }
         void records?.reload().catch(() => {});
         onSaved();
@@ -354,7 +360,7 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
     transcript?.removeEventListener('click', sendAction);
     input.removeEventListener('input', changed);
     saveAgain.removeEventListener('click', saveCurrent);
-    await composer.dispose(); ownVoice?.remove(); await pending.catch(() => {});
+    await composer.dispose(); ownVoice?.remove(); await pending?.catch(() => {});
     notice?.remove(); status.remove(); saveAgain.remove(); recovery.remove(); recordHost.remove(); }, flush: () => pending,
   async refreshStatuses() {
     if (leadChange && readable()) {
