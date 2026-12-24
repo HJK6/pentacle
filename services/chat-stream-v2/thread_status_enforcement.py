@@ -17,10 +17,13 @@ log = logging.getLogger(__name__)
 
 LABELS = frozenset({"decision", "objective", "query"})
 ACTIVATION = "thread.status.enforcement.activation"
+# Earlier daemons overwrite ACTIVATION at each enable and never touch this one.
+START = "thread.status.enforcement.start"
 TABLE = "v2_thread_status_coverage"
 INPUT_KINDS = ("operator_message", "direct_message")
 COVERAGE_KINDS = (*INPUT_KINDS, "answer", "report")
 SOURCE_ERRORS = (RetentionError, ValueError, sqlite3.Error, OSError, KeyError, TypeError)
+UNAVAILABLE = "thread_ledger_source_unavailable"
 
 
 def initialize(conn):
@@ -40,6 +43,7 @@ def initialize(conn):
         audit_id INTEGER PRIMARY KEY, actor TEXT NOT NULL, actor_generation TEXT,
         old_value TEXT NOT NULL, new_value TEXT NOT NULL, ruling_message_id TEXT UNIQUE,
         reason TEXT NOT NULL, created_at TEXT NOT NULL)""")
+    _pin(conn)
 
 
 def record_setting(conn, actor, generation, value, reference=None, reason="Direct operator setting"):
@@ -84,14 +88,23 @@ def activate(conn):
     frontier = _frontier(conn)
     if frontier is None:
         raise ValueError("thread_status_enforcement_source_unavailable")
-    conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+    # The first activation fixes the start. Switching off and on again does not move it.
+    conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO NOTHING",
                  (ACTIVATION, json.dumps({"saved_at": tags.timestamp(), "frontier": frontier}, sort_keys=True)))
+    _pin(conn)
+
+
+def _pin(conn):
+    conn.execute("INSERT INTO kv(k,v) SELECT ?,v FROM kv WHERE k=? ON CONFLICT(k) DO NOTHING", (START, ACTIVATION))
 
 
 def activation(conn):
-    if not enabled(conn):
-        return None
-    row = conn.execute("SELECT v FROM kv WHERE k=?", (ACTIVATION,)).fetchone()
+    return cutoff(conn) if enabled(conn) else None
+
+
+def cutoff(conn):
+    """Where counting started, also while it is switched off."""
+    row = conn.execute("SELECT v FROM kv WHERE k=?", (START,)).fetchone()
     return json.loads(row[0]) if row else None
 
 
@@ -119,37 +132,60 @@ def ordinary_scope(conn, ledger, identity):
         return False
 
 
+def _after_start(conn, row, start):
+    """Whether an operator input was admitted after the pinned start. This never changes for a message."""
+    from thread_status import _input_position
+
+    if row["author"] != "operator":
+        return False
+    position = _input_position(conn, row)
+    if position is not None and position[0] == "receipts":
+        from store import _send_is_alias
+
+        receipts = tags.receipt_rows(conn, row["subject_id"], row["subject_stream"]).fetchall()
+        landed = next((receipt for receipt in receipts if receipt["receipt_rowid"] == position[1]), None)
+        if not landed or not tags.direct_receipt(landed) or not landed["receipt_id"] or _send_is_alias(landed):
+            return False
+        claims = [receipt["receipt_rowid"] for receipt in receipts
+                  if receipt["actor_trusted"] == 1 and receipt["actor_stream_id"] == landed["actor_stream_id"]]
+        position = ("receipts", min(claims)) if claims else None
+    elif position is not None and position[0] != "routes":
+        # A tell's earliest durable reservation, rather than its later
+        # landed timestamp, fixes which side of activation it belongs to.
+        from thread_peer_ingress import retained_tell
+        receipt = retained_tell(conn, row["pointer"]["tell_id"], row["pointer"].get("receipt_source"))
+        if (receipt is None or receipt["filing_rowid"] != position[1]
+                or receipt["created_at"] <= tags.instant(start["saved_at"]).timestamp()):
+            return False
+    return position is not None and position[1] > start["frontier"][position[0]]
+
+
+def counted(conn, subjects):
+    """The operator messages among these that count, also when a reader may no longer see them."""
+    from thread_ledger import _entry_out
+    from thread_status import SOURCE_FIELDS
+
+    start = cutoff(conn)
+    subjects = [subject for subject in subjects if subject[0] in INPUT_KINDS]
+    if start is None or not subjects:
+        return frozenset()
+    try:
+        rows = map(_entry_out, conn.execute("""SELECT e.* FROM json_each(?) ids CROSS JOIN v2_thread_entries e
+            ON e.subject_kind=json_extract(ids.value,'$[0]') AND e.subject_stream=json_extract(ids.value,'$[1]')
+            AND e.subject_id=json_extract(ids.value,'$[2]')""", (json.dumps(subjects),)))
+        return frozenset(tuple(row[field] for field in SOURCE_FIELDS) for row in rows if _after_start(conn, row, start))
+    except SOURCE_ERRORS as exc:
+        raise ValueError(UNAVAILABLE) from exc
+
+
 def _eligible(conn, ledger, thread_id, actor, row, start):
-    from thread_status import _input_position, _resolve_row
+    from thread_status import _resolve_row
 
     if row["subject_kind"] in INPUT_KINDS:
-        if row["author"] != "operator":
-            return None
         try:
-            position = _input_position(conn, row)
-            if position is not None and position[0] == "receipts":
-                from store import _send_is_alias
-
-                receipts = tags.receipt_rows(conn, row["subject_id"], row["subject_stream"]).fetchall()
-                landed = next((receipt for receipt in receipts if receipt["receipt_rowid"] == position[1]), None)
-                if not landed or not tags.direct_receipt(landed) or not landed["receipt_id"] or _send_is_alias(landed):
-                    return None
-                claims = [receipt["receipt_rowid"] for receipt in receipts
-                          if receipt["actor_trusted"] == 1 and receipt["actor_stream_id"] == landed["actor_stream_id"]]
-                position = ("receipts", min(claims)) if claims else None
-            elif position is not None and position[0] != "routes":
-                # A tell's earliest durable reservation, rather than its later
-                # landed timestamp, fixes which side of activation it belongs to.
-                from thread_peer_ingress import retained_tell
-                receipt = retained_tell(conn, row["pointer"]["tell_id"], row["pointer"].get("receipt_source"))
-                if (receipt is None or receipt["filing_rowid"] != position[1]
-                        or receipt["created_at"] <= tags.instant(start["saved_at"]).timestamp()):
-                    return None
-            if position is not None and position[1] > start["frontier"][position[0]]:
-                return _resolve_row(conn, ledger, actor, row)
+            return _resolve_row(conn, ledger, actor, row) if _after_start(conn, row, start) else None
         except SOURCE_ERRORS:
             return None
-        return None
     if tags.instant(row["happened_at"]) <= tags.instant(start["saved_at"]):
         return None
     source = _resolve_row(conn, ledger, actor, row)

@@ -1542,8 +1542,10 @@ The first save must contain an objective. Include only facts that changed.
 | Kind | Fields |
 | --- | --- |
 | `objective` | `text`, `source` |
-| `check` | stable `check_id`, `text`, `state` of `open` or `met`, `source` |
-| `decision` | `choice`, optional `reason`, optional `supersedes` sequence, `source` |
+| `check` | stable `check_id`, `text`, `state` of `open` or `met`, optional `supersedes` point, `source` |
+| `decision` | `choice`, optional `reason`, optional `supersedes` point, `source` |
+| `idea` | `text`, optional `supersedes` point, `source` |
+| `filing` | `point`, `home`. See [Points](#points-and-where-they-were-filed). |
 | `progress` | `result`, `next`, `owner`, or `outcome`. Optional `source`. |
 
 A source has the exact `subject_kind`, `subject_stream` and `subject_id`
@@ -1552,7 +1554,7 @@ its time and verifies live membership and original provenance, including
 operator admission for routed operator messages. A status fact cannot create
 an approval or stand in for checking a source. A check marked met needs its
 own evidence. Progress from tool work can omit its source. Keep the text
-public-safe. Each decision in a batch uses a distinct source. A reversal
+public-safe. One source can support several facts in a batch. A reversal
 supersedes one live decision by sequence. The original decision stays in
 history.
 
@@ -1597,11 +1599,87 @@ native Chat input occurrences are filed after the landed receipt and can
 be referenced before a final reply, once the source is visible. The exact
 read preserves the existing full-text audience checks.
 
+### Points and where they were filed
+
+A point is a decision, a requirement (a `check`) or an idea saved from an
+operator message. Its ID is the thread and the fact's sequence there, shown
+as `P12`. Numbers have gaps because other facts share the sequence. Only
+messages admitted after coverage first started make points. A decision from
+an answered question, an approved Design or a report stays an ordinary fact.
+
+Say where each point was filed in the same `thread update` call. A new point
+takes an inline `home`. A point saved earlier takes a `filing` change with its
+number:
+
+```json
+[
+  {"kind": "decision", "choice": "Use one list", "home": {"kind": "spec", "id": "spec_demo__list"},
+   "source": {"subject_kind": "direct_message", "subject_stream": "host:seat", "subject_id": "request-id"}},
+  {"kind": "filing", "point": 12, "home": {"kind": "goal", "id": "epic_demo"}},
+  {"kind": "filing", "point": 14, "home": {"kind": "dropped",
+   "source": {"subject_kind": "direct_message", "subject_stream": "host:seat", "subject_id": "later-request"}}}
+]
+```
+
+A home is a `spec`, `goal`, `lane`, `rule` or `contact` with an `id` of at
+most 200 characters, or `dropped`. The daemon makes two checks. A named spec
+or goal must be in the current work index, which can take a minute to show a
+new one. A drop needs an operator message in this thread as its source. The
+statement records its author and time. It is not proof that the home covers
+the point. A later statement replaces an earlier one, and an identical one
+changes nothing.
+
+The receipt's `points` array gives the index of each point change with its
+`id` and `point`, for new and unchanged facts. A retry with the same key
+returns the same array.
+
+Correct or split a point with `supersedes`. All children of a split name the
+parent in one batch. A replaced point is no longer open and cannot be split
+again. A requirement keeps its number while its text stays the same. New text
+under the same `check_id` makes a new point that needs its own statement.
+A fact from a message that does not count, such as one from before the start,
+never replaces a point or takes its number. A replaced point holds again while
+none of its successors has a visible message. After a merge the survivor's
+lead can cite only the survivor's own messages in a save.
+
+For the current lead and the desk, the first status page has `open_points`,
+which lists every point without a statement, and `filing_position`, which
+moves with each saved point or statement. The thread revision does not move
+with them. Ideas appear only in point reads, because released clients refuse
+a status page with an unknown kind. A daemon that predates ideas shows one as
+an open check and keeps its number.
+
+Read points by their home or by their message:
+
+```sh
+agent-orch thread-ledger thread points --spec spec_demo__list --json
+agent-orch thread-ledger thread points --goal epic_demo --json
+agent-orch thread-ledger thread points --message '{"subject_kind":"direct_message","subject_stream":"host:seat","subject_id":"request-id"}' --json
+```
+
+The wire operation is `thread_ledger.thread.points` with exactly one of
+`spec`, `goal` or `source`. It returns up to 100 `points` and `next`,
+which is null on the last page. Pass it as `after` (`--after`) for the
+next page. A marker from which the reader may read nothing is refused as
+`thread_point_invalid`, whether its thread is unknown or hidden. Each
+point has its thread, number, kind, text, source, the message's opening
+words, its home and who filed it. A read by message also returns
+replaced points with `replaced_by`. Every read checks access to the
+thread and that the exact message is still visible to the reader, and
+omits the rest. The checks run again before the page is returned, and
+`next` follows from what is left. A point from several messages stays
+while one of them is visible. A drop whose message is gone shows a null
+`source`. Points of a merged thread keep their original thread and
+number, and the survivor's lead can read them.
+
 ### Message coverage and reminders
 
 The operator setting `thread.status.enforcement.enabled` defaults to `off`.
-When enabled, coverage begins at the original input admission boundary, so
-filing an older message later creates no obligation. Coverage applies to
+Coverage begins at the input admission boundary of the first enable, so
+filing an older message later creates no obligation. Disabling and enabling
+again keeps that boundary, also when an earlier daemon ran in between. A
+message admitted while it was off counts once it
+is on again. Coverage applies to
 open ordinary singleton threads with verified public sources. It includes
 operator inputs, verified approved Designs and linked completed reports.
 
@@ -1648,9 +1726,8 @@ Definitely unsent coverage reminders are retired in the same transaction.
 Existing uncertain sends settle from their retained proof. The ordinary card
 policy resumes, and new classification hints are refused while disabled.
 Before rolling back to a daemon that predates the optional classification
-field, stop emitting that field and drain passes using it. A later enable
-establishes a new admission boundary. Previously claimed sources keep their
-claim.
+field, stop emitting that field and drain passes using it. Previously claimed
+sources keep their claim.
 
 ## Read the ledger
 

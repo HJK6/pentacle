@@ -9,7 +9,7 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "request", "rows.list", "rows.set", "rows.remove",
     "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list", "thread.file",
     "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply", "thread.take-back", "home.routes",
-    "thread.read.v2", "thread.answer.v2", "thread.pending-replies", "thread.reconcile-replies", "thread.update", "thread.status",
+    "thread.read.v2", "thread.answer.v2", "thread.pending-replies", "thread.reconcile-replies", "thread.update", "thread.status", "thread.points",
     "thread.merge.preview", "thread.merge", "thread.merge.undo.preview", "thread.merge.undo",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
@@ -18,7 +18,7 @@ FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "be
           "reply_set", "reply_subset", "next_final", "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
           "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
           "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags", "ruling_message_id", "due_at",
-          "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions")
+          "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions", "spec", "source", "after")
 
 
 def _filing_sequence(value):
@@ -41,6 +41,16 @@ def _json_list(message):
             raise argparse.ArgumentTypeError(message)
         return key
     return parse
+
+
+def _source(value):
+    try:
+        source = json.loads(value)
+    except ValueError:
+        source = None
+    if not isinstance(source, dict) or not {"subject_kind", "subject_stream", "subject_id"} <= set(source):
+        raise argparse.ArgumentTypeError("expected a JSON object with subject_kind, subject_stream and subject_id")
+    return {key: source[key] for key in ("subject_kind", "subject_stream", "subject_id")}
 
 
 _after_key = _json_list("expected the JSON next_key list from a --json timeline page")
@@ -133,6 +143,12 @@ def register(subparsers, handler):
     status.add_argument("thread_id")
     status.add_argument("--decisions", action="store_true", default=None)
     status.add_argument("--before", type=int, help="Exclusive sequence cursor from next_before")
+    points = verb(threads, "points", "List points by where they were filed or by their message", "thread.points")
+    chosen = points.add_mutually_exclusive_group(required=True)
+    chosen.add_argument("--spec", help="Spec ID named by a filing statement")
+    chosen.add_argument("--goal", help="Goal ID named by a filing statement")
+    chosen.add_argument("--message", dest="source", type=_source, help="JSON source object from a status or points read")
+    points.add_argument("--after", help="Continue from the next value of the page before")
     repair = verb(threads, "reconcile-replies", "Inspect or repair registered Chat receipts as desk",
                   "thread.reconcile-replies")
     repair.add_argument("--mode", choices=("preview", "apply", "reverse", "hold", "restore"), default="preview")

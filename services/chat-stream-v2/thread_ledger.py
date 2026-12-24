@@ -26,6 +26,7 @@ from thread_filing import (
 from _shared.specs_service import _resolve_specs_memory_root
 import thread_delivery_events as delivery
 import thread_peer_ingress as peer
+import thread_points
 import thread_lead_publish
 import thread_leads
 import thread_lead_delivery
@@ -71,7 +72,7 @@ UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "thread.append.status", "subscription.get",
                              "subscription.list", "rebuild", "rows.list", *thread_registry.READS, *thread_record.READS,
-                             thread_start.STATUS, thread_answer.READ, thread_status.READ, thread_home_route.READ, *thread_home.READS))
+                             thread_start.STATUS, thread_answer.READ, thread_status.READ, thread_points.READ, thread_home_route.READ, *thread_home.READS))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 #: kv key holding the episode of an announced initialize failure until a later boot recovers it.
@@ -250,7 +251,7 @@ def timeline_key(row):
 
 
 def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None,
-                  actor=None, work=False, home_stream=None, anchor_key=None, subjects=None):
+                  actor=None, work=False, home_stream=None, anchor_key=None, subjects=None, own=False):
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
     entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
@@ -277,7 +278,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     elif kind == "thread":
         # A native send can freeze tag writes. Include original routes as
         # membership alongside tags and immutable lifecycle events.
-        sources = json.dumps([identity] if home_stream else thread_registry.thread_source_ids(conn, identity))
+        sources = json.dumps([identity] if home_stream or own else thread_registry.thread_source_ids(conn, identity))
         # CROSS JOIN keeps the small membership set outside the lookup even
         # when ORDER BY/LIMIT would favor a scan of the global time index.
         handed = not home_stream and thread_home_route.handed_over(conn, "SELECT value FROM json_each(?)")
@@ -992,6 +993,7 @@ class ThreadLedger:
                 organization.initialize(conn)
                 thread_status.initialize(conn)
                 thread_status_enforcement.initialize(conn)
+                thread_points.initialize(conn)
                 initialize_about_links(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
@@ -1099,7 +1101,7 @@ class ThreadLedger:
     def wire_handlers(self):
         handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
         for action in ("thread.list", "thread.show", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
-                       *thread_home.READS, thread_status.READ):
+                       *thread_home.READS, thread_status.READ, thread_points.READ):
             handlers["thread_ledger." + action] = self._handle_operator_record
         handlers["thread_ledger.timeline"] = self._handle_milestone_timeline
         return handlers
@@ -1308,6 +1310,8 @@ class ThreadLedger:
                 return thread_home_route.day(conn, self, args)
             if action == thread_status.READ:
                 return thread_status.read(conn, self, args, role, actor, generation, auth)
+            if action == thread_points.READ:
+                return thread_points.read(conn, self, args, role, actor, generation, auth)
             if action == thread_status.UPDATE:
                 return thread_status.update(conn, self, args, role, actor, generation)
             if action.startswith("thread."):
@@ -1757,7 +1761,7 @@ class ThreadLedger:
             return result
         try:
             history = (action in {"tags", "audit", "thread.append.status", thread_record.STATUS,
-                                  thread_start.STATUS, thread_answer.READ, thread_status.READ}
+                                  thread_start.STATUS, thread_answer.READ, thread_status.READ, thread_points.READ}
                        or action in (thread_home.HISTORY, "thread.review")
                        or (action == "thread.list" and args.get("view") == "open_attention"
                            and args.get("overview") is True and args.get("include_context") is True)
@@ -1766,6 +1770,11 @@ class ThreadLedger:
             if action == thread_answer.READ:
                 # Recheck after the history snapshot in case the assignment changed during paging.
                 await self.store.read_feature(lambda c: thread_answer.confirm(c, self, args, auth, result["entries"]))
+            if action == thread_points.READ:
+                def confirm_points(conn):
+                    role, actor, generation = self._authorize(conn, action, auth)
+                    thread_points.confirm(conn, self, args, role, actor, generation, auth, result)
+                await self.store.read_feature(confirm_points, slow=True)
             if action == thread_status.READ:
                 def confirm(conn):
                     role, actor, generation = self._authorize(conn, action, auth)
