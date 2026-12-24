@@ -41,8 +41,9 @@ clients may ignore them:
   only when there are more. Read the whole log with `inspect_stream` and
   `event_tail: 0`. Other clients keep the complete log.
 - `no_connectors` on `spawn` starts a Claude seat without account tools; full
-  session rows show it. `schedule.insert` and the recurring verbs refuse it. Old
-  daemons ignore it and start the seat with every tool, so first offer
+  session rows show it. `schedule.insert`, `schedule.recurring.create` and
+  `schedule.recurring.update` refuse it; the other schedule verbs do not read it.
+  Old daemons ignore it and start the seat with every tool, so first offer
   `seat_no_connectors_v1` in an RPC hello and send the start only when the `ready`
   frame confirms it.
   [What it does and refuses](../services/agent-orch/README.md#start-a-claude-seat-without-account-tools).

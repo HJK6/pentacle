@@ -52,6 +52,7 @@ class FakeSessions:
             stream_id: {
                 "stream_id": stream_id, "status": "open", "role": role,
                 "qualified_spec_ids": [SPEC], "spec_binding_provenance": provenance,
+                "no_connectors": False,
             }
             for stream_id, role in (
                 ("hosta:requester", "worker"), ("hosta:participant", "worker"),
@@ -61,6 +62,10 @@ class FakeSessions:
 
     def get(self, stream_id: str):
         return self.rows.get(stream_id)
+
+    def live_row(self, stream_id: str):
+        row = self.rows.get(stream_id)
+        return dict(row) if row else None
 
     split = staticmethod(Sessions.split)
 
