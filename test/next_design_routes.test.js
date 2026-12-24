@@ -30,7 +30,6 @@ const ASSETS = {
   '/manifest.webmanifest': '{"start_url":"/"}',
   '/assets/favicon.fb6a0ab7fb20.png': 'fixture icon',
   '/assets/favicon-180.c12119759db9.png': 'fixture touch icon',
-  '/next/xterm.css': '/* fixture xterm stylesheet */',
   '/next/report.css': '/* fixture report viewer stylesheet */',
   '/next/style.css': '/* fixture Next stylesheet */',
   '/next/chat_core.bundle.js': '/* fixture chat core */',

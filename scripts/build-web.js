@@ -67,10 +67,19 @@ async function build({ minify = false } = {}) {
   const nextSource = path.join(RENDERER, 'next');
   const nextOut = path.join(OUT, 'next');
   fs.mkdirSync(nextOut, { recursive: true });
+  // The terminal library loads when a terminal first opens. Its files are named by their own
+  // content alone, so most releases keep them and a page opened before one can still load them.
+  const terminal = await esbuild.build({
+    entryPoints: { terminal: path.join(nextSource, 'terminal_part.js') }, bundle: true,
+    format: 'iife', globalName: 'PentacleTerminal', target: 'chrome134', platform: 'browser',
+    outdir: nextOut, entryNames: '[name]-[hash]', minify, metafile: true, absWorkingDir: ROOT, logLevel: 'info',
+  });
+  const terminalFile = ext => JSON.stringify('/next/' + path.basename(Object.keys(terminal.metafile.outputs).find(file => file.endsWith(ext))));
   await esbuild.build({
     entryPoints: [path.join(nextSource, 'entry.js')], bundle: true,
     format: 'iife', target: 'chrome134', platform: 'browser',
     outfile: path.join(nextOut, 'bundle.js'), minify,
+    define: { TERMINAL_SCRIPT: terminalFile('.js'), TERMINAL_STYLE: terminalFile('.css') },
     plugins: [rendererResolvePlugin()], logLevel: 'info',
   });
   for (const name of ['design', 'dashboard']) {
@@ -84,10 +93,9 @@ async function build({ minify = false } = {}) {
   fs.copyFileSync(path.join(nextSource, 'index.html'), path.join(nextOut, 'index.html'));
   fs.copyFileSync(path.join(nextSource, 'style.css'), path.join(nextOut, 'style.css'));
   fs.writeFileSync(path.join(nextOut, 'report.css'), reportStyles(fs.readFileSync(path.join(RENDERER, 'styles.css'), 'utf8')));
-  fs.copyFileSync(path.join(ROOT, 'node_modules', '@xterm', 'xterm', 'css', 'xterm.css'), path.join(nextOut, 'xterm.css'));
   await esbuild.build({
     entryPoints: [path.join(RENDERER, 'src/chat_core_entry.ts')], bundle: true,
-    format: 'iife', target: 'chrome134', outfile: path.join(nextOut, 'chat_core.bundle.js'),
+    format: 'iife', target: 'chrome134', outfile: path.join(nextOut, 'chat_core.bundle.js'), minify,
   });
   copyIcons(fs.readFileSync(path.join(nextSource, 'index.html'), 'utf8'));
   fs.cpSync(path.join(nextSource, 'fonts'), path.join(nextOut, 'fonts'), { recursive: true });

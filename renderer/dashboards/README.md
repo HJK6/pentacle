@@ -32,7 +32,9 @@ catalog managed by the [dashboard commands](../../services/agent-orch/README.md#
 Keep endpoints, tokens and the catalog root in an operator-owned local profile,
 outside public source. Restart/reload after changing that locator. Catalog content
 is fetched on view entry after app boot; publishing changes needs no rebuild or
-host restart. There is no catalog polling loop.
+host restart. There is no catalog polling loop; an open board follows a published
+catalog and is asked at its `poll_interval_ms` as described under
+[Open boards](../../docs/dashboards_view.md#runtime-catalog).
 
 `catalog_loader.js` discovers the exact `dashboard-catalog` asset and content
 type, retrieves it through its listed owner `stream_id`, and validates the whole

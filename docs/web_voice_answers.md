@@ -6,8 +6,10 @@ Use the send control when you are ready. The field uses the transcribed
 words immediately, without a transcript preview. For reports, check the
 staged items before [submitting the review](typed_question_cards.md#version-2-review).
 
-Leaving the question stops the recording and keeps typed text. Starting a
-recording elsewhere on the page can discard the previous take. See
+Leaving the question stops the recording and keeps typed text. So does a box
+that is off screen for two seconds. Starting a recording elsewhere on the page,
+in another box or a chat, discards the previous take. Hiding the page ends the
+recording and puts its words behind the typed text; nothing is sent. See
 [microphone selection](web_mic_source.md) for input settings.
 
 [Review controls](../renderer/next/question_voice.js) use

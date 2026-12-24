@@ -59,7 +59,7 @@ async function voiceRequestId(logicalId, target, generation, sequence) {
 }
 
 // docs/committed-outbound-send.md: the mandate a web voice take commits before its upload.
-async function voiceCommit({ id, streamId, generation, composite, clientBuild, audio, durationS }) {
+async function voiceCommit({ id, streamId, generation, composite, clientBuild, audio, durationS, replyToMessageId, expectedChat }) {
   const sequence = 1;
   const optimisticId = `voice-${id}`;
   const requestId = await voiceRequestId(id, streamId, generation, sequence);
@@ -67,6 +67,8 @@ async function voiceCommit({ id, streamId, generation, composite, clientBuild, a
     voice_operation: { version: 1, operation_id: id, origin_stream_id: streamId, origin_generation: generation, operation_kind: 'voice_chat', client_build: clientBuild },
     send_mandate: {
       version: 1, request_id: requestId, optimistic_id: optimisticId, ...(composite ? { msg_id: optimisticId } : {}), sequence,
+      ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
+      ...(expectedChat ? { expected_chat: expectedChat } : {}),
       meta: { voice: { duration_s: durationS } }, client_build: clientBuild,
       original_request: { protocol: 'voice-v1', logical_id: id, target: streamId, generation, sequence },
       audio,
@@ -79,7 +81,7 @@ async function voiceCommit({ id, streamId, generation, composite, clientBuild, a
 // With outbound_commit_v1 the take commits its send before uploading, so the
 // daemon finishes it even if this page goes away; a refused or failed commit
 // falls back to the client-owned path with the same identity.
-function createVoiceTake({ streamId, blob, durationS, id, levels = [], interrupted = false }, io) {
+function createVoiceTake({ streamId, blob, durationS, id, levels = [], interrupted = false, replyToMessageId, expectedChat }, io) {
   let state = { status: 'ready', durationS, streamId, id, levels, interrupted };
   let running = false; let discarded = false; let blobSha; let transcript;
   let committed; let identity; // committed: undefined (not tried), true (daemon owns it), false (client owns it)
@@ -90,7 +92,7 @@ function createVoiceTake({ streamId, blob, durationS, id, levels = [], interrupt
     const origin = io.commit && UUID.test(id) && ['audio/wav', 'audio/mp4'].includes(blob.type) ? io.origin?.(streamId) : null;
     if (!origin?.generation) return false;
     const unit = await voiceCommit({ id, streamId, generation: origin.generation, composite: !!origin.composite, clientBuild: io.clientBuild || 'pentacle-web',
-      audio: { sha256: await sha256Hex(await blob.arrayBuffer()), mime: blob.type, bytes: blob.size }, durationS });
+      audio: { sha256: await sha256Hex(await blob.arrayBuffer()), mime: blob.type, bytes: blob.size }, durationS, replyToMessageId, expectedChat });
     const reply = await io.commit(unit);
     if (reply?.ok && reply.server_send === true) {
       identity = { requestId: unit.send_mandate.request_id, optimisticId: unit.send_mandate.optimistic_id, originalRequest: unit.send_mandate.original_request };
@@ -190,9 +192,11 @@ const DEVICE_GONE_ERRORS = new Set(['OverconstrainedError', 'NotFoundError']);
 // `getDeviceId` returns the chosen input id or null for the browser default.
 // `onDeviceFailure(deviceId)` reports a chosen input that has gone away;
 // `onCaptureStart()` lets the caller refresh device labels after permission.
+// `start(allowed)` asks once the microphone is open, and again once audio runs,
+// whether it may still record. `recheck()` asks while audio is still starting.
 function createBrowserRecorder(env = globalThis, { getDeviceId = () => null, onDeviceFailure, onCaptureStart } = {}) {
   let stream; let context; let source; let analyser; let samples; let processor; let recorder; let chunks; let started;
-  let interrupted; let onInterrupted; let captureDone; let trackListeners = [];
+  let interrupted; let onInterrupted; let captureDone; let trackListeners = []; let recheck;
   async function cleanup() {
     for (const [track, listener] of trackListeners) track.removeEventListener?.('ended', listener);
     trackListeners = [];
@@ -204,11 +208,14 @@ function createBrowserRecorder(env = globalThis, { getDeviceId = () => null, onD
   }
   return {
     setInterruptionHandler(handler) { onInterrupted = handler; },
-    async start() {
+    recheck() { recheck?.(); },
+    async start(allowed) {
+      const check = () => { if (allowed && !allowed()) throw new Error('Recording is no longer allowed.'); };
       try {
         const deviceId = getDeviceId() || null;
         try { stream = await env.navigator.mediaDevices.getUserMedia({ audio: audioConstraint(deviceId) }); }
         catch (error) { if (deviceId && DEVICE_GONE_ERRORS.has(error?.name)) onDeviceFailure?.(deviceId); throw error; }
+        check();
         onCaptureStart?.();
         chunks = []; interrupted = false;
         for (const track of stream.getTracks()) {
@@ -217,7 +224,12 @@ function createBrowserRecorder(env = globalThis, { getDeviceId = () => null, onD
         }
         const AudioContext = env.AudioContext || env.webkitAudioContext;
         if (!AudioContext) throw new Error('Audio capture and metering are unavailable in this browser.');
-        context = new AudioContext(); await context.resume();
+        context = new AudioContext();
+        await (allowed ? new Promise((resolve, reject) => {
+          recheck = () => { try { check(); } catch (error) { reject(error); } };
+          context.resume().then(resolve, reject);
+        }) : context.resume());
+        recheck = null; check();
         source = context.createMediaStreamSource(stream);
         analyser = context.createAnalyser(); analyser.fftSize = 2048;
         samples = new Float32Array(analyser.fftSize);
@@ -240,7 +252,7 @@ function createBrowserRecorder(env = globalThis, { getDeviceId = () => null, onD
           source.connect(processor); processor.connect(context.destination);
         }
         started = nowMs(env);
-      } catch (error) { await cleanup(); throw error; }
+      } catch (error) { recheck = null; await cleanup(); throw error; }
     },
     poll() {
       if (!analyser) return { level: 0, durationMs: 0 };

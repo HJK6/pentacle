@@ -8,6 +8,7 @@ const { JSDOM } = require('jsdom');
 const entry = require.resolve('../renderer/next/entry');
 const entryRequire = createRequire(entry);
 const laneCore = require('../pentacle-chat-core/src/services/workLanes.ts');
+const { fakeMicrophone, handClock } = require('./helpers/fake_microphone');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function linkedQuestion(streamId, id) {
@@ -59,6 +60,7 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
     attachCustomKeyEventHandler() {}
     onData(fn) { this.type = fn; }
     write(content) { this.element.textContent += content; }
+    focus() { calls.push(['focus']); }
     dispose() { this.element.remove(); }
   }
   class Addon { fit() {} onContextLoss() {} }
@@ -100,7 +102,10 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
   onData = (slot, data) => ptyData?.(slot, data);
   window.Function('require', fs.readFileSync(entry,'utf8'))(id => {
     if (id === '../web_cc') return { installWebCc() {} };
-    if (id.startsWith('@xterm/')) return { Terminal: Term, FitAddon: Addon, Unicode11Addon: Addon, WebglAddon: Addon };
+    if (id === './terminal_library') return { createTerminalLibrary(env, { onFailure }) {
+      const library = { Terminal: Term, FitAddon: Addon, Unicode11Addon: Addon, WebglAddon: Addon };
+      return { load: async () => { try { await window.terminalLoad?.(); } catch (error) { onFailure(); throw error; } return library; } };
+    } };
     return entryRequire(id);
   });
   const $ = css => window.document.querySelector(css);
@@ -197,6 +202,200 @@ test('fluid terminal controllers own two independent bridge slots and preserve t
   assert.deepEqual(s.calls.filter(c=>c[0]==='kill'),[['kill',0]]);
   s.onData(1,' stays');
   assert.equal(s.$('[data-pane=chat2] .terminal').textContent,'beta stays');
+});
+
+// The Web bridge as the page sees it: a drop fails what is in flight, calls made
+// while it is down wait for the next connection, and the host forgets its terminals.
+function terminalLink(t) {
+  let up = true, epoch = 1, down, back;
+  const waiting = [], inFlight = new Set(), host = new Map(), opened = [];
+  const call = run => new Promise((resolve, reject) => {
+    const entry = { run: () => { if (!hold) { inFlight.delete(entry); resolve(run()); } }, reject };
+    inFlight.add(entry);
+    if (up) entry.run(); else waiting.push(entry);
+  });
+  let hold = false;
+  const s = openShell(t, 1440, null, false, window => Object.assign(window.cc, {
+    createPty: (slot, name) => call(() => { opened.push(name); host.set(slot, name); return `pane-${opened.length}`; }),
+    killPty: slot => call(() => { host.delete(slot); }),
+    onDisconnect(fn) { down = fn; }, onReconnect(fn) { back = fn; },
+  }));
+  return { ...s, opened, host: () => [...host],
+    hold(value) { hold = value; },
+    drop() {
+      up = false; host.clear(); waiting.length = 0;
+      for (const entry of inFlight) entry.reject(new Error('pentacle web host connection lost'));
+      inFlight.clear();
+      down({ epoch });
+    },
+    restore() { up = true; epoch++; waiting.splice(0).forEach(entry => entry.run()); back({ epoch }); },
+    terminal: pane => s.$(`[data-pane=${pane}] .terminal`),
+    press: (pane, label) => s.$(`[data-pane=${pane}] [aria-label=${label}]`).click() };
+}
+const turns = async () => { for (let i = 0; i < 8; i++) await flush(); };
+
+test('the session list stops being current before a card ends its terminal at a drop', async t => {
+  const s = terminalLink(t);
+  await flush(); s.choose('a'); s.press('chat', 'Terminal'); await turns();
+  s.inventory();
+  const screen = s.terminal('chat').querySelector('i'), remove = screen.remove;
+  let ended = 0;
+  screen.remove = function () {
+    ended++;
+    // Against a list that still counted as current, this one would say that the chat is gone.
+    s.frame({ type: 'session.inventory', sessions: s.rows.filter(row => row.session_name !== 'a') });
+    remove.call(this);
+  };
+  s.drop(); await turns();
+  assert.equal(ended, 1);
+  assert.equal(s.$('[data-pane=chat]').hidden, false, 'the card stays');
+  assert.match(s.terminal('chat').textContent, /^Connection lost\./);
+});
+
+test('a card takes its terminal up again before the page reads the snapshot at a reconnect', async t => {
+  const s = terminalLink(t);
+  await flush(); s.choose('a'); s.press('chat', 'Terminal'); await turns();
+  s.drop(); await turns();
+  const read = s.window.cc.getChatStreamState, seen = [];
+  s.window.cc.getChatStreamState = () => { seen.push(s.terminal('chat').textContent); return read(); };
+  s.restore();
+  assert.deepEqual(seen, [''], 'the pane no longer says that the connection is lost');
+  await turns();
+  assert.deepEqual([s.opened, s.host()], [['a', 'a'], [[0, 'a']]]);
+});
+
+test('a terminal says the connection is lost and opens again once when it is back, also after a second drop', async t => {
+  const s = terminalLink(t);
+  await flush(); s.choose('a'); s.choose('b');
+  s.press('chat', 'Terminal'); s.press('chat2', 'Terminal'); await turns();
+  assert.deepEqual(s.opened, ['a', 'b']);
+  for (const count of [4, 6]) {
+    s.drop(); await turns();
+    assert.match(s.terminal('chat').textContent, /^Connection lost\./);
+    assert.deepEqual(s.host(), []);
+    s.restore(); await turns();
+    assert.equal(s.opened.length, count, 'each terminal is opened once per drop');
+    assert.deepEqual(s.host(), [[0, 'a'], [1, 'b']]);
+  }
+  s.onData(0, 'alive'); s.onData(1, 'too');
+  assert.equal(s.terminal('chat').textContent, 'alive');
+  assert.equal(s.terminal('chat2').textContent, 'too');
+});
+
+test('a second drop before the terminal is back leaves one terminal, not an error', async t => {
+  const s = terminalLink(t);
+  await flush(); s.choose('a'); s.press('chat', 'Terminal'); await turns();
+  s.drop(); s.hold(true); s.restore(); await turns();
+  s.drop(); s.hold(false); await turns();
+  assert.match(s.terminal('chat').textContent, /^Connection lost\./);
+  s.restore(); await turns();
+  assert.deepEqual([s.opened, s.host()], [['a', 'a'], [[0, 'a']]]);
+  s.onData(0, 'alive');
+  assert.equal(s.terminal('chat').textContent, 'alive');
+});
+
+test('a card closed or turned back to its thread during the drop opens no terminal, and one asked for meanwhile opens once', async t => {
+  const s = terminalLink(t);
+  await flush(); s.choose('a'); s.choose('b');
+  s.press('chat', 'Terminal'); s.press('chat2', 'Terminal'); await turns();
+  s.drop(); await turns();
+  s.press('chat', 'Terminal'); s.press('chat2', 'Close'); await turns();
+  assert.equal(s.terminal('chat').hidden, true);
+  s.restore(); await turns();
+  assert.deepEqual([s.opened, s.host()], [['a', 'b'], []]);
+  s.drop(); s.press('chat', 'Terminal'); await turns();
+  s.restore(); await turns();
+  assert.deepEqual([s.opened, s.host()], [['a', 'b', 'a'], [[0, 'a']]]);
+});
+
+// A shell whose terminal library loads only when the test says so.
+async function slowTerminal(t) {
+  const loads = [];
+  const s = openShell(t, 1440, null, false, window => {
+    window.terminalLoad = () => new Promise((resolve, reject) => loads.push({ resolve, reject }));
+    window.__PENTACLE_CONFIG__ = { buildId: 'one' };
+  });
+  const settle = async () => { for (let i = 0; i < 6; i++) await flush(); };
+  await settle(); s.choose('a');
+  s.$('[data-pane=chat] [aria-label=Terminal]').click();
+  await settle();
+  const called = name => s.calls.filter(call => call[0] === name);
+  return { s, loads, settle, called, pane: s.$('[data-pane=chat] .terminal') };
+}
+
+test('typing and a resize while the terminal code loads are kept, and the terminal opens once', async t => {
+  const { s, loads, settle, called, pane } = await slowTerminal(t);
+  assert.equal(pane.hidden, false);
+  assert.equal(pane.textContent, '', 'the pane is the empty terminal it already is while a session attaches');
+  assert.deepEqual(called('create'), []);
+  const field = pane.querySelector('textarea');
+  field.focus(); field.value = 'ls\n';
+  s.window.innerWidth = 1300; s.window.dispatchEvent(new s.window.Event('resize'));
+  await settle();
+  assert.equal(loads.length, 1, 'a layout pass does not start over');
+  assert.equal(pane.querySelector('textarea').value, 'ls\n');
+  loads[0].resolve(); await settle();
+  assert.deepEqual(called('create'), [['create', 0, 'a', 'local', 72, 24]]);
+  assert.deepEqual(called('write'), [['write', 0, 'ls\r']]);
+  assert.equal(called('focus').length, 1, 'typing goes on in the terminal');
+  assert.equal(pane.querySelector('textarea'), null);
+});
+
+test('a terminal whose code cannot load says so, offers a newer build and opens on the next try', async t => {
+  const { s, loads, settle, called, pane } = await slowTerminal(t);
+  s.window.servedBuild = { buildId: 'two' };
+  loads[0].reject(new Error('Unable to open terminal')); await settle();
+  assert.equal(pane.textContent, 'Unable to open terminal');
+  assert.ok(s.$('.rail .update-button'));
+  assert.deepEqual(called('create'), []);
+  const toggle = s.$('[data-pane=chat] [aria-label=Terminal]');
+  toggle.click(); toggle.click(); await settle();
+  assert.equal(loads.length, 2);
+  loads[1].resolve(); await settle();
+  assert.equal(called('create').length, 1);
+  assert.equal(pane.textContent, '');
+});
+
+test('a card put away while its terminal code loads opens nothing until it shows its terminal again', async t => {
+  const { s, loads, settle, called, pane } = await slowTerminal(t);
+  s.choose('b');
+  const full = s.$('[data-pane=chat2] .fullscreen');
+  full.click(); await settle();
+  assert.equal(pane.closest('.chat-card').hidden, true);
+  loads[0].resolve(); await settle();
+  assert.deepEqual(called('create'), []);
+  full.click(); await settle();
+  assert.equal(pane.closest('.chat-card').hidden, false);
+  loads[1].resolve(); await settle();
+  assert.equal(called('create').length, 1, 'a card that comes back in terminal view loads it by itself');
+});
+
+for (const order of ['before', 'after']) test(`a drop while the terminal code loads leaves one live terminal when the code arrives ${order} the connection`, async t => {
+  const s = terminalLink(t), loads = [];
+  s.window.terminalLoad = () => new Promise(resolve => loads.push(resolve));
+  await flush(); s.choose('a'); s.press('chat', 'Terminal'); await turns();
+  assert.equal(loads.length, 1);
+  s.drop(); await turns();
+  assert.match(s.terminal('chat').textContent, /^Connection lost\./);
+  if (order === 'before') { loads.forEach(done => done()); await turns(); }
+  assert.match(s.terminal('chat').textContent, /^Connection lost\./, 'the code that arrives meanwhile opens nothing');
+  s.restore(); await turns();
+  loads.forEach(done => done()); await turns();
+  assert.deepEqual([s.opened, s.host()], [['a'], [[0, 'a']]]);
+  s.onData(0, 'alive');
+  assert.equal(s.terminal('chat').textContent, 'alive');
+});
+
+test('a terminal asked for during a drop whose code arrives after it opens once, and a card closed meanwhile opens none', async t => {
+  const s = terminalLink(t), loads = [];
+  s.window.terminalLoad = () => new Promise(resolve => loads.push(resolve));
+  await flush(); s.choose('a'); s.choose('b'); await turns();
+  s.drop();
+  s.press('chat', 'Terminal'); s.press('chat2', 'Terminal'); await turns();
+  s.press('chat2', 'Close');
+  s.restore(); await turns();
+  loads.forEach(done => done()); await turns();
+  assert.deepEqual([s.opened, s.host()], [['a'], [[0, 'a']]]);
 });
 
 test('fluid shell sidebar reads storage and mark preserves the hidden chat beneath its overlay', async t => {
@@ -1486,6 +1685,46 @@ test('the question mark and the Atlas button open, swap and close one seat; no q
   assert.equal(all('.lanes-card').length, 1, 'one seat, not two');
 });
 
+for (const [how, label] of [['Questions takes the seat', 'Questions'], ['the seat is closed', 'Atlas']]) {
+  test(`speaking into a lane's card ends within two seconds when ${how}`, async t => {
+    const { card } = require('../services/chat-stream-v2/tests/fixtures/typed_cards_v1.json').cards.find(one => one.id === 'review');
+    const microphone = fakeMicrophone();
+    const lane = { lane_id: 'lane-a', title: 'Lane', state: 'active', activity: 'working', members_total: 1,
+      detail_revision: 'a'.repeat(64), version: 1, members: [{ spec_id: 'spec-a', title: 'Spec A', status: 'ready_for_dev' }] };
+    const detail = { goals: [], goals_total: 0, members: lane.members, members_total: 1, members_next: null };
+    const s = openShell(t, 1440, null, false, window => {
+      const { env } = microphone;
+      Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+      Object.defineProperty(window.navigator, 'mediaDevices', { configurable: true, value: env.navigator.mediaDevices });
+      Object.assign(window, { AudioContext: env.AudioContext, MediaRecorder: env.MediaRecorder,
+        matchMedia: query => ({ matches: query.includes('reduced-motion'), addEventListener() {}, removeEventListener() {} }) });
+      window.cc.workLanesShow = async () => ({ type: 'work_lanes.show.ok', lane: { lane_id: 'lane-a', version: 1 }, detail_revision: lane.detail_revision,
+        ...detail, projection: { lane_id: 'lane-a', ...detail } });
+    });
+    await flush();
+    s.frame({ connected: true, state_version: 1, work_lanes: { lanes: [lane] } });
+    await flush();
+    s.frame({ type: 'notification', notification: { notification_id: 'lane-notice', producer: 'agent_question.v1', title: 'Lane review', state: 'open',
+      answer_to_stream_id: 'fixture:a',
+      question: { producer_stream_id: 'fixture:a', question_id: 'lane-question', title: 'Lane review', body: 'Look.', spec_id: 'spec-a', state: 'open', snoozed_until: null,
+        response_mode: 'single_choice', options: [{ label: 'Approve', value: 'yes' }], card } } });
+    await flush();
+    // With a second question waiting the Questions face opens on its list, not on this question's card.
+    s.frame({ type: 'notification', notification: linkedQuestion('fixture:a', 'other-question') });
+    await flush();
+    const button = name => s.$(`button[aria-label^="${name}"]`);
+    if (s.$('.lanes-card').hidden) button('Atlas').click();
+    s.$('.lanes-face [data-lanes-action="open-lane"]').click(); await flush(); await flush();
+    s.$('.lanes-face .nq-footer-main .nq-secondary').click();
+    const clock = handClock(t, s.$('.lanes-face').ownerDocument.defaultView);
+    s.$('.lanes-face .nq-mic').click(); await flush();
+    assert.deepEqual(microphone.opened.map(track => track.open), [true]);
+    button(label).click(); await flush();
+    clock.pass(1900); await flush();
+    assert.deepEqual(microphone.opened.map(track => track.open), [false]);
+  });
+}
+
 test('each face keeps its place while the other shows or the seat is closed', async t => {
   const { s, shown, label, all } = await openSeatShell(t);
   label('Questions').click();
@@ -1917,7 +2156,7 @@ for (const entry of ['ordinary Chat', 'finished thread link']) {
     assert.deepEqual(copies, [question]);
     await eventually(() => s.shown()[0].querySelector('[data-next-message]'));
     if (linked) {
-      assert.ok(s.shown()[0].querySelector('[aria-label="Send destination"]'));
+      assert.equal(s.shown()[0].querySelector('select'), null);
       assert.equal(s.focused.some(ids => ids.includes('fixture:a')), false);
       assert.deepEqual(calls, ['show', 'timeline'].map(type => [type, 'a'.repeat(64), wire.show.thread_id]));
     } else {
@@ -2850,7 +3089,8 @@ for (const heldReader of [false,true]) test(heldReader ? 'QA held reader revocat
   assert.equal(nativeSends.length,1);
   assert.deepEqual(nativeSends[0].slice(0,2),[native.stream_id,'Native thread draft']);
   assert.equal(typeof nativeSends[0][2].registered.verify,'function');
-  s.$('[aria-label="Cancel thread reply"]').click();
+  await eventually(()=>!s.$('.assistant-thread-address'));
+  assert.equal(s.$('[data-pane=assistant] [data-next-message]').value,'Assistant ordinary draft');
 
   changed=true;
   s.frame({type:'assistant.thread_origins.changed',stream_id:stream});
@@ -2864,7 +3104,7 @@ for (const heldReader of [false,true]) test(heldReader ? 'QA held reader revocat
   assert.equal(s.$('[data-pane=assistant] .thread-inner').dataset.rendered.includes('Music composer'),false);
 });
 
-for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed saved input keeps its unknown delivery row across Cancel and reopen' : 'Assistant saved-thread reply preserves its draft through Cancel and writes once using the existing scoped editor', async t => {
+for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed saved input keeps its unknown delivery row after the label closed and reopened' : 'Assistant saved-thread reply preserves its draft through Cancel and writes once using the existing scoped editor', async t => {
   const wire = threadWire, id = wire.show.thread_id, scope = {namespace:'a'.repeat(64),connectionGeneration:'1'};
   const stream = 'fixture:assistant', answer = { id:'assistant-answer', messageId:'publication:synthetic', daemonSeq:12,
     timestamp:'2026-12-23T07:00:00Z', kind:'ASSIST_TEXT', text:'Answer for this thread', displayRule:'bubble:assistant',
@@ -2912,29 +3152,256 @@ for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed
   assert.equal(writes.length,1);assert.equal(writes[0].thread_id,id);assert.equal(writes[0].input,'Saved thread draft');
   assert.equal(writes[0].type,'thread_ledger.thread.append.v2');
   assert.equal(s.calls.some(([action])=>action==='send'),false);
+  await eventually(()=>!s.$('.assistant-thread-address'));
+  assert.equal(s.$('[data-pane=assistant] [data-next-message]').value,'Assistant draft stays');
   if (unknownDelivery) {
-    const row = await eventually(()=>s.$('.assistant-thread-delivery .slot-chat-row[data-thread-request-id]'));
-    assert.equal(row.dataset.threadRequestId,writes[0].request_id);
-    assert.match(row.textContent,/Saved thread draft/);
-    assert.ok(row.querySelector('.slot-chat-send-status.is-sending'));
-    assert.equal(row.querySelector('.slot-chat-send-retry'),null,'unknown receipt is not a retry grant');
-    s.$('[aria-label="Cancel thread reply"]').click();
+    await eventually(()=>!s.$('.assistant-thread-address-error').hidden);
     assert.equal(s.$('.assistant-thread-delivery'),null);
     s.$('[data-assistant-thread-reply]').click();
     const restored=await eventually(()=>s.$('.assistant-thread-delivery .slot-chat-row[data-thread-request-id]'));
     assert.equal(restored.dataset.threadRequestId,writes[0].request_id);
+    assert.match(restored.textContent,/Saved thread draft/);
     assert.ok(restored.querySelector('.slot-chat-send-status.is-sending'));
+    assert.equal(restored.querySelector('.slot-chat-send-retry'),null,'unknown receipt is not a retry grant');
     assert.equal(writes.length,1,'reopen cannot resend a previous unknown input');
     return;
   }
-  await eventually(()=>!second.value);
-  second.value='Keep after denial';second.dispatchEvent(new s.window.Event('input',{bubbles:true}));
+  s.$('[data-assistant-thread-reply]').click();
+  const third=await eventually(()=>s.$('.assistant-thread-address [data-next-message]'));
+  assert.equal(third.value,'');
+  third.value='Keep after denial';third.dispatchEvent(new s.window.Event('input',{bubbles:true}));
   for(let i=0;i<10;i++)await flush();
   authorized=false;
   s.$('.assistant-thread-address [data-next-send]').click();
-  for(let i=0;i<10;i++)await flush();
+  await eventually(()=>/unavailable|saved/i.test(s.$('.assistant-thread-address').textContent));
   assert.equal(writes.length,1);
-  assert.match(s.$('.assistant-thread-address').textContent,/unavailable|saved/i);
+});
+
+test('a registered Chat send re-reads the exact binding before dispatch and keeps the draft on refusal', async t => {
+  const s = boundShell(t);
+  await flush();
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  await eventually(() => s.$('.chat-card:not([hidden]) .next-chat-machine[aria-label=Thread]'));
+  const input = s.$('.chat-card:not([hidden]) [data-next-message]');
+  input.value = 'addressed to this thread'; input.dispatchEvent(new s.window.Event('input', { bubbles: true }));
+  let reads = 0;
+  s.window.cc.threadShow = async () => {
+    reads++;
+    return { ...threadWire.show, chat: { stream_id: 'fixture:b', generation: 'generation-b' },
+      lead: { stream_id: 'fixture:b', generation: 'generation-b' }, append_protocol: 'composite_v2', append_target: null };
+  };
+  s.$('.chat-card:not([hidden]) [data-next-send]').click(); await flush(); await flush();
+  assert.ok(reads, 'Send made a fresh contextual read');
+  assert.equal(s.calls.filter(call => call[0] === 'send').length, 0);
+  assert.equal(input.value, 'addressed to this thread');
+  assert.match(s.$('.chat-card:not([hidden]) .next-composer-error').textContent, /thread’s agent changed/);
+});
+
+// One shell with every place a message can be written. The routes share the
+// same saved drafts, uploads and account; only the destination differs.
+async function composerShell(t) {
+  const savedId = threadWire.show.thread_id, registeredId = 'thr-' + '1'.repeat(32), createdId = 'thr-' + '2'.repeat(32);
+  const agents = { [registeredId]: binding, [createdId]: { stream_id: 'fixture:b', generation: 'generation-b' } };
+  const titles = { [savedId]: 'Saved thread', [registeredId]: 'Registered thread', [createdId]: 'Created thread' };
+  const listed = [savedId, registeredId], uploads = [], microphones = [], writes = [];
+  const wire = { heldUpload: null, heldWords: false, show: null, scope: { namespace: 'a'.repeat(64), connectionGeneration: '1' } };
+  const row = id => ({ ...threadWire.list.threads[0], thread_id: id, canonical_thread_id: id, title: titles[id],
+    filing: { ...threadWire.list.threads[0].filing, mark: id } });
+  const answer = { id: 'assistant-answer', messageId: 'publication:synthetic', daemonSeq: 12, timestamp: '2026-12-23T07:00:00Z',
+    kind: 'ASSIST_TEXT', text: 'Answer for this thread', displayRule: 'bubble:assistant', tone: 'assistant', isUser: false };
+  wire.origin = savedId;
+  const s = openShell(t, 1440, null, false, window => {
+    useRealChatView(window);
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    window.isSecureContext = true;
+    window.localStorage.setItem('pentacle.next.mic', 'desk-mic');
+    window.URL.createObjectURL = () => 'blob:local-only'; window.URL.revokeObjectURL = () => {};
+    window.Image = class { naturalWidth = 12; naturalHeight = 10; set src(_) { queueMicrotask(() => this.onload()); } };
+    window.navigator.mediaDevices = { addEventListener() {}, enumerateDevices: async () => [{ kind: 'audioinput', deviceId: 'desk-mic', label: 'Desk' }],
+      getUserMedia: async constraints => { microphones.push(constraints.audio?.deviceId?.exact); return { getTracks: () => [] }; } };
+    window.AudioContext = class { async resume() {} async close() {}
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createAnalyser() { return { getFloatTimeDomainData() {}, disconnect() {} }; } };
+    window.MediaRecorder = class { static isTypeSupported() { return true; } start() {}
+      stop() { this.ondataavailable({ data: new Blob(['audio']) }); this.onstop(); } };
+    let linked = false;
+    Object.assign(window.PentacleChatStore, {
+      selectSessionDetail: id => ({ transcriptItems: id === 'fixture:assistant'
+        ? [{ ...answer, ...(linked && { threadOrigin: { direction: 'from', threadId: wire.origin } }) }] : [], remainingCount: 0 }),
+      replaceThreadOrigins(_stream, page) { linked = !!page; },
+      sendTurn(stream, text, attachments, options) {
+        writes.push([stream, text, attachments.length]); options?.registered?.onAdmitted(); return 'synthetic-optimistic';
+      },
+    });
+    Object.assign(window.cc, {
+      threadScopeGet: async () => wire.scope,
+      threadList: async () => ({ ...threadWire.list, threads: listed.map(row), start_protocol: 'composite_v2', media_protocol: 'thread_media_v1', chat_spawn: true }),
+      async threadShow(_scope, id, _protocol, mode) {
+        const chat = agents[id];
+        const shown = { ...threadWire.show, ...row(id), type: 'thread_ledger.thread.show.ok', append_protocol: 'composite_v2',
+          append_target: null, media_protocol: 'thread_media_v1', ...(chat && { chat, lead: chat }) };
+        if (wire.show) return wire.show(shown);
+        return mode === 'refresh' && !chat ? { ...shown, append_protocol: undefined, read_reply_route: { kind: 'record' } } : shown;
+      },
+      threadTimeline: async () => ({ ...threadWire.timeline, entries: [], next_key: null }),
+      threadPending: async (_scope, id, requestId) => ({ type: 'thread_ledger.thread.pending.v2.ok', thread_id: id, request_id: requestId, pending: [], next_key: null }),
+      threadStatusV2: async (_scope, id, original, requestId) => ({ type: 'thread_ledger.thread.append.status.v2.ok', thread_id: id, request_id: requestId, original_request_id: original, state: 'answered', dispatch_id: 'fixture-dispatch' }),
+      async threadAppend(_scope, frame) {
+        writes.push([frame.thread_id, frame.input, frame.attachments?.length ?? 0]);
+        return { type: 'thread_ledger.thread.append.v2.ok', thread_id: frame.thread_id, request_id: frame.request_id, state: 'saved', dispatch_id: 'fixture-dispatch' };
+      },
+      requestStreamEvents: async args => ({ ok: true, complete: true, stream_id: args.streamId, received: 1, exhausted: true, originEvents: [answer] }),
+      chatUploadBlob(payload) {
+        uploads.push(payload); const ok = { ok: true, blob_sha: 'a'.repeat(64) };
+        return wire.heldUpload ? new Promise(resolve => { wire.heldUpload.push(() => resolve(ok)); }) : Promise.resolve(ok);
+      },
+      chatTranscribeBlob: () => new Promise((_, reject) => { wire.loseWords = () => reject(new Error('Synthetic failure')); }),
+      chatSpawnCatalog: async () => ({ ok: true, catalog: { catalog_version: 'v1',
+        profiles: { desktop_manual: { codex: ['model', 'high'] } }, models: { codex: { model: { efforts: ['high'] } } } } }),
+      async threadSpawn(_scope, frame) {
+        if (!listed.includes(createdId)) listed.push(createdId);
+        return { type: 'thread_ledger.thread.spawn.ok', request_id: frame.request_id, thread_id: createdId, chat: agents[createdId] };
+      },
+    });
+  });
+  s.rows[1].session_generation = binding.generation; s.rows[2].session_generation = 'generation-b'; s.rows[3].session_generation = 'generation-c';
+  const settle = async (turns = 12) => { for (let i = 0; i < turns; i++) await flush(); };
+  const home = '[data-pane=assistant]', card = '.stage .chat-card:not([hidden])';
+  const openThread = title => async () => {
+    s.$('[aria-label=Threads]').click();
+    (await eventually(() => [...s.window.document.querySelectorAll('.popover .threads-row')].find(node => node.textContent.includes(title)))).click();
+    await eventually(() => s.$(card + ' .next-chat-title')?.textContent.includes(title) && s.$(card + ' [data-next-message]'));
+  };
+  const closeCard = async () => { [...s.$(card).querySelectorAll('.icon-button')].find(node => /^Close/.test(node.getAttribute('aria-label'))).click(); await settle(); };
+  async function reply(id) {
+    if (wire.origin !== id) { wire.origin = id; s.frame({ type: 'assistant.thread_origins.changed', stream_id: 'fixture:assistant' }); }
+    (await eventually(() => s.$(`[data-assistant-thread-reply="${id}"]`))).click();
+    await eventually(() => s.$('.assistant-thread-address [data-next-message]'));
+  }
+  const cancelReply = async () => { s.$('[aria-label="Cancel thread reply"]').click(); await settle(); };
+  // A reply gives the box back to Home once its message has left. The next one starts with Reply again.
+  async function labelClosed() {
+    assert.equal(s.$('.assistant-thread-address'), null, 'the reply label closed');
+    assert.equal(s.window.document.querySelectorAll(home + ' [data-next-message]').length, 1, 'Home has its box again');
+    await this.open(); await settle();
+  }
+  // A thread's own box would take Home's place, so Reply waits until an unsent recording is sent or discarded.
+  async function voiceKept() {
+    (await eventually(() => s.$(`[data-assistant-thread-reply="${savedId}"]`))).click(); await settle();
+    assert.equal(s.$('.assistant-thread-address'), null, 'Reply is refused');
+    assert.equal(s.$('.assistant-thread-address-error:not([hidden])')?.textContent, 'Send or discard the recording first.');
+    assert.equal(s.window.document.querySelectorAll(home + ' [data-next-voice-pending]').length, 1, 'the recording is still there');
+    wire.loseWords();
+    (await eventually(() => s.$(home + ' [data-next-voice-retry]') && s.$(home + ' [data-next-voice-discard]'))).click(); await settle();
+  }
+  const routes = {
+    Home: { pane: home, to: 'fixture:assistant', open: async () => { if (s.$('.assistant-thread-address')) await cancelReply(); }, leave: () => reply(savedId), unsentVoice: voiceKept },
+    agent: { pane: card, to: 'fixture:c', open: async () => { s.choose('c'); await settle(); }, leave: closeCard },
+    'saved thread': { pane: card, to: savedId, open: openThread('Saved thread'), leave: closeCard },
+    'registered thread': { pane: card, to: 'fixture:a', open: openThread('Registered thread'), leave: closeCard },
+    'created thread': { pane: card, to: 'fixture:b', leave: closeCard, async open() {
+      if (listed.includes(createdId)) return openThread('Created thread')();
+      s.$('[aria-label=Threads]').click();
+      (await eventually(() => s.$('.popover .next-chat-new:not([hidden])'))).click();
+      (await eventually(() => s.$('.setup [data-set=provider]'))).click();
+      s.$('.setup [data-set=model]').click(); s.$('.setup .start').click();
+      await eventually(() => s.$(card + ' .next-chat-title')?.textContent.includes('Created thread') && s.$(card + ' [data-next-message]'));
+    } },
+    'saved thread from Home': { pane: home, to: savedId, open: () => reply(savedId), leave: cancelReply, sent: labelClosed },
+    'registered thread from Home': { pane: home, to: 'fixture:a', open: () => reply(registeredId), leave: cancelReply, sent: labelClosed },
+  };
+  return { ...s, wire, writes, uploads, microphones, routes, settle, ids: { savedId, registeredId, createdId } };
+}
+
+async function writeThrough(s, route) {
+  const trace = [], all = css => [...s.$(route.pane).querySelectorAll(css)], one = css => { assert.equal(all(css).length, 1, css); return all(css)[0]; };
+  const type = text => { const input = one('[data-next-message]'); input.value = text; input.dispatchEvent(new s.window.Event('input', { bubbles: true })); return input; };
+  const sent = from => s.writes.slice(from).map(([to, text, photos]) => [to === route.to, text, photos]);
+  const note = (step, value) => trace.push([step, value]);
+  await route.open(); await s.settle();
+  note('one box, microphone and voice host', ['[data-next-message]', '[data-next-mic]:not([hidden])', '.voice-host'].map(css => all(css).length));
+  // The chosen microphone, then one pending bubble that leaves with the box.
+  one('[data-next-mic]').click(); await s.settle();
+  note('microphone', s.microphones.at(-1));
+  one('[data-next-voice-send]').click(); await s.settle();
+  note('pending voice', [all('[data-next-voice-pending]').length, all('.voice-host').length]);
+  await route.unsentVoice?.();
+  await route.leave(); await route.open(); await s.settle();
+  note('voice after Back', all('[data-next-voice-pending]').length);
+  const before = s.writes.length, uploads = s.uploads.length;
+  type('unsent words'); await s.settle();
+  await route.leave(); await route.open(); await s.settle();
+  note('draft after Back', one('[data-next-message]').value);
+  // Send with the upload held, then try again twice.
+  const picker = one('[data-next-file-input]');
+  Object.defineProperty(picker, 'files', { configurable: true, value: [new s.window.File(['test'], 'picture.png', { type: 'image/png' })] });
+  picker.dispatchEvent(new s.window.Event('change'));
+  await eventually(() => all('.next-composer-attachment').length);
+  s.wire.heldUpload = [];
+  one('[data-next-send]').click(); await eventually(() => s.wire.heldUpload.length);
+  one('[data-next-send]').click(); one('[data-next-message]').dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await s.settle();
+  note('held', [one('[data-next-message]').value, sent(before), s.uploads.length - uploads]);
+  s.wire.heldUpload.shift()(); s.wire.heldUpload = null;
+  await eventually(() => s.writes.length > before); await s.settle();
+  note('sent once', [sent(before), one('[data-next-message]').value, all('.next-composer-attachment').length]);
+  await route.sent?.();
+  type('the next one'); await s.settle();
+  await route.leave(); await route.open(); await s.settle();
+  note('next draft after Back', one('[data-next-message]').value);
+  one('[data-next-send]').click(); await eventually(() => s.writes.length > before + 1); await s.settle();
+  note('second message', [sent(before + 1), one('[data-next-message]').value]);
+  await route.sent?.(); await route.leave(); await s.settle();
+  return trace;
+}
+
+test('Home, an agent, saved, registered and new threads share one mounted composer journey', async t => {
+  const s = await composerShell(t); await s.settle();
+  const expected = [
+    ['one box, microphone and voice host', [1, 1, 1]],
+    ['microphone', 'desk-mic'],
+    ['pending voice', [1, 1]],
+    ['voice after Back', 0],
+    ['draft after Back', 'unsent words'],
+    ['held', ['unsent words', [], 1]],
+    ['sent once', [[[true, 'unsent words', 1]], '', 0]],
+    ['next draft after Back', 'the next one'],
+    ['second message', [[[true, 'the next one', 0]], '']],
+  ];
+  for (const [name, route] of Object.entries(s.routes)) assert.deepEqual(await writeThrough(s, route), expected, name);
+  assert.equal(s.writes.length, 14);
+});
+
+test('a changed or unverified thread agent sends nothing and keeps the draft in every registered composer', async t => {
+  const s = await composerShell(t); await s.settle();
+  const next = { stream_id: 'fixture:c', generation: 'generation-c' };
+  const refusals = {
+    'The thread’s agent changed.': shown => ({ ...shown, chat: next, lead: next }),
+    'Couldn’t verify the thread’s agent. Your draft is saved.': () => { throw new Error('Thread unavailable'); },
+  };
+  for (const name of ['registered thread', 'created thread', 'registered thread from Home']) {
+    const route = s.routes[name], pane = () => s.$(route.pane), box = () => pane().querySelector('[data-next-message]');
+    await route.open(); await s.settle();
+    box().value = 'for this agent only'; box().dispatchEvent(new s.window.Event('input', { bubbles: true }));
+    for (const [sentence, show] of Object.entries(refusals)) {
+      s.wire.show = show; pane().querySelector('[data-next-send]').click(); await s.settle(4); s.wire.show = null;
+      assert.equal(pane().querySelector('.next-composer-error:not([hidden])')?.textContent, sentence, name);
+      assert.equal(box().value, 'for this agent only', name); assert.equal(s.writes.length, 0, name);
+    }
+    await route.leave(); await route.open(); await s.settle();
+    assert.equal(box().value, 'for this agent only', name + ' after Back');
+    pane().querySelector('[data-next-send]').click(); await s.settle();
+    assert.deepEqual(s.writes.splice(0), [[route.to, 'for this agent only', 0]], name);
+    await route.sent?.(); await route.leave();
+  }
+});
+
+test('an exact earlier source is read-only and leaves the only composer outside it', async t => {
+  const { shell } = await openEarlierHome(t);
+  const source = shell.$('.assistant-earlier-history');
+  assert.equal(source.querySelector('[data-next-composer],[data-next-message],[data-next-mic],[data-next-send],textarea,.voice-host,.thread-recovery'), null);
+  assert.equal(shell.window.document.querySelectorAll('[data-pane=assistant] [data-next-message]').length, 1);
 });
 
 // ---- F3: a lanes line counts as shown only while the seat is open with Lanes as its face (ReadableLanes.tsx `active`)
@@ -3225,6 +3692,20 @@ test('catalog board links in the chat draw once the catalog arrives and follow, 
   await s.publish(null);
   assert.equal(s.links().length, 0, 'a removed catalog turns every link back into an ordinary message');
   assert.match(s.$('[data-pane=assistant]').textContent, /Dashboard: fixture-other/);
+});
+
+test('links follow the catalog at once while a removed board that is in use stays open', async t => {
+  const s = catalogLinkShell(t, { items: [linkItem('l1', 'Shelf a', { dashboard: 'fixture-adapter', target: { path: ['a'] } })] });
+  await s.publish([s.boards.adapter]);
+  s.links()[0].click();
+  s.$('.hosted-body').dispatchEvent(new s.window.Event('pointerdown', { bubbles: true }));
+  await s.publish([s.boards.other]);
+  assert.equal(s.links().length, 0);
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  assert.deepEqual(s.unmounts, []);
+  await s.publish([s.boards.adapter, s.boards.other]);
+  assert.deepEqual(s.pressed(), ['adapter:fixture-adapter/a'], 'the board that came back is the one still open');
+  assert.equal(s.mounts.length, 1);
 });
 
 test('a Web host reconnect reads the catalog again, though no frame comes with it', async t => {

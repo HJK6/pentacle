@@ -5,7 +5,7 @@ const { JSDOM } = require('jsdom');
 const { createThreadOutbox } = require('../renderer/next/thread_outbox');
 const { createThreadDraftQueue } = require('../renderer/next/thread_draft_queue');
 const { createThreadActions } = require('../renderer/next/thread_actions');
-const { mountThreadComposer } = require('../renderer/next/thread_composer');
+const { mountThreadComposer } = require('./fixtures/thread_action_composer');
 const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function storeFixture() {

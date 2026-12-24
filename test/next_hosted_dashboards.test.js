@@ -178,12 +178,12 @@ test('a tick while a read is out reads nothing, and an error answer or a throwin
   release({ reading: 'first' });
   await settle();
   for (let tick = 0; tick < 3; tick++) { timers.tick(); await settle(); }
-  assert.deepEqual(reads, [1, 1, 2, 3], 'each tick after an error answer or a throw reads again');
+  assert.deepEqual(reads, [1, 1, 1, 1], 'each tick after an error answer or a throw reads again, from the same board');
   assert.deepEqual(updates, [{ reading: 'first' }, { reading: 'after' }]);
   assert.equal(timers.active.size, 1);
 });
 
-test('through the real loader a failed read keeps the card, the next read mounts the board again and draws, and closing unmounts the board mounted then', async () => {
+test('through the real loader a failed read keeps the board, the next good answer is drawn in it, and closing unmounts it', async () => {
   const settle = () => new Promise(resolve => setImmediate(resolve));
   const { window } = new JSDOM('<main></main>', { url: 'https://example.test' });
   const adapter = fixtureAdapter(window, [{ error: 'synthetic outage' }, new Error('synthetic throw'), { reading: 'fixture reading' }]);
@@ -196,27 +196,28 @@ test('through the real loader a failed read keeps the card, the next read mounts
   const alert = () => container.querySelector('[role="alert"]')?.textContent ?? null;
   const mounted = hosted.mountAdapter('example-board', container, { target: [] });
   await settle();
-  assert.equal(alert(), 'Board failed to load: synthetic outage');
-  timers.tick();
-  await settle();
-  assert.equal(alert(), 'Board failed to load: synthetic throw', 'reads that keep failing keep the card');
-  assert.equal(adapter.mounts.length, 2, 'one new try per interval');
+  const shown = container.querySelector('output');
+  assert.equal(alert(), null, 'no card in place of the board');
   timers.tick();
   await settle();
   assert.equal(alert(), null);
-  assert.equal(container.querySelector('output').textContent, 'fixture reading', 'the next good answer is drawn');
+  assert.equal(adapter.reads, 2, 'one new try per interval');
+  timers.tick();
+  await settle();
+  assert.equal(alert(), null);
+  assert.equal(container.querySelector('output'), shown, 'the board that was there');
+  assert.equal(shown.textContent, 'fixture reading', 'the next good answer is drawn');
   assert.equal(container.dataset.boardState, 'ready');
   assert.deepEqual(adapter.updates, [{ reading: 'fixture reading' }]);
-  assert.equal(adapter.mounts.length, 3);
+  assert.equal(adapter.mounts.length, 1);
   assert.equal(timers.active.size, 1, 'never a second interval');
   hosted.unmountAdapter(mounted);
-  assert.equal(adapter.unmounts.at(-1), adapter.mounts[2], 'closing unmounts the board mounted then');
-  assert.equal(adapter.unmounts.length, 3);
+  assert.deepEqual(adapter.unmounts, adapter.mounts);
   assert.equal(timers.active.size, 0);
   window.close();
 });
 
-test('a board mounted again after a failed read meets an empty container, as at its first mount, even when its adapter appends', async () => {
+test('after a failed read the value is on the page once and without a card, even when the adapter appends', async () => {
   const settle = () => new Promise(resolve => setImmediate(resolve));
   const { window } = new JSDOM('<main></main>', { url: 'https://example.test' });
   const adapter = fixtureAdapter(window, [{ error: 'synthetic outage' }, { reading: 'fixture reading' }], { append: true });
@@ -228,11 +229,57 @@ test('a board mounted again after a failed read meets an empty container, as at 
   const container = window.document.querySelector('main');
   const mounted = hosted.mountAdapter('example-board', container, { target: [] });
   await settle();
-  assert.equal(container.querySelectorAll('[role="alert"]').length, 1);
+  assert.equal(container.querySelectorAll('[role="alert"]').length, 0);
   timers.tick();
   await settle();
-  assert.equal(container.querySelectorAll('[role="alert"]').length, 0, 'the card is gone');
+  assert.equal(container.querySelectorAll('[role="alert"]').length, 0);
   assert.deepEqual([...container.children].map(node => [node.tagName, node.textContent]), [['OUTPUT', 'fixture reading']], 'the value is on the page exactly once');
   hosted.unmountAdapter(mounted);
+  window.close();
+});
+
+for (const [name, card, fault] of [
+  ['did not load', /^Board failed to load: integrity or load error/, window => {
+    const head = window.document.head, append = head.appendChild;
+    let broken = true;
+    head.appendChild = tag => {
+      if (!broken || !tag.src) return append(tag);
+      broken = false; queueMicrotask(() => tag.onerror());
+      return tag;
+    };
+  }],
+  ['broke while it drew an answer', 'Board failed to load: synthetic draw', (window, adapter) => {
+    const draw = adapter.update;
+    adapter.update = () => { adapter.update = draw; throw new Error('synthetic draw'); };
+  }],
+]) test(`a board that ${name} is mounted again at its interval into an empty container, and then stays`, async () => {
+  const settle = async () => { for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setImmediate(resolve)); };
+  const { window } = new JSDOM('<main></main>', { url: 'https://example.test' });
+  const adapter = fixtureAdapter(window, [1, 2, 3].map(count => ({ reading: `fixture reading ${count}` })), { append: true });
+  fault(window, adapter);
+  const cc = { assetList: async () => ({ assets: [{ asset_id: 'dashboard-catalog', content_type: 'dashboard-catalog', stream_id: 'example' }] }),
+    assetGet: async () => ({ asset: { body: adapterCatalog } }) };
+  const timers = handTimers();
+  const hosted = createHostedDashboards({ specId: 'spec', timers, loader: catalogLoader.createLoader({ root: window, cc, storage: null }) });
+  await hosted.read();
+  const container = window.document.querySelector('main');
+  const mounted = hosted.mountAdapter('example-board', container, { target: [] });
+  await settle();
+  const alert = container.querySelector('[role="alert"]').textContent, before = adapter.mounts.length;
+  if (typeof card === 'string') assert.equal(alert, card); else assert.match(alert, card);
+  timers.tick();
+  await settle();
+  assert.equal(adapter.mounts.length, before + 1);
+  assert.equal(container.dataset.boardState, 'ready');
+  assert.deepEqual([...container.children].map(node => node.tagName), ['OUTPUT'], 'the board alone, no card beside it');
+  const shown = container.firstChild;
+  assert.match(shown.textContent, /^fixture reading/);
+  timers.tick();
+  await settle();
+  assert.equal(container.firstChild, shown, 'a board that is up stays');
+  assert.equal(adapter.mounts.length, before + 1);
+  hosted.unmountAdapter(mounted);
+  assert.equal(adapter.unmounts.at(-1), adapter.mounts.at(-1));
+  assert.equal(timers.active.size, 0);
   window.close();
 });

@@ -1,5 +1,5 @@
 'use strict';
-const { threadRecordAppend, closedRevision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
+const { threadRecordAppend } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { createImageAttachments } = require('./image_attachments');
 const { acceptedDesigns, reviewDesign, retainedScreens } = require('./thread_design');
@@ -12,7 +12,6 @@ const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMar
 const { openThreadIndexedStore } = require('./thread_indexed_store');
 const { createThreadOutbox } = require('./thread_outbox');
 const { createThreadActions } = require('./thread_actions');
-const { mountThreadComposer } = require('./thread_composer');
 const { hydrateDesignPreviews } = require('./design_links');
 const { promiseMarkers } = require('./promise_markers');
 const { createThreadDraftQueue } = require('./thread_draft_queue');
@@ -43,7 +42,7 @@ function exactThreadQuestion(reply, requestId, threadId, candidate) {
 async function mountThreadPanel(host, { cc, boundary, questionController, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
   icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor, browseStateFor,
-  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, addressedRoute, addressedVoice, addressedScope, cacheFor, ownsCache, readList, markLinks = () => {} } = {}) {
+  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, addressedRoute, addressedVoice, addressedScope, addressedConversation, onDelivery, onDeliveryStates = () => {}, cacheFor, ownsCache, readList, markLinks = () => {} } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
   if (!namespace || (addressedScope && (namespace !== addressedScope.namespace
@@ -551,7 +550,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       && (!connection || (connection.open && String(connection.epoch) === initial.connectionGeneration))
       && current.connectionGeneration === initial.connectionGeneration;
   } });
-  function mountComposer(hostNode, thread) {
+  function mountComposer(hostNode, thread, _drafts, conversation) {
     let closed = false, composer = null;
     const threadId = thread.id, ready = selectedReady;
     const refreshHistory = () => { void session.refreshLatest(); };
@@ -592,13 +591,13 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         } });
       const selectedState = session.snapshot();
       const composerThread = selectedState.error && !selectedState.context ? { ...thread, title: 'Thread unavailable' } : thread;
-      const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env, recorderOptions, confirmationReads, latestRead,
+      const mounted = await conversation.composeLedger(hostNode, { thread: composerThread, outbox, draftQueue, actions, env, recorderOptions, confirmationReads, latestRead,
         leadChange: change ? currentChange : null, transcriptHost: addressedVoice,
         recordEnabled: selectionRecord, cc: media, mediaEnabled: selectionRecord && lastShow?.media_protocol === 'thread_media_v1',
-        closedRevision: closedRevision(lastShow, threadId), destinations: selectedState.list,
         pendingEnabled: selectionRecord || (selectedState.context && lastShow?.pending_protocol === 'composite_v2'),
         onSends(next) {
           if (closed || disposed || !readCurrent()) return;
+          onDeliveryStates(next);
           if (sends.size === next.size && [...next].every(([id, turn]) => {
             const prior = sends.get(id);
             return prior && prior.local === turn.local && prior.happenedAt === turn.happenedAt && prior.confirmedAfter === turn.confirmedAfter && prior.sendState === turn.sendState
@@ -607,7 +606,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
           sends = next;
           refresh(session.snapshot());
         },
-        onReply: refreshHistory, onSaved: refreshHistory,
+        onReply: refreshHistory, onSaved: refreshHistory, onDelivery,
         isCurrent: () => canWrite(writeCapability), isCurrentRead: readCurrent, acquirePreparation,
         getShow: async () => {
           if (!readCurrent() || selectionLocked) throw new Error('Thread unavailable');
@@ -633,7 +632,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       else {
         composer = { async dispose() { actions.invalidate(); await mounted.dispose(); },
           async refreshStatuses() { await mounted.refreshStatuses(); },
-          cancelRecording: mounted.cancelRecording,
+          recording: mounted.recording, cancelRecording: mounted.cancelRecording,
           historyRendered(node) { mounted.historyRendered(node, session.snapshot().latestAccepted); } };
         if (host.ownerDocument.activeElement === host.ownerDocument.body && !host.closest('[hidden]'))
           hostNode.querySelector('[data-next-message]')?.focus();
@@ -645,6 +644,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     reveal();
     const control = { reveal, async dispose() { closed = true; if (activeComposer === control) activeComposer = null; await composer?.dispose(); },
       async refreshStatuses() { await composer?.refreshStatuses?.(); },
+      recording() { return composer?.recording?.(); },
       cancelRecording() { return composer?.cancelRecording?.(); },
       historyRendered(node) { composer?.historyRendered?.(node); } };
     activeComposer = control; return control;
@@ -679,10 +679,11 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     void selectedReady.then(() => {
       if (!disposed && boundary.current().threadId === initialThreadId) {
         thread.title = session.snapshot().context?.title || 'Thread';
-        mountComposer(host, thread);
+        mountComposer(host, thread, undefined, addressedConversation);
       }
     });
     return { invalidateFiling: id => session.invalidateFiling(id),
+      recording: () => activeComposer?.recording(),
       cancelRecording: () => activeComposer?.cancelRecording(),
       destroy() {
         if (disposed) return; disposed = true; stopRefresh(); opening.dispose(); boundary.invalidate();

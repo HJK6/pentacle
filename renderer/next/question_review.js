@@ -93,8 +93,6 @@ function mountReview(api, form, item, card, current) {
   let feedbackHost = null;
   let focusNext = false;
 
-  const isCurrent = feedback => draft.feedback === feedback;
-
   function startFeedback() {
     draft.feedback = { text: '', phase: 'idle', error: '', levels: [], durationMs: 0, seq: 0 };
     draft.feedbackSeq += 1;
@@ -102,20 +100,17 @@ function mountReview(api, form, item, card, current) {
     api.syncForms(item.id);
   }
 
-  async function cancelFeedback() {
-    const feedback = draft.feedback;
-    if (feedback) { feedback.seq += 1; voice.stopTicks(api, feedback); }
+  function cancelFeedback() {
+    api.recordings.end(draft.feedback);
     draft.feedback = null;
-    api.releaseDictation(item.id);
     api.syncForms(item.id);
-    await api.dictation()?.cancel();
   }
 
   // Send feedback while recording: stop, turn it into text, and answer with the typed text and the words.
   async function sendSpoken(feedback) {
-    const words = await voice.finishRecording(api, item, feedback, isCurrent);
+    const words = await api.recordings.finish(feedback);
     if (!words) return;
-    feedback.text = [feedback.text.trim(), words].filter(Boolean).join('\n');
+    feedback.text = voice.joinWords(feedback.text, words);
     const prepared = model.feedbackAnswer(feedback.text);
     if (prepared) await api.send(item, false, prepared);
     else api.syncForms(item.id);
@@ -136,17 +131,15 @@ function mountReview(api, form, item, card, current) {
       micButton.type = 'button';
       micButton.setAttribute('aria-label', 'Speak');
       micButton.appendChild(icon(doc, 'mic', 16));
-      micButton.addEventListener('click', () => {
-        void voice.startRecording(api, item, draft.feedback, { isCurrent, onTick: () => voicePanel.paint(draft.feedback) });
-      });
-      voicePanel = voice.mountVoicePanel(doc, feedbackHost, () => { if (draft.feedback) void voice.dropRecording(api, item, draft.feedback); });
+      micButton.addEventListener('click', () => { void api.recordings.start(item.id, draft.feedback); });
+      voicePanel = voice.mountVoicePanel(doc, feedbackHost, () => api.recordings.end(draft.feedback));
     }
     errorLine = make(doc, 'p', 'nq-feedback-error', feedbackHost);
     errorLine.setAttribute('role', 'alert');
     const foot = make(doc, 'div', 'next-question-actions nq-footer', feedbackHost);
     const cancel = make(doc, 'button', 'next-question-skip nq-feedback-cancel', foot, 'Cancel');
     cancel.type = 'button';
-    cancel.addEventListener('click', () => { void cancelFeedback(); });
+    cancel.addEventListener('click', cancelFeedback);
     sendFeedback = make(doc, 'button', 'next-question-send nq-primary nq-feedback-send', foot, 'Send feedback');
     sendFeedback.type = 'button';
     sendFeedback.addEventListener('click', () => {

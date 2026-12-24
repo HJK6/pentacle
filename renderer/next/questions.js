@@ -9,6 +9,7 @@ const { createQuestionLater } = require('./question_later');
 const { createQuestionPictures } = require('./question_pictures');
 const { mountTypedForm } = require('./question_typed');
 const { createQuestionReports } = require('./question_reports');
+const { createQuestionRecordings } = require('./question_voice');
 const { mountAnswerBar } = require('./question_answer_bar');
 const cardModel = require('./question_card_model');
 const { icon } = require('./question_blocks');
@@ -931,7 +932,7 @@ function createQuestions(options = {}) {
   const localSnoozes = new Map();
   let dictation = null;
   let dictationTried = false;
-  let dictationFor = null;
+  const recordings = createQuestionRecordings({ doc, dictation: getDictation, repaint: syncForms });
 
   function sameBoard(shown, board) {
     return !!shown && !!board && shown.project_id === board.project_id && shown.design_id === board.design_id;
@@ -1017,10 +1018,6 @@ function createQuestions(options = {}) {
     options.design.close?.();
   }
 
-  // The feedback box recording for a question; leaving that question throws the recording away.
-  function claimDictation(id, onLost) { dictationFor = { id, onLost }; }
-  function releaseDictation(id) { if (dictationFor?.id === id) dictationFor = null; }
-
   // Leaving a question (answered, sent to Later, another question, the list, the seat closed) closes
   // the Design opened for it and stops a recording made for it.
   function leaveQuestion(onlyId, keepDesign = false) {
@@ -1028,7 +1025,7 @@ function createQuestions(options = {}) {
     forgetSecret(onlyId);
     if (!keepDesign) releaseDesign(onlyId);
     reports.release(onlyId);
-    endDictation(onlyId);
+    recordings.leave(onlyId);
   }
 
   // What is typed on a secret entry card: kept here and not in the draft, so it is in no snapshot,
@@ -1091,13 +1088,6 @@ function createQuestions(options = {}) {
     const at = Date.parse(info.asset?.updated_at || '');
     const age = Number.isFinite(at) ? ageLabel(info.asset.updated_at) : '';
     return age ? `${source} · ${age === 'now' ? 'just now' : `${age} ago`}` : source;
-  }
-
-  function endDictation(onlyId) {
-    if (!dictationFor || (onlyId && dictationFor.id !== onlyId)) return;
-    const { onLost } = dictationFor;
-    dictationFor = null;
-    onLost();
   }
 
   // The question as the page has it now, or the one given once it has left the list.
@@ -1190,9 +1180,6 @@ function createQuestions(options = {}) {
       const { createDictation } = require('./question_dictation');
       dictation = createDictation({ env: doc.defaultView, cc, recorderOptions: options.recorderOptions });
     }
-    // A composer that takes the microphone ends the recording; the card shows its box again and
-    // keeps what is open beside it.
-    if (dictation) dictation.onHandoff = () => endDictation();
     return dictation;
   }
 
@@ -1212,8 +1199,7 @@ function createQuestions(options = {}) {
     pickStands,
     latest: latestItem,
     dictation: getDictation,
-    claimDictation,
-    releaseDictation,
+    recordings,
     reports,
     trackReport: (id, report) => reportCards.set(id, report),
     secretEntry,

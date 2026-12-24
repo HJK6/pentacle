@@ -243,7 +243,8 @@ function createThreadRpc({ client, authority } = {}) {
             'thread_public_append_unauthorized', 'thread_direct_unauthorized', 'thread_public_append_audience_unavailable',
             'thread_not_found', 'thread_media_invalid', 'attachment_invalid', 'attachment_missing', 'attachment_fetch_failed']
             .includes(error.error_code)) {
-          return { type: error.type, thread_id: payload.thread_id, request_id: error.request_id, refused: true };
+          return { type: error.type, thread_id: payload.thread_id, request_id: error.request_id, refused: true,
+            ...(error.error_code === 'thread_revision_conflict' && { conflict: true }) };
         }
         // Only the exact request-bound daemon refusal is known to precede a
         // new admission. Never forward its raw message or infer from .code.

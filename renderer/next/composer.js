@@ -6,9 +6,11 @@ const {
   uploadVoiceBlob,
   MAX_DURATION_S,
 } = require('../web_voice');
+const { createDraftClaim, ALREADY_SENDING } = require('./draft_claim');
 
 const MAX_TEXTAREA_HEIGHT = 160;
 const VOICE_SAMPLE_MS = 70;
+const HIDDEN_START = 'Recording did not start because the page was hidden.';
 const VOICE_VISIBLE_BARS = 110;
 const VOICE_BUBBLE_BARS = 22;
 const ATTACHMENT_LIMIT = 5;
@@ -46,17 +48,13 @@ function makeButton(document, className, label, marker) {
   return button;
 }
 
-// A remount can share the same draft record while its first dispatch is
-// checking registration. Only a new revision can start another send.
+// A remount shares the draft record while its first send still uploads or
+// checks registration.
 const draftClaims = new WeakMap();
 const draftViews = new WeakMap();
-function claimDraft(draft, revision) {
-  let claims = draftClaims.get(draft);
-  if (!claims) { claims = new Set(); draftClaims.set(draft, claims); }
-  if (claims.has(revision)) return null;
-  claims.add(revision);
-  let released = false;
-  return () => { if (!released) { released = true; claims.delete(revision); } };
+function draftClaim(draft) {
+  if (!draftClaims.has(draft)) draftClaims.set(draft, createDraftClaim());
+  return draftClaims.get(draft);
 }
 
 function makeDraftRecord(drafts, key) {
@@ -137,7 +135,11 @@ function mountComposer({
   submitText,
   submitMedia,
   onImagesChanged,
+  claimSubmission,
+  onClaimUnavailable,
   registered,
+  replyTarget,
+  onSent,
   placeholder,
 } = {}) {
   if (!host?.ownerDocument) throw new TypeError('Composer host element is required.');
@@ -227,6 +229,7 @@ function mountComposer({
   let startInterrupted = false;
   let pendingTake = null;
   let pendingBubble = null;
+  let pendingReply = null;
   let pendingVoiceGeneration = 0;
   let awaitingVoiceRow = false;
   let attachmentGeneration = 0, preparing = 0;
@@ -240,6 +243,13 @@ function mountComposer({
     if (disposed) return;
     error.textContent = String(message || '');
     error.hidden = !error.textContent;
+  }
+
+  // Nothing newer waits in this box: no words, pictures or recording. A voice
+  // message still on its way counts, unless it is the one just handed over.
+  function isClear(takeId) {
+    return !input.value && !draft.attachments.length && !preparing && (voicePhase === 'idle'
+      || (voicePhase === 'sending' && !!takeId && pendingTake?.snapshot().id === takeId));
   }
 
   function fitInput() {
@@ -412,6 +422,8 @@ function mountComposer({
         return;
       }
       const images = draft.attachments.slice(), version = draft.version;
+      const release = claimSubmission();
+      if (!release) { await onClaimUnavailable(); return; }
       sendPending = true;
       setError('');
       try {
@@ -421,11 +433,11 @@ function mountComposer({
           for (const image of images) releaseAttachment(image);
           draft.attachments = draft.attachments.filter(item => !images.includes(item));
           if (!disposed) { renderAttachments(); updateControls(); }
-        });
+        }, release);
         if (!saved) throw new Error('Could not save the images. Check the thread and try again.');
       } catch (reason) {
         setError(reason.message || 'Image upload failed.');
-      } finally { sendPending = false; }
+      } finally { release(); sendPending = false; }
       return;
     }
     const stream = currentStreamId();
@@ -433,15 +445,23 @@ function mountComposer({
     const attachments = draft.attachments.slice();
     if (sendPending || (!literal.trim() && !attachments.length)) return;
     if (!stream) { setError('Select a connected chat before sending.'); return; }
+    // The line this message answers is fixed here: a later label is another message's.
+    const reply = replyTarget?.();
+    if (reply && (reply.refused || !reply.connected())) return;
     const session = chatStore.getState?.()?.sessions?.find(item => item.stream_id === stream);
     const generation = session?.session_generation;
     const text = session?.session_kind === 'assistant_composite' ? literal : literal.trim();
     const textAtSend = literal;
     const versionAtSend = draft.version;
     const attachmentIds = new Set(attachments.map(item => item.id));
-    const release = registered ? claimDraft(draft, versionAtSend) : () => {};
-    if (!release) return;
-    let handedOff = false;
+    const claim = draftClaim(draft), release = claim.take();
+    if (!release) {
+      setError(ALREADY_SENDING);
+      await claim.settled();
+      if (error.textContent === ALREADY_SENDING) setError('');
+      return;
+    }
+    let handedOff = false, optimisticId;
     sendPending = true;
     setError('');
     updateControls();
@@ -455,29 +475,25 @@ function mountComposer({
       for (const item of attachments) item.sent = true;
       draft.attachments = draft.attachments.filter(item => !attachmentIds.has(item.id));
       if (unchanged) draft.text = '';
-      if (!registered || unchanged || draft.attachments.length !== priorCount) draft.version++;
-
+      if (unchanged || draft.attachments.length !== priorCount) draft.version++;
       draftMap.set(key, draft);
-      if (!disposed) {
-        input.value = draft.text;
-        renderAttachments();
-        updateControls();
-        fitInput();
-      }
-      if (registered) for (const sync of draftViews.get(draft) || []) sync();
+      for (const sync of draftViews.get(draft)) sync();
       finish();
+      queueMicrotask(() => onSent?.(optimisticId, isClear(), reply));
     };
     try {
       if (registered) await registered.verify();
+      if (reply && !await reply.check()) { reply.connected(); return; }
       const descriptors = await uploadAttachments(attachments);
       if (generation && !chatStore.getState().sessions?.some(row =>
         row.stream_id === stream && row.session_generation === generation && !row.closed && !row.closed_at && row.status !== 'closed'))
         throw new Error(registered ? 'The thread’s agent changed.' : 'The chat session changed. Check the conversation before sending.');
-      const optimisticId = registered ? chatStore.sendTurn(stream, text, descriptors, { registered: {
+      optimisticId = registered ? chatStore.sendTurn(stream, text, descriptors, { registered: {
         verify: registered.verify,
         onAdmitted: admitted,
         onRefused(error) { setError(error?.message || 'Couldn’t verify the thread’s agent. Your draft is saved.'); finish(); },
-      } }) : chatStore.sendTurn(stream, text, descriptors);
+      } }) : reply ? chatStore.sendTurn(stream, text, descriptors, { reply_to_message_id: reply.messageId, registered: { verify: reply.verify, waits: true } })
+        : chatStore.sendTurn(stream, text, descriptors);
       if (!optimisticId) throw new Error('Chat send failed.');
       if (registered) handedOff = true;
       else admitted();
@@ -627,7 +643,7 @@ function mountComposer({
       detail.textContent = state.error || 'Voice send failed.';
       const retry = makeButton(document, 'next-voice-retry', 'Retry voice message', 'nextVoiceRetry');
       retry.textContent = 'Retry';
-      retry.addEventListener('click', () => { void pendingTake?.run(); });
+      retry.addEventListener('click', () => { if (!pendingReply || pendingReply.connected()) void pendingTake?.run(); });
       const discard = makeButton(document, 'next-voice-discard', 'Discard voice message', 'nextVoiceDiscard');
       discard.textContent = '×';
       discard.addEventListener('click', () => { void cancelRecording(); });
@@ -637,7 +653,7 @@ function mountComposer({
     pendingBubble = bubble;
   }
 
-  function onVoiceState(state, generation, interrupted) {
+  function onVoiceState(state, generation, interrupted, reply) {
     if (generation !== pendingVoiceGeneration || disposed) return;
     if (state.status === 'sent' && awaitingVoiceRow) return;
     if (state.status === 'sent' || state.status === 'discarded') {
@@ -645,6 +661,7 @@ function mountComposer({
       pendingTake = null;
       clearPendingBubble();
       restoreComposer();
+      if (state.status === 'sent' && !scoped) onSent?.(state.optimisticId, isClear(), reply);
       return;
     }
     if (state.status === 'failed') awaitingVoiceRow = false;
@@ -655,6 +672,7 @@ function mountComposer({
 
   function onVisibilityChange() {
     if (document.hidden && voicePhase === 'recording') void finishVoice('interrupted');
+    else if (voicePhase === 'starting') capture.recheck?.();
   }
 
   async function startVoice() {
@@ -666,6 +684,7 @@ function mountComposer({
     }
     const target = currentStreamId();
     if (!target) { setError('Select a connected chat before recording.'); return; }
+    if (replyTarget?.()?.refused) return;
     const request = ++voiceRequest;
     const previous = captureOwner;
     if (previous && previous !== owner) {
@@ -682,6 +701,13 @@ function mountComposer({
     voicePhase = 'starting';
     const generation = ++voiceGeneration;
     startInterrupted = false;
+    let hidden = false;
+    // Nothing records unseen, or for a box that is gone or was cancelled.
+    const allowed = () => {
+      if (generation !== voiceGeneration) return false;
+      hidden ||= document.hidden;
+      return !hidden;
+    };
     makeStartingPanel();
     micButton.disabled = true;
     const interrupted = () => {
@@ -691,11 +717,12 @@ function mountComposer({
     capture.setInterruptionHandler?.(interrupted);
     document.addEventListener('visibilitychange', onVisibilityChange);
     try {
-      await capture.start();
-      if (generation !== voiceGeneration) {
+      await capture.start(allowed);
+      if (!allowed()) {
         await capture.discard();
         releaseCapture();
         restoreComposer();
+        if (hidden) setError(HIDDEN_START);
         return;
       }
       voicePhase = 'recording';
@@ -712,13 +739,13 @@ function mountComposer({
       }
       releaseCapture();
       restoreComposer();
-      setError(reason instanceof Error ? reason.message : 'Voice recording failed.');
+      setError(hidden ? HIDDEN_START : reason instanceof Error ? reason.message : 'Voice recording failed.');
     }
   }
 
   async function finishVoice(reason = 'tap') {
     if (voicePhase !== 'recording') return;
-    const generation = voiceGeneration;
+    const generation = voiceGeneration, reply = replyTarget?.();
     clearRecordingTimer();
     clearInterruptions();
     voicePhase = 'stopping';
@@ -741,11 +768,20 @@ function mountComposer({
       const interrupted = reason === 'interrupted';
       const pending = { status: 'transcribing', levels: recordedLevels, durationS, interrupted };
       pendingVoiceGeneration = generation;
+      pendingReply = reply;
+      const verified = async () => {
+        const guard = registered || reply;
+        if (guard) await guard.verify();
+        // It can be discarded while a reply waits for the connection.
+        if (reply && generation !== voiceGeneration) throw new Error('Recording discarded.');
+      };
       renderPendingBubble(pending, interrupted);
+      const chat = registered?.verify.registration;
       pendingTake = createVoiceTake({
-        ...audio, levels: recordedLevels, durationS, interrupted, streamId: origin, id: takeId,
+        ...audio, levels: recordedLevels, durationS, interrupted, streamId: origin, id: takeId, replyToMessageId: reply?.messageId,
+        ...(chat && { expectedChat: { thread_id: chat.threadId, generation: chat.generation } }),
       }, {
-        upload: blob => uploadVoiceBlob(cc, blob),
+        upload: async blob => { if (reply) await verified(); return uploadVoiceBlob(cc, blob); },
         transcribe: payload => cc.chatTranscribeBlob(payload),
         send: scoped ? ({ text, meta }) => {
           awaitingVoiceRow = true;
@@ -757,12 +793,13 @@ function mountComposer({
           });
         }
           : async ({ streamId: target, text, meta, identity }) => {
-            if (registered) await registered.verify();
-            return chatStore.sendTurn(target, text, [], { meta, identity, ...(registered && { registered }) });
+            await verified();
+            return chatStore.sendTurn(target, text, [], { meta, identity, ...(registered && { registered }),
+              ...(reply && { reply_to_message_id: reply.messageId, registered: { verify: reply.verify, waits: true } }) });
           },
         telemetry: (event, tags) => env.PentacleChatCore?.logTelemetry?.(event, tags),
         commit: scoped ? undefined : async unit => {
-          if (registered) await registered.verify();
+          await verified();
           return cc.chatOutboundCommit?.(unit);
         },
         outcome: operationId => cc.chatOutboundGet?.(operationId),
@@ -772,10 +809,12 @@ function mountComposer({
           return current ? { generation: current.session_generation, composite: current.session_kind === 'assistant_composite' } : null;
         },
         clientBuild: 'pentacle-web',
-        onState: state => onVoiceState(state, generation, interrupted),
+        onState: state => onVoiceState(state, generation, interrupted, reply),
       });
       voicePhase = 'sending';
       micButton.disabled = true;
+      const held = reply && (reply.refused ? 'Thread reply unavailable.' : reply.connected() ? '' : 'Not connected.');
+      if (held) { renderPendingBubble({ ...pending, status: 'failed', error: held }, interrupted); return; }
       await pendingTake.run();
       const result = pendingTake?.snapshot?.();
       if (result?.status === 'failed') renderPendingBubble(result, interrupted);
@@ -809,6 +848,7 @@ function mountComposer({
       finally { releaseCapture(); restoreComposer(); }
     } else if (phase === 'starting' || phase === 'stopping') {
       // The pending start/stop owns recorder cleanup and checks the generation.
+      capture.recheck?.();
       voicePanel.hidden = true;
       voicePanel.replaceChildren();
       controls.hidden = false;
@@ -874,12 +914,19 @@ function mountComposer({
     // Update only this mounted editor; no synthetic input event or persistence.
     // A recovered draft persists uploaded references only, never local preview URLs.
     savedImages() { return draft.attachments.flatMap(item => item.saved ? [item.saved] : []); },
+    clearAttachments() {
+      for (const item of draft.attachments) releaseAttachment(item);
+      draft.attachments = []; draft.version++; renderAttachments(); updateControls();
+    },
     setSavedImages(images) {
       if (!scoped || !images?.length || draft.attachments.length) return;
       draft.attachments = images.map((saved, index) => ({ saved, id: 'saved-' + index, name: 'Image ' + (index + 1) }));
       renderAttachments(); updateControls();
     },
     setText(value) { input.value = String(value ?? ''); setDraftText(input.value); },
+    isClear,
+    // 'running' until its Stop, 'stopped' while it is saved, sent or kept for Retry.
+    recording: () => ['idle', 'cancelling'].includes(voicePhase) ? '' : ['starting', 'recording'].includes(voicePhase) ? 'running' : 'stopped',
     cancelRecording,
     async dispose() {
       if (disposed) return;
@@ -902,11 +949,15 @@ function mountComposer({
 // One recording runs at a time on the page. Another part of the page that records (the review
 // feedback box) takes the microphone by the rule the composers follow: the current owner is
 // stopped first, and the new owner releases it when it is done.
+// The newest claim wins: false when another one came while the microphone was still closing.
 async function claimCapture(owner) {
+  const request = ++voiceRequest;
   const previous = captureOwner;
   if (previous && previous !== owner) await previous.stopForHandoff();
+  if (request !== voiceRequest) return false;
   captureOwner = owner;
   owner.released = new Promise(resolve => { owner.release = resolve; });
+  return true;
 }
 
 function releaseCaptureOwner(owner) {
@@ -924,6 +975,7 @@ module.exports = {
   downsampleLevels,
   MAX_TEXTAREA_HEIGHT,
   VOICE_SAMPLE_MS,
+  HIDDEN_START,
   VOICE_VISIBLE_BARS,
   VOICE_BUBBLE_BARS,
 };

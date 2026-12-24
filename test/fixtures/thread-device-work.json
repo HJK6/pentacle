@@ -1,0 +1,127 @@
+[
+ [
+  "[\"thread-outbox-v1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"web-profile\",\"draft\",\"thr-ea5c56881ef3437291bc3d8609d3441e\"]",
+  {
+   "text": "Still writing",
+   "version": 9,
+   "attachments": [
+    {
+     "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mime": "image/png",
+     "width": 12,
+     "height": 10,
+     "bytes": 4
+    }
+   ]
+  }
+ ],
+ [
+  "[\"thread-outbox-v1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"web-profile\",\"draft-claim\",\"thr-ea5c56881ef3437291bc3d8609d3441e\",1]",
+  "fa5106a7-6db5-4ea9-bb6e-af228cb4d66c"
+ ],
+ [
+  "[\"thread-outbox-v1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"web-profile\",\"v2-request\",\"fa5106a7-6db5-4ea9-bb6e-af228cb4d66c\"]",
+  {
+   "intent": {
+    "type": "thread_ledger.thread.append.v2",
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "request_id": "fa5106a7-6db5-4ea9-bb6e-af228cb4d66c",
+    "input": "Lost receipt"
+   },
+   "state": "unknown",
+   "dispatchId": null,
+   "happenedAt": "2026-12-23T16:15:15.259Z"
+  }
+ ],
+ [
+  "[\"thread-outbox-v1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"web-profile\",\"v2-requests\",\"thr-ea5c56881ef3437291bc3d8609d3441e\"]",
+  [
+   "fa5106a7-6db5-4ea9-bb6e-af228cb4d66c",
+   "35bdef39-2c71-4b5f-b34a-d6b38d79ace9",
+   "7070d6a4-5c27-409d-aee5-0abd599f395b",
+   "086d11b8-8a11-456a-9402-3d05f96bf309"
+  ]
+ ],
+ [
+  "[\"thread-outbox-v1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"web-profile\",\"draft-claim\",\"thr-ea5c56881ef3437291bc3d8609d3441e\",4]",
+  "35bdef39-2c71-4b5f-b34a-d6b38d79ace9"
+ ],
+ [
+  "[\"thread-outbox-v1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"web-profile\",\"v2-request\",\"35bdef39-2c71-4b5f-b34a-d6b38d79ace9\"]",
+  {
+   "intent": {
+    "type": "thread_ledger.thread.append.v2",
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "request_id": "35bdef39-2c71-4b5f-b34a-d6b38d79ace9",
+    "input": "Photo with a lost receipt",
+    "attachments": [
+     {
+      "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mime": "image/png",
+      "width": 12,
+      "height": 10,
+      "bytes": 4
+     }
+    ]
+   },
+   "state": "unknown",
+   "dispatchId": null,
+   "happenedAt": "2026-12-23T16:15:15.306Z"
+  }
+ ],
+ [
+  "[\"thread-outbox-v1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"web-profile\",\"draft-claim\",\"thr-ea5c56881ef3437291bc3d8609d3441e\",6]",
+  "7070d6a4-5c27-409d-aee5-0abd599f395b"
+ ],
+ [
+  "[\"thread-outbox-v1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"web-profile\",\"v2-request\",\"7070d6a4-5c27-409d-aee5-0abd599f395b\"]",
+  {
+   "intent": {
+    "type": "thread_ledger.thread.append.v2",
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "request_id": "7070d6a4-5c27-409d-aee5-0abd599f395b",
+    "input": "Not sent yet"
+   },
+   "state": "not_submitted",
+   "dispatchId": null,
+   "happenedAt": "2026-12-23T16:15:15.332Z"
+  }
+ ],
+ [
+  "[\"thread-outbox-v1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"web-profile\",\"v2-request\",\"086d11b8-8a11-456a-9402-3d05f96bf309\"]",
+  {
+   "intent": {
+    "type": "thread_ledger.thread.append.v2",
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "request_id": "086d11b8-8a11-456a-9402-3d05f96bf309",
+    "input": "Spoken words",
+    "voice": {
+     "duration_s": 1
+    }
+   },
+   "state": "not_submitted",
+   "dispatchId": null,
+   "happenedAt": "2026-12-23T16:15:15.355Z"
+  }
+ ],
+ [
+  "[\"public-opening-v2\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]",
+  {
+   "draft": "",
+   "pending": {
+    "request_id": "f1276dd8-e7f2-4385-ae23-bfb512056fd0",
+    "input": "A new thread",
+    "attachments": [
+     {
+      "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mime": "image/png",
+      "width": 12,
+      "height": 10,
+      "bytes": 4
+     }
+    ],
+    "state": "failed"
+   }
+  }
+ ]
+]

@@ -162,6 +162,14 @@ Terminal output reaches both cards through one listener in
 `renderer/next/entry.js`, because the web bridge keeps a single listener per
 event.
 
+The terminal library loads when the first terminal opens. The build writes it
+as `next/terminal-<hash>.js` and `.css`, apart from the page's bundle and named
+by content (`renderer/next/terminal_library.js`). Until the terminal is attached
+its pane is empty and keeps what is typed. If the files cannot be loaded, the
+pane says **Unable to open terminal**, the page checks for a newer version, and
+the next open tries again. A page opened before a release finds its files as
+long as the library is unchanged; otherwise it needs **Load the latest version**.
+
 ### Loading the latest version
 
 The bridge checks the web host's supported protocol range against each daemon welcome. If the ranges do not overlap, the new web shows a global notice naming the side to update; it clears after a compatible handshake. Missing both range fields means protocol 2, while malformed ranges fail the handshake. The bridge retries with capped backoff until a handshake succeeds.

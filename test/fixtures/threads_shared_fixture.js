@@ -3,7 +3,6 @@
 // Fixture-only composition: there is no authenticated bridge or send path.
 // Do not mount this adapter for a real viewer; the principal boundary is open.
 const { mountThreads } = require('../../renderer/next/threads');
-const { mountComposer } = require('../../renderer/next/composer');
 const { readTimelinePage } = require('../../renderer/next/threads_read_model');
 
 function mountSharedThreadsFixture(root, { threads, readPage, transcriptView, env = root.ownerDocument.defaultView }) {
@@ -18,8 +17,8 @@ function mountSharedThreadsFixture(root, { threads, readPage, transcriptView, en
     ...thread, history: thread.entries.slice().reverse(), hasOlder: thread.started && thread.nextKey !== null,
   }));
   env.PentacleChatView = transcriptView;
-  function mountDraftComposer(host, thread, drafts) {
-    return mountComposer({ host, streamId: '', draftKey: `thread:${thread.id}`, drafts,
+  function mountDraftComposer(host, thread, drafts, chat) {
+    return chat.compose({ host, streamId: '', draftKey: `thread:${thread.id}`, drafts,
       draftOnly: true, placeholder: `Message ${thread.title}`, env, cc: {},
       chatStore: { sendTurn() { throw new Error('Fixture cannot send'); } } });
   }

@@ -1,5 +1,7 @@
 'use strict';
 
+const { mountComposer } = require('./composer');
+const { mountLedgerComposer } = require('./chat_delivery');
 const { compareTranscriptTimes } = require('../../pentacle-chat-core/src/services/transcriptTime.ts');
 
 // Project registry facts in the Chat face only. Keep the ledger identities and
@@ -184,7 +186,7 @@ const chatMounts = new WeakMap();
 function mountChat(host, conversation = {}) {
   if (chatMounts.has(host)) throw new Error('Chat is already mounted in this pane');
   let current = conversation, pending = null, paintedHistory = [], paintedSummary = null, pendingPosition = null, restoredPosition = false;
-  let scroll = null, destroyed = false, questionHost = null, questionUnmount = null, questionContext = null, questionController = null, questionKey = null;
+  let activeEditor = null, scroll = null, destroyed = false, questionHost = null, questionUnmount = null, questionContext = null, questionController = null, questionKey = null;
   const doc = host.ownerDocument, scroller = host.parentElement;
   const view = () => sharedView(host);
   function markup({ source, extras = {} } = current) {
@@ -295,9 +297,22 @@ function mountChat(host, conversation = {}) {
   function openQuestion(id) {
     return !!questionController?.selectContextQuestion(questionContext, id) && !!findQuestion(id);
   }
+  // The pane owns one message box. A late or second mount is refused before it draws.
+  function compose(options) {
+    if (destroyed || activeEditor) throw new Error('Chat composer unavailable');
+    const editor = activeEditor = mountComposer(options), dispose = editor.dispose;
+    let closing;
+    editor.dispose = () => {
+      if (!closing) { if (activeEditor === editor) activeEditor = null; closing = dispose(); }
+      return closing;
+    };
+    return editor;
+  }
   const api = {
     markup(next) { current = next; return markup(); },
     replace,
+    compose,
+    composeLedger: (host, options) => mountLedgerComposer(host, { ...options, compose }),
     clear(message = '') {
       pending = null; paintedHistory = []; paintedSummary = null; clearQuestions();
       host.textContent = message;
@@ -323,7 +338,7 @@ function mountChat(host, conversation = {}) {
       destroyed = true; pending = null; paintedHistory = []; paintedSummary = null; clearQuestions();
       ledgerChats.delete(repaintLedger); ledgerThread = null;
       doc.removeEventListener('selectionchange', resume); host.removeEventListener('click', click);
-      scroll?.dispose(); chatMounts.delete(host);
+      void activeEditor?.dispose(); scroll?.dispose(); chatMounts.delete(host);
     },
   };
   chatMounts.set(host, api);

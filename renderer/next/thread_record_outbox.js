@@ -25,6 +25,8 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
     }
     const happenedAt = typeof row.happenedAt === 'string' && Number.isFinite(Date.parse(row.happenedAt)) ? row.happenedAt : null;
     return { intent: Object.freeze(intent), state: row.state, dispatchId: row.dispatchId,
+      ...(row.state === 'draft' && row.conflict === true && { conflict: true }),
+      ...(row.resubmitted === true && { resubmitted: true }),
       ...(happenedAt && { happenedAt }), ...(row.destinationThreadId && {destinationThreadId: row.destinationThreadId}) };
   }
   async function index(tx, thread) {
@@ -55,7 +57,8 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
         if (prior?.state !== 'draft' || prior.intent.input !== intent.input
             || JSON.stringify(threadMedia(prior.intent)) !== JSON.stringify(threadMedia(intent))) throw new Error('Draft changed');
         await consumeDraft(tx, intent, draftVersion);
-        await tx.put(rowKey(intent.request_id), {intent, state: 'not_submitted', dispatchId: null, happenedAt: prior.happenedAt || happenedAt});
+        await tx.put(rowKey(intent.request_id), {intent, state: 'not_submitted', dispatchId: null, happenedAt: prior.happenedAt || happenedAt,
+          ...(prior.resubmitted && { resubmitted: true })});
         return intent;
       }
       if (await tx.get(rowKey(intent.request_id)) != null
@@ -78,6 +81,31 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       return prior.intent;
     });
   }
+  // Claim a request that saved nothing with the thread's current decision. A
+  // conflict permits this once for the life of the request, so the row keeps
+  // the mark. The draft may already hold newer words.
+  function reclaim(intent, decision) {
+    return transaction(async tx => {
+      const prior = await read(tx, intent.thread_id, intent.request_id);
+      if (!(prior?.state === 'not_submitted' || (prior?.state === 'draft' && prior.conflict))
+        || JSON.stringify(prior.intent) !== JSON.stringify(intent)) throw new Error('Thread retry unavailable');
+      const { conflict, ...row } = prior, { closed_decision, ...message } = prior.intent;
+      const next = Object.freeze(threadRecordAppend({ ...message, ...(decision && { closed_decision: decision }) }));
+      await tx.put(rowKey(intent.request_id), { ...row, intent: next, state: 'unknown', ...(conflict && { resubmitted: true }) });
+      return next;
+    });
+  }
+  // The caller has proven that this request was not saved and never will be.
+  // Without a conflict mark only an explicit Send submits it again.
+  function restoreUnsaved(intent) {
+    return transaction(async tx => {
+      const prior = await read(tx, intent.thread_id, intent.request_id);
+      if (prior?.state !== 'unknown' || JSON.stringify(prior.intent) !== JSON.stringify(intent)) return prior;
+      const next = { ...prior, state: 'draft' };
+      await tx.put(rowKey(intent.request_id), next);
+      return next;
+    });
+  }
   function discard(thread, id) {
     return transaction(async tx => {
       const row = await read(tx, thread, id);
@@ -94,11 +122,13 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       if (!prior || prior.state === 'not_submitted') throw new Error('Thread record unavailable');
       if (!['unknown', 'saved'].includes(prior.state)) return prior;
       // A replay can fail validation after the original has already been saved.
-      const refused = !replay && request.type === prior.intent.type && response?.type === request.type + '.error'
+      // A refusal of an earlier copy says nothing about the present claim.
+      const refused = !replay && JSON.stringify(request.closed_decision) === JSON.stringify(prior.intent.closed_decision)
+        && request.type === prior.intent.type && response?.type === request.type + '.error'
         && response.thread_id === request.thread_id && response.request_id === id && response.refused === true;
       const result = decodeThreadRecord(response, request, prior.dispatchId ?? undefined, prior.intent.closed_decision);
       let next;
-      if (refused && prior.state === 'unknown') next = { ...prior, state: 'draft' };
+      if (refused && prior.state === 'unknown') next = { ...prior, state: 'draft', ...(response.conflict === true && !prior.resubmitted && { conflict: true }) };
       else if (result && result.state !== 'unknown') {
         if (prior.destinationThreadId && prior.destinationThreadId !== result.destination_thread_id) return prior;
         next = { ...prior, state: result.state, dispatchId: result.dispatch_id,
@@ -120,6 +150,6 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       }
     });
   }
-  return { persist, list, start, discard, accept, confirmPending };
+  return { persist, list, start, reclaim, restoreUnsaved, discard, accept, confirmPending };
 }
 module.exports = { createThreadRecordOutbox };

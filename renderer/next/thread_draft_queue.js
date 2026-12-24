@@ -1,5 +1,7 @@
 'use strict';
 
+const { createDraftClaim } = require('./draft_claim');
+
 // Serializes an originating profile's drafts across unmounts. Failed text is
 // retained in memory under its exact namespace/thread until saved or reload;
 // it is never exposed to a different namespace.
@@ -12,7 +14,7 @@ function createThreadDraftQueue({ namespace, outbox } = {}) {
   function item(threadId) {
     if (typeof threadId !== 'string' || !threadId) throw new TypeError('Thread ID required');
     let value = threads.get(threadId);
-    if (!value) { value = { tail: Promise.resolve(), sequence: 0, edit: null, failed: false }; threads.set(threadId, value); }
+    if (!value) { value = { tail: Promise.resolve(), sequence: 0, edit: null, failed: false, claim: createDraftClaim() }; threads.set(threadId, value); }
     return value;
   }
   function save(threadId, text, resumeId, images, superseded) {
@@ -41,7 +43,8 @@ function createThreadDraftQueue({ namespace, outbox } = {}) {
       return { ...persisted, failed: false };
     }
   }
+  const claim = threadId => item(threadId).claim;
   async function close() { await Promise.allSettled([...own]); outbox.invalidate(); }
-  return { save, load, close };
+  return { save, load, claim, close };
 }
 module.exports = { createThreadDraftQueue };
