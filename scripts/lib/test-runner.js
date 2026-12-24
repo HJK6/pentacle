@@ -161,19 +161,24 @@ async function cleanupGroup(pgid, deps, limits, deadline = Infinity) {
   };
   const inspect = (until = deadline) => {
     const start = deps.now();
+    const failed = (error, phaseBoundary) => {
+      record({ elapsed_ms: Math.round((deps.now() - start) * 1000) / 1000, members: null, error });
+      // A phase can end while a scan is in flight. Cleanup still needs a
+      // fresh observation within the overall deadline.
+      if (until === deadline || !phaseBoundary) result.errors.push(`inspection: ${error}`);
+      return null;
+    };
+    const remaining = until - start;
+    if (remaining < 1) return failed('owned process inspection deadline exceeded', true);
     try {
-      const remaining = until - start;
-      if (remaining < 1) throw new Error('owned process inspection deadline exceeded');
       const members = deps.groupMembers(pgid, remaining);
-      if (deps.now() >= until) throw new Error('owned process inspection exceeded its deadline');
+      if (deps.now() >= until) return failed('owned process inspection exceeded its deadline', true);
       record({ elapsed_ms: Math.round((deps.now() - start) * 1000) / 1000, members: members.length, error: null });
       return members;
     } catch (error) {
-      record({ elapsed_ms: Math.round((deps.now() - start) * 1000) / 1000, members: null, error: error.code || error.message });
-      const phaseTimeout = until < deadline && deps.now() >= until &&
-        (error.code === 'ETIMEDOUT' || error.cause?.code === 'ETIMEDOUT');
-      if (!phaseTimeout) result.errors.push(`inspection: ${error.code || error.message}`);
-      return null;
+      const timedOut = error.code === 'ETIMEDOUT' || error.cause?.code === 'ETIMEDOUT';
+      // Darwin's ps timeout rounds the remaining budget down to a millisecond.
+      return failed(error.code || error.message, timedOut && until - deps.now() < 1);
     }
   };
   const signal = name => {
