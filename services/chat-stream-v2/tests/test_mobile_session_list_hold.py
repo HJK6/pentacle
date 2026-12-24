@@ -17,7 +17,7 @@ HOLD = 0.3
 
 
 def _row(index: int, **fields: object) -> dict:
-    return {"stream_id": f"hosta:s{index}", "host": "hosta", "session_name": f"s{index}", "provider": "claude",
+    return {"stream_id": f"alpha:s{index}", "host": "alpha", "session_name": f"s{index}", "provider": "claude",
             "visibility": "default", "session_kind": "ordinary", "session_generation": f"g{index}",
             "online": True, "working": False, "working_label": "", "last_text": "hello",
             "usage": {"tokens": 1}, "spec_binding_provenance": [{"spec_id": "x"}], "last_activity": "a", **fields}

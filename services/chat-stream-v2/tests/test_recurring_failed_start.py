@@ -23,6 +23,7 @@ from work_lane_link import link_specs
 
 CLOSED = "spawn_parent_closed"
 OWN = "the start's own key"
+HOST = FakeSessions().local_host  # the harness binds its stored rows to this host
 
 
 class Died(BaseException):
@@ -81,7 +82,7 @@ def restart(store, spawn) -> tuple[Store, WindowSchedule]:
     store.stop()
     reopened = Store(path)
     reopened.start()
-    surface = WindowSchedule(reopened, FakeSessions(), FakeComms(), spawn, local_host="hosta")
+    surface = WindowSchedule(reopened, FakeSessions(), FakeComms(), spawn, local_host=HOST)
     surface.mark_store_ready()
     return reopened, surface
 
@@ -94,17 +95,17 @@ def test_the_real_spawn_refusal_for_a_closed_parent_is_a_failure(tmp_path) -> No
     tmux = RouteProbeTmux("local")
     spawnctl = RouteProbeSpawnCtl(
         store, sessions, tmux=tmux, specs=RouteProbeSpecs.rooted(tmp_path, SPEC),
-        machine=launch.local_machine("hosta", cwd="/tmp/public-local/workspace", claude_bin="/tmp/bin/claude",
+        machine=launch.local_machine(HOST, cwd="/tmp/public-local/workspace", claude_bin="/tmp/bin/claude",
                                      projects_root="/tmp/public-local/projects", agent_orch_bin_dir="/tmp/bin"))
-    surface = WindowSchedule(store, sessions, FakeComms(), spawnctl, local_host="hosta")
+    surface = WindowSchedule(store, sessions, FakeComms(), spawnctl, local_host=HOST)
     surface.mark_store_ready()
     try:
         for name in ("requester", "participant"):
-            run(store.open_session("hosta", name))
+            run(store.open_session(HOST, name))
         run(link_specs(store, SPEC))
-        _, sid = due_occurrence(surface, store, parent="hosta:participant", provider="claude",
+        _, sid = due_occurrence(surface, store, parent=f"{HOST}:participant", provider="claude",
                                 model="claude-opus-4-8")
-        run(store.mark_closed("hosta", "participant", closed_at="2026-10-20T00:00:00Z", pane_status="pane_dead"))
+        run(store.mark_closed(HOST, "participant", closed_at="2026-10-20T00:00:00Z", pane_status="pane_dead"))
         assert fire(surface, sid) == "failed"
         rule = listed(surface)
         assert (rule["last_schedule_state"], rule["last_schedule_reason"]) == ("failed", CLOSED)
@@ -148,7 +149,7 @@ def test_refused_start_is_listed_with_its_reason_and_alerts_once(tmp_path) -> No
         assert frame["last_schedule_reason"] == CLOSED
         [alert] = alerts(store)
         assert alert["notice_id"] == f"schedule-failed:{sid}"
-        assert alert["recipient_stream_id"] == "hosta:requester"
+        assert alert["recipient_stream_id"] == f"{HOST}:requester"
         assert all(part in alert["body"] for part in ("Nightly retro", CLOSED, OCCURRENCE_ISO, rid))
         # A failed start is not proof that nothing was admitted: the claim stays spent.
         assert [row["phase"] for row in dispatches(store)] == ["failed"]
@@ -185,7 +186,7 @@ def test_live_and_recovery_read_the_same_evidence_the_same_way(
             assert fire(surface, sid) == expected
         rule = listed(surface)
         assert (rule["last_schedule_state"], rule["last_schedule_reason"]) == (expected, reason)
-        assert rule["last_child_stream_id"] == ("hosta:refused-child" if expected == "fired" else None)
+        assert rule["last_child_stream_id"] == (f"{HOST}:refused-child" if expected == "fired" else None)
         assert len(alerts(store)) == (expected == "failed")
     finally:
         store.stop()
@@ -215,7 +216,7 @@ def test_a_second_seat_under_the_key_keeps_the_start_uncertain(tmp_path) -> None
     surface.spawnctl = StoredOutcome(store)
     try:
         _, sid = due_occurrence(surface, store)
-        run(store.set_spawn_outcome("hosta", "other-child", "indeterminate", request_id="other",
+        run(store.set_spawn_outcome(HOST, "other-child", "indeterminate", request_id="other",
                                     idempotency_key=f"schedule:{sid}:1"))
         assert fire(surface, sid) == "indeterminate"
         assert alerts(store) == []
@@ -223,7 +224,7 @@ def test_a_second_seat_under_the_key_keeps_the_start_uncertain(tmp_path) -> None
         store.stop()
 
 
-@pytest.mark.parametrize("elsewhere", [{"host": "hostb"}, {"key": "schedule:another:1"}, {"key": None}])
+@pytest.mark.parametrize("elsewhere", [{"host": "beta"}, {"key": "schedule:another:1"}, {"key": None}])
 @pytest.mark.parametrize("state, receipt", [("failed", None), ("delivered", {"state": "delivered"})])
 def test_an_outcome_without_this_starts_host_and_key_does_not_answer(tmp_path, elsewhere, state, receipt) -> None:
     store, _sessions, _comms, _spawn, surface = harness(tmp_path)
@@ -371,20 +372,20 @@ def test_the_alert_belongs_to_the_generation_that_made_the_rule(tmp_path, case) 
     store, sessions, _comms, _spawn, surface = harness(tmp_path)
     surface.spawnctl = StoredOutcome(store)
     try:
-        maker = run(store.open_session("hosta", "requester"))["session_generation"]
+        maker = run(store.open_session(HOST, "requester"))["session_generation"]
         if case != "unrecorded":
-            sessions.rows["hosta:requester"]["session_generation"] = maker
+            sessions.rows[f"{HOST}:requester"]["session_generation"] = maker
         _, sid = due_occurrence(surface, store)
         if case == "name_reused":
-            run(store.mark_closed("hosta", "requester", closed_at="2026-10-20T00:00:00Z", pane_status="pane_dead"))
-            assert run(store.open_session("hosta", "requester"))["session_generation"] != maker
+            run(store.mark_closed(HOST, "requester", closed_at="2026-10-20T00:00:00Z", pane_status="pane_dead"))
+            assert run(store.open_session(HOST, "requester"))["session_generation"] != maker
         assert fire(surface, sid) == "failed"
         [alert] = alerts(store)
         meta = json.loads(alert["metadata"])
         assert meta["original_generation"] == (None if case == "unrecorded" else maker)
         # No desk is bound here, so None means that the alert waits for one.
         assert run(store.submit(lambda conn: outcome_custody.destination(conn, meta))) == (
-            ("hosta:requester", maker) if case == "still_open" else None)
+            (f"{HOST}:requester", maker) if case == "still_open" else None)
     finally:
         store.stop()
 
@@ -416,7 +417,7 @@ def test_a_failed_one_shot_schedule_writes_no_recurring_alert(tmp_path) -> None:
 @pytest.mark.usefixtures("virtual_submission_clock")
 def test_the_alert_survives_a_restart_and_reaches_the_desk_after_the_creator_closed(tmp_path) -> None:
     async def journey(h):
-        surface = WindowSchedule(h.store, FakeSessions(), h.comms, StoredOutcome(h.store), local_host="hosta")
+        surface = WindowSchedule(h.store, FakeSessions(), h.comms, StoredOutcome(h.store), local_host=HOST)
 
         def settled(conn):
             conn.execute("BEGIN IMMEDIATE")
