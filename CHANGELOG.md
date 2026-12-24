@@ -16,6 +16,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- Tapping a thread label in the assistant chat on the web, or Open Threads on a question, opens the thread list again. The same tap closed it at once.
 - A voice message in the assistant chat on the web that is stopped but not sent yet stays, with Retry and discard, when you leave the chat or tap Reply on a line. It was lost before.
 - Send a reply from the assistant chat on the web as a message in that chat, with words, pictures or voice, when the daemon offers `home_direct_reply_v1`. The thread's lead still gets it. A refused reply stays in the assistant chat with Retry. Without a connection nothing is sent and the words stay. Without the capability replies go straight to the thread as before.
 - Close the reply label in the assistant chat on the web once its message is on its way. The assistant composer comes back with its own draft, and a second tap on Send does not reach it. Words or pictures added after the tap keep the label open. If the reply fails or stays unclear, a line at the assistant composer says to check delivery in the thread until it gets through.

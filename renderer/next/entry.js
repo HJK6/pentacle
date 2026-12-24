@@ -1688,6 +1688,9 @@ document.addEventListener('keydown', event => {
     syncLayout();
   }
 });
+// A tap elsewhere can open the thread list. That same click is not one outside it.
+let listBeforeClick = null;
+document.addEventListener('click', () => { listBeforeClick = threadsControl; }, true);
 document.addEventListener('click', event => {
   const path = event.composedPath?.() || [];
   if (state.popover === 'switch') {
@@ -1695,7 +1698,7 @@ document.addEventListener('click', event => {
     return;
   }
   if (state.popover === 'threads' && !threadSwitch) {
-    if (!path.includes(popover) && !path.includes(threadsButton)
+    if (threadsControl === listBeforeClick && !path.includes(popover) && !path.includes(threadsButton)
       && !popover.contains(event.target) && !threadsButton.contains(event.target)) {
       closePopover(); threadsButton.focus();
     }

@@ -1402,5 +1402,51 @@ for (const route of ['native', 'record']) test(`${route}: Reply on another line 
   assert.equal(s.title(), 'Reply in Second');
 });
 
+const page = s => { const node = s.$('.threads-detail'); return !!node && !node.closest('[hidden]'); };
 const list = s => !s.$('.popover').hidden && !!s.$('.popover .threads-row');
 
+test('a tap on a thread label opens that thread and it stays open', async t => {
+  const s = await shell(t, { route: 'record' });
+  const tap = async thread => {
+    s.$(`[data-assistant-thread-open="${thread}"]`).click();
+    await settle();
+    assert.ok(page(s), 'thread page');
+    return s.$('.threads-detail .next-chat-title').textContent;
+  };
+  assert.equal(await tap(THREAD), 'Existing');
+  assert.equal(await tap(OTHER), 'Second');
+});
+
+test('the Open Threads button of a question opens the list and it stays open', async t => {
+  const s = await shell(t, { capabilities: { thread_home_v2: true } });
+  s.window.cc.promptSnooze = async () => ({ ok: true });
+  const question = { question_id: 'question', title: 'Which day', body: 'Pick one.', producer_stream_id: LEAD.stream_id, spec_id: null,
+    state: 'open', snoozed_until: null, response_mode: 'single_choice', options: [{ label: 'Monday', value: 'monday' }] };
+  s.frame({ type: 'notification', notification: { notification_id: 'notice', producer: 'agent_question.v1', title: question.title,
+    state: 'open', answer_to_stream_id: LEAD.stream_id, question } });
+  s.$('[data-testid="next-question-row-question"]').click();
+  const press = label => [...s.window.document.querySelectorAll('.questions-face button')].find(node => node.textContent === label).click();
+  press('Later'); press('Open Threads');
+  await eventually(() => list(s), 'thread list');
+  await settle();
+  assert.ok(list(s));
+});
+
+test('the thread list still closes with a click outside, its own button and Escape', async t => {
+  const s = await shell(t, { route: 'record' });
+  const button = s.$('[aria-label=Threads]');
+  const open = async () => { button.click(); await eventually(() => list(s), 'thread list'); };
+  await open();
+  s.$('.stage').click();
+  assert.equal(s.$('.popover').hidden, true, 'a click outside');
+  await open();
+  button.click();
+  assert.equal(s.$('.popover').hidden, true, 'its own button');
+  await open();
+  s.$('.popover .threads-row').dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(s.$('.popover').hidden, true, 'Escape');
+  // A list opened by a tap elsewhere follows the same rule from the next click on.
+  s.$(`[data-assistant-thread-open="${THREAD}"]`).click();
+  s.$('.stage').click();
+  assert.equal(s.$('.popover').hidden, true, 'a click outside after a tap on a label');
+});
