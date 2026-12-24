@@ -42,11 +42,13 @@ def unanswered(conn, stream, actor):
           AND answered_by_event_id IS NULL
           AND (error_code IS NULL OR error_code NOT IN ('not_delivered','failed_after_delivery'))
     """)}
-    from thread_native import unfiled
+    from thread_native import interrupted_unproven, unfiled
     result.update(unfiled(conn))
     # Acknowledged inputs still await a final. Apply the audience checks to live tags.
-    result.update(row[0] for row in conn.execute(f"""
-        SELECT DISTINCT t.target_id FROM v2_thread_tags t
+    for thread, source, request, interrupted in conn.execute(f"""
+        SELECT DISTINCT t.target_id,e.subject_stream,e.subject_id,
+            e.subject_kind='direct_message' AND e.detail='unanswered'
+        FROM v2_thread_tags t
         JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
         WHERE t.target_kind='thread' AND t.retired_at IS NULL
           AND {VISIBLE_SOURCE} AND {thread_home.VISIBLE_SUBJECT}
@@ -54,7 +56,9 @@ def unanswered(conn, stream, actor):
           OR (e.subject_kind='direct_message' AND EXISTS (
             SELECT 1 FROM v2_thread_filing_state f WHERE f.source='reply'
               AND f.subject_stream=e.subject_stream AND f.subject_id=e.subject_id AND {DIRECT_PENDING})))
-    """, (actor, stream)))
+    """, (actor, stream)):
+        if thread not in result and not (interrupted and interrupted_unproven(conn, source, request)):
+            result.add(thread)
     return result
 
 

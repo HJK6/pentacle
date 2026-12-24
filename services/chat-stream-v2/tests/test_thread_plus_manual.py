@@ -605,7 +605,7 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
                 for n in range(20):
                     await send(f"z{n:02}")
             await filing.tick()
-            unlinked = case in {"other-input", "two-questions"} and not prior
+            unlinked = case == "other-input" and not prior
             if prior:
                 await h.store.submit(lambda c: file_before_links(c, sid, tid, answer, keys, case,
                                                            floor=prior == "floor"))
@@ -671,6 +671,8 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
                 assert not row.get("full_text") and "END-ANSWER" not in json.dumps(page)
             else:
                 full_native(page, sid, str(answer), REPLY)
+            if case == "two-questions" and not prior:
+                assert row["reply_to_message_ids"] == keys
             if prior and case in {"other-input", "two-questions"}:
                 # The text is shown, and nothing claims which question it answered.
                 assert "reply_to_message_ids" not in row

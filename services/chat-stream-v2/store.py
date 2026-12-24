@@ -1244,6 +1244,16 @@ def _send_late_proof(row):
     return row["delivery"] == SEND_UNPROVED_DELIVERY and (row["reason"] or "").startswith("late_proof:")
 
 
+def _operator_send(row):
+    return bool(row["actor_trusted"]) and str(row["actor_stream_id"] or "").startswith("operator:")
+
+
+def _own_operator_input(claim, event):
+    """The operator's send and the receiver's USER that carries exactly its request and receipt."""
+    return (_operator_send(claim) and event.get("kind") == "USER"
+            and (event.get("request_id"), event.get("receipt_id")) == _send_pair(claim))
+
+
 def expired_send_candidates(conn, cutoff, limit, after_rowid=0):
     """Read-only: (rowid, target, request) whose newest hot row is a pending
     send older than ``cutoff`` (ISO), after ``after_rowid``. The writer
@@ -1514,11 +1524,13 @@ def _bound_send_user_is_valid(conn, claim, binding):
     ))
 
 
-def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, allow_queued=True, queue_echo=False):
+def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, allow_queued=True, queue_echo=False,
+                                  superseded=()):
     """Resolve the physical owner's USER in the supplied or current lifecycle.
 
     `queue_echo` asks only for this send's queue echo. The caller already holds the
-    send's own attempt, so how or when its receipt landed does not matter."""
+    send's own attempt, so how or when its receipt landed does not matter.
+    `superseded` names earlier attempts of the same request that the caller proved never arrived."""
     from tell_proof import send_proofs
 
     physical = _physical_send_rows(conn, target, source)
@@ -1528,7 +1540,8 @@ def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, all
         scope = _history_lifecycle_conn(conn, target, None)
     if _send_attempt_lifecycle(conn, physical) != scope:
         return None
-    candidates = [payload for payload, _ in send_proofs(conn, target, wire, scope=scope)]
+    candidates = [payload for payload, _ in send_proofs(conn, target, wire, scope=scope)
+                  if payload["delivery"]["_send_receipt_id"] not in superseded]
     for payload in candidates:
         delivery = payload["delivery"]
         if (delivery["_send_request_id"], delivery["_send_receipt_id"]) != source:
@@ -1538,12 +1551,15 @@ def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, all
             return _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)
         scan = {}
         occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, scan=scan)
-        if occurrence or not allow_queued or delivery.get("proof_event_id") is not None:
+        latest = physical[-1]
+        bound = delivery.get("proof_event_id") is not None
+        late = bound and _send_late_proof(latest) and _operator_send(latest)
+        if occurrence or not allow_queued or bound and not late:
             return occurrence
         # Queue admission is not consumption. Only the exact, trusted physical
         # receipt and its later stamped native USER qualify for this readback.
-        latest = physical[-1]
-        if (latest["reason"] != "provider_queued" or latest["state"] != "landed"
+        # Late proof is already bound to that USER.
+        if not late and (latest["reason"] != "provider_queued" or latest["state"] != "landed"
                 or latest["delivery"] != "landed" or not latest["submission_confirmed"]
                 or not latest["actor_trusted"]):
             return None
@@ -10244,19 +10260,25 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if not physical or _send_attempt_lifecycle(conn, physical) != (
                         delivery["proof_session_created_at"], delivery["proof_generation"]):
                     continue
-                if queued and pending and latest["delivery"] == COMMITTED_PENDING_PROOF:
-                    # Bare echoes require their existing receipt stamp. A structured
-                    # peer echo can instead carry its authenticated physical request.
-                    stamped = _send_event_matches_source(conn, target, event, _send_pair(row))
-                    if header_markers(occurrence_wire):
-                        unstamped = event.get("request_id") is None and event.get("receipt_id") is None
-                        eligible = (unstamped or stamped) and queued_peer_wire_matches(event, delivery)
-                    else:
-                        eligible = stamped
-                    if (eligible and _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)):
+                occurrence = None
+                if queued and (late or pending and latest["delivery"] == COMMITTED_PENDING_PROOF):
+                    # The operator's own stamp decides, whatever the text quotes.
+                    eligible = _own_operator_input(row, event)
+                    if pending and not eligible:
+                        # Bare echoes require their existing receipt stamp. A structured
+                        # peer echo can instead carry its authenticated physical request.
+                        stamped = _send_event_matches_source(conn, target, event, _send_pair(row))
+                        if header_markers(occurrence_wire):
+                            unstamped = event.get("request_id") is None and event.get("receipt_id") is None
+                            eligible = (unstamped or stamped) and queued_peer_wire_matches(event, delivery)
+                        else:
+                            eligible = stamped
+                    if eligible:
+                        occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)
+                    if occurrence and pending:
                         _insert_observed_send_landing(conn, latest, reason="provider_queued")
                         continue
-                occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries)
+                occurrence = occurrence or _proved_send_user_conn(conn, physical[0], delivery, deliveries)
                 if occurrence is not None:
                     proof = occurrence.proof(delivery)
                 elif event.get("kind") != "USER":
