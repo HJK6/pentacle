@@ -52,9 +52,13 @@ def test_calibration_is_identical_with_a_cursor_stream(tmp_path):
         fx = Fx(root)
         _method_a_ledger(fx)
         if cursor:
-            fx.seat('hosta:cu', created='2026-09-01T00:00:00Z', provider='cursor')
-            fx.rec('hosta:cu', {'input': 900_000, 'output': 900_000, 'cache_read': 0, 'cache_write': 0},
-                   native=CURSOR_SID, host=HOST, provider='cursor', observed='2026-09-19T02:00:00Z')
+            fx.seat(f'{HOST}:cu', created='2026-09-01T00:00:00Z', provider='cursor')
+            fx.rec(f'{HOST}:cu', {'input': 900_000, 'output': 900_000, 'cache_read': 0, 'cache_write': 0},
+                   native=CURSOR_SID, host=HOST, provider='cursor')
+            # Timed and placed like a Claude row, so only the provider keeps it out of the fit.
+            fx.ident(CURSOR_SID, FLEET, host=HOST, provider='cursor')
+            fx.conn.execute('INSERT INTO v2_usage_provenance VALUES (?,?,?,?,?,?)',
+                            (HOST, 'cursor', CURSOR_SID, f'msg_{fx.n:06d}', '2026-09-19T02:00:00Z', 'auto'))
         fx.config(excluded=('2026-09-02T16:00:00Z',))
         results.append(entry(fx.run('--calibrate'), FLEET))
     plain, mixed = results

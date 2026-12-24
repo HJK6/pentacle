@@ -25,14 +25,14 @@ machine whose daemon starts it. On a machine with a paid Cursor plan:
    `agent status --format json`, which must show `"isAuthenticated": true`.
 3. Copy the complete installed release folder to
    `~/.local/share/pentacle/cursor/releases/<release>/` and record a tree digest.
-4. In that machine's entry in the machines file, set `cursor_agent_bin` to the
-   absolute `cursor-agent` launcher inside the copy. The machines file is the one
-   `PENTACLE_MACHINES_FILE` names in the daemon's service settings; without that
-   setting it is `~/.config/pentacle-stream/machines.json`.
-5. Set `cursor_version` in the same entry to the copy's `--version` output.
-   Check both keys with the daemon's Python in `services/chat-stream-v2`, and the same
-   `PENTACLE_MACHINES_FILE` as the daemon if it has one, because a misspelled key
-   is ignored without a message:
+4. In the daemon's own machine entry (named as its `--local-host`, without
+   `ssh_target`), set `cursor_agent_bin` to the absolute `cursor-agent` launcher
+   inside the copy. The entries come from the first of these that is set for the
+   daemon: `PENTACLE_MACHINES_JSON` (the entries themselves), the file named by
+   `PENTACLE_MACHINES_FILE`, or `~/.config/pentacle-stream/machines.json`.
+5. Set `cursor_version` in the same entry to the copy's `--version` output. A
+   misspelled key is ignored without a message, so check both. Use the daemon's
+   Python and the same two settings, in `services/chat-stream-v2`:
 
    ```sh
    python -c 'import machines; print({m.name: (m.cursor_agent_bin, m.cursor_version) for m in machines.load_machines()})'

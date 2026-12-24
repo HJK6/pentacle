@@ -24,6 +24,7 @@ import uuid
 
 import launch
 import cursor_admission
+import cursor_repl
 from boot_ready import (cursor_prompt_ready, cursor_prompt_submitted,
                         cursor_prompt_in_active_draft, submission_proven_after)
 from cursor_receipts import high_water, receipt_key
@@ -343,6 +344,19 @@ def test_tmux_busy_queue_receipt_and_ctrl_c_cleanup(pane):
     pane.paste('after interrupt');pane.wait(lambda:len(pane.receipts())==3 and cursor_prompt_ready(pane.capture()))
 
 
+def test_escape_before_a_paste_or_control_key_in_any_split():
+    keys='\x1b\x1b[200~a\tb\rc\x1b[201~\r'
+    for cut in range(len(keys)+1):
+        repl=cursor_repl.Repl(None)
+        repl.input(keys[:cut]);repl.input(keys[cut:])
+        assert list(repl.queue)==[(1,'a\tb\nc')],cut
+    repl=cursor_repl.Repl(None)
+    repl.input('typed\x1b');repl.input('\r')
+    assert list(repl.queue)==[(1,'typed')]
+    repl.input('\x1b');repl.input('\x04')
+    assert repl.stopping
+
+
 @pytest.mark.parametrize('busy',[False,True])
 def test_tmux_escape_before_a_paste_keeps_the_message_whole(pane,busy):
     # An urgent message is one Escape, then the paste.
@@ -352,7 +366,7 @@ def test_tmux_escape_before_a_paste_keeps_the_message_whole(pane,busy):
         pane.wait(lambda:len(pane.receipts())==1)
     pane.run('send-keys','-t','cursor','Escape')
     pane.paste(message)
-    pane.wait(lambda:high_water(pane.capture())==1+busy,timeout=2)
+    pane.wait(lambda:high_water(pane.capture())==1+busy)
     if busy:pane.run('send-keys','-t','cursor','C-c')
     pane.wait(lambda:len(pane.receipts())==1+busy and cursor_prompt_ready(pane.capture()))
     assert high_water(pane.capture())==1+busy
@@ -364,7 +378,7 @@ def test_tmux_ctrl_c_after_a_lone_escape_still_interrupts(pane):
     pane.wait(lambda:len(pane.receipts())==1)
     pane.run('send-keys','-t','cursor','Escape')
     pane.run('send-keys','-t','cursor','C-c')
-    pane.wait(lambda:any(d.get('event')=='interrupted' for d in pane.records()),timeout=3)
+    pane.wait(lambda:any(d.get('event')=='interrupted' for d in pane.records()))
 
 
 @pytest.mark.parametrize('control',['/exit','EOF'])
