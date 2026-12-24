@@ -230,7 +230,8 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
   }
   // Whether rows the chat held are gone, for example because a snapshot did not name the chat: the
   // lowest row held is higher than it was since the place of the older pages was set, or there is
-  // none. Rows that the store never takes cannot raise it.
+  // none. Rows that the store never takes cannot raise it. It needs one look after every change
+  // of the store, before the next rows come in: each render names the chats on screen (`ensure`).
   function rowsGone(id) {
     const paging = state.historyPaging[id], low = oldest(id);
     if (!paging) return false;
@@ -247,8 +248,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
   // Whether the store lacks rows from `place` on that were read. An oldest row above `place`
   // alone can mean rows that the store never takes.
   const pushedOut = (id, place) => (rowsGone(id) || storeFull(id)) && oldest(id) > (place ?? 0);
-  // Then what is left has no hole, and older pages go on below its oldest row. With nothing left
-  // the next newest page says where they begin.
+  // Then what is left has no hole, and older pages go on below its oldest row.
   function olderFromKept(id) {
     const cursor = oldest(id);
     state.historyPaging[id] = { cursor, lowest: cursor, exhausted: false, loading: false, paged: true };
@@ -335,7 +335,8 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
 
   function ensure(id) {
     if (!id) return;
-    if (rowsGone(id) && oldest(id) === null) olderFromKept(id);
+    // Nothing is left: a gap or a place would speak of rows that are gone. The chat is read as usual.
+    if (rowsGone(id) && oldest(id) === null) { dropGap(id); forget(id); }
     if (!state.connected) return;
     if (gaps.has(id)) {
       state.eventsLoadedFor.add(id);

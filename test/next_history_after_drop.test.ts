@@ -719,11 +719,42 @@ for (const [count, presses, missed] of [[300, 2, 0], [300, 2, 10], [300, 2, 100]
     s.lose(); s.unnamed(); s.save(missed);
     assert.deepEqual(s.seqs(), []);
     await s.back();
-    assert.equal(s.history.hasOlder(CHAT), true, 'at once, not only after the later full page');
+    const total = count + missed, newest = Math.min(64, total);
+    assert.deepEqual([shape(s.reads), s.seqs().length], [[[64, null, newest]], newest], 'the ordinary newest page, at once');
+    assert.equal(s.history.hasOlder(CHAT), total > 64);
     await allOlder(s);
     assert.deepEqual(s.missing(1), []);
   });
 }
+
+test('a snapshot without the chat while the line is up: the chat is read as usual, and no held row again', async t => {
+  const s = await open(t, 300);
+  await s.wait(MINUTE);
+  for (let i = 0; i < 2; i++) await s.history.loadOlder(CHAT, () => true);
+  s.reads.length = 0;
+  s.unnamed();
+  await s.back();
+  assert.deepEqual([shape(s.reads), s.seqs().length], [[[64, null, 64]], 64]);
+  for (let i = 0; i < 1485; i++) s.live();
+  await allOlder(s);
+  assert.deepEqual(s.missing(1), []);
+  assert.ok(s.reads.length <= 11, `${s.reads.length} reads for the 585 rows that the chat did not hold`);
+});
+
+test('a snapshot without the chat in the middle of a walk ends the walk', async t => {
+  const s = await open(t, 100);
+  s.answers.hold = read => read.before !== null;
+  await s.drop(300);
+  s.answers.hold = null;
+  s.reads.length = 0;
+  s.unnamed();
+  await s.back();
+  s.held.splice(0).forEach(release => release());
+  await flush();
+  assert.deepEqual(shape(s.reads), [[64, null, 64]]);
+  await allOlder(s);
+  assert.deepEqual(s.missing(1), []);
+});
 
 test('an older page that comes in after a snapshot without the chat does not hide what is gone', async t => {
   const s = await open(t, 300);
@@ -734,14 +765,6 @@ test('an older page that comes in after a snapshot without the chat does not hid
   s.lose(); s.unnamed();
   s.held.splice(0).forEach(release => release());
   await flush();
-  await s.back();
-  await allOlder(s);
-  assert.deepEqual(s.missing(1), []);
-});
-
-test('what a full store refuses of a long walk after such a snapshot can be fetched', async t => {
-  const s = await open(t, 100);
-  s.lose(); s.unnamed(); s.save(1500);
   await s.back();
   await allOlder(s);
   assert.deepEqual(s.missing(1), []);
@@ -785,13 +808,6 @@ test('what a full store refuses of a long walk can be fetched, also when only an
   await s.drop(1371);
   await allOlder(s);
   assert.deepEqual(s.missing(1), []);
-});
-
-test('the walk after a snapshot without the chat goes on below rows the store never takes', async t => {
-  const s = await open(t, 100);
-  s.lose(); s.unnamed(); s.save(120); s.save(64, CHAT, EMPTY); s.save(16);
-  await s.back();
-  assert.deepEqual(s.missing(101), []);
 });
 
 test('a stopped walk that is answered by another generation is read as usual', async t => {
@@ -848,7 +864,7 @@ async function randomRun(seed: number, steps: string[]) {
       periods.push({ reads: period, rows: s.saved[CHAT].length });
     };
     const lose = () => { leave(); s.lose(); line = false;
-      if (unnamed && other() < 0.4) { steps.push('snapshot without the chat'); s.unnamed(); pushes = true; } };
+      if (unnamed && other() < 0.4) { steps.push('snapshot without the chat'); s.unnamed(); } };
     const back = async () => { await s.back(); line = true; };
     s.answers.edit = (frame, asked) => mode === 'fail' || (mode === 'flaky' && next() < 0.5) ? { type: 'request_stream_events.error', request_id: frame.request_id, error: 'busy' }
       : mode === 'limited' && next() < 0.5 ? { ...frame, events: [], history_limited: true } : frame;

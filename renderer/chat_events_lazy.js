@@ -67,11 +67,11 @@ const HISTORY_PAGE_EVENTS = 64;
 // than the requested initial window means the stream has nothing older. Refetches keep an existing
 // cursor, which may be deeper: the store still holds those older rows. A seed
 // that found nothing older before any page was read is replaced, so an empty
-// first reply cannot hide a boundary a retry finds; so is one without a cursor.
+// first reply cannot hide a boundary a retry finds.
 function recordInitialPaging(streamState, id, reply) {
   const paging = streamState.historyPaging || (streamState.historyPaging = {});
   const current = paging[id];
-  if (current && current.cursor !== null && (!current.exhausted || current.paged || current.loading)) return;
+  if (current && (!current.exhausted || current.paged || current.loading)) return;
   const received = Number.isFinite(reply?.received) ? reply.received : null;
   const cursor = Number.isFinite(reply?.nextBeforeDaemonSeq) ? reply.nextBeforeDaemonSeq : null;
   paging[id] = {
