@@ -935,10 +935,7 @@ class AssistantComposite:
         holders = getattr(self.thread_ledger, "duty_holders", {})
         if stream_id in holders:
             import thread_home_route
-            generation, running, _ = holders[stream_id]
-            started = thread_home_route.turn_reader(self)(stream_id, generation)
-            if started != running:
-                await thread_home_route.holder_turn(self.thread_ledger, stream_id, started)
+            if await thread_home_route.holder_turn(self.thread_ledger, stream_id):
                 await self.publish_duties()
         if self.enabled and stream_id and stream_id == self.config.direct_primary_stream_id:
             await self.publish_turn()

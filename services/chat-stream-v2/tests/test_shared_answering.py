@@ -508,13 +508,21 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
                 assert (await send("past"))["submission_confirmed"]
                 successor = await open_seat(h, NEXT)
                 await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=NEXT)
+                # A message from between the two assignments is no input of the thread.
+                between = await client.rpc("send", to_stream_id=SEAT_B, request_id="between", optimistic_id="between", text="Aside")
+                assert between["submission_confirmed"]
+                # The first lead returns and is replaced again before anything is filed.
+                await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+                assert (await client.rpc("send", to_stream_id=SEAT_B, request_id="again", optimistic_id="again",
+                                         text="Another"))["submission_confirmed"]
+                await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=NEXT)
                 shown = await rpc(h, "thread.show", thread_id=identity, include_context=True)
                 assert shown["chat"] == dict(stream_id=NEXT, generation=successor["session_generation"])
                 assert not (await h.store.read_feature(lambda c: thread_native.registration(
                     c, SEAT_B, [dict(tags.receipt_rows(c, "past", SEAT_B).fetchone(), receipt_rowid=10 ** 9)])))
 
                 def tagged(conn):
-                    return tags.live_tags(conn, ("direct_message", SEAT_B, "past"))
+                    return [tags.live_tags(conn, ("direct_message", SEAT_B, key)) for key in ("past", "again", "between")]
                 for filed in (False, True):
                     if filed:
                         await filing.tick()
@@ -522,7 +530,14 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
                         c, ledger.composite_stream, "operator:fixture"), slow=True)
                     with pytest.raises(VerbError, match="thread_pending_reply"):
                         await decide(h, identity, "finish", f"close-{filed}", evidence="receipt")
-                assert await h.store.read_feature(tagged) == [("thread", identity)]
+                past, again, between = await h.store.read_feature(tagged)
+                assert past == again == [("thread", identity)] and ("thread", identity) not in between
+                # Filed, each still proves the assignment it was admitted under.
+                def admitted(conn):
+                    return [thread_native.admission(conn, SEAT_B, tags.receipt_rows(conn, key, SEAT_B).fetchall())
+                            for key in ("past", "again", "between")]
+                first, second, outside = await h.store.submit(admitted)
+                assert first["assignment_sequence"] < second["assignment_sequence"] and outside is None
                 return
             if case == "prefile":
                 assert (await send("prefile"))["submission_confirmed"]

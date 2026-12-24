@@ -1159,13 +1159,13 @@ The duty ends only as follows. Silence alone never returns it.
 
 Finishing and parking the thread fail with `thread_pending_reply` until then.
 Closing the desk's seat does not end the duty. A returned message goes to the
-current desk seat, also while the former seat is still open. While no desk is
-live, the lead's `--return` fails with `thread_desk_unavailable` and the
-periodic check waits.
+desk seat bound now, never to a former one. While that seat is not live, the
+lead's `--return` fails with `thread_desk_unavailable` and the periodic check
+waits.
 A return is permanent and uses the notice described under
 [Return a message](#return-a-message-to-the-assistant). The desk can leave
-the mark out when it classifies a returned message, and the Home tag files its
-answer even while the thread kind is off.
+the mark out when it classifies a returned message. A Home message keeps its
+Home tag and can be answered even while the thread kind is off.
 
 A case opens for an open duty at the first of these causes and wakes the desk
 once. Without a live desk the wake waits for the next one. Later causes are

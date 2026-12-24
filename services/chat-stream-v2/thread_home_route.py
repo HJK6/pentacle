@@ -415,7 +415,7 @@ def settle(conn, stream, message):
 
 
 def follow_desk(conn, ledger, route):
-    """The route of a returning message at the current desk seat, or None while no desk is live.
+    """The route of a returning message at the bound desk seat, or None while that seat is not live.
 
     A lead can hold a message for longer than the desk keeps its seat."""
     from store_host_transfer import successor
@@ -423,8 +423,10 @@ def follow_desk(conn, ledger, route):
 
     owner, binding = successor(conn, *_original_owner(route)), ledger.composite.owed.binding(conn)
     desk = binding["stream_id"], binding["generation"]
-    if desk == owner or not leads.seat_active(conn, *desk):
-        return route if leads.seat_active(conn, *owner) else None
+    if not leads.seat_active(conn, *desk):
+        return None
+    if desk == owner:
+        return route
     conn.execute(f"""UPDATE {tags.ROUTE_TABLE} SET route_target=?,route_target_generation=?,
         route_json=json_remove(route_json,'$.carry') WHERE route_id=?""", (*desk, route["route_id"]))
     return conn.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE route_id=?", (route["route_id"],)).fetchone()
@@ -508,9 +510,7 @@ async def show_direct_replies(ledger, shown=None):
 # --- cases ------------------------------------------------------------------
 
 def landing(conn, notice_id):
-    """When the holder's provider took the copy, and from when a turn's start counts as after it.
-
-    The input event is earlier than the settled receipt."""
+    """When the holder's provider took the copy, and its input event, which is earlier than the settled receipt."""
     row = conn.execute("""SELECT n.delivered_at,json_extract(t.reply,'$.delivery.proof_event_id') AS event
         FROM v2_outbound_notices n LEFT JOIN v2_tell_deliveries t ON t.tell_id=n.tell_id AND json_valid(t.reply)
         WHERE n.notice_id=?""", (notice_id,)).fetchone()
@@ -522,7 +522,7 @@ def landing(conn, notice_id):
         at = min(at, tags.instant(event["event_ts"]).timestamp()) if event else at
     except (TypeError, ValueError):
         pass
-    return at, at + (START_SLACK_S if event and _joined(conn, event) else -START_SLACK_S)
+    return at, event
 
 
 def _joined(conn, event):
@@ -536,14 +536,27 @@ def _joined(conn, event):
     return before.get("kind") in {"USER", "TELL", "ASSIST_TEXT", "TOOL_USE", "TOOL_RESULT"} and not tags.is_turn_final(before)
 
 
-def _working(conn, current, turn_started):
-    """The holder's running turn counts only when it began after the current copy landed."""
-    _, since = landing(conn, current["notice_id"])
-    started = turn_started(current["lead_stream_id"], current["lead_generation"])
-    return since is not None and started is not None and started >= since
+def _own_turn(conn, ledger, current, started):
+    """Whether this turn of the holder began with the current copy or after it."""
+    at, event = landing(conn, current["notice_id"])
+    if at is None or started is None:
+        return False
+    generation, turns = ledger.duty_holders.get(current["lead_stream_id"], (None, ()))
+    turns = turns if generation == current["lead_generation"] else ()
+    near = [start for start in (*(turn[0] for turn in turns), started) if abs(start - at) <= START_SLACK_S]
+    if not event or not _joined(conn, event):
+        return started >= max(near, default=at)  # The copy began the last turn near it.
+    if not any(start <= at and (end is None or end > at) for start, end in turns):
+        at = min((start for start in near if start > at), default=at)  # The turn it joined, seen a moment late.
+    return started > at
 
 
-def _causes(conn, current, now, turn_started):
+def _working(conn, ledger, current):
+    started = turn_reader(ledger.composite)(current["lead_stream_id"], current["lead_generation"])
+    return _own_turn(conn, ledger, current, started)
+
+
+def _causes(conn, ledger, current, now):
     stream, message = current["stream_id"], current["message_id"]
     sent = conn.execute("SELECT sent_at FROM v2_home_route_copies WHERE notice_id=?", (current["notice_id"],)).fetchone()
     at, _ = landing(conn, current["notice_id"])
@@ -551,7 +564,7 @@ def _causes(conn, current, now, turn_started):
         if now - tags.instant(sent[0]).timestamp() >= WAIT_S:
             yield "not_landed"
     elif (now - at >= WAIT_S and not _acknowledged(conn, stream, message)
-            and not _working(conn, current, turn_started)):
+            and not _working(conn, ledger, current)):
         yield "idle"
     if now - tags.instant(current["admitted_at"]).timestamp() >= LIMIT_S:
         yield "limit"
@@ -624,44 +637,41 @@ def turn_reader(composite):
     return started
 
 
-def _write_checks(conn, composite, stream, now, turn_started):
+def _write_checks(conn, ledger, now):
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        for current in open_duties(conn, stream):
-            _case(conn, composite, current, list(_causes(conn, current, now, turn_started)), now)
+        for current in open_duties(conn, ledger.composite_stream):
+            _case(conn, ledger.composite, current, list(_causes(conn, ledger, current, now)), now)
 
 
 async def tick(ledger):
     stream, composite, now = ledger.composite_stream, ledger.composite, time.time()
-    reader = turn_reader(composite)
+    for holder in list(ledger.duty_holders):
+        if holder in ledger.duty_holders:
+            await holder_turn(ledger, holder)
 
     def due(conn):
         for current in open_duties(conn, stream):
             row, causes = _saved_case(conn, current)
             known = {(item["cause"], item["copy"]) for item in causes}
             if (row and not row["notice_id"] and _case_desk(conn, composite)
-                    or any((cause, current["notice_id"]) not in known for cause in _causes(conn, current, now, reader))):
+                    or any((cause, current["notice_id"]) not in known for cause in _causes(conn, ledger, current, now))):
                 return True
         return False
 
     needs_write, shown = await ledger.store.read_feature(lambda conn: (due(conn), direct_replies(conn, ledger)))
     if needs_write:
-        await ledger.write(lambda conn: _write_checks(conn, composite, stream, now, reader))
+        await ledger.write(lambda conn: _write_checks(conn, ledger, now))
     await show_direct_replies(ledger, shown)
     await publish_states(ledger)
 
 
-async def turn_ended(ledger, stream, generation, started):
-    """A holder's turn that began after its copy landed has ended with the duty still open."""
-    # The tracked start is the turn's own. Presence only knows when it first saw the seat work.
-    seat, _, tracked = ledger.duty_holders.get(stream, (None, None, None))
-    if seat == generation and tracked is not None:
-        started = tracked
-
+async def turn_ended(ledger, stream, generation, started, ended):
+    """A holder's turn that began with its copy or after it has ended with the duty still open."""
     def stopped(conn):
         return [current for current in open_duties(conn, ledger.composite_stream)
                 if (current["lead_stream_id"], current["lead_generation"]) == (stream, generation)
-                and (since := landing(conn, current["notice_id"])[1]) is not None and started >= since]
+                and _own_turn(conn, ledger, current, started) and landing(conn, current["notice_id"])[0] <= ended]
 
     def write(conn):
         with conn:
@@ -679,17 +689,33 @@ async def turn_ended(ledger, stream, generation, started):
         log.warning("subsystem=thread_home_route action=turn_end_failed stream=%s", stream, exc_info=True)
 
 
-async def holder_turn(ledger, stream, started):
-    """Follow a holder's tracked turn. A later start without an idle moment also ends the turn before it."""
-    generation, running, last = ledger.duty_holders[stream]
-    if running is not None and started is not None and started > running:
-        await turn_ended(ledger, stream, generation, running)
-    ledger.duty_holders[stream] = generation, started, last if started is None else started
+async def holder_turn(ledger, stream):
+    """Follow a holder's turn in the presence tracker, the one source for its start and its end.
+
+    A later start without an idle moment also ends the turn before it."""
+    generation, turns = ledger.duty_holders[stream]
+    started = turn_reader(ledger.composite)(stream, generation)
+    running = turns[-1] if turns and turns[-1][1] is None else None
+    if started == (running and running[0]):
+        return False
+    if running and started is not None and started < running[0]:
+        running[0] = started  # A better reading of the same turn.
+        return True
+    # Recorded before anything waits, so no later turn or copy can take this end.
+    if running:
+        running[1] = max(time.time(), running[0]) if started is None else started
+    if started is not None:
+        turns.append([started, None])
+    # The tracker also goes idle when nobody could read the pane for long. Its row then still says working.
+    unread = started is None and ((ledger.composite.sessions and ledger.composite.sessions.get(stream)) or {}).get("working")
+    if running and not unread:
+        await turn_ended(ledger, stream, generation, *running)
+    return True
 
 
 # --- what the operator and the desk see -------------------------------------
 
-def _states(conn, stream, turn_started):
+def _states(conn, ledger, stream):
     """Changed states only: (message, thread, state or None once returned)."""
     from store_routing import _member_finalized_conn
 
@@ -704,7 +730,7 @@ def _states(conn, stream, turn_started):
             state = None
         elif _member_finalized_conn(conn, stream, message):
             state = "answered"
-        elif _working(conn, row, turn_started):
+        elif _working(conn, ledger, row):
             state = "working"
         else:
             state = "acknowledged" if _acknowledged(conn, stream, message) else "waiting"
@@ -721,7 +747,7 @@ async def publish_states(ledger, *, admitted=()):
     def write(conn):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            for message, _, state in _states(conn, stream, reader):
+            for message, _, state in _states(conn, ledger, stream):
                 conn.execute("""UPDATE v2_home_route_marks SET state=?,state_revision=state_revision+1
                     WHERE stream_id=? AND message_id=?""", (state, stream, message))
                 sent.append(message)
@@ -731,15 +757,15 @@ async def publish_states(ledger, *, admitted=()):
 
     def probe(conn):
         holders = {row["lead_stream_id"]: row["lead_generation"] for row in open_duties(conn, stream)}
-        return holders, bool(_states(conn, stream, reader))
+        return holders, bool(_states(conn, ledger, stream))
 
     def followed(holder, generation):
-        """The seat's running turn and the last one seen. Only `holder_turn` advances a known seat."""
+        """The seat's turns since it owes an answer. Only `holder_turn` advances a known seat."""
         known = ledger.duty_holders.get(holder)
         if known and known[0] == generation:
             return known
         running = reader(holder, generation)
-        return generation, running, running
+        return generation, [] if running is None else [[running, None]]
 
     sent = []
     # Presence wakes this only for these seats, and only when their turn starts or ends.

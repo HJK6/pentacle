@@ -1043,8 +1043,8 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             raise ValueError("assistant_classify_tags_invalid")
         if replay:
             kinds = [tag.partition(":")[0] for tag in spec["tags"] if isinstance(tag, str)]
-        # The thread kind can be off when a lead's message returns. Its Home tag still files the answer.
-        accepted = [*kinds, "thread"] if input_id in required and thread_reply_duty.returned(conn, stream, input_id) else kinds
+        # A Home message keeps its Home tag, the only thread tag it may have, also after the thread kind went off.
+        accepted = [*kinds, "thread"] if input_id in required else kinds
         try:
             targets = list(dict.fromkeys(thread_tags.parse_tag(v, accepted) for v in spec["tags"]))
             thread_tags.assert_tag_set(targets)
@@ -3443,7 +3443,7 @@ class _RoutingStoreMixin:
                 publication_tags = derived_tags or tags
                 filing_tags_present = tags_present or bool(derived_tags)
                 derived_none = derived_tags == ["none"]
-                returned_home = False
+                home_tag = False
                 strip_fields = (prior_payload is not None and not ({"note_type", "ref"} & prior_payload.keys())) if prior else not strict
                 if proactive_binding_name is not None and strip_fields:
                     from strict_publication import NOTE_FIELDS
@@ -3466,8 +3466,7 @@ class _RoutingStoreMixin:
                         if not filing_tags_present:
                             publication_tags = ["thread:" + target]
                             filing_tags_present = True
-                            returned_home = bool(reply_to_message_id and thread_reply_duty.returned(
-                                conn, stream_id, reply_to_message_id))
+                            home_tag = "thread:" + target in _home_thread_tags(conn, stream_id, members).values()
                 if prior is None and publication_key.startswith("loop-review:"):
                     guard = getattr(self, "review_publication_guard", None)
                     if guard is None or dispatch_id or not thread_tags_enabled or defer_tag_filing:
@@ -3531,7 +3530,7 @@ class _RoutingStoreMixin:
                                 direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id),
                             tags_present=filing_tags_present, none_reason=none_reason,
                             none_reason_present=none_reason_present, derived_none=derived_none,
-                            accepted=returned_home,
+                            accepted=home_tag,
                         ))
                 elif defer_tag_filing and not stored["duplicate"]:
                     _defer_publication_tags_conn(

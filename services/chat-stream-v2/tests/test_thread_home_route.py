@@ -116,12 +116,12 @@ async def pending(h, row):
         return await desk("assistant.pending-replies", composite_stream_id=COMPOSITE_CHAT, dispatch_id=row["dispatch_id"])
 
 
-async def desk_answer(h, row, error=None):
+async def desk_answer(h, row, error=None, **fields):
     async with seat(h, SEAT_A) as desk:
         result = await desk("assistant.publish", request_id="publish:" + row["dispatch_id"],
                             composite_stream_id=COMPOSITE_CHAT, dispatch_id=row["dispatch_id"],
                             reply_to_message_id=row["input_identity"], publish_kind="prose",
-                            response_state="final", message="From the desk.", owes="none")
+                            response_state="final", message="From the desk.", owes="none", **fields)
     assert (result.get("error_code") == error if error else result.get("event_id")), result
 
 
@@ -701,6 +701,49 @@ def test_a_former_desk_marks_what_it_still_owns(tmp_path, monkeypatch, mode):
     journey_of(tmp_path, monkeypatch, body, mode)
 
 
+def test_a_return_never_goes_to_a_former_desk(tmp_path, monkeypatch):
+    """The bound seat closed while the one before it is still open. The lead keeps the message until a desk is live."""
+    async def body(h, client):
+        from sessions import VerbError
+        await hand_over(h, client)
+        first = await replace_desk(h, close=False)
+        await close_desk(h, h.desk)
+        with pytest.raises(VerbError, match="thread_desk_unavailable"):
+            await reply(h, "returned")
+        await switch(h, "off")
+        await return_due(h.composite)
+        assert await returned(h) is None
+        await replace_desk(h, "fixture:third", close=False)
+        await return_due(h.composite)
+        assert await returned(h) == "route_off"
+        await close_desk(h, first)
+        notice, = await query(h, "SELECT recipient_stream_id FROM v2_outbound_notices WHERE kind='thread_lead_return'")
+        assert notice["recipient_stream_id"] == "fixture:third"
+        assert (await input_row(h, "one"))["delivery_state"] == "landed"
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_a_returned_message_and_a_new_one_pass_together_without_the_thread_kind(tmp_path, monkeypatch):
+    async def body(h, client):
+        row = await hand_over(h, client)
+        second, own = await say(h, client, "two")
+        await rpc(h, "setting.set", name=thread_tags.KINDS, value="goal,lane")
+        await return_due(h.composite)
+        assert await returned(h) == "kind_off" and set((await pending(h, row))["pending_inputs"]) == {"one", "two"}
+        async with seat(h, SEAT_A) as desk:
+            async def both_inputs(request, tag):
+                return await desk("assistant.classify", composite_stream_id=COMPOSITE_CHAT, dispatch_id=row["dispatch_id"],
+                                  request_id=request, inputs={"one": {"tags": ["thread:" + own]},
+                                                              "two": {"tags": ["thread:" + tag], **mark()}})
+            assert (await both_inputs("other", h.thread))["error_code"] == "assistant_classify_tags_invalid"
+            passed = await both_inputs("both", own)
+            assert passed.get("status") == "committed", passed
+        assert (await saved(h, "two"))["admitted_at"] is None
+        await desk_answer(h, row, reply_to_message_ids=["one", "two"])
+        assert not (await pending(h, second))["pending_inputs"]
+    journey_of(tmp_path, monkeypatch, body)
+
+
 def test_take_back_leaves_a_duty_no_mark_admitted(tmp_path, monkeypatch):
     async def body(h, client):
         from sessions import VerbError
@@ -921,8 +964,14 @@ async def land(h, key="one", age=0):
 
 
 async def end_turn(h, started, caller=None):
-    who = caller or h.lead
-    await h.ledger.proven_turn_ended(who["stream_id"], who["session_generation"], time.time() + started, time.time() + started + 60)
+    """A turn of the seat that began `started` seconds from now runs and ends."""
+    seat_id = (caller or h.lead)["stream_id"]
+    if not isinstance(getattr(h.composite, "turn_observer", None), Turns):
+        h.composite.turn_observer = Turns()
+    h.composite.turn_observer.started[seat_id] = time.time() + started
+    await h.composite.bound_turn_observed(seat_id)
+    h.composite.turn_observer.started.pop(seat_id)
+    await h.composite.bound_turn_observed(seat_id)
 
 
 @both
@@ -1042,10 +1091,10 @@ def test_a_turn_counts_by_its_own_input(tmp_path, monkeypatch, joined):
         await prove_landing(h, await transcript(h, "The copy"))
         await observer.show(now, 1)
         assert (await saved(h, "one"))["state"] == ("waiting" if joined else "working")
-        await end_turn(h, 5)  # First seen after the landing. The tracked start decides.
+        await observer.show(now + 5)
         assert await cases(h) == ({} if joined else {"one": ["stopped"]})
         await tick(h, 301)
-        assert await cases(h) == ({"one": ["idle"]} if joined else {"one": ["stopped"]})
+        assert await cases(h) == ({"one": ["idle"]} if joined else {"one": ["stopped", "idle"]})
     journey_of(tmp_path, monkeypatch, body)
 
 
@@ -1068,16 +1117,72 @@ def test_a_turn_that_runs_into_the_next_one_has_stopped(tmp_path, monkeypatch, a
     journey_of(tmp_path, monkeypatch, body)
 
 
-def test_the_last_of_several_turns_stops_the_duty(tmp_path, monkeypatch):
+@pytest.mark.parametrize("late", [False, True])
+def test_the_turn_right_after_a_joined_one_counts(tmp_path, monkeypatch, late):
+    """Only the turn that was running when the copy landed is left out, also when it was first seen after that."""
+    async def body(h, client):
+        observer, now = Observer(h), time.time()
+        await held(h, client, True)
+        if not late:
+            await observer.show(now, 30)
+        await transcript(h, "Other work", at=-30)
+        await prove_landing(h, await transcript(h, "The copy"))
+        if late:
+            await observer.show(now + 1.3, 1)
+            assert (await saved(h, "one"))["state"] == "acknowledged"
+        begins = now + (1.8 if late else 1)
+        await observer.show(begins, 0)
+        assert (await saved(h, "one"))["state"] == "working" and not await cases(h)
+        await observer.show(begins + 9)
+        assert await cases(h) == {"one": ["stopped"]} and len(await wakes(h)) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_a_late_end_belongs_to_its_own_turn(tmp_path, monkeypatch):
+    """The end of a turn from before the copy is handled only after the copy landed and the next turn began."""
     async def body(h, client):
         observer, now = Observer(h), time.time()
         await held(h, client, True)
         await observer.show(now, 30)
-        await land(h, age=5)
-        await observer.show(now + 10, 2)
-        await observer.show(now + 15)
-        assert not await cases(h)
-        await end_turn(h, -30)  # Presence saw one working stretch, from before the copy.
+        read, reached, release = h.store.read_feature, asyncio.Event(), asyncio.Event()
+
+        async def slow(*args, **options):
+            reached.set()
+            await release.wait()
+            return await read(*args, **options)
+        with monkeypatch.context() as patch:
+            patch.setattr(h.store, "read_feature", slow)
+            old = asyncio.create_task(observer.show(now + 1))
+            await reached.wait()
+            await land(h, age=2)
+            new = asyncio.create_task(observer.show(now + 5, 2))
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.gather(old, new)
+        # The other listener's late report names no turn here.
+        await h.ledger.proven_turn_ended(SEAT_B, h.gen[SEAT_B], now + 3, now + 9)
+        assert not await cases(h) and (await saved(h, "one"))["state"] == "working"
+        await observer.show(now + 9)
+        assert await cases(h) == {"one": ["stopped"]} and len(await wakes(h)) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_an_end_nobody_reported_is_found_by_the_periodic_check(tmp_path, monkeypatch):
+    async def body(h, client):
+        observer, now = Observer(h), time.time()
+        await held(h, client, True)
+        await land(h)
+        await observer.show(now + 5, 3)
+        row = h.sessions.get(SEAT_B)
+        with monkeypatch.context() as patch:
+            # An unread pane is no evidence of an end.
+            patch.setattr(h.composite, "sessions", type("Rows", (), {"get": lambda self, _: {**row, "working": True}})())
+            observer.tracker.drop_stream(SEAT_B)
+            await route.holder_turn(h.ledger, SEAT_B)
+            assert not await cases(h)
+        await observer.show(now + 8, 6)
+        observer.tracker.drop_stream(SEAT_B)
+        await tick(h, 10)
         assert await cases(h) == {"one": ["stopped"]}
     journey_of(tmp_path, monkeypatch, body)
 
@@ -1309,8 +1414,14 @@ def test_a_handed_off_seat_brings_its_duty(tmp_path, monkeypatch):
         from test_thread_leads import seat as open_seat
         import thread_lead_delivery
         import thread_leads
+        class Blobs:
+            async def read_verified(self, sha, *, max_bytes):
+                return b"picture"
+        h.comms.blob_store = Blobs()
+        key = sha256(b"picture").hexdigest()
+        files = [{"key": key, "mime": "image/png", "bytes": 7}]
         await hand_over(h, client)
-        row, own = await say(h, client, "told")
+        row, own = await say(h, client, "told", attachments=files)
         await classify(h, row, own, mark(h.thread, answer="desk", answer_reason="operations"))
         created = await open_seat(h, "elsewhere:next")
         target = created["stream_id"], created["session_generation"]
@@ -1322,17 +1433,29 @@ def test_a_handed_off_seat_brings_its_duty(tmp_path, monkeypatch):
                 notice = conn.execute("""SELECT n.* FROM v2_outbound_notices n JOIN v2_home_route_copies c USING(notice_id)
                     WHERE c.message_id='told'""").fetchone()
                 # Staged on the first host before an attempt that never reached the pane.
-                conn.execute("UPDATE v2_outbound_notices SET body=body||char(10)||'Files: /first/host.png' WHERE notice_id=?",
-                             (notice["notice_id"],))
+                conn.execute("""UPDATE v2_outbound_notices SET body=body||char(10)||'Files: /first/host.png',
+                    metadata=json_remove(metadata,'$.attachments') WHERE notice_id=?""", (notice["notice_id"],))
                 return thread_lead_delivery.may_move(conn, notice, json.loads(notice["metadata"]), h.gen[SEAT_B], *target)
         # Each seat has its own copy, so a receipt names the host that gave it.
         assert await h.store.submit(move) is False
         item = (await rpc(h, "home.routes", h.desk, since="2020-01-01T00:00:00Z"))["messages"][1]
         assert [(c["holder"], c["host"], c["ended"]) for c in item["copies"]] == [
             (SEAT_B, SEAT_B.split(":")[0], "lead_moved"), ("elsewhere:next", "elsewhere", None)]
-        text, = await query(h, """SELECT body,recipient_stream_id FROM v2_outbound_notices WHERE notice_id=(
+        text, = await query(h, """SELECT * FROM v2_outbound_notices WHERE notice_id=(
             SELECT notice_id FROM v2_home_route_copies WHERE message_id='told' ORDER BY sequence DESC LIMIT 1)""")
         assert text["recipient_stream_id"] == "elsewhere:next" and "Files:" not in text["body"]
+        # The queue stages the same files on the new host before it sends.
+        staged, transport = [], Fenced(h.store)
+
+        async def stage(to, sent):
+            staged.append((to, [item["key"] for item in sent]))
+            return ["/next/host.png"]
+        transport.stage_attachments = stage
+        queue = OutboundNoticeQueue(h.store, transport)
+        queue.thread_ledger = h.ledger
+        await queue.drain_once(force=True)
+        assert staged == [("elsewhere:next", [key])]
+        assert any(to == "elsewhere:next" and body.endswith("Files: /next/host.png") for to, body in transport.pasted)
         assert [(c["lead_stream_id"], c["lead_generation"]) for c in await copies(h)][-1] == target
         await reply(h, "final", caller=h.peer(stream_id=target[0], session_generation=target[1]))
     journey_of(tmp_path, monkeypatch, body)

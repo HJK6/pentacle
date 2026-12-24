@@ -830,7 +830,6 @@ class ThreadLedger:
 
     async def proven_turn_ended(self, stream_id, generation, observed_start, observed_end):
         await thread_status_reminders.turn_ended(self, stream_id, generation, observed_start, observed_end)
-        await thread_home_route.turn_ended(self, stream_id, generation, observed_start)
 
     async def publish_duties(self):
         publish = getattr(self.composite, "publish_duties", None)

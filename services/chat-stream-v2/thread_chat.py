@@ -29,11 +29,7 @@ PLUS_TITLE = "thread_plus_title"
 SERVED = """(SELECT c.*,f.position AS floor,NULL AS ceiling FROM v2_thread_chats c
         JOIN v2_thread_filing_state f ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
         AND f.source IN ('desk_chat_started','plus_started')
-    UNION ALL SELECT c.*,f.position,e.position FROM v2_thread_former_chats c
-        JOIN v2_thread_filing_state f ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
-        AND f.source='desk_chat_former'
-        JOIN v2_thread_filing_state e ON e.subject_stream=c.stream_id AND e.subject_id=c.thread_id
-        AND e.source='desk_chat_ended')"""
+    UNION ALL SELECT * FROM v2_thread_former_chats)"""
 
 
 def initialize(conn):
@@ -41,10 +37,11 @@ def initialize(conn):
         thread_id TEXT PRIMARY KEY REFERENCES v2_threads(thread_id),
         spawn_key TEXT NOT NULL UNIQUE, stream_id TEXT NOT NULL, generation TEXT NOT NULL,
         UNIQUE(stream_id, generation))""")
-    # A replaced lead's Chat. Its filed turns stay readable in the thread's history.
+    # Each time a lead's Chat gave way, with the receipts from that time. Its turns stay in the thread's history.
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_former_chats (
         thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id), spawn_key TEXT NOT NULL,
-        stream_id TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY(thread_id,stream_id,generation))""")
+        stream_id TEXT NOT NULL, generation TEXT NOT NULL, floor INTEGER NOT NULL, ceiling INTEGER NOT NULL,
+        PRIMARY KEY(thread_id,stream_id,generation,ceiling))""")
     # A tracked Plus thread's first-message title digest. Without a row (older threads) a copy stays provisional.
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_title_origins (
         thread_id TEXT PRIMARY KEY REFERENCES v2_threads(thread_id),
@@ -426,12 +423,9 @@ def register_lead(conn, item):
     if prior:
         if prior["spawn_key"] != DESK_CHAT + identity:
             return
-        conn.execute("INSERT OR IGNORE INTO v2_thread_former_chats VALUES (?,?,?,?)", tuple(prior))
-        conn.execute("""INSERT OR REPLACE INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
-            SELECT 'desk_chat_former',subject_stream,subject_id,position FROM v2_thread_filing_state
-            WHERE source='desk_chat_started' AND subject_stream=? AND subject_id=?""", (prior["stream_id"], identity))
-        conn.execute("""INSERT OR REPLACE INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
-            VALUES ('desk_chat_ended',?,?,?)""", (prior["stream_id"], identity, tags.send_receipt_high_water(conn)))
+        conn.execute(f"""INSERT OR IGNORE INTO v2_thread_former_chats
+            SELECT thread_id,spawn_key,stream_id,generation,floor,? FROM {SERVED} WHERE thread_id=? AND ceiling IS NULL""",
+            (tags.send_receipt_high_water(conn), identity))
         conn.execute("DELETE FROM v2_thread_chats WHERE thread_id=?", (identity,))
     register_existing(conn, item, lead)
 
