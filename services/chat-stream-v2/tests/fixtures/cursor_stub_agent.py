@@ -207,6 +207,8 @@ def main():
         log_call(folder, 'create-chat')
         maybe_slow(state, 'create-chat')
         print('bad' if state.get('create') == 'bad' else str(uuid.uuid4()), flush=True)
+        if os.isatty(1):  # like the real release, which shows the text cursor again when it ends
+            print('\x1b[?25h', end='', flush=True)
         # The real command needs a terminal.
         return 0 if os.isatty(0) and os.isatty(1) else 9
     return turn(folder, state, args)

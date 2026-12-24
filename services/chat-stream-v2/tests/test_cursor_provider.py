@@ -357,6 +357,22 @@ def test_escape_before_a_paste_or_control_key_in_any_split():
     assert repl.stopping
 
 
+@pytest.mark.parametrize('shown,code,accepted',[
+    (f'{CHAT}\r\n\x1b[?25h',0,True),(f'\x1b[?25l{CHAT}\r\n',0,True),(f'{CHAT}\r\n',0,True),
+    (f'A notice\r\n{CHAT}\r\n',0,False),(f'{CHAT}\r\n{CHAT}\r\n',0,False),('\x1b[?25h',0,False),
+    (f'{CHAT}\r\n\x1b[?25h',1,False)])
+def test_create_chat_reads_the_id_beside_control_sequences(tmp_path,shown,code,accepted):
+    # Release 2026.12.15 shows the text cursor again when it ends, after the id.
+    agent=tmp_path/'agent'
+    agent.write_text(f'#!{sys.executable}\nimport sys\nsys.stdout.write({shown!r})\nsys.stdout.flush()\nsys.exit({code})\n')
+    agent.chmod(0o700)
+    if accepted:
+        assert cursor_admission._create_chat(str(agent),str(tmp_path))==CHAT
+    else:
+        with pytest.raises(ValueError,match='cursor_chat_create_failed'):
+            cursor_admission._create_chat(str(agent),str(tmp_path))
+
+
 @pytest.mark.parametrize('busy',[False,True])
 def test_tmux_escape_before_a_paste_keeps_the_message_whole(pane,busy):
     # An urgent message is one Escape, then the paste.

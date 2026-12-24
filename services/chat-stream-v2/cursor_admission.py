@@ -45,7 +45,8 @@ def _create_chat(agent: str, cwd: str, timeout: float = 20) -> str:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or child.wait(timeout=max(.01, remaining)) != 0:
             raise ValueError('cursor_chat_create_failed')
-        value = output.decode('utf-8', 'replace').strip()
+        # Cursor also writes control sequences to its terminal, one of them after the id.
+        value = _CONTROL.sub('', output.decode('utf-8', 'replace')).strip()
         if str(uuid.UUID(value)) != value:
             raise ValueError('cursor_chat_create_failed')
         return value
@@ -81,6 +82,7 @@ REFUSALS = {
 #: The whole admission, plan read included, answers within this many seconds.
 DEADLINE_S = 25.0
 VERSION_S, STATUS_S, PLAN_S, CREATE_S = 15.0, 15.0, 4.0, 20.0
+_CONTROL = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 _PLAN = re.compile(r'[A-Za-z0-9 ]{1,40}')
 
 
