@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import time
 
 import store_lifecycle_authority
 import thread_delivery_events as delivery
@@ -37,6 +38,8 @@ SOURCES = {
 }
 POSITION_COLUMNS = {"routes": "event_id", "rulings": "id", "reports": "ledger_row_id"}
 REPLY_WINDOW = timedelta(hours=24)
+# A waiting send without news is proved again once this many seconds are over and its page comes up.
+REPLY_REST = 60
 
 
 def spec_change_cursor(conn):
@@ -391,6 +394,39 @@ def first_native_final(conn, source, archived):
     return min((r for r in (hot, cold) if r is not None), key=lambda r: r["event_id"], default=None)
 
 
+def _newest_event(conn, archived):
+    tables = ("main.session_event_tail", archived) if archived else ("main.session_event_tail",)
+    return max(conn.execute(f"SELECT max(event_id) FROM {table}").fetchone()[0] or 0 for table in tables)
+
+
+def _finals_after(conn, position, archived):
+    """The newest final of every stream after this position. One can be archived before the next pass."""
+    finals = {}
+    for table in ("main.session_event_tail", archived) if archived else ("main.session_event_tail",):
+        for stream, event in conn.execute(f"""SELECT stream_id,max(event_id) FROM {table}
+                WHERE event_id>? AND CASE WHEN json_valid(event_json) THEN
+                    json_extract(event_json,'$.kind')='ASSIST_TEXT'
+                    AND (json_extract(event_json,'$.raw.stop_reason')='end_turn'
+                      OR json_extract(event_json,'$.raw.phase')='final_answer') END
+                GROUP BY stream_id""", (position,)):
+            finals[stream] = max(event, finals.get(stream, 0))
+    return finals
+
+
+def _ordinary_receipts(conn, row):
+    """The receipts of a send that only a final, a receipt or its deadline can settle, else None.
+
+    A thread's own send, a private turn and a registered Chat also depend on other records.
+    """
+    stream, identity = row["subject_stream"], row["subject_id"]
+    if (conn.execute("SELECT 1 FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
+                     (identity, stream)).fetchone() or thread_direct.membership(conn, stream) is not None):
+        return None
+    import thread_native
+    rows = tags.receipt_rows(conn, identity, stream).fetchall()
+    return None if thread_native.registration(conn, stream, rows) else [tuple(receipt) for receipt in rows]
+
+
 def _reply_decision(conn, row, now, archived, ledger):
     stream, identity = row["subject_stream"], row["subject_id"]
     public = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
@@ -479,13 +515,15 @@ def _file_reply(conn, row, decision, ledger=None):
 
 
 class ThreadLedgerFiling:
-    def __init__(self, ledger, *, delivery_sources=None):
+    def __init__(self, ledger, *, delivery_sources=None, clock=time.monotonic):
         self.ledger = ledger
+        self.clock = clock
         self.delivery_sources = delivery_sources or delivery.SourceJoins()
         self.delivery_filing = delivery.DeliveryFiling(ledger)
         self.lock = asyncio.Lock()
         self.reply_start = None
         self.reply_end = None
+        self.reply_rest = {}  # (stream, request): newest event, receipts and time of the last full proof
         self.question_start = 0
         self.question_end = None
         self.tell_wait_after = self.tell_wait_end = None
@@ -645,7 +683,8 @@ class ThreadLedgerFiling:
             ORDER BY subject_stream,subject_id LIMIT ?""", (*(start or ("", "")), *end, PAGE_SIZE)).fetchall()
         return rows, end
 
-    def _replies_decision(self, conn, start, end, now, *, probe=False):
+    def _replies_decision(self, conn, start, end, now, *, probe=False, rest=None):
+        """Decide a page of waiting sends. `rest` holds the undecided ones; those without news are passed over."""
         if tags.setting(conn, tags.FILING) != "on":
             return [], [], end
         rows, end = self._waiting_page(conn, start, end)
@@ -653,9 +692,20 @@ class ThreadLedgerFiling:
         if rows:
             archived = tags.archived_event_table(conn)
             covered = set()
+            asked = self.clock()
+            newest = _newest_event(conn, archived) if rest is not None else 0
+            finals = _finals_after(conn, min(seen[0] for seen in rest.values()), archived) if rest else {}
             for row in rows:
-                if (row["subject_stream"], row["subject_id"]) in covered:
+                key = row["subject_stream"], row["subject_id"]
+                if key in covered:
                     continue
+                receipts = _ordinary_receipts(conn, row) if rest is not None else None
+                if receipts is not None and key in rest:
+                    position, known, proved = rest[key]
+                    if (known == receipts and finals.get(key[0], 0) <= position
+                            and asked - proved < REPLY_REST
+                            and now < tags.instant(row["happened_at"]) + REPLY_WINDOW):
+                        continue
                 decision = _reply_decision(conn, row, now, archived, self.ledger)
                 if decision is not None:
                     changes.append((row, decision))
@@ -663,6 +713,8 @@ class ThreadLedgerFiling:
                         covered.update((row["subject_stream"], member) for member in decision[1][-1])
                     if probe:
                         break
+                elif receipts is not None:
+                    rest[key] = newest, receipts, asked
         return rows, changes, end
 
     def _replies(self, conn, start, end, now):
@@ -734,13 +786,16 @@ class ThreadLedgerFiling:
 
     async def _ask_replies(self, now):
         start, end = self.reply_start, self.reply_end
+        # The question works on a copy: a read that timed out may still be running.
+        rest = {key: seen for key, seen in self.reply_rest.items() if self.clock() - seen[2] < REPLY_REST}
 
         def question(conn):
-            page, changes, last = self._replies_decision(conn, start, end, now, probe=True)
+            page, changes, last = self._replies_decision(conn, start, end, now, probe=True, rest=rest)
             return bool(changes), self._page_result(page, last), last
 
         try:
             change, result, end = await self.ledger.store.read_feature(question, slow=True)
+            self.reply_rest = rest
         except Exception:
             change = True
         if change:
