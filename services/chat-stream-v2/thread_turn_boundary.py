@@ -1,5 +1,6 @@
 """Native answer ownership. An empty interval or a missing witness is never a terminal."""
 
+from itertools import chain
 import json
 
 from store_routing import thread_route_id
@@ -188,19 +189,27 @@ CONTROL = "json_extract(event_json,'$.raw.subtype') IN ('provider-turn-error','p
 
 
 def events(conn, stream, birth, predicate, limit, *, through=2**63-1):
-    tables = ["main.session_event_tail"]
+    """Matching mainline events, newest first, read one at a time."""
+    scope = "stream_id=? AND session_created_at=? AND event_id<=?"
+    tables = {"main.session_event_tail": scope}
     archived = tags.archived_event_table(conn)
     if archived:
-        tables.append(archived)
-    rows = {}
-    for table in tables:
-        for row in conn.execute(f"""SELECT * FROM {table} WHERE stream_id=? AND session_created_at=?
-                AND event_id<=? AND ({predicate}) AND coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0
-                ORDER BY event_id DESC LIMIT ?""", (stream, birth, through, limit)):
-            prior = rows.setdefault(row["event_id"], row)
-            if any(prior[field] != row[field] for field in ("event_json", "event_key", "identity")):
-                raise ValueError("thread_status_event_proof_conflict")
-    return sorted(rows.values(), key=lambda row: row["event_id"], reverse=True)[:limit]
+        # No archive index has the order of the events. Order their ids first, without their text.
+        tables[archived] = f"event_id IN (SELECT event_id FROM {archived} WHERE {scope})"
+    walks = [conn.execute(f"""SELECT * FROM {table} WHERE {within} AND ({predicate})
+                AND coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0
+                ORDER BY event_id DESC LIMIT ?""", (stream, birth, through, limit)) for table, within in tables.items()]
+    heads, newest = [walk.fetchone() for walk in walks], None
+    for _ in range(limit):
+        if newest is not None:
+            heads = [walk.fetchone() if row and row["event_id"] == newest else row for walk, row in zip(walks, heads)]
+        newest = max((row["event_id"] for row in heads if row), default=None)
+        if newest is None:
+            return
+        found, *copies = [row for row in heads if row and row["event_id"] == newest]
+        if any(copy[field] != found[field] for copy in copies for field in ("event_json", "event_key", "identity")):
+            raise ValueError("thread_status_event_proof_conflict")
+        yield found
 
 
 def _kind(row):
@@ -229,13 +238,14 @@ def input_window(conn, stream, birth, *, final=None, same_transcript=False):
     """All mainline inputs since the preceding final, or no proof for an incomplete interval."""
     frontier = final["event_id"] - 1 if final else 2**63 - 1
     rows = events(conn, stream, birth, f"{INPUT} OR {FINAL} OR {CONTROL}", 105, through=frontier)
-    if not rows:
+    newest = next(rows, None)
+    if newest is None:
         return None
-    transcript = _transcript(final or rows[0])
+    transcript = _transcript(final or newest)
     if not transcript:
         return None
     inputs, started, prior_completion, previous = [], None, None, None
-    for row in rows:
+    for seen, row in enumerate(chain([newest], rows), 1):
         if _transcript(row) != transcript:
             if same_transcript:
                 continue
@@ -254,7 +264,7 @@ def input_window(conn, stream, birth, *, final=None, same_transcript=False):
         else:
             return None
     if (not inputs or len(inputs) > 100 or prior_completion and not previous
-            or previous is None and len(rows) == 105):
+            or previous is None and seen == 105):
         return None
     ordered = [r for r in (previous, *reversed(inputs), final) if r is not None]
     if any(not r["event_ts"] for r in ordered) or any(
