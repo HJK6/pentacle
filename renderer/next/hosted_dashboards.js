@@ -30,18 +30,25 @@ function catalogEntries(catalog) {
 // A board with a refresh interval reads its data as the classic shell's
 // startDashboardPolling starts it: once at mount, then every interval, skipping a
 // tick while a read is still out, and `update` with each answer that is not an
-// error (the loader draws a failed read's error card). The returned stop ends it,
-// and a read still out when it stops never reaches the board.
-function startBoardData(board, refs, timers = globalThis) {
+// error. The returned stop ends it, and a read still out when it stops never
+// reaches the board. `mounted` holds the board's current `refs` and `mount()` mounts
+// it afresh: a failed read (an error answer or a throw) leaves the loader's error
+// card in place of the board, so the next read mounts the board again first and
+// `mounted.refs` follows. A read that fails after a stop still counts, since the
+// card is drawn all the same.
+function startBoardData(board, mounted, mount, timers = globalThis) {
   if (typeof board.pollFn !== 'function' || !board.pollInterval) return () => {};
   let stopped = false, inFlight = false;
   async function poll() {
     if (stopped || inFlight) return;
     inFlight = true;
+    let refs = mounted.refs;
     try {
+      if (mounted.failed) { mounted.failed = false; board.unmount(refs); refs = mounted.refs = mount(); }
       const data = await board.pollFn(refs);
-      if (!stopped && data && !data.error) board.update(refs, data);
-    } catch {} finally { inFlight = false; }
+      if (data?.error) { if (mounted.refs === refs) mounted.failed = true; }
+      else if (!stopped && data) board.update(refs, data);
+    } catch { if (mounted.refs === refs) mounted.failed = true; } finally { inFlight = false; }
   }
   void poll();
   const timer = timers.setInterval(poll, board.pollInterval);
@@ -95,8 +102,10 @@ function createHostedDashboards({ specId, loader = catalogLoader.createLoader(),
     mountAdapter(id, container, ctx = {}) {
       const board = adapters.get(id);
       if (!board) return unavailable(container);
-      const refs = board.mount(container, { ...ctx, apiBase: API_ROOT + id + '/' });
-      return { board, refs, stop: startBoardData(board, refs, timers) };
+      const mount = () => board.mount(container, { ...ctx, apiBase: API_ROOT + id + '/' });
+      const mounted = { board, refs: mount() };
+      mounted.stop = startBoardData(board, mounted, mount, timers);
+      return mounted;
     },
     unmountAdapter(mounted) { if (mounted) { mounted.stop(); mounted.board.unmount(mounted.refs); } },
   };

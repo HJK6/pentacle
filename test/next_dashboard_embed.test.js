@@ -8,6 +8,7 @@ const { mountEmbeddedDashboard } = require('../renderer/next/dashboard-embed-ent
 const fixture = require('../pentacle-chat-core/tests/fixtures/dashboard_links_v2.json');
 const { parseDashboardEmbedRoute } = require('../lib/dashboard_embed_routes.cjs');
 const { buildDashboardEmbedPath, parseDashboardEmbedPath } = require('../pentacle-chat-core/src/services/dashboardLinks.ts');
+const { adapterCatalog, fixtureAdapter, handTimers } = require('./fixtures/web_adapter_support');
 
 const board = { id: 'fixture-adapter', name: 'Fixture Adapter', kind: 'web-adapter', web: { script: 'web/fixture.js', sha256: 'a'.repeat(64) } };
 
@@ -129,6 +130,84 @@ test('a page the app hides and shows again stops its data while hidden and reads
   assert.equal(unmounts, 1);
   assert.equal(active.size, 0);
   assert.equal(s.polls.length, 4);
+});
+
+test('a page loaded while hidden starts no data until it is visible, and a kept page shown while hidden starts none', async t => {
+  const polled = { ...board, poll_interval_ms: 30000 };
+  const s = page(t, '/next/embed/dashboard/fixture-adapter', { ok: true, json: async () => ({ catalog: { ...catalog, boards: [polled] } }) });
+  const timers = handTimers();
+  let visibility = 'hidden';
+  Object.assign(s.window, { setInterval: timers.setInterval, clearInterval: timers.clearInterval });
+  Object.defineProperty(s.window.document, 'visibilityState', { configurable: true, get: () => visibility });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const send = (type, persisted) => s.window.dispatchEvent(Object.assign(new s.window.Event(type), { persisted }));
+  const visible = state => { visibility = state; s.window.document.dispatchEvent(new s.window.Event('visibilitychange')); };
+  await mountEmbeddedDashboard(s.window);
+  await flush();
+  assert.equal(s.mounts.length, 1, 'the board is drawn while hidden');
+  assert.equal(s.polls.length, 0, 'hidden at load: no read');
+  assert.equal(timers.active.size, 0, 'and no interval');
+  send('pageshow', true);
+  await flush();
+  assert.equal(s.polls.length, 0, 'a kept page shown while still hidden reads nothing');
+  visible('visible');
+  await flush();
+  assert.equal(s.polls.length, 1, 'visible: one read at once');
+  assert.equal(timers.active.size, 1);
+  visible('hidden');
+  send('pagehide', true);
+  send('pageshow', true);
+  await flush();
+  assert.equal(s.polls.length, 1, 'shown again while hidden: still nothing');
+  assert.equal(timers.active.size, 0);
+  visible('visible');
+  await flush();
+  assert.equal(s.polls.length, 2);
+  assert.equal(timers.active.size, 1);
+});
+
+test('through the real loader a failed read keeps the card, the next read mounts the board again and draws, and leaving unmounts the board mounted then', async t => {
+  const dom = new JSDOM('<main id="app"></main>', { url: 'https://pentacle.example.ts.net/next/embed/dashboard/example-board', pretendToBeVisual: true });
+  t.after(() => dom.window.close());
+  const { window } = dom, root = window.document.getElementById('app'), timers = handTimers();
+  let cutOff;
+  const adapter = fixtureAdapter(window, [{ error: 'synthetic outage' }, new Error('synthetic throw'), { reading: 'fixture reading' },
+    new Promise(resolve => { cutOff = resolve; }), { reading: 'fixture reading after return' }]);
+  Object.assign(window, { setInterval: timers.setInterval, clearInterval: timers.clearInterval,
+    fetch: async () => ({ ok: true, json: async () => ({ catalog: adapterCatalog }) }) });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const alert = () => root.querySelector('[role="alert"]')?.textContent ?? null;
+  const mounted = await mountEmbeddedDashboard(window);
+  await flush();
+  assert.equal(alert(), 'Board failed to load: synthetic outage');
+  timers.tick();
+  await flush();
+  assert.equal(alert(), 'Board failed to load: synthetic throw', 'reads that keep failing keep the card');
+  assert.equal(adapter.mounts.length, 2, 'one new try per interval');
+  timers.tick();
+  await flush();
+  assert.equal(alert(), null);
+  assert.equal(root.querySelector('output').textContent, 'fixture reading', 'the next good answer is drawn');
+  assert.equal(root.dataset.boardState, 'ready');
+  assert.deepEqual(adapter.updates, [{ reading: 'fixture reading' }]);
+  assert.equal(timers.active.size, 1, 'never a second interval');
+  assert.equal(mounted.refs.inner, adapter.mounts[2], 'the returned refs follow the new mount');
+  // A read out when the app hides the page fails after it hid: the card is drawn, and the return mounts the board again.
+  const send = (type, persisted) => window.dispatchEvent(Object.assign(new window.Event(type), { persisted }));
+  timers.tick();
+  send('pagehide', true);
+  cutOff({ error: 'synthetic cut off' });
+  await flush();
+  assert.equal(alert(), 'Board failed to load: synthetic cut off');
+  send('pageshow', true);
+  await flush();
+  assert.equal(root.querySelector('output').textContent, 'fixture reading after return');
+  assert.equal(adapter.mounts.length, 4);
+  assert.equal(timers.active.size, 1);
+  send('pagehide', false);
+  assert.equal(adapter.unmounts.at(-1), adapter.mounts[3], 'leaving unmounts the board mounted then');
+  assert.equal(adapter.unmounts.length, 4);
+  assert.equal(timers.active.size, 0);
 });
 
 for (const [name, url, reply] of [
