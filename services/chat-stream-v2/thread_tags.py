@@ -798,6 +798,14 @@ def direct_receipt(row):
             and str(row["actor_stream_id"] or "").startswith("operator:"))
 
 
+def proven_receipt(row):
+    """A direct input its receiver proved, also when the proof came after the deadline."""
+    from store import _send_late_proof
+    return (direct_receipt(row) and row["submission_confirmed"]
+            or _send_late_proof(row) and row["actor_trusted"] == 1
+            and str(row["actor_stream_id"] or "").startswith("operator:"))
+
+
 def direct_message_entry(conn, row):
     if not direct_receipt(row):
         return None
