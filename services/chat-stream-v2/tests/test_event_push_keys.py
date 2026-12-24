@@ -917,10 +917,13 @@ def test_pin_order_through_the_release_wrapper_with_the_optional_peer(tmp_path, 
 
     asyncio.run(_with_store(tmp_path, opened))
 
+    started, helper_errors = threading.Event(), []
+
     def during_the_wait():
         async def go():
             store = Store(db)
             store.start()
+            started.set()  # its schema check is done before the pin tool opens its own Store
             try:
                 ep = EventPush(store, None, None, recent_limit=20, keys=push_keys)
                 for _ in range(200):
@@ -938,10 +941,15 @@ def test_pin_order_through_the_release_wrapper_with_the_optional_peer(tmp_path, 
                 assert reply["type"] == "event.push.ok", reply
             finally:
                 store.stop()
-        asyncio.run(go())
+        try:
+            asyncio.run(go())
+        except BaseException as exc:  # noqa: BLE001 - reported on the test thread below
+            helper_errors.append(exc)
+            started.set()
 
     helper = threading.Thread(target=during_the_wait)
     helper.start()
+    assert started.wait(30)
     try:
         if mode == "no_restart":
             with pytest.raises(RuntimeError, match="activation deadline"):  # direct exit 1
@@ -954,6 +962,7 @@ def test_pin_order_through_the_release_wrapper_with_the_optional_peer(tmp_path, 
             out = capsys.readouterr().out
     finally:
         helper.join(timeout=30)
+    assert not helper.is_alive() and not helper_errors, helper_errors
     status = _wrapper_pin_status(rc, out)
     if mode == "both_join":
         assert (rc, json.loads(out.splitlines()[-1])["status"]) == (0, "PASS") and status == "PASS"
