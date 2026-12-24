@@ -124,6 +124,7 @@ def link_shared_rules(home: str) -> bool:
     source, target = _shared_rules(home)
     if os.path.lexists(target) or not os.path.isfile(source): return True
     try: os.symlink(source, target)
+    except FileExistsError: return True
     except OSError: return False
     return True
 

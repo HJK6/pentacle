@@ -419,6 +419,13 @@ def _print_response(response: dict[str, object]) -> None:
 
 
 
+def _print_spawn_reply(response: dict[str, object]) -> None:
+    """Print the answer as one JSON line; repeat its warnings on stderr for a reader."""
+    _print_response(_public_session_reply(response))
+    for warning in response.get("warnings") or []:
+        print(f"agent-orch spawn: warning: {warning}", file=sys.stderr)
+
+
 def _spawn_ack_schemas() -> dict[str, object]:
     return {
         "inbox_v1": {
@@ -1429,7 +1436,7 @@ def spawn(args: argparse.Namespace) -> int:
             _print_response(response)
             print(f"agent-orch spawn: {message}", file=sys.stderr)
             return exit_code
-        _print_response(_public_session_reply(response))
+        _print_spawn_reply(response)
         return 0 if response.get("type") == "spawn.ok" and response.get("ok") is not False else 1
     try:
         if routing is not None:
@@ -1734,7 +1741,7 @@ def spawn(args: argparse.Namespace) -> int:
             role_source=role_source,
             loaded_baseline=loaded_baseline,
         )
-    _print_response(_public_session_reply(response))
+    _print_spawn_reply(response)
     refused = not spawn_success and response.get("type") != "spawn.indeterminate" and response.get("state") != "starting"
     if changed_from_key is not None and refused and written_entry is not None:
         # The changed request did not claim, so the earlier request stays the

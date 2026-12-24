@@ -487,17 +487,19 @@ The minimal turn must return exactly `OK` after surrounding whitespace is stripp
 Each managed Claude home's own `settings.json` carries `"feedbackDrafts": "off"` (a feedback-draft card can capture an unattended seat's input). The bootstrap manifest allowlist refuses the key, so add it to the home's `settings.json` by hand after provisioning.
 
 A new Claude home gets a `CLAUDE.md` link to the machine's `~/.claude/CLAUDE.md`
-once its login is accepted, if that file exists and the home has no `CLAUDE.md`.
-A link that cannot be made never fails the login; the receipt then carries
-`"shared_rules": "link_failed"`.
+as the last step of an accepted login, if that file exists and the home has no
+`CLAUDE.md`. A link that cannot be made never fails the login; the receipt then
+carries `"shared_rules": "link_failed"`. After an automatic re-login the daemon
+logs it. In every case the next start reports the missing file.
 
 Each pinned Claude start also checks the home, in the same `verify-artifact` call
 that proves the binary. The seat starts in any case. If `CLAUDE.md` is missing
 although the machine has `~/.claude/CLAUDE.md`, or is a link that leads nowhere,
-the start answer has a line in `warnings`, the daemon logs
-`action=shared_rules_missing` or `action=shared_rules_broken`, and the front desk
-gets one notice for that home. A repaired home that breaks again is only logged
-and answered. Without a CLI release pin the home is not checked.
+the start answer has a line in `warnings` (`agent-orch spawn` repeats it on
+stderr), the daemon logs `action=shared_rules_missing` or
+`action=shared_rules_broken`, and the front desk gets one notice for that home.
+A repaired home that breaks again is only logged and answered. Without a CLI
+release pin the home is not checked.
 
 ## Usage, availability and re-login
 

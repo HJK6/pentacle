@@ -37,12 +37,12 @@ def shared_rules(user_home):
 
 
 def native_host(tmp_path, provider="claude", bootstrap=None):
-    """The real host helper; `turns` records whether the rules were there at the login's test turn."""
+    """The real host helper; `seen` records each login step and whether the rules were there."""
     private = tmp_path / "private"; private.mkdir(mode=0o700)
     cell = {"enabled": True, "expected_provider_id": "id-a", "profile_ref": "browser-a", "executable": "/bin/echo",
             "version": "fixture", "executable_sha256": hashlib.sha256(Path("/bin/echo").read_bytes()).hexdigest(),
             "platform": "wsl", "cwd": str(tmp_path), "bootstrap": bootstrap or {}}
-    turns = []
+    seen = []
 
     def login(account, *_):
         path = Path(account.home) / ("auth.json" if provider == "codex" else ".credentials.json")
@@ -52,30 +52,38 @@ def native_host(tmp_path, provider="claude", bootstrap=None):
     def run(argv, **kwargs):
         if "Reply exactly OK" in argv:
             env = kwargs["env"]
-            turns.append(os.path.lexists(Path(env.get("CLAUDE_CONFIG_DIR") or env["CODEX_HOME"]) / "CLAUDE.md"))
+            seen.append(("turn", os.path.lexists(Path(env.get("CLAUDE_CONFIG_DIR") or env["CODEX_HOME"]) / "CLAUDE.md")))
         return SimpleNamespace(returncode=0, stdout="fixture" if argv[-1] == "--version" else "OK")
+
+    def observation(account):
+        seen.append(("reading", os.path.lexists(Path(account.home) / "CLAUDE.md")))
+        return {"provider_id": "id-a", "pool_id": "pool-a", "auth_mode": "subscription"}
 
     config = {"host": "host-a", "registry": str(private / "registry.json"), "root": str(private / "homes"),
               "cells": {f"{provider}:primary": cell}}
-    host = NativeHost(config, run=run, login=login, observation=lambda _: {
-        "provider_id": "id-a", "pool_id": "pool-a", "auth_mode": "subscription"})
-    host.turns = turns
+    host = NativeHost(config, run=run, login=login, observation=observation)
+    host.seen = seen
     return host
 
 
-def enroll(host, provider="claude"):
+def enroll(host, provider="claude", pin=None):
     result = host.handle("enroll", provider=provider, alias="primary", expected_generation="unenrolled",
-                         operation_id="one", generation="first")
+                         operation_id="one", generation="first", pin=pin)
     assert result["outcome"] == "ok", result
     return result, Path(result["binding"]["home"]) / "CLAUDE.md"
 
 
-def test_new_claude_login_links_the_shared_rules_after_its_test_turn(tmp_path, user_home):
+@pytest.mark.parametrize("pinned", [False, True])
+def test_new_claude_login_links_the_shared_rules_after_its_last_reading(tmp_path, user_home, monkeypatch, pinned):
+    monkeypatch.setattr("provider_cli_pin.validate", lambda pin: pin)
+    monkeypatch.setattr("provider_cli_artifact.verify", lambda *_, **__: {"outcome": "ok"})
+    monkeypatch.setattr("account_revalidation._valid_observation", lambda *_: True)
     source = shared_rules(user_home)
     host = native_host(tmp_path)
-    result, rules = enroll(host)
+    result, rules = enroll(host, pin={"fixture": True} if pinned else None)
     assert rules.is_symlink() and os.readlink(rules) == str(source)
-    assert host.turns == [False] and "shared_rules" not in result
+    assert [step for step, _ in host.seen] == ["reading", "turn", "reading"] + ["reading"] * (2 if pinned else 0)
+    assert not any(linked for _, linked in host.seen) and "shared_rules" not in result
     # The link breaks no later check of the account folder.
     assert host.registry.active("claude", "primary", "host-a").generation == "first"
 
@@ -108,6 +116,18 @@ def test_link_fault_never_fails_the_login(tmp_path, user_home, monkeypatch, capf
     assert host._read_operation("one")["shared_rules"] == "link_failed"
     # The daemon reads this helper's stdout and stderr as one JSON answer.
     assert capfd.readouterr() == ("", "")
+
+
+def test_rules_that_appear_during_the_login_are_no_fault(tmp_path, user_home, monkeypatch):
+    shared_rules(user_home)
+
+    def beaten(_, target):
+        Path(target).write_text("Own rules")
+        raise FileExistsError("fixture")
+
+    monkeypatch.setattr(os, "symlink", beaten)
+    result, rules = enroll(native_host(tmp_path))
+    assert "shared_rules" not in result and rules.read_text() == "Own rules"
 
 
 @pytest.mark.parametrize("state, expected", [

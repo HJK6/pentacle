@@ -501,10 +501,6 @@ class NativeHost:
                         model=model, effort=effort, cwd=cell["cwd"], test_profile=profile, manifest=cell.get("bootstrap", {}), run=self.run,
                         before_activate=before_activate if pin is not None else None)
                 result = identity | {"state": "done", "outcome": "ok", "binding": bound.public()}
-                # Linked only now: the login's exact-answer turn runs without the rules.
-                # A fault goes into the answer, because the daemon reads stderr with it.
-                if provider == "claude" and not link_shared_rules(bound.home):
-                    result["shared_rules"] = "link_failed"
                 if pin is not None:
                     self.registry._validate_home(bound)
                     observed=self.observation(bound)
@@ -512,6 +508,10 @@ class NativeHost:
                     if not _valid_observation(bound,observed):raise AccountError("account_repin_identity_invalid")
                     result.update(proof=verify(bound,cell,pin,run=self.run),observation=observed,
                         new_home=True,kind="enroll",finished_at_ns=__import__("time").time_ns())
+                # Linked last: the login's test turn and readings run without the rules.
+                # A fault goes into the answer, because the daemon reads stderr with it.
+                if provider == "claude" and not link_shared_rules(bound.home):
+                    result["shared_rules"] = "link_failed"
             except AccountError as exc:
                 safe = str(exc) if str(exc) in {"human_reseed_required", "cancelled", "locked_keychain"} else "account_enrollment_failed"
                 result = identity | {"state": "done", "outcome": safe}

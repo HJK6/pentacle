@@ -75,6 +75,16 @@ def test_unchanged_retry_replays_the_exact_request(env):
     assert {k: v for k, v in retry.items() if k != "request_id"} == {k: v for k, v in first.items() if k != "request_id"}
 
 
+def test_replayed_handoff_repeats_its_warnings_on_stderr(env, capsys):
+    _, sent, replies = env
+    replies.extend([REFUSED, {"type": "spawn.ok", "stream_id": "node-b:new", "session": {"stream_id": "node-b:new"},
+                              "warnings": ["Fixture text."]}])
+    assert cli.spawn(_args(account="blocked")) == 1
+    capsys.readouterr()
+    assert cli.spawn(_args(account="blocked", request_id=None)) == 0
+    assert len(sent) == 2 and "agent-orch spawn: warning: Fixture text.\n" in capsys.readouterr().err
+
+
 def test_each_further_change_gets_its_own_key(env):
     config, sent, replies = env
     replies.extend([REFUSED, REFUSED])
