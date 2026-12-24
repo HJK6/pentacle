@@ -73,15 +73,29 @@ def _wsl_interop_export() -> str:
             '[ -n "$interop" ] && export WSL_INTEROP="$interop"; exec ')
 
 
-#: Managed Claude seats only: refuse searches rooted at / or home, which have
-#: stalled the daemon. A hook error or a timeout lets the command run.
-#: A missing script (moved checkout, rollback) exits 1, which never blocks.
-_SEARCH_ROOT_GUARD = shlex.quote(str(Path(__file__).resolve().with_name("tools") / "search_root_guard.py"))
-CLAUDE_SEAT_SETTINGS = json.dumps({
-    "forceLoginMethod": "claudeai", "apiKeyHelper": "", "autoMemoryEnabled": False,
-    "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 5, "command":
-        f"test -f {_SEARCH_ROOT_GUARD} && exec {shlex.quote(sys.executable)} -I {_SEARCH_ROOT_GUARD}"}]}]},
-}, separators=(",", ":"))
+def _claude_seat_settings(python: str, service_file: str) -> str:
+    """Settings of managed Claude seats, with the command guard installed beside `service_file`.
+
+    The first line of the guard says what it refuses. A hook error or a timeout
+    lets the command run. A missing script (moved checkout, rollback) exits 1,
+    which never blocks."""
+    guard = shlex.quote(str(Path(service_file).with_name("tools") / "search_root_guard.py"))
+    return json.dumps({
+        "forceLoginMethod": "claudeai", "apiKeyHelper": "", "autoMemoryEnabled": False,
+        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 5, "command":
+            f"test -f {guard} && exec {shlex.quote(python)} -I {guard}"}]}]},
+    }, separators=(",", ":"))
+
+
+CLAUDE_SEAT_SETTINGS = _claude_seat_settings(sys.executable, str(Path(__file__).resolve()))
+
+
+def _peer_seat_settings(helper: Any) -> str:
+    """The same settings with the account helper's Python and release folder on the seat's own machine."""
+    paths = [helper.get(key) for key in ("python", "script")] if isinstance(helper, dict) else [None]
+    if not all(isinstance(path, str) and os.path.isabs(path) and Path(path).name for path in paths):
+        return CLAUDE_SEAT_SETTINGS
+    return _claude_seat_settings(*paths)
 
 #: Operator-question policy injected as a launch-level developer_instructions
 #: override (ranks above AGENTS.md). The portable public default routes operator
@@ -678,6 +692,7 @@ def build_launch(
     cwd: str | None = None,
     account_binding: Any = None,
     cursor_resume: dict | None = None,
+    peer_helper: Any = None,
 ) -> LaunchPlan:
     """Turn a RESOLVED (provider, model, effort) tuple into the exact launch v1
     emits. `launch_model`/`launch_effort` are None for a profile-default spawn
@@ -709,7 +724,7 @@ def build_launch(
             # authentication helpers cannot override the selected subscription.
             marker = f"exec {shlex.quote(_resolve_local_executable(account_binding.executable))} "
             plan = replace(plan, command=plan.command.replace(marker, marker +
-                "--setting-sources user --settings " + shlex.quote(CLAUDE_SEAT_SETTINGS) + " ", 1))
+                "--setting-sources user --settings " + shlex.quote(_peer_seat_settings(peer_helper)) + " ", 1))
         # The target shell expands only allowlisted names, then execs a clean
         # non-login shell. API/WIF/cloud/token/endpoint overrides cannot leak in.
         passthrough = " ".join(f'{key}="${{{key}-}}"' for key in sorted(ENV_ALLOWLIST - {"PENTACLE_AUTH_CLAUDE_BIN"}))
