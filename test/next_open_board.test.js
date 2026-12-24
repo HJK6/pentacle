@@ -82,6 +82,10 @@ async function openBoard(t, board0 = {}) {
     });
     return tag;
   };
+  // Node's mock queues an interval again after its callback even if the callback cleared it, which a browser never does.
+  const cleared = new Set();
+  const timers = { setInterval: (fn, ms) => { const timer = setInterval(() => { if (!cleared.has(timer)) fn(); }, ms); return timer; },
+    clearInterval: timer => { cleared.add(timer); clearInterval(timer); } };
   window.Function('require', fs.readFileSync(entry, 'utf8'))(id => {
     if (id === '../web_cc') return { installWebCc() {} };
     if (id.startsWith('@xterm/')) return { Terminal: Term, FitAddon: Addon, Unicode11Addon: Addon, WebglAddon: Addon };
@@ -93,7 +97,7 @@ async function openBoard(t, board0 = {}) {
       return loaded.exports;
     }
     if (id === './hosted_dashboards') return { ...hosted, createHostedDashboards: options => hosted.createHostedDashboards(
-      { ...options, loader: loaderApi.createLoader({ root: window, cc: window.cc, storage: null }) }) };
+      { ...options, timers, loader: loaderApi.createLoader({ root: window, cc: window.cc, storage: null }) }) };
     return entryRequire(id);
   });
   await flush();
