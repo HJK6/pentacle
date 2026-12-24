@@ -85,6 +85,8 @@ function applyLaneFrame(frame) {
   if (frame.connected === false) {
     if (!applyVersionedConnectionState(laneConnection, frame, () => {})) return;
     renderVersionNotice();
+    // Slices are read again once the reconnect snapshot arrives; each page keeps its layout until then.
+    laneReads.disconnected();
     invalidateLaneInventory();
     lanesControl?.render();
     return;
@@ -1684,6 +1686,8 @@ cc.onDisconnect?.(({ epoch }) => {
   inventoryIds = null;
   invalidateLaneInventory();
   laneFeed.disconnect();
+  // The host socket dropped with no connected:false frame: slices are read again once the reconnect snapshot arrives.
+  laneReads.disconnected();
   laneConnection.connected = false;
   laneConnection.stateVersion = null;
   historyReads.setConnected(false);

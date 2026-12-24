@@ -122,7 +122,7 @@ async function laneCallEvidence(session, laneId) {
   return session.eval(`window.__nextLanes.calls
     .filter(call => call.laneId === ${JSON.stringify(laneId)})
     .map(call => ({ laneId: call.laneId, revision: call.revision, membersLimit: Number(call.options.membersLimit),
-      goalId: call.options.goalId || null, membersAfter: call.options.membersAfter || null }))`);
+      goalId: call.options.goalId || null, membersAfter: call.options.membersAfter || null, withSlices: call.options.withSlices === true }))`);
 }
 
 function flushReceipt(receipt) {
@@ -655,9 +655,10 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
   const noRoadRootCalls = await laneCallEvidence(session, L65_ID);
   // D23, D24: the capped L65 lane reads no goals page from home; its question mark comes from the inventory preview, and
   // its preview has no lead goal to show, so the card shows none (the gate serves the updates feed).
+  // A slices read beside the questions' L65 members read is one member too, but no goals page, so it is not counted.
   check(report, 'E8: the capped L65 lane shows its question mark from the inventory and reads no goals page from home',
     rootNoRoad?.questionMark === true && rootNoRoad.attention.length === 0
-      && !noRoadRootCalls.some(call => call.membersLimit === 1),
+      && !noRoadRootCalls.some(call => call.membersLimit === 1 && !call.withSlices),
     { rootNoRoad, noRoadRootCalls });
 
   // Lane reads have no timer; the only next-screen timer is the 2.6 s answer receipt in questions.js.

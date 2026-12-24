@@ -3012,3 +3012,113 @@ test('F3: a transcript lane link that opens the hidden card marks no home line i
   assert.equal(shown('.lanes-card'), false);
   assert.deepEqual(lineMarks().slice(before), [['u-2']], 'hiding the card sends the lane line it showed, never the home line');
 });
+
+// ---- Lane slices: the shell tells the lane reads when the connection drops, so the reconnect snapshot reads slices again.
+test('slices: after a disconnect and the reconnect snapshot the lane page reads its slices again and keeps its layout meanwhile', async t => {
+  const REV = 'a'.repeat(64), shows = [], held = [];
+  const goal = { goal_id: 'g-fern', title: 'Fern goal', rank: 1, pos: 0, state: 'in_progress', done: 0, total: 2, moving: 1, blocked: 0, working: false };
+  const work_lanes = { type: 'work_lanes.inventory', counts: { open: 1 }, lanes: [{ lane_id: 'wl-shell', title: 'Shell lane', state: 'active', activity: 'working',
+    progress_at: '2026-12-15T05:50:00Z', detail_revision: REV, version: 1, goal_road: 'm', goal_classes: 'm-', goal_counts: [1, 0, 0, 0], goals_total: 1, goals: [goal], members: [], members_total: 0 }] };
+  const detail = { type: 'work_lanes.show.ok', lane: { lane_id: 'wl-shell', version: 1, members: [] }, members: [], members_total: 0, members_next: null,
+    detail_revision: REV, projection: { lane_id: 'wl-shell', goals: [goal], goals_total: 1, members: [], members_total: 0, members_next: null } };
+  const sliced = name => ({ ...detail, slices: [{ lane_id: 'wl-shell', slice_id: 'sl-ferns', name }], slice_links: { 'g-fern': 'sl-ferns' } });
+  let hold = false;
+  const s = openShell(t, 1440, null, false, window => {
+    window.matchMedia = query => ({ matches: /reduce/.test(query), media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+    Object.assign(window.cc, {
+      getChatStreamState: async () => ({ connected: true, state_version: 1, sessions: window.PentacleChatStore.getState().sessions, work_lanes }),
+      workLanesShow: async (_laneId, options = {}) => {
+        shows.push(options);
+        if (!options.withSlices) return detail;
+        return hold ? new Promise(resolve => held.push(resolve)) : sliced('Ferns');
+      },
+    });
+  });
+  await flush(); await flush();
+  const link = s.window.document.createElement('a');
+  link.className = 'next-lane-name-link'; link.dataset.laneId = 'wl-shell'; link.textContent = 'Shell lane';
+  s.$('.pane .thread-inner').append(link);
+  link.click();
+  for (let i = 0; i < 6; i++) await flush();
+  const heading = () => s.$('[data-testid="next-lanes-slice-head-sl-ferns"]');
+  const sliceReads = () => shows.filter(options => options.withSlices).length;
+  assert.ok(heading(), 'the lane page draws its slice heading');
+  assert.equal(sliceReads(), 1);
+  hold = true;
+  s.frame({ connected: false, state_version: 2 });
+  await flush();
+  assert.equal(sliceReads(), 1, 'nothing is read while disconnected');
+  s.frame({ type: 'snapshot', connected: true, state_version: 3, work_lanes });
+  for (let i = 0; i < 6; i++) await flush();
+  assert.equal(sliceReads(), 2, 'the reconnect snapshot reads the slices again at the same pair');
+  assert.ok(heading(), 'the page keeps its layout while the read is out');
+  held[0](sliced('Ferns and moss'));
+  for (let i = 0; i < 6; i++) await flush();
+  assert.equal(heading()?.getAttribute('aria-label'), 'Ferns and moss, 1 goal, 1 in progress', 'the new answer replaces it');
+});
+
+// R0: the browser's own socket to the host can drop with no connected:false frame; the slices must still be read again.
+async function slicesTransportShell(t) {
+  const REV = 'a'.repeat(64), shows = [], held = [];
+  const goal = { goal_id: 'g-fern', title: 'Fern goal', rank: 1, pos: 0, state: 'in_progress', done: 0, total: 2, moving: 1, blocked: 0, working: false };
+  const work_lanes = { type: 'work_lanes.inventory', counts: { open: 1 }, lanes: [{ lane_id: 'wl-shell', title: 'Shell lane', state: 'active', activity: 'working',
+    progress_at: '2026-12-15T05:50:00Z', detail_revision: REV, version: 1, goal_road: 'm', goal_classes: 'm-', goal_counts: [1, 0, 0, 0], goals_total: 1, goals: [goal], members: [], members_total: 0 }] };
+  const detail = { type: 'work_lanes.show.ok', lane: { lane_id: 'wl-shell', version: 1, members: [] }, members: [], members_total: 0, members_next: null,
+    detail_revision: REV, projection: { lane_id: 'wl-shell', goals: [goal], goals_total: 1, members: [], members_total: 0, members_next: null } };
+  const world = { links: { 'g-fern': 'sl-ferns' }, hold: false, open: true, epoch: 1, disconnect: null, reconnect: null };
+  const answer = () => ({ ...detail, slices: [{ lane_id: 'wl-shell', slice_id: 'sl-ferns', name: 'Ferns' }], slice_links: { ...world.links } });
+  const s = openShell(t, 1440, null, false, window => {
+    window.matchMedia = query => ({ matches: /reduce/.test(query), media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+    Object.assign(window.cc, {
+      webConnectionState: () => ({ open: world.open, epoch: world.epoch }),
+      onDisconnect(fn) { world.disconnect = fn; },
+      onReconnect(fn) { world.reconnect = fn; },
+      getChatStreamState: async () => ({ connected: true, state_version: 1, sessions: window.PentacleChatStore.getState().sessions, work_lanes }),
+      workLanesShow: async (_laneId, options = {}) => {
+        shows.push(options);
+        if (!options.withSlices) return detail;
+        return world.hold ? new Promise((resolve, reject) => held.push({ resolve, reject })) : answer();
+      },
+    });
+  });
+  await flush(); await flush();
+  const link = s.window.document.createElement('a');
+  link.className = 'next-lane-name-link'; link.dataset.laneId = 'wl-shell'; link.textContent = 'Shell lane';
+  s.$('.pane .thread-inner').append(link);
+  return {
+    s, world, held, answer,
+    open: async () => { link.click(); for (let i = 0; i < 6; i++) await flush(); },
+    heading: () => s.$('[data-testid="next-lanes-slice-head-sl-ferns"]'),
+    loose: () => s.$('[data-testid="next-lanes-lane-group-moving"] [data-goal-id="g-fern"]'),
+    sliceReads: () => shows.filter(options => options.withSlices).length,
+    lose: async () => { world.open = false; world.disconnect({ epoch: world.epoch }); await flush(); },
+    regain: async () => { world.epoch += 1; world.open = true; world.reconnect({ epoch: world.epoch }); for (let i = 0; i < 8; i++) await flush(); },
+  };
+}
+
+test('R0 slices: after the browser socket drops and comes back at the same pair, a link removed meanwhile is read again', async t => {
+  const shell = await slicesTransportShell(t);
+  await shell.open();
+  assert.ok(shell.heading(), 'the goal is under its slice');
+  assert.equal(shell.sliceReads(), 1);
+  await shell.lose();
+  shell.world.links = {}; // the goal left the lane and came back while the browser was away: its link is gone, the pair is the same
+  await shell.regain();
+  assert.equal(shell.sliceReads(), 2, 'the slices are read again after the socket comes back');
+  assert.equal(shell.heading(), null, 'the removed link is not drawn');
+  assert.ok(shell.loose(), 'the goal is drawn in no slice');
+});
+
+test('R0 slices: a slices read in flight when the browser socket drops is read again after it comes back', async t => {
+  const shell = await slicesTransportShell(t);
+  shell.world.hold = true;
+  await shell.open();
+  assert.equal(shell.sliceReads(), 1);
+  await shell.lose();
+  shell.held[0].reject(new Error('pentacle web host connection lost'));
+  for (let i = 0; i < 4; i++) await flush();
+  shell.world.hold = false;
+  await shell.regain();
+  assert.equal(shell.sliceReads(), 2, 'the read lost with the socket does not stay failed');
+  assert.ok(shell.heading(), 'the reconnect answer draws the heading');
+});

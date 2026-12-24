@@ -35,11 +35,13 @@ async function realPointerClick(ctx, selector) {
     button: 'left', buttons: 0, clickCount: 1 });
 }
 
-async function laneCallEvidence(ctx, laneId) {
-  return ctx.session.eval(`window.__nextLanes.calls.filter(call=>call.laneId===${sel(laneId)}).map(call=>({
+/** A lane's detail reads, or with `slices` its slices reads, which a lane page starts beside its detail read. */
+async function laneCallEvidence(ctx, laneId, { slices = false } = {}) {
+  return ctx.session.eval(`window.__nextLanes.calls.filter(call=>call.laneId===${sel(laneId)} && !!call.options.withSlices===${slices}).map(call=>({
     callId:call.callId,
     membersLimit:call.options.membersLimit==null?null:Number(call.options.membersLimit),
     goalId:call.options.goalId||null,
+    cursorKeys:['membersAfter','changedAfter','eventsAfter'].filter(key=>call.options[key]!=null),
     revision:call.revision,
     status:call.status,
     answeredRevision:call.answeredRevision||null,
@@ -440,6 +442,10 @@ async function nextLanesDrillRun(ctx, ownedIds, hooks) {
   check(ctx, 'finished-only frame holds the current revision members read before placement evidence',
     finishedOnlyHeld.length === 1 && finishedOnlyHeld[0].membersLimit === 32
       && finishedOnlyHeld[0].revision === F.REVISION_A && finishedOnlyHeld[0].status === 'pending', finishedOnlyHeld);
+  const finishedOnlySlices = await laneCallEvidence(ctx, F.L11_ID, { slices: true });
+  check(ctx, 'the lane page starts exactly one slices read of one member beside it, with no cursor or goal key',
+    finishedOnlySlices.length === 1 && finishedOnlySlices[0].membersLimit === 1 && finishedOnlySlices[0].goalId === null
+      && finishedOnlySlices[0].cursorKeys.length === 0 && finishedOnlySlices[0].revision === F.REVISION_A, finishedOnlySlices);
   const beforeFinishedRelease = await laneGoals(ctx);
   check(ctx, 'finished-only placement waits for the held full member read',
     beforeFinishedRelease.loading && !beforeFinishedRelease.finishedEarlier && beforeFinishedRelease.stops.length === 0, beforeFinishedRelease);
@@ -1559,10 +1565,118 @@ async function sideBySideJourney(ctx, fixture) {
   await ctx.session.eval(`document.documentElement.dataset.theme='dark'; true`);
 }
 
+/**
+ * A lane with slices, served, in Dark and Light: every heading closed, one slice opened, the end of an opened slice with its
+ * Finished fold expanded, and a lane without slices as today. The fixture's names are invented.
+ */
+async function nextLanesSlicesRun(ctx, _ownedIds, hooks) {
+  const sliced = F.makeSlicedLane();
+  const plain = F.makeOrdinaryLane({ laneId: F.ORDINARY_B_ID, title: 'Fixture plain lane', goalTitle: 'Fixture plain goal', memberCount: 3 });
+  await install(ctx, hooks, 1440, [sliced, plain], F.inventoryFrame([sliced, plain]));
+  const SEEDLINGS = 'sl-fixture-seedlings', GREENHOUSE = 'sl-fixture-greenhouse', TOOLS = 'sl-fixture-tools';
+  const head = id => `[data-testid="next-lanes-slice-head-${id}"]`;
+  const shot = name => ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-slices-${name}.png`));
+  const level = async value => wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === ${sel(value)} && !document.querySelector('[data-testid="next-lanes-stack"]')`, `${value} screen`);
+  const page = () => ctx.session.eval(`(() => {
+    const rect = node => node ? node.getBoundingClientRect().toJSON() : null;
+    const heads = [...document.querySelectorAll('[data-testid^="next-lanes-slice-head-"]')];
+    return {
+      heads: heads.map(node => ({ id: node.dataset.testid.replace('next-lanes-slice-head-', ''), label: node.getAttribute('aria-label'),
+        expanded: node.getAttribute('aria-expanded'), count: node.querySelector('.next-lanes-slice-count')?.textContent || null,
+        states: node.querySelector('.next-lanes-slice-states')?.textContent || null, chevron: getComputedStyle(node.querySelector('.next-lanes-chevron')).transform,
+        box: rect(node), nameBox: rect(node.querySelector('.next-lanes-slice-name')), countBox: rect(node.querySelector('.next-lanes-slice-count')),
+        chevronBox: rect(node.querySelector('.next-lanes-chevron')),
+        nameLines: Math.round(node.querySelector('.next-lanes-slice-name').getBoundingClientRect().height / parseFloat(getComputedStyle(node.querySelector('.next-lanes-slice-name')).lineHeight)) })),
+      sections: [...document.querySelectorAll('[data-testid^="next-lanes-lane-group-"]')].map(node => node.dataset.testid.replace('next-lanes-lane-group-', '')),
+      rows: Object.fromEntries([...document.querySelectorAll('[data-testid^="next-lanes-slice-rows-"]')].map(node => [node.dataset.testid.replace('next-lanes-slice-rows-', ''),
+        [...node.querySelectorAll('.next-lanes-goalrow')].map(row => row.dataset.goalTitle)])),
+      lines: [...document.querySelectorAll('.next-lanes-slice.open')].map(node => { const line = getComputedStyle(node, '::before'), box = node.getBoundingClientRect();
+        const next = node.nextElementSibling; return { id: node.dataset.testid, content: line.content, width: line.width, color: line.backgroundColor,
+          top: box.top + parseFloat(line.top), bottom: box.bottom - parseFloat(line.bottom), lastRow: rect([...node.querySelectorAll('button')].at(-1)), next: next ? rect(next) : null }; }),
+      earlier: !!document.querySelector('[data-testid="next-lanes-finished-earlier"]'),
+      overflow: document.querySelector('.next-lanes-scroll').scrollWidth - document.querySelector('.next-lanes-scroll').clientWidth,
+    };
+  })()`);
+  const sliceCalls = laneId => ctx.session.eval(`window.__nextLanes.calls.filter(call => call.laneId === ${sel(laneId)} && call.options.withSlices).map(call => ({ options: call.options, status: call.status }))`);
+  for (const theme of ['dark', 'light']) {
+    await ctx.session.eval(`document.documentElement.dataset.theme=${sel(theme)}; true`);
+    await ctx.session.eval(`window.__nextLanesCloseLanes?.(); true`).catch(() => null);
+    await wait(ctx, `document.documentElement.dataset.theme === ${sel(theme)} && !!document.querySelector('[data-testid="next-lanes-home"]')`, `${theme} first page`);
+    await ctx.session.eval(`window.__slicesOpenedAt = performance.now(); true`);
+    await clickLane(ctx, F.SLICED_ID);
+    await level('lane');
+    await wait(ctx, `!!document.querySelector(${sel(head(SEEDLINGS))})`, `${theme} slice headings`);
+    const toHeadings = await ctx.session.eval(`Math.round(performance.now() - window.__slicesOpenedAt)`);
+    ctx.report.diagnostic(`${theme}: time from opening the lane to drawn headings`, { ms: toHeadings, deadlineMs: 2000 });
+    const closed = await page();
+    const calls = await sliceCalls(F.SLICED_ID);
+    // The light pass opens the same lane at the same pair: its held answer is drawn and nothing is read again.
+    check(ctx, `${theme}: one slices read of one member with no cursor or filter key`, calls.length === 1
+      && calls.every(call => Number(call.options.membersLimit) === 1 && call.options.withSlices === true
+        && ['goalId', 'membersAfter', 'changedAfter', 'eventsAfter'].every(key => call.options[key] == null)), { calls });
+    check(ctx, `${theme}: three closed headings in the order sent, each with its count and state line, goals in no slice below`,
+      JSON.stringify(closed.heads.map(h => [h.id, h.expanded, h.count, h.states])) === JSON.stringify([
+        [SEEDLINGS, 'false', '4 goals', '1 working · 1 in progress · 1 blocked'],
+        [GREENHOUSE, 'false', '4 goals', '1 in progress'],
+        [TOOLS, 'false', '5 goals', '1 in progress · 1 blocked']])
+      && closed.heads[2].label.startsWith(`${sliced.slices[2].name}, 5 goals`)
+      && closed.heads[0].label === 'Seedlings, 4 goals, 1 working · 1 in progress · 1 blocked'
+      && JSON.stringify(closed.sections) === JSON.stringify(['queued']) && Object.keys(closed.rows).length === 0
+      && closed.lines.length === 0 && closed.heads.every(h => h.nameLines <= 2) && closed.overflow <= 0, closed);
+    const long = closed.heads[2], short = closed.heads[0];
+    check(ctx, `${theme}: the long slice name takes two lines at most, and its count and chevron keep their place at the right`,
+      long.nameLines === 2 && short.nameLines === 1
+      && long.nameBox.right <= long.countBox.left && long.countBox.right <= long.chevronBox.left && long.chevronBox.right <= long.box.right + 0.5
+      && Math.abs(long.countBox.top - short.countBox.top + short.box.top - long.box.top) <= 1
+      && Math.abs(long.chevronBox.right - short.chevronBox.right) <= 0.5 && Math.abs(long.countBox.right - short.countBox.right) <= 0.5,
+      { long, short });
+    await shot(`${theme}-closed`);
+
+    await ctx.session.click(head(SEEDLINGS));
+    await wait(ctx, `document.querySelector(${sel(head(SEEDLINGS))})?.getAttribute('aria-expanded') === 'true'`, `${theme} Seedlings opens`);
+    const opened = await page();
+    const line = opened.lines[0];
+    check(ctx, `${theme}: an opened slice shows its goals in state order beside one accent line that ends before the next heading`,
+      JSON.stringify(opened.rows[SEEDLINGS]) === JSON.stringify(['Sow the tomato trays', 'Prick out the peppers', 'Harden off the squash'])
+      && opened.lines.length === 1 && line.content !== 'none' && line.width === '2px'
+      && line.bottom >= line.lastRow.bottom - 6 && line.bottom <= line.next.top
+      && opened.heads[0].chevron !== closed.heads[0].chevron, opened);
+    await shot(`${theme}-opened`);
+
+    await ctx.session.click(head(SEEDLINGS));
+    await ctx.session.click(head(TOOLS));
+    await wait(ctx, `!!document.querySelector('[data-testid="next-lanes-slice-${TOOLS}-finished"]')`, `${theme} Tools and paths opens`);
+    await ctx.session.click(`[data-testid="next-lanes-slice-${TOOLS}-finished"]`);
+    await wait(ctx, `!!document.querySelector('[data-testid="next-lanes-slice-${TOOLS}-finished-rows"]')`, `${theme} Finished opens`);
+    await ctx.session.eval(`document.querySelector('[data-testid="next-lanes-slice-${TOOLS}-finished-rows"]').lastElementChild.scrollIntoView({ block: 'center' }); true`);
+    const end = await page();
+    const endLine = end.lines.find(item => item.id === `next-lanes-slice-${TOOLS}`);
+    const finished = await ctx.session.eval(`[...document.querySelectorAll('[data-testid="next-lanes-slice-${TOOLS}-finished-rows"] .next-lanes-fold-title')].map(n => n.textContent)`);
+    check(ctx, `${theme}: the end of an opened slice: its Finished fold open, the line ending at its last row, before the goals in no slice`,
+      JSON.stringify(finished) === JSON.stringify(['Oil the shears', 'Build the tool rack', 'Mend the barrow'])
+      && end.heads.filter(h => h.expanded === 'true').length === 1 && endLine && endLine.bottom >= endLine.lastRow.bottom - 6
+      && endLine.bottom <= endLine.next.top && end.earlier === false, { end, finished });
+    await shot(`${theme}-end`);
+
+    await ctx.session.click('.next-lanes-back');
+    await level('all');
+    await clickLane(ctx, F.ORDINARY_B_ID);
+    await level('lane');
+    await wait(ctx, `!!document.querySelector('.next-lanes-scroll [data-testid="next-lanes-lane"] .next-lanes-goalrow')`, `${theme} plain lane goals`);
+    const plainPage = await page();
+    check(ctx, `${theme}: a lane without slices draws its goals by state as today`, plainPage.heads.length === 0 && plainPage.sections.length > 0, plainPage);
+    await shot(`${theme}-no-slices`);
+    await ctx.session.click('.next-lanes-back');
+    await level('all');
+  }
+  await ctx.session.eval(`document.documentElement.dataset.theme='dark'; true`);
+}
+
 module.exports = {
   sideBySideJourney,
   nextLanesSideBySide: isolated(nextLanesSideBySideRun),
   nextLanesProjects: isolated(nextLanesProjectsRun),
+  nextLanesSlices: isolated(nextLanesSlicesRun),
   nextLanesRoot: isolated(nextLanesRootRun),
   nextLanesDrill: isolated(nextLanesDrillRun),
   nextLanesWaiting: isolated(nextLanesWaitingRun),

@@ -1132,13 +1132,18 @@ try {
   }
 
   /** Read first-class lane detail without reshaping the daemon's reply. */
-  workLanesShow(laneId, { goalId, membersAfter, membersLimit, changedAfter, eventsAfter } = {}) {
+  workLanesShow(laneId, { goalId, membersAfter, membersLimit, changedAfter, eventsAfter, withSlices } = {}) {
+    // The daemon refuses slices with any cursor or goal key, the empty change cursor included; refuse here before sending.
+    if (withSlices === true && [goalId, membersAfter, changedAfter, eventsAfter].some(value => value !== undefined && value !== null)) {
+      throw new TypeError('withSlices needs a full lane read: no goalId, membersAfter, changedAfter or eventsAfter');
+    }
     const payload = { type: 'work_lanes.show', lane_id: laneId };
     if (goalId !== undefined && goalId !== null) payload.goal_id = goalId;
     if (membersAfter !== undefined && membersAfter !== null) payload.members_after = membersAfter;
     if (membersLimit !== undefined && membersLimit !== null) payload.members_limit = membersLimit;
     if (changedAfter !== undefined && changedAfter !== null) payload.changed_after = changedAfter;
     if (eventsAfter !== undefined && eventsAfter !== null) payload.events_after = eventsAfter;
+    if (withSlices === true) payload.with_slices = true;
     return this.sendCommand(payload, 'work_lanes.show', { rawResponse: true, timeoutMs: 120000 });
   }
 

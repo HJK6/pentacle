@@ -12,10 +12,12 @@ import test from 'node:test';
  */
 const SHARED: Record<string, string | null> = {
   'src/services/laneProjects.ts': '92efcda8e171b6e29303be462252d92a0207e1cd',
+  'src/services/laneSlices.ts': '85dafc4206d165ffc366f6315b6c45badfb478ae',
   'src/services/lanesMap.ts': 'd24e6a1d2c2fe5907692e13a7b1cb5fec66bec23',
   'src/services/readableLanes.ts': '4bcfe461e47de2d29288ad06924ffff9a49355c1',
   'src/types/laneViewTypes.ts': '0a4a3dddacee0693276e66eb65a8a70882da2afe',
   'tests/laneProjects.test.ts': 'cff44d36d26bc408648f54ff87e7a27db125e67b',
+  'tests/laneSlices.test.ts': '85b58b81bbd5759d78f188a5c8f8d8d25cd370ac',
   'tests/lanesMap.test.ts': 'fa550f20996110a1cf3ae873bfb61b60c15124e9',
   'tests/readableLanes.test.ts': 'f31a0f12dbf609c7c61ddafeec93c036fdf75618',
   'tests/sharedLanesPin.test.ts': null,
@@ -33,6 +35,6 @@ test('every shared lanes file has the accepted bytes', () => {
 });
 
 test('the pin list names exactly the shared files', () => {
-  assert.equal(Object.keys(SHARED).length, 9);
+  assert.equal(Object.keys(SHARED).length, 11);
   assert.ok(Object.keys(SHARED).every(path => !path.startsWith('/') && !path.includes('..')));
 });

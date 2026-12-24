@@ -1,5 +1,7 @@
 'use strict';
 
+const { parseLaneSlices } = require('../../pentacle-chat-core/src/services/laneSlices.ts');
+
 const PAGE_SIZE = 32;
 const REVISION_RE = /^[a-f0-9]{64}$/;
 const CANCELLED = Symbol('cancelled lane read');
@@ -7,6 +9,8 @@ const CANCELLED = Symbol('cancelled lane read');
 // revision a held or failed read is read again only once it is this old.
 const SETTLED_REFRESH_MS = 10 * 60 * 1000;
 const INVENTORY_WAIT_MS = 5000;
+// The first draw of a lane page waits this long after its detail is ready for the slices read to settle.
+const SLICES_WAIT_MS = 2000;
 // Mirrors the daemon's detail_member_keys; its delta fixture pins this set.
 const DETAIL_ONLY = new Set(['blockers_text', 'blocked_line', 'checkpoint_state', 'checkpoint_deficiencies', 'checkpoint_revision',
   'checkpoint_policy_revision', 'checkpoint_changed_at', 'checkpoint_first_observed_at', 'goal_text', 'goal_text_truncated',
@@ -54,6 +58,9 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
   let inventory = null;
   let lanes = new Map();
   const reads = new Map();
+  // One slices read per lane, apart from the detail reads and never merged into them: its own reply, held under the pair
+  // of the lane's version and detail revision in the inventory when it was asked.
+  const slices = new Map();
   const listeners = new Set();
   const visibilityWaiters = new Set();
   const hidden = () => pageDocument?.visibilityState === 'hidden';
@@ -170,6 +177,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
   }
 
   function hold(entry, reply, revision) {
+    if (entry.kind === 'members') startSlicesWait(slices.get(entry.laneId));
     entry.reply = reply;
     entry.detailRevision = revision;
     entry.baseReply = reply;
@@ -467,7 +475,12 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     entry.deferred = hidden();
     entry.hiddenRevisionChanged = false;
     emit();
-    if (!entry.deferred) void run(entry, token);
+    if (!entry.deferred) {
+      void run(entry, token);
+      // The lane's slices are read together with its lane-level detail, wherever that read starts (the lane page, a spec
+      // without a goal, the questions); requestSlices asks once per pair.
+      if (entry.kind === 'members' && entry.goalId == null) requestSlices(entry.laneId);
+    }
     return waiter;
   }
 
@@ -477,6 +490,123 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     if (entry.status === 'held' && currentReply(entry)) return Promise.resolve(stateFor(entry));
     if (entry.status === 'failed') return Promise.resolve(stateFor(entry));
     return start(entry, { preserveReply: currentReply(entry) !== null });
+  }
+
+  function lanePair(lane) {
+    return lane ? `${lane.version ?? ''}\u0000${laneRevision(lane) ?? ''}` : null;
+  }
+
+  function startSlicesWait(item) {
+    if (!item || item.status !== 'loading' || item.deadline !== null) return;
+    item.deadline = now() + SLICES_WAIT_MS;
+    // The timer itself ends the wait, whatever the clock says when it fires.
+    item.timer = setTimeout(() => {
+      item.timer = null;
+      item.waitOver = true;
+      if (item.status === 'loading') emit();
+    }, SLICES_WAIT_MS);
+    item.timer.unref?.();
+  }
+
+  function clearSlicesWait(item) {
+    if (item.timer !== null) clearTimeout(item.timer);
+    item.timer = null;
+    item.deadline = null;
+    item.waitOver = false;
+  }
+
+  function settleSlices(item, token, status, answer) {
+    if (token !== item.token || slices.get(item.laneId) !== item) return;
+    clearSlicesWait(item);
+    item.status = status;
+    item.answer = answer;
+    emit();
+  }
+
+  /** One read with slices: a full first page of one member, with no cursor or filter key, which the daemon would refuse. */
+  function readSlices(item) {
+    const lane = laneFor(item.laneId);
+    item.token += 1;
+    const token = item.token;
+    clearSlicesWait(item);
+    item.pair = lanePair(lane);
+    item.asked = { revision: laneRevision(lane), version: lane?.version ?? null };
+    item.stale = false;
+    item.status = 'loading';
+    item.answer = null;
+    if (currentReply(entryFor(item.laneId, 'members') || {})) startSlicesWait(item);
+    let request;
+    try { request = Promise.resolve(show(item.laneId, { membersLimit: 1, withSlices: true })); }
+    catch (error) { request = Promise.reject(error); }
+    request.then(reply => {
+      if (!reply || typeof reply !== 'object' || reply.type !== 'work_lanes.show.ok'
+        || (reply.lane?.lane_id ?? reply.projection?.lane_id) !== item.laneId) {
+        settleSlices(item, token, 'failed', null);
+        return;
+      }
+      // A reply of another pair is no answer for the asked one: the read stays open and asks nothing again; the inventory
+      // frame that explains it reads again. A reply without a version is matched by its revision alone, as detail is.
+      if (token !== item.token || !matchesInventory({ detail_revision: item.asked.revision, version: item.asked.version },
+        reply.detail_revision, reply.lane?.version ?? null)) return;
+      const answer = parseLaneSlices(reply);
+      // A reply without the fields comes from an older service: the page is drawn as today and nothing is asked again.
+      settleSlices(item, token, answer ? 'held' : 'none', answer);
+    }, () => settleSlices(item, token, 'failed', null));
+  }
+
+  /**
+   * The slices are asked with the lane-level detail read (and by the lane page). A held, refused or failed answer for the lane's current
+   * pair stands until the pair changes or the connection is lost; a read in flight is not asked twice.
+   */
+  function requestSlices(laneId) {
+    if (typeof laneId !== 'string' || !laneId) throw new TypeError('laneId is required');
+    let item = slices.get(laneId);
+    if (!item) {
+      item = { laneId, status: 'idle', answer: null, pair: null, stale: false, token: 0, deadline: null, timer: null, waitOver: false };
+      slices.set(laneId, item);
+    }
+    const lane = laneFor(laneId);
+    // After a disconnect the next inventory reads again; until then nothing is asked on the lost connection.
+    if (!lane || item.stale || (item.status !== 'idle' && item.pair === lanePair(lane))) return;
+    readSlices(item);
+  }
+
+  /**
+   * The lane's slices for drawing: `slices` only while an answer for the current pair is held, and `waiting` while a first
+   * draw should still wait for the read (its detail is not ready, or became ready less than two seconds ago). After a
+   * disconnect a held answer stays with the lane's held detail until the reconnect read replaces it; nothing else is
+   * offered and nothing waits until then.
+   */
+  function getSlices(laneId) {
+    const item = slices.get(laneId);
+    if (!item) return { status: 'idle', slices: null, waiting: false };
+    if (item.stale) return item.status === 'held' ? { status: 'held', slices: item.answer, waiting: false } : { status: 'stale', slices: null, waiting: false };
+    const waiting = item.status === 'loading' && !item.waitOver && (item.deadline === null || now() < item.deadline);
+    return { status: item.status, slices: item.status === 'held' ? item.answer : null, waiting };
+  }
+
+  /** The connection was lost: every lane's slices are read again once the next inventory arrives. */
+  function disconnected() {
+    for (const item of slices.values()) {
+      item.stale = true;
+      item.token += 1;
+      clearSlicesWait(item);
+    }
+    emit();
+  }
+
+  function updateSlices() {
+    for (const item of [...slices.values()]) {
+      const lane = laneFor(item.laneId);
+      if (!lane) {
+        item.token += 1;
+        clearSlicesWait(item);
+        slices.delete(item.laneId);
+        if (item.status !== 'idle') emit();
+        continue;
+      }
+      if (item.stale || item.pair !== lanePair(lane)) readSlices(item);
+    }
   }
 
   function updateInventory(nextInventory) {
@@ -561,6 +691,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
         if (entry.active && due) start(entry, { preserveReply: !revisionChanged && entry.detailRevision === nextRevision });
       }
     }
+    updateSlices();
   }
 
   function requestGoals(laneId) {
@@ -626,11 +757,14 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     requestGoals,
     requestMembers,
     requestGoal,
+    requestSlices,
     getRead,
+    getSlices,
+    disconnected,
     retry,
     subscribe,
     get inventory() { return inventory; },
   };
 }
 
-module.exports = { PAGE_SIZE, createLaneReads };
+module.exports = { PAGE_SIZE, SLICES_WAIT_MS, createLaneReads };

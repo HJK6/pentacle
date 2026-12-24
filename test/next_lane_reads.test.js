@@ -2,7 +2,15 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createLaneReads } = require('../renderer/next/lane_reads');
+const lane_reads = require('../renderer/next/lane_reads');
+
+// A slices read (withSlices, one member, no goal) is not a detail read: it goes to its own list, answered as a lane without
+// slices, so every case here counts its detail calls only. The slices reads are asserted in next_lane_reads_slices.test.js.
+const sliceCalls = [];
+const createLaneReads = options => lane_reads.createLaneReads({ ...options,
+  show: (laneId, request) => (request?.withSlices
+    ? (sliceCalls.push({ laneId, request }), Promise.resolve({ type: 'work_lanes.show.ok', lane: { lane_id: laneId }, slices: [], slice_links: {} }))
+    : options.show(laneId, request)) });
 
 const LANE_ID = 'lane_fixture';
 const GOAL_ID = 'goal_fixture';
