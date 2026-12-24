@@ -258,9 +258,10 @@ def unfiled_sends(conn):
     # with no input of it at the receiver.
     if not conn.execute("SELECT 1 FROM v2_thread_chats LIMIT 1").fetchone():
         return
+    # CROSS JOIN keeps the few served Chats in front, so each finds its receipts by index.
     sql = f"""SELECT c.thread_id, r.to_stream_id, r.request_id
         FROM {thread_chat.SERVED} c
-        JOIN {tags.RECEIPT_TABLE} r ON r.to_stream_id=c.stream_id AND r.rowid>c.floor
+        CROSS JOIN {tags.RECEIPT_TABLE} r ON r.to_stream_id=c.stream_id AND r.rowid>c.floor
             AND (c.ceiling IS NULL OR r.rowid<=c.ceiling)
         WHERE r.actor_trusted=1 AND r.actor_stream_id LIKE 'operator:%'
         AND COALESCE(r.reason,'') NOT LIKE 'coalesced_replay:%'

@@ -2,7 +2,9 @@
 import asyncio
 from hashlib import sha256
 import json
+import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 
@@ -1491,3 +1493,70 @@ def test_label_corrected_before_the_first_pass_can_still_be_marked(tmp_path, mon
         assert (await correct_mark(h, {"about_thread_ids": []}, revision=0)).get("revision") == 1
         assert (await classify(h, row, own, mark(h.thread)))["delegated"]
     journey_of(tmp_path, monkeypatch, body)
+
+
+def test_waiting_messages_of_both_leads_are_read_by_their_own_receipts(tmp_path):
+    from test_thread_publish_tags import run
+    from test_thread_registry import configure, opened
+    import thread_chat
+    import thread_native
+
+    chats = [("fixture:first", "one"), ("fixture:second", "two")]
+    columns = """to_stream_id,request_id,receipt_id,state,content_kind,delivery,created_at,
+        actor_trusted,actor_stream_id,meta_json) VALUES (?,?,?,?,?,'text',?,'2026-01-02',1,'operator:fixture',?)"""
+
+    def read(conn):
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            found = [request for _, _, request, _ in thread_native.unfiled_sends(conn)]
+        finally:
+            conn.set_trace_callback(None)
+        query = next(sql for sql in statements if "r.actor_trusted=1 AND" in sql)
+        return found, [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
+
+    async def body(h):
+        await configure(h)
+        tid = await opened(h, "Colors")
+
+        def seed(conn):
+            key = thread_chat.DESK_CHAT + tid
+            parent = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (tid,)).fetchone()[0]
+            metas = []
+
+            def receipts(*rows):
+                return [(n, chats[lead][0], request, "receipt-" + request, state, state, metas[lead])
+                        for n, lead, request, state in rows]
+
+            with conn:
+                for stream, generation in chats:
+                    sequence = conn.execute("""INSERT INTO v2_thread_events(thread_id,operation,actor,created_at)
+                        VALUES (?,'lead_set','operator:fixture','2026-01-01')""", (tid,)).lastrowid
+                    conn.execute("INSERT INTO v2_thread_lead_events VALUES (?,?,?,NULL,NULL)",
+                                 (sequence, stream, generation))
+                    metas.append(json.dumps({"_send_lifecycle": ["birth", generation], "_registered_chat": dict(
+                        stream_id=stream, generation=generation, thread_id=tid, registration=key, parent=parent,
+                        assignment_sequence=sequence)}))
+                # The first lead's Chat may claim receipts 2 to 6, the second lead's those after 6.
+                conn.execute("INSERT INTO v2_thread_former_chats VALUES (?,?,?,?,1,6)", (tid, key, *chats[0]))
+                conn.execute("INSERT INTO v2_thread_chats VALUES (?,?,?,?)", (tid, key, *chats[1]))
+                conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
+                    VALUES ('desk_chat_started',?,?,6)""", (chats[1][0], tid))
+                conn.executemany("INSERT INTO v2_send_receipts(rowid," + columns, receipts(
+                    (3, 0, "both", "accepted"), (4, 0, "live", "accepted"), (5, 0, "live", "landed"),
+                    (6, 1, "early", "accepted"), (7, 0, "late", "accepted"), (8, 1, "new", "accepted")))
+            with closing(sqlite3.connect(conn.history_archive_path)) as archive, archive:
+                archive.executemany("INSERT INTO v2_send_receipts(receipt_rowid," + columns, receipts(
+                    (1, 0, "before", "accepted"), (2, 0, "archived", "accepted"), (3, 0, "both", "accepted")))
+
+        await h.store.submit(seed)
+        for name, reader, expected in (("writer", h.store.submit, ["archived", "both", "live", "new"]),
+                                       ("history", h.store.read_history, ["archived", "both", "live", "new"]),
+                                       ("live", h.store.read_feature, ["both", "live", "new"])):
+            found, plan = await reader(read)
+            assert sorted(found) == expected, name
+            assert [step for step in plan if "(to_stream_id=?" in step], (name, plan)
+            # Only the list of served Chats is read whole, never the receipts.
+            assert {step for step in plan if "AUTOMATIC" in step or step.startswith("SCAN")} <= {
+                "SCAN c", "SCAN v2_thread_former_chats"}, (name, plan)
+    run(tmp_path, body)
