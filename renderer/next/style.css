@@ -716,8 +716,9 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 /* xterm names its own root .terminal too; only the mount carries the frame.
    The inset is on xterm's root, which is where its fit measures padding. */
 .terminal>.terminal{flex:none;height:100%;margin:0;padding:10px 4px 6px 12px;border-radius:0}
-/* Unseen over the terminal until it is attached, so that early typing has somewhere to go. */
-.terminal{position:relative}.terminal-waiting{position:absolute;inset:0;z-index:20;width:100%;height:100%;padding:0;border:0;opacity:0;resize:none}
+/* Unseen over the terminal until it is attached, so that early typing has somewhere to go.
+   The mount keeps it, and the library's own layers, below anything that covers the card. */
+.card>.terminal{position:relative;isolation:isolate}.terminal-waiting{position:absolute;inset:0;z-index:20;width:100%;height:100%;padding:0;border:0;opacity:0;resize:none}
 
 .next-app .slot-chat-send-status.is-approval-waiting,.next-app .slot-chat-send-status.is-not-delivered,.next-app .slot-chat-send-status.is-failed{color:var(--amber);display:flex;align-items:center;justify-content:flex-end;gap:4px}
 .next-app .slot-chat-send-status .slot-chat-send-retry,.next-app .slot-chat-send-status .slot-chat-send-discard{border:0;background:none;padding:0;width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}

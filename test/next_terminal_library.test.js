@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { JSDOM, VirtualConsole } = require('jsdom');
-const { createTerminalLibrary, LOAD_TIMEOUT_MS } = require('../renderer/next/terminal_library');
+const { createTerminalLibrary, holdTyping, LOAD_TIMEOUT_MS } = require('../renderer/next/terminal_library');
 const { build, OUT } = require('../scripts/build-web');
 const { freezeWebDist } = require('../server/web_build_id');
 const { main } = require('../server/index');
@@ -68,6 +68,17 @@ test('a load without an answer counts as failed', async t => {
   expire();
   await assert.rejects(load, { message: 'Unable to open terminal' });
   assert.deepEqual(tags(), [null, null]);
+});
+
+test('the unseen typing field stays inside the terminal and changes nothing that is typed', t => {
+  const { window } = page(t), mount = window.document.createElement('div');
+  holdTyping(mount);
+  const field = mount.querySelector('textarea.terminal-waiting');
+  assert.deepEqual(['autocorrect', 'autocapitalize', 'spellcheck'].map(name => field.getAttribute(name)), ['off', 'off', 'false']);
+  // Without a stacking context on the mount the field lies over the Assistant and the popovers and takes their clicks.
+  const css = fs.readFileSync(path.join(__dirname, '../renderer/next/style.css'), 'utf8');
+  assert.match(css.match(/\.card>\.terminal\{([^}]*)\}/)?.[1] ?? '', /(^|;)isolation:isolate(;|$)/);
+  assert.match(css.match(/\.terminal-waiting\{([^}]*)\}/)[1], /position:absolute;inset:0;z-index:/);
 });
 
 test('the first page carries no terminal code, and the terminal files carry nothing else', () => {
@@ -141,6 +152,8 @@ test('a tab from before a release gets its own terminal files or none', async t 
   // An expired sign-in answers every file with the login page.
   await serve(before, '--token-file', token);
   await assert.rejects(tab.load(), { message: 'Unable to open terminal' });
+  window.eval('var PentacleTerminal = { late: true };');
+  await assert.rejects(tab.load(), { message: 'Unable to open terminal' }, 'a late script of a failed try does not count');
 
   await serve(same);
   assert.equal(typeof (await tab.load()).Terminal, 'function', 'the same tab opens its terminal once its files are back');
