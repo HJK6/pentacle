@@ -3,29 +3,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
-const { normalizeWorkLanesInventory } = require('../pentacle-chat-core/src/services/workLanes.ts');
-const { lanesMapStates, readableMapEntries } = require('../pentacle-chat-core/src/services/lanesMap.ts');
+const { lanesMapStates, readableLaneEntries, readableMapEntries } = require('../pentacle-chat-core/src/services/lanesMap.ts');
 const { laneEntries, laneInputs } = require('../renderer/next/lanes_input');
 const { MAP_WIDTH, MOVE_MS, createLanesMap, mapFrame } = require('../renderer/next/lanes_map');
-const frame = require('./fixtures/lanes_input_frame.json');
 const expected = require('./fixtures/lanes_input_expected.json');
+// The mounted map, its readers and the committed ring fleets are shared with next_lanes_map_moves.test.js.
+const { inventory, entriesOf, NOW, mount, centre, ringsEntries, fleetOf, FLEET_WORDS, solo, quietSolos, RING_FLEETS, motionRig, unreachable } = require('./helpers/lanes_map_rig');
 
-const inventory = normalizeWorkLanesInventory(frame);
-const entriesOf = () => laneEntries(inventory, laneInputs(inventory.lanes, {}));
-const NOW = Date.parse('2026-12-15T06:00:00Z');
-
-function mount({ reduced = true, onLane, onMore, schedule, stamp, timers, entries = entriesOf() } = {}) {
-  const dom = new JSDOM('<!doctype html><body></body>');
-  const doc = dom.window.document;
-  globalThis.window = dom.window;
-  const mark = ({ size, project, lane }) => { const span = doc.createElement('span'); span.className = 'mark'; span.dataset.size = String(size); span.dataset.kind = project ? 'project' : 'lane'; span.dataset.title = (project || lane || {}).title || ''; return span; };
-  const map = createLanesMap({ doc, mark, reduced: () => reduced, now: () => NOW, onLane, onMore, schedule, stamp, timers });
-  doc.body.appendChild(map.el);
-  map.update(entries);
-  return { dom, doc, map, root: map.el };
-}
-
-const centre = el => ({ x: parseFloat(el.style.left), y: parseFloat(el.style.top) });
 const round3 = n => Math.round(n * 1000) / 1000 + 0;
 const relative = (el, plan) => { const c = centre(el); return { x: round3(c.x - plan.cx), y: round3(c.y - plan.cy) }; };
 
@@ -239,23 +223,6 @@ test('project connector follows both moving lanes on the short arc across the le
 
 /* Rings hold still (spec_pentacle__web_lanes_graph_cleanup_2026_12): two inner projects, two outer ones and two busy lanes outside.
    At 440 wide opening Atlas steps back six outer places, among them the working lane Late build and both outer projects. */
-const { readableLaneEntries } = require('../pentacle-chat-core/src/services/lanesMap.ts');
-function ringsEntries() {
-  const words = ['Garden', 'Trading desk', 'Phone build', 'Web release', 'Meadow', 'Design library', 'Riverbend', 'Customer records', 'Music', 'Print farm'];
-  const row = (id, title, cls, project, stamp) => ({ id, title, cls, project, stamp });
-  const rows = [
-    row('a0', 'Atlas web', 'working', 'pa'), row('a1', 'Atlas phone', 'idle', 'pa'), row('a2', 'Atlas desk', 'idle', 'pa'),
-    row('b0', 'Beacon relay', 'working', 'pb'), row('b1', 'Beacon docs', 'paused', 'pb'), row('b2', 'Beacon tests', 'idle', 'pb'),
-    ...[0, 1, 2, 3].map(i => row(`w${i}`, words[i], 'working')),
-    row('wx', 'Old working', 'working', undefined, '2026-12-01T00:00:00Z'), row('wy', 'Older working', 'working', undefined, '2026-11-30T00:00:00Z'),
-    row('k0', 'Quarry east', 'idle', 'pq'), row('k1', 'Quarry west', 'idle', 'pq'), row('r0', 'Relay one', 'paused', 'pr'), row('r1', 'Relay two', 'idle', 'pr'),
-    ...Array.from({ length: 8 }, (_, i) => row(`q${i}`, words[(i + 4) % words.length], i % 2 ? 'paused' : 'idle')),
-  ];
-  const lanes = rows.map((r, i) => ({ lane: { lane_id: r.id, title: r.title, project_id: r.project }, source: { lane_id: r.id, title: r.title }, cls: r.cls, question: false,
-    stamp: r.stamp || new Date(Date.UTC(2026, 11, 15, 5) - i * 60e3).toISOString() }));
-  const projects = [['pa', 'Atlas'], ['pb', 'Beacon'], ['pq', 'Quarry'], ['pr', 'Relay']].map(([id, title]) => ({ project_id: id, title, icon: 'eye', version: 1, lanes: rows.filter(r => r.project === id).map(r => r.id) }));
-  return readableLaneEntries({ projects }, lanes);
-}
 const KEYS = ['', 'pa', 'pb', 'pq', 'pr'];
 const POINTS = [0, 0.2, 0.45, 0.5, 0.7, 0.88, 1];
 const close = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} against ${b}`);
@@ -368,113 +335,6 @@ test('moves: with reduced motion each state is drawn at once, without its steppe
     const drawn = new Set([...root.querySelectorAll('.next-lanes-node')].map(el => el.dataset.lane || el.dataset.proj));
     for (const id of map.states.back[key]) assert.ok(!drawn.has(id), `${key}: ${id} not drawn`);
     for (const chip of root.querySelectorAll('[data-more]')) assert.equal(chip.style.opacity, '1');
-  }
-});
-
-/* The phone review's motion findings on Web (report fb2f0e9f: F0, F3, F4, F5), walked on the core's committed ring fleets.
-   These fleets copy RING_FLEETS of pentacle-chat-core/tests/lanesMap.test.ts, whose bytes are shared and cannot export them.
-   Every check reads the drawn page, so a red is about what is drawn, not about a missing field. */
-function fleetOf(solos, projects = []) {
-  const all = [...projects.flatMap(p => p.lanes.map(l => ({ ...l, project: p.id }))), ...solos.map(l => ({ ...l, project: undefined }))];
-  const lanes = all.map((l, i) => ({ lane: { lane_id: l.id, title: l.title, project_id: l.project }, source: { lane_id: l.id, title: l.title }, cls: l.cls, question: false,
-    stamp: new Date(Date.UTC(2026, 11, 20, 12) - i * 3600e3).toISOString() }));
-  return readableLaneEntries({ projects: projects.map(p => ({ project_id: p.id, title: p.title, icon: 'eye', version: 1, lanes: p.lanes.map(l => l.id) })) }, lanes);
-}
-const FLEET_WORDS = ['Garden', 'Trading desk', 'Phone build', 'Web release', 'Meadow', 'Design library', 'Riverbend', 'Customer records', 'Music', 'Print farm', 'Voice', 'Docs', 'Kites', 'Lamplight', 'Snowfall', 'Billing'];
-const solo = (id, cls, i, title = FLEET_WORDS[i % FLEET_WORDS.length]) => ({ id, title, cls });
-const quietSolos = (n, from = 0) => Array.from({ length: n }, (_, i) => solo(`q${from + i}`, i % 2 ? 'paused' : 'idle', from + i));
-const atlas = [solo('a0', 'working', 1, 'Atlas web'), solo('a1', 'idle', 2, 'Atlas phone')], beacon = [solo('b0', 'moving', 3, 'Beacon relay'), solo('b1', 'paused', 4, 'Beacon docs')];
-const RING_FLEETS = {
-  'two inner projects': () => fleetOf([solo('w0', 'working', 0), ...quietSolos(9)], [{ id: 'pa', title: 'Atlas', lanes: atlas }, { id: 'pb', title: 'Beacon', lanes: beacon }]),
-  'two outer projects': () => fleetOf([solo('w0', 'working', 0), solo('w1', 'moving', 1), ...quietSolos(5)], [
-    { id: 'pq', title: 'Quarry', lanes: [solo('k0', 'idle', 2, 'Quarry east'), solo('k1', 'idle', 3, 'Quarry west')] },
-    { id: 'pr', title: 'Relay', lanes: [solo('r0', 'paused', 4, 'Relay one'), solo('r1', 'idle', 5, 'Relay two'), solo('r2', 'idle', 6, 'Relay three')] }]),
-  'two inner and two outer projects': () => fleetOf([...quietSolos(6)], [{ id: 'pa', title: 'Atlas', lanes: atlas }, { id: 'pb', title: 'Beacon', lanes: beacon },
-    { id: 'pq', title: 'Quarry', lanes: [solo('k0', 'idle', 5, 'Quarry east'), solo('k1', 'idle', 6, 'Quarry west')] },
-    { id: 'pr', title: 'Relay', lanes: [solo('r0', 'paused', 7, 'Relay one'), solo('r1', 'idle', 8, 'Relay two')] }]),
-  'six busy entries with a four-lane project': () => fleetOf([0, 1, 2, 3, 4].map(i => solo(`w${i}`, 'working', i)), [
-    { id: 'pa', title: 'Atlas', lanes: [...atlas, solo('a2', 'moving', 3, 'Atlas desk'), solo('a3', 'paused', 4, 'Atlas docs')] }]),
-  'the rings fleet': ringsEntries,
-};
-
-/** A map with motion on and a hand-driven clock, and readers of what is drawn. */
-function motionRig(entries, width) {
-  const queue = [], pressed = [];
-  let clock = 0;
-  const rig = mount({ reduced: false, schedule: fn => queue.push(fn), stamp: () => clock, entries, onLane: id => pressed.push(id) });
-  rig.map.update(entries, width);
-  const run = until => { while (queue.length && clock < until) { clock = Math.min(until, clock + 20); queue.shift()(clock); } };
-  const idOf = el => el.dataset.lane || el.dataset.proj || (el.dataset.more !== undefined ? `+${el.classList.contains('busy') ? 'busy' : 'quiet'}` : null);
-  const drawn = () => new Map([...rig.root.querySelectorAll('.next-lanes-node')].map(el => [idOf(el), el]));
-  return { ...rig, pressed, run, drawn, idOf, get clock() { return clock; } };
-}
-const unreachable = el => el.disabled === true && el.tabIndex === -1 && el.getAttribute('aria-hidden') === 'true' && el.dataset.back !== undefined;
-/** After a move every drawn place is whole: full opacity, unit scale, its name shown, and pressable. */
-function assertWhole(rig, tag) {
-  for (const [id, el] of rig.drawn()) {
-    assert.equal(el.style.opacity, '1', `${tag}: ${id} ends at full opacity`);
-    if (el.dataset.more === undefined) {
-      assert.match(el.style.transform, /scale\(1\)$/, `${tag}: ${id} ends at unit scale`);
-      assert.equal(el.querySelector('.next-lanes-lbl').style.opacity, '1', `${tag}: ${id} ends with its name`);
-    }
-    assert.ok(!el.disabled && el.getAttribute('aria-hidden') === null && el.dataset.back === undefined && el.tabIndex !== -1 || el.classList.contains('next-lanes-hub'),
-      `${tag}: ${id} ends pressable`);
-  }
-}
-
-test('moves (committed fleets): every directed pair at 440 and 375 keeps the ring that holds no project still at start, middle and end; whatever goes cannot be pressed, focused or read out; each move ends whole, and a shown lane still opens', () => {
-  for (const [name, fleet] of Object.entries(RING_FLEETS)) for (const width of [440, 375]) {
-    const rig = motionRig(fleet(), width);
-    const closed = rig.drawn();
-    const ringOfId = id => (closed.get(id).classList.contains('rim') ? 'out' : 'in');
-    const centreClosed = new Map([...closed].map(([id, el]) => [id, centre(el)]));
-    const keys = ['', ...[...closed.keys()].filter(id => closed.get(id).dataset.proj)];
-    for (const from of keys) for (const to of keys) {
-      if (from === to) continue;
-      const tag = `${name} at ${width}, ${from || 'closed'} to ${to || 'closed'}`;
-      rig.map.move(from); rig.run(rig.clock + 1000);
-      const rings = new Set([from, to].filter(Boolean).map(ringOfId));
-      const still = rings.size === 2 ? null : rings.has('out') ? 'in' : 'out';
-      const t0 = rig.clock;
-      rig.map.move(to);
-      const frames = [['start', rig.drawn()]];
-      rig.run(t0 + 230); frames.push(['middle', rig.drawn()]);
-      rig.run(t0 + 1000); const end = rig.drawn();
-      frames.push(['end', end]);
-      for (const [when, nodes] of frames) for (const [id, el] of nodes) {
-        if (still && centreClosed.has(id) && ringOfId(id) === still && !el.classList.contains('next-lanes-more')) {
-          assert.deepEqual(centre(el), centreClosed.get(id), `${tag} ${when}: ${id} on the still ring stays where it stands`);
-        }
-        if (when !== 'end' && !end.has(id)) assert.ok(unreachable(el), `${tag} ${when}: ${id} is going and cannot be pressed, focused or read out`);
-      }
-      assertWhole(rig, tag);
-      const lane = [...end.values()].find(el => el.dataset.lane && el.dataset.mapout === undefined);
-      if (lane) {
-        rig.pressed.length = 0;
-        lane.dispatchEvent(new rig.dom.window.MouseEvent('click', { bubbles: true }));
-        assert.deepEqual(rig.pressed, [lane.dataset.lane], `${tag}: a shown lane opens`);
-      }
-    }
-  }
-});
-
-test('moves (committed fleets): a move cut off halfway by another ends whole, and no frame draws a place that cannot be seen but can be pressed', () => {
-  for (const [name, fleet] of Object.entries(RING_FLEETS)) for (const width of [440, 375]) {
-    const rig = motionRig(fleet(), width);
-    const keys = ['', ...[...rig.drawn().keys()].filter(id => rig.drawn().get(id).dataset.proj)];
-    for (const first of keys) for (const second of keys) {
-      if (first === second) continue;
-      const tag = `${name} at ${width}, ${first || 'closed'} cut by ${second || 'closed'}`;
-      rig.map.reset();
-      rig.map.move(first); rig.run(rig.clock + 230);
-      rig.map.move(second);
-      for (let step = 0; step < 30; step += 1) {
-        rig.run(rig.clock + 40);
-        for (const [id, el] of rig.drawn()) assert.ok(parseFloat(el.style.opacity) > 0.01 || unreachable(el), `${tag}: ${id} is not hidden but pressable`);
-      }
-      assert.equal(rig.root.dataset.open, second, tag);
-      assertWhole(rig, tag);
-    }
   }
 });
 
@@ -631,32 +491,36 @@ test('F5: a move whose last frames never come still ends on its own, a move leng
   };
   for (const [name, fleet] of Object.entries(RING_FLEETS)) for (const width of [440, 375]) {
     const entries = fleet();
-    // The reference ends the same move the usual way: every frame arrives.
+    // The reference ends each move the usual way: every frame arrives. Its end state is drawn once per target and shared.
     const frames = [];
     let refClock = 0;
-    const reference = mount({ reduced: false, schedule: fn => frames.push(fn), stamp: () => refClock, timers: fakeTimers(), entries });
-    reference.map.update(entries, width);
-    const endAt = key => { reference.map.reset(); refClock = 0; if (key) { reference.map.move(key); for (; frames.length; refClock += 20) frames.shift()(refClock); } };
+    const reference = mount({ reduced: false, schedule: fn => frames.push(fn), stamp: () => refClock, timers: fakeTimers(), entries, width });
+    const endAt = key => { reference.map.reset(); refClock = 0; if (key) { reference.map.move(key); for (; frames.length; refClock += 20) frames.shift()(refClock); } return reference.root.innerHTML; };
     const keys = Object.keys(reference.map.states.plans).sort();
+    const ends = new Map(keys.map(key => [key, endAt(key)]));
+    // One page per fleet and width, set back to the closed map before each pair.
+    const queue = [];
+    let clock = 0;
+    const timers = fakeTimers();
+    const pressed = [];
+    const rig = mount({ reduced: false, schedule: fn => queue.push(fn), stamp: () => clock, timers, entries, width, onLane: id => pressed.push(id) });
     for (const first of keys) for (const second of keys) {
       if (first === second) continue;
       const tag = `${name} at ${width}, ${first || 'closed'} to ${second || 'closed'}`;
-      const queue = [];
-      let clock = 0;
-      const timers = fakeTimers();
-      const pressed = [];
-      const rig = mount({ reduced: false, schedule: fn => queue.push(fn), stamp: () => clock, timers, entries, onLane: id => pressed.push(id) });
-      rig.map.update(entries, width);
-      if (first) { rig.map.move(first); for (clock = 0; queue.length; clock += 20) queue.shift()(clock); }
+      rig.map.reset();
+      queue.length = 0;
+      // The setup move to `first` starts at 0 and ends in its one last frame: a frame redraws the whole map from its moment alone.
       clock = 0;
-      endAt(second);
+      if (first) { rig.map.move(first); clock = MOVE_MS; queue.shift()(clock); }
+      assert.ok(rig.root.dataset.open === first && queue.length === 0 && timers.size === 0, `${tag}: the setup stands at rest on ${first || 'closed'}`);
+      clock = 0;
       rig.map.move(second);
       for (clock = 0; clock <= 230; clock += 20) if (queue.length) queue.shift()(clock);
       queue.length = 0;
       assert.equal(rig.root.dataset.open, 'moving', `${tag}: halfway it is still moving`);
       timers.fire(MOVE_MS + 200);
       assert.equal(rig.root.dataset.open, second, `${tag}: it ends open on its target with no further frame`);
-      assert.equal(rig.root.innerHTML, reference.root.innerHTML, `${tag}: it ends exactly as the end state is drawn`);
+      assert.equal(rig.root.innerHTML, ends.get(second), `${tag}: it ends exactly as the end state is drawn`);
       assert.equal(timers.size, 0, `${tag}: no finish is left armed`);
       for (const el of rig.root.querySelectorAll('.next-lanes-node')) {
         assert.ok(!el.disabled && el.getAttribute('aria-hidden') === null && el.dataset.back === undefined, `${tag}: ${el.dataset.lane || el.dataset.proj || 'chip'} can be pressed and is read out`);
@@ -666,8 +530,8 @@ test('F5: a move whose last frames never come still ends on its own, a move leng
         lane.dispatchEvent(new rig.dom.window.MouseEvent('click', { bubbles: true }));
         assert.equal(pressed.at(-1), lane.dataset.lane, `${tag}: a settled lane opens when pressed`);
       }
-      rig.dom.window.close();
     }
+    rig.dom.window.close();
     reference.dom.window.close();
   }
 
