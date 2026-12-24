@@ -11,7 +11,7 @@ import test from 'node:test';
  * itself without an id: the comparison of `git ls-tree` output between the two repositories covers it.
  */
 const SHARED: Record<string, string | null> = {
-  'lane_icons.json': '66870c99ad970f9e78fbaaf0bee727502b77752a',
+  'lane_icons.json': '36d5cc1711147fd50e2f125cb583376abd088bc0',
   'src/services/laneProjects.ts': '92efcda8e171b6e29303be462252d92a0207e1cd',
   'src/services/laneSlices.ts': '85dafc4206d165ffc366f6315b6c45badfb478ae',
   'src/services/lanesMap.ts': 'd8b63b8248ef129dcb0784e8a8360726f890e21d',

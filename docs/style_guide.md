@@ -54,7 +54,7 @@ No state is told apart by colour alone. Working, idle, queued, sending, sent, fa
 - Reuse an icon that exists. Look in the files above before drawing anything.
 - Draw a new icon on a 24-unit grid as an outline: no fill, `currentColor` stroke, round caps and joins. Use the stroke weight of the set it joins: 1.5 for web navigation and controls, 1.7 for lane icons, 2 for phone tabs.
 - Sigils are a separate family on a 64-unit grid with a 2.4 stroke. Copy a sigil from its source; never redraw one.
-- A lane symbol exists in one place, a row of `pentacle-chat-core/lane_icons.json`: key, label, group, keywords and a glyph made only of `path`, `circle` and `rect`. The daemon, the web and the phone all read that file, so a new row needs no code. Paths use only the commands M L H V C S A Z, and every end point stays inside 0 to 24. Change the file with the same bytes in both repositories ([shared files](web_work_lanes.md#the-lanes-card-in-the-new-web)).
+- A lane symbol exists in one place, a row of `pentacle-chat-core/lane_icons.json`: key, label, group, keywords and a glyph made only of `path`, `circle` and `rect`. The daemon, the web and the phone all read that file, so a new row needs no code. A key has at most nine letters. Paths use only the commands M L H V C S A Z, and every end point stays inside 0 to 24. Change the file with the same bytes in both repositories ([shared files](web_work_lanes.md#the-lanes-card-in-the-new-web)).
 - A lane or project is never drawn with letters. A missing or unknown key draws the table's `fallback` glyph, marked `data-icon="unknown"` on the web and `lane-icon-unknown` on the phone.
 - An icon takes its colour from the text colour of its control. Do not hard-code one.
 

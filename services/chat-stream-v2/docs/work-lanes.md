@@ -1010,7 +1010,7 @@ Road letters, detail and counts use the [goal class rules](#derived-lane-progres
 Working counts toward the combined working-or-moving total.
 
 The goal envelope limit is 2624 bytes to include eight `pos` fields and the
-ten-character icon key. The 64-letter road adds at most 79 bytes. Frame limits
+nine-character icon key. The 64-letter road adds at most 79 bytes. Frame limits
 remain 327680 bytes at 16 lanes and 1310720 at 64 lanes, including parked reasons.
 The shared core accepts road alignment only when the length matches the total,
 letters are valid, and every raw goal has a distinct integer position inside

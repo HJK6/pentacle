@@ -76,7 +76,8 @@ def test_table_rows_are_complete_and_drawn_inside_the_grid():
     rows = TABLE["icons"]
     keys = [row["key"] for row in rows]
     assert TABLE["version"] == 2 and len(rows) == len(set(keys)) == 104
-    assert all(re.fullmatch(r"[a-z]+", key) for key in keys)
+    # The wire frame budgets are measured with nine-letter keys.
+    assert all(re.fullmatch(r"[a-z]{1,9}", key) for key in keys)
     assert keys[:24] == FIRST_KEYS
     assert len(TABLE["groups"]) == len(set(TABLE["groups"]))
     for row in rows:
