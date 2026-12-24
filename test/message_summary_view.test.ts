@@ -137,7 +137,9 @@ test('the store applies the pushed frame to an ordinary chat and keeps it across
   assert.equal(controller.getState().events, events, 'no history reload and no new event');
   assert.notEqual(row(), before);
   assert.deepEqual(row().summary, SUMMARY);
-  controller.applyFrame({ type: '__reconnect', generation: 1 });
   controller.applyFrame({ type: 'snapshot', connected: true, events: [], sessions });
   assert.deepEqual(row().summary, SUMMARY);
+  // A change may have been missed while the daemon was away: the next history read decides.
+  controller.applyFrame({ type: '__reconnect', generation: 1 });
+  assert.equal(row().summary, undefined);
 });

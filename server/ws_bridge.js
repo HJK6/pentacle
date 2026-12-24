@@ -182,7 +182,7 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
       const outward = event === 'chat-stream:frame' && ['snapshot', 'session.inventory'].includes(args[0]?.type)
         ? [publicSessionUsageFrame(args[0]), ...args.slice(1)] : args;
       for (const [socket, connection] of connections) {
-        if (event === 'chat-stream:frame' && args[0]?.type === 'assistant.thread_origins.changed') {
+        if (event === 'chat-stream:frame' && ['assistant.thread_origins.changed', 'message.duty'].includes(args[0]?.type)) {
           const current = authorizeThreadOrigins?.(connection.event);
           if (typeof current !== 'function' || current() !== true) continue;
         }

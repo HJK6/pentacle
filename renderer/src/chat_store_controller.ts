@@ -29,6 +29,7 @@ import {
   selectSessionDetail,
   selectPentacleDerivedEventIndex,
   applyPentacleMessageSummary,
+  applyPentacleMessageDuty,
   optimisticMatchesServerUser,
   OPTIMISTIC_RECONCILE_WINDOW_MS,
   logTelemetry,
@@ -1231,6 +1232,14 @@ export class ChatStoreController {
     if (!Number.isInteger(epoch) || epoch < this.webEpoch || this.disposed) return;
     this.webEpoch = epoch;
     this.webReady = false;
+    this.dropPushedFacts();
+  }
+
+  // A change may have been missed; the next accepted history read carries what is saved.
+  private dropPushedFacts(): void {
+    if (this.state.messageDuties || this.state.messageSummaries) {
+      this.setState({ ...this.state, messageDuties: undefined, messageSummaries: undefined });
+    }
   }
 
   /** Called only after a current, authenticated connected snapshot is merged. */
@@ -1660,7 +1669,11 @@ export class ChatStoreController {
   }
 
   replaceThreadOrigins(streamId: string, page: readonly PentacleEvent[] | null): void {
-    if (!this.disposed) this.setState(replaceThreadOrigins(this.state, streamId, page));
+    if (this.disposed) return;
+    const next = replaceThreadOrigins(this.state, streamId, page);
+    // Losing the accepted origins loses the pushed states too: the next read carries them.
+    const { [streamId]: dropped, ...kept } = next.messageDuties ?? {};
+    this.setState(!page && dropped ? { ...next, messageDuties: kept } : next);
   }
 
   /**
@@ -1849,6 +1862,7 @@ export class ChatStoreController {
         : generation + 1;
       this.limits = nullLimits();
       this.limitsHealth = null;
+      this.dropPushedFacts();
       if (Number.isFinite(generation)) {
         if (frame.daemon_restarted === true) {
           this.setState(markDaemonRestartSurvivorsIndeterminate(this.state, generation));
@@ -1875,6 +1889,12 @@ export class ChatStoreController {
         this.armStaleTurnSettle(wsStreamId);
       }
       this.setState(applyPentacleWorkingState(this.state, frame as unknown as WorkingStateData));
+      return this.state;
+    }
+
+    if (type === 'message.duty') {
+      const next = applyPentacleMessageDuty(this.state, frame);
+      if (next !== this.state) this.setState(next);
       return this.state;
     }
 

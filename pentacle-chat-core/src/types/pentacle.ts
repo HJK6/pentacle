@@ -81,6 +81,7 @@ export interface PentacleMessageEnvelope {
 }
 
 export type PentacleMessageSummary = { text: string; revision: number };
+export type PentacleMessageDutyState = 'waiting' | 'working' | 'acknowledged' | 'answered';
 
 export interface PentacleEvent {
   /** The agent's summary of this operator message, when one is saved. */
@@ -778,4 +779,7 @@ export interface PentacleStreamState {
   eventContentVersionByStream?: Record<string, number>;
   /** Pushed summaries by stream ID, then by message or request ID. */
   messageSummaries?: Readonly<Record<string, Readonly<Record<string, PentacleMessageSummary>>>>;
+  /** Pushed duty states by stream and message. Cleared on reconnect so history decides again. */
+  messageDuties?: Readonly<Record<string, Readonly<Record<string,
+    { threadId: string; state: PentacleMessageDutyState | null; revision: number }>>>>;
 }
