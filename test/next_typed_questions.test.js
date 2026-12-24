@@ -9,6 +9,8 @@ const path = require('node:path');
 const { JSDOM } = require('jsdom');
 const { createQuestions } = require('../renderer/next/questions');
 const { createQuestionNotifications } = require('../renderer/next/question_notifications');
+const { claimCapture, releaseCaptureOwner } = require('../renderer/next/composer');
+const { deferred, fakeDictation, handClock, setHidden } = require('./helpers/fake_microphone');
 
 const FIXTURE = path.join(__dirname, '..', 'services', 'chat-stream-v2', 'tests', 'fixtures', 'typed_cards_v1.json');
 const CARDS = JSON.parse(fs.readFileSync(FIXTURE, 'utf8')).cards;
@@ -778,6 +780,7 @@ function dictation(t, { text = 'move the filter', fail = false, reading = { leve
     start: async () => { log.push('start'); },
     stop: () => { log.push('stop'); return new Promise((resolve, reject) => { resolveStop = () => (fail ? reject(new Error('no speech')) : resolve(text)); }); },
     cancel: async () => { log.push('cancel'); },
+    take: lost => { controller.onHandoff = lost; return controller; },
     poll: () => reading,
     finish: () => resolveStop(),
     log,
@@ -1191,3 +1194,309 @@ test('QA control: exact thread-owned dashboard and inline card share one answer 
   release(true);await flush();
   assert.deepEqual(s.calls.map(args=>args[0]),[target.notificationId]);
 });
+
+// ---------------------------------------------------------------- a hidden page records and answers nothing
+function hiddenSetup(t) {
+  const voice = fakeDictation();
+  const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: voice } } });
+  voice.watch(s.document);
+  return { s, voice, tracks: () => voice.microphone.opened.map(track => track.stopped),
+    box: () => [s.$('.nq-fb').hidden, s.$('.nq-feedback-text').value, s.$('.nq-feedback-error').textContent] };
+}
+
+for (const step of ['open', 'resume']) {
+  test(`feedback: a recording does not start in a hidden page (${step})`, async t => {
+    const { s, voice, tracks, box } = hiddenSetup(t);
+    const held = voice.microphone.media[step] = deferred();
+    await recordFeedback(s, 'typed');
+    assert.equal(voice.listeners(), 1);
+    setHidden(s.document, true); await flush();
+    assert.deepEqual(tracks(), [step === 'resume']);
+    held.resolve(); await flush();
+    setHidden(s.document, false); await flush();
+    assert.deepEqual(tracks(), [true]);
+    assert.deepEqual(voice.microphone.recorders, []);
+    assert.deepEqual(box(), [false, 'typed', 'Recording did not start because the page was hidden.']);
+    assert.equal(s.calls.length, 0); assert.equal(voice.listeners(), 0);
+    voice.microphone.media[step] = null;
+    s.$('.nq-mic').click(); await flush();
+    assert.equal(voice.recording, true, 'the next recording starts');
+  });
+}
+
+test('feedback: a page that is visible again before the microphone opens records as before', async t => {
+  const { s, voice } = hiddenSetup(t);
+  const held = voice.microphone.media.open = deferred();
+  await recordFeedback(s);
+  setHidden(s.document, true); setHidden(s.document, false);
+  held.resolve(); await flush();
+  assert.equal(voice.recording, true);
+  setHidden(s.document, false); await flush();
+  assert.equal(voice.recording, true, 'a visible page ends nothing');
+  assert.equal(s.$('.nq-feedback-error').hidden, true);
+});
+
+test('feedback: a stream that ended while audio started stays ended when the page is back at once', async t => {
+  const { s, voice, tracks, box } = hiddenSetup(t);
+  const held = voice.microphone.media.resume = deferred();
+  await recordFeedback(s, 'typed');
+  setHidden(s.document, true); setHidden(s.document, false);
+  held.resolve(); await flush();
+  assert.deepEqual(tracks(), [true]);
+  assert.deepEqual(box(), [false, 'typed', 'Recording did not start because the page was hidden.']);
+});
+
+test('feedback: a recording cancelled while the microphone opens never starts and says nothing', async t => {
+  const { s, voice, tracks, box } = hiddenSetup(t);
+  const held = voice.microphone.media.open = deferred();
+  await recordFeedback(s, 'typed');
+  s.$('.nq-feedback .next-voice-cancel').click(); await flush();
+  held.resolve(); await flush();
+  assert.deepEqual(tracks(), [true]);
+  assert.deepEqual(voice.microphone.recorders, []);
+  assert.deepEqual(box(), [false, 'typed', '']);
+});
+
+test('feedback: hiding the page ends a recording, and its words wait behind the typed text', async t => {
+  const { s, voice, tracks, box } = hiddenSetup(t);
+  await recordFeedback(s, 'Also:');
+  setHidden(s.document, true); await flush();
+  assert.deepEqual(tracks(), [true]); assert.equal(voice.listeners(), 0);
+  voice.say('move the filter'); await flush();
+  assert.equal(s.calls.length, 0, 'a hidden page answers nothing');
+  setHidden(s.document, false); await flush();
+  assert.deepEqual(box(), [false, 'Also:\nmove the filter', '']);
+  assert.equal(s.calls.length, 0);
+  s.$('.nq-feedback-send').click(); await flush();
+  assert.deepEqual(s.calls.map(call => call[2]), [{ custom_text: 'Also:\nmove the filter', submit: true }]);
+});
+
+test('feedback: words that cannot be read after hiding leave the typed text and the usual error', async t => {
+  const { s, voice, box } = hiddenSetup(t);
+  await recordFeedback(s, 'typed');
+  setHidden(s.document, true); await flush();
+  voice.lose(); await flush();
+  assert.deepEqual(box(), [false, 'typed', 'The recording could not be transcribed.']);
+  assert.equal(s.calls.length, 0);
+});
+
+test('feedback: words that come after the question was left or cancelled go nowhere', async t => {
+  for (const leave of ['.nq-back', '.nq-feedback-cancel', '.nq-feedback .next-voice-cancel']) {
+    const { s, voice } = hiddenSetup(t);
+    await recordFeedback(s, 'typed');
+    setHidden(s.document, true); await flush();
+    s.$(leave).click(); await flush();
+    voice.say('too late'); await flush();
+    setHidden(s.document, false);
+    if (leave === '.nq-back') s.open('review');
+    if (leave === '.nq-feedback-cancel') s.$('.nq-footer-main .nq-secondary').click();
+    assert.equal(s.$('.nq-feedback-text').value, leave === '.nq-feedback-cancel' ? '' : 'typed', leave);
+    assert.equal(s.calls.length, 0);
+  }
+});
+
+test('feedback: words that come after the question was answered elsewhere go nowhere', async t => {
+  const { s, voice } = hiddenSetup(t);
+  await recordFeedback(s, 'typed');
+  setHidden(s.document, true); await flush();
+  s.control.update({ notifications: [notice('spend')] }); await flush();
+  voice.say('too late'); await flush();
+  assert.equal(s.calls.length, 0);
+  assert.doesNotMatch(s.document.body.textContent + [...s.$$('textarea')].map(box => box.value).join(), /too late/);
+});
+
+test('feedback: Send pressed before the page is hidden still sends once', async t => {
+  const { s, voice } = hiddenSetup(t);
+  await recordFeedback(s, 'Also:');
+  s.$('.nq-feedback-send').click();
+  setHidden(s.document, true); await flush();
+  assert.equal(voice.transcribing(), 1);
+  voice.say('move the filter'); await flush();
+  assert.deepEqual(s.calls.map(call => call[2]), [{ custom_text: 'Also:\nmove the filter', submit: true }]);
+});
+
+test('feedback: a message box that takes the microphone ends the recording and its watch on the page', async t => {
+  const { s, voice, tracks, box } = hiddenSetup(t);
+  await recordFeedback(s, 'typed');
+  const owner = { stopForHandoff: async () => {} };
+  await claimCapture(owner); await flush();
+  assert.deepEqual(tracks(), [true]); assert.equal(voice.listeners(), 0);
+  setHidden(s.document, true); await flush();
+  assert.equal(voice.transcribing(), 0);
+  assert.deepEqual(box(), [false, 'typed', '']);
+  releaseCaptureOwner(owner);
+});
+
+// ---------------------------------------------------------------- a recording cancelled while it starts, and the next one
+for (const step of ['open', 'resume']) for (const order of [[0, 1], [1, 0]]) {
+  test(`feedback: a start that was cancelled leaves the next recording alone (${step}, ${order})`, async t => {
+    const { s, voice, tracks, box } = hiddenSetup(t);
+    const { media, recorders } = voice.microphone, held = [deferred(), deferred()];
+    media[step] = held[0];
+    await recordFeedback(s, 'typed');
+    s.$('.nq-feedback .next-voice-cancel').click(); await flush();
+    media[step] = held[1];
+    s.$('.nq-mic').click(); await flush();
+    for (const at of order) { held[at].resolve(); await flush(); }
+    assert.deepEqual(tracks(), [true, false]);
+    assert.deepEqual(recorders.map(recorder => recorder.state), ['recording']);
+    assert.equal(voice.recording, true);
+    setHidden(s.document, true); await flush();
+    assert.deepEqual(tracks(), [true, true]);
+    assert.deepEqual(recorders.map(recorder => recorder.state), ['inactive']);
+    voice.say('move the filter'); await flush();
+    assert.deepEqual(box(), [false, 'typed\nmove the filter', '']);
+    assert.equal(s.calls.length, 0); assert.equal(voice.listeners(), 0);
+  });
+
+  test(`feedback: two starts cancelled one after the other record nothing (${step}, ${order})`, async t => {
+    const { s, voice, tracks, box } = hiddenSetup(t);
+    const { media, recorders } = voice.microphone, held = [deferred(), deferred()];
+    media[step] = held[0];
+    await recordFeedback(s, 'typed');
+    s.$('.nq-feedback .next-voice-cancel').click(); await flush();
+    media[step] = held[1];
+    s.$('.nq-mic').click(); await flush();
+    s.$('.nq-feedback .next-voice-cancel').click(); await flush();
+    for (const at of order) { held[at].resolve(); await flush(); }
+    assert.deepEqual(tracks(), [true, true]); assert.deepEqual(recorders, []);
+    assert.deepEqual(box(), [false, 'typed', '']); assert.equal(voice.listeners(), 0);
+    media[step] = null;
+    s.$('.nq-mic').click(); await flush();
+    assert.equal(voice.recording, true, 'the next recording starts');
+  });
+}
+
+for (const step of ['open', 'resume']) {
+  test(`feedback: a start refused by a hidden page leaves the next recording alone (${step})`, async t => {
+    const { s, voice, tracks, box } = hiddenSetup(t);
+    const { media, recorders } = voice.microphone, held = media[step] = deferred();
+    await recordFeedback(s, 'typed');
+    setHidden(s.document, true); await flush();
+    setHidden(s.document, false); await flush();
+    // An open stream is refused at once; one that is not there yet is still waited for.
+    assert.equal(s.$('.nq-fb').hidden, step === 'open');
+    if (step === 'open') { s.$('.nq-feedback .next-voice-cancel').click(); await flush(); }
+    media[step] = null;
+    s.$('.nq-mic').click(); await flush();
+    held.resolve(); await flush();
+    assert.deepEqual(tracks(), [true, false]); assert.equal(recorders.length, 1);
+    assert.equal(voice.recording, true); assert.equal(box()[2], '');
+    s.$('.nq-feedback-send').click(); await flush();
+    voice.say('move the filter'); await flush();
+    assert.deepEqual(s.calls.map(call => call[2]), [{ custom_text: 'typed\nmove the filter', submit: true }]);
+  });
+}
+
+// Two recordings of the page's dictation without a box: the newer one takes the microphone from the older one.
+function twoTakes() {
+  const voice = fakeDictation(), older = voice.take(() => older.cancel()), newer = voice.take(() => newer.cancel());
+  const begin = take => { void take.start().catch(() => {}); };
+  return { voice, older, newer, begin, tracks: () => voice.microphone.opened.map(track => track.open) };
+}
+async function newerRuns({ voice, tracks }) {
+  assert.deepEqual([voice.recording, tracks().at(-1), tracks().filter(Boolean).length], [true, true, 1]);
+  const owner = { stopForHandoff: async () => {} };
+  assert.equal(await claimCapture(owner), true); await flush();
+  assert.deepEqual([voice.recording, tracks().some(Boolean)], [false, false], 'a message box still ends it');
+  releaseCaptureOwner(owner);
+}
+
+test('dictation: a recording that still waits for its turn leaves the microphone to the newer one', async () => {
+  const run = twoTakes(), turns = [];
+  await claimCapture({ stopForHandoff: () => { const turn = deferred(); turns.push(turn); return turn.promise; } });
+  run.begin(run.older); await flush(); run.begin(run.newer); await flush();
+  assert.equal(run.voice.microphone.opened.length, 0, 'both wait for the message box');
+  turns[1].resolve(); await flush();
+  turns[0].resolve(); await flush();
+  assert.equal(run.voice.microphone.opened.length, 1);
+  await newerRuns(run);
+});
+
+test('dictation: a microphone that opens after its recording has ended is closed, and the newer one runs on', async () => {
+  const run = twoTakes(), held = run.voice.microphone.media.open = deferred();
+  run.begin(run.older); await flush();
+  run.voice.microphone.media.open = null;
+  run.begin(run.newer); await flush();
+  held.resolve(); await flush();
+  assert.equal(run.voice.microphone.recorders.length, 1);
+  assert.deepEqual(run.tracks(), [false, true]);
+  await newerRuns(run);
+});
+
+for (const how of ['stop', 'cancel']) {
+  test(`dictation: a newer recording opens the microphone only once the older one has closed it (${how})`, async () => {
+    const run = twoTakes();
+    await run.older.start();
+    const recorder = run.voice.microphone.recorders[0], late = recorder.onstop;
+    recorder.onstop = () => {};
+    void run.older[how]();
+    run.begin(run.newer); await flush();
+    assert.equal(run.voice.microphone.opened.length, 1);
+    late(); await flush();
+    assert.deepEqual(run.tracks(), [false, true]);
+    await newerRuns(run);
+  });
+}
+
+for (const step of ['closing', 'upload']) {
+  test(`dictation: a recording cancelled after its stop goes no further (${step})`, async () => {
+    const { voice, older } = twoTakes(), held = deferred();
+    await older.start();
+    const recorder = voice.microphone.recorders[0], late = recorder.onstop;
+    if (step === 'upload') voice.microphone.media.upload = held;
+    else recorder.onstop = () => { void held.promise.then(late); };
+    let words = null;
+    void older.stop().then(said => { words = said; }); await flush();
+    void older.cancel(); held.resolve(); await flush();
+    assert.deepEqual([voice.uploads(), voice.transcribing(), words], [step === 'upload' ? 1 : 0, 0, '']);
+  });
+}
+
+for (const from of ['card', 'bar']) {
+  test(`feedback: when a thread's card goes, only the answer bar in Design keeps its own recording (${from})`, async t => {
+    const { mountChat } = require('../renderer/next/chat');
+    const voice = fakeDictation(), review = notice('review');
+    const s = setup([review], { design: design(), dictation: voice });
+    t.after(() => s.dispose());
+    voice.watch(s.document);
+    const clock = handClock(t, s.document.defaultView);
+    const host = s.document.getElementById('lane').appendChild(s.document.createElement('div')), chat = mountChat(host);
+    t.after(() => chat.destroy());
+    const target = { id: review.question.question_id, notificationId: review.notification_id, revisionId: review.question.card.design.revision_id };
+    chat.setQuestions(s.control, { threadId: 'thread-a', questions: [target], verify: async () => true });
+    const place = s.document.body.appendChild(s.document.createElement('div'));
+    const bar = s.control.mountDesignAnswer(place, target.id, { origin: 'address' });
+    t.after(() => bar.destroy());
+    if (from === 'card') { s.$('#lane .nq-footer-main .nq-secondary').click(); s.$('#lane .nq-mic').click(); }
+    else { place.querySelector('.design-answer-rest .design-answer-button').click(); place.querySelector('.design-answer-mic').click(); }
+    await flush();
+    assert.equal(voice.recording, true);
+    chat.clearQuestions();
+    clock.pass(70); clock.pass(1850); await flush();
+    assert.equal(voice.recording, from === 'bar');
+    assert.equal(voice.microphone.opened[0].stopped, from === 'card');
+  });
+}
+
+// ---------------------------------------------------------------- a late start beside a new one, as review found it
+for (const stage of ['open', 'resume']) {
+  test(`feedback: cancelled during ${stage}, started again; the first start settles late and the page is hidden`, async t => {
+    const { s, voice, tracks } = hiddenSetup(t);
+    const { media, opened, recorders } = voice.microphone;
+    const held = media[stage] = deferred();
+    await recordFeedback(s, 'typed');
+    assert.equal(opened.length, 1); assert.equal(recorders.length, 0);
+    s.$('.nq-feedback .next-voice-cancel').click(); await flush();
+    media[stage] = null;
+    assert.equal(s.$('.nq-fb').hidden, false);
+    s.$('.nq-mic').click(); await flush();
+    assert.equal(opened.length, 2); assert.equal(recorders.length, 1);
+    assert.equal(recorders[0].state, 'recording');
+    held.resolve(); await flush();
+    setHidden(s.document, true); await flush();
+    assert.deepEqual(tracks(), [true, true]);
+    assert.deepEqual(recorders.map(recorder => recorder.state), ['inactive']);
+    assert.equal(voice.transcribing(), 1);
+  });
+}

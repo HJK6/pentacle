@@ -8,6 +8,7 @@ const { JSDOM } = require('jsdom');
 const entry = require.resolve('../renderer/next/entry');
 const entryRequire = createRequire(entry);
 const laneCore = require('../pentacle-chat-core/src/services/workLanes.ts');
+const { fakeMicrophone, handClock } = require('./helpers/fake_microphone');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function linkedQuestion(streamId, id) {
@@ -1683,6 +1684,46 @@ test('the question mark and the Atlas button open, swap and close one seat; no q
   assert.equal(shown('.lanes-card'), false);
   assert.equal(all('.lanes-card').length, 1, 'one seat, not two');
 });
+
+for (const [how, label] of [['Questions takes the seat', 'Questions'], ['the seat is closed', 'Atlas']]) {
+  test(`speaking into a lane's card ends within two seconds when ${how}`, async t => {
+    const { card } = require('../services/chat-stream-v2/tests/fixtures/typed_cards_v1.json').cards.find(one => one.id === 'review');
+    const microphone = fakeMicrophone();
+    const lane = { lane_id: 'lane-a', title: 'Lane', state: 'active', activity: 'working', members_total: 1,
+      detail_revision: 'a'.repeat(64), version: 1, members: [{ spec_id: 'spec-a', title: 'Spec A', status: 'ready_for_dev' }] };
+    const detail = { goals: [], goals_total: 0, members: lane.members, members_total: 1, members_next: null };
+    const s = openShell(t, 1440, null, false, window => {
+      const { env } = microphone;
+      Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+      Object.defineProperty(window.navigator, 'mediaDevices', { configurable: true, value: env.navigator.mediaDevices });
+      Object.assign(window, { AudioContext: env.AudioContext, MediaRecorder: env.MediaRecorder,
+        matchMedia: query => ({ matches: query.includes('reduced-motion'), addEventListener() {}, removeEventListener() {} }) });
+      window.cc.workLanesShow = async () => ({ type: 'work_lanes.show.ok', lane: { lane_id: 'lane-a', version: 1 }, detail_revision: lane.detail_revision,
+        ...detail, projection: { lane_id: 'lane-a', ...detail } });
+    });
+    await flush();
+    s.frame({ connected: true, state_version: 1, work_lanes: { lanes: [lane] } });
+    await flush();
+    s.frame({ type: 'notification', notification: { notification_id: 'lane-notice', producer: 'agent_question.v1', title: 'Lane review', state: 'open',
+      answer_to_stream_id: 'fixture:a',
+      question: { producer_stream_id: 'fixture:a', question_id: 'lane-question', title: 'Lane review', body: 'Look.', spec_id: 'spec-a', state: 'open', snoozed_until: null,
+        response_mode: 'single_choice', options: [{ label: 'Approve', value: 'yes' }], card } } });
+    await flush();
+    // With a second question waiting the Questions face opens on its list, not on this question's card.
+    s.frame({ type: 'notification', notification: linkedQuestion('fixture:a', 'other-question') });
+    await flush();
+    const button = name => s.$(`button[aria-label^="${name}"]`);
+    if (s.$('.lanes-card').hidden) button('Atlas').click();
+    s.$('.lanes-face [data-lanes-action="open-lane"]').click(); await flush(); await flush();
+    s.$('.lanes-face .nq-footer-main .nq-secondary').click();
+    const clock = handClock(t, s.$('.lanes-face').ownerDocument.defaultView);
+    s.$('.lanes-face .nq-mic').click(); await flush();
+    assert.deepEqual(microphone.opened.map(track => track.open), [true]);
+    button(label).click(); await flush();
+    clock.pass(1900); await flush();
+    assert.deepEqual(microphone.opened.map(track => track.open), [false]);
+  });
+}
 
 test('each face keeps its place while the other shows or the seat is closed', async t => {
   const { s, shown, label, all } = await openSeatShell(t);

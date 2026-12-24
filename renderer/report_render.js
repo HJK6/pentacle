@@ -690,8 +690,9 @@ function renderPanel(doc, context) {
 function renderCardPanel(doc, context, panel) {
   const { prefix, anchorComments, state } = context;
   panel.classList.add('is-docked');
-  // A box shut, or moved to another part, ends what the card's hook was doing in it (a recording).
-  if (state.dressed && state.dressed.key !== state.activeKey) { state.dressed.hook?.close?.(); state.dressed = null; }
+  // Another part, or another comment of the same one, is another box: that ends what the card's hook was doing
+  // in the one before (a recording). Every opened box has its own `activeBlock` object.
+  if (state.dressed && state.dressed.box !== state.activeBlock) { state.dressed.hook?.close?.(true); state.dressed = null; }
   if (!state.activeBlock) return panel;
   const body = doc.createElement('div');
   body.className = `${prefix}-report-panel-body`;
@@ -724,9 +725,10 @@ function renderCardPanel(doc, context, panel) {
   panel.appendChild(body);
   const anchor = state.activeBlock;
   // The hook may return { submit(), close() }: submit is true when it took the press (a recording being
-  // sent); close ends its work when the box shuts or moves to another part.
-  dressed = context.composer?.(compose, { field, submit, send: (text) => context.actions.addComment(anchor, text) }) || null;
-  state.dressed = dressed ? { hook: dressed, key: state.activeKey } : null;
+  // sent); close(replaced) ends its work when the box shuts or gives way to another one. `box` is the same
+  // object in every redraw of this box.
+  dressed = context.composer?.(compose, { box: anchor, field, submit, send: (text) => context.actions.addComment(anchor, text) }) || null;
+  state.dressed = dressed ? { hook: dressed, box: anchor } : null;
   return panel;
 }
 
@@ -822,6 +824,8 @@ function renderReport(doc, payload, options = {}) {
     state.editCommentId = null;
     state.draft = '';
   };
+  // A save that ends late leaves the box alone that was opened meanwhile.
+  const shutBox = (box) => { if (state.activeBlock === box) shutPanel(); };
 
   const actions = options.actions || {};
   function runAction(fn, onSuccess) {
@@ -849,13 +853,14 @@ function renderReport(doc, payload, options = {}) {
     addComment(anchor, body) {
       return runAction(
         () => actions.addComment?.({ ...anchor, body }),
-        () => { state.draft = ''; if (cardMode) shutPanel(); else flashNotice('Comment added.'); },
+        () => { if (cardMode) shutBox(anchor); else { state.draft = ''; flashNotice('Comment added.'); } },
       );
     },
     editComment(commentId, body) {
+      const box = state.activeBlock;
       return runAction(
         () => actions.editComment?.(commentId, body),
-        () => { state.editCommentId = null; state.draft = ''; if (cardMode) shutPanel(); },
+        () => { if (cardMode) shutBox(box); else { state.editCommentId = null; state.draft = ''; } },
       );
     },
     deleteComment(commentId) { return runAction(() => actions.deleteComment?.(commentId)); },

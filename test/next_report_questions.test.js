@@ -12,6 +12,10 @@ const { JSDOM } = require('jsdom');
 const { renderAsset } = require('../renderer/asset_render');
 const { createQuestions } = require('../renderer/next/questions');
 const { isVoiceEligible } = require('../renderer/voice_answers_binding');
+const { mountChat } = require('../renderer/next/chat');
+const { claimCapture, mountComposer, releaseCaptureOwner } = require('../renderer/next/composer');
+const { mountLanesCard } = require('../renderer/next/lanes');
+const { deferred, fakeDictation, handClock, setHidden } = require('./helpers/fake_microphone');
 
 const FIXTURE = path.join(__dirname, '..', 'services', 'chat-stream-v2', 'tests', 'fixtures', 'typed_cards_report_v1.json');
 const CARD = JSON.parse(fs.readFileSync(FIXTURE, 'utf8')).cards[0];
@@ -95,25 +99,28 @@ function seat(document) {
 function dictation({ text = 'the dates are wrong', fail = false } = {}) {
   const log = [];
   let resolveStop;
-  return {
+  const controller = {
     supported: () => true,
     start: async () => { log.push('start'); },
     stop: () => { log.push('stop'); return new Promise((resolve, reject) => { resolveStop = () => (fail ? reject(new Error('no speech')) : resolve(text)); }); },
     cancel: async () => { log.push('cancel'); },
     poll: () => ({ level: 0.5, durationMs: 1500 }),
     finish: () => resolveStop(),
+    take: () => controller,
     log,
   };
+  return controller;
 }
 
-function setup(t, { comments, voice = { supported: () => false }, assetFails, commentsFail, holdComments, item = notice(), inventory, body, projected } = {}) {
+function setup(t, { comments, voice = { supported: () => false }, assetFails, commentsFail, holdComments, item = notice(), more = [], inventory, laneReads, body, projected, prepare } = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="card"></div><div id="lane"></div></body></html>', { url: 'https://example.test/' });
   const { document, window } = dom.window;
   const backend = daemon({ comments, assetFails, commentsFail, holdComments, body, projected });
+  prepare?.(backend);
   const resolves = [];
   const report = seat(document);
   const control = createQuestions({
-    document, notifications: [item], receiptMs: 2 * receiptTimeout, storage: null, dictation: voice, report, inventory,
+    document, notifications: [item, ...more], receiptMs: 2 * receiptTimeout, storage: null, dictation: voice, report, inventory, laneReads,
     cc: { notificationResolve: async (...args) => { resolves.push(args); return { ok: true }; }, ...backend.cc },
   });
   control.mountCard(document.getElementById('card'), { onClose: () => {} });
@@ -670,3 +677,666 @@ for (const [name, body] of [['malformed JSON', '{broken'], ['unknown schema', JS
     assert.deepEqual(s.resolves[0][2], { selections: ['accept'], submit: true });
   });
 }
+
+// ---------------------------------------------------------------- a hidden page records and answers nothing
+const rejectBox = { async open(s) { await flush(); s.$('#card .nq-report-reject').click(); },
+  field: s => s.$('#card .nq-reject-text'), mic: s => s.$('#card .nq-reject .nq-mic'), send: s => s.$('#card .nq-reject-send'),
+  shut: s => s.$('#card .nq-reject-cancel').click(), error: s => s.$('#card .nq-reject .nq-feedback-error'),
+  hidden: s => s.$('#card .nq-reject .nq-fb').hidden, sent: s => s.resolves.map(call => call[2].custom_text) };
+const inReport = (s, selector) => s.report.host.querySelector(selector);
+const commentBox = { async open(s) { await openReport(s); block(s, 'b2').querySelector('.slot-asset-report-comment-pin').click(); },
+  field: s => inReport(s, '.slot-asset-report-comment-input'), mic: s => inReport(s, '.nq-report-mic'),
+  send: s => inReport(s, '.slot-asset-report-comment-submit'),
+  shut: s => inReport(s, '.slot-asset-report').dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+  error: s => inReport(s, '.nq-report-comment-error'), hidden: s => inReport(s, '.slot-asset-report-comment-input').hidden,
+  sent: s => s.backend.log.filter(([name]) => name === 'assetCommentAdd').map(([, args]) => args.body) };
+
+for (const [name, box] of [['the reason box', rejectBox], ['the comment box', commentBox]]) {
+  const begin = async (t, prepare = () => {}) => {
+    const voice = fakeDictation(), s = setup(t, { voice });
+    voice.watch(s.document); prepare(voice);
+    await box.open(s);
+    s.type(box.field(s), 'typed first');
+    box.mic(s).click(); await flush();
+    return { s, voice };
+  };
+
+  test(`${name}: a recording does not start in a hidden page`, async t => {
+    const held = deferred();
+    const { s, voice } = await begin(t, v => { v.microphone.media.resume = held; });
+    setHidden(s.document, true); await flush();
+    assert.equal(voice.microphone.opened[0].stopped, true);
+    held.resolve(); setHidden(s.document, false); await flush();
+    assert.deepEqual(voice.microphone.recorders, []);
+    assert.deepEqual([box.hidden(s), box.field(s).value, box.error(s).textContent],
+      [false, 'typed first', 'Recording did not start because the page was hidden.']);
+    assert.deepEqual(box.sent(s), []); assert.equal(voice.listeners(), 0);
+  });
+
+  test(`${name}: hiding the page keeps the words behind the typed text until they are sent`, async t => {
+    const { s, voice } = await begin(t);
+    setHidden(s.document, true); await flush();
+    assert.equal(voice.microphone.opened[0].stopped, true);
+    voice.say('said aloud'); await flush();
+    setHidden(s.document, false); await flush();
+    assert.deepEqual([box.hidden(s), box.field(s).value, box.error(s).textContent],
+      [false, 'typed first\nsaid aloud', '']);
+    assert.deepEqual(box.sent(s), []); assert.equal(voice.listeners(), 0);
+    assert.equal(box.send(s).disabled, false);
+    box.send(s).click(); await until(() => box.sent(s).length);
+    assert.deepEqual(box.sent(s), ['typed first\nsaid aloud']);
+  });
+
+  test(`${name}: closed before the words are there, they are dropped`, async t => {
+    const { s, voice } = await begin(t);
+    setHidden(s.document, true); await flush();
+    box.shut(s); await flush();
+    voice.say('said aloud'); await flush();
+    setHidden(s.document, false);
+    await box.open(s);
+    assert.doesNotMatch(box.field(s).value, /said aloud/);
+    assert.deepEqual(box.sent(s), []);
+  });
+
+  test(`${name}: Send pressed before the page is hidden still sends once`, async t => {
+    const { s, voice } = await begin(t);
+    box.send(s).click(); setHidden(s.document, true); await flush();
+    voice.say('said aloud'); await until(() => box.sent(s).length); await flush();
+    assert.deepEqual(box.sent(s), ['typed first\nsaid aloud']);
+  });
+}
+
+// ---------------------------------------------------------------- two boxes side by side
+// The reason box records; the comment box is open beside it.
+async function pair(t, during) {
+  const voice = fakeDictation(), s = setup(t, { voice });
+  voice.watch(s.document);
+  await rejectBox.open(s);
+  s.type(rejectBox.field(s), 'why');
+  rejectBox.mic(s).click(); await flush();
+  assert.equal(voice.recording, true);
+  if (during === 'transcription') { setHidden(s.document, true); await flush(); setHidden(s.document, false); await flush(); assert.equal(voice.transcribing(), 1); }
+  await commentBox.open(s);
+  s.type(commentBox.field(s), 'note');
+  assert.equal(commentBox.mic(s).disabled || commentBox.mic(s).hidden, false);
+  return { s, voice };
+}
+
+test('two boxes: the second microphone ends the first recording, which keeps its typed text', async t => {
+  const { s, voice } = await pair(t, 'recording');
+  commentBox.mic(s).click(); await flush();
+  assert.deepEqual([rejectBox.hidden(s), rejectBox.field(s).value, rejectBox.error(s).textContent], [false, 'why', '']);
+  assert.equal(commentBox.hidden(s), true);
+  assert.deepEqual(voice.microphone.opened.map(track => track.open), [false, true]);
+  assert.equal(voice.listeners(), 1);
+  setHidden(s.document, true); await flush(); setHidden(s.document, false);
+  assert.equal(voice.transcribing(), 1, 'the first recording was thrown away');
+  voice.say('reason'); await flush();
+  assert.deepEqual([rejectBox.field(s).value, commentBox.field(s).value], ['why', 'note\nreason']);
+  assert.deepEqual([rejectBox.sent(s), commentBox.sent(s)], [[], []]);
+});
+
+test('two boxes: words on their way reach their own box while another one records', async t => {
+  const { s, voice } = await pair(t, 'transcription');
+  commentBox.mic(s).click(); await flush();
+  assert.equal(commentBox.hidden(s), true); assert.equal(voice.recording, true);
+  setHidden(s.document, true); await flush(); setHidden(s.document, false);
+  assert.equal(voice.transcribing(), 2);
+  voice.say('reason'); await flush();
+  assert.deepEqual([rejectBox.hidden(s), rejectBox.field(s).value, commentBox.field(s).value], [false, 'why\nreason', 'note']);
+  voice.say('said'); await flush();
+  assert.deepEqual([rejectBox.field(s).value, commentBox.field(s).value], ['why\nreason', 'note\nsaid']);
+  assert.deepEqual([rejectBox.sent(s), commentBox.sent(s)], [[], []]);
+});
+
+test('two boxes: closing one box leaves the recording of the other alone', async t => {
+  const { s, voice } = await pair(t, 'recording');
+  commentBox.mic(s).click(); await flush();
+  rejectBox.shut(s); await flush();
+  assert.equal(voice.recording, true);
+  commentBox.send(s).click(); await flush();
+  voice.say('said'); await until(() => commentBox.sent(s).length);
+  assert.deepEqual(commentBox.sent(s), ['note\nsaid']);
+});
+
+test('two boxes: a message box that records during the transcription leaves the words to the first box', async t => {
+  const { s, voice } = await pair(t, 'transcription');
+  let stopped = 0;
+  const owner = { stopForHandoff: async () => { stopped += 1; } };
+  await claimCapture(owner); await flush();
+  voice.say('reason'); await flush();
+  assert.equal(rejectBox.field(s).value, 'why\nreason');
+  assert.equal(stopped, 0, 'the message box goes on recording');
+  releaseCaptureOwner(owner);
+});
+
+test('two boxes: a message box that takes the microphone frees the other box', async t => {
+  const { s, voice } = await pair(t, 'recording');
+  const owner = { stopForHandoff: async () => {} };
+  await claimCapture(owner); await flush();
+  assert.deepEqual([rejectBox.hidden(s), rejectBox.field(s).value, voice.recording], [false, 'why', false]);
+  releaseCaptureOwner(owner);
+  commentBox.mic(s).click(); await flush();
+  assert.equal(voice.recording, true); assert.equal(commentBox.hidden(s), true);
+});
+
+test('two boxes: the one that still waits for the message box comes back when the other one is tapped', async t => {
+  const voice = fakeDictation(), s = setup(t, { voice }), closed = deferred();
+  voice.watch(s.document);
+  await claimCapture({ stopForHandoff: () => closed.promise });
+  await rejectBox.open(s);
+  s.type(rejectBox.field(s), 'why');
+  rejectBox.mic(s).click(); await flush();
+  await commentBox.open(s);
+  commentBox.mic(s).click(); await flush();
+  assert.deepEqual([rejectBox.hidden(s), commentBox.hidden(s), voice.microphone.opened.length], [true, true, 0]);
+  closed.resolve(); await flush();
+  assert.deepEqual([rejectBox.hidden(s), rejectBox.field(s).value, rejectBox.error(s).textContent], [false, 'why', '']);
+  assert.deepEqual([commentBox.hidden(s), voice.recording, voice.microphone.opened.length], [true, true, 1]);
+  assert.equal(voice.listeners(), 1);
+});
+
+// A message box that waits for the microphone, and a question box that is tapped again meanwhile.
+test('a message box still waiting for the microphone gives way to a box tapped after it', async t => {
+  const voice = fakeDictation(), s = setup(t, { voice });
+  voice.watch(s.document);
+  const host = s.document.createElement('div'); s.document.body.appendChild(host);
+  const env = { ...voice.microphone.env, setInterval, clearInterval };
+  const chat = mountComposer({ host, streamId: 'fixture:v2-lead', env, cc: {}, chatStore: { sendTurn() {}, getState: () => ({ sessions: [{ stream_id: 'fixture:v2-lead', session_kind: 'agent' }] }) } });
+  const close = deferred();
+  try {
+    await rejectBox.open(s);
+    rejectBox.mic(s).click(); await flush();
+    assert.equal(voice.recording, true);
+    const { resumes, recorders, opened } = voice.microphone;
+    let closing = false;
+    resumes[0].close = async () => { closing = true; await close.promise; };
+    host.querySelector('[data-next-mic]').click(); await flush();
+    assert.ok(closing); assert.equal(chat.snapshot().voicePhase, 'idle');
+    const mic = rejectBox.mic(s);
+    assert.ok(!mic.disabled && !mic.closest('[hidden]'));
+    mic.click(); await flush();
+    close.resolve(); await flush();
+    assert.ok(recorders.filter(recorder => recorder.state === 'recording').length <= 1);
+    assert.deepEqual(opened.map(track => track.open), [false, true]);
+    assert.deepEqual([chat.snapshot().voicePhase, rejectBox.hidden(s)], ['idle', true], 'the box tapped last records');
+  } finally { close.resolve(); await flush(); await chat.dispose(); }
+});
+
+// ---------------------------------------------------------------- a comment is spoken for one comment box
+for (const step of ['hide', 'send']) test(`editing an older comment of the same part while a spoken one is on its way (${step})`, async t => {
+  const voice = fakeDictation(), s = setup(t, { voice, comments: [comment('previous', 'b2', 'Already posted')] });
+  voice.watch(s.document);
+  await commentBox.open(s); await flush();
+  s.type(commentBox.field(s), 'New comment');
+  commentBox.mic(s).click(); await flush();
+  assert.ok(voice.recording);
+  if (step === 'hide') { setHidden(s.document, true); await flush(); setHidden(s.document, false); }
+  else { commentBox.send(s).click(); await flush(); }
+  assert.equal(voice.transcribing(), 1);
+  const edit = inReport(s, '.slot-asset-report-comment-card [aria-label="Edit"]');
+  assert.ok(edit && !edit.disabled && !edit.closest('[hidden]'));
+  edit.click(); await flush();
+  assert.equal(commentBox.field(s).value, 'Already posted');
+  voice.say('words for new comment'); await flush();
+  assert.equal(commentBox.field(s)?.value, 'Already posted', 'the edit box stays as it is');
+  assert.deepEqual(commentBox.sent(s), step === 'send' ? ['New comment\nwords for new comment'] : []);
+});
+
+test('a recording ends when an older comment of the same part is opened for editing', async t => {
+  const voice = fakeDictation(), s = setup(t, { voice, comments: [comment('previous', 'b2', 'Already posted')] });
+  voice.watch(s.document);
+  await commentBox.open(s); await flush();
+  commentBox.mic(s).click(); await flush();
+  inReport(s, '.slot-asset-report-comment-card [aria-label="Edit"]').click(); await flush();
+  assert.deepEqual([voice.recording, commentBox.hidden(s), commentBox.field(s).value], [false, false, 'Already posted']);
+  commentBox.mic(s).click(); await flush();
+  setHidden(s.document, true); await flush(); voice.say('and more'); await flush(); setHidden(s.document, false);
+  assert.equal(commentBox.field(s).value, 'Already posted\nand more');
+});
+
+// The save of a typed comment is held; `gate` ends it.
+function heldSave(s, gate) {
+  const put = s.backend.cc.assetCommentAdd;
+  s.backend.cc.assetCommentAdd = async args => { gate.started = true; await gate.promise; return put(args); };
+}
+for (const result of ['success', 'failure']) test(`the late save of a closed report leaves the new recording and its words alone (${result})`, async t => {
+  const gate = deferred(), voice = fakeDictation(), s = setup(t, { voice, prepare: backend => heldSave({ backend }, gate) });
+  voice.watch(s.document);
+  await commentBox.open(s); await flush();
+  s.type(commentBox.field(s), 'previous typed comment');
+  commentBox.send(s).click(); await flush();
+  assert.equal(gate.started, true);
+  s.report.close(); s.control.reportClosed();
+  await openReport(s); await flush();
+  block(s, 'b1').querySelector('.slot-asset-report-comment-pin').click();
+  s.type(commentBox.field(s), 'new draft');
+  commentBox.mic(s).click(); await flush();
+  assert.equal(voice.recording, true); assert.equal(commentBox.hidden(s), true);
+  if (result === 'success') gate.resolve(); else gate.reject(new Error('save failed'));
+  await flush();
+  assert.equal(voice.recording, true); assert.equal(commentBox.hidden(s), true);
+  setHidden(s.document, true); await flush();
+  if (voice.transcribing()) voice.say('new words');
+  await flush();
+  assert.equal(commentBox.field(s)?.value, 'new draft\nnew words');
+});
+
+for (const which of ['new', 'edited']) test(`the late save of a typed comment closes only its own box (${which})`, async t => {
+  const gate = deferred(), voice = fakeDictation();
+  const s = setup(t, { voice, comments: [comment('first', 'b2', 'First'), comment('second', 'b2', 'Second')], prepare: backend => {
+    heldSave({ backend }, gate);
+    const edit = backend.cc.assetCommentEdit;
+    backend.cc.assetCommentEdit = async args => { await gate.promise; return edit(args); };
+  } });
+  const edit = at => s.report.host.querySelectorAll('.slot-asset-report-comment-card [aria-label="Edit"]')[at].click();
+  await commentBox.open(s); await flush();
+  if (which === 'edited') edit(0); else s.type(commentBox.field(s), 'typed');
+  commentBox.send(s).click(); await flush();
+  edit(1); await flush();
+  gate.resolve(); await flush();
+  assert.equal(commentBox.field(s)?.value, 'Second');
+});
+
+// ---------------------------------------------------------------- a version 1 report that goes away with its comment box
+const paneGoes = {
+  'its pane is closed': s => { s.report.close(); s.control.reportClosed(); },
+  'it is opened anew': s => s.$('#card .nq-report-tile').click(),
+  'it is published again': s => s.control.assetFrame({ type: 'asset.update', session_key: { stream_id: STREAM }, asset_id: ASSET, revision: 2 }),
+};
+for (const [how, go] of Object.entries(paneGoes)) for (const phase of ['starting', 'recording']) {
+  test(`an old report's comment is dropped when ${how} (${phase})`, async t => {
+    const voice = fakeDictation(), s = setup(t, { voice }), held = deferred(), clock = handClock(t, s.window);
+    voice.watch(s.document);
+    await commentBox.open(s);
+    if (phase === 'starting') voice.microphone.media.open = held;
+    commentBox.mic(s).click(); await flush();
+    go(s); await flush();
+    clock.pass(1900); held.resolve(); await flush();
+    assert.deepEqual([voice.recording, voice.microphone.opened[0].open, voice.listeners(), clock.timers.size], [false, false, 0, 0]);
+    voice.microphone.media.open = null;
+    await rejectBox.open(s);
+    rejectBox.mic(s).click(); await flush();
+    rejectBox.send(s).click(); await flush();
+    voice.say('reason'); await flush();
+    assert.deepEqual([rejectBox.sent(s), commentBox.sent(s)], [['reason'], []]);
+  });
+}
+
+test('an open old report stays through a new list of sessions', async t => {
+  const s = setup(t);
+  await openReport(s);
+  const shown = block(s, 'b1');
+  s.control.update({ sessions: [] }); await flush();
+  assert.equal(block(s, 'b1'), shown);
+});
+
+test('a comment microphone tapped twice while the microphone opens, then the page hidden and the report closed', async t => {
+  const voice = fakeDictation(), s = setup(t, { voice });
+  voice.watch(s.document);
+  await commentBox.open(s);
+  s.type(commentBox.field(s), 'note');
+  const mic = commentBox.mic(s), held = voice.microphone.media.open = deferred();
+  s.control.update({ sessions: [] }); await flush();
+  assert.equal(commentBox.mic(s), mic);
+  mic.click(); await flush();
+  assert.equal(voice.microphone.opened.length, 1);
+  mic.click(); await flush(); held.resolve(); await flush();
+  setHidden(s.document, true); await flush();
+  if (voice.transcribing()) voice.say('words');
+  await flush();
+  setHidden(s.document, false);
+  assert.equal(commentBox.field(s).value, 'note\nwords');
+  s.report.close(); s.control.reportClosed(); await flush();
+  await rejectBox.open(s); rejectBox.mic(s).click(); await flush();
+  assert.equal(voice.microphone.opened[0].stopped, true);
+  assert.equal(voice.microphone.opened.length, 2);
+});
+
+test('a comment sent twice, or before its microphone is open, is sent once', async t => {
+  const voice = fakeDictation(), s = setup(t, { voice }), held = voice.microphone.media.open = deferred();
+  voice.watch(s.document);
+  await commentBox.open(s);
+  commentBox.mic(s).click(); await flush();
+  commentBox.send(s).click(); await flush();
+  held.resolve(); await flush();
+  assert.equal(voice.recording, true, 'Send before the microphone is open changes nothing');
+  commentBox.send(s).click(); commentBox.send(s).click(); await flush();
+  assert.equal(voice.transcribing(), 1);
+  voice.say('said'); await until(() => commentBox.sent(s).length); await flush();
+  assert.deepEqual(commentBox.sent(s), ['said']);
+});
+
+// ---------------------------------------------------------------- cards in a lane, on a spec's page and in a thread's chat
+const laneCard = Object.fromEntries(Object.entries({ mic: '.nq-reject .nq-mic', field: '.nq-reject-text', panel: '.nq-reject .nq-voice-panel', send: '.nq-reject-send', open: '.nq-report-reject' })
+  .map(([name, selector]) => [name, s => s.$(`#lane ${selector}`)]));
+const placed = (id, noticeId) => ({ ...notice({ question: { question_id: id, spec_id: 'spec-a' } }), notification_id: noticeId });
+
+// One lane whose member is known only from its detail read, on the real lanes page, or the chat of one thread.
+async function placedCard(t, place, prepare) {
+  const voice = fakeDictation(), listeners = new Set();
+  let revision = 'rev-a', read = { status: 'held' };
+  const lane = () => ({ lane_id: 'lane-a', title: 'Lane', detail_revision: revision, goals: [], goals_total: 0, members: [], members_total: 1, progress: { members: [], members_total: 1 } });
+  const inventory = () => ({ lanes: [lane()], truncated: false, counts: { open: 1 } });
+  const members = [{ spec_id: 'spec-a', title: 'Spec A', status: 'ready_for_dev' }];
+  const reads = {
+    getRead: (id, kind) => (kind !== 'members' ? { status: 'idle', reply: null } : read.status !== 'held' ? { ...read, reply: null }
+      : { status: 'held', detailRevision: revision, reply: { lane: { lane_id: 'lane-a' }, projection: { lane_id: 'lane-a', goals: [], members, members_total: 1 }, members, members_total: 1, detail_revision: revision } }),
+    requestMembers() {}, requestGoals() {},
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+  };
+  const s = setup(t, { voice, prepare, item: placed('q-report', 'notice-report'), more: [placed('q-next', 'notice-next')], inventory: inventory(), laneReads: reads });
+  voice.watch(s.document);
+  s.control.showQuestion('q-next');
+  const host = s.document.getElementById('lane');
+  const settle = async () => { await flush(); await new Promise(resolve => setTimeout(resolve, 5)); await flush(); };
+  const page = { s, voice, settle };
+  if (place === 'thread chat') {
+    const inner = host.appendChild(s.document.createElement('div')), chat = mountChat(inner);
+    t.after(() => chat.destroy());
+    const target = (id, notificationId) => ({ id, notificationId, revisionId: null });
+    const show = questions => chat.setQuestions(s.control, { threadId: 'thread-a', questions, verify: async () => true });
+    const both = () => [target('q-report', 'notice-report'), target('q-next', 'notice-next')];
+    show(both());
+    Object.assign(page, { leave: () => chat.clearQuestions(), next: () => chat.openQuestion('q-next'), back: () => show(both()),
+      redraw() { show(both()); s.control.update({}); }, lose: () => show(both().slice(1)),
+      // The thread has its own list; what a lane reads does not matter to it.
+      reread() { s.control.update({ inventory: { ...inventory(), lanes: [{ ...lane(), detail_revision: 'rev-b' }] } }); }, arrive() {}, fail() {} });
+  } else {
+    const lanes = mountLanesCard(host, { getState: () => ({ inventory: inventory() }), reads, questions: s.control });
+    // As on the page: the lanes are drawn again after the questions.
+    const stop = s.control.subscribe(() => queueMicrotask(() => lanes.render()));
+    t.after(() => { stop(); lanes.destroy(); });
+    const open = () => (place === 'lane' ? lanes.openLane('lane-a') : lanes.openSpec({ laneId: 'lane-a', specId: 'spec-a', specTitle: 'Spec A' }));
+    const context = place === 'lane' ? { level: 'lane', laneId: 'lane-a' } : { level: 'spec', specId: 'spec-a' };
+    const tell = () => { for (const listener of [...listeners]) listener(); };
+    open();
+    Object.assign(page, { leave: () => lanes.openTarget({ laneId: 'lane-other' }), next: () => s.control.selectContextQuestion(context, 'q-next'), back: open, destroy: () => lanes.destroy(),
+      redraw() { s.control.update({ inventory: inventory() }); lanes.render(); },
+      // A new state of the lane: its details, and with them the question's place, are read again.
+      reread() { revision = 'rev-b'; read = { status: 'loading' }; s.control.update({ inventory: inventory() }); tell(); },
+      arrive() { read = { status: 'held' }; tell(); },
+      fail() { read = { status: 'failed' }; tell(); } });
+  }
+  page.first = () => s.control.selectContextQuestion(place === 'thread chat' ? { level: 'thread', threadId: 'thread-a' } : place === 'lane' ? { level: 'lane', laneId: 'lane-a' } : { level: 'spec', specId: 'spec-a' }, 'q-report');
+  await settle(); page.first(); await settle();
+  assert.equal(s.$('#lane .next-question-card').dataset.questionId, 'q-report');
+  laneCard.open(s).click();
+  s.type(laneCard.field(s), 'why');
+  return page;
+}
+async function speak({ s, voice, settle }, phase) {
+  const held = deferred();
+  if (phase === 'starting') voice.microphone.media.open = held;
+  laneCard.mic(s).click(); await flush();
+  if (phase === 'transcription') { setHidden(s.document, true); await settle(); setHidden(s.document, false); await settle(); assert.equal(voice.transcribing(), 1); }
+  voice.microphone.media.open = null;
+  return held;
+}
+const PLACES = ['lane', 'spec page', 'thread chat'], PHASES = ['starting', 'recording', 'transcription'];
+
+for (const place of PLACES) for (const phase of PHASES) {
+  for (const way of ['leave', 'next']) {
+    test(`${place}: a recording ends when its card goes (${way}, ${phase})`, async t => {
+      const page = await placedCard(t, place), { s, voice, settle } = page, clock = handClock(t, s.window);
+      const held = await speak(page, phase);
+      page[way](); await settle();
+      clock.pass(1900); await settle();
+      held.resolve(); if (phase === 'transcription') voice.say('too late');
+      await settle();
+      assert.equal(voice.recording, false);
+      assert.deepEqual(voice.microphone.opened.map(track => track.stopped), [true]);
+      assert.equal(voice.listeners(), 0);
+
+      // Another question's box records at once, and the typed text is still there, with the words of a hidden page.
+      s.$('#card .nq-report-reject').click(); s.$('#card .nq-reject .nq-mic').click(); await settle();
+      assert.equal(s.$('#card .nq-reject .nq-feedback-error').textContent, ''); assert.equal(voice.recording, true);
+      s.$('#card .nq-reject-cancel').click(); await settle();
+      s.control.showQuestion('q-report'); await settle();
+      assert.equal(s.$('#card .nq-reject-text').value, phase === 'transcription' ? 'why\ntoo late' : 'why');
+      assert.equal(s.resolves.length, 0);
+    });
+  }
+
+  for (const how of place === 'thread chat' ? ['redraw'] : ['redraw', 'reread']) {
+    test(`${place}: a ${how} in the background keeps the recording and its words (${phase})`, async t => {
+      const page = await placedCard(t, place), { s, voice, settle } = page;
+      const held = await speak(page, phase);
+      page[how](); await settle();
+      if (how === 'reread') { assert.equal(laneCard.panel(s), null, 'the card waits for its place'); page.arrive(); await settle(); }
+      assert.equal(laneCard.panel(s).hidden, false);
+      held.resolve(); await settle();
+      if (phase !== 'transcription') { assert.equal(voice.recording, true); setHidden(s.document, true); await settle(); setHidden(s.document, false); }
+      voice.say('reason'); await settle();
+      assert.equal(laneCard.field(s).value, 'why\nreason');
+      assert.equal(voice.microphone.opened.length, 1); assert.equal(voice.listeners(), 0);
+    });
+  }
+}
+
+for (const place of PLACES) test(`${place}: a recording ends within two seconds when its page is left while a lane is being read`, async t => {
+  const page = await placedCard(t, place), { s, voice, settle } = page, clock = handClock(t, s.window);
+  await speak(page, 'recording');
+  assert.equal(voice.recording, true);
+  page.reread(); await settle();
+  assert.equal(voice.recording, true);
+  page.leave(); await settle();
+  assert.equal(laneCard.panel(s), null);
+  clock.pass(1900); await settle();
+  assert.deepEqual([voice.recording, voice.microphone.opened[0].open, voice.listeners()], [false, false, 0]);
+  page.arrive(); page.back(); await settle();
+  assert.equal(laneCard.field(s).value, 'why'); assert.equal(voice.microphone.opened.length, 1);
+});
+
+// ---------------------------------------------------------------- a microphone is never open for long with no box showing it
+const boxGoes = {
+  'its lane is slow to read': { go: page => page.reread(), back: page => page.arrive() },
+  'its lane cannot be read': { go(page) { page.reread(); page.fail(); }, back: page => page.arrive() },
+  'the seat is hidden': { go: ({ s }) => { s.$('#lane').hidden = true; }, back: ({ s }) => { s.$('#lane').hidden = false; } },
+  'its page is taken out': { go(page) { page.parent = page.s.$('#lane'); page.parent.remove(); }, back: page => page.s.document.body.append(page.parent) },
+  'only its style hides it': { go: ({ s }) => { s.window.Element.prototype.checkVisibility = () => false; }, back: ({ s }) => { delete s.window.Element.prototype.checkVisibility; } },
+};
+for (const [how, { go, back }] of Object.entries(boxGoes)) {
+  for (const phase of ['starting', 'recording']) test(`a recording nobody sees ends within two seconds: ${how} (${phase})`, async t => {
+    const page = await placedCard(t, 'lane'), { s, voice, settle } = page, clock = handClock(t, s.window);
+    const held = await speak(page, phase);
+    for (let at = 0; at < 60; at += 1) clock.pass(70);
+    await settle();
+    assert.equal(clock.timers.size, 1, 'a box that is shown records on');
+    go(page); await settle();
+    // The page looks every 70 ms; the last look before two seconds is over has ended it.
+    for (let at = 0; at < 28; at += 1) clock.pass(70);
+    held.resolve(); await settle();
+    assert.deepEqual([voice.recording, voice.microphone.opened[0].open, voice.listeners(), clock.timers.size], [false, false, 0, 0]);
+    back(page); s.control.update({}); await settle();
+    assert.deepEqual([laneCard.field(s).value, laneCard.panel(s).hidden, s.resolves.length], ['why', true, 0]);
+  });
+
+  test(`a box that is gone for a moment records on: ${how}`, async t => {
+    const page = await placedCard(t, 'lane'), { s, voice, settle } = page, clock = handClock(t, s.window);
+    await speak(page, 'recording');
+    for (let round = 0; round < 3; round += 1) {
+      go(page); await settle();
+      for (let at = 0; at < 20; at += 1) clock.pass(70);
+      back(page); s.control.update({}); await settle();
+      clock.pass(70); await settle();
+    }
+    assert.equal(voice.recording, true);
+    assert.equal(laneCard.panel(s).hidden, false);
+    setHidden(s.document, true); await settle(); voice.say('reason'); await settle();
+    assert.equal(laneCard.field(s).value, 'why\nreason');
+  });
+}
+
+test('a question open in two places: both show its one recording, which runs on while one of them does', async t => {
+  const page = await placedCard(t, 'lane'), { s, voice, settle } = page, clock = handClock(t, s.window);
+  s.control.showQuestion('q-report'); await settle();
+  await speak(page, 'recording');
+  const card = selector => s.$(`#card .nq-reject ${selector}`);
+  assert.deepEqual([card('.nq-voice-panel').hidden, laneCard.panel(s).hidden], [false, false]);
+  page.leave(); await settle();
+  clock.pass(70); clock.pass(1900); await settle();
+  assert.equal(voice.recording, true);
+  assert.equal(voice.microphone.opened.length, 1);
+  setHidden(s.document, true); await settle(); voice.say('reason'); await settle(); setHidden(s.document, false);
+  assert.equal(card('.nq-reject-text').value, 'why\nreason');
+  card('.nq-mic').click(); await settle();
+  card('.nq-reject-cancel').click(); await settle();
+  assert.equal(voice.recording, false);
+});
+
+test("two questions: leaving one question leaves the other question's recording alone", async t => {
+  const page = await placedCard(t, 'lane'), { s, voice, settle } = page;
+  await speak(page, 'recording');
+  s.$('#card .nq-back').click(); await settle();
+  assert.equal(voice.recording, true);
+  s.control.showQuestion('q-next'); s.$('#card .nq-report-reject').click(); s.$('#card .nq-reject .nq-mic').click(); await settle();
+  assert.deepEqual([laneCard.panel(s).hidden, laneCard.field(s).value], [true, 'why']);
+  assert.deepEqual(voice.microphone.opened.map(track => track.open), [false, true]);
+});
+
+for (const place of ['lane', 'spec page']) test(`${place}: opening the page that is already open leaves nothing`, async t => {
+  const page = await placedCard(t, place), { s, voice, settle } = page, clock = handClock(t, s.window);
+  await speak(page, 'recording');
+  page.back(); await settle(); clock.pass(70); clock.pass(1900); await settle();
+  assert.equal(voice.recording, true);
+});
+
+const questionGoes = {
+  'its question is answered elsewhere': page => page.s.control.update({ notifications: [placed('q-next', 'notice-next')] }),
+  "the thread's own list loses its question": page => page.lose?.(),
+  'the lanes page itself is taken away': page => page.destroy?.(),
+};
+for (const place of PLACES) for (const [how, go] of Object.entries(questionGoes)) {
+  if ((place === 'thread chat') === (how === 'the lanes page itself is taken away') || (how.startsWith('the thread') && place !== 'thread chat')) continue;
+  test(`${place}: a recording ends within two seconds when ${how}`, async t => {
+    const page = await placedCard(t, place), { s, voice, settle } = page, clock = handClock(t, s.window);
+    await speak(page, 'recording');
+    go(page); await settle(); clock.pass(1900); await settle();
+    assert.deepEqual([voice.recording, voice.microphone.opened[0].open, voice.listeners()], [false, false, 0]);
+  });
+}
+
+test("a comment being recorded goes on when the card behind the report is redrawn or left", async t => {
+  const page = await placedCard(t, 'lane'), { s, voice, settle } = page, clock = handClock(t, s.window);
+  s.$('#lane .nq-report-tile').click(); await flush();
+  block(s, 'b2').querySelector('.slot-asset-report-comment-pin').click();
+  s.type(commentBox.field(s), 'note');
+  commentBox.mic(s).click(); await settle();
+  page.redraw(); await settle();
+  assert.equal(voice.recording, true);
+  page.leave(); await settle(); clock.pass(70); clock.pass(1900); await settle();
+  assert.equal(voice.recording, true); assert.equal(commentBox.hidden(s), true);
+  commentBox.send(s).click(); await settle();
+  voice.say('said'); await flush(40);
+  assert.deepEqual(commentBox.sent(s), ['note\nsaid']);
+});
+
+// ---------------------------------------------------------------- any order of taps, saves, redraws and ways out
+// Three boxes (a card in a place, the Questions card, the report's comment) and a message box in one long walk per
+// seed. After every step at most one track is open and a visible box shows it, or none for less than two seconds.
+// Every recording is given words that name the box it was started in; they may turn up nowhere else.
+const walked = new Set();
+for (const place of PLACES) for (const seed of [1, 2, 3]) test(`${place}: any order leaves one recording, and its words to its box (seed ${seed})`, async t => {
+  let state = seed * 7919;
+  const pick = list => { state = (state * 48271) % 2147483647; return list[Math.floor(state / 2147483647 * list.length)]; };
+  let pending = [], saves = [];
+  const page = await placedCard(t, place, ({ cc, state: held }) => {
+    // Resolved ones: a card with open comments offers no reason box.
+    held.comments.push(comment('previous', 'b2', 'Already posted', true));
+    for (const name of ['assetCommentAdd', 'assetCommentEdit']) {
+      const call = cc[name];
+      cc[name] = async args => { const save = deferred(); saves.push(save); await save.promise; const reply = await call(args); held.comments.at(-1).resolved = true; return reply; };
+    }
+  });
+  const { s, voice } = page, { media, opened, recorders } = voice.microphone, clock = handClock(t, s.window);
+  let shownAt = Date.now();
+  const seen = node => node?.isConnected && !node.closest('[hidden]');
+  const panels = () => [...s.document.querySelectorAll('.nq-voice-panel')].filter(seen);
+  const boxes = {
+    place: { root: () => s.$('#lane .nq-reject'), open: () => s.$('#lane .nq-report-reject')?.click() },
+    card: { root: () => s.$('#card .nq-reject'), open: () => s.$('#card .nq-report-reject')?.click() },
+    comment: { root: () => s.report.host.querySelector('.slot-asset-report-panel'),
+      async open() { s.$('#lane .nq-report-tile')?.click(); await flush(); block(s, 'b2')?.querySelector('.slot-asset-report-comment-pin').click(); } },
+  };
+  const micOf = box => box.root()?.querySelector('.nq-mic, .nq-report-mic');
+  const nameOf = root => (root.closest('#lane, #card') ? root.closest('[data-question-id]').dataset.questionId
+    : root.querySelector('textarea').placeholder === 'Edit comment…' ? 'edit' : 'comment');
+  // Who speaks into each recorder, and whose words are waited for, in the order they were asked.
+  const speakers = [], waiting = []; let speaker = '';
+  async function tap(name, held = pick([null, deferred(), deferred()])) {
+    const box = boxes[name];
+    if (!micOf(box) || !seen(box.root())) await box.open();
+    const mic = micOf(box);
+    if (!mic || !seen(box.root())) return false;
+    const before = opened.length, busy = panels().some(panel => box.root().contains(panel)) || s.document.hidden;
+    if (!busy) speaker = nameOf(box.root());
+    media.open = held;
+    mic.click(); await flush();
+    if (held && opened.length > before) pending.push(held);
+    assert.equal(opened.length, before + (busy ? 0 : 1), `${name} records unless it does already`);
+    return true;
+  }
+  const answer = (list, how) => () => { const held = pick(list()); if (!held) return false; list().splice(list().indexOf(held), 1); how(held); };
+  const send = () => { const box = boxes.comment.root(); if (!box || !seen(box)) return false; box.querySelector('.slot-asset-report-comment-submit')?.click(); };
+  const steps = {
+    'tap place': () => tap('place'), 'tap card': () => tap('card'), 'tap comment': () => tap('comment'),
+    grant: answer(() => pending, held => held.resolve()), refuse: answer(() => pending, held => held.reject(new Error('Permission denied'))),
+    words: () => (voice.transcribing() ? voice.say(`<${waiting.shift()}>`) : false), 'no words': () => (voice.transcribing() ? (waiting.shift(), voice.lose()) : false),
+    redraw: () => page.redraw(), 'pane closed': () => { s.report.close(); s.control.reportClosed(); },
+    left: () => page.leave(), back: () => { page.back(); }, next: () => { page.next(); }, first: () => { page.first(); },
+    reread: () => page.reread(), arrive: () => page.arrive(), fail: () => page.fail(),
+    hide: () => setHidden(s.document, true), show: () => setHidden(s.document, false),
+    send, 'edit older': () => { const edit = inReport(s, '.slot-asset-report-comment-card [aria-label="Edit"]'); if (!edit) return false; edit.click(); },
+    saved: answer(() => saves, held => held.resolve()), 'not saved': answer(() => saves, held => held.reject(new Error('save failed'))),
+    async handoff() { const owner = { stopForHandoff: async () => {} }; await claimCapture(owner); releaseCaptureOwner(owner); },
+    // A message box that still waits for the microphone when the next step comes.
+    'handoff begins'() { const owner = { stopForHandoff: async () => {} }; void claimCapture(owner).then(() => releaseCaptureOwner(owner)); },
+    cancel: () => (panels()[0] ? panels()[0].querySelector('.next-voice-cancel').click() : false),
+    'one second': () => clock.pass(1000), 'two seconds': () => clock.pass(1900),
+  };
+  // Taps and answers come more often, so that the other steps meet a recording.
+  const often = [...Object.keys(steps), 'tap place', 'tap place', 'tap card', 'tap card', 'tap comment', 'tap comment', 'grant', 'grant', 'grant', 'show', 'show', 'show', 'back', 'first', 'arrive', 'words', 'saved'];
+  const trail = [];
+  for (let at = 0; at < 700; at += 1) {
+    const phase = voice.recording ? 'recording' : clock.timers.size ? 'starting' : voice.transcribing() ? 'transcribing' : 'none';
+    const unmet = Object.keys(steps).filter(step => !walked.has(`${phase}: ${step}`));
+    const name = unmet.length && pick([true, false]) ? pick(unmet) : pick(often);
+    if (await steps[name]() === false) continue;
+    walked.add(`${phase}: ${name}`); trail.push(name);
+    await flush();
+    while (speakers.length < recorders.length) speakers.push(speaker);
+    while (waiting.length < voice.transcribing()) waiting.push(speakers.at(-1));
+    const live = opened.filter(track => track.open).length, shown = panels().length, now = Date.now(), story = `seed ${seed}, … ${trail.slice(-8).join(', ')}`;
+    if (shown || !live) shownAt = now;
+    assert.ok(live <= 1 && recorders.filter(recorder => recorder.state === 'recording').length <= 1, `${live} tracks: ${story}`);
+    assert.ok(!live || shown || now - shownAt < 2000, `unseen: ${story}`);
+    assert.ok(!live || !s.document.hidden, `recording in a hidden page: ${story}`);
+    assert.ok(voice.listeners() <= 1 && clock.timers.size <= 1, `listeners: ${story}`);
+    for (const box of Object.values(boxes)) {
+      const field = box.root()?.querySelector('textarea'); if (!field) continue;
+      for (const [, whose] of field.value.matchAll(/<(.*?)>/g)) assert.equal(whose, nameOf(box.root()), `words in another box: ${story}`);
+    }
+    for (const [call, args] of s.backend.log) if (/Add|Edit/.test(call)) for (const [, whose] of args.body.matchAll(/<(.*?)>/g)) assert.equal(whose, call === 'assetCommentAdd' ? 'comment' : 'edit', `sent as another comment: ${story}`);
+  }
+  // Everything is left and every late answer comes: nothing is held any more, and each box records.
+  setHidden(s.document, false); s.report.close(); s.control.reportClosed(); page.leave(); s.control.leaveCard();
+  for (const held of [...pending, ...saves]) held.resolve();
+  while (voice.transcribing()) voice.say('');
+  await flush(); clock.pass(1900); await flush();
+  assert.deepEqual([opened.filter(track => track.open).length, voice.listeners(), clock.timers.size], [0, 0, 0]);
+  page.arrive(); page.back(); page.first(); await flush();
+  for (const name of Object.keys(boxes)) {
+    assert.equal(await tap(name, null), true, name);
+    assert.equal(voice.recording, true, name);
+    steps.cancel(); await flush();
+    assert.equal(opened.filter(track => track.open).length, 0);
+  }
+  assert.equal(s.resolves.length, 0);
+});
+
+test('the walks met every step while starting, recording and waiting for words', () => {
+  const steps = new Set([...walked].map(entry => entry.split(': ')[1])), missing = [];
+  for (const phase of ['starting', 'recording', 'transcribing']) for (const step of steps) if (!walked.has(`${phase}: ${step}`)) missing.push(`${phase}: ${step}`);
+  assert.deepEqual(missing, []); assert.equal(steps.size, 27, [...steps].join());
+});

@@ -65,7 +65,6 @@ function mountReport(api, form, item, card, current) {
   }
 
   // ---- the reason box: draft.reject = { text, phase, error, levels, durationMs, seq } while open
-  const isCurrent = rec => draft.reject === rec;
   const rejectHost = make(doc, 'div', 'nq-reject', null);
   rejectHost.hidden = true;
   make(doc, 'span', 'nq-label', rejectHost, 'Why you are rejecting it');
@@ -81,17 +80,15 @@ function mountReport(api, form, item, card, current) {
     mic.type = 'button';
     mic.setAttribute('aria-label', 'Speak');
     mic.appendChild(icon(doc, 'mic', 16));
-    mic.addEventListener('click', () => {
-      void voice.startRecording(api, item, draft.reject, { isCurrent, onTick: () => rejectPanel.paint(draft.reject) });
-    });
-    rejectPanel = voice.mountVoicePanel(doc, rejectHost, () => { if (draft.reject) void voice.dropRecording(api, item, draft.reject); });
+    mic.addEventListener('click', () => { void api.recordings.start(item.id, draft.reject); });
+    rejectPanel = voice.mountVoicePanel(doc, rejectHost, () => api.recordings.end(draft.reject));
   }
   const rejectError = make(doc, 'p', 'nq-feedback-error', rejectHost);
   rejectError.setAttribute('role', 'alert');
   const rejectFoot = make(doc, 'div', 'next-question-actions nq-footer nq-reject-foot', rejectHost);
   const rejectCancel = make(doc, 'button', 'next-question-skip nq-reject-cancel', rejectFoot, 'Cancel');
   rejectCancel.type = 'button';
-  rejectCancel.addEventListener('click', () => { void cancelReject(); });
+  rejectCancel.addEventListener('click', cancelReject);
   const rejectSend = make(doc, 'button', 'next-question-send nq-danger nq-reject-send', rejectFoot, 'Reject');
   rejectSend.type = 'button';
   rejectSend.addEventListener('click', () => {
@@ -110,21 +107,16 @@ function mountReport(api, form, item, card, current) {
     reason.focus?.();
   }
 
-  async function cancelReject() {
-    const rec = draft.reject;
-    const recording = voice.live(rec);
-    if (rec) { rec.seq += 1; voice.stopTicks(api, rec); }
+  function cancelReject() {
+    api.recordings.end(draft.reject);
     draft.reject = null;
-    if (!recording) { api.syncForms(item.id); return; }
-    api.releaseDictation(item.id);
     api.syncForms(item.id);
-    await api.dictation()?.cancel();
   }
 
   async function rejectSpoken(rec) {
-    const said = await voice.finishRecording(api, item, rec, isCurrent);
+    const said = await api.recordings.finish(rec);
     if (!said) return;
-    rec.text = [rec.text.trim(), said].filter(Boolean).join('\n');
+    rec.text = voice.joinWords(rec.text, said);
     // The count may have failed while it was transcribed: keep what was said and send nothing.
     if (undecided()) { api.syncForms(item.id); return; }
     const prepared = reportAnswer('reject', rec.text);
@@ -133,10 +125,10 @@ function mountReport(api, form, item, card, current) {
   }
 
   // ---- the comment box in the report: the viewer's field and send, plus a microphone
-  // draft.comment = { phase, error, levels, durationMs, seq } while a comment is being recorded
-  let commentUi = null;
-  const isComment = rec => draft.comment === rec;
+  // Its state hangs on `boxApi.box`, the viewer's own object for one opened box (a new comment or an edited one),
+  // so a viewer that ends late finds only its own recording.
   function commentComposer(compose, boxApi) {
+    const rec = boxApi.box.recording ||= { levels: [] };
     const mic = doc.createElement('button');
     mic.type = 'button';
     mic.className = 'slot-asset-report-icon-btn nq-report-mic';
@@ -145,50 +137,45 @@ function mountReport(api, form, item, card, current) {
     mic.appendChild(icon(doc, 'mic', 15));
     compose.insertBefore(mic, boxApi.submit);
     if (!api.dictation()?.supported()) mic.hidden = true;
-    const panelUi = voice.mountVoicePanel(doc, compose, () => { if (draft.comment) void voice.dropRecording(api, item, draft.comment); });
+    const panelUi = voice.mountVoicePanel(doc, compose, () => api.recordings.end(rec));
     compose.insertBefore(panelUi.panel, boxApi.submit);
     const error = doc.createElement('p');
     error.className = 'nq-feedback-error nq-report-comment-error';
     error.setAttribute('role', 'alert');
     compose.after(error);
-    mic.addEventListener('click', () => {
-      draft.comment = { phase: 'idle', error: '', levels: [], durationMs: 0, seq: 0 };
-      void voice.startRecording(api, item, draft.comment, { isCurrent: isComment, onTick: () => commentUi?.paint() });
-    });
+    mic.addEventListener('click', () => { void api.recordings.start(item.id, rec); });
     // Send while recording: the typed text and what was said become the comment, without showing the
     // words first.
     function submit() {
-      const rec = draft.comment;
       if (!voice.live(rec)) return false;
       if (rec.phase !== 'recording') return true;
+      rec.sent = true;
       const typed = boxApi.field.value.trim();
       void (async () => {
-        const said = await voice.finishRecording(api, item, rec, isComment);
-        if (!said) return;
-        draft.comment = null;
-        await boxApi.send([typed, said].filter(Boolean).join('\n'));
+        const said = await api.recordings.finish(rec);
+        if (said) await boxApi.send(voice.joinWords(typed, said));
       })();
       return true;
     }
-    commentUi = {
-      paint() {
-        const rec = draft.comment;
-        const recording = voice.live(rec);
-        boxApi.field.hidden = recording;
-        mic.hidden = recording || !api.dictation()?.supported();
-        panelUi.paint(rec);
-        compose.classList.toggle('is-recording', recording);
-        error.hidden = !rec?.error;
-        error.textContent = rec?.error || '';
-      },
+    rec.paint = () => {
+      const recording = voice.live(rec);
+      boxApi.field.hidden = recording;
+      mic.hidden = recording || !api.dictation()?.supported();
+      panelUi.paint(rec);
+      compose.classList.toggle('is-recording', recording);
+      error.hidden = !rec.error;
+      error.textContent = rec.error || '';
     };
-    commentUi.paint();
-    // The box shut (Escape, a press elsewhere, a comment sent) or moved to another part: a recording
-    // made for this part is thrown away, never carried to the next one.
-    function close() {
-      const rec = draft.comment;
-      draft.comment = null;
-      if (voice.live(rec)) void voice.dropRecording(api, item, rec);
+    // The viewer keeps the comment's text and follows its field.
+    rec.add = said => {
+      boxApi.field.value = voice.joinWords(boxApi.field.value, said);
+      boxApi.field.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
+    };
+    rec.paint();
+    // The box shut (Escape, a press elsewhere, a comment sent) or gave way to another one: its recording is
+    // thrown away, never carried over. After Send its words still go out as this comment when another box opens.
+    function close(replaced = false) {
+      if (!replaced || !rec.sent) api.recordings.end(rec);
     }
     return { submit, close };
   }
@@ -235,7 +222,7 @@ function mountReport(api, form, item, card, current) {
     paint() {
       const info = reports.info(report);
       // A comment made while the reason box is open turns the answer into Submit feedback: the box closes.
-      if ((info.v2 || (info.unresolved || 0) > 0) && draft.reject) { void cancelReject(); return; }
+      if ((info.v2 || (info.unresolved || 0) > 0) && draft.reject) { cancelReject(); return; }
       const age = info.asset?.updated_at ? relativeTime(info.asset.updated_at, Date.now()) : '';
       meta.textContent = info.v2 ? `Report · revision ${report.revision}` : age ? `Report · ${age}` : 'Report';
       chip.hidden = !!info.v2;
@@ -276,7 +263,6 @@ function mountReport(api, form, item, card, current) {
         rejectError.textContent = rec.error || '';
         rejectSend.dataset.paintDisabled = String(undecided() || (rec.phase === 'recording' ? false : recording || !rec.text.trim()));
       }
-      commentUi?.paint();
     },
   };
 }

@@ -65,18 +65,17 @@ function mountAnswerBar(api, host, item, { source = () => '', origin = 'address'
   const dictation = api.dictation();
   const mic = dictation?.supported() ? button(field, '', 'design-answer-mic', () => {
     const rec = recording = feedback();
-    void voice.startRecording(api, item, rec, { isCurrent: same => draftOf().feedback === same, onTick: () => panel.paint(draftOf().feedback) });
+    void api.recordings.start(item.id, rec);
   }) : null;
   mic?.setAttribute('aria-label', 'Speak');
   mic?.appendChild(icon(doc, 'mic', 16));
-  const panel = voice.mountVoicePanel(doc, write, () => { const rec = draftOf().feedback; if (rec) void voice.dropRecording(api, item, rec); });
+  const panel = voice.mountVoicePanel(doc, write, () => api.recordings.end(draftOf().feedback));
   const error = make(doc, 'p', 'design-answer-error', write);
   error.setAttribute('role', 'alert');
   const foot = make(doc, 'div', 'design-answer-foot', write);
   make(doc, 'span', 'design-answer-space', foot);
   button(foot, 'Cancel', 'design-answer-button', () => {
-    const rec = draftOf().feedback;
-    if (voice.live(rec)) void voice.dropRecording(api, item, rec);
+    api.recordings.end(draftOf().feedback);
     writing = false;
     paint();
   });
@@ -133,9 +132,9 @@ function mountAnswerBar(api, host, item, { source = () => '', origin = 'address'
 
   // Send feedback while recording: stop, turn it into text, and answer with the typed text and the words.
   async function sendSpoken(rec) {
-    const words = await voice.finishRecording(api, item, rec, same => draftOf().feedback === same);
+    const words = await api.recordings.finish(rec);
     if (!words) return;
-    rec.text = [rec.text.trim(), words].filter(Boolean).join('\n');
+    rec.text = voice.joinWords(rec.text, words);
     const prepared = model.feedbackAnswer(rec.text);
     if (prepared) answer('feedback', prepared);
     else api.syncForms(item.id);
@@ -209,8 +208,7 @@ function mountAnswerBar(api, host, item, { source = () => '', origin = 'address'
     holding: () => !!sent && !finished && !['open', 'not_sent'].includes(state().phase),
     // The bar leaves with its set: a recording it started is cancelled, and the typed words stay in the draft.
     destroy() {
-      const rec = draftOf().feedback;
-      if (rec && rec === recording && voice.live(rec)) void voice.dropRecording(api, item, rec);
+      api.recordings.end(recording);
       bar.remove();
     },
   };

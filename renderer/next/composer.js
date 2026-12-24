@@ -947,11 +947,15 @@ function mountComposer({
 // One recording runs at a time on the page. Another part of the page that records (the review
 // feedback box) takes the microphone by the rule the composers follow: the current owner is
 // stopped first, and the new owner releases it when it is done.
+// The newest claim wins: false when another one came while the microphone was still closing.
 async function claimCapture(owner) {
+  const request = ++voiceRequest;
   const previous = captureOwner;
   if (previous && previous !== owner) await previous.stopForHandoff();
+  if (request !== voiceRequest) return false;
   captureOwner = owner;
   owner.released = new Promise(resolve => { owner.release = resolve; });
+  return true;
 }
 
 function releaseCaptureOwner(owner) {
@@ -969,6 +973,7 @@ module.exports = {
   downsampleLevels,
   MAX_TEXTAREA_HEIGHT,
   VOICE_SAMPLE_MS,
+  HIDDEN_START,
   VOICE_VISIBLE_BARS,
   VOICE_BUBBLE_BARS,
 };
