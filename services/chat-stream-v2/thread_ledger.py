@@ -29,6 +29,7 @@ import thread_peer_ingress as peer
 import thread_points
 import thread_lead_publish
 import thread_leads
+import thread_labels
 import thread_lead_delivery
 import thread_reply_duty
 import thread_registry
@@ -64,12 +65,13 @@ ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "bri
            | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS | thread_status.ACTIONS
            | {thread_review.PLACE, thread_review.DUE, thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
                thread_home_route.READ, thread_home_route.TAKE_BACK,
-               "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status"})
+               "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status", thread_labels.READ})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {thread_status.UPDATE}
           | {thread_review.PLACE, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
               thread_home_route.TAKE_BACK,
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
+RELABELS = frozenset({"thread.rename", "thread.file"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 # The bound desk may change these on a recorded operator ruling, and switch the last two off without one.
 DESK_SETTINGS = (tags.STATUS_ENFORCEMENT, tags.CLOSE_CHECK, tags.CLOSE_NOTICE)
@@ -77,7 +79,7 @@ LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "thread.append.status", "subscription.get",
                              "subscription.list", "rebuild", "rows.list", *thread_registry.READS, *thread_record.READS,
                              thread_start.STATUS, thread_answer.READ, thread_status.READ, thread_points.READ, thread_review.DUE,
-                             thread_home_route.READ, *thread_home.READS))
+                             thread_home_route.READ, thread_labels.READ, *thread_home.READS))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 #: kv key holding the episode of an announced initialize failure until a later boot recovers it.
@@ -798,6 +800,14 @@ def _tag_line(row):
     return line
 
 
+def _name_and_lane(conn, identity):
+    if not isinstance(identity, str):
+        return None  # The operation itself refuses it.
+    title = conn.execute("""SELECT title FROM v2_thread_events WHERE thread_id=? AND title IS NOT NULL
+        ORDER BY sequence DESC LIMIT 1""", (identity,)).fetchone()
+    return title and title[0], organization.filing(conn, identity)["home_lane"]
+
+
 class ThreadLedger:
     def __init__(self, store=None, composite=None, server=None, *, shadow=None):
         self._store, self._composite, self.server = store, composite, server
@@ -1111,6 +1121,7 @@ class ThreadLedger:
         for action in ("thread.list", "thread.show", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
                        *thread_home.READS, thread_status.READ, thread_points.READ):
             handlers["thread_ledger." + action] = self._handle_operator_record
+        handlers["thread_ledger." + thread_labels.READ] = self._handle_labels
         handlers["thread_ledger.timeline"] = self._handle_milestone_timeline
         return handlers
 
@@ -1134,18 +1145,35 @@ class ThreadLedger:
 
     _handle_operator_record.takes_operator_admission = True
 
+    async def _handle_labels(self, msg, *, admit_operator=None):
+        auth = dict(msg.get("_auth_context") or {}, current_operator=admit_operator() if admit_operator else None)
+        return thread_labels.frames(self, await self.handle(dict(msg, _auth_context=auth)), msg, auth)
+
+    _handle_labels.takes_operator_admission = True
+
     async def handle(self, msg):
         action = msg["type"].removeprefix("thread_ledger.")
         try:
             result = await self.request(action, msg, msg.get("_auth_context") or {})
         except ValueError as exc:
             raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
-        notify_origins = getattr(self.composite, "notify_thread_origins_changed", None)
-        if (notify_origins is not None and
-                (action in {"tag.add", "tag.remove", "thread.merge", "thread.merge.undo", "rebuild"}
-                 or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.KINDS})):
-            await notify_origins()
+        if (action in {"tag.add", "tag.remove", "thread.merge", "thread.merge.undo", "rebuild"}
+                or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.KINDS}):
+            await self._notify_origins()
         return {"type": msg["type"] + ".ok", **result}
+
+    async def _notify_origins(self):
+        notify_origins = getattr(self.composite, "notify_thread_origins_changed", None)
+        if notify_origins is not None:
+            await notify_origins()
+
+    def advertise_reply(self, conn, item, auth, protocol):
+        """Where an operator's reply to this thread can go now. Every send checks it again."""
+        thread_chat.advertise(conn, item)
+        item["append_protocol"] = "composite_v1"
+        item["append_target"] = thread_public_append.append_target(conn, self, item, auth)
+        if protocol == thread_record.PROTOCOL:
+            thread_record.advertise(conn, self, item, auth)
 
     async def read_brief_facts(self, target, auth, now):
         from thread_brief import read_sections
@@ -1182,6 +1210,8 @@ class ThreadLedger:
             raise ValueError("internal_error: thread ledger store unavailable")
         if not await self.wait_ready():
             raise ValueError("thread_ledger_unavailable")
+        if action == thread_labels.READ:
+            return await thread_labels.read(self, args, auth)
         if action in thread_direct.ACTIONS:
             return await thread_direct.request(self, action, args, auth)
         if action == thread_chat.SPAWN:
@@ -1457,18 +1487,14 @@ class ThreadLedger:
                             item["text"] = item.get("text", "") + "".join(f"\nlane {lane['lane_id']} {lane['title'] or ''}".rstrip()
                                                     for lane in item["lane_choices"])
                         if role == "operator" and action == "thread.show":
-                            thread_chat.advertise(conn, item)
+                            self.advertise_reply(conn, item, auth, args.get("append_protocol"))
                             if item.get("chat") and read_promises:
                                 from thread_promises import record_receipts
                                 receipts = record_receipts(conn, self.composite_stream, item["thread_id"])
                                 if receipts:
                                     item["promise_receipts"] = receipts
-                            item["append_protocol"] = "composite_v1"
-                            item["append_target"] = thread_public_append.append_target(conn, self, item, auth)
-                            if args.get("append_protocol") == thread_record.PROTOCOL:
-                                thread_record.advertise(conn, self, item, auth)
-                                if item.get("pending_protocol") == thread_record.PROTOCOL:
-                                    thread_start.add_source_link(conn, self, item)
+                            if item.get("pending_protocol") == thread_record.PROTOCOL:
+                                thread_start.add_source_link(conn, self, item)
                             context = organization.question_context(conn, item["thread_id"], self.questions_path)
                             item["question_context"] = context["questions"]
                             item["waiting_for_operator"] = context["waiting"]
@@ -1705,11 +1731,16 @@ class ThreadLedger:
             return response
 
         if action in WRITES:
+            relabelled = False
+
             def mutate(conn):
+                nonlocal relabelled
                 try:
                     with ExitStack() as external, conn:
                         conn.execute("BEGIN IMMEDIATE")
+                        before = _name_and_lane(conn, identity) if action in RELABELS else None
                         result = operation(conn, external)
+                        relabelled = action in RELABELS and before != _name_and_lane(conn, identity)
                 except ValueError as exc:
                     if promise_intent:
                         from thread_promise_refusals import record
@@ -1759,6 +1790,8 @@ class ThreadLedger:
                         thread_finish_notice.announce(self, notice)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
+            if relabelled:
+                await self._notify_origins()
             if action == "thread.reply" and args.get("next_final") is True:
                 return result
             if action in thread_home_route.CHANGES or action == "setting.set" and result["name"] == tags.HOME_ROUTE:

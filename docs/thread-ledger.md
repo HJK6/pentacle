@@ -408,6 +408,9 @@ an unpaged list. Each authorized ordinary row includes `filing.home_lane`
 and `last_visible_at`. The optional `waiting` flag is true for a proven
 open operator question and false when the question store proves none.
 If the store is unavailable, omit the flag and preserve the selectable list.
+`qualified_lead` holds the `stream_id` and `generation` of the lead for which
+`thread.show` now gives `lead_qualifies: true`, and is absent otherwise. It
+does not say that the lead is working.
 Open `thread.show` for the revision.
 Keep the selected ID separate from its canonical ID and merge link.
 
@@ -1900,6 +1903,49 @@ invalidate loaded origins on these signals, access/inventory change and
 reconnect. Re-read exact loaded history windows using the existing exclusive
 `before_daemon_seq` and limit. A fresh accepted event replaces its optional
 origin entirely, including omission after clearance or access loss.
+The signal also follows a rename and a move to another home lane, but not a
+write that changes neither. Finishing, parking, reopening, a lane's color and
+a new lead send none. Neither does a publication whose tags also file the
+message it answers, nor a closed seat whose unanswered messages lose their
+label.
+A name that a Plus thread copies from its session later sends none either, so
+the old name can stay until the client's regular refresh after 60 seconds.
+
+To refresh labels without reading those windows again, use
+`thread_ledger.labels.read` when the snapshot offers `thread_labels_v1`:
+
+```json
+{"type":"thread_ledger.labels.read","request_id":"labels-1","stream_id":"assistant:assistant","rows":[4101,4102]}
+{"type":"thread_ledger.labels.read.ok","request_id":"labels-1","threads":{"thr-0123456789abcdef0123456789abcdef":{"title":"Example","home_lane":null,"color_key":"gray","state":"open","merged_into":null,"can_reply":true}},"rows":{"4101":{"message_id":"question","thread_origin":{"direction":"for","thread_ids":["thr-0123456789abcdef0123456789abcdef"]}},"4102":{"message_id":"publication:answer","thread_origin":{"direction":"from","thread_id":"thr-0123456789abcdef0123456789abcdef","parent":{"stream_id":"assistant:assistant","message_id":"question","daemon_seq":4101}}}}}
+```
+
+`rows` takes 1 to 500 different daemon sequences, and `request_id` at most 200
+printable characters. The rights and the proof of each row are those of the
+history page, and neither quoted text nor the scalar `thread_id` of an input is
+repeated. A row that is missing has no label for this reader: no thread, not
+filed, merged away, not in this history or not accessible. An answer with
+labels is never longer than 65,536 bytes as sent. `next_row` then names the
+first row that did not fit, and a missing row says something only before it.
+Read on from there. An absent `home_lane` is unknown and `null` is no lane.
+`can_reply` tells whether an operator's reply has a destination now, as
+`thread.show` with `append_protocol: "composite_v2"` would advertise it. Read
+the thread before sending.
+
+Before it answers, the service proves the labelled rows once more. If the
+label of one of them is different or gone, nothing is sent. A changed title,
+color, state or `can_reply` is no reason to refuse. An error holds no labels:
+
+- `thread_labels_unauthorized`: this reader lost the history. Remove every
+  label. The right is checked again directly before the send.
+- `unknown_session`: this connection is not shown the chat, and its history is
+  refused too. It is not offered `thread_labels_v1`.
+- `thread_ledger_source_unavailable`: a label changed during the read or a
+  source failed. It says nothing about any row. Keep the labels and read again
+  at the next signal or regular check, not sooner.
+- `thread_labels_too_large`: the label of the first listed row does not fit into
+  an answer together with its `next_row` pointer. Keep its label and read on
+  from the next row.
+- `thread_labels_invalid`: the request is malformed.
 
 ### Availability
 

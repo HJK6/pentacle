@@ -7,6 +7,7 @@ from _shared.lane_hues import resolve_hue
 from store_routing import DIRECT_PENDING, pending_input
 import thread_lifecycle as lifecycle
 import thread_home
+import thread_leads
 import thread_registry as registry
 import thread_tags as tags
 
@@ -167,6 +168,7 @@ def overview(conn, stream, state, actor, path, *, browse=False):
             waiting_known = origin_available
         except (sqlite3.Error, OSError, ValueError):
             waiting.clear()
+    qualified = thread_leads.qualified_leads(conn, stream)
     for item in items:
         identity, key = item["thread_id"], item["canonical_thread_id"]
         if key in private or identity in private:
@@ -186,6 +188,8 @@ def overview(conn, stream, state, actor, path, *, browse=False):
         )
         if key in waiting or waiting_known:
             item["waiting"] = key in waiting
+        if lead := qualified.get(identity):
+            item["qualified_lead"] = lead
     extras = {}
     if browsing:
         extras["view"] = "open_attention"

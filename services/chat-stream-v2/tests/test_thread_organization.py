@@ -433,6 +433,7 @@ def test_recent_counts_only_visible_messages_in_the_registered_chat(tmp_path):
         await h.store.update_session(*sid.split(":"), visibility="default")
         assert await recent() == expected
         await close(h, agent)
+        assert ledger.pop("qualified_lead") == binding(agent)  # A closed seat no longer leads.
         assert await recent() == ledger  # The cached inventory still has the old generation.
         await seat(h)
         assert await recent() == ledger

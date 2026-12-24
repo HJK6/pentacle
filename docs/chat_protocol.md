@@ -40,6 +40,10 @@ clients may ignore them:
   `status_card.updates`, oldest first. `status_card.updates_total` is present
   only when there are more. Read the whole log with `inspect_stream` and
   `event_tail: 0`. Other clients keep the complete log.
+- `thread_ledger.labels.read`, advertised by the snapshot capability
+  `thread_labels_v1` to an unscoped registered operator, reads the thread names
+  and colors of loaded history rows
+  ([Read the ledger](thread-ledger.md#read-the-ledger)).
 - `session_generation` on `request_stream_events` success frames
   ([Event backfill](#event-backfill)), advertised by the snapshot capability
   `history_session_generation: true`.

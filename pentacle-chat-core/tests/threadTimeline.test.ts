@@ -15,7 +15,7 @@ const thread = fixture.show.thread_id as string;
 const original = fixture.append_request.request_id as string;
 
 test('common fixture is the frozen six-row wire and preserves merge and overview facts', () => {
-  assert.equal(createHash('sha256').update(bytes).digest('hex'), 'a37513928e89d40ce49aa32f9168c7b04cd28d5c638b2f4a3f72018df3151117');
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), '5c30b3fbe88bddabd3d1f525b88413b269c33d0486057eee9175bfc5507b34a9');
   const list = decodeThreadList(fixture.list);
   assert.ok(list); assert.equal(list.threads.length, 2);
   assert.equal(list.threads[0].thread_id, thread);
@@ -27,6 +27,8 @@ test('common fixture is the frozen six-row wire and preserves merge and overview
   assert.notEqual(list.threads[1].thread_id, thread);
   assert.equal(list.threads[0].waiting, false);
   assert.equal(list.threads[0].last_visible_at, '2026-12-20T03:00:06Z');
+  assert.deepEqual(list.threads[0].qualified_lead, fixture.show.lead);
+  assert.equal('qualified_lead' in list.threads[1], false);
   const page = decodeThreadTimeline(fixture.timeline);
   assert.ok(page); assert.equal(page.entries.length, 6);
   for (let i = 0; i < page.entries.length; i++) {
