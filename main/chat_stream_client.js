@@ -36,6 +36,7 @@ const RESTART_RECOVERY_MS = 5000;
 // here, including tabs still running older script that ask with no limit.
 const HISTORY_REQUEST_MAX_EVENTS = 64;
 const HISTORY_READ_TIMEOUT_MS = 120000;
+const HISTORY_ANSWERS = new Set(['request_stream_events.chunk', 'request_stream_events.ok', 'request_stream_events.error']);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const { nullLimits, validatedLimits, limitsHealthFromFrame } = require('./limits_contract');
 
@@ -554,16 +555,41 @@ try {
     return true;
   }
 
+  // One frame of a history page: it names the chat, and so does each of its rows.
+  // No sequence stands for two rows or lies outside the part that was asked for, and
+  // all frames of a read are of one session generation. The same row may be repeated.
+  _historyAnswerFits(read, msg) {
+    if (msg.stream_id !== read.stream_id) return false;
+    const { before, generation, answer } = read.history;
+    const answered = msg.session_generation || null;
+    if ((answer.frames++ && answered !== answer.generation) || (generation && answered && answered !== generation)) return false;
+    answer.generation = answered;
+    return (Array.isArray(msg.events) ? msg.events : []).every(event => {
+      const seq = event?.daemon_seq, row = JSON.stringify([event?.kind, event?.message_id ?? null]);
+      if (event?.stream_id !== read.stream_id || !Number.isSafeInteger(seq) || seq >= before
+        || (answer.seen.get(seq) ?? row) !== row) return false;
+      answer.seen.set(seq, row);
+      return true;
+    });
+  }
+
   _handleCommandResponse(msg) {
-    if (String(msg?.type || '').startsWith('request_stream_events.')) {
-      // A history answer belongs to the one read that asked for it. One with a
-      // spent, unknown or missing id, or for another chat, goes nowhere.
-      const read = this._pending.get(msg.request_id);
-      if (read?.prefix !== 'request_stream_events' || (msg.stream_id != null && msg.stream_id !== read.stream_id)
-        || !/\.(chunk|ok|error)$/.test(msg.type)) return true;
+    const asked = this._pending.get(msg?.request_id);
+    const read = asked?.prefix === 'request_stream_events' ? asked : null;
+    if (read || String(msg?.type || '').startsWith('request_stream_events.')) {
+      // A history answer belongs to the one read that asked for it, and that read
+      // takes nothing else. One with a spent, unknown or missing id, of another
+      // kind or for another chat, goes nowhere.
+      if (!read || !HISTORY_ANSWERS.has(msg.type) || (msg.stream_id != null && msg.stream_id !== read.stream_id)) return true;
+      if (!read.expired && msg.type !== 'request_stream_events.error' && !this._historyAnswerFits(read, msg)) {
+        console.warn('[ChatStream] history answer does not fit its read:', read.stream_id);
+        read.fail({ type: 'request_stream_events.error', request_id: msg.request_id, error: 'history_answer_mismatch' },
+          msg.type === 'request_stream_events.ok');
+        return true;
+      }
     }
     if (msg?.type === 'request_stream_events.chunk') {
-      if (this._pending.get(msg.request_id).expired) return true;
+      if (read.expired) return true;
       const chunks = this._streamEventChunks.get(msg.request_id) || [];
       if (Array.isArray(msg.events)) chunks.push(...msg.events);
       this._streamEventChunks.set(msg.request_id, chunks);
@@ -672,18 +698,21 @@ try {
         prefix, resolve: settleResolve, reject: settleReject, expired: false, stream_id: payload.stream_id,
         rawResponse: options?.rawResponse === true,
       };
-      const timeout = () => {
+      const beginAnswer = () => {
+        if (prefix === 'request_stream_events') pending.history = { before: payload.before_daemon_seq ?? Infinity,
+          generation: payload.generation, answer: { frames: 0, generation: null, seen: new Map() } };
+      };
+      beginAnswer();
+      pending.fail = (error, ended) => {
         if (this._pending.get(request_id) !== pending) return;
         pending.expired = true;
         if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
         this._streamEventChunks.delete(request_id);
         this._fetchBlobChunks.delete(request_id);
-        const error = { type: `${prefix}.error`, request_id, error: 'timed_out',
-          message: `${prefix} timed out after ${timeoutMs || 30000}ms` };
-        markCommandTimeout(error, this, ws, generation);
-        if (queue && job.state === 'active') {
-          // A caller timeout says nothing about the daemon's credit. Keep a
+        if (queue && job.state === 'active' && !ended) {
+          // A failed caller says nothing about the daemon's credit. Keep a
           // bounded tombstone, without dropping the shared web-host socket.
+          if (timer) { clearTimeout(timer); timer = null; }
           reject(error);
           graceTimer = setTimeout(() => {
             if (this._pending.get(request_id) !== pending) return;
@@ -695,6 +724,13 @@ try {
           this._pending.delete(request_id);
           settleReject(error);
         }
+      };
+      const timeout = () => {
+        if (this._pending.get(request_id) !== pending) return;
+        const error = { type: `${prefix}.error`, request_id, error: 'timed_out',
+          message: `${prefix} timed out after ${timeoutMs || 30000}ms` };
+        markCommandTimeout(error, this, ws, generation);
+        pending.fail(error);
       };
       const armQueueTimeout = () => { if (!timeoutMs) { timer = setTimeout(timeout, 30000); timer.unref?.(); } };
       const job = { bytes: Buffer.byteLength(sendWire || JSON.stringify({ ...payload, request_id })),
@@ -729,6 +765,7 @@ try {
         if (!refusedSend && !refusedRead) return false;
         retries++;
         release();
+        beginAnswer();
         this._streamEventChunks.delete(request_id);
         this._fetchBlobChunks.delete(request_id);
         if (queue) armQueueTimeout();
@@ -1091,7 +1128,8 @@ try {
   }
 
   // `deliver` receives the page for the renderer that asked; without it every renderer gets the page.
-  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins, originsOnly } = {}, deliver = undefined) {
+  // `identify` asks for the identity of each row, so that a page can tell which ones it held.
+  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins, originsOnly, identify } = {}, deliver = undefined) {
     const stream_id = String(streamId || '');
     const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
     const origins = includeThreadOrigins === true && !generation && this._primaryHistoryStream() === stream_id;
@@ -1122,10 +1160,14 @@ try {
       const merged = this._mergeStreamEvents(events);
       // An origin refresh walks pages the renderer already holds; it needs only their origins.
       if (events.length > 0 && originsOnly !== true) this._forwardFrame({ type: 'stream_events', stream_id, events }, deliver);
-      const exhausted = events.length < effectiveLimit;
+      // A limited answer is short because the daemon held back, not because history ends.
+      const limited = reply?.history_limited === true;
+      const exhausted = !limited && events.length < effectiveLimit;
       return { ok: true, stream_id, count: merged, received: events.length, complete, exhausted,
         nextBeforeDaemonSeq: events.length ? Math.min(...events.map(event => Number(event?.daemon_seq)).filter(Number.isFinite)) : null,
-        ...(originEvents && { originEvents }) };
+        ...(originEvents && { originEvents }), ...(limited && { historyLimited: true }),
+        ...(reply?.session_generation && { sessionGeneration: reply.session_generation }),
+        ...(identify === true && { rows: events.map(event => [event.daemon_seq, event.message_id ?? null, event.kind]) }) };
     } catch (err) {
       return { ok: false, error: err?.error || err?.message || String(err) };
     }

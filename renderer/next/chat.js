@@ -84,7 +84,7 @@ function withThreadSends(history, sends, latestAccepted = 0) {
 const { decorateSendLines, decorateAgentRows } = require('./chat_status');
 const { linkAssistantNames } = require('./lane_links');
 const { promiseMarkers, withPromiseReceipts } = require('./promise_markers');
-const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows } = require('./chat_history');
+const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, rowsFrom } = require('./chat_history');
 const { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceMarkers } = require('./thread_sources');
 
 // Chat views resolve the same bundled renderer from their document. No
@@ -114,7 +114,7 @@ const panes = new WeakMap();
 function paneFor(element) {
   let pane = panes.get(element);
   if (!pane) {
-    pane = { rows: FIRST_ROWS, tail: null, anchor: null, loading: false, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0 };
+    pane = { rows: FIRST_ROWS, top: null, tail: null, anchor: null, loading: false, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0 };
     panes.set(element, pane);
   }
   return pane;
@@ -513,7 +513,7 @@ function createChatWindow({ source, actions, extras, env }) {
     if (element.dataset.streamId !== (id || '')) {
       nativeSourceItems.delete(element);
       delete element.dataset.rendered;
-      Object.assign(pane, { rows: FIRST_ROWS, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
+      Object.assign(pane, { rows: FIRST_ROWS, top: null, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
     }
     element.dataset.streamId = id || '';
     if (!id) {
@@ -533,13 +533,16 @@ function createChatWindow({ source, actions, extras, env }) {
     const stick = !element.dataset.rendered || pane.pinned;
     if (!flushOrigins && pane.holding && !stick) return;
     if (pane.holding && !flushOrigins) { pane.holding = false; pane.rows = FIRST_ROWS; }
-    const oldHtml = element.dataset.rendered, oldRows = pane.rows, oldTail = pane.tail;
+    const oldHtml = element.dataset.rendered, oldRows = pane.rows, oldTop = pane.top, oldTail = pane.tail;
     const place = !stick && oldHtml !== undefined ? transcriptPlace(element) : null;
     const select = () => store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false });
     let detail = select();
-    // Further up the chat, new messages extend the window instead of sliding it.
-    const arrived = stick ? 0 : newTailRows(store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false })?.transcriptItems, pane.tail);
-    if (arrived) { pane.rows += arrived; detail = select(); }
+    // Further up the chat, new messages extend the window instead of sliding it. After a
+    // dropped connection they can also come in above the newest row, so its top row stays.
+    const all = stick ? null : store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false })?.transcriptItems;
+    const wanted = stick ? 0 : Math.max(pane.rows + newTailRows(all, pane.tail), rowsFrom(all, pane.top));
+    if (wanted > pane.rows) { pane.rows = wanted; detail = select(); }
+    pane.top = detail?.transcriptItems?.[0]?.id ?? null;
     pane.tail = detail?.transcriptItems?.at(-1)?.id ?? null;
     const bound = context.thread;
     if (bound) {
@@ -596,7 +599,7 @@ function createChatWindow({ source, actions, extras, env }) {
           || restoreTranscriptPlace(element, place) - removed < 0)))) {
         // Preserve the reader if trimming removes the row or makes its offset unreachable.
         chat.replace(oldHtml);
-        element.dataset.rendered = oldHtml; pane.rows = oldRows; pane.tail = oldTail; pane.holding = true;
+        element.dataset.rendered = oldHtml; pane.rows = oldRows; pane.top = oldTop; pane.tail = oldTail; pane.holding = true;
         decorateSendLines(element, store); decorateAgentRows(element);
         if (context.home) linkAssistantNames(element, targets);
         extras.paintMedia(element);
@@ -606,7 +609,7 @@ function createChatWindow({ source, actions, extras, env }) {
       }
       const count = boundary && rowCountFor(element, id, boundary.dataset.transcriptKey, pane.rows);
       if (count && count < pane.rows) {
-        pane.rows = count;
+        pane.rows = count; pane.top = null;
         paintRows(element, id);
         if (place && !stick) moveTo(scroller, pane, restoreTranscriptPlace(element, place));
         return;
@@ -630,7 +633,7 @@ function createChatWindow({ source, actions, extras, env }) {
     pane.fillDone = true;
     if (pane.holding) {
       const all = store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false });
-      pane.rows += newTailRows(all?.transcriptItems, pane.tail);
+      pane.rows = Math.max(pane.rows + newTailRows(all?.transcriptItems, pane.tail), rowsFrom(all?.transcriptItems, pane.top));
       pane.holding = false;
     }
     const remaining = () => store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false })?.remainingCount || 0;
@@ -687,13 +690,13 @@ function createChatWindow({ source, actions, extras, env }) {
       if (up || down) pane.fillDone = true;
       if (atLatest(scroller)) {
         pane.pinned = true;
-        if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; paintTranscript(transcript, transcript.dataset.streamId); }
+        if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; pane.top = null; paintTranscript(transcript, transcript.dataset.streamId); }
       } else if (up) pane.pinned = false;
       if (down && pane.expanded) {
         const boundary = normalBoundary(transcript), viewport = scroller.getBoundingClientRect();
         if (boundary && viewport.top >= boundary.getBoundingClientRect().top) {
           const place = transcriptPlace(transcript);
-          pane.expanded = false; pane.rows = rowCountFor(transcript, transcript.dataset.streamId, boundary.dataset.transcriptKey, pane.rows);
+          pane.expanded = false; pane.rows = rowCountFor(transcript, transcript.dataset.streamId, boundary.dataset.transcriptKey, pane.rows); pane.top = null;
           paintTranscript(transcript, transcript.dataset.streamId, place);
         }
       }

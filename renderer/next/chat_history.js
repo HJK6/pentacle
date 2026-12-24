@@ -7,6 +7,17 @@ const FIRST_ROWS = 120;
 const PAGE_ROWS = 48;
 // An origin refresh walks every retained row, so a burst of changes shares one.
 const ORIGIN_REFRESH_MS = 5000;
+// After a dropped connection a chat reads a small newest page, and goes further back
+// only until it has met rows it held before the drop. Several of them, not one: a row
+// that was saved but never sent live can lie just below a row the page holds.
+const GAP_FIRST_ROWS = 16;
+const GAP_KNOWN_ROWS = 8;
+// Such a row can also lie deeper, so a full newest page follows once the chat has been
+// quiet for a moment, at most this often.
+const FULL_PAGE_QUIET_MS = 10000;
+const FULL_PAGE_EVERY_MS = 10 * 60 * 1000;
+// More unfinished walks than this are not told apart; the next one starts over.
+const GAP_PARTS = 5;
 
 // A preview-only fallback row or an answered question is not conversation history.
 function hasRows(detail, selectAll) {
@@ -24,12 +35,37 @@ function newTailRows(items, previousTail) {
   return index < 0 ? 0 : items.length - 1 - index;
 }
 
+// The rows a window needs to keep `top` as its first one, wherever new rows came in below it.
+function rowsFrom(items, top) {
+  const index = top ? (items || []).findIndex(item => item?.id === top) : -1;
+  return index < 0 ? 0 : items.length - index;
+}
+
+// The rows a chat holds, by the sequence the daemon gave them. An own message still
+// shown from the local send carries that sequence as a link and may lack the message id.
+function heldRows(events) {
+  const rows = new Map();
+  for (const event of events) {
+    const seq = event.correlatedDaemonSeq ?? event.daemon_seq;
+    if (Number.isSafeInteger(seq)) rows.set(seq, { kind: event.kind, id: event.message_id ?? null, own: event.client_origin === true });
+  }
+  return rows;
+}
+const holds = (rows, [seq, id, kind]) => {
+  const row = rows.get(seq);
+  return !!row && row.kind === kind && (row.own || row.id === (id ?? null));
+};
+
 // History for the chats on screen, under the current web's rules: the shared
 // store keeps a focused stream's events, a load starts once connected, a failed
 // or incomplete load retries on a bounded backoff, and older pages come on request.
-function createChatHistory({ cc, store, onChange, logger = console, setTimer, primary = () => null, onOriginsChanged = () => {} }) {
+function createChatHistory({ cc, store, onChange, logger = console, setTimer, primary = () => null, inUse = () => null, onOriginsChanged = () => {} }) {
   const state = { connected: false, eventsLoadedFor: new Set(), historyLoads: {}, historyPaging: {} };
   let focused = [];
+  // gaps: what a chat may have missed since a drop, until the reads have closed it.
+  // reads: what its last complete newest page said, and the full page it is still owed.
+  const gaps = new Map(), reads = new Map();
+  let gapRead = null;
   let originStream = null, originGeneration = null, originEpoch = 0, refreshNeeded = false, originJob = null;
   let originStartedAt = -Infinity, originWaiting = false;
   function primaryCurrent() {
@@ -60,7 +96,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     const previous = originStream;
     originStream = id; originGeneration = generation; originEpoch++; refreshNeeded = false;
     clearOrigins(previous);
-    if (id && (id === previous || retainedEvents(id).length > lazy.HISTORY_PAGE_EVENTS)) { refreshNeeded = true; runOriginRefresh(); }
+    if (id && !gaps.has(id) && (id === previous || retainedEvents(id).length > lazy.HISTORY_PAGE_EVENTS)) { refreshNeeded = true; runOriginRefresh(); }
   }
   const retainedEvents = id => store.getState?.()?.eventBucketsByStream?.[id]?.events || [];
   function runOriginRefresh() {
@@ -98,6 +134,12 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
       if (refreshNeeded) runOriginRefresh();
     });
   }
+  // Labels are read once the rows they belong to are there.
+  function readOrigins(id) {
+    if (id !== originStream) return;
+    refreshNeeded = true;
+    runOriginRefresh();
+  }
   function invalidateOrigins(id = originStream) {
     if (!id || id !== originStream) return;
     originEpoch++; clearOrigins(id);
@@ -105,12 +147,163 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
   }
   const select = (id, visibleCount) => store.selectSessionDetail(id, { visibleCount, includeDraft: false });
   const held = id => hasRows(select(id, FIRST_ROWS), () => select(id, 'all'));
+  const later = (fn, ms) => (setTimer || setTimeout)(fn, ms);
+  const readOf = id => reads.get(id) || reads.set(id, { generation: null, fullAt: -Infinity, closedAt: -Infinity,
+    failedAt: 0, failures: 0, owed: false, waiting: false, due: false, reread: new Set() }).get(id);
+  // Rows whose sender was not proved yet may read differently now. The store takes such a
+  // change only together with a new row, so the page that brings the new row must reach them.
+  const unproved = id => retainedEvents(id).filter(event => Number.isSafeInteger(event.daemon_seq))
+    .sort((a, b) => a.daemon_seq - b.daemon_seq).slice(-lazy.HISTORY_PAGE_EVENTS)
+    .filter(event => event.raw?.input_provenance?.kind === 'unknown').map(event => event.daemon_seq);
+  const fullPageRead = (id, reply) => Object.assign(readOf(id), {
+    generation: reply.sessionGeneration ?? null, fullAt: Date.now(), owed: false, due: false, failures: 0 });
+  const fullPageAt = read => Math.max(read.closedAt + FULL_PAGE_QUIET_MS, read.failures
+    ? read.failedAt + (lazy.HISTORY_RETRY_DELAYS_MS[read.failures - 1] ?? FULL_PAGE_EVERY_MS) : read.fullAt + FULL_PAGE_EVERY_MS);
+  function oweFullPage(id) {
+    const read = readOf(id);
+    read.owed = true;
+    if (read.waiting) return;
+    read.waiting = true;
+    later(() => {
+      read.waiting = false;
+      // A chat with a gap, or without a connection, is owed the page again once the gap is closed.
+      if (!read.owed || !state.connected || !focused.includes(id) || gaps.has(id)) return;
+      if (Date.now() < fullPageAt(read)) { oweFullPage(id); return; }
+      read.due = true;
+      readNext();
+    }, Math.max(0, fullPageAt(read) - Date.now()));
+  }
+
+  // The connection dropped: keep what each open chat holds now. Rows that come later, live
+  // or by a read that did not finish, must not pass for rows from before the drop.
+  function noteDrop() {
+    gapRead = null;
+    for (const id of focused) {
+      const gap = gaps.get(id), rows = heldRows(retainedEvents(id));
+      if (reads.has(id)) reads.get(id).due = false;
+      if (gap) {
+        // A second drop: the part this walk has read is known too, and the walk goes on below it.
+        if (gap.before !== null && gap.parts.length < GAP_PARTS) {
+          const known = new Map([...rows].filter(([seq]) => seq >= gap.before));
+          if (known.size) gap.parts.unshift({ known, met: new Set(), resume: gap.before });
+        }
+        Object.assign(gap, { before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: gap.lost + 1 });
+        continue;
+      }
+      const read = reads.get(id), session = store.getState?.()?.sessions?.find(item => item.stream_id === id);
+      if (state.historyLoads[id]?.status !== 'loaded' || !read?.generation || session?.session_generation !== read.generation
+        || !rows.size || !held(id)) continue;
+      gaps.set(id, { generation: read.generation, parts: [{ known: rows, met: new Set(), resume: null }],
+        before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: 0 });
+    }
+  }
+  function dropGap(id) {
+    if (!gaps.delete(id)) return;
+    state.eventsLoadedFor.delete(id);
+    delete state.historyLoads[id];
+  }
+  // The ordinary newest page, for a chat whose gap this answer cannot tell.
+  function readAfresh(id) {
+    dropGap(id);
+    ensure(id);
+    readOrigins(id);
+  }
+
+  function endGap(id, gap) {
+    gaps.delete(id);
+    const load = state.historyLoads[id], read = readOf(id);
+    if (load) Object.assign(load, { status: 'loaded', settled: true, error: '', exhausted: false });
+    read.closedAt = Date.now();
+    if (!gap.full) oweFullPage(id);
+    readOrigins(id);
+  }
+  // One answer below `gap.before`. The gap is closed once enough rows from before the drop
+  // came by, or the history has no older ones.
+  function takeGapPage(id, gap, reply) {
+    gap.failures = 0;
+    gap.walked += reply.rows.length;
+    // A walk this long, or to the start of the history, has read a full newest page.
+    if (!gap.full && (gap.walked >= lazy.HISTORY_PAGE_EVENTS || (reply.exhausted && gap.walked === reply.rows.length))) {
+      gap.full = true;
+      fullPageRead(id, reply);
+    }
+    for (const part of gap.parts) for (const row of reply.rows) if (holds(part.known, row)) part.met.add(row[0]);
+    let before = reply.nextBeforeDaemonSeq;
+    while (gap.parts.length && gap.parts[0].met.size >= Math.min(GAP_KNOWN_ROWS, gap.parts[0].known.size)) {
+      const { resume } = gap.parts.shift();
+      if (resume !== null) before = Math.min(before ?? resume, resume);
+    }
+    if (!gap.parts.length || reply.exhausted || before === null) { endGap(id, gap); return; }
+    gap.before = before;
+    // The store keeps no more than this, so from here on "Earlier messages" goes further back.
+    if (gap.walked >= PENTACLE_PER_STREAM_MAX_EVENTS) stopGap(id, gap);
+  }
+  function stopGap(id, gap, error) {
+    gap.stopped = true;
+    const load = state.historyLoads[id];
+    if (load) Object.assign(load, error ? { status: 'error', error, exhausted: true } : { status: 'loaded', settled: true });
+    readOrigins(id);
+  }
+  function gapPageFailed(id, gap, error) {
+    const delay = lazy.HISTORY_RETRY_DELAYS_MS[gap.failures++];
+    logger.warn?.('[ChatStream] requestStreamEvents failed:', id, error);
+    if (delay === undefined) { stopGap(id, gap, error); return; }
+    const { lost } = gap;
+    gap.waiting = true;
+    later(() => { if (gaps.get(id) === gap && gap.lost === lost) { gap.waiting = false; readNext(); } }, delay);
+  }
+
+  // One read at a time over all open chats: first the newest page of each, then the rest
+  // of the gaps, then the full pages; and in each step the chat in use before the others.
+  function readNext() {
+    if (gapRead || !state.connected) return;
+    const using = inUse(), order = focused.includes(using) ? [using, ...focused.filter(id => id !== using)] : focused;
+    const open = order.filter(id => gaps.has(id) && !gaps.get(id).waiting && !gaps.get(id).stopped);
+    const id = open.find(item => gaps.get(item).before === null) ?? open[0] ?? order.find(item => reads.get(item)?.due && !gaps.has(item));
+    if (!id) return;
+    const gap = gaps.get(id) || null, read = readOf(id), waits = !gap || gap.before === null ? unproved(id) : [];
+    const limit = gap?.before === null && waits.every(seq => read.reread.has(seq)) ? GAP_FIRST_ROWS : lazy.HISTORY_PAGE_EVENTS;
+    const newest = !gap || gap.before === null, job = gapRead = {};
+    if (!gap) read.due = false;
+    Promise.resolve().then(() => cc.requestStreamEvents({ streamId: id, limit, ...(!newest && { beforeDaemonSeq: gap.before }), ...(gap && { identify: true }) }))
+      .catch(error => ({ ok: false, error: error?.message || error })).then(reply => {
+        // A drop has replaced this read; a chat that left the screen no longer needs it.
+        if (gapRead !== job) return;
+        gapRead = null;
+        if (gap ? gaps.get(id) !== gap : !focused.includes(id)) { readNext(); return; }
+        const failed = !reply?.ok ? String(reply?.error || 'History request failed') : reply.historyLimited ? 'history_limited' : '';
+        if (gap && !failed && (!Array.isArray(reply.rows) || reply.complete !== true || reply.sessionGeneration !== gap.generation)) readAfresh(id);
+        else if (gap && failed) gapPageFailed(id, gap, failed);
+        else if (failed || reply.complete !== true) {
+          Object.assign(read, { failures: read.failures + 1, failedAt: Date.now() });
+          oweFullPage(id);
+        } else {
+          for (const seq of waits) read.reread.add(seq);
+          if (gap) takeGapPage(id, gap, reply);
+          else {
+            fullPageRead(id, reply);
+            readOrigins(id); // Rows that never came live have no label yet.
+          }
+        }
+        onChange?.(id);
+        readNext();
+      });
+  }
+
   const forget = id => {
     // Older rows may be gone too, so the way back to them starts from the fresh read.
     delete state.historyPaging[id];
     if (state.historyLoads[id]?.status === 'loading') return;
     state.eventsLoadedFor.delete(id);
     delete state.historyLoads[id];
+  };
+
+  const loadOptions = id => {
+    const { onPage, ...origins } = originOptions(id);
+    return { ...origins, onPage(stream, reply) {
+      if (reply.complete === true && !reply.historyLimited) fullPageRead(stream, reply);
+      onPage?.(stream, reply);
+    } };
   };
 
   function restart() {
@@ -121,13 +314,19 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
 
   function ensure(id) {
     if (!id || !state.connected) return;
-    lazy.ensureChatEventsLoaded(state, id, cc, logger, { onChange, ...originOptions(id) });
+    if (gaps.has(id)) {
+      state.eventsLoadedFor.add(id);
+      state.historyLoads[id] ||= { status: 'loading', error: '', attempt: 0 };
+      readNext();
+      return;
+    }
+    lazy.ensureChatEventsLoaded(state, id, cc, logger, { onChange, ...loadOptions(id) });
     const load = state.historyLoads[id];
     if (!load || load.status === 'loading' || load.settled) return;
     const rows = held(id);
     if (load.status === 'loaded' && (rows || load.completeEmpty)) { load.settled = true; return; }
     lazy.scheduleHistoryRetry(state, id, cc, logger, {
-      hasRows: rows, onChange, setTimer, ...originOptions(id),
+      hasRows: rows, onChange, setTimer, ...loadOptions(id),
       stillNeeded: stream => focused.includes(stream) && (state.historyLoads[stream]?.status === 'error' || !held(stream)),
     });
   }
@@ -142,6 +341,28 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     return Number.isFinite(edge) && Number.isFinite(cursor) && edge > cursor ? edge : null;
   };
 
+  // A gap that waits for the reader: its place comes before the older pages below it.
+  const stoppedGap = id => { const gap = gaps.get(id); return gap?.stopped ? gap : null; };
+  const olderFrom = id => stoppedGap(id)?.before ?? retainedGap(id);
+  function olderOptions(id) {
+    const gap = stoppedGap(id);
+    if (!gap || gap.before === null) return { ...originOptions(id), beforeDaemonSeq: olderFrom(id) };
+    let first = true;
+    const from = gap.before, { onPage, ...origins } = originOptions(id);
+    return { ...origins, identify: true, beforeDaemonSeq: from, onPage(stream, reply) {
+      onPage?.(stream, reply);
+      if (first && gaps.get(stream) === gap && gap.stopped && gap.before === from && Array.isArray(reply.rows)
+        && !reply.historyLimited && reply.sessionGeneration === gap.generation) {
+        // A walk that failed goes on by itself again; one at the store's limit stops at once.
+        gap.stopped = false;
+        Object.assign(state.historyLoads[stream], { status: 'loading', error: '', exhausted: false });
+        takeGapPage(stream, gap, reply);
+        readNext();
+      }
+      first = false;
+    } };
+  }
+
   return {
     // The chats on screen. A stream that leaves may lose its events to other
     // traffic, so one that comes back is read again.
@@ -149,6 +370,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
       const next = [...new Set(ids.filter(Boolean))];
       const changed = next.length !== focused.length || next.some((id, index) => id !== focused[index]);
       if (changed) {
+        for (const id of focused) if (!next.includes(id)) { dropGap(id); readOf(id).owed = readOf(id).due = false; }
         for (const id of next) if (!focused.includes(id)) forget(id);
         focused = next;
         syncPrimary();
@@ -160,6 +382,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     // A new connection may have missed events, so every load starts over.
     setConnected(connected) {
       if (state.connected === !!connected) return;
+      if (!connected) noteDrop();
       state.connected = !!connected;
       syncPrimary();
       restart();
@@ -168,15 +391,23 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     // restart grace hides the disconnect), so the open chats are read again.
     reconnected() {
       if (state.connected) {
+        noteDrop();
         originEpoch++; clearOrigins(originStream);
-        refreshNeeded = !!originStream && retainedEvents(originStream).length > lazy.HISTORY_PAGE_EVENTS;
+        refreshNeeded = !!originStream && !gaps.has(originStream) && retainedEvents(originStream).length > lazy.HISTORY_PAGE_EVENTS;
         restart(); runOriginRefresh();
       }
     },
     invalidateOrigins,
     retry(id) {
       if (!id || !state.connected) return;
-      lazy.ensureChatEventsLoaded(state, id, cc, logger, { retry: true, onChange, ...originOptions(id) });
+      const gap = stoppedGap(id);
+      if (gap) {
+        Object.assign(gap, { stopped: false, failures: 0 });
+        Object.assign(state.historyLoads[id], { status: 'loading', error: '', exhausted: false });
+        readNext();
+        return;
+      }
+      lazy.ensureChatEventsLoaded(state, id, cc, logger, { retry: true, onChange, ...loadOptions(id) });
     },
     status(id) {
       if (state.connected && (state.historyLoads[id]?.settled || state.historyLoads[id]?.completeEmpty)) return { message: '', retry: false };
@@ -184,12 +415,12 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
       const status = lazy.chatHistoryStatus({ connected: state.connected, load: state.historyLoads[id], hasRows: rows, hasRendered: true });
       return rows && !status.retry ? { message: '', retry: false } : status;
     },
-    hasOlder: id => !!retainedGap(id) || lazy.historyHasOlder(state, id),
+    hasOlder: id => !!olderFrom(id) || lazy.historyHasOlder(state, id),
     loadingOlder: id => !!state.historyPaging[id]?.loading,
     canFill: id => state.connected && state.historyLoads[id]?.status === 'loaded',
     retained: id => ({ oldest: oldest(id), count: store.getState?.()?.eventBucketsByStream?.[id]?.events?.length || 0 }),
     loadOlder: (id, hasNewRows, stillWanted) => lazy.requestOlderHistory(state, id, cc, logger, {
-      onChange, hasNewRows, ...originOptions(id), beforeDaemonSeq: retainedGap(id), expand: stream => store.setHistoryExpanded?.(stream),
+      onChange, hasNewRows, ...olderOptions(id), expand: stream => store.setHistoryExpanded?.(stream),
       stillWanted: stream => focused.includes(stream) && (!stillWanted || stillWanted(stream)),
     }),
     loadOlderPage(id, stillWanted) {
@@ -197,11 +428,11 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
       const room = Math.max(0, PENTACLE_PER_STREAM_MAX_EVENTS - events.length);
       if (!room) return Promise.resolve({ ok: false, full: true });
       return lazy.requestOlderHistory(state, id, cc, logger, {
-        onChange, ...originOptions(id), singlePage: true, limit: room, beforeDaemonSeq: retainedGap(id),
+        onChange, ...olderOptions(id), singlePage: true, limit: room,
         stillWanted: stream => focused.includes(stream) && (!stillWanted || stillWanted(stream)),
       });
     },
   };
 }
 
-module.exports = { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, hasRows, newTailRows, createChatHistory };
+module.exports = { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, hasRows, newTailRows, rowsFrom, createChatHistory };

@@ -16,7 +16,8 @@ const INITIAL_HISTORY_EVENTS = 64;
 
 function generationOf(options) {
   return { ...(options?.generation && { generation: String(options.generation) }),
-    ...(options?.includeThreadOrigins === true && { includeThreadOrigins: true }) };
+    ...(options?.includeThreadOrigins === true && { includeThreadOrigins: true }),
+    ...(options?.identify === true && { identify: true }) };
 }
 
 function ensureChatEventsLoaded(streamState, streamId, cc, logger = console, options = {}) {
@@ -41,7 +42,7 @@ function ensureChatEventsLoaded(streamState, streamId, cc, logger = console, opt
       logger.warn?.('[ChatStream] requestStreamEvents failed:', id, request.error);
     } else {
       request.status = 'loaded';
-      request.completeEmpty = reply.complete === true && reply.received === 0;
+      request.completeEmpty = reply.complete === true && reply.received === 0 && !reply.historyLimited;
       recordInitialPaging(streamState, id, reply);
       options.onPage?.(id, reply);
     }
@@ -72,9 +73,11 @@ function recordInitialPaging(streamState, id, reply) {
   if (current && (!current.exhausted || current.paged || current.loading)) return;
   const received = Number.isFinite(reply?.received) ? reply.received : null;
   const cursor = Number.isFinite(reply?.nextBeforeDaemonSeq) ? reply.nextBeforeDaemonSeq : null;
+  // An answer the daemon limited says nothing about where history starts.
+  if (reply?.historyLimited && cursor === null) return;
   paging[id] = {
     cursor,
-    exhausted: cursor === null || (received !== null && received < INITIAL_HISTORY_EVENTS),
+    exhausted: !reply?.historyLimited && (cursor === null || (received !== null && received < INITIAL_HISTORY_EVENTS)),
     loading: false,
     paged: false,
   };
@@ -115,6 +118,7 @@ async function requestOlderHistory(streamState, streamId, cc, logger = console, 
       const next = Number.isFinite(reply.nextBeforeDaemonSeq) ? reply.nextBeforeDaemonSeq : null;
       // Preserve the earliest known boundary even at the true start.
       if (next !== null && (paging.cursor === null || next < paging.cursor)) paging.cursor = next;
+      if (reply.historyLimited) return options.singlePage ? { ok: false } : undefined;
       if (next === null || reply.exhausted) paging.exhausted = true;
       else if (!Number.isFinite(options.beforeDaemonSeq) || next <= paging.cursor) paging.exhausted = false;
       if (options.singlePage) return { ok: true, before, next, received: reply.received || 0 };

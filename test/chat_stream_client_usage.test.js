@@ -656,6 +656,79 @@ test('ChatStreamClient stores daemon-owned hosts.stats frames', (t) => {
   });
 });
 
+test('an open history read takes nothing but its three kinds of answer', async (t) => {
+  const { client, frames, ws } = openClient();
+  t.after(() => client.destroy());
+  sendFrame(ws, { type: 'snapshot', events: [], sessions: [] });
+  frames.length = 0;
+  const page = client.requestStreamEvents({ streamId: 'stream-a' });
+  const request_id = ws.sent.at(-1).request_id;
+  const events = [{ daemon_seq: 1, stream_id: 'stream-a', kind: 'USER', text: 'private' }];
+  for (const type of ['request_stream_events.other.chunk', 'request_stream_events.other.ok', 'other.ok', 'other.error', 'chat.other', 'send.result'])
+    sendFrame(ws, { type, request_id, stream_id: 'stream-a', events });
+  assert.deepEqual(frames, [], 'nothing of it reaches a page');
+  sendFrame(ws, { type: 'request_stream_events.ok', request_id, stream_id: 'stream-a', complete: true, events: [{ ...events[0], daemon_seq: 2 }] });
+  assert.equal((await page).nextBeforeDaemonSeq, 2, 'and none of it ended the read');
+});
+
+test('a history answer that does not fit its read fails it, and no page sees any of it', async (t) => {
+  const { client, frames, ws } = openClient();
+  t.after(() => client.destroy());
+  sendFrame(ws, { type: 'snapshot', events: [], sessions: [] });
+  const row = (daemon_seq, stream_id = 'stream-a') => ({ daemon_seq, stream_id, kind: 'USER', text: `row ${daemon_seq}` });
+  const chunk = (events, more = {}) => ({ type: 'request_stream_events.chunk', stream_id: 'stream-a', session_generation: 'one', events, ...more });
+  const ok = (events, more = {}) => chunk(events, { type: 'request_stream_events.ok', complete: true, ...more });
+  const wrong = {
+    'a chunk without a chat': [chunk([row(5)], { stream_id: undefined }), ok([])],
+    'an answer without a chat': [ok([row(5)], { stream_id: undefined })],
+    'a row of another chat in a chunk': [chunk([row(5, 'stream-b')]), ok([])],
+    'a row of another chat in the last frame': [chunk([row(5)]), ok([row(4, 'stream-b')])],
+    'a row without a chat': [ok([{ ...row(5), stream_id: undefined }])],
+    'two rows with one sequence': [chunk([row(5)]), ok([{ ...row(5), message_id: 'other' }])],
+    'a row that was not asked for': [ok([row(10)])],
+    'a row without a whole sequence': [ok([row(1.5)])],
+    'frames of two generations': [chunk([row(5)]), ok([row(4)], { session_generation: 'two' })],
+  };
+  for (const [what, answer] of Object.entries(wrong)) {
+    frames.length = 0;
+    const page = client.requestStreamEvents({ streamId: 'stream-a', beforeDaemonSeq: 10 });
+    const request_id = ws.sent.at(-1).request_id;
+    for (const frame of answer) sendFrame(ws, { ...frame, request_id });
+    assert.deepEqual(await page, { ok: false, error: 'history_answer_mismatch' }, what);
+    assert.deepEqual(frames, [], what);
+    assert.equal(client._pending.has(request_id), false, `${what}: its last frame frees the place`);
+  }
+  assert.deepEqual(client.snapshot().events, []);
+  const twice = client.requestStreamEvents({ streamId: 'stream-a' });
+  for (const frame of [chunk([row(5)]), ok([row(4), row(5)])]) sendFrame(ws, { ...frame, request_id: ws.sent.at(-1).request_id });
+  assert.equal((await twice).ok, true, 'the same row may come twice');
+  assert.deepEqual(client.snapshot().events.map(event => event.daemon_seq), [4, 5]);
+  const read = client.requestStreamEvents({ streamId: 'stream-a' });
+  sendFrame(ws, { type: 'request_stream_events.error', request_id: ws.sent.at(-1).request_id, error: 'busy' });
+  assert.deepEqual(await read, { ok: false, error: 'busy' }, 'an error may leave out the chat');
+});
+
+test('a history answer names its generation, and its rows without their contents when a page asks', async (t) => {
+  const { client, ws } = openClient();
+  t.after(() => client.destroy());
+  sendFrame(ws, { type: 'snapshot', events: [], sessions: [] });
+  const events = [{ daemon_seq: 1, stream_id: 'stream-a', kind: 'USER', message_id: 'm-1', text: 'private' },
+    { daemon_seq: 2, stream_id: 'stream-a', kind: 'ASSIST_TEXT', text: 'private' }];
+  const read = async (args, more) => {
+    const page = client.requestStreamEvents({ streamId: 'stream-a', ...args });
+    sendFrame(ws, { type: 'request_stream_events.ok', request_id: ws.sent.at(-1).request_id, stream_id: 'stream-a',
+      complete: true, session_generation: 'one', events, ...more });
+    return page;
+  };
+  const reply = await read({ identify: true });
+  assert.deepEqual([reply.sessionGeneration, reply.rows], ['one', [[1, 'm-1', 'USER'], [2, null, 'ASSIST_TEXT']]]);
+  assert.equal(JSON.stringify(reply).includes('private'), false);
+  assert.equal((await read()).rows, undefined);
+  assert.equal(ws.sent.at(-1).identify, undefined, 'the daemon is asked as before');
+  const limited = await read({}, { events: [], history_limited: true });
+  assert.deepEqual([limited.historyLimited, limited.exhausted], [true, false]);
+});
+
 test('history preserves positive daemon completion only for a valid event array', async (t) => {
   const { client, ws } = openClient();
   t.after(() => client.destroy());
