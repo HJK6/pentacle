@@ -493,6 +493,36 @@ test('dayWordBlocks keeps a full time as written near any day word', () => {
   assert.equal(own('Done at 18:30 UTC today', CT), 'Done at 12:30 PM CST today');
 });
 
+// A kept range whose day word lies more than the lookback before its end: the end stays with the start.
+const KEPT_RANGES = [
+  'tomorrow, Dec 24 at 22:00 UTC to Dec 25 01:00 UTC',
+  'tomorrow, 2026-12-24T22:00:00Z to 2026-12-25T01:00:00Z',
+  'tomorrow, December 24th, 2026 at 22:00:00 UTC through December 25th, 2026 at 01:00:00 UTC',
+];
+
+test('the end of a kept range stays as written however far back its day word is', () => {
+  for (const rules of [undefined, { dayWordBlocks: false }, { dayWordBlocks: true }]) {
+    for (const text of KEPT_RANGES) for (const zone of [CT, LA, KO]) assert.equal(localizeUtcInText(text, NEAR_AT, zone, '', rules), text, text);
+    // A later phrase that is not the range's end converts as before.
+    const later = `${KEPT_RANGES[0]}; the report lands Dec 26 at 09:00 UTC.`;
+    assert.equal(localizeUtcInText(later, NEAR_AT, CT, '', rules), `${KEPT_RANGES[0]}; the report lands Dec 26, 3:00 AM CST.`);
+    assert.equal(localizeUtcInText(later, NEAR_AT, KO, '', rules), `${KEPT_RANGES[0]}; the report lands Dec 26, 2:30 PM GMT+5:30.`);
+  }
+  for (const rules of [undefined, { dayWordBlocks: true }]) {
+    // A "to" before a line break still joins the range.
+    const broken = 'tomorrow, Dec 24 at 22:00 UTC to\nDec 25 01:00 UTC';
+    assert.equal(localizeUtcInText(broken, NEAR_AT, CT, '', rules), broken);
+    // A dash that begins a line is a list item, not a range end: every item converts as before.
+    const list = (first: string, second: string) => `tomorrow, Dec 24 at 22:00 UTC\n- ${first}: wrap-up\n- ${second}: notes`;
+    assert.equal(localizeUtcInText(list('Dec 25 at 01:00 UTC', 'Dec 25 at 02:00 UTC'), NEAR_AT, CT, '', rules), list('Dec 24, 7:00 PM CST', 'Dec 24, 8:00 PM CST'));
+    assert.equal(localizeUtcInText(list('Dec 25 at 01:00 UTC', 'Dec 25 at 02:00 UTC'), NEAR_AT, KO, '', rules), list('Dec 25, 6:30 AM GMT+5:30', 'Dec 25, 7:30 AM GMT+5:30'));
+  }
+  // A day word that is not attached keeps the start only under dayWordBlocks, and then its end too.
+  const loose = 'We ship tomorrow; the window is Dec 24 at 22:00 UTC to Dec 25 01:00 UTC.';
+  assert.equal(localizeUtcInText(loose, NEAR_AT, CT, '', { dayWordBlocks: true }), loose);
+  assert.equal(localizeUtcInText(loose, NEAR_AT, CT), 'We ship tomorrow; the window is Thu, Dec 24, 4:00 PM CST to Dec 24, 7:00 PM CST.');
+});
+
 test('datedOnly converts full dates and times and leaves bare clocks as written', () => {
   const dated = (text: string, at?: string) => localizeUtcInText(text, at, CT, '', { datedOnly: true });
   assert.equal(dated('Build lands 2026-12-25T04:00Z', NEAR_AT), 'Build lands Dec 24, 10:00 PM CST');

@@ -168,8 +168,10 @@ function dayWordReader(dayWordBlocks?: boolean) {
   return (text: string, at: number, match: string): 'keep' | 'near' | null => {
     const lineStart = text.lastIndexOf('\n', at - 1) + 1;
     const before = text.slice(Math.max(lineStart, at - LOOKBACK), at);
-    if (!DAY_WORD_IN.test(before)) return null;
-    const rangeEnd = keptEnd >= 0 && RANGE_JOIN_ONLY.test(text.slice(keptEnd, at));
+    // A dash that begins a line starts a list item, not the end of a range.
+    const join = text.slice(keptEnd, at);
+    const rangeEnd = keptEnd >= 0 && RANGE_JOIN_ONLY.test(join) && !/\n\s*(?:–|—|-)/.test(join);
+    if (!rangeEnd && !DAY_WORD_IN.test(before)) return null;
     if (!dayWordBlocks && !rangeEnd && !DAY_WORD_ATTACHED.test(before)) return 'near';
     keptEnd = at + match.length;
     return 'keep';
