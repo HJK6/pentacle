@@ -857,8 +857,11 @@ def test_pin_order_through_the_release_wrapper_with_the_optional_peer(tmp_path, 
     monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda path, sha: {"sha": sha})
     monkeypatch.setattr(event_push_pin, "SATELLITE_READBACK_INTERVAL_SECONDS", 0.05)
     monkeypatch.setattr(event_push_pin, "SATELLITE_READBACK_DEADLINE_SECONDS", 1.5 if mode == "no_restart" else 20)
-    monkeypatch.setattr(event_push_pin.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(
-        command, 0, json.dumps({"ok": True, "status": "PASS", "failures": [], "untested": []}), ""))
+    import types
+    # Only the pin tool's canary is faked; the wrapper classifier below runs for real.
+    monkeypatch.setattr(event_push_pin, "subprocess", types.SimpleNamespace(
+        CompletedProcess=subprocess.CompletedProcess, run=lambda command, **kw: subprocess.CompletedProcess(
+            command, 0, json.dumps({"ok": True, "status": "PASS", "failures": [], "untested": []}), "")))
     monkeypatch.setattr(sys, "argv", ["event_push_pin.py"])
     prior, target = "1" * 40, "2" * 40
     old = _seed_three_literals(tmp_path)
