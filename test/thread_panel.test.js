@@ -1081,6 +1081,28 @@ test('words that come back unsaved keep the mark of their one repeat and never r
   assert.deepEqual(await box.records.list(threadId), [row]);
 });
 
+test('a late refusal of the first copy leaves a finished send that went out again as it is', async t => {
+  let now = Date.now(); const held = []; t.mock.method(Date, 'now', () => now);
+  const service = lifecycleService();
+  const page = await recordPanel(t, { ...service, reply: frame => frame.type !== appendV2 ? service.reply(frame)
+    : new Promise((resolve, reject) => held.push(() => { try { resolve(service.reply(frame)); } catch (error) { reject(error); } })) });
+  await page.send('Slow words');
+  service.state = finished('rev-2');
+  for (let i = 0; i < 4 && !page.button('Resume'); i++) { now += 60_000; await page.refresh(); }
+  page.button('Resume').click(); await flush();
+  page.button('Send').click();
+  for (let i = 0; i < 10 && held.length < 2; i++) await flush();
+  held[0]();
+  for (let i = 0; i < 8; i++) await flush();
+  let [row] = await page.box.records.list(threadId);
+  assert.deepEqual([held.length, row.state, row.conflict, row.intent.closed_decision], [2, 'unknown', undefined, reopens('rev-2')]);
+  held[1]();
+  for (let i = 0; i < 8; i++) await flush();
+  [row] = await page.box.records.list(threadId);
+  assert.deepEqual([held.length, service.saved.length, row.state], [2, 1, 'saved']);
+  assert.equal(page.button('Resume'), undefined);
+});
+
 test('a repeated finished send leaves a newer draft alone', async t => {
   const service = lifecycleService(); let raced = false, release;
   service.beforeAppend = () => { if (!raced) { raced = true; service.state = finished('rev-2'); } };

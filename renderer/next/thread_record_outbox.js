@@ -122,7 +122,9 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       if (!prior || prior.state === 'not_submitted') throw new Error('Thread record unavailable');
       if (!['unknown', 'saved'].includes(prior.state)) return prior;
       // A replay can fail validation after the original has already been saved.
-      const refused = !replay && request.type === prior.intent.type && response?.type === request.type + '.error'
+      // A refusal of an earlier copy says nothing about the present claim.
+      const refused = !replay && JSON.stringify(request.closed_decision) === JSON.stringify(prior.intent.closed_decision)
+        && request.type === prior.intent.type && response?.type === request.type + '.error'
         && response.thread_id === request.thread_id && response.request_id === id && response.refused === true;
       const result = decodeThreadRecord(response, request, prior.dispatchId ?? undefined, prior.intent.closed_decision);
       let next;
