@@ -398,6 +398,22 @@ for (const [name, body] of changes) {
     assert.ok(settled(page));
   });
 
+  if (name !== 'a new version') for (const menu of [true, false]) test(`${name} found by a read that waited for another one ${menu ? 'closes the board at once under the open menu' : 'waits without the menu'}`, async t => {
+    const page = await openBoard(t), before = page.server.reads;
+    page.type('half a sentence');
+    let release;
+    page.server.hold = new Promise(resolve => { release = resolve; });
+    await page.publish();
+    page.server.body = body;
+    await page.publish();
+    if (menu) await page.openMenu();
+    page.server.hold = null;
+    release();
+    await flush();
+    assert.equal(page.server.reads, before + 2);
+    assert.equal(page.closed(), menu);
+  });
+
   if (name !== 'a new version') test(`${name} found by opening the menu closes the board at once`, async t => {
     const page = await openBoard(t);
     page.type('half a sentence');

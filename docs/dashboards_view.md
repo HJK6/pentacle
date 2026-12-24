@@ -252,9 +252,9 @@ keeps the link's `target` when it is mounted again. An entry that is missing or
 hidden, and a refused catalog, close it. Each of these waits while the board holds
 typed text or was touched, scrolled or typed in during the last 30 seconds, and is
 looked at again every 5 seconds; until then the old version runs on with its own
-styles. Opening the menu closes a missing or refused board at once. The page cannot
-see text typed inside a hosted view. Mounting again loses the scroll position and
-open rows.
+styles. While the Dashboards menu is open, a missing or refused board closes at
+once. The page cannot see text typed inside a hosted view. Mounting again loses the
+scroll position and open rows.
 
 **Refresh interval.** `poll_interval_ms` is 2000 to 600000. The page calls the
 adapter's `pollFn` once the board is mounted and hands each answer to `update`. The
