@@ -24,12 +24,16 @@ function nativeSourceId(items, stream, source) {
   });
   return matches.length === 1 ? matches[0].id : null;
 }
-function renderedSourceRow(host, stream, id) {
-  if (id == null) return null;
-  const key = JSON.stringify([stream, id]);
-  const matches = [...(host.querySelectorAll?.('[data-transcript-key]') || [])].filter(row => row.getAttribute('data-transcript-key') === key);
-  return matches.length === 1 ? matches[0] : null;
+// One pass over the rendered rows, for a caller that looks up many. A key on two rows names neither.
+function renderedSourceRows(host) {
+  const rows = new Map();
+  for (const row of host.querySelectorAll?.('[data-transcript-key]') || []) {
+    const key = row.getAttribute('data-transcript-key');
+    rows.set(key, rows.has(key) ? null : row);
+  }
+  return (stream, id) => id == null ? null : rows.get(JSON.stringify([stream, id])) || null;
 }
+function renderedSourceRow(host, stream, id) { return renderedSourceRows(host)(stream, id); }
 // The facts the client already holds. A replaced decision stays replaced in every held copy.
 function sourceRecords(summary) {
   const current = summary?.current;
@@ -139,7 +143,8 @@ function paintSourceMarkers(host, summary, findRow, sourceWords = () => null, hu
   paintCheckMarkers(host, records.filter(record => record.kind === 'check'), findRow);
   const lines = records.filter(record => threadFactLabel(record)).sort((a, b) => a.sequence - b.sequence);
   paintEventLines(host, lines, source => outermostRow(host, findRow(source)), sourceWords, hue);
-  const loaded = timeline?.();
+  // Without cards only the old ones are removed, so the loaded messages are not walked.
+  const loaded = summary?.filings?.length ? timeline?.() : null;
   paintFilingCards(host, summary?.filings || [], (loaded?.rows || []).map(({ at, row }) => ({ at, row: outermostRow(host, row) })),
     !!loaded?.exhausted);
 }
@@ -161,4 +166,4 @@ function repaintKeepingLines(host, repaint) {
     last.set(line.dataset.after, line);
   }
 }
-module.exports = { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceMarkers, repaintKeepingLines };
+module.exports = { ledgerSourceId, nativeSourceId, renderedSourceRow, renderedSourceRows, paintSourceMarkers, repaintKeepingLines };

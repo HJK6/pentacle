@@ -36,11 +36,17 @@ const painted = new WeakMap();
 function paintFilingCards(host, cards, rows, exhausted) {
   const old = new Map([...host.querySelectorAll?.('.thread-filing-card') || []].map(element => [element.dataset.card, element]));
   const placed = placeThreadFilings(cards, rows.map(item => item.at), exhausted);
-  for (const [index, group] of placed) {
-    let previous = index < 0 ? null : rows[index].row;
+  // Messages in one collapsed group share a row, so their cards are placed together, oldest first. Null is the top.
+  const byRow = new Map();
+  for (const [index, group] of [...placed].sort(([a], [b]) => a - b)) {
+    const row = index < 0 ? null : rows[index].row;
+    byRow.set(row, [...byRow.get(row) || [], ...group]);
+  }
+  for (const [row, group] of byRow) {
+    let previous = row;
     // A card follows the fact lines of its message.
     while (previous?.nextSibling?.classList?.contains('thread-event-line')) previous = previous.nextSibling;
-    const first = index < 0 ? rows[0].row : null;
+    const first = row ? null : rows[0].row;
     for (const card of group) {
       const key = JSON.stringify([card.saved_at, card.order]), content = JSON.stringify(card.items);
       let element = old.get(key);

@@ -2284,7 +2284,8 @@ function filingShell(t, native, link = false) {
   const s = openShell(t, 1440, null, false, window => {
     useRealChatView(window);
     if (native) {
-      const nativeRows = [{ id: 'opening', kind: 'ASSIST_TEXT', tone: 'assistant', displayRule: 'bubble:assistant', text: 'Synthetic native opening' }];
+      const nativeRows = [{ id: 'opening', kind: 'ASSIST_TEXT', tone: 'assistant', displayRule: 'bubble:assistant', text: 'Synthetic native opening',
+        timestamp: '2026-12-20T00:00:00Z' }];
       const select = window.PentacleChatStore.selectSessionDetail, send = window.PentacleChatStore.sendTurn;
       window.PentacleChatStore.selectSessionDetail = stream => stream === binding.stream_id
         ? { streamId: stream, transcriptItems: nativeRows } : select(stream);
@@ -2350,6 +2351,31 @@ function filingShell(t, native, link = false) {
     disconnect() { open = false; disconnect({ epoch }); epoch++; },
     otherAccount() { namespace = 'b'.repeat(64); open = true; },
   };
+}
+
+for (const native of [false, true]) {
+  test(`${native ? 'registered Chat' : 'ledger detail'} draws the filing lines of three homes under one mark and opens each in Lanes`, async t => {
+    const s = filingShell(t, native);
+    const home = (kind, created) => ({ kind, id: kind === 'lane' ? 'lane-one' : `${kind}-1`, name: `The ${kind}`, created, points: [1],
+      ...(kind !== 'lane' && { lane_id: 'lane-one', goal_id: 'g_1' }) });
+    const card = (order, created) => ({ saved_at: '2026-12-22T00:00:00Z', order, items: ['spec', 'goal', 'lane'].map(kind => home(kind, created)) });
+    s.window.cc.threadSummary = async (_scope, thread_id, request_id) => ({ type: 'thread_ledger.thread.status.ok', request_id, thread_id,
+      current: { objective: null, checks: [], decisions: [], progress: null }, events: [], next_before: null,
+      freshness: { objective_present: false, last_visible_save_at: null, progress_at: null, operator_messages_since_save: 0 },
+      filings: [card(1, true), card(2, false)] });
+    // The Lanes transition ends by the frame's time, which the shell's stand-in does not pass.
+    s.window.requestAnimationFrame = fn => setImmediate(() => fn(s.window.performance.now()));
+    await s.select();
+    const cards = () => [...s.window.document.querySelectorAll('.chat-card:not([hidden]) .thread-filing-card')];
+    await eventually(() => cards().length === 2);
+    assert.deepEqual(cards().map(element => element.querySelectorAll('.thread-filing-mark').length), [1, 1]);
+    assert.deepEqual(cards().map(element => [...element.querySelectorAll('small')].map(label => label.textContent)),
+      [['Spec created', 'Goal created', 'Lane created'], ['Spec updated', 'Goal updated', 'Lane updated']]);
+    for (const [index, level] of [[0, 'spec'], [1, 'goal'], [2, 'lane']]) {
+      cards()[1].querySelectorAll('button.thread-filing-row')[index].click();
+      await eventually(() => s.$(`[data-level=${level}]`));
+    }
+  });
 }
 
 for (const native of [false, true]) {

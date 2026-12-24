@@ -86,7 +86,7 @@ const { decorateSendLines, decorateAgentRows } = require('./chat_status');
 const { linkAssistantNames } = require('./lane_links');
 const { promiseMarkers, withPromiseReceipts } = require('./promise_markers');
 const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows } = require('./chat_history');
-const { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceMarkers, repaintKeepingLines } = require('./thread_sources');
+const { ledgerSourceId, nativeSourceId, renderedSourceRow, renderedSourceRows, paintSourceMarkers, repaintKeepingLines } = require('./thread_sources');
 
 // Chat views resolve the same bundled renderer from their document. No
 // conversation adapter supplies a renderer or alternate DOM representation.
@@ -213,8 +213,11 @@ function mountChat(host, conversation = {}) {
     const entry = key && paintedHistory.find(row => threadChatEntryKey(row) === key);
     return entry && !entry.preview ? entry.text : null;
   }
-  const ledgerTimeline = () => ({ exhausted: !!paintedThread && !paintedThread.hasOlder && !paintedThread.historyRevoked,
-    rows: paintedHistory.map(entry => ({ at: entry.happenedAt, row: renderedSourceRow(host, '', threadChatEntryKey(entry)) })).filter(item => item.row) });
+  const ledgerTimeline = () => {
+    const rendered = renderedSourceRows(host);
+    return { exhausted: !!paintedThread && !paintedThread.hasOlder && !paintedThread.historyRevoked,
+      rows: paintedHistory.map(entry => ({ at: entry.happenedAt, row: rendered('', threadChatEntryKey(entry)) })).filter(item => item.row) };
+  };
   const paintFacts = () => paintSourceMarkers(host, paintedSummary, ledgerRow, ledgerWords, paintedHue, ledgerTimeline);
   function ledgerNote(thread) {
     const error = thread.historyError ? '<div class="next-history-note threads-entry-label" role="status">History unavailable.</div>' : '';
@@ -423,9 +426,9 @@ function createChatWindow({ source, actions, extras, env }) {
       () => nativeTimeline(host, stream));
   }
   function nativeTimeline(host, stream) {
-    const items = nativeSourceItems.get(host) || [];
+    const items = nativeSourceItems.get(host) || [], rendered = renderedSourceRows(host);
     return { exhausted: !(nativeHidden.get(host) > 0) && !historyReads.hasOlder(stream),
-      rows: items.map(item => ({ at: item.timestamp, row: renderedSourceRow(host, stream, item.id) })).filter(item => item.row) };
+      rows: items.map(item => ({ at: item.timestamp, row: rendered(stream, item.id) })).filter(item => item.row) };
   }
   function updateNativeSummary(host, stream, summary, hue) {
     holdingPlace(host.parentElement, host, () => paintNativeFacts(host, stream, summary, hue));

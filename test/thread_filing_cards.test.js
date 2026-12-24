@@ -93,6 +93,20 @@ test('a card follows the fact lines of its message and stays through a repaint',
   assert.deepEqual(view.shown(), ['1', 'line', 'The lane', '2', '3']);
 });
 
+test('cards of two messages in one collapsed group follow it in saved order, and stay so', t => {
+  const view = mounted(t);
+  const answers = [1, 2].map(number => message(number, { text: `Operator answered: choice ${number}` }));
+  const cards = [card(1, 1, [item('lane', { name: 'A' })]), card(2, 2, [item('lane', { name: 'B' })])];
+  view.chat.ledger({ history: history(...answers), hasOlder: false, summary: summary(cards) });
+  const group = view.host.querySelector('details.slot-chat-v3-answers');
+  const names = () => [...view.host.querySelectorAll('.thread-filing-card b')].map(b => b.textContent);
+  assert.equal(group.querySelector('.thread-filing-card'), null);
+  assert.equal(group.nextElementSibling?.textContent.includes('A'), true);
+  assert.deepEqual(names(), ['A', 'B']);
+  view.chat.updateSummary(summary(cards));
+  assert.deepEqual(names(), ['A', 'B']);
+});
+
 test('a line with a home says where to open it, and one in no lane has no arrow and no tap', t => {
   const view = mounted(t);
   const opened = [];
