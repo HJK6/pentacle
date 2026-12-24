@@ -4485,6 +4485,8 @@ class SpawnCtl:
         requested_effort = msg.get("effort")
 
         if not provider and not handoff:
+            if msg.get("_connectors_off") is True:
+                self._require_claude_without_connectors(provider)  # a raw command carries no lock
             if account_runtime is not None:
                 managed = await account_runtime.run(lambda ledger: ledger.conn.execute(
                     "SELECT 1 FROM v2_account_bindings WHERE host=? LIMIT 1", (host,)).fetchone() is not None)

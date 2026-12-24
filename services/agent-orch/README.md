@@ -818,8 +818,8 @@ seat. Do not treat it as safe for text written by strangers on its own.
 - A child seat gets it from its parent and from the seat that starts it. Such a
   seat can start only Claude seats; any other provider is refused.
 - It does not work with schedules. `--at`, `--delay` and `schedule recurring add`
-  refuse the option, and such a seat cannot create or change a schedule or a
-  recurring rule. When another seat's schedule starts a child of such a seat,
+  refuse the option, and such a seat cannot create a schedule, or create or edit
+  a recurring rule. When another seat's schedule starts a child of such a seat,
   that child starts without account tools too, or not at all.
 - Such a seat cannot become the front desk or the ruling authority; the binding is
   refused.

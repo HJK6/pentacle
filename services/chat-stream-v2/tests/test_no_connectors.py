@@ -210,6 +210,15 @@ def test_every_start_keeps_the_option_and_only_the_option(tmp_path, how, off):
     scenario(tmp_path, check)
 
 
+@pytest.mark.parametrize("how", ["child", "handoff"])
+def test_request_cannot_switch_the_option_off(tmp_path, how):
+    async def check(env):
+        reply = await env.spawn(**await _origin(env, how, True), no_connectors=False)
+        assert _locked(env.commands[-1])
+        assert (await env.store.fetch_session(*reply["stream_id"].split(":", 1)))["no_connectors"] is True
+    scenario(tmp_path, check)
+
+
 # -- refusals, each before the claim ------------------------------------------
 
 async def _handoff_still_works(env):
@@ -273,6 +282,35 @@ def test_cursor_start_is_refused_and_never_started_without_the_option(tmp_path, 
         await env.refused("no_connectors_unsupported_provider" if off else "cursor_not_authenticated",
                           **{**msg, "provider": "cursor", "model": "auto", "effort": "default"})
         assert bool(asked) is not off
+    scenario(tmp_path, check)
+
+
+def test_start_that_names_no_provider_is_refused(tmp_path):
+    async def check(env):
+        env.ctl.default_command = "echo started"
+        await env.refused("no_connectors_unsupported_provider", no_connectors=True)
+        # The last step before the command refuses by itself, whoever asks it.
+        with pytest.raises(VerbError) as caught:
+            await env.ctl._resolve_launch({"_connectors_off": True}, HOST, "seat")
+        assert caught.value.code == "no_connectors_unsupported_provider"
+        assert "echo started" in (await env.ctl._resolve_launch({}, HOST, "seat"))[0]
+    scenario(tmp_path, check)
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_routed_start_is_locked_or_refused(tmp_path, provider):
+    from tests.test_model_routing_integration import OP, draft, publish
+
+    async def check(env):
+        await publish(env.ctl, {**draft(), "preferred_provider": provider})
+        routed = {"routing": {"version": 1, "complexity": "medium"}, "role": "worker", "ready_marker": "READY",
+                  "_auth_context": dict(OP), "no_connectors": True}
+        if provider == "codex":
+            await env.refused("no_connectors_unsupported_provider", **routed)
+            return
+        reply = await env.spawn(**routed)
+        assert _locked(env.commands[-1])
+        assert (await env.store.fetch_session(*reply["stream_id"].split(":", 1)))["no_connectors"] is True
     scenario(tmp_path, check)
 
 
@@ -389,6 +427,29 @@ def test_another_spelling_of_an_id_is_the_same_id(tmp_path, how, off):
             assert row["claude_session_id"] == RESUME_ID and f"--resume {RESUME_ID}" in env.commands[-1]
             known = await env.sql("SELECT claude_session_id FROM v2_no_connectors_transcripts WHERE claude_session_id=?", RESUME_ID)
             assert bool(known) is off
+    scenario(tmp_path, check)
+
+
+@pytest.mark.parametrize("off", [True, False])
+def test_resume_repeated_in_another_spelling_is_the_same_request(tmp_path, off):
+    async def check(env):
+        msg = {**await _origin(env, "resume", off), "request_id": "one", "idempotency_key": "one"}
+        hashes, claim = [], env.store.atomic_claim_or_replay
+
+        async def noted(*args, **kwargs):
+            hashes.append(kwargs["request_payload_hash"])
+            return await claim(*args, **kwargs)
+        env.store.atomic_claim_or_replay = noted
+        await env.spawn(**{**msg, "resume_session_id": f" {RESUME_ID.upper()}"})
+        await env.store.set_spawn_outcome(HOST, "source", "delivered", request_id="one", idempotency_key="one",
+                                          request_payload_hash=hashes[0], delivery_receipt={"state": "not_requested"})
+        env.tmux.alive.discard("source")
+        # The seat has ended, so the answer to a repeat is "that seat is dead", not "another request".
+        for change, code in (({}, "replayed_stream_dead"), ({"objective": "Other work"}, "idempotency_key_conflict")):
+            with pytest.raises(VerbError) as caught:
+                await env.spawn(**{**msg, **change})
+            assert caught.value.code == code, (caught.value.code, str(caught.value))
+        assert len(env.commands) == 1 and _locked(env.commands[0]) is off
     scenario(tmp_path, check)
 
 
