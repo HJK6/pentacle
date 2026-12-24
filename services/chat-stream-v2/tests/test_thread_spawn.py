@@ -269,7 +269,7 @@ def test_plus_chat_transport(tmp_path, monkeypatch, host, case):
         echo "$1" >> calls
         case "$1" in
           capture-pane) if test -f entered; then cat screen; else echo '❯ '; fi ;;
-          display-message) if test -f stuck; then echo '1 copy-mode'; fi ;;
+          display-message) if test -f stuck; then echo '1 copy-mode %1'; else echo '0 %1'; fi ;;
           load-buffer) cp "$4" staged ;;
           paste-buffer) cp staged pasted; test ! -f refuse-paste ;;
           send-keys) test "$4" = Enter; touch entered ;;

@@ -33,7 +33,7 @@ class ModeTmux(Tmux):
     async def run(self, *args: str, **_kwargs: object) -> tuple[int, str]:
         self.calls.append(args)
         if args[0] == "display-message":
-            return 0, f"{int(self.in_mode)} {'copy-mode' if self.in_mode else ''}\n"
+            return 0, f"{int(self.in_mode)} {'copy-mode' if self.in_mode else ''} %1\n"
         if args[0] == "send-keys" and "-X" in args:
             if self.cancel_succeeds:
                 self.in_mode = False
@@ -139,7 +139,7 @@ class CopyModeClaudeTmux(Tmux):
 
     async def run(self, *args: str, **_kwargs: object) -> tuple[int, str]:
         if args[0] == "display-message":
-            return 0, f"{int(self.in_mode)} {'copy-mode' if self.in_mode else ''}\n"
+            return 0, f"{int(self.in_mode)} {'copy-mode' if self.in_mode else ''} %1\n"
         if args[0] == "send-keys" and "-X" in args:
             if self.cancel_succeeds:
                 self.in_mode = False

@@ -228,6 +228,14 @@ ordinary user row and its receipt reaches `landed`. The file is re-read on each
 send. Deleting it or an entry stops the label on subsequent sends. Desk-relayed
 messages are ineligible as the source of a protected advisor-rule forward.
 
+## Message recipient
+
+Sends and tells are fixed to the session that held the name on arrival and to
+its tmux pane ID (`comms.note_recipient`, `tmux_transport.Recipient`). A
+replacement under the same name gets no text and no key; the message ends with
+`stale_session_generation`, final for its ID. See
+[Message recipient](../../docs/chat_protocol.md#message-recipient).
+
 ## Remote session interrupt
 
 `send.interrupt` targets a session by `host` and `session_name`. For a configured

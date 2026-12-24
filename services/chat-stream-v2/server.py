@@ -66,7 +66,9 @@ def hosted_dashboard_frame_policy():
     policy = hosted_dashboard_policy()
     return None if policy is None else {**policy, "dashboardEmbed": True}
 from _shared.report_payload_v1 import is_advisor_rule_report
-from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
+from comms import (
+    ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, note_recipient, validate_send_attachments,
+)
 from send_timing import send_counter
 from tmux_transport import sanitize_injectable
 from ingest import BROADCAST_FAILED
@@ -5068,6 +5070,7 @@ class Server:
         if "advisor_rule_message_id" in msg:
             return await self.comms.tell_advisor_rule(
                 msg, composite=self._front_desk_composite(), lane_rulings=self.lane_rulings)
+        msg = note_recipient(self.sessions, msg)
         if _is_primary_alias(msg.get("to_stream_id")):
             return await self._alias_tell(msg)
         host, name = await self.sessions.resolve(msg)
@@ -5396,6 +5399,7 @@ class Server:
         from provider_accounts import AccountError, reject_overrides
         try: reject_overrides(msg)
         except AccountError as exc: raise VerbError(str(exc), str(exc), **exc.context) from None
+        msg = note_recipient(self.sessions, msg)
         msg, desk_label, desk_map_ok = desk_stamp.stamp_with_label(msg)
         desk_dispatch = desk_label is not None
         # Desk credentials are identified by the map. Before rollout, verify

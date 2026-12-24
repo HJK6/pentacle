@@ -17,6 +17,8 @@ ARCHIVE_SECONDS = 3.0
 PENDING_DELIVERIES = frozenset({"accepted", "committed_pending_proof", "proof_pending", "proof_unavailable"})
 #: A confirmed-death close ended this pasted, unproven send (S2 PR 3 sweep).
 SWEPT_REASON = "seat_closed_unproven"
+# Final for its message ID: the name may belong to another session by now.
+STALE_RECIPIENT = "stale_session_generation"
 IDENTITY_FIELDS = ("to_stream_id", "request_id", "receipt_id", "wire_digest", "display_text",
                    "content_kind", "attachments_json", "optimistic_id", "from_stream_id",
                    "actor_stream_id", "actor_trusted", "meta_json")

@@ -129,7 +129,7 @@ from store_specs import (
 )
 from claude_jsonl_norm import strip_peer_delivery_envelope
 from submission_events import COMMITTED_PENDING_PROOF, COMMITTED_PENDING_PROOF_STATUSES, provider_text_digest
-from receipt_proof import SWEPT_REASON
+from receipt_proof import STALE_RECIPIENT, SWEPT_REASON
 from v2_runtime import iso_now, primary_assistant_name
 
 
@@ -7296,6 +7296,24 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                    or promise_check is not None or thread_work_check is not None)
         return await self.submit(prepare_guarded if guarded else _op)
 
+    async def settle_unsent_tell(self, tell_id: str, envelope: dict[str, Any] | None) -> None:
+        """Replace a prepared tell that reached nobody by its refusal, or free its ID with None."""
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                conn.execute(
+                    "DELETE FROM v2_tell_deliveries WHERE tell_id=? "
+                    "AND json_extract(reply,'$.delivery.delivery_status')='proof_unavailable' "
+                    "AND json_extract(reply,'$.delivery.submission_attempts')=0 "
+                    "AND json_extract(reply,'$.delivery.front_desk_attachment') IS NULL "
+                    "AND json_extract(reply,'$.advisor_rule_intent') IS NULL", (tell_id,))
+                if envelope is not None:
+                    conn.execute(
+                        "INSERT INTO v2_tell_deliveries (tell_id, reply, created_at) VALUES (?,?,?)"
+                        " ON CONFLICT(tell_id) DO NOTHING",
+                        (tell_id, json.dumps(envelope, separators=(",", ":")), time.time()))
+
+        await self.submit(_op)
+
     async def promote_tell_delivery(
         self, tell_id: str, payload_digest: str, *, proof: dict[str, Any] | None = None,
         reconcile: bool = False,
@@ -9725,6 +9743,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         raise ValueError("thread_chat_request_conflict")
 
             history = _send_receipt_history(conn, target, request, receipt_stream=target)
+            refused = next((row for row in history if row["reason"] == STALE_RECIPIENT
+                            and row["delivery"] == "not_landed"), None)
+            if refused is not None:
+                # The name may belong to another session by now; this ID was not meant for it.
+                return {"coalesced": True, "winner": _send_receipt_row(refused, include_rowid=True)}
             if history:
                 require_same_chat(history[0])
             exact = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))

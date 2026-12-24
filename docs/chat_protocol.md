@@ -404,6 +404,24 @@ household store. The daemon keeps no household state, cache or broadcast.
 - **Routines.** Additive `routines` rows come from `GET /routines` with the same neutral scope/author mapping; the read is required for a successful refresh. They carry the known `next_due`, `paused` and `item_id`, not a forecast series. Older clients ignore this field.
 - **Bounds.** Eight concurrent GETs per snapshot, 5 s per call, 8 s overall, all-or-nothing.
 
+## Message recipient
+
+A `send` or `tell` belongs to the session that holds the addressed name when the
+daemon takes the message. The daemon notes that session's creation time and
+generation itself and ignores such a value from a client. A verified handoff
+successor still gets the message. If another session has taken the name, the
+daemon answers `stale_session_generation` and sends nothing. This refusal is
+final for the message ID: a repeat gets the same answer, so write to the new
+session with a new message. A message to the front desk as a role keeps
+following the role; there the refusal is `assistant_binding_stale` with
+`retryable: true`, and the same ID may be used again.
+
+Input goes to one tmux pane ID, not to a name. The daemon reads the pane ID,
+loads the text, looks at the session once more and only then pastes and presses
+Enter in that pane. An urgent message's Escape has the same look before it.
+Without a pane ID, or when the pane is gone, nothing was sent and the message
+is reported as not started. The same order applies on a remote host.
+
 ## Session interrupt
 
 The operator web composer uses ordinary `send` for Send, Enter and Alt+Enter; Shift+Enter inserts a newline. The operator-only `chat-stream:send` IPC handler drops urgency, including stale-tab `reply.urgent=true`. Intentional lower-level agent sends/tells and scheduled urgent wakes retain their existing urgency. Explicit Stop remains generation-fenced and cancels pending Send now controls.

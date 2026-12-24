@@ -25,6 +25,8 @@ async def notices(h):
 class Pane(_CodexNoticeTmux):
     ssh_target = None
     paste = Tmux.paste
+    _cancel_copy_mode = Tmux._cancel_copy_mode
+    pane_id = "%1"
 
     def __init__(self):
         super().__init__()
@@ -33,13 +35,15 @@ class Pane(_CodexNoticeTmux):
         self.release = asyncio.Event()
         self.inputs = []
 
-    async def _cancel_copy_mode(self, name):
-        return False
-
     async def run(self, verb, *args, **options):
         if verb == self.wait_at:
             self.reached.set()
             await asyncio.wait_for(self.release.wait(), 5)
+        target = args[args.index("-t") + 1] if "-t" in args else ""
+        if target.startswith("%") and target != self.pane_id:
+            return 1, f"can't find pane: {target}"
+        if verb == "display-message":
+            return 0, f"0  {self.pane_id}"
         if verb in ("paste-buffer", "send-keys"):
             self.inputs.append((verb, args[args.index("-t") + 1]))
         return 0, ""
@@ -110,6 +114,20 @@ def test_transfer_at_body(tmp_path, stage):
             else:
                 assert len(rows) == 1
             assert [verb for verb, _ in h.pane.inputs] == ["paste-buffer", "send-keys"]
+    run(tmp_path, body)
+
+
+def test_check_in_for_a_replaced_pane_reaches_nobody(tmp_path):
+    async def body(h):
+        row = await fixture(h)
+        h.pane.wait_at = "paste-buffer"
+        async with asyncio.timeout(12):
+            task = asyncio.create_task(h.queue.deliver_now(row["notice_id"]))
+            await h.pane.reached.wait()
+            h.pane.pane_id = "%2"
+            h.pane.release.set()
+            assert not await task
+        assert not h.pane.inputs
     run(tmp_path, body)
 
 
