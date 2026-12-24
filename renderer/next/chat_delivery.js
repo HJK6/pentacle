@@ -2,12 +2,12 @@
 
 // Ledger delivery behind the Chat pane's own editor, with its authorized outbox and actions.
 const { createThreadRecordRecovery } = require('./thread_record_recovery');
-const { threadMedia } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
+const { threadMedia, closedDecision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { mountDeliveryRow, mountDeliveryWorking } = require('./delivery_controls');
 const { ALREADY_SENDING } = require('./draft_claim');
 
 async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, actions, makeIntent, getShow, isCurrent, isCurrentRead = isCurrent,
-  leadChange, closedRevision, destinations = [], transcriptHost,
+  leadChange, transcriptHost,
   cc, mediaEnabled = false, recordEnabled = false, pendingEnabled = false, onSends = () => {}, onSaved = () => {}, onReply = () => {}, onDelivery = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView, recorderOptions, confirmationReads, latestRead }) {
   if (typeof compose !== 'function' || !thread?.id || !outbox || !draftQueue || !actions || typeof makeIntent !== 'function' || typeof getShow !== 'function'
       || typeof isCurrent !== 'function' || typeof isCurrentRead !== 'function' || typeof acquirePreparation !== 'function') throw new TypeError('Thread composer dependencies required');
@@ -34,23 +34,6 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
   const recovery = host.ownerDocument.createElement('div'); recovery.setAttribute('aria-label', 'Pending thread inputs');
   recovery.className = 'thread-recovery';
   const saveAgain = host.ownerDocument.createElement('button'); saveAgain.type = 'button'; saveAgain.textContent = 'Save draft';
-  let route;
-  if (closedRevision) {
-    route = host.ownerDocument.createElement('select');
-    route.setAttribute('aria-label', 'Send destination');
-    const option = (value, label) => {
-      const node = host.ownerDocument.createElement('option');
-      node.value = value; node.textContent = label; route.append(node);
-    };
-    option('', 'Choose a destination');
-    option('reopen', 'Reopen this thread'); option('new', 'Start a new thread');
-    for (const item of destinations) {
-      if (item.id !== thread.id && !item.mergedInto && item.threadState !== 'finished'
-        && item.id?.startsWith('thr-')) option(item.id, 'Post in ' + item.title);
-    }
-    route.onchange = () => update();
-    host.append(route);
-  }
   status.className = 'next-working';
   host.append(status, saveAgain, recovery);
   const sendAction = async event => {
@@ -169,6 +152,17 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
     }
     announce();
   }
+  // The thread changed after the read behind this Send and nothing was saved.
+  // Read it again and submit the same request once more.
+  async function followConflict(result) {
+    if (result?.state !== 'draft' || !result.conflict || !usable()) return result;
+    const release = await acquirePreparation();
+    try {
+      const show = await getShow(thread.id);
+      return await actions.retryRecord({ intent: result.intent, show, fresh: true, confirmed: true,
+        onStarted: () => { void records.reload().catch(() => {}); }, onHandoff: release });
+    } finally { release(); }
+  }
   async function retryRecord(intent) {
     if (!usable() || sending) return;
     sending = true; intentError = ''; update();
@@ -177,8 +171,8 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
       release = await acquirePreparation();
       const show = await getShow(thread.id);
       if (!usable()) throw new Error('Thread unavailable');
-      const result = await actions.retryRecord({ intent, show, fresh: true, confirmed: true,
-        onStarted: () => { void records.reload().catch(() => {}); }, onHandoff: () => release() });
+      const result = await followConflict(await actions.retryRecord({ intent, show, fresh: true, confirmed: true,
+        onStarted: () => { void records.reload().catch(() => {}); }, onHandoff: () => release() }));
       if (readable() && result.state === 'answered') onReply(intent.request_id);
       else if (readable() && result.state === 'saved') onSaved();
     } catch (_) {
@@ -232,11 +226,10 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
   }
   host.append(composer.element);
   renderRecovery(restored, true);
-  const update = () => { send.disabled = !usable() || sending || attemptedVersion === draftVersion || storageFailed || (!input.value.trim() && !composer.snapshot().attachmentCount && !resumedIntent?.attachments) || !!(route && !route.value);
+  const update = () => { send.disabled = !usable() || sending || attemptedVersion === draftVersion || storageFailed || (!input.value.trim() && !composer.snapshot().attachmentCount && !resumedIntent?.attachments);
     if (notice && !usable()) notice.remove();
     else if (notice && !notice.parentNode) host.insertBefore(notice, composer.element);
     if (restore) restore.disabled = restoring || !usable() || sending || !!input.value || !!composer.snapshot().attachmentCount;
-    if (route) route.disabled = sending;
     saveAgain.hidden = !storageFailed; saveAgain.disabled = !readable(); };
   const saveCurrent = () => {
     if (!readable()) { storageFailed = true; announce(); update(); return; }
@@ -269,10 +262,6 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
     } catch (_) { /* The original draft remains available for a later explicit send. */ }
   }
   async function submit(text, media, recordingId, consumeImages, claimed) {
-    if (route && !route.value) return;
-    const choice = route?.value;
-    const decision = choice && { expected_revision: closedRevision,
-      ...(choice.startsWith('thr-') ? {route: 'existing', destination_id: choice} : {route: choice}) };
     if (!usable() || sending || storageFailed || (!recordingId && attemptedVersion === draftVersion)
       || (!text.trim() && !media?.attachments && !resumedIntent?.attachments)) return false;
     const releaseDraft = recordingId ? () => {} : claimed || claim.take();
@@ -294,7 +283,7 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
       const recordDraft = prior?.type === 'thread_ledger.thread.append.v2';
       if (recordDraft && !recordEnabled) throw new Error('Thread unavailable');
       const resumed = prior && !recordDraft ? prior : null;
-      intent = resumed || makeIntent(thread.id, text, show, decision, media || (recordDraft ? threadMedia(prior) : undefined), recordingId);
+      intent = resumed || makeIntent(thread.id, text, show, closedDecision(show, thread.id, recordDraft ? prior.closed_decision : undefined), media || (recordDraft ? threadMedia(prior) : undefined), recordingId);
       if (recordDraft) intent = { ...intent, request_id: prior.request_id };
       record = intent.type === 'thread_ledger.thread.append.v2';
       const callbacks = {
@@ -303,7 +292,6 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
           committed = true; releaseDraft();
           if (!recordingId || !record) consumeImages?.();
           if (!recordingId) { attemptedVersion = version; resumedIntent = null; }
-          if (route) route.value = '';
           if (record) records.track(intent.request_id);
           else turnStates.set(intent.request_id, 'pending');
           if (!recordingId && readable() && draftVersion === version) { composer.setText(''); draftVersion++; }
@@ -318,6 +306,7 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
         ? await actions.sendUnstarted({ threadId: thread.id, requestId: resumed.request_id, input: text, show, fresh: true,
           confirmed: true, ...callbacks })
         : await actions.send({ intent, show, fresh: true, draftVersion: recordingId ? undefined : persistedVersion, confirmed: true, ...callbacks });
+      if (record) result = await followConflict(result);
       if (readable() && !record) { turnStates.set(intent.request_id, result.state); announce(); }
       if (result?.state === 'answered' && readable()) onReply(intent.request_id);
       else if (record && result?.state === 'saved' && readable()) onSaved();

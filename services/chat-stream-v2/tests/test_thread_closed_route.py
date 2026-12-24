@@ -8,7 +8,7 @@ from test_advisor_rule_forward import operator
 from test_assistant_composite_addressing import _run
 from test_thread_direct import prepare
 from test_thread_overlap import restart
-from test_thread_record import enable, opened, show
+from test_thread_record import enable, opened, rpc, show
 from test_thread_start import BODY, KEY, clients, PENDING
 from test_thread_wake import decide
 
@@ -36,8 +36,7 @@ def test_closed_recovery(tmp_path, monkeypatch, route, mobile_first):
                                             include_context=True, append_protocol="composite_v2")
                 await enable(h)
                 current = await selected()
-                # The client presents the decision itself; advertising waits for the Web control's removal.
-                assert "closed_protocol" not in current, current
+                assert current.get("closed_protocol") == "composite_v2", current
                 decision = dict(route=route, expected_revision=current["revision"])
                 if route == "existing":
                     decision["destination_id"] = target
@@ -93,6 +92,27 @@ def test_closed_recovery(tmp_path, monkeypatch, route, mobile_first):
                         route="new" if route != "new" else "reopen", expected_revision=current["revision"]))]:
                     assert "error_code" in await writer.rpc(APPEND, **changed)
                 assert len((await writer.rpc("thread_ledger.thread.list"))["threads"]) == 2 + int(route == "new")
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_only_a_finished_thread_offers_the_closed_send_while_v2_writes_are_on(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        await prepare(h)
+        source, active = await opened(h), await opened(h, "Active")
+        await decide(h, source, "finish", "close", evidence="Done")
+
+        async def offer(identity):
+            return (await show(h, identity, append_protocol="composite_v2")).get("closed_protocol")
+
+        assert await offer(source) is None
+        await enable(h)
+        assert await offer(source) == "composite_v2"
+        assert await offer(active) is None
+        await enable(h, "off")
+        assert await offer(source) is None
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -172,8 +192,6 @@ def test_admission_interruption_rolls_back_lifecycle(tmp_path, monkeypatch, rout
 
 
 def test_message_reopens_finished_thread_with_evolution_retired(tmp_path, monkeypatch):
-    from test_thread_record import rpc
-
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
@@ -187,12 +205,19 @@ def test_message_reopens_finished_thread_with_evolution_retired(tmp_path, monkey
                                             include_context=True, append_protocol="composite_v2")
                 await enable(h)
                 current = await selected()
-                # The client presents the decision itself; advertising waits for the Web control's removal.
-                assert "closed_protocol" not in current, current
+                assert current.get("closed_protocol") == "composite_v2", current
                 decision = dict(route="reopen", expected_revision=current["revision"])
                 saved = await writer.rpc(APPEND, thread_id=source, input=BODY, request_id=KEY, closed_decision=decision)
                 assert saved.get("destination_thread_id") == source, saved
-                assert (await show(h, source))["state"] == "open"
+                reopened = await selected()
+                assert reopened["state"] == "open" and "closed_protocol" not in reopened, reopened
+                page = await writer.rpc("thread_ledger.timeline", thread=source, full=True)
+                assert [row["text"] for row in page["entries"] if row.get("request_id") == KEY] == [BODY]
+                # The same request replays its receipt. A new one with the old decision is refused.
+                replay = await writer.rpc(APPEND, thread_id=source, input=BODY, request_id=KEY, closed_decision=decision)
+                assert replay.get("dispatch_id") == saved["dispatch_id"], replay
+                late = await writer.rpc(APPEND, thread_id=source, input=BODY, request_id="late", closed_decision=decision)
+                assert late["error_code"] == "thread_revision_conflict", late
                 assert (await rpc(h, "setting.get", name="thread.evolution.writes"))["retired"] is True
 
     _run(tmp_path, journey, front_desk=True)

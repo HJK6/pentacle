@@ -519,10 +519,13 @@ redirect a missing or merged selection to a different conversation.
 
 ### Closed messages in V2
 
-A contextual public `thread.show` does not advertise `closed_protocol` while
-`thread.evolution.writes` is retired at `off`; it still returns the source
-revision. Keep the draft on the originating device. A refusal alone grants no routing
-permission. Refresh the source before presenting the choices.
+With V2 writes enabled, a contextual public
+`thread.show` that opted into `composite_v2` can return
+`closed_protocol: "composite_v2"` and the source revision. Keep the
+draft on the originating device. The apps show the ordinary composer
+and offer no destination. A fresh show behind an explicit Send supplies
+the revision, and the message continues its own thread through `reopen`.
+Without `closed_protocol` the draft stays on the device.
 
 For an explicit operator Send, use `thread.append.v2` with the source
 `thread_id`, original `request_id`, exact `input` and a `closed_decision`
@@ -544,7 +547,13 @@ using a fresh lookup ID. Recovery continues with writes disabled.
 A missing or malformed reply permits only a fresh status lookup.
 For repeated matching unknown results on a writable V2 client, back off
 and replay only the saved request with the identical ID, input and
-decision. A changed source revision blocks replay. Never send through
+decision. A changed source revision blocks replay. After
+`thread_revision_conflict` nothing was saved. The app reads the source
+again and submits the same request ID once more, without a decision if the
+thread is now open. It does this once per request and stores that with the
+request, also across a restart. A later refusal leaves the words with
+Resume, and an explicit Send then makes one append. Saved requests that
+carry `new` or `existing` keep that destination. Never send through
 V1 or the blank composer to recover a Closed submission.
 
 ### Lead-bound V1 messages

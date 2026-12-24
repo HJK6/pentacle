@@ -2,7 +2,7 @@
 
 // Explicitly injected capability only. This module neither creates a bridge
 // nor establishes a principal. The owner must invalidate it on reconnect.
-const { createThreadReplayBackoff, decodeThreadRecord, threadRecordLookup, threadPendingLookup, decodeThreadPending } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
+const { createThreadReplayBackoff, decodeThreadRecord, threadRecordLookup, threadPendingLookup, decodeThreadPending, closedDecision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { prepareThreadAppend, createThreadStatusPreparer } = require('./thread_commands');
 
 function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRead = isCurrent,
@@ -58,17 +58,19 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
     check(saved, guard); onStarted(saved);
     return await deliver(command, saved, guard, onHandoff);
   }
-  async function startRecord(command, guard, onStarted, onHandoff) {
+  async function startRecord(command, guard, onStarted, onHandoff, claim = () => outbox.records.start(command.payload)) {
     check(command.payload, guard);
     if (!online()) return { state: 'not_submitted' };
-    const saved = await outbox.records.start(command.payload);
+    const saved = await claim();
     check(saved, guard); onStarted(saved);
     return deliver(command, saved, guard, onHandoff);
   }
   async function retryRecord({ intent, show, fresh, confirmed, onStarted = () => {}, onHandoff = () => {} }) {
     const guard = captureWrite(); check(intent, guard);
     if (confirmed !== true || intent.type !== 'thread_ledger.thread.append.v2') throw new Error('Explicit retry required');
-    return startRecord(prepareThreadAppend(intent, show, fresh), guard, onStarted, onHandoff);
+    const decision = closedDecision(show, intent.thread_id, intent.closed_decision);
+    const command = prepareThreadAppend({ ...intent, closed_decision: decision }, show, fresh);
+    return startRecord(command, guard, onStarted, onHandoff, () => outbox.records.reclaim(intent, decision));
   }
   const replayDue = createThreadReplayBackoff();
   async function lookupRecord(item, getShow) {

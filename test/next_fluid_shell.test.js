@@ -2115,7 +2115,7 @@ for (const entry of ['ordinary Chat', 'finished thread link']) {
     assert.deepEqual(copies, [question]);
     await eventually(() => s.shown()[0].querySelector('[data-next-message]'));
     if (linked) {
-      assert.ok(s.shown()[0].querySelector('[aria-label="Send destination"]'));
+      assert.equal(s.shown()[0].querySelector('select'), null);
       assert.equal(s.focused.some(ids => ids.includes('fixture:a')), false);
       assert.deepEqual(calls, ['show', 'timeline'].map(type => [type, 'a'.repeat(64), wire.show.thread_id]));
     } else {
