@@ -5996,7 +5996,7 @@ class Server:
             composite.ruling_hook = self.lane_rulings.request_composite
         try:
             if msg.get("operation") == "work_lane.set_members":
-                try: shown = await self.store.get_work_lane(str(msg.get("lane_id") or ""), read=True)
+                try: shown = await self.store.get_work_lane(str(msg.get("lane_id") or ""), read=True, events_tail=True)
                 except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
                 # Let the store handle stale CAS and replay before catalog checks.
                 if (shown and shown["lane"]["version"] == msg.get("expected_lane_version")
@@ -6209,11 +6209,12 @@ class Server:
         if type(slices) is not bool or (slices and any(k in msg for k in (
                 "changed_after", "events_after", "members_after", "goal_id"))):
             raise VerbError("work_lane_slice_read_invalid", "slices require a full lane detail read")
-        # A known cursor answers as a .delta, which reads only the events from events_after on.
+        # A full reply shows the newest events; a .delta also needs every event from events_after on.
+        # The cursor can become known during the read, so the event is read without checking it here.
         after, event_after = msg.get("changed_after"), msg.get("events_after")
-        known = (isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
-                 and after in self._lane_detail_history.get(lane_id, {}))
-        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if known else None,
+        delta = isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
+        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if delta else None,
+                                                   events_tail=True,
                                                    with_updates=self._lane_updates_enabled(msg),
                                                    with_slices=slices) if lane_id else None
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None

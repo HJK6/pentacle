@@ -177,15 +177,18 @@ class WorkLaneEpisodesStoreMixin:
                 import work_item_tracking as tracking
                 per_item = tracking.activate(conn, stamp)
                 snapshot = effective_membership_ids_conn(conn) if per_item else None
+                # Each observation is decoded once in this transaction and dropped with it.
+                decoded = {} if per_item else None
                 with store_call_diag.episode_phase(phases, "lane_rows_inclusive"):
                     lanes = work_lane_rows_conn(conn, include_done=True, activity_inputs=per_item,
                                                 ids_snapshot=snapshot,
                                                 external_config=getattr(self, "external_work_config", None),
-                                                episode_phases=phases)
+                                                episode_phases=phases, decoded=decoded)
                 if per_item:
                     with store_call_diag.episode_phase(phases, "item_tracking_inclusive"):
                         tracking.reconcile(conn, lanes, stamp, getattr(self, "tracking_repeat_seconds", None),
-                                           question_specs=question_specs, episode_phases=phases)
+                                           question_specs=question_specs, episode_phases=phases,
+                                           snapshot=snapshot, decoded=decoded)
                     import work_goal_tracking
                     from store_lifecycle_authority import configured, front_desk_principal
                     try:
