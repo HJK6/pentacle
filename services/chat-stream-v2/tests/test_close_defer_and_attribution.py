@@ -376,21 +376,22 @@ class _PeerHosts:
     """Minimal peer pool: 'hostb' is the one known peer host."""
 
     local_host = HOST
+    peer_host = "hostb"
 
     def __init__(self, tmux: _BaseTmux) -> None:
         self.tmux = tmux
 
     def known(self, host: str) -> bool:
-        return host == "hostb"
+        return host == self.peer_host
 
     def is_local(self, host: str) -> bool:
         return host == self.local_host
 
     async def probe_once(self, host: str) -> bool:
-        return host == "hostb"
+        return host == self.peer_host
 
     def tmux_for(self, host: str) -> object:
-        assert host == "hostb"
+        assert host == self.peer_host
         return self.tmux
 
 

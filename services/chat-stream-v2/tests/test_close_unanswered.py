@@ -152,7 +152,7 @@ def test_parent_close_waits_for_the_final_answer(provider):
 def test_which_messages_wait(case, waits):
     async def body(chat):
         if case == "only a peer wrote":
-            await chat.receipt("q", actor="hosta:peer")
+            await chat.receipt("q", actor=f"{HOST}:peer")
         elif case == "not delivered":
             await chat.receipt("q", state="not_landed")
         elif case == "accepted, then not delivered":
@@ -342,7 +342,7 @@ def test_a_failed_check_refuses_and_a_working_seat_keeps_its_own_reason(monkeypa
 @pytest.mark.parametrize("pane", ["alive", "gone"])
 def test_a_live_seat_is_kept_on_any_host_and_a_dead_one_is_closed(peer, pane):
     async def go():
-        tmux, host = _StateTmux("ready\n", capture_ok=pane == "alive", state=pane), "hostb" if peer else HOST
+        tmux, host = _StateTmux("ready\n", capture_ok=pane == "alive", state=pane), _PeerHosts.peer_host if peer else HOST
         store, _sessions, server, auth = await _parent_env(tmux, host=host, hosts=_PeerHosts(tmux) if peer else None)
         try:
             await store.append_send_receipt(

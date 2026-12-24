@@ -10,21 +10,21 @@ from test_usage_rollup import FLEET, Fx, out
 
 S = 'spec_demo__mixed'
 CURSOR_SID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
-HOST = 'hosta'
+HOST = 'host-a'
 
 
 def ledger(fx: Fx, *, cursor: bool) -> dict:
     fx.ident('n-fleet', FLEET, host=HOST)
-    fx.seat('hosta:a', created='2026-09-01T00:00:00Z', specs=(S,))
-    fx.seat('hosta:cx', created='2026-09-01T00:00:00Z', specs=(S,), provider='codex')
-    fx.rec('hosta:a', {'uncached_input': 0, 'cache_read': 1_000_000, 'cache_write': 0, 'output': 0}, host=HOST)
-    fx.rec('hosta:a', out(1_000), host=HOST)
-    fx.rec('hosta:cx', {'input_total': 900, 'cached_input': 800, 'output': 50, 'reasoning': 5},
+    fx.seat(f'{HOST}:a', created='2026-09-01T00:00:00Z', specs=(S,))
+    fx.seat(f'{HOST}:cx', created='2026-09-01T00:00:00Z', specs=(S,), provider='codex')
+    fx.rec(f'{HOST}:a', {'uncached_input': 0, 'cache_read': 1_000_000, 'cache_write': 0, 'output': 0}, host=HOST)
+    fx.rec(f'{HOST}:a', out(1_000), host=HOST)
+    fx.rec(f'{HOST}:cx', {'input_total': 900, 'cached_input': 800, 'output': 50, 'reasoning': 5},
            native='cx-1', host=HOST, provider='codex', row=False)
     if cursor:
-        fx.seat('hosta:cu', created='2026-09-01T00:00:00Z', specs=(S,), provider='cursor')
+        fx.seat(f'{HOST}:cu', created='2026-09-01T00:00:00Z', specs=(S,), provider='cursor')
         for line in (5, 9):
-            fx.rec('hosta:cu', {'input': 11224, 'output': 27, 'cache_read': 3968, 'cache_write': 0},
+            fx.rec(f'{HOST}:cu', {'input': 11224, 'output': 27, 'cache_read': 3968, 'cache_write': 0},
                    native=CURSOR_SID, host=HOST, provider='cursor', row=False)
     result = fx.run('--spec', S)
     result.pop('generated_at', None)
