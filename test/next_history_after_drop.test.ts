@@ -18,21 +18,21 @@ function row(stream_id: string, daemon_seq: number, fields: Record<string, unkno
     timestamp: new Date(Date.UTC(2026, 8, 28, 10) + daemon_seq * 1000).toISOString(), ...fields };
 }
 type Row = ReturnType<typeof row> & Record<string, any>;
-type Read = { id: string; limit: number; before: number | null; rows: number; bytes: number };
+type Read = { id: string; limit: number; before: number | null; rows: number; bytes: number; ok?: boolean };
 
 // The daemon's saved rows, the real Web server client, the real store and the page's history between them.
-async function open(t: TestContext, count: number, { chats = [CHAT], primary = null as any, inUse = undefined as any } = {}) {
+async function open(t: Pick<TestContext, 'after'>, count: number, { chats = [CHAT], primary = null as any, inUse = undefined as any, fields = {}, repaint = false, onPage = undefined as undefined | ((seqs: number[]) => void) } = {}) {
   let now = Date.UTC(2026, 8, 28, 12), generation = 'one', open = 0, most = 0;
   const clock = Date.now;
   Date.now = () => now;
   t.after(() => { Date.now = clock; });
-  const saved: Record<string, Row[]> = Object.fromEntries(chats.map(id => [id, Array.from({ length: count }, (_, i) => row(id, i + 1))]));
+  const saved: Record<string, Row[]> = Object.fromEntries(chats.map(id => [id, Array.from({ length: count }, (_, i) => row(id, i + 1, fields))]));
   const reads: Read[] = [], labels: Read[] = [], timers: { at: number; fn: () => void }[] = [], origins: unknown[] = [];
   const answers: { hold: ((asked: Read) => boolean) | null; edit: ((frame: any, asked: any) => any) | null } = { hold: null, edit: null };
   const held: (() => void)[] = [];
   const store = new ChatStoreController();
   const client = new (Object.getPrototypeOf(shared).constructor)();
-  t.after(() => client.destroy());
+  t.after(() => { client.destroy(); store.dispose(); });
   const sessions = () => chats.map(stream_id => ({ stream_id, host: 'fixture', session_name: stream_id.split(':')[1], status: 'open',
     working: false, provider: 'claude', session_kind: primary === stream_id ? 'assistant_composite' : 'ordinary', session_generation: generation }));
   const snapshot = () => { client._sessions = sessions(); store.applyFrame({ type: 'snapshot', events: [], sessions: sessions() }); };
@@ -54,21 +54,35 @@ async function open(t: TestContext, count: number, { chats = [CHAT], primary = n
     const reply = await client.requestStreamEvents(args, (frame: any) => { frames.push(frame); sent += Buffer.byteLength(JSON.stringify(frame)); });
     if (answers.hold?.(read)) await new Promise<void>(resolve => held.push(resolve));
     for (const frame of frames) store.applyFrame(frame);
+    onPage?.(frames.flatMap(frame => (frame.events || []).map((event: Row) => event.daemon_seq)));
     if (!args.originsOnly) open--;
-    Object.assign(read, { rows: reply.received ?? 0, bytes: sent + Buffer.byteLength(JSON.stringify(reply)) });
+    Object.assign(read, { ok: reply.ok === true && !reply.historyLimited, rows: reply.received ?? 0, bytes: sent + Buffer.byteLength(JSON.stringify(reply)) });
     return structuredClone(reply);
   } };
   const replace = store.replaceThreadOrigins?.bind(store);
   store.replaceThreadOrigins = (id: string, page: any) => { origins.push(page && page.length); return replace(id, page); };
-  const history = createChatHistory({ store, cc, onChange() {}, logger: { warn() {}, info() {} }, inUse,
+  const history = createChatHistory({ store, cc, onChange() { if (repaint) setImmediate(() => history.focus(chats)); }, logger: { warn() {}, info() {} }, inUse,
     primary: () => primary && store.getState().sessions.find(session => session.stream_id === primary),
     setTimer: (fn: () => void, ms: number) => { timers.push({ at: now + ms, fn }); } });
   const s = { store, client, saved, reads, labels, origins, timers, history, answers, held,
     get most() { return most; },
     seqs: (id = CHAT) => (store.getState().eventBucketsByStream?.[id]?.events || []).map(event => Number(event.correlatedDaemonSeq ?? event.daemon_seq)),
-    missing: (from: number, id = CHAT) => saved[id].filter(event => event.daemon_seq >= from && !s.seqs(id).includes(event.daemon_seq)).map(event => event.daemon_seq),
+    missing: (from: number, id = CHAT) => saved[id].filter(event => event.text && event.daemon_seq >= from && !s.seqs(id).includes(event.daemon_seq)).map(event => event.daemon_seq),
     save(missed: number, id = CHAT, fields = {}) { const last = saved[id].at(-1)?.daemon_seq ?? 0; for (let i = 1; i <= missed; i++) saved[id].push(row(id, last + i, fields)); },
-    live(id = CHAT) { s.save(1, id); store.applyFrame({ type: 'chat.event', event: structuredClone(saved[id].at(-1)) }); },
+    live(id = CHAT, fields = {}) { s.save(1, id, fields); store.applyFrame({ type: 'chat.event', event: structuredClone(saved[id].at(-1)) }); },
+    // An own message: the local row stays and links to the daemon's row once that one comes.
+    own(send = true) {
+      store.setSendBridge(async () => ({ ok: true }));
+      const optimistic_id = store.sendTurn(CHAT, `Own ${saved[CHAT].length + 1}`);
+      const fields = { kind: 'USER', optimistic_id, text: `Own ${saved[CHAT].length + 1}` };
+      if (send) s.live(CHAT, fields); else s.save(1, CHAT, fields);
+    },
+    async takenBack() {
+      store.setSendBridge(async () => ({ ok: false, error: 'refused' }));
+      const id = store.sendTurn(CHAT, 'Taken back');
+      await flush();
+      assert.equal(store.discardFailedOptimisticSend(id), true);
+    },
     renew() { generation = 'two'; },
     lose() { history.setConnected(false); client._rejectPending('Stream disconnected'); reads.length = labels.length = origins.length = 0; most = open = 0; },
     async back() { snapshot(); history.setConnected(true); await flush(); },
@@ -91,6 +105,8 @@ async function open(t: TestContext, count: number, { chats = [CHAT], primary = n
 const holes = (seqs: number[]) => { const all = new Set(seqs), top = Math.max(...all), gone: number[] = [];
   for (let seq = Math.min(...all); seq < top; seq++) if (!all.has(seq)) gone.push(seq);
   return gone; };
+// The store never takes such a row.
+const EMPTY = { provider: 'codex', kind: 'TOOL_RESULT', text: '' };
 const shape = (reads: Read[]) => reads.map(read => [read.limit, read.before, read.rows]);
 
 for (const [missed, expected] of [[0, [[16, null, 16]]], [5, [[16, null, 16]]],
@@ -198,6 +214,13 @@ test('a new session generation reads the ordinary newest page, whether the list 
   assert.deepEqual(shape(s.reads), [[16, null, 16], [64, null, 64]]);
   await s.drop(0);
   assert.deepEqual(shape(s.reads), [[16, null, 16]], 'the new generation is the known one now');
+});
+
+test('after a new session generation the older pages go on below the new page', async t => {
+  const s = await open(t, 100);
+  s.lose(); s.renew(); s.save(200); await s.back();
+  while (s.history.hasOlder(CHAT)) await s.history.loadOlder(CHAT, () => true);
+  assert.deepEqual(s.missing(1), []);
 });
 
 test('an answer without row identities, from an older Web server, reads the ordinary newest page', async t => {
@@ -484,4 +507,241 @@ test('the top row of a window stays, wherever new rows come in below it', () => 
   assert.equal(rowsFrom(items('abcxyzdef'), 'c'), 7, 'a page that lands above the newest row counts');
   assert.equal(rowsFrom(items('abc'), 'gone'), 0);
   assert.equal(rowsFrom(items('abc'), null), 0);
+});
+
+test('the walk goes on below rows the store never takes, also when only an own message was held', async t => {
+  const s = await open(t, 0);
+  s.own();
+  assert.deepEqual([s.seqs(), s.store.getState().events[0].daemon_seq], [[1], NaN]);
+  s.lose(); s.save(120); s.save(64, CHAT, EMPTY); s.save(16);
+  await s.back();
+  assert.deepEqual(s.reads.map(read => read.before), [null, 186, 122, 58]);
+  assert.deepEqual(holes(s.seqs()), Array.from({ length: 64 }, (_, i) => 122 + i));
+});
+
+test('Earlier messages goes lower with every request, also below rows the store never takes', async t => {
+  const s = await open(t, 0);
+  s.save(130); s.save(256, CHAT, EMPTY); s.save(64);
+  s.history.focus([]);
+  s.history.focus([CHAT]);
+  await flush();
+  s.reads.length = 0;
+  const shown = s.seqs().length;
+  await s.history.loadOlder(CHAT, () => s.seqs().length > shown);
+  assert.deepEqual(s.reads.map(read => read.before), [387, 323, 259, 195, 131]);
+});
+
+test('a chat that was empty when it opened takes the place of its older pages from the answer', async t => {
+  const s = await open(t, 0);
+  s.save(100); s.live();
+  await s.drop(0);
+  assert.deepEqual(shape(s.reads), [[16, null, 16]]);
+  assert.equal(s.history.hasOlder(CHAT), true);
+  while (s.history.hasOlder(CHAT)) await s.history.loadOlder(CHAT, () => true);
+  assert.deepEqual(s.missing(1), []);
+});
+
+test('a full store that is a row short after a message was taken back still knows what it pushed out', async t => {
+  const s = await open(t, 100);
+  for (let i = 0; i < 1300; i++) s.live();
+  await s.takenBack();
+  assert.equal(s.seqs().length, 1199);
+  while (s.history.hasOlder(CHAT)) { await s.history.loadOlder(CHAT, () => true); assert.deepEqual(holes(s.seqs()), []); }
+  assert.deepEqual(s.missing(1), []);
+});
+
+// The next ones were found by the random runs below.
+const allOlder = async (s: Awaited<ReturnType<typeof open>>) => {
+  for (let presses = 0; s.history.hasOlder(CHAT) && presses < 40; presses++) await s.history.loadOlder(CHAT, () => true);
+  assert.equal(s.history.hasOlder(CHAT), false);
+};
+
+for (const [what, own] of [['nothing', false], ['only an own message that was not confirmed', true]] as const) {
+  test(`a chat that holds ${what} at a drop starts its older pages anew`, async t => {
+    const s = await open(t, 0);
+    s.lose(); s.save(85, CHAT, EMPTY); await s.back();  // read, but the store takes none of them
+    if (own) s.own(false);
+    s.save(2); s.save(200, CHAT, EMPTY);
+    await s.drop(0);
+    await allOlder(s);
+    assert.deepEqual(s.missing(1), []);
+  });
+}
+
+test('a chat whose last read failed starts its older pages anew at a drop', async t => {
+  const s = await open(t, 0);
+  s.lose(); s.save(100, CHAT, EMPTY); await s.back();  // read, but there is nothing to show, so it is read again
+  s.answers.edit = frame => ({ type: 'request_stream_events.error', request_id: frame.request_id, error: 'busy' });
+  s.history.focus([CHAT]);
+  await s.wait(3_000);
+  for (let i = 0; i < 3; i++) s.live();
+  s.answers.edit = null;
+  await s.drop(71);
+  await allOlder(s);
+  assert.deepEqual(s.missing(1), []);
+});
+
+for (const again of [false, true]) test(`Earlier messages sets no place before the newest page is read, ${again ? 'also after another drop' : 'and that page sets it'}`, async t => {
+  const s = await open(t, 0);
+  s.answers.edit = frame => ({ type: 'request_stream_events.error', request_id: frame.request_id, error: 'busy' });
+  await s.drop(10);
+  for (let i = 0; i < 1350; i++) s.live();
+  if (!again) await s.drop(100);
+  assert.equal(s.history.hasOlder(CHAT), false);
+  await s.history.loadOlder(CHAT, () => true);
+  s.answers.edit = null;
+  if (again) await s.drop(100);
+  s.history.focus([CHAT]);
+  await s.wait(MINUTE);
+  await allOlder(s);
+  assert.deepEqual(s.missing(1), []);
+});
+
+test('a limited empty first answer is asked for again, also when a live row is there', async t => {
+  const s = await open(t, 0);
+  s.answers.edit = frame => ({ ...frame, events: [], history_limited: true });
+  await s.drop(50);
+  s.live();
+  s.answers.edit = null;
+  s.history.focus([CHAT]);
+  await s.wait(MINUTE);
+  await allOlder(s);
+  assert.deepEqual(s.missing(1), []);
+});
+
+test('a chat that holds fewer rows than it has read walks down to the place of its older pages', async t => {
+  const s = await open(t, 0);
+  s.lose(); s.save(51, CHAT, EMPTY); await s.back();
+  s.save(45); s.own();                                // 52..96 are saved but not sent, 97 is all the chat holds
+  await s.drop(100);
+  await allOlder(s);
+  assert.deepEqual(s.missing(1), []);
+});
+
+test('the end of a walk leaves a newer place of the older pages alone', async t => {
+  const s = await open(t, 0);
+  for (let i = 0; i < 8; i++) s.live();
+  s.answers.hold = () => true;
+  await s.drop(77);
+  s.answers.hold = null;
+  for (let i = 0; i < 1350; i++) s.live();            // 1..235 leave the store while the first answer is on its way
+  await s.history.loadOlder(CHAT, () => true);
+  s.held.splice(0).forEach(release => release());
+  await flush();
+  await allOlder(s);
+  assert.deepEqual(s.missing(1), []);
+});
+
+// Random runs. A failure prints the seed and the steps; RANDOM_SEED and RANDOM_RUNS choose others.
+const random = (seed: number) => () => { seed = (seed + 0x6d2b79f5) | 0; let n = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  n = (n + Math.imul(n ^ (n >>> 7), 61 | n)) ^ n; return ((n ^ (n >>> 14)) >>> 0) / 4294967296; };
+
+async function randomRun(seed: number, steps: string[]) {
+  const next = random(seed), upTo = (n: number) => 1 + Math.floor(next() * n), one = <T>(list: readonly T[]) => list[Math.floor(next() * list.length)];
+  const after: (() => void)[] = [], short = () => ({ text: 'Row' });
+  const kind = one(['ordinary', 'ordinary', 'assistant', 'expanded']), big = next() < 0.08, count = one([0, 0, 1, 5, 20, 100, 300]);
+  steps.push(`${kind}, ${count} rows`);
+  const quiet = new Set<number>(), excused = new Set<number>(), seen = new Set<number>();
+  const visible = () => s.saved[CHAT].filter(event => event.text).map(event => event.daemon_seq);
+  const pushed = () => kind === 'ordinary' && !s.store.getState().historyExpandedStreamIds?.includes(CHAT) && s.seqs().length >= 1180;
+  const missing = () => { const held = new Set(s.seqs()); return visible().filter(seq => !held.has(seq)); };
+  let s: Awaited<ReturnType<typeof open>> = null as any;
+  s = await open({ after: fn => { after.push(fn as () => void); } }, count, { primary: kind === 'assistant' ? CHAT : null, fields: short(), repaint: true, onPage: seqs => {
+    for (const seq of seqs) seen.add(seq);
+    // A full store can ignore a page that brings nothing newer than its newest row: a fault of the store, not of the page.
+    if (s && pushed()) for (const seq of missing()) if (seqs.includes(seq) && seq > s.history.retained(CHAT).oldest) excused.add(seq);
+  } });
+  try {
+    if (kind === 'expanded') s.store.setHistoryExpanded(CHAT);
+    let line = true, tracked = false, away: number[] = [], mode = 'answer', period: Read[] = [], pushes = false;
+    const periods: { reads: Read[]; rows: number }[] = [];
+    // A row that was saved but not sent, with enough held rows above it and rows below it that were read, may stay
+    // unseen: the page cannot know of it. Not so while a gap is open (only a chat that showed rows has one), or when nothing below it was ever read.
+    const leave = () => {
+      const held = s.seqs().filter(Number.isFinite).sort((a, b) => a - b), gone = missing();
+      const open = tracked && gone.some(seq => away.includes(seq) && seq > s.history.retained(CHAT).oldest), shown = visible();
+      tracked = open || shown.length > gone.length;
+      const first = Math.min(held[0] ?? Infinity, ...seen);
+      for (const seq of gone) if (quiet.has(seq) && !open && first < seq && held.filter(other => other > seq).length >= 8) excused.add(seq);
+      if (!open) away = [];
+      periods.push({ reads: period, rows: s.saved[CHAT].length });
+    };
+    const lose = () => { leave(); s.lose(); line = false; };
+    const back = async () => { await s.back(); line = true; };
+    s.answers.edit = (frame, asked) => mode === 'fail' || (mode === 'flaky' && next() < 0.5) ? { type: 'request_stream_events.error', request_id: frame.request_id, error: 'busy' }
+      : mode === 'limited' && next() < 0.5 ? { ...frame, events: [], history_limited: true } : frame;
+    const watch = s.reads.push.bind(s.reads);
+    s.reads.push = (...reads) => { period.push(...reads); return watch(...reads); };
+    const add = (n: number, how: string, fields: object = short()) => {
+      steps.push(`${n} ${'text' in fields && fields.text ? '' : 'empty '}rows ${line ? how : 'away'}`);
+      for (let i = 0; i < n; i++) {
+        if (line && how === 'live') s.live(CHAT, fields); else s.save(1, CHAT, fields);
+        const seq = s.saved[CHAT].at(-1)!.daemon_seq;
+        if (!line) away.push(seq); else if (how !== 'live') quiet.add(seq);
+      }
+    };
+    const press = async () => { const shown = missing().length; void s.history.loadOlder(CHAT, () => missing().length < shown); await flush(); };
+    const actions: Record<string, () => unknown> = {
+      live: () => add(upTo(one([3, 12, 40])), 'live'),
+      quiet: () => add(upTo(one([2, 10, 60])), 'not sent'),
+      empty: () => add(upTo(one([5, 70, 200])), one(['live', 'not sent']), EMPTY),
+      own: async () => { const sent = next() < 0.7; steps.push(`own message, ${line && sent ? 'live' : 'not sent'}`); s.own(line && sent); const seq = s.saved[CHAT].at(-1)!.daemon_seq;
+        if (!line) away.push(seq); else if (!sent) quiet.add(seq); await flush(); },
+      // Left out: a full store that gets a free place just when an old answer comes in keeps one old row of it.
+      takenBack: async () => { if (pushed() && s.held.length) return; steps.push('own message taken back'); await s.takenBack(); },
+      drop: async () => { steps.push('drop'); if (line) lose(); const parts = upTo(3);
+        for (let i = 0; i < parts; i++) add(upTo(one([3, 20, 90, 250])), 'away', next() < 0.35 ? EMPTY : short());
+        if (next() < 0.8) { steps.push('back'); period = []; await back(); } },
+      line: async () => { steps.push(line ? 'line lost' : 'back'); if (line) lose(); else { period = []; await back(); } },
+      unseen: async () => { if (!line) return; steps.push('reconnected unseen'); leave(); period = []; s.history.reconnected(); await flush(); },
+      hold: () => { steps.push('hold answers'); const share = next(); s.answers.hold = () => next() < share; },
+      release: async () => { steps.push('release'); s.answers.hold = null; s.held.splice(0).forEach(go => go()); await flush(); },
+      mode: () => { mode = one(['answer', 'answer', 'fail', 'flaky', 'limited']); steps.push(`answers: ${mode}`); },
+      wait: async () => { const ms = one([500, 3_000, 12_000, 40_000, 11 * MINUTE]); steps.push(`wait ${ms}`); await s.wait(ms); },
+      earlier: async () => { steps.push('Earlier messages'); await press(); },
+      page: async () => { steps.push('one older page'); void s.history.loadOlderPage(CHAT); await flush(); },
+      retry: async () => { if (!s.history.status(CHAT).retry) return; steps.push('Retry'); s.history.retry(CHAT); await flush(); },
+    };
+    const bag = ['live', 'live', 'quiet', 'empty', 'own', 'own', 'takenBack', 'drop', 'drop', 'drop', 'line', 'unseen', 'hold', 'release', 'release', 'mode', 'mode', 'wait', 'wait', 'earlier', 'page', 'retry'];
+    for (let left = 3 + upTo(16), jump = upTo(left); left > 0; left--) {
+      if (big && left === jump) { if (next() < 0.5) { if (line) { steps.push('drop'); lose(); } } add(1100 + upTo(500), 'live'); if (!line) { steps.push('back'); period = []; await back(); } }
+      await actions[one(bag)]();
+      await flush();
+      pushes ||= pushed();
+    }
+    steps.push('settle');
+    mode = 'answer';
+    await actions.release();
+    if (line && quiet.size) lose();
+    if (!line) { period = []; await back(); }
+    for (let turn = 0; turn < 3; turn++) { await s.wait(21 * MINUTE); await actions.retry(); }
+    await s.wait(21 * MINUTE);
+    pushes ||= pushed();
+    const wrong: string[] = [], tell = (what: string, seqs: unknown[]) => { if (seqs.length) wrong.push(`${what}: ${seqs.length > 12 ? `${seqs.slice(0, 6)}..${seqs.slice(-3)}` : seqs}`); };
+    for (let presses = 0, most = s.saved[CHAT].length / 64 + 3; s.history.hasOlder(CHAT); presses++) {
+      if (presses > most) { tell('Earlier messages has no end', [presses]); break; }
+      await press();
+    }
+    periods.push({ reads: period, rows: s.saved[CHAT].length });
+    const seqs = s.seqs().filter(Number.isFinite);
+    tell('missing', missing().filter(seq => !excused.has(seq)));
+    tell('twice', seqs.filter((seq, i) => seqs.indexOf(seq) !== i));
+    for (const { reads, rows } of periods) {
+      const older = reads.filter(read => read.before !== null && read.ok).map(read => read.before);
+      if (!pushes) tell('asked for again', older.filter((before, i) => older.indexOf(before) !== i));
+      if (older.length > (pushes ? 2 : 1) * rows / 64 + 4) tell(`too many reads for ${rows} rows`, [older.length]);
+    }
+    if (wrong.length) steps.push(`reads [limit, before, rows]: ${periods.slice(-3).map(({ reads }) => JSON.stringify(shape(reads))).join(' then ')}`);
+    assert.equal(wrong.length, 0, wrong.join('; '));
+  } finally { for (const fn of after.reverse()) fn(); }
+}
+
+test('random runs: no row is lost, none comes twice and no page is asked for in vain', async t => {
+  const from = Number(process.env.RANDOM_SEED || 1), runs = Number(process.env.RANDOM_RUNS || 200), failed: string[] = [];
+  for (let seed = from; seed < from + runs; seed++) {
+    const steps: string[] = [];
+    try { await randomRun(seed, steps); } catch (error: any) { failed.push(`seed ${seed}: ${error?.message || error}\n  ${steps.join(' | ')}`); }
+  }
+  t.diagnostic(`${runs} runs from seed ${from}`);
+  assert.equal(failed.length, 0, `${failed.length} runs failed\n${failed.slice(0, Number(process.env.RANDOM_SHOW || 5)).join('\n')}`);
 });

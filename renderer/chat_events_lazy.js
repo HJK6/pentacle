@@ -35,14 +35,16 @@ function ensureChatEventsLoaded(streamState, streamId, cc, logger = console, opt
   const complete = (reply) => {
     // Disconnect/retry replaces this identity. An older result cannot finish a new request.
     if (!streamState.connected || streamState.historyLoads?.[id] !== request) return;
-    if (!reply || reply.ok === false) {
+    // An empty answer that the daemon limited brought nothing and says nothing: ask again.
+    const limited = reply?.historyLimited && !reply.received;
+    if (!reply || reply.ok === false || limited) {
       request.status = 'error';
-      request.error = String(reply?.error || 'History request failed');
+      request.error = limited ? 'history_limited' : String(reply?.error || 'History request failed');
       streamState.eventsLoadedFor.delete(id);
       logger.warn?.('[ChatStream] requestStreamEvents failed:', id, request.error);
     } else {
       request.status = 'loaded';
-      request.completeEmpty = reply.complete === true && reply.received === 0 && !reply.historyLimited;
+      request.completeEmpty = reply.complete === true && reply.received === 0;
       recordInitialPaging(streamState, id, reply);
       options.onPage?.(id, reply);
     }
@@ -73,8 +75,6 @@ function recordInitialPaging(streamState, id, reply) {
   if (current && (!current.exhausted || current.paged || current.loading)) return;
   const received = Number.isFinite(reply?.received) ? reply.received : null;
   const cursor = Number.isFinite(reply?.nextBeforeDaemonSeq) ? reply.nextBeforeDaemonSeq : null;
-  // An answer the daemon limited says nothing about where history starts.
-  if (reply?.historyLimited && cursor === null) return;
   paging[id] = {
     cursor,
     exhausted: !reply?.historyLimited && (cursor === null || (received !== null && received < INITIAL_HISTORY_EVENTS)),
@@ -122,9 +122,9 @@ async function requestOlderHistory(streamState, streamId, cc, logger = console, 
       if (next === null || reply.exhausted) paging.exhausted = true;
       else if (!Number.isFinite(options.beforeDaemonSeq) || next <= paging.cursor) paging.exhausted = false;
       if (options.singlePage) return { ok: true, before, next, received: reply.received || 0 };
-      // Rows can still be missing between this page and the cursor; then the next page is theirs.
-      const from = options.olderFrom?.();
-      options.beforeDaemonSeq = next !== null && Number.isFinite(from) ? Math.min(from, next) : undefined;
+      // A gap above the cursor that is still open goes on first, below this page.
+      const place = options.gapPlace?.();
+      options.beforeDaemonSeq = Number.isFinite(place) && place < before ? place : undefined;
       if (options.hasNewRows?.()) return;
     }
   } finally {
