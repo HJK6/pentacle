@@ -968,7 +968,8 @@ def test_pin_order_through_the_release_wrapper_with_the_optional_peer(tmp_path, 
     assert not helper.is_alive() and not helper_errors, helper_errors
     status = _wrapper_pin_status(rc, out)
     if mode == "both_join":
-        assert (rc, json.loads(out.splitlines()[-1])["status"]) == (0, "PASS") and status == "PASS"
+        assert (rc, json.loads(out.splitlines()[-1])["status"]) == (0, "PASS")
+        assert status == "PASS worker-two=delivered"  # the wrapper's summary names the optional peer
     elif mode == "optional_absent":
         assert rc == 2 and status.startswith("PARTIAL pending: worker-two")  # not a three-host sign-off
 
