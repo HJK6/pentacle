@@ -2070,6 +2070,19 @@ line and the Event log take their labels from `threadFactLabels` in
 pentacle-chat-core. An objective carries the same target mark in both places;
 the Status button and sheet keep their progress ring.
 
+Specs, goals and lanes saved for filed points read as cards in the
+conversation, one card per status call and one line per home: `Spec created`,
+`Spec updated`, `Goal created`, `Goal updated`, `Lane created` or
+`Lane updated`, and its name. The cards are the `filings` field of the first
+status page, sent when `thread.filing_lines.enabled` is on; the conversation sends no
+request for them. A card is placed by its saved time among the loaded
+messages, after a message of the same time. One older than every loaded
+message stays out until that history is loaded, and stands at the top once
+there is no older history. A tap opens the home's lane view; a spec or goal in
+no lane has no arrow and no tap. The labels, the field's decoder and the
+placement rule are shared in pentacle-chat-core (`threadFactLabels`,
+`threadFilings`).
+
 A source link matches the original rendered occurrence by its verified
 identity. A missing or unpositionable row requests a single full ordinary
 `thread_ledger.timeline` entry with `anchor_key` and `limit: 1`. The response

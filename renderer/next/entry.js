@@ -735,6 +735,11 @@ function laneNameTargets() {
     return [{ title: lane.title, laneId: lane.lane_id }, ...goals.map(goal => ({ title: goal.title, laneId: lane.lane_id, goalId: goal.goal_id }))];
   });
 }
+document.addEventListener('thread-filing-open', event => {
+  const { laneId, goalId, specId } = event.detail;
+  closePopover(); openLaneTarget(laneId, goalId);
+  if (specId) lanesControl?.openSpec(laneId, goalId, specId);
+});
 function openLaneTarget(laneId, goalId) {
   if (!lanesControl || !laneId) return;
   if (goalId) lanesControl.openGoal(laneId, goalId); else lanesControl.openLane(laneId);

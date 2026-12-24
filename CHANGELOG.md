@@ -11,6 +11,8 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+- Show in a thread's conversation which specs, goals and lanes were created or updated for the points filed there, one line each, opening the home. It shows once the service's filing lines setting is on. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
+
 - Show a thread's saved objective and decisions as small lines after the messages they came from, with the source words one click away. The Status event log now says Objective set and Superseded, and an objective has a target mark there and on its line. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
 
 - Show on a message that a thread lead answers whether it is waiting, working, acknowledged or answered, next to the thread's name. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).

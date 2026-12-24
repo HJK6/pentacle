@@ -2,6 +2,7 @@
 const { setLaneHue } = require('./thread_filing');
 const { threadFactLabel } = require('../../pentacle-chat-core/src/services/threadFactLabels.ts');
 const { objectiveMark } = require('./objective_mark');
+const { paintFilingCards } = require('./thread_filing_cards');
 
 function ledgerSourceId(entries, source) {
   const { threadChatEntryKey } = require('./chat');
@@ -132,16 +133,22 @@ function paintEventLines(host, records, findRow, sourceWords, hue) {
 }
 
 // Objectives and decisions read as lines after their source message; checks keep their marker on it.
-function paintSourceMarkers(host, summary, findRow, sourceWords = () => null, hue = null) {
+// `timeline` names the loaded messages, so that filing cards can be placed among them by time.
+function paintSourceMarkers(host, summary, findRow, sourceWords = () => null, hue = null, timeline = null) {
   const records = sourceRecords(summary);
   paintCheckMarkers(host, records.filter(record => record.kind === 'check'), findRow);
   const lines = records.filter(record => threadFactLabel(record)).sort((a, b) => a.sequence - b.sequence);
   paintEventLines(host, lines, source => outermostRow(host, findRow(source)), sourceWords, hue);
+  const loaded = timeline?.();
+  paintFilingCards(host, summary?.filings || [], (loaded?.rows || []).map(({ at, row }) => ({ at, row: outermostRow(host, row) })),
+    !!loaded?.exhausted);
 }
 
 // Lines are not part of the rendered transcript, so it is repainted without them
 // and no message row has to move around one.
 function repaintKeepingLines(host, repaint) {
+  // A card holds no open state, so it is dropped here and painted again.
+  for (const card of [...host.querySelectorAll?.('.thread-filing-card') || []]) card.remove();
   const lines = [...host.querySelectorAll?.('.thread-event-line') || []];
   for (const line of lines) line.remove();
   repaint();

@@ -213,7 +213,9 @@ function mountChat(host, conversation = {}) {
     const entry = key && paintedHistory.find(row => threadChatEntryKey(row) === key);
     return entry && !entry.preview ? entry.text : null;
   }
-  const paintFacts = () => paintSourceMarkers(host, paintedSummary, ledgerRow, ledgerWords, paintedHue);
+  const ledgerTimeline = () => ({ exhausted: !!paintedThread && !paintedThread.hasOlder && !paintedThread.historyRevoked,
+    rows: paintedHistory.map(entry => ({ at: entry.happenedAt, row: renderedSourceRow(host, '', threadChatEntryKey(entry)) })).filter(item => item.row) });
+  const paintFacts = () => paintSourceMarkers(host, paintedSummary, ledgerRow, ledgerWords, paintedHue, ledgerTimeline);
   function ledgerNote(thread) {
     const error = thread.historyError ? '<div class="next-history-note threads-entry-label" role="status">History unavailable.</div>' : '';
     const older = '<button type="button" class="next-history-earlier threads-older" data-chat-control-key="older"' + (!thread.hasOlder ? ' hidden' : '') + (thread.loadingOlder ? ' disabled' : '') + '>Show earlier messages</button>';
@@ -368,7 +370,7 @@ function renderLedgerHistory(host, entries, { exactSource = false } = {}) {
 // The Chat surface owns rendering, selection, viewport and counted navigation.
 function createChatWindow({ source, actions, extras, env }) {
   const { store, historyReads } = source;
-  const nativeSourceItems = new WeakMap();
+  const nativeSourceItems = new WeakMap(), nativeHidden = new WeakMap();
   function nativeRow(host, stream, item) {
     return renderedSourceRow(host, stream, nativeSourceId(nativeSourceItems.get(host) || [], stream, item));
   }
@@ -417,7 +419,13 @@ function createChatWindow({ source, actions, extras, env }) {
     return id == null ? null : items.find(item => item.id === id)?.text;
   }
   function paintNativeFacts(host, stream, summary, hue) {
-    paintSourceMarkers(host, summary, source => nativeRow(host, stream, source), source => nativeWords(host, stream, source), hue);
+    paintSourceMarkers(host, summary, source => nativeRow(host, stream, source), source => nativeWords(host, stream, source), hue,
+      () => nativeTimeline(host, stream));
+  }
+  function nativeTimeline(host, stream) {
+    const items = nativeSourceItems.get(host) || [];
+    return { exhausted: !(nativeHidden.get(host) > 0) && !historyReads.hasOlder(stream),
+      rows: items.map(item => ({ at: item.timestamp, row: renderedSourceRow(host, stream, item.id) })).filter(item => item.row) };
   }
   function updateNativeSummary(host, stream, summary, hue) {
     holdingPlace(host.parentElement, host, () => paintNativeFacts(host, stream, summary, hue));
@@ -569,6 +577,7 @@ function createChatWindow({ source, actions, extras, env }) {
     if (bound) {
       detail = withPromiseReceipts(detail, bound.id, bound.receipts);
       nativeSourceItems.set(element, detail?.transcriptItems || []);
+      nativeHidden.set(element, detail?.remainingCount || 0);
     } else { nativeSourceItems.delete(element); chatFor(element).clearQuestions(); }
     // Always painted, so a line cannot outlive the thread binding that drew it.
     const paintThreadMarkers = () => paintNativeFacts(element, id, bound?.summary, bound?.hue);
