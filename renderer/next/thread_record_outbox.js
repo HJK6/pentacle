@@ -95,6 +95,17 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       return next;
     });
   }
+  // The caller has proven that this request was not saved and never will be.
+  // Without a conflict mark only an explicit Send submits it again.
+  function restoreUnsaved(intent) {
+    return transaction(async tx => {
+      const prior = await read(tx, intent.thread_id, intent.request_id);
+      if (prior?.state !== 'unknown' || JSON.stringify(prior.intent) !== JSON.stringify(intent)) return prior;
+      const next = { ...prior, state: 'draft' };
+      await tx.put(rowKey(intent.request_id), next);
+      return next;
+    });
+  }
   function discard(thread, id) {
     return transaction(async tx => {
       const row = await read(tx, thread, id);
@@ -137,6 +148,6 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       }
     });
   }
-  return { persist, list, start, reclaim, discard, accept, confirmPending };
+  return { persist, list, start, reclaim, restoreUnsaved, discard, accept, confirmPending };
 }
 module.exports = { createThreadRecordOutbox };

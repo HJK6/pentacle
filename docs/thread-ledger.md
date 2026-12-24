@@ -547,7 +547,11 @@ using a fresh lookup ID. Recovery continues with writes disabled.
 A missing or malformed reply permits only a fresh status lookup.
 For repeated matching unknown results on a writable V2 client, back off
 and replay only the saved request with the identical ID, input and
-decision. A changed source revision blocks replay. After
+decision. A changed source revision blocks replay, and the service no
+longer takes the old frame. On the web, a lookup made after the read that
+showed the change and still unknown returns the words with Resume under
+the same request ID. Nothing is submitted by itself. A lookup made before
+that read is no proof. After
 `thread_revision_conflict` nothing was saved. The app reads the source
 again and submits the same request ID once more, without a decision if the
 thread is now open. It does this once per request and stores that with the

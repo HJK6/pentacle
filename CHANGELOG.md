@@ -17,6 +17,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 ## Unreleased
 
 - Home, agent chats, registered threads and saved threads on the web use the same message box, with the same picture button and the microphone chosen in Settings. The words stay in the box until the message is accepted, and one draft sends one message at a time, also after you go back. Before a message goes to a registered thread, the page checks that the thread still has the same agent. If not, nothing is sent and the draft stays.
+- Write in a finished thread on the web as in any other: Send continues that thread and opens it again. If the thread changed at the same moment, the same message is submitted once more by itself and is still taken only once. If that fails too, or the answer was lost and nothing was saved, the words come back with Resume. Older phone apps still ask for a destination.
 - Tapping a thread label in the assistant chat on the web, or Open Threads on a question, opens the thread list again. The same tap closed it at once.
 - A voice message on the web no longer starts in a page nobody sees. If the page is hidden, or the message box closed, while the microphone is still starting, the microphone closes at once and nothing is recorded. The box says so when you come back.
 - A voice message in the assistant chat on the web that is stopped but not sent yet stays, with Retry and discard, when you leave the chat or tap Reply on a line. It was lost before.
