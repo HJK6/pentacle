@@ -1,5 +1,7 @@
 'use strict';
 const { setLaneHue } = require('./thread_filing');
+const { THREAD_FACT_LABELS } = require('../../pentacle-chat-core/src/services/threadFactLabels.ts');
+const { objectiveMark } = require('./objective_mark');
 
 function statusDate(value) {
   if (!value) return '';
@@ -31,7 +33,7 @@ function historyLabel(row) {
 function statusProgress(current) {
   const checks = Array.isArray(current?.checks) ? current.checks : [];
   const met = checks.filter(check => check.state === 'met').length;
-  return { checks, met, total: checks.length, ratio: checks.length ? met / checks.length : null };
+  return { checks, met, total: checks.length };
 }
 
 function approvedDesign(row) {
@@ -43,7 +45,7 @@ function statusHistory(model, decisionsOnly) {
   const authored = (decisionsOnly ? state.decisions : state.events) || [];
   const rows = authored.map(row => ({
     row, key: 'record:' + row.sequence, when: row.saved_at,
-    label: { objective: 'Objective', check: row.state === 'met' ? 'Criterion met' : 'Criterion open', decision: 'Decision', progress: 'Status updated' }[row.kind],
+    label: { objective: THREAD_FACT_LABELS.objective, check: row.state === 'met' ? 'Criterion met' : 'Criterion open', decision: 'Decision', progress: 'Status updated' }[row.kind],
     keyEvent: row.kind === 'decision',
   }));
   for (const row of model.eventHistory || []) {
@@ -82,37 +84,17 @@ function renderThreadStatusContent(root, model, {
     el.setAttribute('data-summary-row', key);
     return el;
   };
-  const svg = (tag, attrs) => {
-    const el = doc.createElementNS('http://www.w3.org/2000/svg', tag);
-    for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, String(value));
-    return el;
-  };
-
   root.replaceChildren();
   root.className = 'thread-status-content';
   setLaneHue(root, model.hue);
   const state = model.summary || {}, current = state.current;
-  const { checks, met, total, ratio } = statusProgress(current);
+  const { checks, met, total } = statusProgress(current);
 
   const hero = markPlace(node('section', 'thread-status-hero'), 'objective');
-  const seal = node('span', 'thread-status-seal');
-  seal.setAttribute('role', 'img');
-  seal.setAttribute('aria-label', total ? `${met} of ${total} success criteria met` : 'Success criteria unknown');
-  const ring = svg('svg', { viewBox: '0 0 44 44', class: 'thread-status-ring', 'aria-hidden': 'true' });
-  ring.append(svg('circle', { cx: 22, cy: 22, r: 20, class: 'thread-status-ring-track' }));
-  if (ratio !== null) ring.append(svg('circle', {
-    cx: 22, cy: 22, r: 20, pathLength: 1, 'stroke-dasharray': `${ratio} 1`, transform: 'rotate(-90 22 22)', class: 'thread-status-ring-progress',
-  }));
-  seal.append(ring);
-  if (model.mark) {
-    const symbol = svg('svg', { viewBox: '0 0 16 16', class: 'thread-status-symbol', 'aria-hidden': 'true' });
-    symbol.append(svg('path', { d: model.mark, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
-    seal.append(symbol);
-  }
   const objective = node('div', 'thread-status-objective');
   objective.append(node('small', '', 'Objective'), node('h2', '', current?.objective?.text
     || (state.freshness?.objective_present === false ? 'No status yet' : 'Objective unknown')));
-  hero.append(seal, objective);
+  hero.append(objective);
   root.append(hero);
 
   if (current?.progress) {
@@ -186,20 +168,23 @@ function renderThreadStatusContent(root, model, {
     if (availableDesign) renderedReviews.add(designKey);
     const isSuperseded = row.active === false;
     const isOpen = expanded.has(item.key);
-    const element = markPlace(node('article', `thread-status-event${item.keyEvent ? ' key-event' : ''}${item.question ? ' question-event' : ''}${isSuperseded ? ' superseded' : ''}${isOpen ? ' expanded' : ''}`), item.key);
+    const isObjective = row.kind === 'objective';
+    const element = markPlace(node('article', `thread-status-event${isObjective ? ' objective-event' : ''}${item.keyEvent ? ' key-event' : ''}${item.question ? ' question-event' : ''}${isSuperseded ? ' superseded' : ''}${isOpen ? ' expanded' : ''}`), item.key);
     const dot = node('span', 'thread-status-dot');
     dot.setAttribute('aria-hidden', 'true');
+    if (isObjective) { dot.className += ' is-objective'; dot.append(objectiveMark(doc)); }
     const toggle = row.reason || row.source;
     const copy = item.question
       ? button('thread-status-event-copy', '', () => onQuestion(item.question.id))
       : toggle ? button('thread-status-event-copy', '', () => onToggle(item.key))
         : node('div', 'thread-status-event-copy');
     if (toggle && !item.question) copy.setAttribute('aria-expanded', String(isOpen));
-    copy.append(node('small', '', item.label + (isSuperseded ? ' · Superseded' : '')),
-      node('b', '', eventText(row) || item.question?.title || item.label));
     const time = node('time', '', date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }));
     time.setAttribute('datetime', item.when);
-    element.append(dot, copy, time);
+    const line = node('span', 'thread-status-event-line');
+    line.append(node('small', '', item.label + (isSuperseded ? ' · Superseded' : '')), time);
+    copy.append(line, node('b', '', eventText(row) || item.question?.title || item.label));
+    element.append(dot, copy);
     if (isOpen && toggle) {
       const detail = node('div', 'thread-status-event-detail');
       if (row.reason) detail.append(node('p', '', row.reason));
@@ -228,8 +213,8 @@ function renderThreadStatusContent(root, model, {
   const updated = f?.last_visible_save_at ? `Updated ${statusDate(f.last_visible_save_at)} · ${new Date(f.last_visible_save_at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}` : 'Update unknown';
   const count = f?.operator_messages_since_save;
   const countText = Number.isInteger(count) && count >= 0
-    ? `${count} ${count === 1 ? 'message' : 'messages'} since save` : 'Message count unknown';
-  root.append(node('p', 'thread-status-freshness', `${updated} · ${countText}${count >= 3 ? ' · May be behind' : ''}`));
+    ? ` · ${count} ${count === 1 ? 'message' : 'messages'} since save` : '';
+  root.append(node('p', 'thread-status-freshness', `${updated}${countText}${count >= 3 ? ' · May be behind' : ''}`));
 }
 
 module.exports = { renderThreadStatusContent, statusProgress, statusHistory, statusDate, eventText, historyLabel };
