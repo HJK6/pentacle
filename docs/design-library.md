@@ -173,9 +173,10 @@ node scripts/design-library.cjs publish \
 flows, checks horizontal content edges in Chrome and WKWebView, verifies
 content hashes, installs an immutable revision and atomically selects it last.
 The parity check measures new or changed prepared screens before selection; it
-reuses a screen in the currently selected verified revision only when its ID,
-capture key and viewport match. Reselecting an older revision checks its changed
-screens first. A mismatch or failed check preserves current. Failed flows preserve current. Incomplete drops remain indexed
+leaves a screen out only when the currently selected verified revision has the
+same ID with the same prepared page bytes, viewport and ready selector. A new
+recorder or browser alone compares nothing again. Reselecting an older revision
+checks its changed screens first. A mismatch or failed check preserves current. Failed flows preserve current. Incomplete drops remain indexed
 drafts and never select current. A complete drop with any `incomplete` view, from
 a failed preparation or capture, is refused with that view's ID and reason, and
 current is unchanged. A failed capture leaves any earlier picture file as it was
@@ -232,6 +233,17 @@ owned derivative directory; it does not rewrite or select a published revision.
 The library defaults to `PENTACLE_DESIGN_LIBRARY_ROOT` or
 `~/agent-workspace/design-library`. `verify --library --project` checks
 the entire selected revision. Omitting project returns the verified catalog.
+
+`parity --library --project [--revision]` or `parity --dir` measures every
+prepared screen of the selected, named, staged or finished revision and does not
+stop at a difference. It needs both engines and changes neither the library nor
+the folder. The result carries `revision_id` (null for a staged folder), `views`,
+`measured`, `differing` and `failed`. Each differing screen has its `id`,
+`viewport`, the `first` difference in the words of a refused publish, the number
+of `edges` (elements whose left or right edge differs, or that only one engine
+lays out) and `max_px`, null when no element found in both differs. `failed`
+names the screens that could not be measured, with the error. Differences exit 0;
+only a run that could not take place exits nonzero.
 
 Preparation performs no downloads. A private dependency profile supplies
 `assets`, keyed by exact public URL. Each asset requires a local `path`,

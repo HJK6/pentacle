@@ -16,6 +16,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- Publish a design again after a tool update: Chrome and WebKit are compared only for screens whose prepared page, viewport or ready selector changed, so an older unchanged screen no longer stops a publication. `design-library.cjs parity` lists every screen of a revision that the two engines place differently. See [Design library](docs/design-library.md#prepare-and-publish).
+
 - Remove the progress ring from the thread Status button and Status view. An event row shows its kind and time on one line, an objective has a target mark, and an unknown message count is no longer printed.
 
 - Install a stable release: the README quick start now selects the latest stable commit from the release list and stops with a message when none is published, and `UPGRADE.md` block 1 stops the same way without touching an earlier helper. `pentacle doctor` reports a web host with sign-in on as a warning that web health and version are unverified, accepts a launchd or systemd daemon unit that names this checkout's daemon by absolute path without a working directory, checks daemon requirements in an interpreter without pip, and gives the Node package listing two minutes before it reports packages unmet. Report install problems with the new issue template and `bin/pentacle doctor --json`. See [releasing](docs/releasing.md).

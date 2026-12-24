@@ -40,7 +40,7 @@ async function run(argv, hooks = {}) {
   if (['publish', 'prune'].includes(command) && keep !== 'all' && (!Number.isInteger(keep) || keep < 2)) {
     throw new Error('--keep must be "all" or a whole number of at least 2');
   }
-  if (!o.library && ['publish', 'record', 'verify', 'rollback', 'link-preview', 'board-screens', 'export', 'prune'].includes(command)) o.library = process.env.PENTACLE_DESIGN_LIBRARY_ROOT || path.join(os.homedir(), 'agent-workspace', 'design-library');
+  if (!o.library && ['publish', 'record', 'verify', 'parity', 'rollback', 'link-preview', 'board-screens', 'export', 'prune'].includes(command)) o.library = process.env.PENTACLE_DESIGN_LIBRARY_ROOT || path.join(os.homedir(), 'agent-workspace', 'design-library');
   const need = key => { if (!o[key]) throw new Error(`--${key} is required`); return path.resolve(o[key]); };
   if (command === 'import') {
     const result = library.importDrop({ drop: need('drop'), staging: need('staging'), dependencies: o.dependencies ? library.readJson(need('dependencies')) : {}, library: o.library ? need('library') : null });
@@ -138,6 +138,15 @@ async function run(argv, hooks = {}) {
     if (!r.manifest || r.sync === 'pending') throw new Error('selected revision has not fully arrived/verified');
     return { verified: true, project_id: r.manifest.project_id, revision_id: r.manifest.revision_id, files: r.manifest.files.length };
   }
+  if (command === 'parity') {
+    const { listDifferences } = require('../lib/design_parity.cjs');
+    if (o.dir) return listDifferences(need('dir'), hooks.parityEngines);
+    if (!o.project) throw new Error('--dir or --library --project is required');
+    const reader = library.createLibraryReader(need('library'));
+    const record = o.revision ? reader.revision(o.project, o.revision) : reader.selected(o.project);
+    if (!record.manifest || record.sync === 'pending') throw new Error('selected revision has not fully arrived/verified');
+    return listDifferences(record, hooks.parityEngines);
+  }
   if (command === 'publish') {
     const root = need('library'), recorder = require('../lib/design_record.cjs'), thumbnailer = require('../lib/design_thumbnail.cjs'), parity = require('../lib/design_parity.cjs');
     const timings = {}; let lap = Date.now();
@@ -218,7 +227,7 @@ async function run(argv, hooks = {}) {
     });
   }
   if (command === 'rollback') return library.rollback({ library: need('library'), project: o.project, revision: o.revision });
-  throw new Error('usage: design-library.cjs import|board|prepare|record|verify|publish|export|reindex|prune|rollback|link-preview --name value; see docs/design-library.md');
+  throw new Error('usage: design-library.cjs import|board|prepare|record|verify|parity|publish|export|reindex|prune|rollback|link-preview --name value; see docs/design-library.md');
 }
 if (require.main === module) run(process.argv.slice(2)).then(result => {
   for (const line of Array.isArray(result) ? result : [result]) console.log(JSON.stringify(line));
