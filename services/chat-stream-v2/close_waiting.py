@@ -5,6 +5,7 @@ send also takes. It reads only stored facts, so a restart changes nothing.
 """
 import re
 
+from receipt_proof import epoch
 from store import (_effective_send_receipt_row, _history_lifecycle_conn, _physical_send_rows,
                    _send_attempt_lifecycle)
 from thread_turn_boundary import FINAL
@@ -17,12 +18,26 @@ TRANSCRIPT = "json_extract(event_json,'$.raw.source_session_identity')"
 _COMMAND = re.compile(r"/[a-z][\w:-]*(\s|$)")
 
 
-def _first(conn, columns, where, parameters):
+def _since(conn, stream, birth, sent):
+    """Each event table to search, with the newest event recorded before the message was sent.
+
+    Retention archives a live seat's oldest events first. A hot event from before the message
+    therefore proves that nothing after it is archived."""
+    def before(table):
+        row = conn.execute(f"SELECT event_id FROM {table} WHERE stream_id=? AND session_created_at=? AND recorded_at<? "
+                           "ORDER BY event_id DESC LIMIT 1", (stream, birth, sent)).fetchone()
+        return row[0] if row else 0
+    hot = before("main.session_event_tail")
+    archived = None if hot else tags.archived_event_table(conn)
+    return [("main.session_event_tail", hot)] + ([(archived, before(archived))] if archived else [])
+
+
+def _first(conn, tables, columns, where, stream, birth, *parameters):
     """First matching event of a seat's birth, in the hot tail or the archive."""
-    archived = tags.archived_event_table(conn)
-    for table in ["main.session_event_tail"] + ([archived] if archived else []):
-        row = conn.execute(f"SELECT {columns} FROM {table} WHERE stream_id=? AND session_created_at=? "
-                           f"AND {MAINLINE} AND {where} ORDER BY event_id LIMIT 1", parameters).fetchone()
+    for table, after in tables:
+        row = conn.execute(f"SELECT {columns} FROM {table} WHERE stream_id=? AND session_created_at=? AND event_id>? "
+                           f"AND {MAINLINE} AND {where} ORDER BY event_id LIMIT 1",
+                           (stream, birth, after, *parameters)).fetchone()
         if row:
             return row
     return None
@@ -51,14 +66,15 @@ def unanswered(conn, stream, generation):
         attempt = _physical_send_rows(conn, stream, (request, receipt["receipt_id"]))
         if not attempt or _send_attempt_lifecycle(conn, attempt) != scope:
             continue
-        read = _first(conn, f"event_id,{TRANSCRIPT} AS transcript",
+        tables = _since(conn, stream, scope[0], epoch(attempt[0]["created_at"]) or 0)
+        read = _first(conn, tables, f"event_id,{TRANSCRIPT} AS transcript",
                       "json_extract(event_json,'$.kind')='USER' AND json_extract(event_json,'$.request_id')=? "
-                      "AND json_extract(event_json,'$.receipt_id')=?", (stream, scope[0], request, receipt["receipt_id"]))
+                      "AND json_extract(event_json,'$.receipt_id')=?", stream, scope[0], request, receipt["receipt_id"])
         text = " ".join(str(receipt["display_text"] or "").split())
         if read is None and _COMMAND.match(text):
             continue
-        if read and _first(conn, "event_id", f"event_id>? AND {FINAL} AND {TRANSCRIPT} IS ?",
-                           (stream, scope[0], read["event_id"], read["transcript"])):
+        if read and _first(conn, tables, "event_id", f"event_id>? AND {FINAL} AND {TRANSCRIPT} IS ?",
+                           stream, scope[0], read["event_id"], read["transcript"]):
             return None
         shown = f' ("{text[:TEXT_LIMIT].rstrip()}{"…" if len(text) > TEXT_LIMIT else ""}")' if text else ""
         return {"request_id": request, "reason": (
@@ -74,6 +90,5 @@ class CloseWaiting:
         self.store = store
 
     async def ask(self, stream, generation):
-        def read(conn):
-            return unanswered(conn, stream, generation)
-        return await self.store.read_feature(read)
+        """Read on the writer: it must agree with the lifecycle lock, and only the writer pairs the archive."""
+        return await self.store.submit(lambda conn: unanswered(conn, stream, generation))

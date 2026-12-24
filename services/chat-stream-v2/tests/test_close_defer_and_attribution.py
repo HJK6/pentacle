@@ -72,8 +72,8 @@ def _operator() -> dict:
             "connection_client": "mobile", "transport": "v2"}
 
 
-async def _build(tmux: _BaseTmux, name: str) -> tuple[Store, Sessions, Server]:
-    store = Store(":memory:")
+async def _build(tmux: _BaseTmux, name: str, path: str = ":memory:") -> tuple[Store, Sessions, Server]:
+    store = Store(path)
     store.start()
     sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     server = assemble_server(store=store, sessions=sessions, local_host=HOST)

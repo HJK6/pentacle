@@ -27,7 +27,9 @@ activity lock, and question scope's `list_session_lineage` for voice validation 
 the assistant binding lock. During a confirmed manual close, `Store._children_for_desk_transfer`
 rechecks the exact front-desk principal for live children under the lifecycle and graph locks.
 The `desk_child_transfer` group counts the whole guarded writer turn. Ordinary child discovery
-uses the core `Store.children_of` call. Actor-scoped asset lists and usage inspect keep the
+uses the core `Store.children_of` call. `CloseWaiting.ask` reads the newest operator message
+and its answer under the same two locks, in order with the send that records its receipt before
+it takes the lifecycle lock. It parses only events recorded since that message. Actor-scoped asset lists and usage inspect keep the
 lineage and provenance reads on the writer under the actor lock. The nudger's
 `NudgeJob.event_tail` uses the writer until the archive pair is bound because
 its page projection can initialize the pair and needs retained receipts.

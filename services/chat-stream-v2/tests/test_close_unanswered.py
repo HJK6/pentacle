@@ -18,6 +18,7 @@ from _shared import operator_auth
 from claude_jsonl_norm import normalize_claude_jsonl_records
 from codex_rollout_norm import normalize_codex_rollout_records
 from ingest import append_ingested_event
+import retention
 from sessions import VerbError
 from tests.soak import restart_matrix as rm
 from tests.test_close_defer_and_attribution import (HOST, IdleTmux, WorkingTmux, _build, _child_close, _operator,
@@ -33,8 +34,8 @@ class Chat:
     def __init__(self, provider, tmux):
         self.provider, self.tmux, self.step = provider, tmux, 0
 
-    async def open(self):
-        self.store, self.sessions, self.server = await _build(self.tmux, "chat")
+    async def open(self, path=":memory:"):
+        self.store, self.sessions, self.server = await _build(self.tmux, "chat", path)
         await self.store.open_session(HOST, "boss", visibility="hidden")
         await self.store.update_session(HOST, "chat", provider=self.provider, parent_stream_id=BOSS)
         await self.sessions.refresh()
@@ -48,7 +49,7 @@ class Chat:
         await self.store.append_send_receipt(
             to_stream_id=SID, request_id=request, receipt_id="receipt-" + request, state=state, wire_text=text,
             display_text=text, attachments=[], delivery=state, submission_confirmed=landed, optimistic_id=None,
-            created_at=self.stamp(), from_stream_id=None, actor_stream_id=actor, actor_trusted=True, meta_json="{}")
+            created_at=datetime.now(timezone.utc).isoformat(), from_stream_id=None, actor_stream_id=actor, actor_trusted=True, meta_json="{}")
 
     async def read(self, request, text="Which one?", *, shape="message", transcript="t1"):
         stamp, uid = self.stamp(), str(uuid.uuid4())
@@ -98,10 +99,10 @@ class Chat:
             "SELECT disposition,actor_kind,reason FROM v2_close_audit WHERE stream_id=? ORDER BY rowid", (SID,))])
 
 
-def exercise(body, *, provider="claude", tmux=None):
+def exercise(body, *, provider="claude", tmux=None, path=":memory:"):
     async def go():
         chat = Chat(provider, tmux or IdleTmux())
-        await chat.open()
+        await chat.open(path)
         try:
             await body(chat)
         finally:
@@ -192,6 +193,40 @@ def test_which_messages_wait(case, waits):
     exercise(body)
 
 
+@pytest.mark.parametrize("answered", [True, False])
+@pytest.mark.parametrize("archived", ["nothing", "older events", "the message", "all of it"])
+def test_a_store_with_an_archive_gives_the_same_answer(tmp_path, archived, answered):
+    """The live store: a file paired with its archive, which holds an open chat's oldest events."""
+    async def body(chat):
+        await chat.says()
+        await chat.receipt("q")
+        await chat.read("q")
+        if answered:
+            await chat.says()
+        for _ in range(4):
+            await chat.says(final=False)
+        keep = {"nothing": 100, "older events": 5 + answered, "the message": 4 + answered, "all of it": 2}[archived]
+        done = await retention.RetentionJob(chat.store, retention.RetentionConfig(tail_keep=keep)).run_pass()
+        assert bool(done.events_tail_moved) == (archived != "nothing")
+        if answered:
+            assert (await chat.close())["type"] == "close.ok"
+        else:
+            await refused(chat)
+    exercise(body, path=str(tmp_path / "sessions.db"))
+
+
+def test_the_check_parses_only_events_after_the_message():
+    async def body(chat):
+        await chat.says()
+        await chat.store.submit(lambda conn: conn.execute("UPDATE session_event_tail SET event_json='not json'"))
+        await chat.receipt("q")
+        assert "Which one?" in await refused(chat)
+        await chat.read("q")
+        await chat.says()
+        assert (await chat.close())["type"] == "close.ok"
+    exercise(body)
+
+
 def test_force_and_the_operators_own_close_are_not_asked():
     for fields in ({"force": True}, {"by": "operator"}):
         async def body(chat):
@@ -258,7 +293,7 @@ def test_a_live_seat_is_kept_on_any_host_and_a_dead_one_is_closed(peer, pane):
             await store.append_send_receipt(
                 to_stream_id=f"{host}:child", request_id="q", receipt_id="receipt-q", state="landed", wire_text="Which one?",
                 display_text="Which one?", attachments=[], delivery="landed", submission_confirmed=True, optimistic_id=None,
-                created_at=START.isoformat(), from_stream_id=None, actor_stream_id="operator:phone", actor_trusted=True,
+                created_at=datetime.now(timezone.utc).isoformat(), from_stream_id=None, actor_stream_id="operator:phone", actor_trusted=True,
                 meta_json="{}")
             if pane == "gone":
                 assert (await server._on_close(_child_close(auth, host=host)))["type"] == "close.ok"
