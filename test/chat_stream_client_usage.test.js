@@ -708,6 +708,21 @@ test('a history answer that does not fit its read fails it, and no page sees any
   assert.deepEqual(await read, { ok: false, error: 'busy' }, 'an error may leave out the chat');
 });
 
+test('a history read below zero has no bound, for the daemon and for the check of its answer', async (t) => {
+  const { client, ws } = openClient();
+  t.after(() => client.destroy());
+  sendFrame(ws, { type: 'snapshot', events: [], sessions: [] });
+  // The daemon takes -1 for no bound and cuts 7.9 to 7; it never sees a number the check does not use.
+  for (const [asked, sent, newest] of [[-1, undefined, 90], [-0.5, 0, null], [0, 0, null], [7.9, 7, 6], [undefined, undefined, 90]]) {
+    const page = client.requestStreamEvents({ streamId: 'stream-a', beforeDaemonSeq: asked });
+    const payload = ws.sent.at(-1);
+    assert.equal(payload.before_daemon_seq, sent, String(asked));
+    const events = newest === null ? [] : [{ daemon_seq: newest, stream_id: 'stream-a', kind: 'USER', text: 'row' }];
+    sendFrame(ws, { type: 'request_stream_events.ok', request_id: payload.request_id, stream_id: 'stream-a', complete: true, events });
+    assert.deepEqual([(await page).ok, (await page).received], [true, events.length], String(asked));
+  }
+});
+
 test('a history answer names its generation, and its rows without their contents when a page asks', async (t) => {
   const { client, ws } = openClient();
   t.after(() => client.destroy());

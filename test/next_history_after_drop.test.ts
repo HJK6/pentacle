@@ -88,6 +88,9 @@ async function open(t: TestContext, count: number, { chats = [CHAT], primary = n
   await flush();
   return s;
 }
+const holes = (seqs: number[]) => { const all = new Set(seqs), top = Math.max(...all), gone: number[] = [];
+  for (let seq = Math.min(...all); seq < top; seq++) if (!all.has(seq)) gone.push(seq);
+  return gone; };
 const shape = (reads: Read[]) => reads.map(read => [read.limit, read.before, read.rows]);
 
 for (const [missed, expected] of [[0, [[16, null, 16]]], [5, [[16, null, 16]]],
@@ -227,19 +230,109 @@ test('the walk leaves the place of the older pages where it was', async t => {
   assert.equal(short.history.hasOlder(CHAT), false);
 });
 
-test('a gap longer than the store keeps goes on with Earlier messages from the place it reached', async t => {
-  const s = await open(t, 100);
+for (const [what, later] of [['', 0], [', also when live rows pushed others out', 150]] as const) {
+  test(`a gap longer than the store keeps goes on with Earlier messages without a hole${what}`, async t => {
+    const s = await open(t, 100);
+    await s.drop(1500);
+    const count = s.reads.length;
+    assert.equal(count, 20);
+    for (let i = 0; i < later; i++) s.live();
+    await s.wait(MINUTE);
+    assert.equal(s.reads.length, count, 'it does not go on by itself');
+    assert.deepEqual([s.seqs().length, Math.min(...s.seqs()), holes(s.seqs())], [1200, 401 + later, []]);
+    await s.history.loadOlder(CHAT, () => true);
+    assert.deepEqual([Math.min(...s.seqs()), holes(s.seqs())], [337 + later, []]);
+    let pages = 0;                                        // two pages that show nothing new, then one that does
+    await s.history.loadOlder(CHAT, () => ++pages === 3);
+    assert.deepEqual([Math.min(...s.seqs()), holes(s.seqs())], [145 + later, []]);
+    while (s.history.hasOlder(CHAT)) { await s.history.loadOlder(CHAT, () => true); assert.deepEqual(holes(s.seqs()), []); }
+    assert.deepEqual(s.missing(1), []);
+  });
+}
+
+test('the assistant, whose rows have no limit in the store, stops after as many and goes on with Earlier messages', async t => {
+  const s = await open(t, 100, { primary: CHAT });
   await s.drop(1500);
-  const reached = s.reads.at(-1)!.before! - 64, count = s.reads.length;
-  assert.equal(count, 20);
-  assert.equal(s.history.hasOlder(CHAT), true);
   await s.wait(MINUTE);
-  assert.equal(s.reads.length, count, 'it does not go on by itself');
-  await s.history.loadOlder(CHAT, () => true);
-  assert.deepEqual(shape(s.reads).at(-1), [64, reached, 64]);
+  assert.deepEqual([s.reads.length, Math.min(...holes(s.seqs())), Math.max(...holes(s.seqs()))], [20, 1600 - 1500 + 1, 368]);
+  while (s.missing(37).length) {
+    assert.equal(s.history.hasOlder(CHAT), true);
+    const count = s.missing(37).length;
+    await s.history.loadOlder(CHAT, () => true);
+    assert.ok(s.missing(37).length < count);
+  }
+  assert.equal(new Set(s.seqs()).size, s.seqs().length);
 });
 
-test('drops in the middle of a walk keep the gap open and what was read known', async t => {
+test('a drop after a walk that filled the store reads a small page, and the older rows are still to be had', async t => {
+  const s = await open(t, 100);
+  await s.drop(1500);
+  await s.drop(3);
+  assert.deepEqual(shape(s.reads), [[16, null, 16]]);
+  assert.deepEqual([s.seqs().length, holes(s.seqs())], [1200, []]);
+  while (s.history.hasOlder(CHAT)) { await s.history.loadOlder(CHAT, () => true); assert.deepEqual(holes(s.seqs()), []); }
+  assert.deepEqual(s.missing(1), []);
+});
+
+test('a chat that was empty when it opened keeps the way to its first rows', async t => {
+  const s = await open(t, 0);
+  for (let i = 0; i < 1150; i++) s.live();
+  await s.drop(100);                                  // the gap is closed, and 1..50 no longer fit in the store
+  assert.deepEqual([Math.min(...s.seqs()), holes(s.seqs())], [51, []]);
+  while (s.history.hasOlder(CHAT)) { await s.history.loadOlder(CHAT, () => true); assert.deepEqual(holes(s.seqs()), []); }
+  assert.deepEqual(s.missing(1), []);
+});
+
+for (const way of ['Earlier messages', 'Earlier messages between two tries', 'Retry']) {
+  test(`a walk that failed goes on with ${way} below the rows the store still has`, async t => {
+    const s = await open(t, 100);
+    s.answers.edit = (frame, asked) => asked.before_daemon_seq === 285 ? { type: 'request_stream_events.error', request_id: frame.request_id, error: 'busy' } : frame;
+    await s.drop(200);
+    if (!way.includes('between')) { await s.wait(MINUTE); assert.equal(s.history.status(CHAT).retry, true); }
+    for (let i = 0; i < 1250; i++) s.live();              // the store lets go of 285..350 too
+    assert.equal(Math.min(...s.seqs()), 351);
+    s.answers.edit = null;
+    const count = s.reads.length;
+    if (way === 'Retry') {
+      s.history.retry(CHAT);
+      await flush();
+      assert.deepEqual([s.history.status(CHAT).retry, s.reads.length], [false, count], 'a full store has no room for older rows');
+    }
+    await s.history.loadOlder(CHAT, () => true);
+    await s.wait(MINUTE);
+    assert.deepEqual(holes(s.seqs()), []);
+    while (s.history.hasOlder(CHAT)) { await s.history.loadOlder(CHAT, () => true); await flush(); assert.deepEqual(holes(s.seqs()), []); }
+    assert.deepEqual(holes(s.seqs()), []);
+    assert.deepEqual(s.missing(37), []);
+  });
+}
+
+test('a walk that meets the end of the history on a later page has read a full page', async t => {
+  const s = await open(t, 1);
+  await s.drop(20);
+  assert.deepEqual(shape(s.reads), [[16, null, 16], [64, 6, 5]]);
+  await s.wait(30 * MINUTE);
+  assert.equal(s.reads.length, 2);
+});
+
+test('a second drop does not jump over rows above the unfinished walk, and no full page counts that was not read', async t => {
+  const s = await open(t, 100);
+  s.answers.hold = read => read.before === 285;
+  await s.drop(200);                                  // 285..300 are read, the next page is on its way
+  s.save(40);                                         // 301..340 are saved but not sent
+  for (let i = 0; i < 8; i++) s.live();               // 341..348 arrive live
+  s.lose();
+  s.held.splice(0).forEach(release => release());
+  s.answers.hold = null;
+  await s.back();
+  const atOnce = s.missing(37), reads = shape(s.reads);
+  await s.wait(30 * MINUTE);
+  assert.deepEqual({ atOnce, later: s.missing(37) }, { atOnce: [], later: [] });
+  assert.deepEqual(reads, [[16, null, 16], [64, 333, 64], [64, 269, 64], [64, 205, 64], [64, 141, 64]]);
+  assert.equal(s.reads.length, 5, 'the newest 64 rows were read, so no full page is owed');
+});
+
+test('drops in the middle of a walk keep the gap open until the rows from before the first one', async t => {
   const s = await open(t, 100);
   s.answers.hold = read => read.before === 221;
   await s.drop(200);                                  // read down to 221, the next page is on its way
@@ -257,7 +350,7 @@ test('drops in the middle of a walk keep the gap open and what was read known', 
   s.answers.hold = null;
   await s.back();
   assert.deepEqual(s.missing(37), []);
-  assert.deepEqual(s.reads.map(read => read.before), [null, 315, 221, 157], 'the part already read is skipped');
+  assert.deepEqual(s.reads.map(read => read.before), [null, 315, 251, 187, 123], 'from the newest row down, without a jump');
   assert.equal(new Set(s.seqs()).size, s.seqs().length);
 });
 

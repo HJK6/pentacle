@@ -1115,7 +1115,10 @@ try {
     if (generation) payload.generation = String(generation);
     const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
     payload.limit = effectiveLimit;
-    if (Number.isFinite(beforeDaemonSeq)) payload.before_daemon_seq = Number(beforeDaemonSeq);
+    // The daemon reads a whole number and takes one below zero for no bound. What is sent is
+    // also what the answer is checked against, so it is made that number here.
+    const before = Number.isFinite(beforeDaemonSeq) ? Math.trunc(beforeDaemonSeq) : -1;
+    if (before >= 0) payload.before_daemon_seq = before;
     if (Number.isFinite(chunkLimit)) payload.chunk_limit = Number(chunkLimit);
     // A read whose answer never ends must fail, so the renderer's bounded retry can ask again.
     return this.sendCommand(payload, 'request_stream_events', { rawResponse: true, timeoutMs: HISTORY_READ_TIMEOUT_MS });

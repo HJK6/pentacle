@@ -122,7 +122,9 @@ async function requestOlderHistory(streamState, streamId, cc, logger = console, 
       if (next === null || reply.exhausted) paging.exhausted = true;
       else if (!Number.isFinite(options.beforeDaemonSeq) || next <= paging.cursor) paging.exhausted = false;
       if (options.singlePage) return { ok: true, before, next, received: reply.received || 0 };
-      options.beforeDaemonSeq = undefined;
+      // Rows can still be missing between this page and the cursor; then the next page is theirs.
+      const from = options.olderFrom?.();
+      options.beforeDaemonSeq = next !== null && Number.isFinite(from) ? Math.min(from, next) : undefined;
       if (options.hasNewRows?.()) return;
     }
   } finally {

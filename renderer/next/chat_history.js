@@ -16,8 +16,6 @@ const GAP_KNOWN_ROWS = 8;
 // quiet for a moment, at most this often.
 const FULL_PAGE_QUIET_MS = 10000;
 const FULL_PAGE_EVERY_MS = 10 * 60 * 1000;
-// More unfinished walks than this are not told apart; the next one starts over.
-const GAP_PARTS = 5;
 
 // A preview-only fallback row or an answered question is not conversation history.
 function hasRows(detail, selectAll) {
@@ -179,22 +177,20 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
   function noteDrop() {
     gapRead = null;
     for (const id of focused) {
-      const gap = gaps.get(id), rows = heldRows(retainedEvents(id));
+      const gap = gaps.get(id), rows = heldRows(retainedEvents(id)), paging = state.historyPaging[id];
       if (reads.has(id)) reads.get(id).due = false;
       if (gap) {
-        // A second drop: the part this walk has read is known too, and the walk goes on below it.
-        if (gap.before !== null && gap.parts.length < GAP_PARTS) {
-          const known = new Map([...rows].filter(([seq]) => seq >= gap.before));
-          if (known.size) gap.parts.unshift({ known, met: new Set(), resume: gap.before });
-        }
-        Object.assign(gap, { before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: gap.lost + 1 });
+        // A second drop: the walk starts over, down to the rows from before the first one.
+        Object.assign(gap, { met: new Set(), before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: gap.lost + 1 });
         continue;
       }
       const read = reads.get(id), session = store.getState?.()?.sessions?.find(item => item.stream_id === id);
       if (state.historyLoads[id]?.status !== 'loaded' || !read?.generation || session?.session_generation !== read.generation
         || !rows.size || !held(id)) continue;
-      gaps.set(id, { generation: read.generation, parts: [{ known: rows, met: new Set(), resume: null }],
-        before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: 0 });
+      // A chat that was empty when it opened has no place for its older pages yet.
+      if (paging && paging.cursor === null) Object.assign(paging, { cursor: Math.min(...rows.keys()), exhausted: rows.size < PENTACLE_PER_STREAM_MAX_EVENTS });
+      gaps.set(id, { generation: read.generation, known: rows, met: new Set(), before: null, walked: 0, failures: 0,
+        full: false, waiting: false, stopped: false, lost: 0 });
     }
   }
   function dropGap(id) {
@@ -223,20 +219,24 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     gap.failures = 0;
     gap.walked += reply.rows.length;
     // A walk this long, or to the start of the history, has read a full newest page.
-    if (!gap.full && (gap.walked >= lazy.HISTORY_PAGE_EVENTS || (reply.exhausted && gap.walked === reply.rows.length))) {
+    if (!gap.full && (gap.walked >= lazy.HISTORY_PAGE_EVENTS || reply.exhausted)) {
       gap.full = true;
       fullPageRead(id, reply);
     }
-    for (const part of gap.parts) for (const row of reply.rows) if (holds(part.known, row)) part.met.add(row[0]);
-    let before = reply.nextBeforeDaemonSeq;
-    while (gap.parts.length && gap.parts[0].met.size >= Math.min(GAP_KNOWN_ROWS, gap.parts[0].known.size)) {
-      const { resume } = gap.parts.shift();
-      if (resume !== null) before = Math.min(before ?? resume, resume);
-    }
-    if (!gap.parts.length || reply.exhausted || before === null) { endGap(id, gap); return; }
+    for (const row of reply.rows) if (holds(gap.known, row)) gap.met.add(row[0]);
+    const before = reply.nextBeforeDaemonSeq;
+    if (gap.met.size >= Math.min(GAP_KNOWN_ROWS, gap.known.size) || reply.exhausted || before === null) { endGap(id, gap); return; }
     gap.before = before;
-    // The store keeps no more than this, so from here on "Earlier messages" goes further back.
-    if (gap.walked >= PENTACLE_PER_STREAM_MAX_EVENTS) stopGap(id, gap);
+    // Where the store has no limit the walk has one, and "Earlier messages" goes further back.
+    if (!leaveGap(id, gap) && gap.walked >= PENTACLE_PER_STREAM_MAX_EVENTS) stopGap(id, gap);
+  }
+  // A full store lets go of its oldest rows, also of those the walk just read. Then what it
+  // kept has no hole, and "Earlier messages" goes on below its oldest row.
+  function leaveGap(id, gap) {
+    if (gap.before === null || retainedEvents(id).length < PENTACLE_PER_STREAM_MAX_EVENTS || !(oldest(id) > gap.before)) return false;
+    Object.assign(state.historyPaging[id] ||= { loading: false }, { cursor: gap.before, exhausted: false, paged: true });
+    endGap(id, gap);
+    return true;
   }
   function stopGap(id, gap, error) {
     gap.stopped = true;
@@ -265,7 +265,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     const limit = gap?.before === null && waits.every(seq => read.reread.has(seq)) ? GAP_FIRST_ROWS : lazy.HISTORY_PAGE_EVENTS;
     const newest = !gap || gap.before === null, job = gapRead = {};
     if (!gap) read.due = false;
-    Promise.resolve().then(() => cc.requestStreamEvents({ streamId: id, limit, ...(!newest && { beforeDaemonSeq: gap.before }), ...(gap && { identify: true }) }))
+    Promise.resolve().then(() => cc.requestStreamEvents({ streamId: id, limit, ...(!newest && { beforeDaemonSeq: gapFrom(id, gap) }), ...(gap && { identify: true }) }))
       .catch(error => ({ ok: false, error: error?.message || error })).then(reply => {
         // A drop has replaced this read; a chat that left the screen no longer needs it.
         if (gapRead !== job) return;
@@ -341,25 +341,31 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     return Number.isFinite(edge) && Number.isFinite(cursor) && edge > cursor ? edge : null;
   };
 
+  // Where the walk goes on: below the oldest row that was kept, if newer rows pushed out
+  // some that it had read.
+  const gapFrom = (id, gap) => gap.before === null ? null : Math.max(gap.before, oldest(id));
   // A gap that waits for the reader: its place comes before the older pages below it.
   const stoppedGap = id => { const gap = gaps.get(id); return gap?.stopped ? gap : null; };
-  const olderFrom = id => stoppedGap(id)?.before ?? retainedGap(id);
+  const olderFrom = id => {
+    const gap = stoppedGap(id);
+    return (gap && gapFrom(id, gap)) ?? retainedGap(id);
+  };
   function olderOptions(id) {
     const gap = stoppedGap(id);
-    if (!gap || gap.before === null) return { ...originOptions(id), beforeDaemonSeq: olderFrom(id) };
-    let first = true;
-    const from = gap.before, { onPage, ...origins } = originOptions(id);
-    return { ...origins, identify: true, beforeDaemonSeq: from, onPage(stream, reply) {
+    if (!gap || gap.before === null) return { ...originOptions(id), beforeDaemonSeq: olderFrom(id), olderFrom: () => olderFrom(id) };
+    let place = gap.before;
+    const { onPage, ...origins } = originOptions(id);
+    return { ...origins, identify: true, beforeDaemonSeq: gapFrom(id, gap), olderFrom: () => olderFrom(id), onPage(stream, reply) {
       onPage?.(stream, reply);
-      if (first && gaps.get(stream) === gap && gap.stopped && gap.before === from && Array.isArray(reply.rows)
+      if (gaps.get(stream) === gap && gap.stopped && gap.before === place && Array.isArray(reply.rows)
         && !reply.historyLimited && reply.sessionGeneration === gap.generation) {
         // A walk that failed goes on by itself again; one at the store's limit stops at once.
         gap.stopped = false;
         Object.assign(state.historyLoads[stream], { status: 'loading', error: '', exhausted: false });
         takeGapPage(stream, gap, reply);
+        place = gap.before;
         readNext();
-      }
-      first = false;
+      } else place = undefined;
     } };
   }
 
@@ -401,6 +407,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     retry(id) {
       if (!id || !state.connected) return;
       const gap = stoppedGap(id);
+      if (gap && leaveGap(id, gap)) { onChange?.(id); return; }
       if (gap) {
         Object.assign(gap, { stopped: false, failures: 0 });
         Object.assign(state.historyLoads[id], { status: 'loading', error: '', exhausted: false });
