@@ -282,10 +282,59 @@ test('owned descendant cleanup never kills an unrelated sibling', async t => {
   const cleanup = result.summary.files[0].cleanup;
   assert.ok(!cleanup.survivor_pids.includes(sibling.pid));
   const remaining = runner.groupMembers(cleanup.pgid).filter(row => row.state !== 'Z');
+  const evidence = JSON.stringify({ cleanup, remaining });
   if (remaining.length) {
-    assert.equal(cleanup.status, 'incomplete');
-    assert.deepEqual(cleanup.survivor_pids, remaining.map(row => row.pid));
-  } else assert.equal(cleanup.status, 'clean');
+    assert.equal(cleanup.status, 'incomplete', evidence);
+    assert.deepEqual(cleanup.survivor_pids, remaining.map(row => row.pid), evidence);
+  } else assert.equal(cleanup.status, 'clean', evidence);
+});
+
+test('a cleanup phase boundary still requires a timely final group inspection', async t => {
+  const phaseDeadline = 'owned process inspection exceeded its deadline';
+  const scanTimeout = 'owned process inspection unavailable (ETIMEDOUT)';
+  const denied = 'owned process inspection unavailable (EACCES)';
+  const deadline = 200;
+  const cases = [
+    { name: 'valid phase scan arrives late', delay: budget => budget + 1, phaseError: phaseDeadline, errors: [] },
+    { name: 'ps times out at its rounded phase budget', delay: Math.floor, code: 'ETIMEDOUT', phaseError: scanTimeout, errors: [] },
+    { name: 'ps times out before its phase budget', delay: () => 1, code: 'ETIMEDOUT', phaseError: scanTimeout, errors: [scanTimeout] },
+    { name: 'inspection denied at the phase boundary', delay: budget => budget + 1, code: 'EACCES', phaseError: denied, errors: [denied] },
+    { name: 'final scan arrives late', delay: budget => budget + 1, phaseError: phaseDeadline, finalLate: true, errors: [phaseDeadline] },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async () => {
+      const signals = [];
+      const live = [{ pid: 90002, state: 'S' }];
+      let now = 0, scansAfterKill = 0;
+      const result = await runner.cleanupGroup(90001, {
+        now: () => now,
+        sleep: async ms => { now += ms; },
+        signalGroup: (pgid, signal) => signals.push([pgid, signal]),
+        groupMembers(_pgid, budget) {
+          if (!signals.length) return live;
+          if (signals.at(-1)[1] === 'SIGTERM') {
+            now += scenario.delay(budget);
+            if (scenario.code) {
+              throw new Error(scenario.phaseError, { cause: { code: scenario.code } });
+            }
+            return live;
+          }
+          scansAfterKill++;
+          if (scansAfterKill === 2 && scenario.finalLate) now += budget + 1;
+          return [];
+        },
+      }, { termGraceMs: 30.75, killGraceMs: 30 }, deadline);
+      assert.deepEqual(signals, [[90001, 'SIGTERM'], [90001, 'SIGKILL']]);
+      assert.equal(scansAfterKill, 2);
+      assert.equal(result.scans[1].error, scenario.phaseError);
+      const final = result.scans.at(-1);
+      assert.equal(final.members, scenario.finalLate ? null : 0);
+      assert.equal(final.error, scenario.finalLate ? phaseDeadline : null);
+      assert.deepEqual(result.survivor_pids, []);
+      assert.deepEqual(result.errors, scenario.errors.map(error => `inspection: ${error}`));
+      assert.equal(result.status, scenario.errors.length ? 'incomplete' : 'clean');
+    });
+  }
 });
 
 test('incomplete cleanup reports real member PIDs and only targets its owned group', async () => {
