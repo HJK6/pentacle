@@ -343,6 +343,30 @@ def test_tmux_busy_queue_receipt_and_ctrl_c_cleanup(pane):
     pane.paste('after interrupt');pane.wait(lambda:len(pane.receipts())==3 and cursor_prompt_ready(pane.capture()))
 
 
+@pytest.mark.parametrize('busy',[False,True])
+def test_tmux_escape_before_a_paste_keeps_the_message_whole(pane,busy):
+    # An urgent message is one Escape, then the paste.
+    message='urgent first line\nsecond line'
+    if busy:
+        pane.paste('slow first [stub:slow]')
+        pane.wait(lambda:len(pane.receipts())==1)
+    pane.run('send-keys','-t','cursor','Escape')
+    pane.paste(message)
+    pane.wait(lambda:high_water(pane.capture())==1+busy,timeout=2)
+    if busy:pane.run('send-keys','-t','cursor','C-c')
+    pane.wait(lambda:len(pane.receipts())==1+busy and cursor_prompt_ready(pane.capture()))
+    assert high_water(pane.capture())==1+busy
+    assert pane.receipts()[-1]['prompt']==message
+
+
+def test_tmux_ctrl_c_after_a_lone_escape_still_interrupts(pane):
+    pane.paste('slow first [stub:slow]')
+    pane.wait(lambda:len(pane.receipts())==1)
+    pane.run('send-keys','-t','cursor','Escape')
+    pane.run('send-keys','-t','cursor','C-c')
+    pane.wait(lambda:any(d.get('event')=='interrupted' for d in pane.records()),timeout=3)
+
+
 @pytest.mark.parametrize('control',['/exit','EOF'])
 def test_tmux_exit_while_busy_kills_group(pane,control):
     pane.paste('slow exit [stub:slow]')

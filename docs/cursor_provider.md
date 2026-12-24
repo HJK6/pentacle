@@ -132,7 +132,9 @@ paste. The provider comes from the live session registry, or from the stored
 row while boot adoption is still rebuilding the registry. Ctrl-C ends the
 running child's process group (TERM, then KILL after five seconds), records one
 interruption notice, and continues queued turns in order. Ctrl-C at idle keeps
-the seat open. `/exit` and EOF stop the child and close the REPL; other
+the seat open. An urgent message arrives whole but does not interrupt a running
+Cursor turn: it waits in the queue like any other, so press Stop first when it
+cannot wait. `/exit` and EOF stop the child and close the REPL; other
 slash-prefixed text is an ordinary prompt. Each turn has a 20-minute bound. The
 fixed turn command includes `--trust --force --workspace`, the chat's
 `--resume`, stream JSON, partial output, the launch model, and disabled
