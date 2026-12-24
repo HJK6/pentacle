@@ -447,3 +447,56 @@ test('ISO date-times stay case-sensitive; a weekday before them matches in any c
   assert.equal(localizeUtcInText('TUE 2026-12-15T02:00Z', AT, CT), 'Mon, Dec 14, 8:00 PM CST');
   assert.equal(localizeUtcInText('tuesday 2026-12-15T02:00Z', AT, CT), 'Mon, Dec 14, 8:00 PM CST');
 });
+
+// Sentences agents wrote on 2026-12-23, with the UTC time left as written because a day word stood near it.
+const NEAR_AT = '2026-12-23T23:45Z';
+const LA = 'America/Los_Angeles';
+const NEAR_DAY_WORD: Array<[text: string, chicago: string, losAngeles: string, kolkata: string]> = [
+  ["I'll give you the date in tonight's update at 2026-12-24T03:00Z.", 'Wed, Dec 23, 9:00 PM CST', 'Wed, Dec 23, 7:00 PM PST', 'Thu, Dec 24, 8:30 AM GMT+5:30'],
+  // The day word and the reader's day can differ, so the converted time always names its own.
+  ['Tomorrow the build starts at 2026-12-24T04:00Z.', 'Wed, Dec 23, 10:00 PM CST', 'Wed, Dec 23, 8:00 PM PST', 'Thu, Dec 24, 9:30 AM GMT+5:30'],
+  ['We ship Thursday, window opens 2026-12-24T22:00Z.', 'Thu, Dec 24, 4:00 PM CST', 'Thu, Dec 24, 2:00 PM PST', 'Fri, Dec 25, 3:30 AM GMT+5:30'],
+  ['The release window on Thursday evening opens at 2026-12-25T00:45Z.', 'Thu, Dec 24, 6:45 PM CST', 'Thu, Dec 24, 4:45 PM PST', 'Fri, Dec 25, 6:15 AM GMT+5:30'],
+  ['Fable accepted the plan today. The report lands at 2026-12-24T02:00Z.', 'Wed, Dec 23, 8:00 PM CST', 'Wed, Dec 23, 6:00 PM PST', 'Thu, Dec 24, 7:30 AM GMT+5:30'],
+  ['Tomorrow the build starts Dec 24 at 04:00 UTC.', 'Wed, Dec 23, 10:00 PM CST', 'Wed, Dec 23, 8:00 PM PST', 'Thu, Dec 24, 9:30 AM GMT+5:30'],
+  ['The Thursday drill runs Dec 24 05:00–07:00 UTC.', 'Wed, Dec 23, 11:00 PM CST–Thu, Dec 24, 1:00 AM CST', 'Wed, Dec 23, 9:00 PM PST–11:00 PM PST', 'Thu, Dec 24, 10:30 AM GMT+5:30–12:30 PM GMT+5:30'],
+];
+const ATTACHED_DAY_WORD = [
+  'Target today 2026-12-24T01:00Z.', 'tomorrow at 2026-12-24T22:00Z', 'tomorrow, at Dec 24 at 22:00 UTC', 'Thu: 2026-12-24T22:00Z',
+  // A range end stays with a start that is left as written.
+  'tomorrow 2026-12-24T22:00Z–2026-12-24T23:00Z', 'tomorrow, Dec 24 22:00 UTC to Dec 25 01:00 UTC',
+];
+const writtenTime = /(?:2026-|Dec )[^.]*(?=\.)/;
+
+test('a full time near an unrelated day word converts with its own weekday and date', () => {
+  for (const [text, chicago, losAngeles, kolkata] of NEAR_DAY_WORD) {
+    for (const [zone, expected] of [[CT, chicago], [LA, losAngeles], [KO, kolkata]]) {
+      assert.equal(localizeUtcInText(text, NEAR_AT, zone), text.replace(writtenTime, expected), text);
+    }
+  }
+  assert.equal(localizeUtcInText('window opens 2026-12-24T22:00Z', NEAR_AT, CT, 'We ship Thursday, '), 'window opens Thu, Dec 24, 4:00 PM CST');
+  // Without a day word nothing changes.
+  assert.equal(localizeUtcInText('The next phone build is after 2026-12-25T04:00Z.', NEAR_AT, CT), 'The next phone build is after Dec 24, 10:00 PM CST.');
+});
+
+test('a day word attached to a full time, and a time in code, stay as written', () => {
+  for (const text of [...ATTACHED_DAY_WORD, "tonight's run is `2026-12-24T03:00Z`"]) {
+    for (const zone of [CT, LA, KO]) assert.equal(localizeUtcInText(text, NEAR_AT, zone), text, text);
+  }
+  assert.equal(localizeUtcInText('2026-12-24T22:00Z', NEAR_AT, CT, 'tomorrow at '), '2026-12-24T22:00Z');
+});
+
+test('dayWordBlocks keeps a full time as written near any day word', () => {
+  const own = (text: string, zone: string) => localizeUtcInText(text, NEAR_AT, zone, '', { dayWordBlocks: true });
+  for (const text of [...NEAR_DAY_WORD.map(([near]) => near), ...ATTACHED_DAY_WORD]) for (const zone of [CT, LA, KO]) assert.equal(own(text, zone), text, text);
+  assert.equal(own('The next phone build is after 2026-12-25T04:00Z.', CT), 'The next phone build is after Dec 24, 10:00 PM CST.');
+  assert.equal(own('Done at 18:30 UTC today', CT), 'Done at 12:30 PM CST today');
+});
+
+test('datedOnly converts full dates and times and leaves bare clocks as written', () => {
+  const dated = (text: string, at?: string) => localizeUtcInText(text, at, CT, '', { datedOnly: true });
+  assert.equal(dated('Build lands 2026-12-25T04:00Z', NEAR_AT), 'Build lands Dec 24, 10:00 PM CST');
+  assert.equal(dated('Build lands Dec 25 at 04:00 UTC', NEAR_AT), 'Build lands Dec 24, 10:00 PM CST');
+  for (const text of ['Build lands 18:30 UTC', 'Quiet 15:00–16:00Z']) assert.equal(dated(text, NEAR_AT), text);
+  assert.equal(dated('Build lands 2026-12-25T04:00Z'), 'Build lands 2026-12-25T04:00Z');
+});

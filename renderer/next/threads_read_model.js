@@ -9,6 +9,7 @@ const {
 const { groupThreadsByLane } = require('../../pentacle-chat-core/src/services/threadLaneGroups.ts');
 const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMarks.ts');
 const { threadListStatusFacts, threadDetailStatusFacts } = require('../../pentacle-chat-core/src/services/threadStatusFacts.ts');
+const { localizeUtcInText } = require('../../pentacle-chat-core/src/services/utcProse.ts');
 const { readFiling, filingHue } = require('./thread_filing');
 const { parseDashboardLinkEvent } = require('../../pentacle-chat-core/src/services/dashboardLinks.ts');
 
@@ -48,7 +49,9 @@ function readThreadList(reply, { inventory, inventoryCurrent = false } = {}) {
       canonicalThreadId: row.canonical_thread_id, mergedInto: row.merged_into,
       laneGroupKey: group.key, ...lanePresentation(row.filing, group),
       filing, hue: filingHue(filing, { inventory, inventoryCurrent }),
-      lastVisibleAt: facts.lastVisibleAt, waiting: facts.waiting, preview: row.status_preview,
+      lastVisibleAt: facts.lastVisibleAt, waiting: facts.waiting,
+      // The row's time is not the preview's own, so only a full UTC date and time shows in the device zone.
+      preview: localizeUtcInText(row.status_preview, facts.lastVisibleAt, undefined, undefined, { datedOnly: true }),
       state: facts.waiting === true ? 'ask' : '', listFacts: facts,
       updatedAt: Number.isFinite(updatedAt) ? updatedAt : null,
     };

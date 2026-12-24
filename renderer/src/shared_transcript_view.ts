@@ -488,7 +488,7 @@ function renderCodeBody(text: string): string {
 function renderAnswerBody(text: string, context?: string): string {
   const answer = parsePentacleQuestionAnswerText(text);
   if (!answer) return splitFencedText(text).map(({ source, code }) =>
-    code === null ? escapeHtml(localizeUtcInText(source, context)) : renderCodeBody(code)
+    code === null ? escapeHtml(localizeUtcInText(source, context, undefined, undefined, { dayWordBlocks: true })) : renderCodeBody(code)
   ).join('\n');
   return answer.items.map(item => `<section class="slot-chat-answer-item"><b>${escapeHtml(item.header)}</b><div>${escapeHtml(item.selectedLabels?.join(', ') || item.text || '')}</div>${item.note ? `<p class="slot-chat-answer-note">${escapeHtml(item.note)}</p>` : ''}</section>`).join('');
 }

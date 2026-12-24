@@ -107,6 +107,20 @@ test('only a bounded valid progress line and strict waiting facts reach the list
   assert.equal(rows[4].lane, 'Lane unavailable');
 });
 
+test('a preview shows a full UTC time in the device zone and leaves a bare clock or an undated row as written', () => {
+  const preview = (status_preview, last_visible_at = '2026-12-23T23:45:00Z') =>
+    readThreadList({ ...wire.list, threads: [{ ...wire.list.threads[0], status_preview, last_visible_at }] })[0].preview;
+  const full = "Tonight's build lands at 2026-12-24T04:00Z", saved = process.env.TZ;
+  try {
+    process.env.TZ = 'America/Chicago';
+    assert.equal(preview(full), "Tonight's build lands at Wed, Dec 23, 10:00 PM CST");
+    assert.equal(preview('Build lands at 04:00 UTC'), 'Build lands at 04:00 UTC');
+    assert.equal(preview(full, null), full);
+    process.env.TZ = 'Asia/Kolkata';
+    assert.equal(preview(full), "Tonight's build lands at Thu, Dec 24, 9:30 AM GMT+5:30");
+  } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
+});
+
 test('authorized list marks are distinct and independent of activity order, lane names and labels', () => {
   const source = require('../pentacle-chat-core/tests/fixtures/thread-list-preview-v1.json');
   const first = readThreadList(source.list, { inventory: source.inventory, inventoryCurrent: true });
