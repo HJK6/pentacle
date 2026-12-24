@@ -567,6 +567,12 @@ def open_accountable_lane_conn(conn, thread_id):
         (thread_id,)).fetchone()
 
 
+def open_accountable_lanes_conn(conn):
+    return conn.execute(
+        "SELECT * FROM v2_assistant_composite_lanes WHERE accountable_thread_id IS NOT NULL "
+        "AND work_state IN ('active','paused','blocked')").fetchall()
+
+
 def _accountable_thread(conn, lane, thread_id):
     from thread_direct import audience, membership, reserved_name
     from thread_registry import CURRENT, canonical_thread_id, thread_source_ids

@@ -565,6 +565,8 @@ class _EncodedFrame:
     event_count: int = 0
     wire_bytes: int = 0
     origin_guard: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
+    # Sent instead when the guard refuses. Without it only the optional origins are taken out.
+    refusal: _EncodedFrame | None = field(default=None, compare=False, repr=False)
 
 
 def _strip_thread_origin_facts(event):
@@ -595,6 +597,8 @@ def _strip_unread_raw_copies(event):
 def _check_frame_origins(frame: _EncodedFrame) -> _EncodedFrame:
     if frame.origin_guard is None or frame.origin_guard():
         return frame
+    if frame.refusal is not None:
+        return frame.refusal
     # Preserve the encoded frame's events, order and cursor. Withdrawing only
     # optional metadata also keeps the original event/frame byte budget valid.
     value = json.loads(frame.payload)
@@ -2233,6 +2237,13 @@ class Server:
         return bool(credential and not credential.get("revoked_at") and not credential.get("scope")
                     and credential.get("client_kind") == trust.client_kind)
 
+    def _thread_labels_enabled(self, websocket):
+        composite = self.assistant_composite
+        return bool(getattr(self, "thread_ledger", None) is not None and getattr(composite, "enabled", False)
+                    and composite.config.name == primary_assistant_name() and composite.config.direct_primary
+                    and self._origin_invalidation_authorized(websocket)
+                    and self.shows_stream({"_client_websocket": websocket}, composite.config.stream_id))
+
     async def broadcast(self, frame: dict[str, Any]) -> None:
         """Project a top-level frame for each connected client before enqueue."""
         frame_type = str(frame.get("type") or "")
@@ -3022,6 +3033,7 @@ class Server:
                 dispatch_msg["_client_websocket"] = websocket
             if verb in {
                 "hello", "ping", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
+                "thread_ledger.labels.read",
                 "work.item.seats", "work.lane.state",
                 "work_lanes.updates", "work_lanes.updates.seen",
                 # Upload verbs carry the owning connection so an interrupted
@@ -3787,6 +3799,14 @@ class Server:
             session, include_subagents, opened_by_host_ids, include_assistant_composite,
         )
 
+    def shows_stream(self, msg: dict[str, Any], stream_id: str) -> bool:
+        """Whether the requesting connection is shown this stream, for its history and what belongs to it."""
+        include_subagents, opened_by_host_ids, _excluded, _events_mode = self._subscription_for_message(msg)
+        return self._stream_is_visible_to_client(
+            stream_id, include_subagents, opened_by_host_ids,
+            self._assistant_composite_capable_for_message(msg),
+        )
+
     def _filter_sessions_for_client(
         self,
         sessions: list[dict[str, Any]],
@@ -4526,6 +4546,7 @@ class Server:
                 **({"assistant_composite_v1": True} if self._any_composite_enabled() else {}),
                 **({"work_lanes_v1": True} if self.work_lanes is not None else {}),
                 **({"work_lane_updates_v1": True} if self._lane_updates_enabled(msg) else {}),
+                **({"thread_labels_v1": True} if self._thread_labels_enabled(websocket) else {}),
             },
             "error_reporting_credential_id": (msg.get("_auth_context") or {}).get("credential_id") if self.error_alerts is not None and self._operator_authenticated(websocket) and not (msg.get("_auth_context") or {}).get("token_verified") else None,
             "sessions": snapshot_sessions,
@@ -6688,11 +6709,7 @@ class Server:
             recovered_history = await self.store.chat_history_readable(stream_id, history_generation)
             if not recovered_history and not await self._work_lane_history_readable(msg, stream_id, auth):
                 raise VerbError("unknown_session", "Unknown transcript generation")
-        include_subagents, opened_by_host_ids, _excluded, _events_mode = self._subscription_for_message(msg)
-        if not private and not self._stream_is_visible_to_client(
-            stream_id, include_subagents, opened_by_host_ids,
-            self._assistant_composite_capable_for_message(msg),
-        ) and not recovered_history and not await self._work_lane_history_readable(msg, stream_id, auth):
+        if not private and not self.shows_stream(msg, stream_id) and not recovered_history and not await self._work_lane_history_readable(msg, stream_id, auth):
             raise VerbError("unknown_session", "Unknown or inactive session")
         raw_limit = msg.get("limit")
         try:

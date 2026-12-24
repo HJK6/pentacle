@@ -47,6 +47,10 @@ clients may ignore them:
   `seat_no_connectors_v1` in an RPC hello and send the start only when the `ready`
   frame confirms it.
   [What it does and refuses](../services/agent-orch/README.md#start-a-claude-seat-without-account-tools).
+- `thread_ledger.labels.read`, advertised by the snapshot capability
+  `thread_labels_v1` to an unscoped registered operator, reads the thread names
+  and colors of loaded history rows
+  ([Read the ledger](thread-ledger.md#read-the-ledger)).
 - `session_generation` on `request_stream_events` success frames
   ([Event backfill](#event-backfill)), advertised by the snapshot capability
   `history_session_generation: true`.

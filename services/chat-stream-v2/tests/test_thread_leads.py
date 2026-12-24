@@ -1,8 +1,10 @@
 """Lead commands and read grants through the ledger's actual role and write paths."""
+import json
 from types import SimpleNamespace
 
 import pytest
 
+import thread_leads
 import thread_tags as tags
 from test_assistant_owed import ASSISTANT, ROOT, auth
 from test_thread_brief import OPERATOR
@@ -256,4 +258,102 @@ def test_missing_lead_row_refuses_commands_and_reads_but_rebuilds(tmp_path):
         assert len(rows) == 2
         event, = [r for r in rows if r["detail"] == "lead_set"]
         assert event["opening_words"] == "lead record incomplete"
+    run(tmp_path, body)
+
+
+async def listed(h, **view):
+    rows = (await command(h, "list", include_context=True, overview=True, **view))["threads"]
+    return {row["thread_id"]: row for row in rows}
+
+
+async def check_lists(h, present, absent):
+    """Each row of both lists names a lead exactly when the thread itself says that it qualifies."""
+    found = {}
+    for view in ({}, {"view": "open_attention"}):
+        rows = await listed(h, **view)
+        assert set(present) <= rows.keys()
+        for identity, row in rows.items():
+            show = await command(h, "show", identity)
+            assert ("qualified_lead" in row) is show.get("lead_qualifies", False), (identity, row)
+            if "qualified_lead" in row:
+                assert row["qualified_lead"] == show["lead"]
+                found[identity] = row["qualified_lead"]
+    assert found == {identity: binding(caller) for identity, caller in present.items()}
+    assert not found.keys() & set(absent)
+
+
+def test_overview_names_the_lead_that_the_thread_gives(tmp_path):
+    from test_work_lane_thread_authority import mode
+    from test_work_lanes import Env
+
+    async def body(h):
+        await configure(h)
+        env = Env(h.store, h.composite, h.generation)
+        names = "plain", "gone", "laned", "vacant", "moving", "failed", "finished", "merged", "private"
+        threads = {name: await opened(h, name) for name in names}
+        target = await opened(h, "target")
+        seats = {name: await seat(h, "fixture-root:" + name, role="lead") for name in names}
+        for name in names:
+            await command(h, "lead.set", threads[name], stream="fixture-root:" + name)
+        await mode(h, "on")
+        for name in ("laned", "vacant"):
+            lane = (await env.adopt("stream:" + name, state="active", lead=False,
+                                    accountable_thread_id=threads[name]))["lane"]
+            assert lane["executor"] == binding(seats[name])
+        every = {threads[name]: seats[name] for name in names}
+        await check_lists(h, every, [target])
+
+        def change(conn):
+            with conn:
+                # The lane stays active, but this seat may not lead it any more.
+                conn.execute("UPDATE sessions SET role='worker' WHERE session_name='vacant'")
+                conn.execute("INSERT INTO v2_host_transfers VALUES ('move','chat','i','d','digest','committed',0,'{}')")
+                conn.execute("""INSERT INTO v2_host_transfer_seats(command_id,source,source_generation,target)
+                    VALUES ('move','fixture-root:moving',?,'other:moving')""", (seats["moving"]["session_generation"],))
+                # A failed move still holds the seat that it had prepared.
+                conn.execute("INSERT INTO v2_host_transfer_attempts VALUES ('old',1,'attempt',?)", (json.dumps({
+                    "state": "failed", "seats": [{"target": "fixture-root:failed", "target_generation": None}]}),))
+                conn.execute("INSERT INTO v2_thread_direct_starts VALUES (?,'private','operator:foreign','fixture','{}')",
+                             (threads["private"],))
+        await h.store.submit(change)
+        await close(h, seats["gone"])
+        for name, action, extra in (("finished", "finish", {"evidence": "Done"}), ("merged", "merge", {"survivor_id": target})):
+            fields = dict(extra, reason="Synthetic", request_id=action,
+                          expected_revision=(await command(h, "show", threads[name]))["revision"])
+            if action == "merge":
+                fields["expected_survivor_revision"] = (await command(h, "show", target))["revision"]
+            await command(h, action, threads[name], **fields)
+        rows = await listed(h)
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT work_state FROM v2_assistant_composite_lanes WHERE accountable_thread_id=?",
+            (threads["vacant"],)).fetchone()[0]) == "active"
+        assert not any("qualified_lead" in rows[threads[name]] for name in names
+                       if name not in ("plain", "laned") and threads[name] in rows)
+        await check_lists(h, {threads[name]: seats[name] for name in ("plain", "laned")}, [target])
+    run(tmp_path, body)
+
+
+def test_overview_reads_plain_leads_with_the_same_queries_for_any_number(tmp_path):
+    async def body(h):
+        await configure(h)
+
+        async def lead(number):
+            sid = f"fixture-root:lead-{number}"
+            await seat(h, sid)
+            await command(h, "lead.set", await opened(h, f"Thread {number}"), stream=sid)
+
+        async def queries():
+            def count(conn):
+                statements = []
+                conn.set_trace_callback(statements.append)
+                try:
+                    return len(thread_leads.qualified_leads(conn, ASSISTANT)), len(statements)
+                finally:
+                    conn.set_trace_callback(None)
+            return await h.store.read_feature(count)
+        await lead(0)
+        assert await queries() == (1, 4)
+        for number in range(1, 100):
+            await lead(number)
+        assert await queries() == (100, 4)
     run(tmp_path, body)
