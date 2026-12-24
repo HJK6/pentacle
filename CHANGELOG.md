@@ -20,6 +20,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 - Install a stable release: the README quick start now selects the latest stable commit from the release list and stops with a message when none is published, and `UPGRADE.md` block 1 stops the same way without touching an earlier helper. `pentacle doctor` reports a web host with sign-in on as a warning that web health and version are unverified, accepts a launchd or systemd daemon unit that names this checkout's daemon by absolute path without a working directory, checks daemon requirements in an interpreter without pip, and gives the Node package listing two minutes before it reports packages unmet. Report install problems with the new issue template and `bin/pentacle doctor --json`. See [releasing](docs/releasing.md).
 
+- Keep an urgent message to a Cursor chat whole. It arrived with a stray `[200~`, and its first line was sent on its own.
+
 - Start, use, stop, close and resume Cursor chats: New chat on Web lists Cursor (the model chip reads Cursor Auto), a refused start reads a plain sentence and a changed retry is a fresh attempt, Stop interrupts a running Cursor turn, `agent-orch spawn --provider cursor --resume <session id> --top-level` reopens a closed Cursor chat on its original stream, `agent-orch inspect --json` shows the Cursor token counts, and each start shows the Cursor plan. The phone lists Cursor when it asks with `accept_providers`. New thread does not offer Cursor. See [Cursor](docs/cursor_provider.md), including setting up another machine.
 
 - Retire classic web and its popout windows. Open Pentacle at `/`. Catalog boards that require additional host actions are unavailable on web. Their adapters and data are preserved. See [Web](docs/WEB_NEXT.md).
