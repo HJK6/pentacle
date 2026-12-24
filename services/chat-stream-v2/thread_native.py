@@ -263,7 +263,7 @@ def unfiled_sends(conn):
     # with no input of it at the receiver.
     if not conn.execute("SELECT 1 FROM v2_thread_chats LIMIT 1").fetchone():
         return
-    sql = f"""SELECT DISTINCT c.thread_id, r.to_stream_id, r.request_id
+    sql = f"""SELECT c.thread_id, r.to_stream_id, r.request_id
         FROM v2_thread_chats c JOIN v2_thread_filing_state f
         ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
         AND f.source IN ('desk_chat_started','plus_started')
@@ -278,7 +278,8 @@ def unfiled_sends(conn):
         AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends a
             WHERE a.lead_stream_id=c.stream_id AND a.request_id=r.request_id)"""
     rows = conn.execute(sql) if _live_only(conn) else tags.history_query(conn, sql)
-    for thread, stream, request in rows:
+    # DISTINCT in the query would copy the live and archived receipts to a temporary index.
+    for thread, stream, request in dict.fromkeys(rows):
         history = _history(conn, request, stream)
         chat = registration(conn, stream, history)
         if not chat or chat["thread_id"] != thread or not _at_admission(conn, chat, history[0]):

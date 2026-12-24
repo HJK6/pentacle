@@ -1,4 +1,8 @@
 """Opt-in browsing must not change the audit or history reader."""
+import json
+import sqlite3
+from contextlib import closing
+
 import pytest
 
 import thread_lifecycle
@@ -136,3 +140,63 @@ def test_parked_v2_work_survives_browse_until_explicit_settlement(tmp_path, monk
         await ledger.write(settle)
         assert identity not in await rows(h, **BROWSE)
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_waiting_chat_messages_use_the_receipt_indexes(tmp_path, monkeypatch):
+    import thread_native
+
+    stream, generation = "fixture:chat", "one"
+    found, plans = [], []
+    unfiled = thread_native.unfiled
+
+    def traced(conn):
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            found.extend(unfiled(conn))
+        finally:
+            conn.set_trace_callback(None)
+        query = next(sql for sql in statements if "v2_thread_chats c JOIN" in sql)
+        plans.append([row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)])
+        return found
+
+    async def body(h):
+        await configure(h)
+        tid = await opened(h, "Waiting")
+
+        def seed(conn):
+            with conn:
+                conn.execute("INSERT INTO v2_thread_chats VALUES (?,'spawn',?,?)", (tid, stream, generation))
+                conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id)
+                    VALUES ('plus_started',?,?)""", (stream, tid))
+                sequence = conn.execute("""INSERT INTO v2_thread_events(thread_id,operation,actor,created_at)
+                    VALUES (?,'lead_set','operator:fixture','2026-01-01')""", (tid,)).lastrowid
+                conn.execute("INSERT INTO v2_thread_lead_events VALUES (?,?,?,NULL,NULL)",
+                             (sequence, stream, generation))
+            parent = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (tid,)).fetchone()[0]
+            meta = json.dumps({"_send_lifecycle": ["birth", generation], "_registered_chat": dict(
+                stream_id=stream, generation=generation, thread_id=tid, registration="spawn", parent=parent,
+                assignment_sequence=sequence)})
+            columns = """to_stream_id,request_id,receipt_id,state,content_kind,delivery,created_at,
+                actor_trusted,actor_stream_id,meta_json) VALUES (?,?,?,?,?,'text',?,'2026-01-02',1,'operator:fixture',?)"""
+
+            def receipts(*rows):
+                return [(n, stream, request, "receipt-" + request, state, state, meta) for n, request, state in rows]
+
+            with conn:
+                conn.executemany("INSERT INTO v2_send_receipts(rowid," + columns, receipts(
+                    (3, "both", "accepted"), (4, "live", "accepted"), (5, "live", "landed")))
+            with closing(sqlite3.connect(conn.history_archive_path)) as archive, archive:
+                archive.executemany("INSERT INTO v2_send_receipts(receipt_rowid," + columns, receipts(
+                    (1, "archived", "accepted"), (2, "archived", "landed"), (3, "both", "accepted")))
+
+        await h.store.submit(seed)
+        monkeypatch.setattr(thread_native, "unfiled", traced)
+        assert tid in await rows(h, **BROWSE)
+        assert found == [tid] * 3  # every message once, not once for each receipt
+        [plan] = plans
+        assert not [step for step in plan if "AUTOMATIC" in step or step.startswith("SCAN")], plan
+        for index in ("idx_history_receipt_", "idx_archive_receipt_"):
+            assert [step for step in plan if index in step and "(to_stream_id=?" in step], plan
+
+    run(tmp_path, body)
