@@ -113,3 +113,14 @@ test('only his own messages take a summary', () => {
   const items = selectSessionDetail(current, ordinary, { visibleCount: 'all', emitRenderTelemetry: false })!.transcriptItems;
   assert.ok(items.every(item => item.summary === undefined));
 });
+
+test('each kind of chat looks up only its own identifier', () => {
+  for (const [stream, own, other] of [[ordinary, 'request-own', 'message-other'], [composite, 'message-own', 'request-other']]) {
+    const [message_id, request_id] = stream === composite ? [own, other] : [other, own];
+    let current = state(stream, [event(stream, { message_id, request_id })]);
+    current = applyPentacleMessageSummary(current, frame(stream, summary(5), other));
+    assert.equal(row(current, stream).summary, undefined, `${stream} must not read ${other}`);
+    current = applyPentacleMessageSummary(current, frame(stream, summary(1), own));
+    assert.deepEqual(row(current, stream).summary, summary(1));
+  }
+});
