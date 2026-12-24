@@ -786,7 +786,8 @@ _ORDINARY_INPUT = """
     AND COALESCE(json_extract(r.route_json,'$.desk_dispatch'),0)=0
     AND (r.reply_to_message_id IS NULL OR json_extract(r.route_json,'$.home_reply')=1)
     AND r.reply_to_question_id IS NULL
-    AND json_extract(r.route_json,'$.input_meta.voice.context_v1') IS NULL
+    AND (json_extract(r.route_json,'$.input_meta.voice.context_v1') IS NULL
+         OR json_extract(r.route_json,'$.home_reply')=1)
     AND COALESCE(r.actor_stream_id,'') LIKE 'operator:%'
     AND NOT EXISTS (SELECT 1 FROM v2_voice_answer_bindings v
                     WHERE v.stream_id=r.stream_id AND v.input_identity=r.input_identity)

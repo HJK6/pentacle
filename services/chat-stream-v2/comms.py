@@ -2282,25 +2282,24 @@ class Comms:
             meta=meta,
         )
 
-    async def _materialize_send_plan(self, plan: SendPlan) -> SendPlan:
-        """Materialize and stage every attachment before the first paste."""
-        if not plan.attachments:
-            return plan
-        target = str(plan.route["final_target"])
-        host, name = self.sessions.split(target)
+    async def stage_attachments(self, target: str, attachments: list[dict]) -> list[str]:
+        """Place saved files on the target's host. The paths depend only on the content."""
+        host, _ = self.sessions.split(target)
         tmux = self.hosts.tmux_for(host) if self.hosts is not None else self.spawnctl.tmux
         try:
-            paths = await self.attachment_materializer.materialize(
-                plan.attachments,
-                self.blob_store,
-                host=host,
-                tmux=tmux,
-                hosts=self.hosts,
+            return await self.attachment_materializer.materialize(
+                attachments, self.blob_store, host=host, tmux=tmux, hosts=self.hosts,
             )
         except AttachmentStageError as exc:
             raise VerbError("attachment_stage_failed", str(exc)) from exc
         except AttachmentFetchError as exc:
             raise VerbError("attachment_fetch_failed", str(exc)) from exc
+
+    async def _materialize_send_plan(self, plan: SendPlan) -> SendPlan:
+        """Materialize and stage every attachment before the first paste."""
+        if not plan.attachments:
+            return plan
+        paths = await self.stage_attachments(str(plan.route["final_target"]), plan.attachments)
         wire_text = build_attachment_inject_text(paths, plan.display_text, exact="_home_opening" in plan.meta)
         wire_text += voice_context_dispatch_block(plan.meta.get("voice", {}).get("context_v1"))
         send_anchor = str(plan.message.get("request_id") or plan.message.get("msg_id") or "send")

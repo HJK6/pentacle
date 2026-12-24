@@ -18,6 +18,7 @@ import thread_tags as tags
 log = logging.getLogger(__name__)
 READ = "home.routes"
 TAKE_BACK = "thread.take-back"
+DIRECT_REPLY = "home_direct_reply_v1"
 # Ledger writes that can change the state on a message.
 CHANGES = frozenset({TAKE_BACK, "thread.reply", "thread.lead.set"})
 RULING = "thread.home.route.ruling"
@@ -57,6 +58,11 @@ def initialize(conn):
 
 def mode(conn):
     return tags.setting(conn, tags.HOME_ROUTE)
+
+
+def admits(value, set_by):
+    """Whether this mode hands over a mark. In `observe` only the operator's own choice of a line does."""
+    return value == "on" or value == "observe" and set_by == "service"
 
 
 def _installed(conn):
@@ -168,14 +174,14 @@ def _record(conn, route, answer, reason, outcome, set_by, now):
 
 
 def decide(conn, store, stream, message, ids, answer, reason, *, set_by):
-    """Record the outcome of a saved mark. Only `on` admits the duty it selected."""
+    """Record the outcome of a saved mark and admit the duty it selected where the mode allows it."""
     route = _route(conn, stream, message)
     if route is None:
         raise ValueError("assistant_classify_dispatch_state_invalid")
     outcome = _select(conn, store, route, ids, answer, reason) or "lead"
     now = tags.timestamp()
     _record(conn, route, answer, reason, outcome, set_by, now)
-    if outcome == "lead" and mode(conn) == "on":
+    if outcome == "lead" and admits(mode(conn), set_by):
         lead, _ = _eligible(conn, stream, ids[0])
         conn.execute("""UPDATE v2_home_route_marks SET admitted_at=?,state='waiting',state_revision=1
             WHERE stream_id=? AND message_id=?""", (now, stream, message))
@@ -246,16 +252,16 @@ def correct(conn, store, stream, message, ids, spec):
     route = _route(conn, stream, message)
     conn.execute("""UPDATE v2_home_route_marks SET answer=?,answer_reason=?,set_by='desk'
         WHERE stream_id=? AND message_id=?""", (answer, reason, stream, message))
-    if _select(conn, store, route, ids, answer, reason) is not None:
+    if not admits(mode(conn), "desk") or _select(conn, store, route, ids, answer, reason) is not None:
         give_back(conn, stream, message, "wrong_mark")
         return
     lead, _ = _eligible(conn, stream, ids[0])
     _move(conn, route, current, ids[0], lead)
 
 
-def lead_line(conn, stream, message):
-    """The ordinary thread whose lead published this chat line, if its writer is proven."""
-    from assistant_thread_origins import _home_publication, _publication, _publication_proof
+def line_thread(conn, stream, message):
+    """The one proven thread a chat line shows, whether its lead or the desk wrote it."""
+    from assistant_thread_origins import _publication
 
     row = message.startswith("publication:") and conn.execute(
         f"SELECT event_id FROM {tags.PUBLICATION_TABLE} WHERE stream_id=? AND publication_key=?",
@@ -263,9 +269,6 @@ def lead_line(conn, stream, message):
     if not row:
         return None
     try:
-        proof = _publication_proof(conn, stream, message, row[0])
-        if proof is None or _home_publication(conn, stream, message, row[0], proof):
-            return None
         origin = _publication(conn, stream, message, row[0])
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
@@ -273,7 +276,7 @@ def lead_line(conn, stream, message):
 
 
 def landed(conn, store, route):
-    """A direct reply to a lead's line gets its mark as it lands, before the desk's pass."""
+    """A direct reply to a thread's line gets its mark as it lands, before the desk's pass."""
     from store_routing import initial_about
 
     stream, message = route["stream_id"], route["input_identity"]
@@ -282,12 +285,11 @@ def landed(conn, store, route):
         return False
     conn.execute("SAVEPOINT home_reply_mark")
     try:
-        thread = lead_line(conn, stream, route["reply_to_message_id"])
-        marks = thread is not None and _eligible(conn, stream, thread)[0] is not None
-        if marks:
+        thread = line_thread(conn, stream, route["reply_to_message_id"])
+        if thread is not None:
             initial_about(conn, stream, message, [thread])
             decide(conn, store, stream, message, [thread], "leads", None, set_by="service")
-        return marks
+        return thread is not None
     except Exception:  # The input has landed. Without a mark it is an ordinary message for the desk.
         conn.execute("ROLLBACK TO home_reply_mark")
         log.warning("subsystem=thread_home_route action=reply_mark_failed message=%s", message, exc_info=True)
@@ -299,6 +301,7 @@ def landed(conn, store, route):
 # --- copies and moves -------------------------------------------------------
 
 def _copy(conn, route, thread_id, lead, now, *, holds, acknowledged=False):
+    from send_metadata import voice_context_dispatch_block, voice_context_from_route
     from thread_lead_delivery import PREFIX, copy_text
 
     stream, message = route["stream_id"], route["input_identity"]
@@ -312,9 +315,31 @@ def _copy(conn, route, thread_id, lead, now, *, holds, acknowledged=False):
     text = copy_text(route, thread, "lead" if holds else "assistant", marked=True)
     if acknowledged:
         text += "\nAn earlier lead already acknowledged this message. Send only the final."
+    text += voice_context_dispatch_block(voice_context_from_route(dict(route)))
     subscriptions.notify(conn, notice, ("operator_message", stream, message), (lead["stream_id"], lead["generation"]),
-                         text, kind="thread_delivery", event=("operator_message", ""), path="thread_lead")
+                         text, kind="thread_delivery", event=("operator_message", ""), path="thread_lead",
+                         attachments=json.loads(route["attachments_json"] or "[]"))
     return notice
+
+
+def place_files(conn, *, row, owner, paths):
+    """Freeze the staged paths in the copy, so every retry and proof uses the same text."""
+    with conn:
+        placed = conn.execute("""UPDATE v2_outbound_notices SET body=?,metadata=json_remove(metadata,'$.attachments')
+            WHERE notice_id=? AND lease_owner=? AND delivered_at IS NULL AND terminal_at IS NULL RETURNING *""",
+            (f"{row['body']}\nFiles: {', '.join(paths)}", row["notice_id"], owner)).fetchone()
+    if placed is None:
+        raise RuntimeError("outbound notice claim lost")
+    return dict(placed)
+
+
+def handed_over(conn, parameter):
+    """Selects the messages a thread's lead holds or answered. They keep the Home tag, so no tag finds them."""
+    return _installed(conn) and f"""SELECT 'operator_message' AS subject_kind,d.stream_id AS subject_stream,
+            d.message_id AS subject_id
+        FROM v2_thread_lead_deliveries d JOIN v2_home_route_marks m USING(stream_id,message_id)
+        WHERE d.thread_id IN ({parameter}) AND m.admitted_at IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b WHERE b.stream_id=d.stream_id AND b.message_id=d.message_id)"""
 
 
 def copy_of(conn, notice_id):
@@ -425,7 +450,7 @@ def take_back(conn, ledger, args, actor, generation):
 
 
 def set_mode(conn, ledger, args, role, actor):
-    """Observe and on name the operator's ruling message. Leaving on returns every open duty."""
+    """Observe and on name the operator's ruling message. A mode returns the open duties it would not admit."""
     if role not in {"desk", "operator"}:
         raise ValueError("thread_ledger_unauthorized")
     value, reference = tags.setting_value(tags.HOME_ROUTE, args.get("value")), args.get("ruling_message_id")
@@ -437,10 +462,29 @@ def set_mode(conn, ledger, args, role, actor):
             raise ValueError("thread_home_route_ruling_unverified")
         conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", (RULING, json.dumps(
             {"value": value, "ruling_message_id": reference, "set_by": actor, "set_at": tags.timestamp()})))
-    if value != "on":
-        for current in open_duties(conn, ledger.composite_stream):
+    for current in open_duties(conn, ledger.composite_stream):
+        if not admits(value, current["set_by"]):
             # The periodic check returns what no desk could take now.
             duty.give_back(conn, ledger.composite_stream, current["message_id"], "route_off")
+
+
+def direct_replies(conn, ledger):
+    """Whether a direct reply can reach a lead now. Only then may an app send it through Home."""
+    stream = ledger.composite_stream
+    return bool(stream and mode(conn) != "off" and tags.setting(conn, tags.PROTECTED_HOME) != "off"
+                and "thread" in tags.routing_kinds(conn) and tags.setting(conn, tags.LEAD_MODE) == "on"
+                and tags.setting(conn, tags.LEAD_PUBLISH_MODE) == "reply" and tags.setting(conn, tags.ENFORCE) == "on"
+                and ledger.store._strict_publication_state_conn(conn, stream)["enabled"])
+
+
+async def show_direct_replies(ledger, shown=None):
+    """Keep the chat's session flag at the current settings. Strict publication changes without an action here."""
+    if shown is None:
+        shown = await ledger.store.read_feature(lambda conn: direct_replies(conn, ledger))
+    if shown != ledger.home_direct_reply:
+        ledger.home_direct_reply = shown
+        if ledger.composite is not None and ledger.composite.sessions is not None:
+            await ledger.composite.sessions.emit_inventory(immediate=True)
 
 
 # --- cases ------------------------------------------------------------------
@@ -559,8 +603,10 @@ async def tick(ledger):
                 return True
         return False
 
-    if await ledger.store.read_feature(due):
+    needs_write, shown = await ledger.store.read_feature(lambda conn: (due(conn), direct_replies(conn, ledger)))
+    if needs_write:
         await ledger.write(lambda conn: _write_checks(conn, composite, stream, now, reader))
+    await show_direct_replies(ledger, shown)
     await publish_states(ledger)
 
 
@@ -742,8 +788,8 @@ def _line(item):
     mark = item["mark"]
     parts = [item["sent_at"], item["message_id"],
              "unmarked" if not mark else f"{','.join(mark['about_thread_ids']) or 'no thread'} by {mark['set_by']}",
-             "" if not mark else ("would go to the lead" if mark["outcome"] == "lead" and mark["mode"] == "observe"
-                                  else "handed over" if mark["handed_over"] else f"desk ({mark['outcome']})"),
+             "" if not mark else ("handed over" if mark["handed_over"] else "would go to the lead"
+                                  if mark["outcome"] == "lead" and mark["mode"] == "observe" else f"desk ({mark['outcome']})"),
              f"answered by {item['answered_by']}" if item["answered_by"] else "no final",
              f"first reply {item['first_reply_s']:.0f}s" if item["first_reply_s"] is not None else "no reply"]
     if item["returned"]:

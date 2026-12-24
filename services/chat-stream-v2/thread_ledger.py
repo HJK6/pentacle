@@ -264,6 +264,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         raise ValueError("thread_limit_invalid")
     params = []
     where = []
+    handed = None
     source = "v2_thread_entries e"
     if kind == "stream":
         where.append("e.subject_stream=?")
@@ -279,6 +280,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         sources = json.dumps([identity] if home_stream else thread_registry.thread_source_ids(conn, identity))
         # CROSS JOIN keeps the small membership set outside the lookup even
         # when ORDER BY/LIMIT would favor a scan of the global time index.
+        handed = not home_stream and thread_home_route.handed_over(conn, "SELECT value FROM json_each(?)")
         source = """(
             SELECT subject_kind,subject_stream,subject_id FROM v2_thread_tags
                 WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?))
@@ -291,8 +293,9 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
                 WHERE stream_id IN (SELECT 'thread:'||value FROM json_each(?))
                 AND route_id GLOB 'thread-route-*'
                 AND (routing_state='queued' OR json_extract(route_json,'$.admission_mode')='thread_v2')
+            """ + (" UNION " + handed if handed else "") + """
             ) AS members CROSS JOIN v2_thread_entries e USING(subject_kind,subject_stream,subject_id)"""
-        params.extend((sources, sources, sources))
+        params.extend((sources,) * (4 if handed else 3))
     else:
         filter_sql = "(t.target_kind=? AND t.target_id=?)"
         params.extend((kind, identity))
@@ -313,7 +316,11 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     if thread_direct._initialized(conn):
         where.append(organization.VISIBLE_SOURCE)
         params.append(actor)
-    if not home_stream:
+    if handed:
+        # The thread's lead got the text of these Home messages, so its page may show them.
+        where.append(f"({thread_home.VISIBLE_SUBJECT} OR (e.subject_kind,e.subject_stream,e.subject_id) IN ({handed}))")
+        params.append(sources)
+    elif not home_stream:
         where.append(thread_home.VISIBLE_SUBJECT)
     if work:
         where.append("""NOT EXISTS (SELECT 1 FROM v2_assistant_composite_routes r
@@ -464,6 +471,11 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                 saved = thread_record.lookup(conn, row["request_id"])
                 if saved and saved["stream_id"] == row["subject_stream"]:
                     row.update(thread_record.media(conn, saved))
+            elif (row["subject_kind"] == "operator_message" and row.get("full_text") and not row["source_missing"]
+                  and thread_home_route.marked(conn, row["subject_stream"], row["subject_id"])):
+                sent = conn.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
+                                    (row["subject_stream"], row["subject_id"])).fetchone()
+                row.update(thread_record.media(conn, sent))
         if byte_budget is not None:
             # Always return one whole entry so a large message cannot stall the cursor.
             byte_budget -= len(json.dumps(row, ensure_ascii=False).encode())
@@ -794,6 +806,7 @@ class ThreadLedger:
         self.thread_home = False
         self.protected_home = False
         self.shared_home_history = False
+        self.home_direct_reply = False
         self.init_error = None
         self.subscriber_timing = False
 
@@ -1737,6 +1750,8 @@ class ThreadLedger:
                     event, = await self.store.project_session_events([result["event"]])
                     await self.server.broadcast({"type": "chat.event", "event": event})
                 return thread_lead_publish.receipt(result)
+            if action == "setting.set":
+                await thread_home_route.show_direct_replies(self)
             if action == "setting.set" and result["name"] in {tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY}:
                 if self.composite is not None and self.composite.sessions is not None:
                     await self.composite.sessions.emit_inventory(immediate=True)

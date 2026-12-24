@@ -494,7 +494,8 @@ each input the assistant owns within 60 seconds of landing.
 
 With `thread.home.route.mode` at `observe` or `on`, give every Home member
 [its mark](thread-ledger.md#hand-a-home-message-to-its-threads-lead). In `on`
-a message about one thread goes to that thread's lead.
+a message about one thread goes to that thread's lead. In both modes
+[a reply to a thread's line](thread-ledger.md#reply-to-a-line-in-home) does.
 
 Skip every input listed under `delegated`, including on a mixed pass.
 The [thread lead](thread-ledger.md#answer-a-delegated-message) posts and

@@ -207,8 +207,9 @@ def _reason(conn, store, route, thread, acknowledged, now):
         return "mode_off"
     if not store._strict_publication_state_conn(conn, stream)["enabled"]:
         return "strict_off"
-    marked = thread_home_route.marked(conn, stream, route["input_identity"])
-    if marked and thread_home_route.mode(conn) != "on":
+    mark = thread_home_route.saved(conn, stream, route["input_identity"])
+    marked = bool(mark and mark["admitted_at"])
+    if marked and not thread_home_route.admits(thread_home_route.mode(conn), mark["set_by"]):
         return "route_off"
     if not selects(conn, stream, route["input_identity"], thread["thread_id"]):
         return "retagged"

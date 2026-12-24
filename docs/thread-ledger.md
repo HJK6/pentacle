@@ -1104,7 +1104,7 @@ agent-orch thread-ledger setting set thread.home.route.mode off
 | Mode | Marks | Who answers | Lead's copy |
 | --- | --- | --- | --- |
 | `off` | Optional labels | The desk | None |
-| `observe` | Required and stored | The desk | For information |
+| `observe` | Required and stored | The desk. The lead for a [direct reply](#reply-to-a-line-in-home) | For information, or with the duty for a direct reply |
 | `on` | Required and stored | The lead when a duty is admitted, otherwise the desk | With the duty, or for information |
 
 A mark is two fields on a Home member of the desk's `assistant classify` map.
@@ -1128,13 +1128,13 @@ limit. The receipt lists the message under `delegated`. The desk's attempt to
 answer it fails with `thread_lead_holds_reply`, also after the lead's final.
 In every other case the desk answers and the ledger stores one reason: `none`,
 `several`, `thread_not_open`, `no_lead`, the desk's own reason or one of the
-three above. `observe` stores the same decision and admits nothing.
+three above. `observe` stores the same decision and admits nothing for a mark
+the desk set.
 
-A reply to a line that a lead published gets its mark from the daemon as it
-lands, when that thread is open and its lead qualifies. `pending-replies`
-shows it under `marks`, or under `delegated` once the lead has the duty. Leave
-the mark out to keep it. Any other Home reply is an ordinary message for the
-desk to mark. In `off` replies keep their previous path.
+The copy carries the message's files, staged on the lead's host and listed as
+`Files:`, and a voice message's context. The thread's timeline shows the
+message while the lead holds it and after the answer, with its files or voice
+length. A returned message leaves the timeline.
 
 The duty ends only as follows. Silence alone never returns it.
 
@@ -1147,7 +1147,8 @@ The duty ends only as follows. Silence alone never returns it.
 | The same after an acknowledgement | Refused with `thread_duty_acknowledged` |
 | Another lead is set, or a handoff or host transfer | Moves with a new copy and keeps its acknowledgement |
 | The periodic check finds the kind, strict publication or `reply` mode off, the thread not open or no qualifying lead | Returned |
-| The route mode leaves `on` | Returned (`route_off`) |
+| The route mode changes to `observe` | A direct reply's duty stays. Every other one is returned (`route_off`) |
+| The route mode changes to `off` | Returned (`route_off`) |
 
 Finishing and parking the thread fail with `thread_pending_reply` until then.
 Closing the desk's seat does not end the duty. A message returned after that
@@ -1193,6 +1194,29 @@ its history for this frame.
 
 Before starting an older daemon, set the mode to `off`. That returns every
 open duty. The older daemon ignores the `v2_home_route_*` tables.
+
+#### Reply to a line in Home
+
+A reply to a Home line that shows exactly one thread gets its mark from the
+daemon as it lands, whether the lead or the desk wrote the line. In `observe`
+and `on` the lead then gets the duty under the same conditions as above.
+`pending-replies` shows the message under `delegated`. When a condition fails,
+for example without a qualifying lead, it stays under `marks` with its label
+and the desk answers. Leave the mark out to keep it. In `observe` a mark the
+desk corrects before the lead acknowledges returns the message to the desk.
+A reply to any other line is an ordinary message for the desk to mark.
+Reminders and retro reports keep their own reply paths.
+
+The chat's session row has the capability `home_direct_reply_v1` only while
+such a reply can reach a lead: the route mode is `observe` or `on`, protected
+Home, the `thread` kind, lead delivery, enforcement and strict publication are
+on, and the lead publish mode is `reply`. A change of a ledger setting updates
+it at once, any other change with the next periodic check. With it, send the
+reply as a Home message with `reply_to_message_id`. For a voice operation use
+`reply_to_message_id` in its `send_mandate`. Do not combine it with
+`reply_to_question_id`. In `off` replies keep their previous path, and a reply
+to a line without an input of its own fails with
+`assistant_explicit_reply_unresolved`.
 
 ### Deliver messages to a thread lead
 

@@ -1036,6 +1036,11 @@ class AssistantComposite:
             projected["capabilities"][CAPABILITY] = True
             if self.thread_ledger.shared_home_history:
                 projected["capabilities"][SHARED_HISTORY_CAPABILITY] = True
+        if (self.config.name == primary_assistant_name() and getattr(self.thread_ledger, "available", False)
+                and self.thread_ledger.home_direct_reply):
+            from thread_home_route import DIRECT_REPLY
+
+            projected["capabilities"][DIRECT_REPLY] = True
         # Store owns composite lifecycle generations too. A projection must
         # never invent a generation when no authoritative row supplied one.
         if not isinstance(row.get("session_generation"), str) or not row["session_generation"]:
@@ -1623,10 +1628,10 @@ class AssistantComposite:
                     home_reply = await self._home_reply(route, admission)
 
                     def _direct_payload(open_dispatches: list[dict[str, Any]], enforcing: bool):
-                        ordinary = (batchable and (home_reply or not route.get("reply_to_message_id"))
-                                    and str(route.get("actor_stream_id") or "").startswith("operator:")
-                                    and voice_context_from_route(route) is None)
-                        join = ordinary if enforcing else batchable
+                        voice = voice_context_from_route(route) is not None
+                        ordinary = (batchable and (home_reply or not route.get("reply_to_message_id") and not voice)
+                                    and str(route.get("actor_stream_id") or "").startswith("operator:"))
+                        join = ordinary and not voice if enforcing else batchable
                         batch = _dispatch_batch(open_dispatches, dispatch_id, route["input_identity"]) if join else None
                         direct_envelope = direct_dispatch_envelope(
                             self.config, route, dispatch_id=dispatch_id,
