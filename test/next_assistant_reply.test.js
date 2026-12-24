@@ -36,8 +36,9 @@ async function eventually(read, what = String(read)) {
 }
 
 // `send` answers the chat bridge and `append` the thread bridge, once per message.
+// `modules` wraps what the page loads, by the name it asks for.
 async function shell(t, { route = 'native', capabilities = {}, send = () => ({ ok: true }), append, commit, transcribe,
-  indexedDB = fakeIndexedDB() } = {}) {
+  indexedDB = fakeIndexedDB(), modules = {} } = {}) {
   const dom = new JSDOM('<main id="app"></main>', { url: 'https://fixture.invalid/next/', runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
   const state = { route, namespace: 'a'.repeat(64), epoch: 1, open: true, level: 0.5, clock: 0 };
@@ -75,8 +76,6 @@ async function shell(t, { route = 'native', capabilities = {}, send = () => ({ o
     createAnalyser() { return { getFloatTimeDomainData: samples => samples.fill(state.level), disconnect() {} }; }
     createScriptProcessor() { return { connect() {}, disconnect() {} }; }
   };
-  class Term { loadAddon() {} open() {} onData() {} write() {} dispose() {} attachCustomKeyEventHandler() {} }
-  class Addon { fit() {} onContextLoss() {} }
   const shown = id => {
     const show = { ...wire.show, thread_id: id, canonical_thread_id: id, title: id === THREAD ? 'Existing' : 'Second',
       filing: { ...wire.show.filing, mark: id } };
@@ -133,8 +132,9 @@ async function shell(t, { route = 'native', capabilities = {}, send = () => ({ o
   };
   const loadModule = id => {
     if (id === '../web_cc') return { installWebCc() {} };
-    if (id.startsWith('@xterm/')) return { Terminal: Term, FitAddon: Addon, Unicode11Addon: Addon, WebglAddon: Addon };
-    return entryRequire(id);
+    // The terminal's code never arrives, so a card in terminal view keeps the field that waits for it.
+    if (id === './terminal_library') return { createTerminalLibrary: () => ({ load: () => new Promise(() => {}) }) };
+    return modules[id] ? modules[id](entryRequire(id)) : entryRequire(id);
   };
   window.Function('require', fs.readFileSync(entry, 'utf8'))(loadModule);
   t.after(async () => { store.dispose(); await flush(); window.close(); });
@@ -957,6 +957,78 @@ test('flag: Send without a connection keeps label and words, and the next tap af
   s.button('send').click();
   await eventually(() => s.left() === 1 && !s.label(), 'label closed');
   assert.equal(s.sends[0].options.reply_to_message_id, LINE);
+});
+
+// A second chat beside the assistant, showing its terminal.
+async function terminalCard(s) {
+  const stream_id = 'local:worker';
+  s.sessions.push({ stream_id, session_generation: 'generation-worker', session_kind: 'session', title: 'Worker',
+    visibility: 'default', provider: 'codex', host: 'local', session_name: 'worker', online: true });
+  s.inventory();
+  const question = { question_id: 'worker', title: 'Which day', body: 'Pick one.', producer_stream_id: stream_id, spec_id: null,
+    state: 'open', snoozed_until: null, response_mode: 'single_choice', options: [{ label: 'Monday', value: 'monday' }] };
+  s.frame({ type: 'notification', notification: { notification_id: 'worker-notice', producer: 'agent_question.v1', title: question.title,
+    state: 'open', answer_to_stream_id: stream_id, question } });
+  s.$('[data-testid="next-question-row-worker"]').click();
+  s.$('[data-testid="next-question-heading-worker"]').click();
+  await settle();
+  s.$('[data-pane=chat] [aria-label=Terminal]').click();
+  await settle();
+  const pane = s.$('[data-pane=chat] .terminal');
+  assert.ok(pane.querySelector('textarea'), 'the terminal waits for its code');
+  return pane;
+}
+
+test('flag: a reply already sees the session list as not current when a card hears of the drop', async t => {
+  const s = await shell(t, DIRECT);
+  const pane = await terminalCard(s);
+  await s.reply();
+  s.type('Sent while the connection drops');
+  const field = pane.querySelector('textarea'), remove = field.remove;
+  const notices = [];
+  // The card takes this field away the moment it hears of the drop.
+  field.remove = () => { s.button('send').click(); notices.push(s.notice()); remove.call(field); };
+  s.disconnect();
+  assert.deepEqual(notices, [OFFLINE], 'the tap is refused at once');
+  assert.match(pane.textContent, /^Connection lost\./);
+  await settle();
+  assert.equal(s.rows(HOME).length + s.left(), 0);
+  assert.equal(s.title(), 'Reply in Existing');
+  assert.equal(s.box().value, 'Sent while the connection drops');
+  s.reconnect();
+  await eventually(() => !s.notice(), 'notice gone');
+  await settle();
+  assert.equal(s.left(), 0, 'nothing was kept for later');
+  s.button('send').click();
+  await eventually(() => s.left() === 1 && !s.label(), 'label closed');
+  assert.deepEqual([s.sends[0].text, s.sends[0].options.reply_to_message_id], ['Sent while the connection drops', LINE]);
+});
+
+test('flag: a reconnect asks for the account of a reply before anything else starts again', async t => {
+  const steps = [];
+  const noted = (create, step, method) => (...args) => {
+    const control = create(...args), run = control[method];
+    control[method] = frame => { if (frame?.type === '__reconnect') steps.push(step); return run(frame); };
+    return control;
+  };
+  const s = await shell(t, { ...DIRECT, modules: {
+    './questions': real => ({ ...real, createQuestions: noted(real.createQuestions, 'questions', 'assetFrame') }),
+    './hosted_dashboards': real => ({ ...real, createHostedDashboards: noted(real.createHostedDashboards, 'dashboards', 'frame') }),
+  } });
+  const pane = await terminalCard(s);
+  await s.reply();
+  s.type('Mine');
+  s.disconnect();
+  await settle();
+  const { threadScopeGet, getChatStreamState } = s.window.cc, append = pane.append;
+  s.window.cc.threadScopeGet = () => { steps.push('account'); return threadScopeGet(); };
+  s.window.cc.getChatStreamState = () => { steps.push('snapshot'); return getChatStreamState(); };
+  pane.append = (...nodes) => { steps.push('terminal'); append.apply(pane, nodes); };
+  s.reconnect();
+  assert.deepEqual(steps, ['account', 'questions', 'dashboards', 'terminal', 'snapshot']);
+  await settle();
+  assert.equal(s.title(), 'Reply in Existing');
+  assert.equal(s.box().value, 'Mine');
 });
 
 test('flag: Cancel takes the connection notice away', async t => {
