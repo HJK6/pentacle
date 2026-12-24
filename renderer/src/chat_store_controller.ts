@@ -143,7 +143,8 @@ export type ChatStoreDiagnosticsHook = (info: {
 // the controller can mark dispatched/failed. Injectable for tests.
 type VoiceMeta = { voice: { duration_s: number } };
 // `waits`: verify itself waits for the present connection, so a send may outlive the one it began on.
-type RegisteredSend = { verify: () => Promise<void>; waits?: boolean; onAdmitted?: () => void; onRefused?: (error: unknown) => void };
+// Only a thread's own Chat has a `registration`; it names the agent the message was written to.
+type RegisteredSend = { verify: (() => Promise<void>) & { registration?: { threadId: string; generation: string } }; waits?: boolean; onAdmitted?: () => void; onRefused?: (error: unknown) => void };
 
 export type ChatSendBridge = (args: {
   streamId: string;
@@ -154,7 +155,8 @@ export type ChatSendBridge = (args: {
   meta?: VoiceMeta;
   replyToMessageId?: string;
   replyToQuestionId?: string;
-}) => Promise<{ ok?: boolean; error?: string; provider_queued?: boolean; reason?: string; delivery?: string; action_committed?: boolean; confirmation_pending?: boolean } | undefined>;
+  expectedChat?: { thread_id: string; generation: string };
+}) => Promise<{ ok?: boolean; error?: string; code?: string; provider_queued?: boolean; reason?: string; delivery?: string; action_committed?: boolean; confirmation_pending?: boolean } | undefined>;
 
 // B3 (chat_send_turn_lifecycle_batch2): how the controller asks main to
 // interrupt the RUNNING turn for a stream (daemon injects Escape into the agent
@@ -1298,6 +1300,7 @@ export class ChatStoreController {
     if (this.disposed || !this.sendBridge || this.sendDispatches.has(requestId)) return;
     this.sendDispatches.add(requestId);
     if (reconciling) this.reconcilingDispatches.add(requestId);
+    let refused: RegisteredSend['onRefused'];
     Promise.resolve()
       .then(async () => {
         const eligible = () => {
@@ -1321,6 +1324,8 @@ export class ChatStoreController {
           }
           if (!eligible()) return undefined;
         }
+        const chat = registered?.verify.registration;
+        refused = registered?.onRefused;
         const result = this.sendBridge!({
         streamId,
         text,
@@ -1329,6 +1334,7 @@ export class ChatStoreController {
         meta: this.voiceMetas.get(optimisticId),
         replyToMessageId: this.state.optimisticSends?.[optimisticId]?.reply_to_message_id,
         replyToQuestionId: this.state.optimisticSends?.[optimisticId]?.reply_to_question_id,
+        ...(chat ? { expectedChat: { thread_id: chat.threadId, generation: chat.generation } } : {}),
         ...(attachments.length ? { attachments } : {}),
         });
         if (registered) {
@@ -1342,7 +1348,9 @@ export class ChatStoreController {
       .then((result) => {
         if (this.disposed) return;
         if (result && result.ok === false) {
-          this.resolveSendDispatchError(streamId, optimisticId, requestId, String('error_code' in result && result.error_code === 'voice_answers_invalid' ? result.error_code : result.error || 'send_error'), reconciling);
+          const changed = result.code === 'thread_chat_stale' ? 'The thread’s agent changed.' : '';
+          if (changed) try { refused?.(new Error(changed)); } catch (_) { /* The failed row still records the refusal. */ }
+          this.resolveSendDispatchError(streamId, optimisticId, requestId, changed || String('error_code' in result && result.error_code === 'voice_answers_invalid' ? result.error_code : result.error || 'send_error'), reconciling);
           return;
         }
         if (result?.reason === 'provider_prompt_waiting' && result.action_committed === true) {

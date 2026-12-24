@@ -476,3 +476,36 @@ test('a newer ordinary Chat edit after Back stays while the first message takes 
   assert.equal(u.input.value, 'newer words'); assert.equal(u.drafts.get('fixture:chat').text, 'newer words');
   assert.equal(u.photos(), 0, 'the reopened box no longer shows the sent photo');
 });
+
+test('a stored voice take keeps the registration of its own thread message', async t => {
+  const { registeredSendGuard } = require('../renderer/next/thread_chat');
+  const { registration } = registeredSendGuard({ cc: {}, namespace: 'n', threadId: 'thr-one', streamId: 'fixture:chat', generation: 'first' });
+  const u = fixture(t, { registered: { verify: Object.assign(async () => {}, { registration }) },
+    sessions: [{ stream_id: 'fixture:chat', session_kind: 'agent', session_generation: 'first' }] });
+  u.env.crypto.randomUUID = () => '0d5e8c52-6a0e-4f0e-9a43-2b1f5d0c7e11';
+  const units = [];
+  u.cc.chatOutboundCommit = async unit => { units.push(unit); return { ok: true, server_send: true }; };
+  u.cc.chatOutboundGet = async () => ({ ok: true, state: 'committed' });
+  await startRecording(u);
+  u.setSample(0.5, 3000); u.tick();
+  u.panel.querySelector('[data-next-voice-send]').click();
+  await waitFor(() => units.length, 'the voice commit');
+  assert.deepEqual(units[0].send_mandate.expected_chat, { thread_id: 'thr-one', generation: 'first' });
+});
+
+test('a refusal after admission says why and does not release a newer send', async t => {
+  let verified = 0, hold;
+  const u = fixture(t, { registered: { verify: async () => { if (++verified === 2) await new Promise(resolve => { hold = resolve; }); } } });
+  const write = text => { u.input.value = text; u.input.dispatchEvent(new u.dom.window.Event('input', { bubbles: true })); u.send.click(); };
+  const turns = () => u.calls.filter(call => call.type === 'sendTurn');
+  write('first'); await waitFor(() => turns().length === 1, 'the first send');
+  const { registered } = turns()[0].args[3];
+  registered.onAdmitted();
+  write('second'); await waitFor(() => hold, 'the second verification');
+  registered.onRefused(new Error('The thread’s agent changed.'));
+  assert.match(u.document.querySelector('#host').textContent, /The thread’s agent changed\./);
+  u.send.click(); await flush(); await flush();
+  assert.equal(verified, 2, 'the second send is still the only one under way');
+  hold(); await waitFor(() => turns().length === 2, 'the second send');
+  assert.equal(turns()[1].args[1], 'second');
+});

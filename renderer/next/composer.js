@@ -776,8 +776,10 @@ function mountComposer({
         if (reply && generation !== voiceGeneration) throw new Error('Recording discarded.');
       };
       renderPendingBubble(pending, interrupted);
+      const chat = registered?.verify.registration;
       pendingTake = createVoiceTake({
         ...audio, levels: recordedLevels, durationS, interrupted, streamId: origin, id: takeId, replyToMessageId: reply?.messageId,
+        ...(chat && { expectedChat: { thread_id: chat.threadId, generation: chat.generation } }),
       }, {
         upload: async blob => { if (reply) await verified(); return uploadVoiceBlob(cc, blob); },
         transcribe: payload => cc.chatTranscribeBlob(payload),

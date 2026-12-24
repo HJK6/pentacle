@@ -13,10 +13,11 @@ function target(streamId: string) {
   if (colon < 1) throw new Error('A host-qualified stream is required');
   return { host: streamId.slice(0, colon), session: streamId.slice(colon + 1) };
 }
-store.setSendBridge(async ({ streamId, text, requestId, optimisticId, attachments, meta, replyToMessageId, replyToQuestionId }) => {
+store.setSendBridge(async ({ streamId, text, requestId, optimisticId, attachments, meta, replyToMessageId, replyToQuestionId, expectedChat }) => {
   const { host, session } = target(streamId);
   return browser.cc.chatSendCorrelated(host, session, text, requestId, optimisticId, attachments,
-    { stream_id: streamId, ...(meta ? { meta } : {}), reply_to_message_id: replyToMessageId, reply_to_question_id: replyToQuestionId });
+    { stream_id: streamId, ...(meta ? { meta } : {}), reply_to_message_id: replyToMessageId, reply_to_question_id: replyToQuestionId,
+      ...(expectedChat ? { expected_chat: expectedChat } : {}) });
 });
 store.setSendReceiptBridge(async ({ streamId, requestId, originalRequest }) =>
   browser.cc.chatSendReceipt(streamId, requestId, originalRequest));
