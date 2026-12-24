@@ -222,7 +222,9 @@ test('project connector follows both moving lanes on the short arc across the le
 });
 
 /* Rings hold still (spec_pentacle__web_lanes_graph_cleanup_2026_12): two inner projects, two outer ones and two busy lanes outside.
-   At 440 wide opening Atlas steps back six outer places, among them the working lane Late build and both outer projects. */
+   At 439 wide, the widest map that still steps back, opening Atlas steps back six outer places, among them the working lane
+   Older working and both outer projects; the fading below is walked there. At 440, the Web map, nothing steps back. */
+const FADES = 439;
 const KEYS = ['', 'pa', 'pb', 'pq', 'pr'];
 const POINTS = [0, 0.2, 0.45, 0.5, 0.7, 0.88, 1];
 const close = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} against ${b}`);
@@ -231,14 +233,15 @@ const ringOf = (states, key) => key ? states.at[''][key].ring : '';
 const stillRing = (states, from, to) => { const rings = new Set([ringOf(states, from), ringOf(states, to)].filter(Boolean)); return rings.size === 2 ? null : rings.has('out') ? 'in' : 'out'; };
 
 test('rings fixture: Atlas and Beacon open on the inner ring, Quarry and Relay on the outer circle, and opening Atlas steps back the working lane Older working', () => {
-  const states = lanesMapStates(ringsEntries(), MAP_WIDTH);
+  const states = lanesMapStates(ringsEntries(), FADES);
   assert.deepEqual(KEYS.slice(1).map(key => ringOf(states, key)), ['in', 'in', 'out', 'out']);
   assert.ok(states.back.pa.includes('wy') && states.back.pa.includes('pq'), states.back.pa.join(' '));
   assert.equal(states.at[''].wy.ring, 'out');
 });
 
 test('moves: for every pair of states, at every point of the move, the ring that does not open stands still with its +N, and a stepped-back place changes only its opacity, at unit scale and a fixed centre', () => {
-  const states = lanesMapStates(ringsEntries(), MAP_WIDTH);
+  for (const width of [MAP_WIDTH, FADES]) {
+  const states = lanesMapStates(ringsEntries(), width);
   const closed = states.plans[''];
   for (const from of KEYS) for (const to of KEYS) {
     if (from === to) continue;
@@ -271,10 +274,11 @@ test('moves: for every pair of states, at every point of the move, the ring that
       }
     }
   }
+  }
 });
 
 test('moves: a working lane that steps back fades with its stub, from shown to hidden to hidden to shown', () => {
-  const states = lanesMapStates(ringsEntries(), MAP_WIDTH);
+  const states = lanesMapStates(ringsEntries(), FADES);
   // The same lane also steps back for Beacon here, as it would beside a wider Beacon.
   states.back.pb = [...states.back.pb, 'wy'];
   const stub = (frame) => frame.links.find(link => link.id === 'wy'), node = (frame) => frame.nodes.find(n => n.id === 'wy');
@@ -292,7 +296,7 @@ test('moves: on the page, open, switch, close and a move cut off halfway leave t
   const queue = [];
   let clock = 0;
   const pressed = [];
-  const { map, root } = mount({ reduced: false, schedule: fn => queue.push(fn), stamp: () => clock, entries: ringsEntries(), onLane: id => pressed.push(id) });
+  const { map, root } = mount({ reduced: false, schedule: fn => queue.push(fn), stamp: () => clock, entries: ringsEntries(), width: FADES, onLane: id => pressed.push(id) });
   const states = map.states, closed = states.plans[''];
   const run = until => { while (queue.length && clock < until) { clock = Math.min(until, clock + 40); queue.shift()(clock); } };
   const outer = () => Object.fromEntries([...root.querySelectorAll('.next-lanes-node.rim')].map(el => [el.dataset.lane || el.dataset.proj, el]));
@@ -329,13 +333,42 @@ test('moves: on the page, open, switch, close and a move cut off halfway leave t
 });
 
 test('moves: with reduced motion each state is drawn at once, without its stepped-back places', () => {
-  const { map, root } = mount({ reduced: true, entries: ringsEntries() });
+  const { map, root } = mount({ reduced: true, entries: ringsEntries(), width: FADES });
+  assert.ok(map.states.back.pa.length > 0);
   for (const key of ['pa', 'pb', '', 'pq', 'pa', 'pr', '']) {
     map.move(key);
     const drawn = new Set([...root.querySelectorAll('.next-lanes-node')].map(el => el.dataset.lane || el.dataset.proj));
     for (const id of map.states.back[key]) assert.ok(!drawn.has(id), `${key}: ${id} not drawn`);
     for (const chip of root.querySelectorAll('[data-more]')) assert.equal(chip.style.opacity, '1');
   }
+});
+
+test('moves: at 440 opening one inner project, then the other, then closing keeps every outer place and +N of the closed map drawn whole, where it stands, pressable and exposed, at every frame', () => {
+  const queue = [];
+  let clock = 0;
+  const { map, root } = mount({ reduced: false, schedule: fn => queue.push(fn), stamp: () => clock, entries: ringsEntries() });
+  assert.equal(map.width, 440);
+  const closed = map.states.plans[''];
+  const outer = closed.outer.map(o => o.kind === 'lane' ? { id: o.id, x: o.x, y: o.y } : { id: `+${o.tone}`, tone: o.tone, x: o.x, y: o.y });
+  assert.ok(outer.length > 4, 'the closed map has outer places');
+  const check = tag => {
+    for (const o of outer) {
+      const el = o.tone ? root.querySelector(`[data-more].${o.tone}`) : root.querySelector(`.next-lanes-node[data-lane="${o.id}"], .next-lanes-node[data-proj="${o.id}"]`);
+      assert.ok(el, `${tag}: ${o.id} is drawn`);
+      assert.deepEqual(centre(el), { x: o.x, y: o.y }, `${tag}: ${o.id} where it stands`);
+      assert.equal(parseFloat(el.style.opacity), 1, `${tag}: ${o.id} whole`);
+      if (!o.tone) assert.match(el.style.transform, /scale\(1\)$/, `${tag}: ${o.id} at unit scale`);
+      assert.ok(!el.disabled && el.dataset.back === undefined && el.tabIndex !== -1 && el.getAttribute('aria-hidden') === null, `${tag}: ${o.id} pressable and exposed`);
+    }
+  };
+  let frames = 0;
+  for (const key of ['pa', 'pb', '']) {
+    map.move(key);
+    check(`${key || 'closed'} start`);
+    while (queue.length) { clock += 20; queue.shift()(clock); frames += 1; check(`${key || 'closed'} at ${clock}`); }
+    assert.equal(root.dataset.open, key);
+  }
+  assert.ok(frames > 30, `every frame of three moves is read (${frames})`);
 });
 
 test('moves (two inner and two outer projects at 390): a +N that only one state has fades in and out in place and cannot be pressed while it goes, and the lanes it takes in go unreachable (F0, F4)', () => {
