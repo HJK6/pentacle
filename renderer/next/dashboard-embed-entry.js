@@ -35,14 +35,15 @@ async function mountEmbeddedDashboard(window) {
   if (!board || board.kind !== 'web-adapter') { unavailable(root); return null; }
   const mount = () => board.mount(root, { mode: 'embed', width: window.innerWidth, target: route.target?.path || [] });
   const mounted = { board, refs: mount() };
-  // The data runs only while the page is visible: it stops while the app's web view
-  // hides the page and starts again, with a read at once, when it shows the kept page
-  // or makes it visible again. An unloaded page (pagehide not persisted) never
-  // returns: a later visit loads this entry again.
+  // The data starts at load whatever visibilityState says (a web view may report hidden
+  // while the page is on screen). It stops only on an event, a pagehide or the document
+  // turning hidden, and starts again, with a read at once, when the app shows the kept
+  // page or the document turns visible. An unloaded page (pagehide not persisted)
+  // never returns: a later visit loads this entry again.
   let stop = () => {}, running = false, unloaded = false;
   const hide = () => { if (running) { running = false; stop(); } };
   const show = () => {
-    if (running || unloaded || document.visibilityState !== 'visible') return;
+    if (running || unloaded) return;
     running = true; stop = startBoardData(board, mounted, mount, window);
   };
   show();

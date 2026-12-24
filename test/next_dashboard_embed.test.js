@@ -132,7 +132,7 @@ test('a page the app hides and shows again stops its data while hidden and reads
   assert.equal(s.polls.length, 4);
 });
 
-test('a page loaded while hidden starts no data until it is visible, and a kept page shown while hidden starts none', async t => {
+test('a page loaded while hidden still reads at once with one interval, and only a hidden event stops it until a visible event or a kept page shown again', async t => {
   const polled = { ...board, poll_interval_ms: 30000 };
   const s = page(t, '/next/embed/dashboard/fixture-adapter', { ok: true, json: async () => ({ catalog: { ...catalog, boards: [polled] } }) });
   const timers = handTimers();
@@ -142,27 +142,27 @@ test('a page loaded while hidden starts no data until it is visible, and a kept 
   const flush = () => new Promise(resolve => setImmediate(resolve));
   const send = (type, persisted) => s.window.dispatchEvent(Object.assign(new s.window.Event(type), { persisted }));
   const visible = state => { visibility = state; s.window.document.dispatchEvent(new s.window.Event('visibilitychange')); };
+  // A web view may report hidden while the page is on screen: the state alone never holds the data back.
   await mountEmbeddedDashboard(s.window);
   await flush();
-  assert.equal(s.mounts.length, 1, 'the board is drawn while hidden');
-  assert.equal(s.polls.length, 0, 'hidden at load: no read');
-  assert.equal(timers.active.size, 0, 'and no interval');
+  assert.equal(s.polls.length, 1, 'hidden at load: one read at once');
+  assert.equal(timers.active.size, 1, 'and its one interval');
   send('pageshow', true);
   await flush();
-  assert.equal(s.polls.length, 0, 'a kept page shown while still hidden reads nothing');
-  visible('visible');
-  await flush();
-  assert.equal(s.polls.length, 1, 'visible: one read at once');
+  assert.equal(s.polls.length, 1, 'a pageshow while it runs adds nothing');
   assert.equal(timers.active.size, 1);
   visible('hidden');
-  send('pagehide', true);
-  send('pageshow', true);
-  await flush();
-  assert.equal(s.polls.length, 1, 'shown again while hidden: still nothing');
-  assert.equal(timers.active.size, 0);
+  assert.equal(timers.active.size, 0, 'a hidden event stops it');
   visible('visible');
   await flush();
-  assert.equal(s.polls.length, 2);
+  assert.equal(s.polls.length, 2, 'a visible event: one read at once');
+  assert.equal(timers.active.size, 1, 'and one interval');
+  send('pagehide', true);
+  assert.equal(timers.active.size, 0);
+  visibility = 'hidden';
+  send('pageshow', true);
+  await flush();
+  assert.equal(s.polls.length, 3, 'a kept page shown again starts it, whatever the state says');
   assert.equal(timers.active.size, 1);
 });
 
