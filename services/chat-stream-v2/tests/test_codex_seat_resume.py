@@ -187,6 +187,7 @@ def test_codex_resume_preserves_staged_prompt_as_one_argument(tmp_path):
     ("renumbered_foreign", "resume_foreign_target"), ("renumbered_replaced", "resume_foreign_target"),
     ("renumbered_duplicate_file", "resume_foreign_target"),
     ("renumbered_linked_folder", "resume_foreign_target"), ("other_volume", "resume_foreign_target"),
+    ("renumbered_other_volume", "resume_foreign_target"),
 ])
 def test_codex_resume_refuses_before_mutation(tmp_path, monkeypatch, case, code):
     renumbered = case.startswith("renumbered_")
