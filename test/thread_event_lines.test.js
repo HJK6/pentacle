@@ -59,6 +59,41 @@ test('a saved decision and objective each make one line after their source messa
   assert.equal(view.host.querySelector('.thread-source-marker'), null);
 });
 
+test('a saved scope is one line with its ring and no number, and a replaced scope keeps its line', t => {
+  const view = mounted(t);
+  const scope = (sequence, number) => fact('scope', sequence, number, { text: `Scope ${sequence}` });
+  const facts = [scope(6, 2), scope(3, 1)];
+  view.chat.ledger({ history: history(message(1), message(2)),
+    summary: { current: { objective: null, scope: facts[0], checks: [], decisions: [], progress: null }, events: facts, decisions: [] } });
+  assert.deepEqual(view.lines().map(view.read), [
+    { label: 'Scope set', title: 'Scope 3', number: '' }, { label: 'Scope set', title: 'Scope 6', number: '' },
+  ]);
+  assert.deepEqual(view.lines().map(line => view.after(line).textContent.match(/message \d/)[0]), ['message 1', 'message 2']);
+  const [line] = view.lines();
+  const ring = line.querySelector('.thread-event-mark svg circle');
+  assert.deepEqual([ring.getAttribute('r'), ring.parentElement.getAttribute('stroke-width'), ring.parentElement.getAttribute('viewBox')], ['3.5', '1.8', '0 0 24 24']);
+  assert.equal(line.open, false);
+  line.querySelector('summary').click();
+  assert.equal(line.open, true);
+  assert.equal(line.querySelector('.thread-event-words').textContent, 'The whole of message 1, in his words.');
+  line.querySelector('summary').click();
+  assert.equal(line.open, false);
+
+  const root = view.env.document.createElement('div');
+  renderThreadStatusContent(root, { summary: { ...held({ events: facts }), eventsLoaded: true } });
+  const rows = [...root.querySelectorAll('.thread-status-event')];
+  assert.deepEqual(rows.map(row => [row.querySelector('small').textContent, row.querySelector('b').textContent,
+    row.querySelector('.thread-status-dot.is-scope circle')?.getAttribute('r'), row.classList.contains('key-event')]).sort(),
+  [['Scope set', 'Scope 3', '3.5', false], ['Scope set', 'Scope 6', '3.5', false]]);
+});
+
+test('a scope held only as the current value still draws its line', t => {
+  const view = mounted(t);
+  view.chat.ledger({ history: history(message(1)),
+    summary: { current: { objective: null, scope: fact('scope', 3, 1, { text: 'Web only' }), checks: [], decisions: [], progress: null }, events: [], decisions: [] } });
+  assert.deepEqual(view.lines().map(view.read), [{ label: 'Scope set', title: 'Web only', number: '' }]);
+});
+
 test('a superseded decision is labelled Superseded and two facts from one message run in sequence order', t => {
   const view = mounted(t);
   view.chat.ledger({ history: history(message(1)),

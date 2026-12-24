@@ -3,6 +3,7 @@ export const THREAD_FACT_LABELS = {
   objective: 'Objective set',
   decision: 'Decision',
   superseded: 'Superseded',
+  scope: 'Scope set',
   spec_created: 'Spec created',
   spec_updated: 'Spec updated',
   goal_created: 'Goal created',
@@ -13,6 +14,7 @@ export const THREAD_FACT_LABELS = {
 
 export function threadFactLabel(fact: { readonly kind?: string; readonly active?: boolean }): string | undefined {
   if (fact.kind === 'objective') return THREAD_FACT_LABELS.objective;
+  if (fact.kind === 'scope') return THREAD_FACT_LABELS.scope;
   if (fact.kind === 'decision') return fact.active === false ? THREAD_FACT_LABELS.superseded : THREAD_FACT_LABELS.decision;
   return undefined;
 }

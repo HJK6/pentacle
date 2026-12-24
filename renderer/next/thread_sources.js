@@ -1,7 +1,7 @@
 'use strict';
 const { setLaneHue } = require('./thread_filing');
 const { threadFactLabel } = require('../../pentacle-chat-core/src/services/threadFactLabels.ts');
-const { objectiveMark } = require('./objective_mark');
+const { objectiveMark, scopeMark } = require('./objective_mark');
 const { paintFilingCards } = require('./thread_filing_cards');
 
 function ledgerSourceId(entries, source) {
@@ -37,7 +37,7 @@ function renderedSourceRow(host, stream, id) { return renderedSourceRows(host)(s
 // The facts the client already holds. A replaced decision stays replaced in every held copy.
 function sourceRecords(summary) {
   const current = summary?.current;
-  const rows = [current?.objective, ...(current?.checks || []), ...(current?.decisions || []), ...(summary?.events || []), ...(summary?.decisions || [])];
+  const rows = [current?.objective, current?.scope, ...(current?.checks || []), ...(current?.decisions || []), ...(summary?.events || []), ...(summary?.decisions || [])];
   const held = new Map();
   for (const row of rows) {
     if (!row?.source || row.kind === 'progress') continue;
@@ -82,10 +82,11 @@ function paintCheckMarkers(host, records, findRow) {
   }
 }
 
-// An objective takes its target mark; a decision's dot is drawn by the stylesheet.
+// An objective takes its target mark and a scope its ring; a decision's dot is drawn by the stylesheet.
 function eventMark(doc, kind) {
   const mark = doc.createElement('span'); mark.className = 'thread-event-mark'; mark.setAttribute('aria-hidden', 'true');
   if (kind === 'objective') mark.append(objectiveMark(doc));
+  if (kind === 'scope') mark.append(scopeMark(doc));
   return mark;
 }
 function eventLine(doc, record, words) {

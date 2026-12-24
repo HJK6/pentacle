@@ -1125,6 +1125,7 @@ summary.thread-event-head::-webkit-details-marker{display:none}
 .thread-event-mark{width:16px;height:16px;margin-top:17px;display:grid;place-items:center;color:var(--accent)}
 .thread-event-mark:empty:before{content:"";width:9px;height:9px;border-radius:50%;background:currentColor}
 .thread-event-line.is-objective .thread-event-mark{color:var(--thread-hue,var(--dim))}
+.thread-event-line.is-scope .thread-event-mark{color:var(--thread-hue,var(--dim))}
 .thread-event-copy{min-width:0;font-size:14px}
 .thread-event-copy small{display:block;color:var(--faint);font-size:11.5px;line-height:1;margin-bottom:4px}
 .thread-event-copy b{display:block;font-weight:600}
@@ -1189,8 +1190,9 @@ button.thread-filing-row{cursor:pointer}
 .thread-status-event.key-event .thread-status-dot{color:var(--accent)}
 .thread-status-event.question-event .thread-status-dot{color:var(--amber)}
 .thread-status-event.key-event .thread-status-dot:before,.thread-status-event.question-event .thread-status-dot:before{width:8px;height:8px}
-.thread-objective-mark{width:16px;height:16px}
+.thread-objective-mark,.thread-scope-mark{width:16px;height:16px}
 .thread-status-dot.is-objective{color:var(--thread-hue,var(--dim))}.thread-status-dot.is-objective:before{content:none}
+.thread-status-dot.is-scope{color:var(--thread-hue,var(--dim))}.thread-status-dot.is-scope:before{content:none}
 .thread-status-event.superseded .thread-status-dot:before{border:1px solid currentColor;background:var(--float)}
 .thread-status-event.superseded b{color:var(--faint);text-decoration:line-through}
 .thread-status-event-copy{min-width:0;color:inherit;padding:0}

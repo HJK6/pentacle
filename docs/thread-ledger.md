@@ -2059,15 +2059,17 @@ The decisions filter and authored event log have independent exclusive
 Unknown freshness and denied optional reads have explicit display states.
 Neither opening a tab nor reading a source initiates a turn.
 
-A saved objective or decision also reads as one line in the conversation,
-right after its source message: `Objective set`, `Decision` or `Superseded`,
-the title, and for a decision `P<sequence>`. Opening the line shows the source
+A saved objective, scope or decision also reads as one line in the
+conversation, right after its source message: `Objective set`, `Scope set`,
+`Decision` or `Superseded`, the title, and for a decision `P<sequence>`. Opening the line shows the source
 message's full text; a preview row's line does not open. Lines come only from
 facts the client already holds (the current values and the status pages it has
 loaded). The conversation sends no status request for them, so an older fact
 has no line until it is held. Checks keep their marker on the message. The
 line and the Event log take their labels from `threadFactLabels` in
-pentacle-chat-core. An objective carries the same target mark in both places;
+pentacle-chat-core. A scope carries a small ring in the thread's lane colour in
+both places, and a replaced one keeps its line. The service saves scopes only
+with `thread.status.scope.enabled` on. An objective carries the same target mark in both places;
 the Status button and sheet keep their progress ring.
 
 Specs, goals and lanes saved for filed points read as cards in the

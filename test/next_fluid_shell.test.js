@@ -2950,17 +2950,21 @@ test('the bound Chat draws a saved decision after its source message and opens t
     ? { streamId: stream, transcriptItems: [said] } : select(stream, ...args);
   const decision = { kind: 'decision', sequence: 4, saved_at: '2026-12-23T12:00:00Z', choice: 'One shared tempo', active: true,
     source: { happened_at: '2026-12-23T11:59:00Z', subject_kind: 'operator_message', subject_stream: binding.stream_id, subject_id: 'send-7' } };
+  const scope = { kind: 'scope', sequence: 5, saved_at: decision.saved_at, text: 'Web only', source: decision.source };
   s.window.cc.threadSummary = async (_scope, threadId, requestId) => ({ type: 'thread_ledger.thread.status.ok', thread_id: threadId,
-    request_id: requestId, current: { objective: null, checks: [], decisions: [decision], progress: null },
+    request_id: requestId, current: { objective: null, scope, checks: [], decisions: [decision], progress: null },
     freshness: { objective_present: false, last_visible_save_at: null, progress_at: null, operator_messages_since_save: null },
-    events: [decision], next_before: null });
+    events: [scope, decision], next_before: null });
   await s.select();
-  const line = await eventually(() => s.canvas().querySelector('.thread-event-line'));
+  const line = await eventually(() => s.canvas().querySelector('.thread-event-line.is-decision'));
   assert.equal(line.querySelector('small').textContent, 'Decision');
   assert.equal(line.querySelector('.thread-event-number').textContent, 'P4');
   assert.match(line.previousElementSibling.textContent, /Use one shared tempo for the whole set/);
   assert.equal(line.querySelector('.thread-event-words').textContent, said.text);
   assert.equal(line.getAttribute('data-hue'), 'cyan', "the thread's lane colour reaches the line in the bound Chat");
+  const ring = s.canvas().querySelector('.thread-event-line.is-scope');
+  assert.deepEqual([ring.querySelector('small').textContent, ring.querySelector('b').textContent, ring.querySelector('.thread-event-number').textContent,
+    ring.querySelector('circle').getAttribute('r'), ring.getAttribute('data-hue')], ['Scope set', 'Web only', '', '3.5', 'cyan']);
 });
 
 for (const bound of [true, false]) {

@@ -11,6 +11,7 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+- Show the scope a thread's lead saved as a Scope set line after its message and in the Status event log. It appears once a scope is saved. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
 - Show in a thread's conversation which specs, goals and lanes were created or updated for the points filed there, one line each, opening the home. It shows once the service's filing lines setting is on. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
 
 - Show a thread's saved objective and decisions as small lines after the messages they came from, with the source words one click away. The Status event log now says Objective set and Superseded, and an objective has a target mark there and on its line. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
