@@ -33,7 +33,8 @@ async def compared(s, monkeypatch, change):
 def test_records_have_these_fields_in_this_order(tmp_path, monkeypatch):
     async def body(s):
         post, reply = s.post["event_id"], (await answered(s))["event_id"]
-        rows = (await read(s.reader, post, reply))["rows"]
+        rows = (await read(s.reader, s.one, post, reply))["rows"]
+        assert json.dumps(rows[str(s.one)]["thread_origin"]) == json.dumps({"direction": "for", "thread_ids": [s.first]})
         assert json.dumps(rows[str(post)]["thread_origin"]) == json.dumps({"direction": "from", "thread_id": s.first})
         assert json.dumps(rows[str(reply)]["thread_origin"]) == json.dumps({
             "direction": "from", "thread_id": s.first,
