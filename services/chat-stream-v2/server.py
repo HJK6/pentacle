@@ -573,6 +573,19 @@ def _strip_thread_origin_facts(event):
                              if key != "thread_origin" and not (legacy and key == "thread")}}
 
 
+def _strip_unread_raw_copies(event):
+    """Sent events drop the service's own copies of the record; the stored row keeps them."""
+    raw = event.get("raw")
+    if not isinstance(raw, dict):
+        return event
+    unread = {"source_record", "legacy_input_events"}
+    if "tool_content" in raw and raw["tool_content"] == event.get("text"):
+        unread.add("tool_content")
+    if unread.isdisjoint(raw):
+        return event
+    return {**event, "raw": {key: value for key, value in raw.items() if key not in unread}}
+
+
 def _check_frame_origins(frame: _EncodedFrame) -> _EncodedFrame:
     if frame.origin_guard is None or frame.origin_guard():
         return frame
@@ -2231,6 +2244,9 @@ class Server:
         recipients = self._host_stats_clients if frame_type == "hosts.stats" else self._clients
         if not recipients:
             return
+        if frame_type == "chat.event" and isinstance(frame.get("event"), dict):
+            # Once per event; the commit observers above still see the whole event.
+            frame = {**frame, "event": _strip_unread_raw_copies(frame["event"])}
         # All connected clients with the same subscription receive the same
         # projected frame. Render it once per subscription group instead of
         # rebuilding and JSON-encoding a fleet inventory for every socket.
@@ -4647,7 +4663,7 @@ class Server:
         _inspect_composite = self._composite_for(stream_id)
         if _inspect_composite is not None:
             recent_events = await _inspect_composite.enrich_events(recent_events)
-        recent_events = [_strip_thread_origin_facts(event) for event in recent_events]
+        recent_events = [_strip_unread_raw_copies(_strip_thread_origin_facts(event)) for event in recent_events]
         bootstrap_event = bool(recent_events) or bool(session.get("_bootstrap_event_seen"))
         if not bootstrap_event:
             bootstrap_event = bool(
@@ -6773,7 +6789,7 @@ class Server:
                 _page_composite = self._composite_for(stream_id)
                 if _page_composite is not None:
                     page = await _page_composite.enrich_events(page)
-                page = [_strip_thread_origin_facts(event) for event in page]
+                page = [_strip_unread_raw_copies(_strip_thread_origin_facts(event)) for event in page]
                 ledger = getattr(self, "thread_ledger", None)
                 read_origins = getattr(ledger, "read_assistant_thread_origins", None)
                 check_origins = getattr(ledger, "assistant_thread_origins_authorized", None)
