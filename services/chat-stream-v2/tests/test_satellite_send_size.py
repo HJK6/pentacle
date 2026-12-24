@@ -1,4 +1,4 @@
-"""One push never grows past the socket's limit, and nothing waits forever behind a large record."""
+"""One push never grows past the socket's limit, no chat waits forever, and nothing that fits is dropped."""
 import asyncio
 import json
 import logging
@@ -7,96 +7,174 @@ import os
 import pytest
 
 import satellite
-from test_satellite_oversized_record import _line, _sat as _short_reads, _uuids
+from test_satellite_oversized_record import _line, _uuids
+from test_satellite_recovery import NATIVE
 from test_satellite_source_ack import producer
 
-SOFT, HARD = 20_000, 30_000
+LIMIT, EVENTS = 120_000, 20_000
 
 
 @pytest.fixture
 def sat(tmp_path, monkeypatch):
-    monkeypatch.setattr(satellite, 'PUSH_EVENT_BYTES', SOFT, raising=False)
-    monkeypatch.setattr(satellite, 'PUSH_EVENT_BYTES_MAX', HARD, raising=False)
-    sat = _short_reads(tmp_path)
-    sat.config.max_read_bytes = satellite.DEFAULT_MAX_READ_BYTES
+    monkeypatch.setattr(satellite, 'WS_MAX_SIZE', LIMIT)
+    monkeypatch.setattr(satellite, 'PUSH_EVENT_BYTES', EVENTS, raising=False)
+    sat = producer(tmp_path)
+    sat.config.history_bytes = -1
+    sat._load_chat_checkpoint()
     return sat
 
 
-def _seat(root, name, *lines):
+def _seat(root, name, *lines, age=0):
     path = root / f'{name}.jsonl'
     path.write_bytes(b''.join(lines))
+    os.utime(path, (2_000_000_000 - age,) * 2)
     return name, path
 
 
-def _passes(sat, seats, limit=40):
-    """Collect and acknowledge until nothing is left. Each pass: its event ids and their encoded size."""
+def _many(name, count, pad=1500):
+    return [_line(f'{name}{index:03d}', pad=pad) for index in range(count)]
+
+
+class Wire:
+    """The daemon's side of the socket: it closes on a frame over the limit, and answers every other one."""
+
+    def __init__(self):
+        self.sizes = []
+
+    async def send(self, raw):
+        self.sizes.append(len(raw))
+        assert len(raw) <= LIMIT, 'the daemon closes the connection'
+        self.answer = json.dumps({'type': 'event.push.ok', 'usage_recorded': 0, 'request_id': json.loads(raw)['request_id']})
+
+    async def recv(self):
+        return self.answer
+
+
+def _drive(sat, seats, passes=80):
+    """Collect, push and acknowledge as a session does, until nothing is left. Returns the ids of each push."""
     panes = {name: satellite._DiscoveredPane(session_name=name, provider='claude', transcript_path=str(path), pane_pid=7001)
              for name, path in seats}
-    done = []
-    for _ in range(limit):
-        before = {name: tail.offset for name, tail in sat._tails.items()}
-        events, high_water, _ = sat._collect(discovered=panes)
-        for tail in sat._tails.values():
-            tail.offset = high_water.get(tail.path, tail.offset)
-        if not events and before == {name: tail.offset for name, tail in sat._tails.items()}:
-            return done
-        done.append((_uuids(events), len(json.dumps(events))))
-    raise AssertionError('the passes never end')
+    wire, sent = Wire(), []
+
+    async def run():
+        for _ in range(passes):
+            events, high_water, _ = sat._collect(discovered=panes)
+            if not events and not high_water:
+                return
+            ack = await sat._push(wire, events, high_water)
+            if ack is not None:
+                sat._apply_ack(ack, high_water)
+                sent.append(_uuids(events))
+        raise AssertionError('the pushes never end')
+    asyncio.run(run())
+    return sent, wire.sizes
+
+
+def _event_size(root, line):
+    """The encoded size of the one event of a line."""
+    root = root / f'measure-{len(line)}'
+    root.mkdir()
+    sat = producer(root)
+    sat.config.history_bytes = -1
+    sat._load_chat_checkpoint()
+    name, path = _seat(root, 'measured', line)
+    events, _, _ = sat._collect(discovered={name: satellite._DiscoveredPane(name, 'claude', str(path), pane_pid=7001)})
+    return len(json.dumps(events[0])) + 2
+
+
+def _flat(sent):
+    return [uuid for push in sent for uuid in push]
 
 
 def test_a_long_backlog_goes_in_bounded_pushes_in_order_and_once(tmp_path, sat):
-    seat = _seat(tmp_path, 'seat', *(_line(f'r{index:03d}', pad=1500) for index in range(60)))
-    done = _passes(sat, [seat])
-    assert max(size for _, size in done) <= HARD
-    assert [uuid for uuids, _ in done for uuid in uuids] == [f'r{index:03d}' for index in range(60)]
-    assert len(done) > 1
+    sent, sizes = _drive(sat, [_seat(tmp_path, 'seat', *_many('r', 60))])
+    assert _flat(sent) == [f'r{index:03d}' for index in range(60)]
+    assert len(sent) > 5 and max(sizes) <= EVENTS + 2_000
 
 
-def test_the_bound_holds_over_all_chats_of_a_push(tmp_path, sat):
-    seats = [_seat(tmp_path, f'seat{chat}', *(_line(f'{chat}-{index}', pad=1500) for index in range(8))) for chat in range(5)]
-    done = _passes(sat, seats)
-    assert max(size for _, size in done) <= HARD
-    assert sorted(uuid for uuids, _ in done for uuid in uuids) == sorted(f'{chat}-{index}' for chat in range(5) for index in range(8))
+def test_a_push_over_the_limit_is_not_sent_and_the_next_ones_are_smaller(tmp_path, sat, monkeypatch, caplog):
+    """The rest of the frame leaves less room than expected: the pushes shrink until they fit."""
+    monkeypatch.setattr(satellite, 'PUSH_EVENT_BYTES', 4 * LIMIT)
+    sat._push_bytes = 4 * LIMIT
+    sent, sizes = _drive(sat, [_seat(tmp_path, 'a', *_many('a', 60)), _seat(tmp_path, 'b', *_many('b', 60), age=9)])
+    assert sorted(_flat(sent)) == sorted(f'{name}{index:03d}' for name in 'ab' for index in range(60))
+    assert max(sizes) <= LIMIT
+    messages = [r.getMessage() for r in caplog.records if 'push not sent' in r.getMessage()]
+    assert messages and all("'events'" in text and 'xxxx' not in text for text in messages)
 
 
-@pytest.mark.parametrize('pad, arrives', [(3500, 0), (8000, 1)])
-def test_a_large_record_gets_its_turn_behind_a_busy_chat(tmp_path, sat, pad, arrives):
-    """The busy chat comes first in every pass and always has more than a push can take."""
-    quiet = _seat(tmp_path, 'quiet', _line('large', pad=pad))
-    busy = _seat(tmp_path, 'busy', *(_line(f'b{index:02d}', pad=1500) for index in range(40)))
-    os.utime(quiet[1], (1, 1))
-    if not arrives:
-        busy[1].write_bytes(b''.join(busy[1].read_bytes().splitlines(keepends=True)[:3]))
-    done = _passes(sat, [busy, quiet])
-    assert done[0][0][0] == 'b00' and 'large' in done[arrives][0]
-    assert max(size for _, size in done) <= HARD
+def test_a_record_that_fits_only_alone_is_sent_alone(tmp_path, sat):
+    large = _line('large', pad=LIMIT // 3 - 1_000)
+    sent, sizes = _drive(sat, [_seat(tmp_path, 'busy', *_many('b', 12)), _seat(tmp_path, 'seat', _line('r0'), large, _line('r2'), age=9)])
+    assert ['large'] in sent and max(sizes) > LIMIT - 10_000
+    assert [uuid for uuid in _flat(sent) if uuid[0] != 'b'] == ['r0', 'large', 'r2']
 
 
-def test_a_record_no_push_can_carry_is_skipped_with_its_range(tmp_path, sat, caplog):
-    r0, big, r2 = _line('r0'), _line('big', pad=HARD), _line('r2')
-    caplog.set_level(logging.ERROR, logger=satellite.log.name)
-    seat, other = _seat(tmp_path, 'seat', r0, big, r2), _seat(tmp_path, 'other', _line('o0'))
-    done = _passes(sat, [seat, other])
-    assert sorted(uuid for uuids, _ in done for uuid in uuids) == ['o0', 'r0', 'r2']
-    [dropped] = [r.getMessage() for r in caplog.records if 'satellite_line_dropped' in r.getMessage()]
-    assert f'offset={len(r0)} end={len(r0 + big)}' in dropped and 'reason=over_send_cap' in dropped
-    assert 'xxxx' not in dropped and seat[1].read_bytes() == r0 + big + r2
+def test_usage_of_a_push_that_was_not_sent_does_not_cost_a_large_record(tmp_path, sat):
+    """Many records without an event still add usage to the frame: both together are too much, each alone fits."""
+    sat._push_bytes = 4 * LIMIT
+    usage = [(json.dumps({'type': 'assistant', 'uuid': f'u{index}', 'sessionId': NATIVE, 'timestamp': '2026-10-27T01:00:00Z',
+                          'requestId': f'q{index}', 'message': {'id': f'm{index}', 'role': 'assistant', 'model': 'fixture', 'content': [],
+                                                               'usage': dict.fromkeys(('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'), 1)}}) + '\n').encode()
+             for index in range(400)]
+    sat._usage_fences = {f'{sat.config.host}:{name}': {
+        'stream_id': f'{sat.config.host}:{name}', 'provider': 'claude', 'session_generation': name * 8, 'source_pane_pid': '7001'}
+        for name in ('usage', 'seat')}
+    large = _line('large', pad=LIMIT // 3 - 1_000)
+    sent, _ = _drive(sat, [_seat(tmp_path, 'usage', *usage, age=9), _seat(tmp_path, 'seat', large)])
+    assert _flat(sent) == ['large']
 
 
-def test_a_frame_over_the_limit_names_its_parts_and_not_their_content(tmp_path, monkeypatch, caplog):
-    sat, sent = producer(tmp_path), []
-    monkeypatch.setattr(satellite, 'WS_MAX_SIZE', 100_000)
+def test_a_record_no_push_can_carry_is_skipped_with_its_own_range(tmp_path, sat, caplog):
+    r0, noise, r2 = _line('r0'), b'not json\n\n', _line('r2')
+    # One is too large by itself, the other only with the frame around it.
+    around = _event_size(tmp_path, _line('big', pad=300)) - 900
+    edge = _line('big', pad=(LIMIT - around - 100) // 3)
+    assert LIMIT - 200 < _event_size(tmp_path, edge) <= LIMIT
+    for name, big in (('huge', _line('big', pad=LIMIT)), ('edge', edge)):
+        caplog.clear()
+        seat = _seat(tmp_path, name, r0, noise, big, r2)
+        sent, _ = _drive(sat, [seat, _seat(tmp_path, f'{name}-other', _line(f'{name}-o'), age=9)])
+        assert sorted(_flat(sent)) == [f'{name}-o', 'r0', 'r2']
+        [dropped] = [r.getMessage() for r in caplog.records if 'satellite_line_dropped' in r.getMessage()]
+        begin = len(r0 + noise)
+        assert f'offset={begin} end={begin + len(big)}' in dropped and 'reason=over_send_cap' in dropped
+        assert 'xxxx' not in dropped
 
-    class Wire:
-        async def send(self, raw):
-            sent.append(raw)
-            raise ConnectionError('closed')
 
-    with pytest.raises(ConnectionError):
-        asyncio.run(sat._push(Wire(), [{'text': 'secret' * 20_000}], {}))
-    [message] = [r.getMessage() for r in caplog.records if 'over the limit' in r.getMessage()]
-    assert "'events'" in message and 'secret' not in message and len(sent) == 1
+@pytest.mark.parametrize('count', [500, 8])
+def test_every_waiting_chat_gets_its_turn(tmp_path, sat, count):
+    """Three chats that each fill a push, and a quiet one behind them, whether bytes or the count run out."""
+    sat.config.max_events_per_pass = count
+    seats = [_seat(tmp_path, name, *_many(name, 40, pad=1500 if count == 500 else 0), age=index)
+             for index, name in enumerate('abc')]
+    sent, _ = _drive(sat, [*seats, _seat(tmp_path, 'quiet', _line('q'), age=9)])
+    first = {name: next(index for index, push in enumerate(sent) if any(uuid.startswith(name) for uuid in push)) for name in 'abcq'}
+    assert max(first.values()) <= 4
+    for name in 'abc':
+        assert [uuid for uuid in _flat(sent) if uuid[0] == name] == [f'{name}{index:03d}' for index in range(40)]
 
 
-def test_the_real_bounds_leave_room_in_the_frame():
-    assert satellite.PUSH_EVENT_BYTES < satellite.PUSH_EVENT_BYTES_MAX <= satellite.WS_MAX_SIZE - 512 * 1024
+def test_a_new_chat_goes_before_the_busy_ones(tmp_path, sat):
+    """Until its first push is answered nothing remembers where it is, so it must not close unread."""
+    busy = _seat(tmp_path, 'busy', *_many('b', 60))
+    sat._tails['busy'] = satellite._StreamTail(session_name='busy', path=str(busy[1]), provider='claude', provider_session_id=NATIVE,
+                                               primed=True, source_pane_pid='7001')
+    sat._capture_chat_source(sat._tails['busy'])
+    sat._tails['busy'].binding = {'checkpoint_id': 'c' * 32, 'generation': 'g', 'file_digest': sat._source_file_identity_digest(str(busy[1]))}
+    panes = {name: satellite._DiscoveredPane(session_name=name, provider='claude', transcript_path=str(path), pane_pid=7001)
+             for name, path in (busy, _seat(tmp_path, 'new', _line('n'), age=9))}
+    events, _, _ = sat._collect(discovered=panes)
+    assert _uuids(events)[0] == 'n'
+
+
+def test_a_record_with_more_events_than_the_count_allows_is_not_stuck(tmp_path, sat):
+    sat.config.max_events_per_pass = 1
+    two = (json.dumps({'type': 'assistant', 'uuid': 'two', 'sessionId': NATIVE, 'timestamp': '2026-10-27T01:00:00Z', 'message': {
+        'id': 'm', 'role': 'assistant', 'content': [{'type': 'text', 'text': 'one'}, {'type': 'text', 'text': 'two'}]}}) + '\n').encode()
+    sent, _ = _drive(sat, [_seat(tmp_path, 'seat', _line('r0'), two, _line('r2'))])
+    assert sent == [['r0'], ['two', 'two'], ['r2']]
+
+
+def test_the_real_limit_leaves_room_in_the_frame():
+    assert satellite.PUSH_EVENT_BYTES <= satellite.WS_MAX_SIZE // 2

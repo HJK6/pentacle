@@ -157,12 +157,12 @@ DEFAULT_HISTORY_BYTES = 1024 * 1024
 #: WS frame ceiling — matches the server's WS_MAX_SIZE (4 MiB) so a large batch
 #: is bounded the same both ways.
 WS_MAX_SIZE = 4 * 1024 * 1024
-#: Chat events one push may carry, in encoded bytes. A frame over WS_MAX_SIZE closes
-#: the connection and would be sent again forever, so a pass starts no further record
-#: past the first bound and takes none past the second. A chat that found no room goes
-#: first in the next pass. The rest of the frame is for sources, usage and proofs.
+#: Encoded chat events one push carries, unless its first record alone is larger. A frame
+#: over WS_MAX_SIZE closes the connection, so none is sent: the next pass takes half as
+#: much, and a record that is too large even alone is skipped.
 PUSH_EVENT_BYTES = 2 * 1024 * 1024
-PUSH_EVENT_BYTES_MAX = 7 * 1024 * 1024 // 2
+#: What a record without an event still adds to the frame, as usage.
+PUSH_USAGE_RECORD_BYTES = 300
 DEFAULT_PANE_SCROLLBACK = 80
 MAX_PANE_CAPTURE_BYTES = 128 * 1024
 #: Floor on seconds between self-update ATTEMPTS, so a checkout that keeps
@@ -534,8 +534,12 @@ class Satellite:
         self._usage_fences: dict[str, dict[str, str]] = {}
         self._pending_usage: dict[str, dict[str, object]] = {}
         self._pass_usage: dict[str, dict[str, object]] = {}
-        self._pass_event_bytes = 0
-        self._push_first = ''             # a chat that found no room in the last pass
+        self._pass_bytes = 0
+        self._pass_only = None            # the one record of this pass, if it is only one
+        self._push_bytes = PUSH_EVENT_BYTES
+        self._too_large = None            # (path, end) of a record that no frame can carry
+        self._waiting: dict[str, int] = {}  # chats that found no room, and since which pass
+        self._pass_no = 0
         self._usage_path_streams: dict[str, set[str]] = {}
         self._child_reader = ChildReader()
         self._child_job = None
@@ -1233,7 +1237,8 @@ class Satellite:
         self._pass_recovery = []
         self._pass_sources = []
         self._pass_chat_gaps = []
-        self._pass_event_bytes = 0
+        self._pass_bytes, self._pass_only = 0, None
+        self._pass_no += 1
         budget = self._collect_chat_recovery(budget, events, high_water)
         recovering_names = {
             tail.session_name for tail in self._recovering.values()
@@ -1242,17 +1247,21 @@ class Satellite:
                  (self._usage_fences.get(f'{self.config.host}:{tail.session_name}') or {}).get(
                      'session_generation', tail.binding.get('generation')) == tail.binding.get('generation')))
         }
-        push_first, self._push_first = self._push_first, ''
-        # Newest-active session first: its current turns reach mobile ahead of a
+        self._waiting = {name: since for name, since in self._waiting.items() if name in discovered}
+
+        def turn(item):
+            """New sessions, whose source is not saved yet, then those that found no room, longest first."""
+            tail = self._tails.get(item[0])
+            return (0 if tail is None or not tail.binding else 1, self._waiting.get(item[0], self._pass_no),
+                    -_mtime(item[1].transcript_path))
+        # Then newest-active session first: its current turns reach mobile ahead of a
         # quieter session's, and ahead of any session's older backlog.
-        for name, pane in sorted(
-            discovered.items(),
-            key=lambda kv: (kv[0] == push_first, _mtime(kv[1].transcript_path)),
-            reverse=True,
-        ):
+        for name, pane in sorted(discovered.items(), key=turn):
             if budget <= 0:
                 capped = True
-                break
+                self._waiting.setdefault(name, self._pass_no)
+                continue
+            waited = self._waiting.pop(name, self._pass_no)
             if name in recovering_names:
                 continue
             path = pane.transcript_path
@@ -1325,6 +1334,8 @@ class Satellite:
             budget -= (len(events) - n_before)
             if stream_capped:
                 capped = True          # this stream hit the per-pass cap
+                if pending == st.offset:
+                    self._waiting[name] = waited
             if pending != st.offset:
                 # Advance to the prefix pushed this pass (a capped stream advances
                 # PAST what it pushed rather than re-collecting it forever).
@@ -1570,6 +1581,7 @@ class Satellite:
         # of B2's byte-accurate ingest cap). Lengths come off RAW bytes; decoding
         # with "replace" is not byte-reversible, so it cannot be measured after.
         record_end_offsets: list[int] = []
+        record_starts: list[int] = []
         cursor = st.offset
         provider = st.provider or ("codex" if _is_codex_rollout_path(st.path) else "claude")
         st.provider = provider
@@ -1600,6 +1612,7 @@ class Satellite:
                     return 0, False
             records.append(record)
             record_end_offsets.append(cursor)
+            record_starts.append(cursor - len(raw_line))
 
         if not records:
             return new_offset, False
@@ -1631,28 +1644,26 @@ class Satellite:
         start = len(out)
         consumed_to = st.offset
         capped = False
-        for group, end_offset in zip(groups, record_end_offsets):
-            if group and (len(out) - start) + len(group) > budget:
+        for group, begin, end_offset in zip(groups, record_starts, record_end_offsets):
+            # The first events of a pass go out whole, or a record with more than fit never would.
+            if group and out and (len(out) - start) + len(group) > budget:
                 capped = True
                 break
             for payload in group:
                 payload['transcript_offset'] = end_offset
                 if st.recovery_range is not None:
                     payload['recovery_id'] = st.binding['checkpoint_id']
-            size = sum(len(json.dumps(payload)) + 2 for payload in group)
-            if size > PUSH_EVENT_BYTES_MAX:
-                # No frame can carry it; like an over-long line, it must not stop every chat.
+            size = sum(len(json.dumps(payload)) + 2 for payload in group) or PUSH_USAGE_RECORD_BYTES
+            if group and (size > WS_MAX_SIZE or self._too_large == (st.path, end_offset)):
                 log.error("satellite_line_dropped stream=%s:%s offset=%d end=%d bytes=%d "
-                          "reason=over_send_cap", host, name, consumed_to, end_offset, size)
+                          "reason=over_send_cap", host, name, begin, end_offset, size)
                 consumed_to = end_offset
                 continue
-            if group and (self._pass_event_bytes >= PUSH_EVENT_BYTES
-                          or self._pass_event_bytes + size > PUSH_EVENT_BYTES_MAX):
-                if len(out) == start:
-                    self._push_first = self._push_first or name
+            if self._pass_bytes and self._pass_bytes + size > self._push_bytes:
                 capped = True
                 break
-            self._pass_event_bytes += size
+            self._pass_only = None if self._pass_bytes else (st.path, end_offset)
+            self._pass_bytes += size
             out.extend(group)
             consumed_to = end_offset
         if not capped:
@@ -1994,8 +2005,17 @@ class Satellite:
         self._inflight_chat_sources = (rid, sources)
         wire = json.dumps(frame)
         if len(wire) > WS_MAX_SIZE:
-            log.error("push frame of %d bytes is over the limit of %d: %s", len(wire), WS_MAX_SIZE,
-                      {key: size for key, value in frame.items() if (size := len(json.dumps(value))) > 65536})
+            # Like a push without an answer: no offset moves, and the next pass packs less.
+            log.error("push not sent: %d bytes, limit %d, parts %s", len(wire), WS_MAX_SIZE,
+                      {key: size for key, value in frame.items() if (size := len(json.dumps(value))) > WS_MAX_SIZE // 64})
+            self._too_large = self._pass_only or self._too_large
+            for stream_id, usage in self._pass_usage.items():
+                # Read again with its records; until then it must not fill the next frame.
+                if self._pending_usage.get(stream_id) is usage:
+                    self._pending_usage.pop(stream_id)
+            self._push_bytes = max(self._pass_bytes // 2, 1)
+            return None
+        self._push_bytes = min(self._push_bytes * 2, PUSH_EVENT_BYTES)
         await ws.send(wire)
         # Read frames until our reply arrives; the daemon fans broadcasts (incl.
         # our own chat.event echoes) to every client — those are ignored here.
