@@ -26,7 +26,7 @@ from store_specs import EXPLICIT_GRANTS
 from work_lane_members import validate_members, validate_title
 import work_lane_slices
 import work_lane_updates
-from _shared.lane_icons import match_icons, require_icon
+from _shared.lane_icons import LANE_ICON_KEYS, backfill_icon, match_icons, require_icon
 from _shared.work_goals import EPIC_ID, derive_lane_id, goal_id, goal_progress, lane_work_status
 from work_lane_progress import lane_state, seat_live, seat_working
 from store_work_index import (ensure_work_index_schema, save_index_conn, member_ids, members_conn, _state_conn, _SPEC_ID_CHUNK,
@@ -2171,6 +2171,16 @@ def _complete_lane_conn(conn, lane: dict[str, Any], stamp: str) -> None:
                   expected=None, payload={"to": "done", "auto": "goals_done", "goals": goals}, stamp=stamp)
     _open_completed_episode_conn(conn, lane["lane_id"], stamp)
     repair_hues_conn(conn)
+
+
+def backfill_lane_icons(conn) -> None:
+    """Give every product lane without a valid symbol one from its title, at every start.
+
+    Only the column changes: no version, event or timestamp, so lane ages stay. There is
+    no marker, so a row written while an older service ran is repaired at the next start."""
+    rows = conn.execute("SELECT lane_id,title,icon FROM v2_assistant_composite_lanes WHERE work_state IS NOT NULL").fetchall()
+    conn.executemany("UPDATE v2_assistant_composite_lanes SET icon=? WHERE lane_id=?",
+                     [(backfill_icon(title), lane_id) for lane_id, title, icon in rows if icon not in LANE_ICON_KEYS])
 
 
 def repair_duplicate_lane_leads(conn):
