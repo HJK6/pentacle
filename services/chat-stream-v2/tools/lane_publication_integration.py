@@ -87,7 +87,7 @@ def test_cross_store(repo, monkeypatch, whole, mode):
                 await apply(charter(name, lane_id=lid))
                 await sweep()
                 payload = {
-                    "adoption_key": key, "title": name, "summary": "Fixture",
+                    "adoption_key": key, "title": name, "icon": "flask", "summary": "Fixture",
                     "owner_kind": "operator", "work_state": "paused",
                     "visible_chat": {"stream_id": ASSISTANT}, "goals": ["epic_" + name],
                 }

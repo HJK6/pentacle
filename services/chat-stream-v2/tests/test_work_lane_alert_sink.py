@@ -91,7 +91,7 @@ async def adopt(s, *, kind="completed", members=None):
     # episode), while an in-progress member keeps the goal and the lane open for
     # the stale and estimate-missing journeys.
     await seed_pending_goal(s.store, epic, derive_lane_id("fixture:assistant", "stream:synthetic-lane"))
-    payload = {"adoption_key": "stream:synthetic-lane", "title": "Build paper bridges",
+    payload = {"adoption_key": "stream:synthetic-lane", "title": "Build paper bridges", "icon": "cube",
                "owner_kind": "operator", "work_state": "active" if lead else "paused",
                "visible_chat": {"stream_id": "fixture:assistant"}, "goals": [epic],
                "members": members or ["spec_demo__span"]}

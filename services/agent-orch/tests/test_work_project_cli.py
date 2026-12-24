@@ -82,6 +82,27 @@ def test_list_follows_pages_and_show_prints_events(monkeypatch, capsys):
     assert args.func(args) == 0 and 'event-a' in capsys.readouterr().out
 
 
+def test_list_marks_a_project_that_is_not_shown(monkeypatch, capsys):
+    rows = [{'project_id': 'wp-a', 'version': 1, 'title': 'Trips', 'icon': 'key', 'lanes': ['one', 'two'], 'open_lanes': 2},
+            {'project_id': 'wp-b', 'version': 1, 'title': 'Budget', 'icon': 'key', 'lanes': ['three', 'four'], 'open_lanes': 1},
+            {'project_id': 'wp-c', 'version': 2, 'title': 'Gone', 'icon': 'key', 'lanes': [], 'open_lanes': 0, 'removed_at': '2026-01-01'}]
+    monkeypatch.setattr(work_project_cli, '_call', lambda args, request: {'type': 'work_projects.list.ok', 'projects': rows})
+    args = cli.build_parser().parse_args(['work-project', 'list', '--include-removed'])
+    assert args.func(args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.endswith('  (hidden: fewer than two unfinished lanes)') for line in lines] == [False, True, False]
+
+
+def test_a_refusal_prints_its_sentence(monkeypatch, capsys):
+    sentence = ('A project needs at least two lanes that are not finished. A parked lane counts. '
+                'One lane stands alone, without a project.')
+    monkeypatch.setattr(work_project_cli, '_call', lambda args, request: {
+        'type': 'assistant.operation.error', 'error_code': 'work_project_needs_two_lanes', 'error': sentence})
+    args = cli.build_parser().parse_args(['work-project', 'create', '--title', 'T', '--icon', 'key', '--lane', 'one', '--request-id', 'r'])
+    assert args.func(args) == 1
+    assert capsys.readouterr().err == sentence + '\n'
+
+
 @pytest.mark.parametrize('name', ['set-text', 'set-lanes', 'remove'])
 def test_existing_project_writers_require_version_and_request_id(name):
     parser = cli.build_parser()

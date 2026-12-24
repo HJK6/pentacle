@@ -64,7 +64,7 @@ async def seed(memory: Path, db: Path) -> dict:
         for key, title, lane_id, goals in lanes:
             seat = 'wire-lead-' + key.split('-')[-1]
             lead = await store.open_session('local', seat, provider='claude', role='lead', parent_stream_id=root_id, visibility='hidden')
-            reply = await op('adopt', {'adoption_key': key, 'title': title, 'summary': 'A synthetic wire lane.', 'owner_kind': 'fd',
+            reply = await op('adopt', {'adoption_key': key, 'title': title, 'icon': 'flask', 'summary': 'A synthetic wire lane.', 'owner_kind': 'fd',
                                        'work_state': 'active', 'visible_chat': {'stream_id': ASSISTANT},
                                        'goals': [f'epic_{name}' for name, *_ in goals], 'no_spec_reason': None,
                                        'lead': {'stream_id': 'local:' + seat, 'generation': lead['session_generation']}})

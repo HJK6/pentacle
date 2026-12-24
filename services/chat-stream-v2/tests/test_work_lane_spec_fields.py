@@ -45,15 +45,14 @@ def test_icon_set_text_validates_and_persists_in_existing_operation():
     async def body(env):
         stored = (await env.adopt(state="paused", owner="operator"))["lane"]
         for invalid in ("no-such-icon", "", 7, {}, ["phone"]):
-            with pytest.raises(ValueError, match="work_lane_icon_invalid"):
+            with pytest.raises(ValueError) as refused:
                 await env.op("set_text", {"icon": invalid}, lane=stored["lane_id"], version=stored["version"])
-        changed = await env.op("set_text", {"icon": "cube"}, lane=stored["lane_id"], version=stored["version"])
-        assert changed["lane"]["icon"] == "cube"
+            assert refused.value.code == ("work_lane_icon_required" if invalid == "" else "work_lane_icon_invalid")
+        changed = await env.op("set_text", {"icon": "spark"}, lane=stored["lane_id"], version=stored["version"])
+        assert changed["lane"]["icon"] == "spark"
         shown = await env.store.get_work_lane(stored["lane_id"])
         assert shown["events"][0]["operation"] == "adopt"
         assert shown["events"][-1]["operation"] == "set_text"
-        cleared = await env.op("set_text", {"icon": None}, lane=stored["lane_id"], version=changed["lane"]["version"])
-        assert cleared["lane"]["icon"] is None
     run(body)
 
 

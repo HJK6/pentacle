@@ -61,7 +61,7 @@ def test_fd_closes_visible_seat_without_lifecycle_grant(tmp_path, isolated_tmux_
                 await composite.ensure_projection()
                 # A lane cannot be created without an observed goal charter naming it.
                 await seed_pending_goal(store, "epic_fdclose", derive_lane_id(HOST + ":assistant", "stream:target"))
-                payload = {"adoption_key": "stream:target", "title": "Disposable operator lane",
+                payload = {"adoption_key": "stream:target", "title": "Disposable operator lane", "icon": "cube",
                     "summary": "Synthetic protected close fixture", "owner_kind": "operator",
                     "work_state": "paused", "no_spec_reason": "Isolated acceptance", "goals": ["epic_fdclose"],
                     "visible_chat": {"stream_id": HOST + ":target", "generation": target["session_generation"]}}

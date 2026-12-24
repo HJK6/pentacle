@@ -455,8 +455,7 @@ def test_parked_printed_in_list_and_show(monkeypatch, capsys):
 @pytest.mark.parametrize('flags,payload', [
     (['--icon', 'briefcase'], {'icon': 'briefcase'}),
     (['--icon', 'film', '--title', 'Studio'], {'icon': 'film', 'title': 'Studio'}),
-    (['--clear-icon'], {'icon': None}),
-    (['--clear-icon', '--summary', 'New summary'], {'icon': None, 'summary': 'New summary'}),
+    (['--summary', 'New summary'], {'summary': 'New summary'}),
 ])
 def test_set_text_icon_flags(monkeypatch, flags, payload):
     sent = _wire(monkeypatch, {'type': 'assistant.operation.ok'})
@@ -466,14 +465,59 @@ def test_set_text_icon_flags(monkeypatch, flags, payload):
 
 
 def test_set_text_icon_usage_and_daemon_refusal(monkeypatch, capsys):
-    sent = _wire(monkeypatch, {'type': 'assistant.operation.error', 'error': 'work_lane_icon_invalid'})
+    sentence = ('"calender" is not a lane symbol. Choose one for "Trips". Close matches: calendar, plane. '
+                'See all with: agent-orch work-lane icons')
+    refusal = {'type': 'assistant.operation.error', 'error_code': 'work_lane_icon_invalid', 'error': sentence,
+               'suggestions': ['calendar', 'plane']}
+    sent = _wire(monkeypatch, refusal)
     base = ['work-lane', 'set-text', 'wl-1', '--expected-version', '3', '--request-id', 'icon']
     assert _run(base) == 2
     with pytest.raises(SystemExit) as error:
-        _run(base + ['--icon', 'film', '--clear-icon'])
+        _run(base + ['--clear-icon'])
     assert error.value.code == 2 and sent == []
-    assert _run(base + ['--icon', 'unknown']) == 1
-    assert 'work_lane_icon_invalid' in capsys.readouterr().out
+    capsys.readouterr()
+    assert _run(base + ['--icon', 'calender']) == 1
+    printed = capsys.readouterr()
+    assert json.loads(printed.out) == refusal and printed.err == sentence + '\n'
+    # A bare code has no sentence, so nothing is added on stderr.
+    _wire(monkeypatch, {'type': 'assistant.operation.error', 'error_code': 'work_lane_not_found', 'error': 'work_lane_not_found'})
+    assert _run(base + ['--icon', 'film']) == 1 and capsys.readouterr().err == ''
+
+
+def test_adopt_apply_sends_the_symbol_and_prints_a_refusal_sentence(monkeypatch, tmp_path, capsys):
+    plan = tmp_path / 'plan.json'
+    plan.write_text(json.dumps([{'adoption_key': 'stream:one', 'title': 'Trips', 'icon': 'plane', 'suggested_icon': 'map'},
+                                {'adoption_key': 'stream:two', 'title': 'Trips', 'suggested_icon': 'plane'}]))
+    sentence = 'Choose a symbol for "Trips". Close matches: plane. See all with: agent-orch work-lane icons'
+    def reply(message):
+        if 'icon' in message['payload']:
+            return {'type': 'assistant.operation.ok'}
+        return {'type': 'assistant.operation.error', 'error_code': 'work_lane_icon_required', 'error': sentence,
+                'suggestions': ['plane']}
+    sent = _wire(monkeypatch, reply)
+    assert _run(['work-lane', 'adopt', '--apply', str(plan)]) == 1
+    assert [message['payload'] for message in sent] == [
+        {'adoption_key': 'stream:one', 'title': 'Trips', 'icon': 'plane'}, {'adoption_key': 'stream:two', 'title': 'Trips'}]
+    assert capsys.readouterr().err == sentence + '\n'
+
+
+def test_icons_lists_the_table_without_a_daemon(monkeypatch, capsys):
+    sent = _wire(monkeypatch, {'type': 'unexpected'})
+    assert _run(['work-lane', 'icons']) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == 'Work' and sum(line.startswith('  ') for line in lines) == 104
+    assert '  coins       Coins: money, finance, budget, savings, payment, cash, income' in lines
+    assert lines.index('Money and law') < lines.index('Tech')
+    assert _run(['work-lane', 'icons', '--match', 'household budget']) == 0
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines() if line.startswith('  ')] == ['coins', 'home']
+    assert _run(['work-lane', 'icons', '--match', 'household budget', '--json']) == 0
+    assert [icon['key'] for icon in json.loads(capsys.readouterr().out)['icons']] == ['home', 'coins']
+    assert _run(['work-lane', 'icons', '--json']) == 0
+    listed = json.loads(capsys.readouterr().out)['icons']
+    assert len(listed) == 104 and set(listed[0]) == {'key', 'label', 'group', 'keywords'}
+    assert _run(['work-lane', 'icons', '--match', 'zzz']) == 0
+    assert capsys.readouterr().out.startswith('No symbol matches.')
+    assert sent == []
 
 
 def test_lane_line_shows_project_id():

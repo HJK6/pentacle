@@ -40,7 +40,9 @@ def run(args):
             return _finish(response)
         if args.project_command == 'list':
             for project in response['projects']:
-                print(f"{project['project_id']}  v{project['version']}  {project['title']}  {project['icon']}  {', '.join(project['lanes'])}")
+                hidden = not project.get('removed_at') and project.get('open_lanes', 2) < 2
+                print(f"{project['project_id']}  v{project['version']}  {project['title']}  {project['icon']}  {', '.join(project['lanes'])}"
+                      + ('  (hidden: fewer than two unfinished lanes)' if hidden else ''))
         else:
             print(json.dumps(response['project'], ensure_ascii=False))
             for event in response['events']:
@@ -72,7 +74,7 @@ def add_parser(subparsers):
             p.add_argument('--expected-version', required=True, type=int)
         if name in ('create', 'set-text'):
             p.add_argument('--title', required=name == 'create')
-            p.add_argument('--icon', required=name == 'create')
+            p.add_argument('--icon', required=name == 'create', help='symbol key; list them with `agent-orch work-lane icons`')
         if name in ('create', 'set-lanes'):
             p.add_argument('--lane', action='append')
         p.set_defaults(func=run)

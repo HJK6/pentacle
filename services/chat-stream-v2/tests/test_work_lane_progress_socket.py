@@ -184,7 +184,7 @@ def test_real_cli_preview_then_apply_both_shapes(tmp_path):
 
             async def apply_one(entry, goals, *, status=0):
                 plan = tmp_path / "plan.json"
-                plan.write_text(json.dumps([{**entry, "owner_kind": "operator",
+                plan.write_text(json.dumps([{**entry, "owner_kind": "operator", "icon": "cube",
                                              "work_state": "paused", "goals": goals}]))
                 return await cli_call(port, tmp_path, "adopt", "--apply", str(plan),
                                       "--composite-stream-id", ASSISTANT, expected_status=status)

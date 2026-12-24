@@ -966,6 +966,7 @@
         {
           "lane_id": "wl-000000000000000000000001",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "active",
           "work_state_reason": "fd",
@@ -1229,6 +1230,7 @@
         {
           "lane_id": "wl-000000000000000000000002",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -1528,6 +1530,7 @@
         {
           "lane_id": "wl-000000000000000000000003",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "blocked",
           "work_state_reason": "fd",
@@ -1707,6 +1710,7 @@
         {
           "lane_id": "wl-000000000000000000000004",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -1870,6 +1874,7 @@
         {
           "lane_id": "wl-000000000000000000000005",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -2033,6 +2038,7 @@
         {
           "lane_id": "wl-000000000000000000000006",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -2196,6 +2202,7 @@
         {
           "lane_id": "wl-000000000000000000000007",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -2304,6 +2311,7 @@
         {
           "lane_id": "wl-000000000000000000000008",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -2483,6 +2491,7 @@
         {
           "lane_id": "wl-000000000000000000000009",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -2718,6 +2727,7 @@
         {
           "lane_id": "wl-000000000000000000000010",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -2953,6 +2963,7 @@
         {
           "lane_id": "wl-000000000000000000000011",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "active",
           "work_state_reason": "fd",
@@ -3216,6 +3227,7 @@
         {
           "lane_id": "wl-a1-remaining-only",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -3519,6 +3531,7 @@
         {
           "lane_id": "wl-a1-elapsed-only-ignored",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -3786,6 +3799,7 @@
         {
           "lane_id": "wl-a1-umbrella-exempt",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -4148,6 +4162,7 @@
         {
           "lane_id": "wl-20f4013702cc1ee6335bac2a",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "paused",
           "work_state_reason": "fd",
@@ -4377,6 +4392,7 @@
         {
           "lane_id": "wl-000000000000000000000001",
           "title": "Build model bridges",
+          "icon": "hammer",
           "summary": "Assemble and inspect miniature spans.",
           "work_state": "active",
           "work_state_reason": "fd",

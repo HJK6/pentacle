@@ -245,7 +245,7 @@ def test_different_composite_allowed():
         await seed_pending_goal(env.store, epic, derive_lane_id("other:assistant", "request:other"))
         result = await env.store.apply_work_lane_operation(
             stream_id="other:assistant", request_id="other-adopt", operation="adopt", lane_id=None,
-            expected_lane_version=None, payload={"adoption_key": "request:other", "title": "Other composite",
+            expected_lane_version=None, payload={"adoption_key": "request:other", "title": "Other composite", "icon": "cube",
                 "owner_kind": "operator", "work_state": "paused", "visible_chat": {"stream_id": "other:assistant"},
                 "goals": [epic], "members": [A]}, actor_stream_id=FD, actor_generation=env.gen, binding_name="primary",
             env_binding=env.composite._env_binding())

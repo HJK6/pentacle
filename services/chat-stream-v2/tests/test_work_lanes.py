@@ -89,7 +89,7 @@ class Env:
         self.broadcasts.append(frame)
 
     async def op(self, operation, payload, *, lane=None, version=None, request_id=None, actor=FD, gen=None,
-                 inject_goals=True):
+                 inject_goals=True, inject_icon=True):
         # Every lane now needs an observed goal that names it. Seed one synthetic
         # empty goal for any adopt that does not set `goals`, so fixtures that
         # exercise other adoption rules still create their lane. A test of the
@@ -101,6 +101,9 @@ class Env:
             epic = synthetic_epic(key)
             await seed_pending_goal(self.store, epic, target)
             payload = {**payload, "goals": [epic]}
+        # Every adopt also needs a symbol; a test of that rule passes inject_icon=False.
+        if operation == "adopt" and inject_icon and isinstance(payload, dict) and "icon" not in payload:
+            payload = {**payload, "icon": "cube"}
         self.seq += 1
         msg = {"type": "assistant.operation", "request_id": request_id or f"req-{self.seq}",
                "composite_stream_id": ASSISTANT, "dispatch_id": "none", "operation": "work_lane." + operation,

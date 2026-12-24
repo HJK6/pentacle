@@ -283,7 +283,7 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
         thread = await open_public(h)
         lane_id = await h.store.lane_id_for("stream:vacant", COMPOSITE_CHAT)
         await seed_pending_goal(h.store, "epic_fixture_vacancy", lane_id)
-        reply = await apply("adopt", {"adoption_key": "stream:vacant", "title": "Vacant work",
+        reply = await apply("adopt", {"adoption_key": "stream:vacant", "title": "Vacant work", "icon": "cube",
             "accountable_thread_id": thread, "visible_chat": {"stream_id": COMPOSITE_CHAT},
             "work_state": "paused", "goals": ["epic_fixture_vacancy"]})
         assert reply["lane"]["executor"] is None

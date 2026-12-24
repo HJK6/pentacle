@@ -2719,7 +2719,8 @@ class AssistantComposite:
                 or msg.get("reply_to_message_id") is not None or msg.get("evidence_refs")):
             raise ValueError("assistant_operation_required_fields")
         from sessions import VerbError
-        from store_work_projects import WorkProjectLaneConflict
+        from _shared.lane_icons import LaneIconRefused
+        from store_work_projects import WorkProjectLaneConflict, WorkProjectNeedsTwoLanes
         try:
             result = await self.store.apply_work_lane_operation(
                 stream_id=self.config.stream_id, request_id=msg.get("request_id"), operation=operation,
@@ -2728,7 +2729,9 @@ class AssistantComposite:
                 actor_generation=actor_generation, binding_name=self.config.name, env_binding=self._env_binding(),
                 project={"project_id": msg.get("project_id"),
                          "expected_project_version": msg.get("expected_project_version")})
-        except WorkProjectLaneConflict as exc:
+        except LaneIconRefused as exc:
+            raise VerbError(exc.code, str(exc), suggestions=exc.suggestions) from exc
+        except (WorkProjectLaneConflict, WorkProjectNeedsTwoLanes) as exc:
             raise VerbError(exc.code, str(exc)) from exc
         if not result.get("duplicate") and self.work_lanes_changed is not None:
             await self.work_lanes_changed()

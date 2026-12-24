@@ -6065,6 +6065,7 @@ class Server:
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
         from store_work_lanes import (WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
                                       WorkLaneMemberInUse, WorkLanePauseRefused, WorkLaneLeadAlreadyBound)
+        from _shared.lane_icons import LaneIconRefused
         composite = self._composite_for_message(msg)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         if composite is None or not auth.get("token_verified"):
@@ -6104,6 +6105,8 @@ class Server:
             raise VerbError(exc.code, str(exc), **exc.details) from exc
         except WorkLaneLeadAlreadyBound as exc:
             raise VerbError(exc.code, str(exc), other_lane_id=exc.other_lane_id) from exc
+        except LaneIconRefused as exc:
+            raise VerbError(exc.code, str(exc), suggestions=exc.suggestions) from exc
         except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse) as exc:
             raise VerbError(exc.code, str(exc)) from exc
         except ValueError as exc:

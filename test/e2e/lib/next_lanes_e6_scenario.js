@@ -258,6 +258,7 @@ async function nextLaneLinks(ctx) {
       payload: {
         adoption_key: adoptionKey,
         title: LANE_TITLE,
+        icon: 'cube',
         summary: GOAL_TITLE,
         owner_kind: 'operator',
         work_state: 'paused',
