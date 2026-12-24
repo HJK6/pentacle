@@ -19,17 +19,16 @@ _COMMAND = re.compile(r"/[a-z][\w:-]*(\s|$)")
 
 
 def _since(conn, stream, birth, sent):
-    """Each event table to search, with the newest event recorded before the message was sent.
+    """Each event table to search, with an event of this birth recorded before the message was sent.
 
-    Retention archives a live seat's oldest events first. A hot event from before the message
-    therefore proves that nothing after it is archived."""
+    Event ids only grow, so one from the hot tail bounds the archive too. The archive is always
+    searched: retention can keep a colliding old event hot and still move newer ones."""
     def before(table):
         row = conn.execute(f"SELECT event_id FROM {table} WHERE stream_id=? AND session_created_at=? AND recorded_at<? "
                            "ORDER BY event_id DESC LIMIT 1", (stream, birth, sent)).fetchone()
         return row[0] if row else 0
-    hot = before("main.session_event_tail")
-    archived = None if hot else tags.archived_event_table(conn)
-    return [("main.session_event_tail", hot)] + ([(archived, before(archived))] if archived else [])
+    hot, archived = before("main.session_event_tail"), tags.archived_event_table(conn)
+    return [("main.session_event_tail", hot)] + ([(archived, hot or before(archived))] if archived else [])
 
 
 def _first(conn, tables, columns, where, stream, birth, *parameters):

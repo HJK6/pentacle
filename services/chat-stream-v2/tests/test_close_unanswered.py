@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -208,6 +209,37 @@ def test_a_store_with_an_archive_gives_the_same_answer(tmp_path, archived, answe
         keep = {"nothing": 100, "older events": 5 + answered, "the message": 4 + answered, "all of it": 2}[archived]
         done = await retention.RetentionJob(chat.store, retention.RetentionConfig(tail_keep=keep)).run_pass()
         assert bool(done.events_tail_moved) == (archived != "nothing")
+        if answered:
+            assert (await chat.close())["type"] == "close.ok"
+        else:
+            await refused(chat)
+    exercise(body, path=str(tmp_path / "sessions.db"))
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_an_old_event_that_retention_keeps_hot_hides_nothing(tmp_path, answered):
+    """An event that collides with an archived one stays hot while newer events move."""
+    async def body(chat):
+        await chat.says()
+        retained = await chat.store.submit(lambda conn: conn.execute("SELECT max(event_id) FROM session_event_tail").fetchone()[0])
+        job = retention.RetentionJob(chat.store, retention.RetentionConfig(tail_keep=2))
+        await job.run_pass()
+
+        def collide(conn):
+            with sqlite3.connect(conn.history_archive_path) as archive:
+                row = dict(conn.execute("SELECT * FROM session_event_tail WHERE event_id=?", (retained,)).fetchone(), event_json="{}")
+                archive.execute(f"INSERT INTO session_event_tail({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+        await chat.store.submit(collide)
+        await chat.receipt("q")
+        await chat.read("q")
+        if answered:
+            await chat.says()
+        for _ in range(4):
+            await chat.says(final=False)
+        await job.run_pass()
+        hot = await chat.store.submit(lambda conn: [row[0] for row in conn.execute(
+            "SELECT event_id FROM session_event_tail ORDER BY event_id")])
+        assert hot[0] == retained and len(hot) == 3
         if answered:
             assert (await chat.close())["type"] == "close.ok"
         else:
