@@ -1,15 +1,21 @@
-"""Agent-only wake/watch RPCs and reconciler callback; delivery stays in outbox."""
+"""Agent-only wake/watch RPCs, reconciler callback and wake loop; delivery stays in outbox."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 import hashlib
 import json
+import logging
 import os
 import re
 import time
 
 from outbound_notices import NoticeDecision
+
+log = logging.getLogger(__name__)
+
+WAKE_INTERVAL_S = 60.0
 
 
 def _fleet_observation_known(row):
@@ -132,9 +138,29 @@ class WatchWake:
         await self.store.evaluate_watch_wake(observations, now=self.clock(), root_binding=binding)
 
     async def missed_wake_alarm(self):
-        """Separate callback, run before `tick`, so it still runs when `tick` raises."""
+        """Separate callback, run before `fire_due_wakes`, so it still runs when that raises."""
         grace = os.environ.get("PENTACLE_MISSED_WAKE_S", "")
         await self.store.missed_wake_alarm(now=self.clock(), grace_s=int(grace) if grace.isdigit() else 300)
+
+    async def fire_due_wakes(self):
+        await self.store.evaluate_watch_wake({}, now=self.clock(), wakes_only=True)
+
+    async def wake_tick(self):
+        try:
+            due = await self.store.wakes_due(now=self.clock())
+        except Exception:
+            # Unknown is not "nothing due": let the writer transaction decide.
+            log.exception("due wake read failed")
+            due = True
+        if due:
+            # The alarm runs first so a late wake fired in this round still alerts.
+            await run_reconcile_callbacks(self.missed_wake_alarm, self.fire_due_wakes)
+
+    async def run_forever(self):
+        """Fire wakes on their own clock: a reconciler pass can take minutes."""
+        while True:
+            await asyncio.sleep(WAKE_INTERVAL_S)
+            await self.wake_tick()
 
     @asynccontextmanager
     async def delivery_locks(self, row):
@@ -190,9 +216,8 @@ class WatchWake:
 
 async def run_reconcile_callbacks(*callbacks):
     """One failed callback never skips pin drift, question expiry or watches."""
-    import logging
     for callback in callbacks:
         try:
             await callback()
         except Exception:
-            logging.getLogger(__name__).exception("reconciler callback failed: %s", callback.__qualname__)
+            log.exception("reconciler callback failed: %s", callback.__qualname__)
