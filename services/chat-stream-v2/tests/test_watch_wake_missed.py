@@ -6,8 +6,13 @@ tick raise in `_fleet_overrun`, rolling back due wakes for ~19h.
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import tempfile
 from datetime import datetime
+from pathlib import Path
+
+import pytest
 
 from ledger import apply_status_card_update
 from outbound_notices import OutboundNoticeConfig, OutboundNoticeQueue
@@ -15,7 +20,7 @@ from sessions import Sessions
 from main import assemble_sessions
 from store import Store
 from store_watch_wake import _fleet_overrun
-from watch_wake import WatchWake, run_reconcile_callbacks
+from watch_wake import WatchWake
 
 CLEARED = apply_status_card_update(
     apply_status_card_update(None, {"eta": "30m"}, now_iso="2026-10-02T03:00:00Z"),
@@ -133,7 +138,7 @@ def test_missed_wake_alarm_delivered_once_across_restart(monkeypatch):
                 monkeypatch.setattr(store_watch_wake, "_evaluate_conn", stalled)
             else:
                 monkeypatch.undo()
-            await run_reconcile_callbacks(ww.missed_wake_alarm, ww.tick)  # main.py order
+            await ww.wake_tick()
             if deliver:
                 for notice in await _notices(store, "wake_missed"):
                     await outbound.deliver_now(notice["notice_id"])
@@ -189,8 +194,8 @@ def test_late_recovery_pass_alerts_and_fires_once():
             await store.register_watch_wake("wake", "local:owner", owner["session_generation"],
                                             {"request_id": "w", "due_at": 1000, "note": "late", "urgent": False}, now=100)
             clock[0] = 1000 + 600
-            await run_reconcile_callbacks(ww.missed_wake_alarm, ww.tick)
-            await run_reconcile_callbacks(ww.missed_wake_alarm, ww.tick)
+            await ww.wake_tick()
+            await ww.wake_tick()
             missed, wakes = await _notices(store, "wake_missed"), await _notices(store, "wake")
             assert len(missed) == 1 and len(wakes) == 1
             for notice in missed + wakes:
@@ -214,7 +219,7 @@ def test_on_time_wake_never_alerts():
                                             {"request_id": "w", "due_at": 1000, "note": "", "urgent": False}, now=100)
             for t in (1000, 1070, 1400, 5000):
                 clock[0] = t
-                await run_reconcile_callbacks(ww.missed_wake_alarm, ww.tick)
+                await ww.wake_tick()
             assert await _notices(store, "wake_missed") == [] and len(await _notices(store, "wake")) == 1
         finally:
             store.stop()
@@ -244,3 +249,119 @@ def test_no_alarm_for_fired_cancelled_or_dead_owner_wakes():
         finally:
             store.stop()
     asyncio.run(run())
+
+
+async def _register(store, seat, request_id, due_at):
+    await store.register_watch_wake("wake", seat["stream_id"], seat["session_generation"],
+                                    {"request_id": request_id, "due_at": due_at, "note": "", "urgent": False}, now=100)
+
+
+def test_wake_loop_and_full_pass_fire_a_wake_once_and_the_loop_leaves_the_rest():
+    """The loop has no fresh observations, so watches, fleet notices and retirement stay with the pass."""
+    async def run():
+        store = Store()
+        store.start()
+        try:
+            sessions = assemble_sessions(store, local_host="local")
+            _root, binding, obs = await _fleet(store, sessions)
+            clock = [1000]
+            ww = WatchWake(store, sessions, clock=lambda: clock[0], root_binding=lambda: binding)
+            owner = await sessions.open("local", "owner", provider="shell", no_watch=True)
+            child = await sessions.open("local", "child", provider="shell", no_watch=True, parent_stream_id="local:owner")
+            gone = await sessions.open("local", "gone", provider="shell", no_watch=True)
+            await _register(store, owner, "due", 1000)
+            await _register(store, owner, "later", 9000)
+            await _register(store, gone, "dead-owner", 1000)
+            await store.register_watch_wake("watch", "local:owner", owner["session_generation"], {
+                "request_id": "quiet", "child_stream_id": "local:child", "triggers": ["quiet=1"], "repeat": False}, now=100)
+            await store.update_session("local", "gone", status="closed")
+
+            async def rows(table):
+                return await store.submit(lambda c: [dict(r) for r in c.execute(f"SELECT * FROM {table}")])
+            before = {r["id"]: r for r in await rows("v2_watch_wake")}
+            for _ in range(2):
+                await ww.wake_tick()
+            after = {r["id"]: r for r in await rows("v2_watch_wake")}
+            changed = [json.loads(r["data"])["due_at"] for key, r in after.items() if r != before[key]]
+            assert changed == [1000] and await rows("v2_fleet_seat_idle") == []
+            assert [n["kind"] for n in await rows("v2_outbound_notices")] == ["wake"]
+
+            obs["local:child"] = {"session_generation": child["session_generation"], "working": False}
+            await store.evaluate_watch_wake(obs, now=1000, root_binding=binding)
+            assert len(await _notices(store, "wake")) == 1 and len(await _notices(store, "watch")) == 1
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("read, writes", [("nothing due", []), ("due", ["alarm", "wakes"]), ("unknown", ["alarm", "wakes"])])
+def test_wake_round_uses_the_writer_only_when_a_wake_may_be_due(read, writes):
+    seen = []
+
+    class _Store:
+        async def wakes_due(self, *, now):
+            if read == "unknown":
+                raise TimeoutError("feature reader busy")
+            return read == "due"
+
+        async def missed_wake_alarm(self, *, now, grace_s):
+            seen.append("alarm")
+            raise RuntimeError("alarm failed")  # must not keep the wakes from firing
+
+        async def evaluate_watch_wake(self, observations, *, now, wakes_only):
+            assert observations == {} and wakes_only is True
+            seen.append("wakes")
+
+    asyncio.run(WatchWake(_Store(), None).wake_tick())
+    assert seen == writes
+
+
+def test_daemon_fires_a_due_wake_while_a_reconciler_pass_is_stuck(tmp_path, isolated_tmux_env):
+    """2026-12-23: passes took over five minutes, so wakes came that late and were reported missed."""
+    from _shared.tmux_belt import carry_belt
+    script = r'''
+import asyncio, json, os, sys, time
+from pathlib import Path
+import main, server, local_admin, watch_wake
+from reconciler import SessionReconciler
+root = Path(sys.argv[1])
+main._spec_catalog = lambda _sessions: None
+registry_init = server.operator_auth.OperatorCredentialRegistry.__init__
+server.operator_auth.OperatorCredentialRegistry.__init__ = lambda self, path=None: registry_init(self, root/'registry.json')
+server.operator_auth.OperatorCredentialRegistry().initialize()
+admin_init = local_admin.initialize
+local_admin.initialize = lambda: admin_init(root/'admin.token')
+watch_wake.WAKE_INTERVAL_S = 0.2
+async def stuck_pass(self):
+    seat = await self.sessions.open('fixture', 'owner', provider='shell', no_watch=True)
+    await self.store.register_watch_wake('wake', seat['stream_id'], seat['session_generation'],
+        {'request_id': 'w', 'due_at': time.time() + 1, 'note': '', 'urgent': False}, now=time.time())
+    kinds = []
+    for _ in range(50):
+        await asyncio.sleep(0.1)
+        kinds = await self.store.submit(lambda c: [r[0] for r in c.execute('SELECT kind FROM v2_outbound_notices')])
+        if kinds:
+            break
+    (root/'kinds.json').write_text(json.dumps(kinds))
+    os._exit(0)
+SessionReconciler.reconcile_once = stuck_pass
+flags = ['hosts','mirror','ingest','retention','nudges','notification-expiry',
+         'remote-presence','event-push-ingest','routing-integrity','outbound-notices',
+         'awaiter-resolution','window-schedule','usage-state-publisher']
+args = ['--bind','127.0.0.1','--port','0','--local-host','fixture',
+        '--tmux-bin',sys.argv[2], '--db',str(root/'sessions.db'),
+        '--assets-db',str(root/'assets.db'),'--notifications-db',str(root/'notifications.db'),
+        '--blob-root',str(root/'blobs')]
+raise SystemExit(main.main(args + ['--disable-'+flag for flag in flags]))
+'''
+    env = carry_belt({'PATH': os.environ['PATH'],
+           'PYTHONPATH': str(Path(__file__).resolve().parents[1]),
+           'PENTACLE_MACHINES_JSON': json.dumps([{'name': 'fixture', 'cwd': str(tmp_path)}]),
+           'PENTACLE_MEMORY_ROOT': str(tmp_path/'memory'),
+           'PENTACLE_ASSISTANT_COMPOSITE_ENABLED': '0',
+           'PENTACLE_ASSISTANT_DAFF_COMPOSITE_ENABLED': '0'})
+    proc = subprocess.run([sys.executable, '-c', script, str(tmp_path), isolated_tmux_env],
+                          env=env, capture_output=True, text=True, timeout=60)
+    kinds = tmp_path/'kinds.json'
+    assert kinds.exists(), proc.stderr[-4000:]
+    assert json.loads(kinds.read_text()) == ["wake"]

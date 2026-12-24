@@ -567,6 +567,15 @@ def is_primary_claude_input(event):
             and not raw.get("is_sidechain"))
 
 
+def is_primary_input(event):
+    """Input of the seat's own conversation. Codex agents reach each other as `agent_message`, not `message`."""
+    raw = event.get("raw")
+    return is_primary_claude_input(event) or (
+        event.get("provider") == "codex" and isinstance(raw, dict)
+        and raw.get("source") == "structured" and raw.get("transport") == "codex-rollout"
+        and raw.get("codex_payload_type") == "message")
+
+
 def is_structured_claude_queued_user(event):
     return (event.get("kind") == "USER" and is_primary_claude_input(event)
             and event["raw"].get("subtype") == "queued-command")
@@ -616,7 +625,7 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
                 or raw.get("daemon_notice")
                 or raw.get("bug_ref") == "ambiguous_delivery_span"):
             return None
-        if direct_dispatch_id is not None and not is_primary_claude_input(event):
+        if direct_dispatch_id is not None and not is_primary_input(event):
             return None
         if queued:
             if not is_structured_claude_queued_user(event):

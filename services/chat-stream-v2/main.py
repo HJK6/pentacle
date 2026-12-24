@@ -1308,9 +1308,8 @@ async def run(args: argparse.Namespace) -> int:
     server.handlers.update(screen_lease.wire_handlers())
 
     async def reconcile_callbacks():
-        # The alarm runs before tick so a late wake fired in this pass still alerts.
-        callbacks = [event_push.check_pin_drift, watch_wake.missed_wake_alarm,
-                     watch_wake.tick, capacity_retry.tick, account_runtime.tick, queued_send_now.tick]
+        callbacks = [event_push.check_pin_drift, watch_wake.tick,
+                     capacity_retry.tick, account_runtime.tick, queued_send_now.tick]
         if server.assistant_restore is not None:
             callbacks.append(server.assistant_restore.tick)
         await run_reconcile_callbacks(*callbacks)
@@ -1668,6 +1667,7 @@ async def run(args: argparse.Namespace) -> int:
         tasks.append(asyncio.create_task(reconciler.run_forever(), name="reconciler"))
         log.info("reconciler: every %.0fs, cap %d rows/pass, threshold %d checks",
                  rcfg.interval_s, rcfg.max_rows_per_pass, rcfg.threshold_checks)
+        tasks.append(asyncio.create_task(watch_wake.run_forever(), name="watch-wake"))
         # Fast working-state refresh: the reconcile sweep is the sole working
         # owner but runs only every ~60s, so a short turn never surfaces. This
         # loop drives that same owner for hot streams (an in-flight turn) on a
