@@ -1,5 +1,6 @@
 """Native answer ownership. An empty interval or a missing witness is never a terminal."""
 
+from contextlib import closing
 from itertools import chain
 import json
 
@@ -196,20 +197,27 @@ def events(conn, stream, birth, predicate, limit, *, through=2**63-1):
     if archived:
         # No archive index has the order of the events. Order their ids first, without their text.
         tables[archived] = f"event_id IN (SELECT event_id FROM {archived} WHERE {scope})"
-    walks = [conn.execute(f"""SELECT * FROM {table} WHERE {within} AND ({predicate})
+    walks = []
+    try:
+        for table, within in tables.items():
+            walks.append(conn.execute(f"""SELECT * FROM {table} WHERE {within} AND ({predicate})
                 AND coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0
-                ORDER BY event_id DESC LIMIT ?""", (stream, birth, through, limit)) for table, within in tables.items()]
-    heads, newest = [walk.fetchone() for walk in walks], None
-    for _ in range(limit):
-        if newest is not None:
-            heads = [walk.fetchone() if row and row["event_id"] == newest else row for walk, row in zip(walks, heads)]
-        newest = max((row["event_id"] for row in heads if row), default=None)
-        if newest is None:
-            return
-        found, *copies = [row for row in heads if row and row["event_id"] == newest]
-        if any(copy[field] != found[field] for copy in copies for field in ("event_json", "event_key", "identity")):
-            raise ValueError("thread_status_event_proof_conflict")
-        yield found
+                ORDER BY event_id DESC LIMIT ?""", (stream, birth, through, limit)))
+        heads, newest = [walk.fetchone() for walk in walks], None
+        for _ in range(limit):
+            if newest is not None:
+                heads = [walk.fetchone() if row and row["event_id"] == newest else row
+                         for walk, row in zip(walks, heads)]
+            newest = max((row["event_id"] for row in heads if row), default=None)
+            if newest is None:
+                return
+            found, *copies = [row for row in heads if row and row["event_id"] == newest]
+            if any(copy[field] != found[field] for copy in copies for field in ("event_json", "event_key", "identity")):
+                raise ValueError("thread_status_event_proof_conflict")
+            yield found
+    finally:
+        for walk in walks:
+            walk.close()
 
 
 def _kind(row):
@@ -237,7 +245,12 @@ def _control_turn(row, state):
 def input_window(conn, stream, birth, *, final=None, same_transcript=False):
     """All mainline inputs since the preceding final, or no proof for an incomplete interval."""
     frontier = final["event_id"] - 1 if final else 2**63 - 1
-    rows = events(conn, stream, birth, f"{INPUT} OR {FINAL} OR {CONTROL}", 105, through=frontier)
+    # The store keeps an error until its next call. An open read would keep its lock and snapshot as long.
+    with closing(events(conn, stream, birth, f"{INPUT} OR {FINAL} OR {CONTROL}", 105, through=frontier)) as rows:
+        return _input_window(rows, final, same_transcript)
+
+
+def _input_window(rows, final, same_transcript):
     newest = next(rows, None)
     if newest is None:
         return None

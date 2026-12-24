@@ -1,5 +1,6 @@
 """An input window reads a session back to the preceding final and no further."""
 
+from datetime import datetime, timezone
 import json
 import sqlite3
 
@@ -7,19 +8,24 @@ import pytest
 
 from retention import ARCHIVE_IDENTITY_INDEX, ensure_archive_table
 from store import SESSION_EVENT_TAIL_DDL, SESSION_EVENT_TAIL_IDENTITY_DDL, SESSION_EVENT_TAIL_INDEX_DDL
+from test_thread_filing import LANDING, ROOT, add_event, initialize_start, insert_receipt
+from test_thread_publish_tags import run
+from thread_filing import ThreadLedgerFiling
 import thread_tags as tags
 import thread_turn_boundary as boundary
 
 SEAT, BIRTH = "fixture-host:v2-test", "session-birth"
 FINAL = {"transport": "claude-jsonl", "stop_reason": "end_turn"}
 LIVE, ARCHIVE = "main", "receipt_archive"
+NOW = datetime(2026, 1, 2, 1, tzinfo=timezone.utc)
 
 
 @pytest.fixture
 def conn(tmp_path, monkeypatch):
     path = tmp_path / "archive.db"
     ensure_archive_table(path, SESSION_EVENT_TAIL_DDL, "session_event_tail")
-    conn = sqlite3.connect(tmp_path / "store.db")
+    conn = sqlite3.connect(tmp_path / "store.db", timeout=0)
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.row_factory = sqlite3.Row
     for statement in (SESSION_EVENT_TAIL_DDL, SESSION_EVENT_TAIL_INDEX_DDL, SESSION_EVENT_TAIL_IDENTITY_DDL):
         conn.execute(statement)
@@ -31,11 +37,11 @@ def conn(tmp_path, monkeypatch):
     conn.close()
 
 
-def add(conn, number, kind, place=LIVE, *, text="", body=None, **raw):
+def add(conn, number, kind, place=LIVE, *, text="", body=None, when=None, **raw):
     body = body or json.dumps({"kind": kind, "text": text, "raw": {"source_session_identity": "native", **raw}})
     conn.execute(f"INSERT INTO {place}.session_event_tail VALUES (?,?,?,?,?,?,0,?)",
-                 (number, SEAT, BIRTH, f"key-{number}", body, f"2026-01-01T00:{number // 60:02}:{number % 60:02}Z",
-                  f"identity-{number}"))
+                 (number, SEAT, BIRTH, f"key-{number}", body,
+                  when or f"2026-01-01T00:{number // 60:02}:{number % 60:02}Z", f"identity-{number}"))
 
 
 def window(conn, **options):
@@ -89,3 +95,94 @@ def test_a_window_without_a_final_ends_at_the_row_budget(conn, others, complete)
         add(conn, number, "USER", ARCHIVE if number % 2 else LIVE, source_session_identity="other")
     add(conn, 200, "USER")
     assert window(conn, same_transcript=True) == (([200], None) if complete else None)
+
+
+@pytest.fixture(params=["conflict", "time", "text"])
+def failed(request, conn):
+    """A window that fails after its first event. Its error is kept, as the store keeps it until its next call."""
+    kind = request.param
+    for place in (LIVE, ARCHIVE):    # Neither read may be at its end when the error comes.
+        for number in (1, 2, 3):
+            add(conn, number, "USER", place)
+    add(conn, 4, "USER", body="unreadable" if kind == "text" else None)
+    add(conn, 5, "ASSIST_TEXT" if kind == "time" else "TELL", **FINAL)
+    add(conn, 6, "USER", when="not a time" if kind == "time" else None)
+    if kind == "conflict":
+        add(conn, 6, "USER", ARCHIVE, text="other")
+    add(conn, 7, "TELL")
+    conn.commit()
+
+    def fail():
+        with pytest.raises((ValueError, sqlite3.OperationalError)) as error:
+            window(conn)
+        return error
+    return fail
+
+
+def commit_elsewhere(tmp_path):
+    other = sqlite3.connect(tmp_path / "store.db", timeout=0)
+    with other:
+        other.execute("INSERT INTO session_event_tail VALUES (900,'other','','key','{}','',0,NULL)")
+    other.close()
+
+
+def test_a_failed_window_leaves_the_writer_free(conn, failed, tmp_path):
+    with pytest.raises(RuntimeError), conn:
+        conn.execute("BEGIN IMMEDIATE")
+        kept = failed()
+        raise RuntimeError
+    commit_elsewhere(tmp_path)
+    conn.execute("BEGIN IMMEDIATE")
+    conn.rollback()
+    conn.execute("DETACH DATABASE receipt_archive")
+    assert kept.value
+
+
+def test_a_failed_window_leaves_no_old_snapshot(conn, failed, tmp_path):
+    conn.execute("BEGIN")
+    kept = failed()
+    conn.rollback()
+    commit_elsewhere(tmp_path)
+    assert conn.execute("SELECT count(*) FROM main.session_event_tail WHERE event_id=900").fetchone()[0] == 1
+    assert kept.value
+
+
+@pytest.mark.parametrize("side", ["reader", "writer"])
+def test_a_failed_reply_check_leaves_the_store_free(tmp_path, side):
+    """The same through the store's own reader and writer, which keep the error of the last call."""
+    async def body(h):
+        def seed(conn):
+            path = conn.history_archive_path
+            ensure_archive_table(path, SESSION_EVENT_TAIL_DDL, "session_event_tail")
+            with conn:
+                initialize_start(conn)
+                for minute in (6, 7, 8):    # The reads must not be at their end when the error comes.
+                    add_event(conn, "TELL", f"2026-01-02T00:0{minute}:00Z")
+                source = add_event(conn, "USER", "2026-01-02T00:10:00Z")
+                add_event(conn, "ASSIST_TEXT", "2026-01-02T00:20:00Z", **FINAL)
+                insert_receipt(conn, 1, meta={"_input_proof": {
+                    "proof_event_id": source, "proof_session_created_at": "session-birth"}})
+                conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,happened_at,reply_state)
+                    VALUES ('reply',?,'request-1',?,'waiting')""", (ROOT, LANDING))
+                row = conn.execute("SELECT * FROM session_event_tail WHERE event_id=?", (source,)).fetchone()
+            archive = sqlite3.connect(path)
+            with archive:
+                archive.execute("INSERT INTO session_event_tail VALUES (?,?,?,?,?,?,?,?)",
+                                [*row[:4], row["event_json"].replace('"text": "USER"', '"text": "other"'), *row[5:]])
+            archive.close()
+        await h.store.submit(seed)
+
+        filing = ThreadLedgerFiling(h.ledger)
+        with pytest.raises(ValueError, match="^thread_status_event_proof_conflict$"):
+            await filing._ask_replies(NOW)
+        commit_elsewhere(tmp_path)
+
+        def write(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return count(conn)
+
+        def count(conn):
+            return conn.execute("SELECT count(*) FROM main.session_event_tail WHERE event_id=900").fetchone()[0]
+        assert await (h.store.submit(write) if side == "writer" else h.store.read_feature(count, slow=True)) == 1
+    run(tmp_path, body)
