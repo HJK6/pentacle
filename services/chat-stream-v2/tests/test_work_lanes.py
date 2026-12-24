@@ -757,15 +757,15 @@ def test_parking_done_lane_preserves_reopen_member_conflict_guard():
     run(body)
 
 
-def test_set_text_new_icon_and_clear_restores_fallback():
+def test_set_text_icon_reaches_the_projection():
     from work_lanes_projection import project_lane
     async def body(env):
         lane = (await env.adopt(title="Business acquisition"))["lane"]
-        for version, icon, expected in [(1, "headset", "headset"), (2, None, "briefcase")]:
+        for version, icon in [(1, "headset"), (2, "spark")]:
             result = await env.op("set_text", {"icon": icon}, lane=lane["lane_id"], version=version)
             assert result["lane"]["icon"] == icon
             shown = await env.store.get_work_lane(lane["lane_id"])
-            assert project_lane(shown["_projection_row"], None, "2026-01-01T00:00:00Z")["icon"] == expected
+            assert project_lane(shown["_projection_row"], None, "2026-01-01T00:00:00Z")["icon"] == icon
     run(body)
 
 

@@ -36,9 +36,10 @@ test('optional and retired checkpoint policy fields survive the existing normali
   assert.deepEqual(lane.visibility_counts, raw.visibility_counts);
 });
 
-test('lane icon keys match the frozen ordered keyword table', () => {
+test('lane icon keys are the keys of the shared table in its order', () => {
   const table = JSON.parse(readFileSync(new URL('../lane_icons.json', import.meta.url), 'utf8'));
-  assert.deepEqual([...LANE_ICON_KEYS].sort(), table.icons.map((icon: { key: string }) => icon.key).sort());
+  assert.deepEqual(LANE_ICON_KEYS, table.icons.map((icon: { key: string }) => icon.key));
+  assert.equal(LANE_ICON_KEYS.length, 104);
 });
 
 test('structured spec fields survive normalization and older frames default safely', () => {

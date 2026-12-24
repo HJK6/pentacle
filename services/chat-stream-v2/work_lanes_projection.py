@@ -319,7 +319,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
         **({"external": external_summary} if external_summary else {}),
         "lane_id": lane["lane_id"], "title": lane.get("title"), "summary": lane.get("summary") or "",
         **({"project_id": lane["project_id"]} if lane.get("project_id") else {}),
-        "icon": resolve_icon(lane.get("icon"), lane.get("title")),
+        "icon": resolve_icon(lane.get("icon")),
         "hue": resolve_hue(lane.get("hue")),
         "state": state, "state_reason": reason, "blocker": lane.get("blocker"),
         **({"parked": {"at": lane["parked_at"][:19] + "Z", "reason": lane["parked_reason"]}}
