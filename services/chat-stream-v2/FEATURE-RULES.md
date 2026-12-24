@@ -98,6 +98,18 @@ returns. Its removal is tracked in `spec_pentacle__send_predispatch_stall`: reve
 "Name the late-binding diagnostic exception and guard its receipt read", then the commit "Log
 send-owned phase timings on slow local transcript sends".
 
+Three temporary exceptions in the send path are pinned until the next service release that may
+change running code there. `spec_pentacle__send_path_feature_rules_2026_12` removes them:
+
+- `store:Store.settle_unsent_tell`, a writer caller. It replaces or frees the row of a tell that
+  reached nobody. The check of that row and its change must share one writer transaction. The item
+  ends with an approved permanent name for it or with an existing caller that takes it over.
+- `store:Store.replayed_send`, a writer caller that only reads. After a thread's Chat check failed, it
+  looks for the first receipt of the same message. The item moves it to a reader or states why the
+  answer needs writer order.
+- `server -> thread_chat`, a core import of a feature. `Server._on_send` calls `expected_chat` to check
+  the form and the sender of that field. The item reaches it through a hook assembled at wiring.
+
 ## Names
 
 Give each feature's Store calls one unique name prefix and add it to `FEATURE_GROUPS` in
