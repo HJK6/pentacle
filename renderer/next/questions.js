@@ -13,6 +13,7 @@ const { createQuestionRecordings } = require('./question_voice');
 const { mountAnswerBar } = require('./question_answer_bar');
 const cardModel = require('./question_card_model');
 const { icon } = require('./question_blocks');
+const { renderLaneIcon } = require('./lane_glyph');
 
 const RECEIPT_MS = 2600;
 const ANSWERED_STATES = new Set(['answered', 'consumed']);
@@ -1228,11 +1229,9 @@ function createQuestions(options = {}) {
       try {
         const rendered = options.renderLaneIcon(lane, doc);
         if (rendered?.nodeType) { parent.appendChild(rendered); return; }
-      } catch (_) { /* use the data-key fallback */ }
+      } catch (_) { /* draw the table's symbol */ }
     }
-    const icon = element('span', 'next-question-lane-icon', parent, '◈');
-    icon.setAttribute('aria-hidden', 'true');
-    if (lane?.icon) icon.dataset.icon = String(lane.icon);
+    parent.appendChild(renderLaneIcon(lane, doc));
   }
 
   function renderQuestionHeading(parent, item) {

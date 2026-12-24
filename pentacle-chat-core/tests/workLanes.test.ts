@@ -293,13 +293,24 @@ test('lane activity words and unknown future values survive normalization', () =
 
 // Projects fixture: synthetic malformed references and duplicate lanes; mutation
 // controls drop normalization or grouping. Runs with the shared core Node suite.
+test('a project whose symbol this build does not know is kept with the fallback symbol', () => {
+  const raw = structuredClone(fixture.inventory_frame);
+  const [a, b] = raw.lanes;
+  a.project_id = b.project_id = 'p';
+  for (const icon of ['newer-than-this-build', undefined, 7]) {
+    raw.projects = [{project_id: 'p', title: 'Product', icon, version: 1, lanes: [a.lane_id, b.lane_id]}];
+    const inventory = normalizeWorkLanesInventory(raw)!;
+    assert.deepEqual(inventory.projects, [{project_id: 'p', title: 'Product', icon: 'unknown', version: 1, lanes: [a.lane_id, b.lane_id]}]);
+    assert.equal(workLaneProjectGroups(inventory)[0].project?.project_id, 'p');
+  }
+});
+
 test('projects normalize and grouping preserves every lane even when references disagree', () => {
   const raw = structuredClone(fixture.inventory_frame);
   const [a, b, c] = raw.lanes;
   a.project_id = 'p'; c.project_id = 'p'; b.project_id = 'missing';
   raw.projects = [{project_id: 'p', title: 'Product', icon: 'pentacle', version: 1, lanes: [c.lane_id, a.lane_id]},
     {project_id: 'p', title: 'Duplicate', icon: 'key', version: 1, lanes: []},
-    {project_id: 'invalid', title: 'Bad', icon: 'unknown', lanes: []},
     {project_id: '', title: 'No id', icon: 'key', lanes: []},
     {project_id: 'no-title', title: '', icon: 'key', lanes: []}];
   const inventory = normalizeWorkLanesInventory(raw)!;

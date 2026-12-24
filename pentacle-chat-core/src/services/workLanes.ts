@@ -757,9 +757,11 @@ export function normalizeWorkLanesInventory(frame: unknown): WorkLanesInventory 
   for (const raw of Array.isArray(frame.projects) ? frame.projects : []) {
     if (!isRec(raw)) continue;
     const id = nonEmpty(raw.project_id), title = nonEmpty(raw.title);
-    if (!id || !title || seen.has(id) || typeof raw.icon !== 'string' || !LANE_ICON_KEYS.includes(raw.icon)) continue;
+    if (!id || !title || seen.has(id)) continue;
     seen.add(id);
-    projects.push({ project_id: id, title, icon: raw.icon, version: finite(raw.version),
+    // A symbol newer than this build keeps its project and draws the fallback.
+    const icon = typeof raw.icon === 'string' && LANE_ICON_KEYS.includes(raw.icon) ? raw.icon : laneIcons.fallback.key;
+    projects.push({ project_id: id, title, icon, version: finite(raw.version),
       lanes: Array.isArray(raw.lanes) ? raw.lanes.filter((id): id is string => typeof id === 'string') : [] });
   }
   return { ...updateSummary(frame), projects, lanes, counts, truncated: frame.truncated === true, generated_at: str(frame.generated_at), work_index: normalizeWorkIndex(frame.work_index) };
