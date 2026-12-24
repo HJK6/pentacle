@@ -29,7 +29,8 @@ rechecks the exact front-desk principal for live children under the lifecycle an
 The `desk_child_transfer` group counts the whole guarded writer turn. Ordinary child discovery
 uses the core `Store.children_of` call. `CloseWaiting.ask` reads the newest operator message
 and its answer under the same two locks, in order with the send that records its receipt before
-it takes the lifecycle lock. It parses only events recorded since that message. Actor-scoped asset lists and usage inspect keep the
+it takes the lifecycle lock. It parses only events after the id that send recorded before its
+paste. Actor-scoped asset lists and usage inspect keep the
 lineage and provenance reads on the writer under the actor lock. The nudger's
 `NudgeJob.event_tail` uses the writer until the archive pair is bound because
 its page projection can initialize the pair and needs retained receipts.

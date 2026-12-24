@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import datetime, timedelta, timezone
 import json
 import signal
@@ -45,12 +46,16 @@ class Chat:
         self.step += 1
         return (START + timedelta(seconds=self.step)).isoformat().replace("+00:00", "Z")
 
-    async def receipt(self, request, text="Which one?", *, state="landed", actor="operator:phone"):
-        landed = state == "landed"
+    async def receipt(self, request, text="Which one?", *, state="landed", actor="operator:phone", anchored=True):
+        landed, row = state == "landed", await self.store.fetch_session(HOST, "chat")
+        newest = await self.store.submit(lambda conn: conn.execute("SELECT max(event_id) FROM session_event_tail").fetchone()[0])
+        proof = {"to_stream_id": SID, "proof_generation": row["session_generation"], "proof_watermark": newest or 0,
+                 "proof_session_created_at": row["created_at"], "proof_watermark_state": "reachable", "wire_text": text}
         await self.store.append_send_receipt(
             to_stream_id=SID, request_id=request, receipt_id="receipt-" + request, state=state, wire_text=text,
             display_text=text, attachments=[], delivery=state, submission_confirmed=landed, optimistic_id=None,
-            created_at=datetime.now(timezone.utc).isoformat(), from_stream_id=None, actor_stream_id=actor, actor_trusted=True, meta_json="{}")
+            created_at=datetime.now(timezone.utc).isoformat(), from_stream_id=None, actor_stream_id=actor, actor_trusted=True,
+            meta_json=json.dumps({"_input_proof": proof} if anchored else {}))
 
     async def read(self, request, text="Which one?", *, shape="message", transcript="t1"):
         stamp, uid = self.stamp(), str(uuid.uuid4())
@@ -247,6 +252,24 @@ def test_an_old_event_that_retention_keeps_hot_hides_nothing(tmp_path, answered)
     exercise(body, path=str(tmp_path / "sessions.db"))
 
 
+@pytest.mark.parametrize("anchored", [True, False], ids=["anchor", "no anchor"])
+def test_a_clock_set_back_hides_no_archived_answer(tmp_path, anchored):
+    async def body(chat):
+        await chat.says()
+        await chat.receipt("q", anchored=anchored)
+        await chat.read("q")
+        await refused(chat)
+        await chat.says()
+        for _ in range(4):
+            await chat.says(final=False)
+        await retention.RetentionJob(chat.store, retention.RetentionConfig(tail_keep=2)).run_pass()
+        # Later events carry an earlier time than the message.
+        await chat.store.submit(lambda conn: (
+            conn.execute("UPDATE session_event_tail SET recorded_at=recorded_at-3600"), conn.commit()))
+        assert (await chat.close())["type"] == "close.ok"
+    exercise(body, path=str(tmp_path / "sessions.db"))
+
+
 def test_the_check_parses_only_events_after_the_message():
     async def body(chat):
         await chat.says()
@@ -417,6 +440,10 @@ def test_daemon_keeps_an_unanswered_chat_across_restart_and_races(tmp_path):
         assert (reply["type"], reply["error_code"], status()) == ("close.error", "operator_waiting", "open"), reply
         assert release()["type"] == "send.result"
         assert rm.wait_for(lambda: cell.inputs("chat"), timeout=20)
+        with contextlib.closing(sqlite3.connect(cell.daemon.db)) as db:
+            anchors = db.execute("SELECT json_extract(meta_json,'$._input_proof.proof_watermark_state') FROM v2_send_receipts "
+                                 "WHERE request_id='q1' ORDER BY rowid").fetchall()
+        assert anchors[-1] == ("reachable",), anchors
 
         cell.daemon.stop(signal.SIGKILL)
         cell.daemon.start()

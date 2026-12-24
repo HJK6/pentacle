@@ -5,9 +5,8 @@ send also takes. It reads only stored facts, so a restart changes nothing.
 """
 import re
 
-from receipt_proof import epoch
 from store import (_effective_send_receipt_row, _history_lifecycle_conn, _physical_send_rows,
-                   _send_attempt_lifecycle)
+                   _send_attempt_lifecycle, _send_metadata)
 from thread_turn_boundary import FINAL
 import thread_tags as tags
 
@@ -18,22 +17,16 @@ TRANSCRIPT = "json_extract(event_json,'$.raw.source_session_identity')"
 _COMMAND = re.compile(r"/[a-z][\w:-]*(\s|$)")
 
 
-def _since(conn, stream, birth, sent):
-    """Each event table to search, with an event of this birth recorded before the message was sent.
-
-    Event ids only grow, so one from the hot tail bounds the archive too. The archive is always
-    searched: retention can keep a colliding old event hot and still move newer ones."""
-    def before(table):
-        row = conn.execute(f"SELECT event_id FROM {table} WHERE stream_id=? AND session_created_at=? AND recorded_at<? "
-                           "ORDER BY event_id DESC LIMIT 1", (stream, birth, sent)).fetchone()
-        return row[0] if row else 0
-    hot, archived = before("main.session_event_tail"), tags.archived_event_table(conn)
-    return [("main.session_event_tail", hot)] + ([(archived, hot or before(archived))] if archived else [])
+def _pasted_after(attempt):
+    """The chat's newest event id when this send was pasted, or 0 when the send recorded none."""
+    proofs = [(_send_metadata(row) or {}).get("_input_proof") or {} for row in attempt]
+    return min((proof["proof_watermark"] for proof in proofs if proof.get("proof_watermark_state") == "reachable"), default=0)
 
 
-def _first(conn, tables, columns, where, stream, birth, *parameters):
-    """First matching event of a seat's birth, in the hot tail or the archive."""
-    for table, after in tables:
+def _first(conn, columns, where, stream, birth, after, *parameters):
+    """First matching event of a seat's birth after an event id, in the hot tail or the archive."""
+    archived = tags.archived_event_table(conn)
+    for table in ["main.session_event_tail"] + ([archived] if archived else []):
         row = conn.execute(f"SELECT {columns} FROM {table} WHERE stream_id=? AND session_created_at=? AND event_id>? "
                            f"AND {MAINLINE} AND {where} ORDER BY event_id LIMIT 1",
                            (stream, birth, after, *parameters)).fetchone()
@@ -65,14 +58,14 @@ def unanswered(conn, stream, generation):
         attempt = _physical_send_rows(conn, stream, (request, receipt["receipt_id"]))
         if not attempt or _send_attempt_lifecycle(conn, attempt) != scope:
             continue
-        tables = _since(conn, stream, scope[0], epoch(attempt[0]["created_at"]) or 0)
-        read = _first(conn, tables, f"event_id,{TRANSCRIPT} AS transcript",
+        read = _first(conn, f"event_id,{TRANSCRIPT} AS transcript",
                       "json_extract(event_json,'$.kind')='USER' AND json_extract(event_json,'$.request_id')=? "
-                      "AND json_extract(event_json,'$.receipt_id')=?", stream, scope[0], request, receipt["receipt_id"])
+                      "AND json_extract(event_json,'$.receipt_id')=?",
+                      stream, scope[0], _pasted_after(attempt), request, receipt["receipt_id"])
         text = " ".join(str(receipt["display_text"] or "").split())
         if read is None and _COMMAND.match(text):
             continue
-        if read and _first(conn, tables, "event_id", f"event_id>? AND {FINAL} AND {TRANSCRIPT} IS ?",
+        if read and _first(conn, "event_id", f"{FINAL} AND {TRANSCRIPT} IS ?",
                            stream, scope[0], read["event_id"], read["transcript"]):
             return None
         shown = f' ("{text[:TEXT_LIMIT].rstrip()}{"…" if len(text) > TEXT_LIMIT else ""}")' if text else ""
