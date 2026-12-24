@@ -1829,7 +1829,7 @@ def direct_dispatch_user_proof(conn, route):
     from store import (_effective_send_receipt_row, _history_lifecycle_conn,
                        _physical_send_rows, _proved_send_user_conn, _retained_send_events,
                        _send_attempt_lifecycle)
-    from tell_proof import is_primary_claude_input, send_proofs
+    from tell_proof import is_primary_input, send_proofs
 
     if (route["routing_state"] != "resolved" or route["delivery_state"] not in {"committed_pending", "uncertain"}
             or not str(route["actor_stream_id"] or "").startswith("operator:")):
@@ -1897,7 +1897,7 @@ def direct_dispatch_user_proof(conn, route):
         return None
     if direct is None:
         members = [_retained_send_events(conn, member) for member in occurrence.member_ids]
-        if not all(row and is_primary_claude_input(json.loads(row["event_json"])) for row in members):
+        if not all(row and is_primary_input(json.loads(row["event_json"])) for row in members):
             return None
     return occurrence, latest, False
 
