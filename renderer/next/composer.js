@@ -266,10 +266,9 @@ function mountComposer({
     await pictures.pick(files);
   }
 
-  async function uploadAttachments(items) {
-    const own = draft;
+  async function uploadAttachments(items, own = draft) {
     if (!items.some(item => !item.saved)) return items.map(item => item.saved);
-    upload.hidden = false;
+    upload.hidden = own !== draft;
     upload.textContent = 'Uploading';
     try { return await uploadImages(items, own); }
     finally { if (own === draft) { upload.hidden = true; upload.textContent = ''; } }
@@ -363,7 +362,7 @@ function mountComposer({
     try {
       if (registered) await registered.verify();
       if (reply && !await reply.check()) { reply.connected(); return; }
-      const descriptors = await uploadAttachments(attachments);
+      const descriptors = await uploadAttachments(attachments, own);
       checkAccount(own);
       if (generation && !chatStore.getState().sessions?.some(row =>
         row.stream_id === stream && row.session_generation === generation && !row.closed && !row.closed_at && row.status !== 'closed'))

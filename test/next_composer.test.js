@@ -666,3 +666,21 @@ test('pictures of two accounts are read side by side, also when the box closed b
   drafts.name('first');
   assert.deepEqual([u.input.value, pictures.names()], ['early', ['one.png']]);
 });
+
+test('a reply whose account changes while it is checked uploads nothing and goes back to its own account', async t => {
+  let checked;
+  const reply = { connected: () => true, check: () => new Promise(resolve => { checked = () => resolve(true); }) };
+  const drafts = createAccountDrafts(), u = fixture(t, { drafts, replyTarget: () => reply }), pictures = heldReads(u);
+  drafts.name('first');
+  u.input.value = 'words of one'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  pictures.pick('one.png'); await pictures.finish();
+  u.send.click(); await waitFor(() => checked, 'the check of the reply');
+  drafts.name('second'); checked();
+  for (let i = 0; i < 20; i++) await flush();
+  assert.deepEqual(u.calls, []);
+  assert.deepEqual([u.input.value, pictures.names()], ['', []]);
+  assert.equal(u.document.querySelector('[data-next-upload]').hidden, true, 'the box of the other account shows no upload');
+  drafts.name('first');
+  assert.deepEqual([u.input.value, pictures.names()], ['words of one', ['one.png']]);
+  assert.equal(u.document.querySelector('[role="alert"]').textContent, 'The account changed. Check your message and send again.');
+});
