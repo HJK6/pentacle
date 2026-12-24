@@ -18,6 +18,7 @@ import thread_registry as registry
 import thread_tags as tags
 import thread_status_enforcement as enforcement
 import thread_points as points
+import thread_review as review
 
 READ = "thread.status"
 UPDATE = "thread.update"
@@ -178,7 +179,7 @@ def authorize_write(conn, ledger, identity, role, actor, generation):
     if role != "seat":
         raise ValueError(UNAUTHORIZED)
     _require_current_lead(conn, identity, actor, generation)
-    if organization.require_home_filing_scope(conn, ledger, identity, actor, generation, role=role) != [identity]:
+    if organization.require_home_filing_scope(conn, ledger, identity, actor, generation, role=role)[0] != identity:
         raise ValueError(UNAUTHORIZED)
 
 
@@ -740,8 +741,10 @@ def read(conn, ledger, args, role, actor, generation, auth):
     if role in {"desk", "seat"} and before is None and enforcement.enabled(conn):
         result["pending"] = enforcement.pending(conn, ledger, identity, actor, records)
     if role in {"desk", "seat"} and before is None and enforcement.cutoff(conn) is not None:
-        result["open_points"] = points.open_points(conn, ledger, identity, actor, records)
+        seen = points.visible(conn, ledger, identity, actor, records)
+        result["open_points"] = points.open_points(seen)
         result["filing_position"] = points.filing_position(conn, identity, records)
+        result.update(review.status(conn, ledger, identity, role, seen))
 
     def frame_size():
         envelope = {"type": "thread_ledger.thread.status.ok", **result}
@@ -787,7 +790,9 @@ def confirm(conn, ledger, identity, role, actor, generation, auth, result):
     if result.get("pending"):
         fresh = enforcement.pending(conn, ledger, identity, actor, _history(conn, identity)[0])
         result["pending"] = [item for item in result["pending"] if item in fresh]
-    if result.get("open_points"):
-        fresh = points.open_points(conn, ledger, identity, actor, _history(conn, identity)[0])
-        result["open_points"] = [item for item in result["open_points"] if item in fresh]
+    if result.get("open_points") or result.get("unplaced"):
+        seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0])
+        for field, fresh in (("open_points", points.open_points(seen)),
+                             ("unplaced", review.status(conn, ledger, identity, role, seen)["unplaced"])):
+            result[field] = [item for item in result[field] if item in fresh]
     authorize_read(conn, ledger, identity, role, actor, generation, auth)

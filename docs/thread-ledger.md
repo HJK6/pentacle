@@ -1525,7 +1525,8 @@ The exact current lead of an open ordinary thread can save changed authored
 facts without sending a chat message or changing Recent, attention or the
 thread's lifecycle revision. Use the current status read before saving and at
 handoff. A save requires the same lead generation, ordinary public provenance
-and standing-source checks as home-lane filing, and a singleton thread.
+and standing-source checks as home-lane filing. The survivor of a merge keeps
+saving under its current lead.
 The desk and operator may read status but cannot write lead-authored facts.
 
 ```sh
@@ -1672,15 +1673,93 @@ while one of them is visible. A drop whose message is gone shows a null
 `source`. Points of a merged thread keep their original thread and
 number, and the survivor's lead can read them.
 
+### The desk's review and the close check
+
+The bound desk keeps one record per thread. Read the status as desk first. It
+adds `revision`, `filing_position`, `placed`, `unplaced` and the current
+`review`. After setting the priorities with the usual tools, record the review:
+
+```sh
+agent-orch thread-ledger thread status THREAD_ID --json
+agent-orch thread-ledger thread place THREAD_ID --expected-revision REVISION \
+  --filing-position POSITION --place spec:spec_demo__list=now,host:lead \
+  --place goal:epic_demo=later --next-check UTC_TIME --json
+```
+
+A place is `now` with its lead's stream, `next`, `later` or `parked`. The
+daemon refuses the call with `thread_revision_conflict` if the revision or the
+filing position has moved since the read. Each call replaces the record,
+except the keep-open flag. Set that on the operator's word with `--keep-open`
+or `--keep-open-until UTC_TIME`, and clear it with `--clear-keep-open`.
+
+A thread is placed when no filing statement is newer than the desk's last call
+and that call gives a place to every spec and goal the current statements
+name. Only points with a visible message take part. A thread without
+statements is placed. Rules, contacts, lanes and drops
+need no place, only a call after them. Messages and lifecycle events do not
+undo it. A new desk keeps the record. `review` shows the desk's own places as
+it saved them, also when a point behind one can no longer be seen.
+
+The setting `thread.close.check` is `off` by default. Set it to `on`, or to
+one or more thread IDs separated by commas for a trial. For a checked thread
+the daemon refuses every finish and retire with `thread_close_unsettled` while
+a point has no statement, a counted message is pending, the thread is not
+placed or it is kept open. The message names what is missing. The check runs
+in the finishing transaction, after the existing refusals. A merge is refused
+the same way for each side that is checked, because the merged thread's
+statements are frozen from then on. If a source cannot be read, both are
+refused with `thread_ledger_source_unavailable`. The same holds while a
+current counted message has lost its delivery record. A retired or untagged
+message is not current. An operator tell counts only while its delivery row
+exists, and retention deletes delivered rows beyond the newest 1000. With
+coverage off nothing is refused.
+Turn the check off before turning coverage off.
+
+```sh
+agent-orch thread-ledger thread due --json
+```
+
+This desk read returns `threads`, `missed` and `unknown`. A thread is due when
+its next check has passed, or when it changed since the desk's last call and
+the operator left it for 3 hours while writing elsewhere. A thread without a
+review counts from its opening. The change is a new revision or filing
+position, so the desk's own call is none. Only proven operator messages count.
+Without proof that all admitted messages are filed, or when a source cannot be
+read, a thread is `unknown`. A kept-open thread is never due. `missed` lists
+each message still pending after its one reminder reached the lead and that
+same lead finished a turn that began after the reminder. The desk digest
+names this command in `due_threads` and copies nothing from it.
+
+With `thread.close.notice` on, a finish by the desk with a reason also
+records one `milestone` update on the home lane. It reads `Thread closed:` and
+the reason, cut at 280 characters, and carries the `thread_id`. Its source ID
+is `thread-finish:<thread ID>:<request ID>`, and a second update with that ID
+returns the first. The daemon then sends one notification with the thread
+title and the same line to the phones in the `PushTokens` table. A row counts
+while it is active, unexpired and registered with a current operator credential
+of the phone app. Each phone is checked again right before its request and
+skipped in doubt. Rows from an earlier daemon have no credential, so a phone
+must connect once after the upgrade. A thread
+without a home lane gets only the notification. A retry, a new request on a
+finished thread, an operator's own
+finish, a park and a reopen send nothing. A failed update or notification
+leaves the finish as it is and is not retried. The setting is `off` by
+default.
+
+The operator can change both settings directly. The bound desk can change them
+with `--ruling-message-id` and `--reason`, as for coverage. Each message is
+used once, so two settings need two messages. To switch either
+one `off` the desk needs only `--reason`, which is recorded.
+
 ### Message coverage and reminders
 
 The operator setting `thread.status.enforcement.enabled` defaults to `off`.
 Coverage begins at the input admission boundary of the first enable, so
 filing an older message later creates no obligation. Disabling and enabling
 again keeps that boundary, also when an earlier daemon ran in between. A
-message admitted while it was off counts once it
-is on again. Coverage applies to
-open ordinary singleton threads with verified public sources. It includes
+message admitted while it was off counts once it is on again. The survivor of
+a merge counts only its own messages. Coverage applies to
+open ordinary threads with verified public sources. It includes
 operator inputs, verified approved Designs and linked completed reports.
 
 Each source has one effective classification for its thread. A sourced

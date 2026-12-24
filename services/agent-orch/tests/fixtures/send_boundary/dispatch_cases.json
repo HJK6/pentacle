@@ -3535,6 +3535,37 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread due",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "due",
+      "--json"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread place",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "place",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--expected-revision",
+      "fixture",
+      "--filing-position",
+      "1.1",
+      "--place",
+      "spec:spec_fixture__points=now,node:lead",
+      "--json"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread status",
     "argv": [
       "thread-ledger",

@@ -34,6 +34,9 @@ LEAD_PUBLISH_MODE = "thread.lead.publish.mode"
 # Whether a marked Home message goes to its thread's lead. A write of observe or on names a ruling.
 HOME_ROUTE = "thread.home.route.mode"
 STATUS_ENFORCEMENT = "thread.status.enforcement.enabled"
+# off, on, or the thread IDs of a trial.
+CLOSE_CHECK = "thread.close.check"
+CLOSE_NOTICE = "thread.close.notice"
 # Turning this off drains frozen passes and restores compatibility for new input.
 ENFORCE = "thread.first_reply_enforcement"
 FILING = "thread.filing.enabled"
@@ -70,6 +73,8 @@ DEFAULTS = {
     PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off", HOME_ROUTE: "off",
     STATUS_ENFORCEMENT: "off",
+    CLOSE_CHECK: "off",
+    CLOSE_NOTICE: "off",
     REQUIRED: "off", KINDS: "goal,lane", ENFORCE: "off", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
@@ -226,6 +231,11 @@ def setting_value(name, value):
         if value in {"off", "enforce"}:
             return value
         raise ValueError("thread_setting_invalid")
+    if name == CLOSE_CHECK and value not in {"on", "off"}:
+        threads = value.split(",")
+        if len(set(threads)) == len(threads) and all(THREAD_ID.fullmatch(thread) for thread in threads):
+            return value
+        raise ValueError("thread_setting_invalid")
     if name == PLANNER:
         parts = value.split("/")
         if len(parts) in (3, 4) and all(part.strip() for part in parts):
@@ -303,6 +313,9 @@ def set_setting(conn, name, value, *, host=None):
             name in {ENFORCE, PROTECTED_HOME, APPEND_V2, FILING} and value != "on"
             or name == KINDS and not {"thread", "idea"} <= set(value.split(","))):
         raise ValueError("home_discussion_disable_first")
+    if name == STATUS_ENFORCEMENT and value == "off" and setting(conn, CLOSE_CHECK) != "off":
+        # The close check reads the counted messages.
+        raise ValueError("thread_close_check_disable_first")
     if name == LANE_OWNERSHIP and value == "on":
         from store_work_lanes import require_accountable_lane_census
         require_accountable_lane_census(conn)

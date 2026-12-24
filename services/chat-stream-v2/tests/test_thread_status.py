@@ -602,7 +602,7 @@ def test_protected_home_is_outside_status_scope(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_merged_survivor_cannot_write_even_with_current_lead(tmp_path):
+async def test_merged_survivor_keeps_writing_under_its_current_lead(tmp_path):
     async with daemon(tmp_path) as h:
         desk = await public_thread(h)
         source = await input_source(h, "goal")
@@ -613,9 +613,8 @@ async def test_merged_survivor_cannot_write_even_with_current_lead(tmp_path):
         await command(h, "merge", other, caller=desk, survivor_id=h.thread, request_id="join",
                       expected_revision=first["revision"], expected_survivor_revision=survivor["revision"],
                       reason="Synthetic merge")
-        with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
-            await update(h, "merged", [{"kind": "progress", "outcome": "No"}])
-        assert (await read(h))["current"]["progress"] is None
+        await update(h, "merged", [{"kind": "progress", "outcome": "Still here"}])
+        assert (await read(h))["current"]["progress"]["outcome"] == "Still here"
 
 
 @pytest.mark.asyncio

@@ -39,23 +39,35 @@ def initialize(conn):
         reminder_claim TEXT,
         PRIMARY KEY(thread_id,subject_kind,subject_stream,subject_id)
     )""")
+    if not any(row["name"] == "missed_at" for row in conn.execute(f"PRAGMA table_info({TABLE})")):
+        conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN missed_at TEXT")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_status_setting_audit (
         audit_id INTEGER PRIMARY KEY, actor TEXT NOT NULL, actor_generation TEXT,
         old_value TEXT NOT NULL, new_value TEXT NOT NULL, ruling_message_id TEXT UNIQUE,
         reason TEXT NOT NULL, created_at TEXT NOT NULL)""")
+    if not any(row["name"] == "setting" for row in conn.execute("PRAGMA table_info(v2_thread_status_setting_audit)")):
+        conn.execute(f"""ALTER TABLE v2_thread_status_setting_audit
+            ADD COLUMN setting TEXT NOT NULL DEFAULT '{tags.STATUS_ENFORCEMENT}'""")
     _pin(conn)
 
 
-def record_setting(conn, actor, generation, value, reference=None, reason="Direct operator setting"):
+def record_setting(conn, name, actor, generation, value, reference=None, reason="Direct operator setting"):
     conn.execute("""INSERT INTO v2_thread_status_setting_audit
-        (actor,actor_generation,old_value,new_value,ruling_message_id,reason,created_at)
-        VALUES (?,?,?,?,?,?,?)""", (actor, generation, tags.setting(conn, tags.STATUS_ENFORCEMENT),
-                                    value, reference, reason, tags.timestamp()))
+        (setting,actor,actor_generation,old_value,new_value,ruling_message_id,reason,created_at)
+        VALUES (?,?,?,?,?,?,?,?)""", (name, actor, generation, tags.setting(conn, name),
+                                      value, reference, reason, tags.timestamp()))
 
 
 def authorize_desk_setting(conn, ledger, args, actor, generation):
     """Record a new ruling, or recognize its exact current retry without mutation."""
     reference, reason = args.get("ruling_message_id"), args.get("reason")
+    if (reference is None and args["name"] in (tags.CLOSE_CHECK, tags.CLOSE_NOTICE) and args.get("value") == "off"
+            and isinstance(reason, str) and reason.strip()):
+        # The way back from these two waits for nobody.
+        if tags.setting(conn, args["name"]) == "off":
+            return False
+        record_setting(conn, args["name"], actor, generation, "off", reason=reason.strip())
+        return True
     if not isinstance(reference, str) or not reference.strip() or not isinstance(reason, str) or not reason.strip():
         raise ValueError("thread_ledger_unauthorized")
     try:
@@ -64,17 +76,19 @@ def authorize_desk_setting(conn, ledger, args, actor, generation):
         approved = False
     if not approved:
         raise ValueError("thread_ledger_unauthorized")
-    value = tags.setting_value(tags.STATUS_ENFORCEMENT, args.get("value"))
+    name = args["name"]
+    value = tags.setting_value(name, args.get("value"))
     reason = reason.strip()
     prior = conn.execute("""SELECT * FROM v2_thread_status_setting_audit WHERE ruling_message_id=?""",
                          (reference,)).fetchone()
     if prior:
-        latest = conn.execute("SELECT max(audit_id) FROM v2_thread_status_setting_audit").fetchone()[0]
+        latest = conn.execute("SELECT max(audit_id) FROM v2_thread_status_setting_audit WHERE setting=?",
+                              (name,)).fetchone()[0]
         if (prior["audit_id"] != latest or (prior["actor"], prior["actor_generation"], prior["new_value"], prior["reason"])
-                != (actor, generation, value, reason) or tags.setting(conn, tags.STATUS_ENFORCEMENT) != value):
+                != (actor, generation, value, reason) or tags.setting(conn, name) != value):
             raise ValueError("thread_status_setting_conflict")
         return False
-    record_setting(conn, actor, generation, value, reference, reason)
+    record_setting(conn, name, actor, generation, value, reference, reason)
     return True
 
 
@@ -115,19 +129,24 @@ def require_desk(conn, ledger, inputs, actor, generation):
             raise ValueError("assistant_classify_provenance_unverified")
 
 
-def ordinary_scope(conn, ledger, identity):
+def scoped(conn, ledger, identity, states):
     if (not enabled(conn) or tags.setting(conn, tags.APPEND_V2) != "on"
             or tags.setting(conn, tags.EVOLUTION) != "off"):
         return False
+    registry.require_enabled(conn)
+    thread_home.require_ordinary(conn, identity)
+    if thread_direct.audience(conn, identity) is not None:
+        return False
+    current = registry._show(conn, ledger.composite_stream, identity)
+    # A survivor counts its own inputs. The threads merged into it were settled first.
+    return (current["state"] in states and current["canonical_thread_id"] == identity
+            and current["merged_into"] is None
+            and organization._home_filing_sources(conn, ledger, identity)[0] == identity)
+
+
+def ordinary_scope(conn, ledger, identity, *, states=("open",)):
     try:
-        registry.require_enabled(conn)
-        thread_home.require_ordinary(conn, identity)
-        if thread_direct.audience(conn, identity) is not None:
-            return False
-        current = registry._show(conn, ledger.composite_stream, identity)
-        return (current["state"] == "open" and current["canonical_thread_id"] == identity
-                and current["merged_into"] is None
-                and organization._home_filing_sources(conn, ledger, identity) == [identity])
+        return scoped(conn, ledger, identity, states)
     except SOURCE_ERRORS:
         return False
 
@@ -178,17 +197,48 @@ def counted(conn, subjects):
         raise ValueError(UNAVAILABLE) from exc
 
 
-def _eligible(conn, ledger, thread_id, actor, row, start):
+def require_records(conn, thread_id, actor, rows):
+    """Refuse to judge a thread while a current operator message that may count has lost its delivery record.
+
+    A retired message is not current. Tells are left out, because retention deletes delivered ones."""
+    from thread_ledger import _entry_out
+    from thread_milestones import _visible
+    from thread_status import _operator_route
+
+    start = cutoff(conn)
+    if start is None:
+        return
+    # The thread's own chat names its messages through the same record, so look at what was filed.
+    own = map(_entry_out, conn.execute("""SELECT * FROM v2_thread_entries
+        WHERE subject_kind='operator_message' AND subject_stream=?""", ("thread:" + thread_id,)))
+    since = tags.instant(start["saved_at"]).replace(microsecond=0)
+    for row in (*rows, *own):
+        if row["author"] != "operator" or tags.instant(row["happened_at"]) < since:
+            continue
+        if row["subject_kind"] == "operator_message":
+            recorded = _operator_route(conn, row)
+        elif "receipt_rowid" in row["pointer"]:
+            recorded = any(receipt["receipt_rowid"] == row["pointer"]["receipt_rowid"]
+                           for receipt in tags.receipt_rows(conn, row["subject_id"], row["subject_stream"]))
+        else:
+            continue
+        if not recorded and _visible(conn, row, actor):
+            raise ValueError(UNAVAILABLE)
+
+
+def _eligible(conn, ledger, thread_id, actor, row, start, *, strict=False):
     from thread_status import _resolve_row
 
     if row["subject_kind"] in INPUT_KINDS:
         try:
-            return _resolve_row(conn, ledger, actor, row) if _after_start(conn, row, start) else None
-        except SOURCE_ERRORS:
+            return _resolve_row(conn, ledger, actor, row, strict=strict) if _after_start(conn, row, start) else None
+        except SOURCE_ERRORS as exc:
+            if strict:
+                raise ValueError(UNAVAILABLE) from exc
             return None
     if tags.instant(row["happened_at"]) <= tags.instant(start["saved_at"]):
         return None
-    source = _resolve_row(conn, ledger, actor, row)
+    source = _resolve_row(conn, ledger, actor, row, strict=strict)
     if source is None:
         return None
     if row["subject_kind"] == "answer":
@@ -198,7 +248,9 @@ def _eligible(conn, ledger, thread_id, actor, row, start):
             result = _review(conn, ledger, row, question, thread_id)
             if result and result["kind"] == "design_result" and result["outcome"] == "approved":
                 return source
-        except SOURCE_ERRORS:
+        except SOURCE_ERRORS as exc:
+            if strict:
+                raise ValueError(UNAVAILABLE) from exc
             return None
     elif row["subject_kind"] == "report":
         from thread_source_events import report_source, report_entry
@@ -218,7 +270,7 @@ def eligible_source(conn, ledger, thread_id, actor, subject):
     start = activation(conn)
     if start is None:
         return None
-    rows = _rows(conn, thread_id, actor, subjects=[subject])
+    rows = _rows(conn, thread_id, actor, subjects=[subject], own=True)
     if not rows:
         return None
     return _eligible(conn, ledger, thread_id, actor, rows[0], start)
@@ -287,10 +339,12 @@ def record_lead(conn, ledger, identity, actor, generation, marks, accepted, hist
         _mark(conn, identity, subject, label, "lead", actor, generation)
 
 
-def pending(conn, ledger, identity, actor, history, *, subjects=None, unclaimed=False, available=None):
+def pending(conn, ledger, identity, actor, history, *, subjects=None, unclaimed=False, available=None,
+            states=("open",), limit=10, strict=False):
     from thread_status import SOURCE_FIELDS, _rows
 
-    if not ordinary_scope(conn, ledger, identity):
+    if not (scoped(conn, ledger, identity, states) if strict
+            else ordinary_scope(conn, ledger, identity, states=states)):
         return []
     start = activation(conn)
     if start is None:
@@ -299,7 +353,8 @@ def pending(conn, ledger, identity, actor, history, *, subjects=None, unclaimed=
     marks = {tuple(row[field] for field in SOURCE_FIELDS): row
              for row in conn.execute(f"SELECT * FROM {TABLE} WHERE thread_id=?", (identity,))}
     result = []
-    for row in _rows(conn, identity, actor, kinds=COVERAGE_KINDS, subjects=list(subjects) if subjects is not None else None):
+    for row in _rows(conn, identity, actor, kinds=COVERAGE_KINDS, own=True,
+                     subjects=list(subjects) if subjects is not None else None):
         subject = tuple(row[field] for field in SOURCE_FIELDS)
         if subjects is not None and subject not in subjects:
             continue
@@ -309,11 +364,11 @@ def pending(conn, ledger, identity, actor, history, *, subjects=None, unclaimed=
         label = mark["classification"] if mark is not None else None
         if label == "query" or label in facts.get(subject, ()):
             continue
-        source = _eligible(conn, ledger, identity, actor, row, start)
+        source = _eligible(conn, ledger, identity, actor, row, start, strict=strict)
         if source is not None and (available is None or available(row)):
             result.append({"source": source, "classification": label,
                            "missing_action": f"save_{label}" if label else "classify"})
-            if len(result) == 10:
+            if len(result) == limit:
                 break
     return result
 

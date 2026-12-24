@@ -170,16 +170,16 @@ def visible(conn, ledger, identity, actor, records, *, strict=False):
         point = {**_number(number), "thread_id": identity, "kind": item["kind"],
                  "text": item["text"], "source": sources[number][0], "sources": sources[number],
                  "opening_words": seen[_subject(sources[number][0])][1], "home": home,
-                 "filed_by": row and row["writer"], "filed_at": row and row["saved_at"]}
+                 "filed_by": row and row["writer"], "filed_at": row and row["saved_at"],
+                 "statement": row and row["position"]}
         if new := successors(number):
             point["replaced_by"] = new
         result.append(point)
     return result
 
 
-def open_points(conn, ledger, identity, actor, records):
-    return [{key: point[key] for key in ("id", "point", "kind", "text", "source")}
-            for point in visible(conn, ledger, identity, actor, records)
+def open_points(seen):
+    return [{key: point[key] for key in ("id", "point", "kind", "text", "source")} for point in seen
             if point["home"] is None and "replaced_by" not in point]
 
 
@@ -342,4 +342,5 @@ def confirm(conn, ledger, args, role, actor, generation, auth, result):
         again = read(conn, ledger, args, role, actor, generation, auth)
         page, more = again["points"], again["next"]
     result["next"] = more
-    result["points"] = [{key: value for key, value in point.items() if key != "sources"} for point in page]
+    result["points"] = [{key: value for key, value in point.items() if key not in ("sources", "statement")}
+                        for point in page]
