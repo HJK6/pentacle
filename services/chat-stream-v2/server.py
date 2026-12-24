@@ -84,7 +84,6 @@ from seat_token_telemetry import (
     TOKEN_REASON_VERIFIED,
     TOKEN_REASON_WRONG_SEAT,
 )
-from assistant_activity import input_results
 from sessions import VerbError, _finish_despite_cancel, public_report, public_session_usage, with_bootstrap_state
 from design_links import validate_dashboard_link
 from store import FeatureReadTimeout, SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
@@ -3930,7 +3929,11 @@ class Server:
         """A mobile summary client gets the failed and unconfirmed inputs, not the whole activity."""
         projected = {key: value for key, value in state.items() if key != "assistant_activity"}
         if "assistant_activity" in state and self._client_assistant_input_results_v1.get(websocket, False):
-            projected["assistant_input_results"] = input_results(state["assistant_activity"])
+            # A recorded failure or uncertainty keeps its state after a late answer, so
+            # the answer time decides whether the input still needs attention.
+            projected["assistant_input_results"] = {
+                message_id: item["response_state"] for message_id, item in state["assistant_activity"]["inputs"].items()
+                if item["response_state"] in {"failed", "uncertain"} and not item["final_visible_at"]}
         return projected
 
     @staticmethod
