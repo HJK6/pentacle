@@ -138,6 +138,7 @@ class LocalMachine:
     cursor_agent_bin: str = "agent"
     cursor_repl: str = str(Path(__file__).with_name("cursor_repl.py"))
     cursor_version: str = "2026.10.22-27dcf5f"
+    claude_file_mentions: bool = False
 
 
 def local_machine(
@@ -233,6 +234,7 @@ def machine_from_config(cfg: Any, *, provider: str = "claude") -> LocalMachine:
                 allow_ambient=False,
             )
         ),
+        claude_file_mentions=getattr(cfg, "claude_file_mentions", False),
     )
 
 
@@ -356,7 +358,7 @@ def local_machine_from_config(
     CLI overrides remain higher priority, but the configured local profile is
     the source of truth when the daemon itself runs with a minimal PATH.
     """
-    return local_machine(
+    return replace(local_machine(
         cfg.name,
         cwd=cwd or cfg.cwd or None,
         claude_bin=claude_bin or cfg.claude_bin or None,
@@ -369,7 +371,7 @@ def local_machine_from_config(
         agent_orch_bin_dir=(
             agent_orch_bin_dir or cfg.agent_orch_bin_dir or None
         ),
-    )
+    ), claude_file_mentions=getattr(cfg, "claude_file_mentions", False))
 
 
 # -- env construction (lifted verbatim from v1 session.py) --------------------
@@ -716,6 +718,9 @@ def build_launch(
                    if provider == "claude" and getattr(account_binding, "observer_executable", "") else "")
         # Shared memory is the only store: a Claude seat keeps no notes of its own.
         wrapper += " CLAUDE_CODE_DISABLE_AUTO_MEMORY=1" if provider == "claude" else ""
+        # Text from outside must not attach a local file with a pasted "@path".
+        if provider == "claude" and not machine.claude_file_mentions:
+            wrapper += " CLAUDE_CODE_DISABLE_FILE_MENTIONS=1"
         clean = f"env -i {passthrough} {home_key}={shlex.quote(account_binding.home)}{wrapper} /bin/sh -c {shlex.quote(plan.command)}"
         if getattr(account_binding, "platform", None) == "wsl":
             clean = _wsl_interop_export() + clean
