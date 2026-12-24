@@ -64,3 +64,51 @@ test('redacted supplemental browse and exact show cannot label an old origin', a
   await projection.request();
   assert.deepEqual([...projection.labels().keys()],[b]);
 });
+
+test('a session list reads labels again only when a chat came, went, restarted or was renamed', async () => {
+  let reads = 0, scopes = 0, seats = 'x 1 Name';
+  const projection = createAssistantThreadLabels({
+    cc:{ threadScopeGet:async()=>{ scopes++; return scope; }, threadShow:async (_,id)=>show(id) }, readBrowse:async()=>{ reads++; return rows; },
+    primary:()=> 'assistant:assistant', items:()=>[input,answer], getInventory:()=>({}), onChange(){}, seats:()=>seats,
+  });
+  await projection.sessionsChanged();
+  assert.deepEqual([reads,scopes],[0,0]);
+  await projection.request();
+  scopes = 0;
+  for (let list = 0; list < 20; list++) await projection.sessionsChanged();
+  assert.deepEqual([reads,scopes],[1,20],'an unchanged list costs one small scope check');
+  scopes = 0;
+  await Promise.all(Array.from({length:20},()=>projection.sessionsChanged()));
+  assert.equal(scopes,1,'a slow check is not repeated while it runs');
+  assert.equal(projection.labels().size,3);
+  for (const next of ['x 2 Name','x 2 New name']) {
+    seats = next;
+    void projection.sessionsChanged();
+    assert.equal(projection.labels().size,0,'an old reply destination or title goes at once');
+    await projection.request();
+    assert.equal(projection.labels().size,3);
+  }
+  const settled = reads;
+  await projection.sessionsChanged();
+  assert.equal(reads,settled);
+});
+
+test('labels and quote go when the page loses its access although no chat changed', async () => {
+  for (const lost of [async()=>null, async()=>({...scope,namespace:'b'.repeat(64)}), async()=>{ throw new Error('gone'); }]) {
+    let readScope = async()=>scope, quotes = 0, reads = 0;
+    const projection = createAssistantThreadLabels({
+      cc:{ threadScopeGet:()=>readScope(), threadShow:async (_,id)=>show(id) },
+      readBrowse:async()=>{ reads++; return readScope === lost ? null : rows; },
+      primary:()=> 'assistant:assistant', items:()=>[input,answer], getInventory:()=>({}), onChange(){}, seats:()=>'x 1',
+      onScopeLost:()=>{ quotes++; },
+    });
+    await projection.request();
+    await projection.sessionsChanged();
+    assert.deepEqual([projection.labels().size,quotes],[3,0]);
+    readScope = lost;
+    await projection.sessionsChanged();
+    assert.deepEqual([projection.labels().size,quotes],[0,1]);
+    await projection.request();
+    assert.equal(projection.labels().size,0);
+  }
+});

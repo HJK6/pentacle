@@ -2,7 +2,8 @@
 """Install (or uninstall) the orphan-reaper launchd job from the release checkout.
 
 Renders `__PENTACLE_RELEASE_CHECKOUT__` into the plist, keeps a
-rollback copy of any existing plist, writes atomically, then runs bootout+bootstrap.
+rollback copy of any existing plist, writes atomically, then stops the old job and, only
+once it has gone, bootstraps the new one.
 Separate from the daemon deploy so this lane touches zero daemon runtime.
 
   install (default `--act` production form; only after the operator confirmed a dry-run card):
@@ -20,8 +21,10 @@ from xml.sax.saxutils import escape
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parent))
+import release_launchd  # noqa: E402  (sibling module, also when this file is run as a script)
 
 LABEL = "com.pentacle.orphan-reaper"
 TEMPLATE = Path(__file__).resolve().parent / "com.pentacle.orphan-reaper.plist"
@@ -63,8 +66,10 @@ def _launchctl(*args: str) -> subprocess.CompletedProcess:
 
 def _reload(path: Path) -> None:
     domain = f"gui/{os.getuid()}"
-    _launchctl("bootout", f"{domain}/{LABEL}")
-    time.sleep(0.3)
+    try:
+        release_launchd.stop(f"{domain}/{LABEL}")
+    except (release_launchd.RestartError, subprocess.SubprocessError, OSError) as exc:
+        raise SystemExit(f"{LABEL} did not stop, so it was not started: {exc}") from None
     res = _launchctl("bootstrap", domain, str(path))
     if res.returncode != 0:
         raise SystemExit(f"bootstrap failed: {(res.stderr or res.stdout).strip()}")

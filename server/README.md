@@ -138,7 +138,14 @@ Each connection gets its own `event.sender` interface for handler routing. `main
 another's — no slot bookkeeping lives in the bridge. Closing a socket fires the
 adapter's `destroyed` hook, the same signal a closing window gives, so a reload
 cannot leak attachments; the tmux session itself is untouched. Daemon frames
-(`chat-stream:frame`) are broadcast to every connection.
+(`chat-stream:frame`) are broadcast to every connection, except a requested history
+page: it goes only to the connection that asked for it.
+
+### Slow links
+
+Socket messages from 1 KB up are compressed for browsers that offer it, with no state kept
+between messages. The page's scripts and styles are sent compressed with an `ETag`: the
+browser still asks on every load, and an unchanged file is answered with 304.
 
 ### Reconnect after a host restart
 
@@ -236,7 +243,7 @@ on the tailnet (or an equivalent private transport) as the encryption boundary,
 or on a TLS-terminating proxy in front of a loopback bind (below). Auth gates *who* connects; it does not partition
 *what* a connected operator can do — every authenticated connection is equally
 the operator, and daemon `chat-stream:frame` traffic is broadcast to all of
-them by design. Terminal slots and their pty output are still isolated per
+them by design (a history page goes to the one that asked). Terminal slots and their pty output are still isolated per
 connection (§ Push routing), so two connections never see each other's
 terminals.
 
@@ -394,6 +401,18 @@ activation remains an owner-authorized transaction.
 The product owner retains artifact/config/plist preimages, PID/listener/served-build
 checks and the exact rollback transaction. The old standalone activation helper
 is retired; activation needs an owner-reviewed plan for the current artifact.
+
+On macOS, both the update and going back to the prior version first stop the
+serving job with the shared bounded wait:
+
+```sh
+python3 services/chat-stream-v2/deploy/release_launchd.py stop gui/$(id -u)/com.pentacle.web <serving-pid>
+```
+
+Start the next version only when that command succeeds. It exits non-zero when
+the job or its process is still there 15 seconds after `bootout` has returned,
+or when launchd cannot say; then start nothing, hold the change and recover. `launchctl bootout` alone
+can return before the old job has gone, and a bootstrap at that moment fails.
 
 Daemon summary inventories contain active sessions and omit persistence lifecycle fields. The host's `ChatStreamClient.snapshot()` materializes `status: 'open'` only when the wire row has no status property; explicit values, including `null` or `closed`, remain intact. Strict consumers such as microphone wake delivery can use that known active membership without treating bootstrap `state` as lifecycle or changing the daemon wire contract.
 # Design library

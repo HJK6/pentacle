@@ -148,6 +148,8 @@
             "test/e2e/web_gate.js",
             "test/e2e/web_gate_interrupt.test.js",
             "test/e2e/lib/installed_client_seam_scenario.js",
+            "test/e2e/lib/plus_journey_fixture.py",
+            "test/e2e/lib/plus_journey_scenario.js",
             "test/e2e/lib/seed_web_gate.py",
             "test/e2e/lib/web_gate_daemon.py"
           ]

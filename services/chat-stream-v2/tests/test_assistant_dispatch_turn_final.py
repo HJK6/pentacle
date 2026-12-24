@@ -628,3 +628,63 @@ def test_direct_delivery_periodic_sweep_survives_proof_timeout_and_unrelated_wak
             with pytest.raises(asyncio.CancelledError):
                 await worker
     run(body)
+
+
+@pytest.mark.parametrize("bad_json", [
+    pytest.param("{", id="invalid-json"),
+    pytest.param("[]", id="non-object"),
+    pytest.param('{"admission_mode":"direct_primary","direct_envelope":[]}', id="bad-envelope"),
+])
+def test_direct_delivery_sweep_skips_persisted_bad_rows_and_lands_later(caplog, bad_json):
+    async def body(h):
+        caplog.set_level("WARNING")
+        bad = await _queue_direct_route_proof(h, "persisted-bad-route")
+        good = await _queue_direct_route_proof(h, "persisted-good-route")
+        def corrupt(conn):
+            conn.execute("UPDATE v2_assistant_composite_routes SET route_json=? WHERE route_id=?",
+                         (bad_json, bad["route_id"]))
+            conn.commit()
+        await h.store.submit(corrupt)
+        h.composite._direct_delivery_sweep_interval_s = 0.05
+        worker = asyncio.create_task(h.composite.run_direct_delivery_reconciliation())
+        for route in (bad, good):
+            h.composite.observe_direct_delivery({
+                "stream_id": ROOT, "kind": "USER", "request_id": route["dispatch_id"],
+            })
+        try:
+            deadline = asyncio.get_running_loop().time() + 0.5
+            current = await h.store.find_assistant_composite_route_by_dispatch(good["dispatch_id"])
+            while current["delivery_state"] != "landed" and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.005)
+                current = await h.store.find_assistant_composite_route_by_dispatch(good["dispatch_id"])
+            assert current["delivery_state"] == "landed"
+            bad_current = await h.store.find_assistant_composite_route_by_dispatch(bad["dispatch_id"])
+            assert bad_current["delivery_state"] == "committed_pending"
+            assert any(bad["dispatch_id"] in record.getMessage() for record in caplog.records)
+            assert all(bad["body"] not in record.getMessage() for record in caplog.records)
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+
+    run(body)
+
+
+@pytest.mark.parametrize("bad_json", ["{", "[]"], ids=["invalid-json", "non-object"])
+def test_recovery_skips_persisted_bad_activity_rows(caplog, bad_json):
+    async def body(h):
+        caplog.set_level("WARNING")
+        route = await _queue_direct_route_proof(h, "persisted-bad-activity")
+        def corrupt(conn):
+            conn.execute("UPDATE v2_assistant_composite_routes SET route_json=? WHERE route_id=?",
+                         (bad_json, route["route_id"]))
+            conn.commit()
+        await h.store.submit(corrupt)
+
+        await h.composite.recover()
+
+        assert route["input_identity"] not in h.composite.activity_snapshot()["inputs"]
+        assert any(route["input_identity"] in record.getMessage() for record in caplog.records)
+        assert all(route["body"] not in record.getMessage() for record in caplog.records)
+
+    run(body)

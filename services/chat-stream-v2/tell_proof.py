@@ -94,11 +94,11 @@ _SQLITE_MIN_INTEGER = -(1 << 63)
 _DISPATCH_REUSE_MAX_ROWS = 4096
 _DISPATCH_REUSE_MAX_BYTES = 8 * 1024 * 1024
 _DISPATCH_REUSE_MAX_RANGES = 4096
-_DISPATCH_WIRE = "json_extract(route_json,'$.direct_envelope.wire_body')"
+_DISPATCH_WIRE = "CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.direct_envelope.wire_body') END"
 _DISPATCH_RANGE = (
     "FROM v2_assistant_composite_routes WHERE route_target=? "
     "AND route_target_generation=? AND routing_state='resolved' "
-    "AND json_extract(route_json,'$.admission_mode')='direct_primary'"
+    "AND CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.admission_mode') END='direct_primary'"
 )
 _DISPATCH_LOAD = (
     f"SELECT CASE WHEN length(CAST({_DISPATCH_WIRE} AS BLOB))<=? "
@@ -559,12 +559,17 @@ def _send_user_candidate(event, wire, digests):
             isinstance(event.get("provider_text_digest"), str) and event["provider_text_digest"] in digests)
 
 
-def is_structured_claude_queued_user(event):
+def is_primary_claude_input(event):
+    """Input of the seat's own conversation, never of one of its side agents."""
     raw = event.get("raw")
-    return (event.get("kind") == "USER" and event.get("provider") == "claude"
-            and isinstance(raw, dict) and raw.get("subtype") == "queued-command"
+    return (event.get("provider") == "claude" and isinstance(raw, dict)
             and raw.get("source") == "structured" and raw.get("transport") == "claude-jsonl"
             and not raw.get("is_sidechain"))
+
+
+def is_structured_claude_queued_user(event):
+    return (event.get("kind") == "USER" and is_primary_claude_input(event)
+            and event["raw"].get("subtype") == "queued-command")
 
 
 def queued_peer_wire_matches(event, delivery):
@@ -611,9 +616,7 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
                 or raw.get("daemon_notice")
                 or raw.get("bug_ref") == "ambiguous_delivery_span"):
             return None
-        if direct_dispatch_id is not None and (
-                provider != "claude" or raw.get("source") != "structured"
-                or raw.get("transport") != "claude-jsonl" or raw.get("is_sidechain")):
+        if direct_dispatch_id is not None and not is_primary_claude_input(event):
             return None
         if queued:
             if not is_structured_claude_queued_user(event):
@@ -652,9 +655,11 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
     return SendUserOccurrence(chosen, min(members), frozenset(members), owned[chosen])
 
 
-# Only inputs can be an occurrence. A row SQLite cannot read as an object stays for Python to refuse.
+# Only inputs can be an occurrence. A row SQLite cannot read as an object, or whose kind is a list or
+# an object, stays for Python to refuse.
 _INPUT_EVENT = ("CASE WHEN json_valid(event_json) AND json_type(event_json)='object' "
-                "THEN json_extract(event_json,'$.kind') IN ('USER','TELL') ELSE 1 END")
+                "THEN json_extract(event_json,'$.kind') IN ('USER','TELL') "
+                "OR json_type(event_json,'$.kind') IN ('array','object') ELSE 1 END")
 
 
 def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests, generation):
@@ -1002,6 +1007,38 @@ def is_native_input_event(event):
     return event.get('kind') in {'USER', 'TELL'}
 
 
+def _owns_whole_input(conn, event, text, identity, sends):
+    """An attachment send whose complete recorded wire is this input.
+
+    Its staged paths are typed in front of the message, so a dispatch inside the
+    message is not a second delivery. A send already proved by this same record
+    keeps a later read of it whole. Otherwise receipt stamping must find exactly
+    one unconsumed owner.
+    """
+    from receipt_proof import has_retained_event_tail
+
+    pending = False
+    for payload, row in sends:
+        delivery = payload["delivery"]
+        if delivery["text"] != text or row["attachments_json"] == "[]":
+            continue
+        anchor = delivery.get("proof_event_id")
+        if anchor is None:
+            pending = True
+            continue
+        tables = [("session_event_tail", None)]
+        if has_retained_event_tail(conn):
+            tables.append(("receipt_archive.session_event_tail", None))
+        if any(copy["identity"] == identity for copy in _send_event_copies(conn, tables, anchor)):
+            return True
+    if not pending or event["kind"] != "USER":
+        return False
+    from store import _send_metadata, _send_user_stamp_row, _send_wire_digest
+    owner = _send_user_stamp_row(conn, event["stream_id"], _send_wire_digest(text), event)
+    return (owner is not None and owner["attachments_json"] != "[]"
+            and ((_send_metadata(owner) or {}).get("_input_proof") or {}).get("wire_text") == text)
+
+
 def split_native_input(conn, event, *, lookup_deadline=None):
     """Locate only unique, unconsumed exact delivery spans in an admitted input.
 
@@ -1026,12 +1063,15 @@ def split_native_input(conn, event, *, lookup_deadline=None):
     from native_input_lookup import prior_input
     prior = prior_input(conn, target, seat["created_at"], identity, text, deadline=lookup_deadline)
     retained_cuts = (json.loads(prior[0]).get("raw") or {}).get("native_segment_spans") if prior else None
+    sends = list(send_proofs(conn, target, text))
+    if not retained_cuts and _owns_whole_input(conn, event, text, identity, sends):
+        return [event]
     spans = []
     ambiguous = False
     payloads = [json.loads(row["reply"]) for row in conn.execute(
         f"SELECT reply FROM v2_tell_deliveries WHERE {DELIVERY_PROOF_VALID} "
         f"AND {DELIVERY_PROOF_TARGET}=? AND instr(?,{DELIVERY_PROOF_WIRE})>0", (target, text))]
-    payloads.extend(payload for payload, _ in send_proofs(conn, target, text))
+    payloads.extend(payload for payload, _ in sends)
     for payload in payloads:
         d = payload.get('delivery') or {}
         wire = d.get('text')

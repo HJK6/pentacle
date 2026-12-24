@@ -888,6 +888,8 @@ def _print_recurring_table(rows: list[dict[str, object]]) -> None:
         review = row.get("loop_run") or {}
         last = str(review.get("state") or row.get("last_result") or "-")
         reason = review.get("reason") if review else row.get("last_result_reason")
+        if not review and last == "fired" and row.get("last_schedule_state") == "failed":
+            last, reason = "failed", row.get("last_schedule_reason")
         if reason:
             last += f":{reason}"
         print(
@@ -2284,6 +2286,17 @@ def assistant_classify(args: argparse.Namespace) -> int:
     return _assistant_call(args, payload)
 
 
+def assistant_open_discussion(args: argparse.Namespace) -> int:
+    if (args.withdraw is None) != (args.reason is None):
+        print("agent-orch assistant open-discussion: use --withdraw with --reason", file=sys.stderr)
+        return 2
+    payload = {"type": "assistant.open-discussion", "composite_stream_id": args.composite_stream_id,
+               "dispatch_id": args.dispatch_id, "expected_revision": args.expected_revision}
+    if args.withdraw is not None:
+        payload.update(withdraw=args.withdraw, reason=args.reason)
+    return _assistant_call(args, payload)
+
+
 def assistant_pending_replies(args: argparse.Namespace) -> int:
     payload = {"type": "assistant.pending-replies", "composite_stream_id": args.composite_stream_id}
     about = getattr(args, "about_id", None)
@@ -2363,18 +2376,6 @@ def _json_flag(args, name, kind):
     if not isinstance(value, kind):
         raise ValueError(f"--{name.replace('_', '-')} must be a JSON {'list' if kind is list else 'object'}")
     return value
-
-
-def assistant_learning(args):
-    try:
-        fields = _json_flag(args, "data", dict) or {}
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    payload = {"type": "assistant.learning.manage", "action": args.learning_action, "args": fields}
-    if args.composite_stream_id:
-        payload["composite_stream_id"] = args.composite_stream_id
-    return _assistant_call(args, payload)
 
 
 def assistant_guidance(args):
@@ -3958,6 +3959,8 @@ def asset(args: argparse.Namespace) -> int:
                     args, caller_stream_id=caller_stream_id, require_stream_id=not args.spec_id)
                 payload.update(type="asset.comment.add", asset_id=extra[0], parent_comment_id=extra[1],
                                body=args.text)
+                if getattr(args, "expected_revision", None) is not None:
+                    payload["expected_revision"] = args.expected_revision
                 response = asyncio.run(asset_review_once(config, payload, timeout=timeout))
                 _print_response(response)
                 return 0 if response.get("type") == "asset.comment.add.ok" else 1
@@ -3981,6 +3984,8 @@ def asset(args: argparse.Namespace) -> int:
                 )
                 if getattr(args, "note", None):
                     payload["note"] = str(getattr(args, "note"))
+                if getattr(args, "expected_revision", None) is not None:
+                    payload["expected_revision"] = args.expected_revision
                 response = asyncio.run(
                     asset_comment_resolve_once(config, payload, timeout=timeout)
                 )
@@ -4103,6 +4108,11 @@ def title(args: argparse.Namespace) -> int:
             value = session.get(key)
             public_session[key] = value if isinstance(value, str) else None
         public_response = {"type": "rename.ok", "session": public_session}
+        thread = response.get("thread")
+        # Present only for a current Plus lead titling itself: what it needs to file the thread.
+        if (isinstance(thread, dict) and isinstance(thread.get("thread_id"), str)
+                and type(thread.get("filing_sequence")) is int):
+            public_response["thread"] = {"thread_id": thread["thread_id"], "filing_sequence": thread["filing_sequence"]}
     else:
         public_response = {"type": reply_type if isinstance(reply_type, str) else "rename.error"}
         if "error_code" in response:
@@ -5415,7 +5425,7 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
     import io
     from .file_delivery import run
     dashboard_link = getattr(args, "dashboard_link", None)
-    command = "send-design-link" if dashboard_link else "send-image"
+    command = _image_command(dashboard_link)
     request_id = getattr(args, "request_id", None) if dashboard_link else None
     explicit = (getattr(args, "to", None) or os.environ.get("PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID", "")).strip()
     bound = False
@@ -5444,7 +5454,7 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
             return 1
         return None
     publish_args = argparse.Namespace(
-        path=str(path), upload_id=None, from_receipt=None,
+        path=None if path is None else str(path), upload_id=None, from_receipt=None,
         to=target, proactive=True,
         note_type=getattr(args, "note_type", None), ref=getattr(args, "ref", None),
         why=getattr(args, "why", None), caption=caption, timeout=timeout,
@@ -5467,6 +5477,8 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
         receipt = {**result, "ok": True, "destination": publish_args.to}
         if dashboard_link is None:
             receipt["source_path"] = str(path)
+        elif path is None:
+            receipt.pop("upload_id", None)
         print(json.dumps(receipt, indent=2))
         return 0
     code = result.get("error_code")
@@ -5545,13 +5557,17 @@ def send_design_link(args: argparse.Namespace) -> int:
     ))
 
 
-def _send_thread_design_link(args, path, expected_sha, link):
+def _send_thread_design_link(args, path, expected_sha, link, key=None):
     from .file_delivery import (ATTACHMENT_MAX_BYTES, CHAT_ATTACHMENT_PURPOSE, AttachmentError,
                                 bounded_read, checked_receipt, sanitized_filename, validated_media_type)
 
     # Use the same verified local Design resolution and managed PNG upload as
     # desk publications. A retry key is scoped to the thread, including upload.
-    key = "design:" + hashlib.sha256((args.request_id or str(uuid.uuid4())).encode()).hexdigest()
+    command = _image_command(link)
+    key = key or "design:" + hashlib.sha256((args.request_id or str(uuid.uuid4())).encode()).hexdigest()
+    if path is None:
+        return _assistant_call(args, {"type": "thread_ledger.thread.post", "thread_id": args.thread,
+            "key": key, "message": args.caption.strip(), "dashboard_link": link})
     try:
         data = bounded_read(path, ATTACHMENT_MAX_BYTES)
         filename = sanitized_filename(path.name)
@@ -5561,20 +5577,96 @@ def _send_thread_design_link(args, path, expected_sha, link):
         upload = asyncio.run(upload_blob_once(load_config(), data, timeout=args.timeout,
             purpose=CHAT_ATTACHMENT_PURPOSE, filename=filename, request_id=f"{args.thread}:{key}"))
         if upload.get("type") != "upload_blob.ok":
-            print("agent-orch send-design-link: preview upload failed", file=sys.stderr)
+            print(f"agent-orch {command}: preview upload failed", file=sys.stderr)
             return 1
         receipt = checked_receipt(upload, data, filename, "image/png")
     except ServiceCredentialUnavailable:
         raise
     except (OSError, ValueError, AttachmentError):
-        print("agent-orch send-design-link: recorded PNG could not be verified or uploaded", file=sys.stderr)
+        print(f"agent-orch {command}: recorded PNG could not be verified or uploaded", file=sys.stderr)
         return 2
     except Exception:  # noqa: BLE001 - keep transport details local
-        print("agent-orch send-design-link: preview upload failed", file=sys.stderr)
+        print(f"agent-orch {command}: preview upload failed", file=sys.stderr)
         return 1
     return _assistant_call(args, {"type": "thread_ledger.thread.post", "thread_id": args.thread,
         "key": key, "message": args.caption.strip(), "dashboard_link": link,
         "attachment_ids": [receipt["upload_id"]]})
+
+
+_CATALOG_BOARD_ID = r"[a-z0-9][a-z0-9-]{1,63}"
+_DASHBOARD_SEGMENT = r"[a-z0-9][a-z0-9-]{0,79}"
+_REQUEST_ID = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+
+
+def _image_command(dashboard_link):
+    if not dashboard_link:
+        return "send-image"
+    return "send-design-link" if dashboard_link.get("dashboard") == "design" else "send-dashboard-link"
+
+
+def dashboard_thread_key(dashboard: str, request_id: str) -> str:
+    """A bounded thread post key: 74 characters for any board and request ID."""
+    return "dashboard:" + hashlib.sha256(f"{dashboard}\n{request_id}".encode()).hexdigest()
+
+
+def send_dashboard_link(args: argparse.Namespace) -> int:
+    """Post a link to any dashboard Web can open. Design goes through send-design-link unchanged."""
+    if args.dashboard == "design":
+        if len(args.segments) not in (2, 3) or any(getattr(args, name, None) is not None for name in ("title", "subtitle", "image")):
+            print("agent-orch send-dashboard-link: design takes <project> <design> [view] and reads its "
+                  "title and picture from the Design library", file=sys.stderr)
+            return 2
+        project, design, *view = args.segments
+        return send_design_link(argparse.Namespace(**{
+            **{key: value for key, value in vars(args).items() if key not in {"dashboard", "segments", "title", "subtitle", "image"}},
+            "project": project, "design": design, "view": view[0] if view else None}))
+    if not re.fullmatch(_CATALOG_BOARD_ID, args.dashboard) or len(args.segments) > 3 or any(
+            not re.fullmatch(_DASHBOARD_SEGMENT, part) for part in args.segments):
+        print("agent-orch send-dashboard-link: invalid dashboard ID or target segment", file=sys.stderr)
+        return 2
+    if args.request_id is not None and not re.fullmatch(_REQUEST_ID, args.request_id):
+        print("agent-orch send-dashboard-link: invalid request ID", file=sys.stderr)
+        return 2
+    if any(value is not None and not value.strip() for value in (args.title, args.subtitle)):
+        print("agent-orch send-dashboard-link: --title and --subtitle must not be empty", file=sys.stderr)
+        return 2
+    thread = getattr(args, "thread", None)
+    if thread is not None and (not re.fullmatch(r"thr-[0-9a-f]{32}", thread)
+            or any(getattr(args, name, None) for name in ("to", "note_type", "ref", "why", "tags", "none_reason", "from_stream_id"))):
+        print("agent-orch send-dashboard-link: --thread requires an exact thread ID and its own posting options", file=sys.stderr)
+        return 2
+    link: dict[str, object] = {"dashboard": args.dashboard}
+    if args.segments:
+        link["target"] = {"path": list(args.segments)}
+    for field in ("title", "subtitle"):
+        if getattr(args, field) is not None:
+            link[field] = getattr(args, field).strip()
+    # An older reader shows this line when it cannot draw the card.
+    caption = (args.caption or "").strip() or (args.title or "").strip() or f"Dashboard: {args.dashboard}"
+    path = expected_sha = None
+    if args.image is not None:
+        path = Path(args.image).expanduser()
+        try:
+            from .file_delivery import bounded_read
+
+            data = bounded_read(path, SEND_IMAGE_MAX_BYTES)
+        except (OSError, ValueError):
+            print(f"agent-orch send-dashboard-link: --image must be a readable PNG of at most "
+                  f"{SEND_IMAGE_MAX_BYTES} bytes", file=sys.stderr)
+            return 2
+        if _detect_image_mime(data) != "image/png":
+            print("agent-orch send-dashboard-link: --image must be a PNG", file=sys.stderr)
+            return 2
+        expected_sha = hashlib.sha256(data).hexdigest()
+    request_id = args.request_id or str(uuid.uuid4())
+    args = argparse.Namespace(**{**vars(args), "caption": caption})
+    if thread is not None:
+        return _send_thread_design_link(args, path, expected_sha, link, dashboard_thread_key(args.dashboard, request_id))
+    return _send_local_image(argparse.Namespace(
+        **{**vars(args), "path": path, "dashboard_link": link, "expected_image_sha": expected_sha,
+           "request_id": f"send-dashboard-link:{args.dashboard}:{request_id}",
+           "tags": getattr(args, "tags", None)},
+    ))
 
 
 def send_image(args: argparse.Namespace) -> int:
@@ -5587,7 +5679,7 @@ def send_image(args: argparse.Namespace) -> int:
 
 def _send_local_image(args: argparse.Namespace) -> int:
     dashboard_link = getattr(args, "dashboard_link", None)
-    command = "send-design-link" if dashboard_link else "send-image"
+    command = _image_command(dashboard_link)
     from_stream_id = getattr(args, "from_stream_id", None) or env_stream_id()
     if not from_stream_id:
         print(
@@ -5596,6 +5688,16 @@ def _send_local_image(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    if dashboard_link and args.path is None:
+        caption = args.caption.strip()
+        timeout = float(args.timeout)
+        published = _send_image_to_composite(args, None, caption, timeout, from_stream_id)
+        if published is not None:
+            return published
+        return _post_send_image(load_config(), {
+            "type": "send_image", "from_stream_id": from_stream_id, "caller_stream_id": from_stream_id,
+            "attachments": [], "caption": caption, "dashboard_link": dashboard_link, "request_id": args.request_id,
+        }, command, timeout, {})
     path = Path(args.path).expanduser()
     try:
         if dashboard_link:
@@ -5606,13 +5708,13 @@ def _send_local_image(args: argparse.Namespace) -> int:
             data = path.read_bytes()
     except FileNotFoundError:
         if dashboard_link:
-            print("agent-orch send-design-link: recorded PNG became unavailable", file=sys.stderr)
+            print(f"agent-orch {command}: recorded PNG became unavailable", file=sys.stderr)
             return 2
         print(f"agent-orch {command}: file not found: {path}", file=sys.stderr)
         return 2
     except (OSError, ValueError) as exc:
         if dashboard_link:
-            print("agent-orch send-design-link: recorded PNG became unavailable", file=sys.stderr)
+            print(f"agent-orch {command}: recorded PNG became unavailable", file=sys.stderr)
             return 2
         print(f"agent-orch {command}: cannot read {path}: {exc}", file=sys.stderr)
         return 2
@@ -5635,7 +5737,7 @@ def _send_local_image(args: argparse.Namespace) -> int:
         return 2
     source_sha = hashlib.sha256(data).hexdigest()
     if dashboard_link and (mime != "image/png" or source_sha != args.expected_image_sha):
-        print("agent-orch send-design-link: recorded PNG failed verification", file=sys.stderr)
+        print(f"agent-orch {command}: recorded PNG failed verification", file=sys.stderr)
         return 2
     caption = (getattr(args, "caption", "") or "").strip()
     timeout = float(args.timeout)
@@ -5667,9 +5769,18 @@ def _send_local_image(args: argparse.Namespace) -> int:
     }
     if dashboard_link:
         if blob_sha != source_sha:
-            print("agent-orch send-design-link: blob receipt did not match the recorded PNG", file=sys.stderr)
+            print(f"agent-orch {command}: blob receipt did not match the recorded PNG", file=sys.stderr)
             return 1
         payload.update(dashboard_link=dashboard_link, request_id=args.request_id)
+    return _post_send_image(config, payload, command, timeout, {
+        "blob_sha": blob_sha,
+        **({"source_path": str(path)} if dashboard_link is None else {}),
+        "source_sha256": source_sha,
+        "bytes": len(data),
+    })
+
+
+def _post_send_image(config, payload, command, timeout, receipt):
     try:
         response = asyncio.run(send_image_once(config, payload, timeout=timeout))
     except PermissionError as exc:
@@ -5688,12 +5799,10 @@ def _send_local_image(args: argparse.Namespace) -> int:
                 "ok": True,
                 "stream_id": response.get("stream_id"),
                 "event_id": response.get("event_id"),
-                "blob_sha": blob_sha,
+                **({"blob_sha": receipt["blob_sha"]} if "blob_sha" in receipt else {}),
                 "content_kind": response.get("content_kind"),
                 "duplicate": response.get("duplicate", False),
-                **({"source_path": str(path)} if dashboard_link is None else {}),
-                "source_sha256": source_sha,
-                "bytes": len(data),
+                **{key: value for key, value in receipt.items() if key != "blob_sha"},
             },
             indent=2,
         ))
@@ -7049,6 +7158,30 @@ def build_parser() -> argparse.ArgumentParser:
     design_link_parser.add_argument("--timeout", type=float, default=30.0)
     design_link_parser.set_defaults(func=send_design_link)
 
+    dashboard_link_parser = subparsers.add_parser(
+        "send-dashboard-link",
+        help="Post a link to a dashboard Web can open, shown as a card that opens it.",
+        description=("Post a typed link to a catalog dashboard, or to Design (same as send-design-link). "
+                     "The message text is --caption, else --title, else 'Dashboard: <dashboard>'. "
+                     "Destinations are the same as send-design-link."),
+    )
+    dashboard_link_parser.add_argument("dashboard", help="Catalog dashboard ID, or design.")
+    dashboard_link_parser.add_argument("segments", nargs="*", help="Up to three target segments the dashboard opens "
+                                       "(design: <project> <design> [view]).")
+    dashboard_link_parser.add_argument("--caption", default="", help="Message text.")
+    dashboard_link_parser.add_argument("--title", help="Card title.")
+    dashboard_link_parser.add_argument("--subtitle", help="Card subtitle.")
+    dashboard_link_parser.add_argument("--image", help="PNG shown on the card.")
+    dashboard_link_parser.add_argument("--thread", help="Post to this exact thread as its current lead or desk.")
+    dashboard_link_parser.add_argument("--request-id", help="Reuse this ID when resuming the same send.")
+    dashboard_link_parser.add_argument("--from-stream-id", help="Caller stream ID (defaults to your seat).")
+    dashboard_link_parser.add_argument("--to", help="Front desk assistant composite.")
+    dashboard_link_parser.add_argument("--note-type", choices=NOTE_TYPES, help="Front desk publication note type.")
+    dashboard_link_parser.add_argument("--ref", type=_publication_ref, help="Front desk publication reference.")
+    dashboard_link_parser.add_argument("--why", help="Front desk reason with --note-type other.")
+    dashboard_link_parser.add_argument("--timeout", type=float, default=30.0)
+    dashboard_link_parser.set_defaults(func=send_dashboard_link)
+
 
     send_receipt_parser = subparsers.add_parser(
         "send-receipt", help="read one durable latest receipt for a sent request",
@@ -7129,7 +7262,7 @@ def build_parser() -> argparse.ArgumentParser:
     assistant_publish_parser.add_argument("--evidence-refs-json")
     assistant_publish_parser.add_argument("--timeout", type=float, default=30.0)
     assistant_publish_parser.add_argument("--message", required=True)
-    for publication in (assistant_publish_parser, send_file_parser, send_image_parser, design_link_parser):
+    for publication in (assistant_publish_parser, send_file_parser, send_image_parser, design_link_parser, dashboard_link_parser):
         publication.add_argument("--tag", dest="tags", action="append",
                                  help="Publication goal:<id>, lane:<id>, thread:<id>, management, idea, issue, general_question, or none (repeatable)")
         publication.add_argument("--none-reason", help="Explain --tag none in one nonblank line of up to 200 characters")
@@ -7144,7 +7277,8 @@ def build_parser() -> argparse.ArgumentParser:
     classify_parser.add_argument(
         "--inputs-json",
         help='JSON map input_id -> {"tags": ["goal:<id>"|"lane:<id>"|"thread:<id>"|"management"|"idea"|"issue"|"general_question"|"none"], '
-             '"none_reason": "...", "about_thread_ids": ["thr-..."]}; with --correct-about use only about_thread_ids; omit or pass - to read stdin')
+             '"none_reason": "...", "about_thread_ids": ["thr-..."], "home_decision": {"kind": "new_discussion|continue|direct_action|no_action"}}; '
+             'with --correct-about use only about_thread_ids; omit or pass - to read stdin')
     correction_modes = classify_parser.add_mutually_exclusive_group()
     correction_modes.add_argument(
         "--correct", action="store_true",
@@ -7155,6 +7289,17 @@ def build_parser() -> argparse.ArgumentParser:
                                  help="Required with --correct or --correct-about; use current pass or link revision")
     classify_parser.add_argument("--timeout", type=float, default=30.0)
     classify_parser.set_defaults(func=assistant_classify)
+    opening = assistant_sub.add_parser(
+        "open-discussion", help="Open the saved Home discussion once in a planner Chat, or withdraw it")
+    opening.add_argument("--dispatch-id", required=True)
+    opening.add_argument("--expected-revision", required=True, type=int,
+                         help="Current pass revision from pending-replies")
+    opening.add_argument("--withdraw", metavar="message:ID",
+                         help="Withdraw the open discussion, citing the later operator cancellation or correction")
+    opening.add_argument("--reason", help="With --withdraw, one nonblank line of up to 200 characters")
+    opening.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
+    opening.add_argument("--timeout", type=float, default=120.0)
+    opening.set_defaults(func=assistant_open_discussion)
     pending_parser = assistant_sub.add_parser(
         "pending-replies", help="list the still-unanswered operator inputs to classify before a first reply")
     pending_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
@@ -7181,17 +7326,6 @@ def build_parser() -> argparse.ArgumentParser:
             source.add_argument("--source"); source.add_argument("--done", action="store_true")
         if action == "owner": p.add_argument("--owner", required=True)
         if action == "list": p.add_argument("--revision", type=int); p.add_argument("--json", action="store_true")
-    learning = assistant_sub.add_parser("learning", help="manage private learning loops")
-    learning.add_argument("learning_action", choices=(
-        "examples", "validate", "inventory", "list", "status", "history", "receipt", "stage", "apply", "incident",
-        "packet", "reserve", "confirm", "finish", "defer", "preview", "show", "revise", "decide", "claim",
-        "settle", "verify", "usage", "recover"))
-    learning.add_argument("--composite-stream-id")
-    learning.add_argument("--timeout", type=float, default=30)
-    data = learning.add_mutually_exclusive_group()
-    data.add_argument("--data", help="JSON argument object")
-    data.add_argument("--data-file", help="read JSON arguments from a private file")
-    learning.set_defaults(func=assistant_learning)
     guidance_parser = assistant_sub.add_parser("guidance", help="read guidance review batches and record their review")
     guidance_sub = guidance_parser.add_subparsers(dest="guidance_action", required=True)
     for action in ("read", "review"):
@@ -7811,6 +7945,9 @@ def build_parser() -> argparse.ArgumentParser:
     asset_parser.add_argument("--asset-id")
     asset_parser.add_argument("--thread-id", type=_thread_id_arg, help="Source thread ID. The desk uses its protected home after cutoff.")
     asset_parser.add_argument("--unresolved", action="store_true")
+    asset_parser.add_argument("--expected-revision", type=int,
+                              help="Report revision a comment reply or resolution answers. The front desk must pass it "
+                                   "for another seat's report.")
     asset_parser.add_argument("--note")
     asset_parser.add_argument("--text")
     asset_parser.add_argument("--json", action="store_true")

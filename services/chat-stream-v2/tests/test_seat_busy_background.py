@@ -317,3 +317,26 @@ def test_claude_streaming_reply_without_spinner_reads_working() -> None:
     """While Claude streams reply text the spinner row is gone; only the footer
     below the composer still offers `esc to interrupt` (captured on 2.1.312)."""
     assert _parse("claude_v5_streaming_reply_no_spinner.txt", "claude")["working"] is True
+
+
+@pytest.mark.parametrize(
+    ("fixture", "background"),
+    [
+        # `← 1 agent` is a navigation link, not running work.
+        ("claude_v5_streaming_reply_agent_link.txt", []),
+        ("claude_v5_streaming_reply_shell_agent_link.txt", ["1 shell"]),
+    ],
+)
+def test_claude_streaming_reply_with_agent_link_reads_working(fixture, background) -> None:
+    state = _parse(fixture, "claude")
+    assert state["working"] is True and state["working_label"] == "Responding"
+    assert state["background"] == background
+
+
+def test_claude_running_subagent_keeps_interrupt_hint_ambiguous() -> None:
+    """A running subagent keeps the hint on an idle seat: the screen still reads
+    idle, and the parser marks the hint as unproven for a guarded close."""
+    state = _parse("claude_bg_subagent_idle.txt", "claude")
+    assert state["working"] is False and state["background"] == ["1 subagent"]
+    assert state["interrupt_ambiguous"] is True
+    assert _parse("claude_idle_prompt.txt", "claude")["interrupt_ambiguous"] is False

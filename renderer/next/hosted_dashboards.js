@@ -40,7 +40,7 @@ function unavailable(container) {
 // Web-adapter boards mount through this one loader, which checks SRI, serves the
 // versioned `/dashboards/private/<v>/` files and admits only the entry's own id.
 function createHostedDashboards({ specId, loader = catalogLoader.createLoader(), onChange = () => {} }) {
-  let entries = [], adapters = new Map(), failed = false, reading = null;
+  let entries = [], adapters = new Map(), failed = false, reading = null, again = false;
   function read() {
     if (!specId) return Promise.resolve();
     if (reading) return reading;
@@ -53,14 +53,24 @@ function createHostedDashboards({ specId, loader = catalogLoader.createLoader(),
           .filter(board => board.kind === 'web-adapter' && runsHere(board)).map(board => [board.id, board]));
         failed = result?.status !== 'ready';
       }, () => { failed = true; })
-      .finally(() => { reading = null; onChange(); });
+      .finally(() => { reading = null; onChange(); if (again) { again = false; void read(); } });
     return reading;
   }
+  // A change that arrives during a read may not be in its answer: it queues one more read after it.
+  function changed() { if (reading) again = true; else void read(); }
   return {
     read,
+    // The catalog asset's update and removal frames, and a reconnect, read the catalog again,
+    // so links become cards or ordinary messages without opening the menu.
+    frame(frame) {
+      if (!specId) return;
+      if (frame?.type === '__reconnect' || frame?.connected === true) { changed(); return; }
+      if ((frame?.type === 'asset.update' || frame?.type === 'asset.removed')
+        && frame.asset_id === 'dashboard-catalog' && frame.spec_id === specId) changed();
+    },
     get state() { return specId ? { entries, failed } : null; },
     find: id => entries.find(entry => entry.id === id) || null,
-    // `ctx` is { mode, width, onClose, onFullScreen }; the board also gets its private API base.
+    // `ctx` is { mode, width, target, onClose, onFullScreen }; the board also gets its private API base.
     mountAdapter(id, container, ctx = {}) {
       const board = adapters.get(id);
       if (!board) return unavailable(container);

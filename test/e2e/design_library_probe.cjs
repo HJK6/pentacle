@@ -10,9 +10,13 @@ const P = require('../../lib/design_prepare.cjs');
 const R = require('../../lib/design_record.cjs');
 const fixture = require('../fixtures/design_library.cjs');
 
+const USAGE = 'usage: design_library_probe.cjs --out <dir> [--drop <drop> [--dependencies <file>] | --dir <plain prepared folder>] [--all true]\n' +
+  'A compact revision stores pages without their shared payloads. For one, give its source as --drop, ' +
+  'or the plain folder that `record --revision` writes, as --dir.';
+
 async function run(argv) {
   const options = require('../../scripts/design-library.cjs').parse(['probe', ...argv]).options;
-  if (!options.out) throw new Error('--out is required');
+  if (!options.out) throw new Error('--out is required\n' + USAGE);
   const out = path.resolve(options.out); fs.mkdirSync(out, { recursive: true });
   let dir = options.dir;
   if (!dir) {
@@ -22,6 +26,7 @@ async function run(argv) {
     dir = imported.dir; await P.prepareRevision(dir);
   }
   const m = L.readJson(path.join(dir, 'manifest.json'));
+  if (m.schema !== 'design-library.v1' || m.documents !== undefined) throw new Error('--dir is a compact revision; this probe reads only plain pages\n' + USAGE);
   const browser = await chromium.launch({ ...R.launchOptions(), args: headlessChromeArgs([], { playwright: true }) }), receipts = [];
   try {
     const selected = m.views.filter(v => v.prepared && (options.all === 'true' || m.project_id === 'example' || ['mobile/Pentacle Prototype.html', 'web/Pentacle Desktop Chat v3.html', 'web/Pentacle Report.html', 'archive/Composer Explorations.html'].includes(v.entry)));

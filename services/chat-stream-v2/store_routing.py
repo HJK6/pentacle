@@ -20,6 +20,7 @@ import math
 import shlex
 import sqlite3
 import time
+import unicodedata
 from typing import Any, Callable
 
 from message_envelopes import build_notice_body
@@ -382,7 +383,14 @@ ADVERSE_TRANSPORT_CODES = frozenset({
 })
 
 
+# Private daemon prompts to a lead. A failed one keeps its terminal reason on the row and
+# never returns an outcome tell, which could paste the prompt a second time.
+PRIVATE_PROMPT_KINDS = frozenset({"thread_plus_title", "thread_lane"})
+
+
 def adverse_terminal(kind: str, reason: str, transport_code: str | None, *, notice_id: str = "") -> bool:
+    if kind in PRIVATE_PROMPT_KINDS:
+        return False
     if kind == "thread_delivery":
         from thread_work_notice import owns
         if owns(notice_id):
@@ -822,8 +830,14 @@ def _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_genera
     return [dict(row) for row in rows if _original_owner(row) == (owner_stream_id, owner_generation)]
 
 
+def _intent(classification):
+    """Source pins are server evidence, never caller-supplied replay material."""
+    return {key: {field: value for field, value in entry.items() if field != "source"}
+            for key, entry in classification.items()}
+
+
 def _classification_digest(members: list[str], classification: dict, revision: int) -> str:
-    payload = {"members": members, "classification": classification, "revision": revision}
+    payload = {"members": members, "classification": _intent(classification), "revision": revision}
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -836,7 +850,7 @@ def _pass_view(conn: sqlite3.Connection, stream_id: str, row: dict[str, Any]) ->
         "revision": row["revision"],
         "members": json.loads(row["member_ids_json"]),
         "first_responses": json.loads(row["first_response_json"]),
-        "classification": json.loads(row["classification_json"]),
+        "classification": _intent(json.loads(row["classification_json"])),
         "dispatches": _input_dispatches(conn, stream_id, json.loads(row["member_ids_json"])),
         "reply_sets": _reply_sets_for_pass_conn(conn, stream_id, row),
         "created_at": row["created_at"],
@@ -990,10 +1004,12 @@ def _without_about(classification):
 
 
 def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, unavailable=False, replay=False,
-                                    stream=None, correction=False, ledger=None) -> dict[str, dict]:
-    """Normalize each input's exact tags, optional status hints and none reason, reusing the
-    tag parser, exclusivity rule and single-line reason validator. Raises on any
-    invalid member so a classify request validates atomically."""
+                                    stream=None, correction=False, ledger=None, previous=None) -> dict[str, dict]:
+    """Normalize each input's exact tags, optional status hints, none reason and Home decision,
+    reusing the tag parser, exclusivity rule and single-line reason validator. Raises on any
+    invalid member so a classify request validates atomically. A correction passes the
+    saved entries as ``previous`` so a tag-only edit keeps its Home decision."""
+    import home_discussion
     import thread_tags
     from thread_status_enforcement import enabled
     fields = {"tags", "none_reason"}
@@ -1001,6 +1017,9 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
         fields.add("about_thread_ids")
     if replay or enabled(conn):
         fields.add("status_by_thread")
+    discussions = not replay and home_discussion.enabled(conn)
+    if replay or discussions:
+        fields.add("home_decision")
     kinds = thread_tags.routing_kinds(conn, unavailable=unavailable)
     retain_threads_only = correction and "thread" not in kinds
     if retain_threads_only:
@@ -1054,6 +1073,15 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             entry["status_by_thread"] = hints
         if "about_thread_ids" in spec:
             entry["about_thread_ids"] = about_ids(spec["about_thread_ids"])
+        prior = (previous or {}).get(input_id)
+        if replay:
+            if "home_decision" in spec:
+                entry["home_decision"] = spec["home_decision"]
+        elif input_id in required and (discussions or prior):
+            # Off still keeps a saved decision and its idea tag on a tag-only edit.
+            home_discussion.validate(conn, stream, input_id, entry, spec, prior if previous is not None else None)
+        elif "home_decision" in spec:
+            raise ValueError("assistant_classify_tags_invalid")
         classification[input_id] = entry
     return classification
 
@@ -1086,10 +1114,12 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
          json.dumps(remaining, separators=(",", ":")),
          json.dumps(decisions, sort_keys=True, separators=(",", ":"), ensure_ascii=False), deferred, now, now,
          "pending" if remaining else "final"))
+    import home_discussion
+    home_discussion.sync(conn, stream_id, decisions)
     committed = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
     return {"status": "committed", **({"delegated": delegated} if delegated else {}),
             "receipt": {"request_id": request_id, "revision": 1,
-            "members": members, "classification": classification}, "pass": _pass_view(conn, stream_id, committed)}
+            "members": members, "classification": _intent(classification)}, "pass": _pass_view(conn, stream_id, committed)}
 
 
 def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str, request_id: str,
@@ -1146,15 +1176,18 @@ def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, di
         raise ValueError("assistant_classify_revision_conflict: refresh with "
                          + pending_replies_command(stream_id, dispatch_id))
     members = set(json.loads(pass_row["member_ids_json"]))
-    validated = _validate_classification_inputs(conn, corrections, stream=stream_id, correction=True, ledger=ledger)
     for member in corrections:
         if member not in members:
             raise ValueError("assistant_classify_correction_member_unknown")
         if _member_answered_conn(conn, stream_id, member):
             raise ValueError("assistant_classify_correction_member_answered")
+    validated = _validate_classification_inputs(conn, corrections, stream=stream_id, correction=True, ledger=ledger,
+                                                previous=json.loads(pass_row["classification_json"]))
+    import home_discussion
     import thread_tags
     thread_tags.file_classification(conn, stream_id, validated, actor_stream_id, actor_generation, correction=True, ledger=ledger)
     _revise_pass_conn(conn, pass_row, validated, now)
+    home_discussion.sync(conn, stream_id, validated)
     updated = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
     return {"status": "corrected", "pass": _pass_view(conn, stream_id, updated)}
 
@@ -1520,8 +1553,9 @@ def record_member_receipts(conn, stream_id, event_id, closing, *, stamp=None, pu
         dispatches = [row["dispatch_id"] for row in closing]
         if saved:
             dispatches.append(canonical_payload["dispatch_id"])
+        guard = (f" AND {SAVED_PENDING} AND error_code IS NOT 'thread_work_security_refused'"
+                 if saved else " AND answered_by_event_id IS NULL")
         for dispatch in dispatches:
-            guard = f" AND {SAVED_PENDING} AND error_code IS NOT 'thread_work_security_refused'" if saved else ""
             changed = conn.execute(
                 "UPDATE v2_assistant_composite_routes SET answered_by_event_id=?,updated_at=? "
                 "WHERE stream_id=? AND dispatch_id=?" + guard, (event_id, stamp, stream_id, dispatch))
@@ -1701,6 +1735,12 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
             if any(i not in open_inputs for i in others):
                 raise ValueError("assistant_publish_reply_unverified")
             closing = [open_inputs[i] for i in others]
+    if not combined_ack and (canonical_payload.get("response_state") == "final" or publish_kind == "result"):
+        # Every writer path, grouped member and result shares this one Home final guard.
+        import home_discussion
+        members = [m for m in [reply_to_message_id, *(m["input_identity"] for m in closing)] if m]
+        if members:
+            home_discussion.check_final(conn, stream_id, list(dict.fromkeys(members)), canonical_payload)
     birth = _projection_birth(conn, stream_id, destination)
     event_key = hashlib.sha256(event_json.encode("utf-8")).hexdigest()
     identity = "assistant-publish:" + publication_key
@@ -1762,6 +1802,24 @@ def _assistant_actor_conn(conn, actor, generation):
     return dict(row)
 
 
+def _typed_dispatch_wire(physical, wire):
+    """The recorded input of a direct dispatch: its envelope, after a picture's staged paths
+    and before any held context."""
+    from store import _send_metadata
+    from tell_proof import trigger_wire
+
+    for row in reversed(physical):
+        proof = (_send_metadata(row) or {}).get("_input_proof")
+        if isinstance(proof, dict) and isinstance(proof.get("wire_text"), str):
+            trigger = trigger_wire({**proof, "text": proof["wire_text"]}) or ""
+            # The paths' caption is trimmed and composed before it is typed.
+            caption = unicodedata.normalize("NFC", wire.strip())
+            if trigger == wire or row["attachments_json"] != "[]" and trigger.endswith(": " + caption):
+                return proof["wire_text"]
+            return None
+    return None
+
+
 def direct_dispatch_user_proof(conn, route):
     """Prove consumption of the exact direct operator dispatch in its current seat.
 
@@ -1769,17 +1827,31 @@ def direct_dispatch_user_proof(conn, route):
     excludes these wires; only this route may opt in to the structured USER check.
     """
     from store import (_effective_send_receipt_row, _history_lifecycle_conn,
-                       _physical_send_rows, _proved_send_user_conn, _send_attempt_lifecycle)
-    from tell_proof import send_proofs
+                       _physical_send_rows, _proved_send_user_conn, _retained_send_events,
+                       _send_attempt_lifecycle)
+    from tell_proof import is_primary_claude_input, send_proofs
 
     if (route["routing_state"] != "resolved" or route["delivery_state"] not in {"committed_pending", "uncertain"}
             or not str(route["actor_stream_id"] or "").startswith("operator:")):
         return None
-    payload = json.loads(route["route_json"] or "{}")
+    try:
+        payload = json.loads(route["route_json"] or "{}")
+    except (TypeError, ValueError):
+        log.warning("Direct delivery malformed route row stream=%s dispatch=%s",
+                    route["stream_id"], route["dispatch_id"])
+        return None
+    if not isinstance(payload, dict):
+        log.warning("Direct delivery malformed route row stream=%s dispatch=%s",
+                    route["stream_id"], route["dispatch_id"])
+        return None
     if payload.get("admission_mode") != "direct_primary" or payload.get("desk_dispatch"):
         return None
     dispatch, target, generation = route["dispatch_id"], route["route_target"], route["route_target_generation"]
-    envelope = payload.get("direct_envelope") or {}
+    envelope = payload.get("direct_envelope")
+    if not isinstance(envelope, dict):
+        log.warning("Direct delivery malformed envelope stream=%s dispatch=%s",
+                    route["stream_id"], route["dispatch_id"])
+        return None
     wire = envelope.get("wire_body")
     if (not isinstance(wire, str) or not wire or envelope.get("dispatch_id") != dispatch
             or envelope.get("target_stream_id") != target or envelope.get("target_generation") != generation
@@ -1790,10 +1862,21 @@ def direct_dispatch_user_proof(conn, route):
     except ValueError:
         return None
     scope = _history_lifecycle_conn(conn, target, None)
-    if scope[1] != generation:
+    if (not isinstance(scope, tuple) or len(scope) != 2
+            or not isinstance(scope[0], str) or not scope[0]
+            or not isinstance(scope[1], str) or scope[1] != generation):
+        log.warning("Direct delivery lifecycle unavailable stream=%s dispatch=%s",
+                    route["stream_id"], route["dispatch_id"])
         return None
-    deliveries = [data["delivery"] for data, _ in send_proofs(conn, target, wire, scope=scope)]
-    owned = [d for d in deliveries if d["_send_request_id"] == dispatch and d["text"] == wire
+    latest = _effective_send_receipt_row(conn, target, dispatch)
+    typed = latest and _typed_dispatch_wire(
+        _physical_send_rows(conn, target, (dispatch, latest["receipt_id"])), wire)
+    if not typed:
+        return None
+    # Only the bare envelope belongs to its route. Any longer input needs its send's own stamp.
+    direct = dispatch if typed == wire else None
+    deliveries = [data["delivery"] for data, _ in send_proofs(conn, target, typed, scope=scope)]
+    owned = [d for d in deliveries if d["_send_request_id"] == dispatch and d["text"] == typed
              and d.get("from_stream_id") == route["stream_id"]]
     if len(owned) != 1:
         return None
@@ -1802,18 +1885,21 @@ def direct_dispatch_user_proof(conn, route):
     physical = _physical_send_rows(conn, target, (dispatch, receipt_id))
     if not physical or _send_attempt_lifecycle(conn, physical) != scope:
         return None
-    latest = _effective_send_receipt_row(conn, target, dispatch)
-    if (latest is None or latest["receipt_id"] != receipt_id or latest["from_stream_id"] != route["stream_id"]
+    if (latest["receipt_id"] != receipt_id or latest["from_stream_id"] != route["stream_id"]
             or latest["state"] not in {"accepted", "landed"} or latest["reason"] == "front_desk_held"):
         return None
     occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True,
-                                        direct_dispatch_id=dispatch)
+                                        direct_dispatch_id=direct)
     if occurrence is not None:
         return occurrence, latest, True
-    occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, direct_dispatch_id=dispatch)
-    if occurrence is not None:
-        return occurrence, latest, False
-    return None
+    occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, direct_dispatch_id=direct)
+    if occurrence is None:
+        return None
+    if direct is None:
+        members = [_retained_send_events(conn, member) for member in occurrence.member_ids]
+        if not all(row and is_primary_claude_input(json.loads(row["event_json"])) for row in members):
+            return None
+    return occurrence, latest, False
 
 
 def _closed_bound_target_conn(conn, target, generation):
@@ -2110,8 +2196,8 @@ def _activity_summary_conn(conn, stream_id, *, strict):
                CASE WHEN wanted.value THEN r.dispatch_id END AS dispatch_id,
                CASE WHEN wanted.value THEN r.error_code END AS error_code,
                CASE WHEN wanted.value THEN r.route_json END AS route_json,
-               json_extract(NULLIF(r.route_json,''),'$.lane_id') AS lane_id,
-               CASE WHEN ? AND NOT wanted.value THEN NULLIF(r.route_json,'')->'$.desk_dispatch' END AS desk_dispatch
+               CASE WHEN json_valid(r.route_json) THEN json_extract(r.route_json,'$.lane_id') END AS lane_id,
+               CASE WHEN ? AND NOT wanted.value AND json_valid(r.route_json) THEN r.route_json->'$.desk_dispatch' END AS desk_dispatch
         FROM json_each(?) wanted CROSS JOIN v2_assistant_composite_routes r
         WHERE r.stream_id=? AND r.input_identity=wanted.key
         """, (strict, detail_keys, stream_id))}
@@ -2127,11 +2213,15 @@ def _activity_summary_conn(conn, stream_id, *, strict):
         ORDER BY reply_to_message_id, created_at, event_id
         """, (stream_id, visible_json)):
         publications.setdefault(row["reply_to_message_id"], []).append(row)
-    summary = summarize_activity({
-        identity: project_input(details[identity], publications.get(identity, ()), lanes.get(identity, ()),
-                                strict_publication=strict)
-        for identity in visible_ids
-    })
+    projected = {}
+    for identity in visible_ids:
+        try:
+            projected[identity] = project_input(
+                details[identity], publications.get(identity, ()), lanes.get(identity, ()),
+                strict_publication=strict)
+        except (AttributeError, TypeError, ValueError):
+            log.warning("Assistant activity row unavailable stream=%s input=%s", stream_id, identity)
+    summary = summarize_activity(projected)
     summary["has_more"] = len(candidates) > len(visible)
     for identity, route in offscreen.items():
         attached = offscreen_lanes.get(identity, {})
@@ -3100,6 +3190,10 @@ class _RoutingStoreMixin:
             required = _home_thread_tags(conn, stream_id, pending_ids)
             if required:
                 base["required_thread_tags"] = required
+                import home_discussion
+                classified = set(json.loads(unfinished["member_ids_json"])) if unfinished else set()
+                if home_discussion.enabled(conn) and (needed := sorted(required.keys() - classified)):
+                    base["home_decisions_required"] = needed
             if unfinished is None:
                 if pending_ids:
                     key = "classify:" + pending[0]["dispatch_id"]

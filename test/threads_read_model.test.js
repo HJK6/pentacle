@@ -81,6 +81,18 @@ test('only a full current input exposes its media in the thread conversation', (
   assert.equal(readAssistantHistoryPage(earlier, earlier.source_thread_id, earlier.stream_id).entries[0].attachments, undefined);
 });
 
+test('only the exact undelivered value on a full current input reaches its row', () => {
+  const input = { ...wire.timeline.entries[1], delivery: 'not_delivered' };
+  const page = patch => ({ ...wire.timeline, entries: [{ ...input, ...patch }, ...wire.timeline.entries.slice(2)] });
+  const first = patch => readTimelinePage(page(patch)).entries[0];
+  assert.equal(first({}).delivery, 'not_delivered');
+  for (const delivery of [undefined, null, true, '', 'failed', 'delivered', 'failed_after_delivery', 'Not_delivered', ['not_delivered']])
+    assert.equal(Object.hasOwn(first({ delivery }), 'delivery'), false, String(delivery));
+  for (const patch of [{ source_missing: true }, { full_text: false }, { subject_kind: 'direct_message' },
+    { subject_kind: 'publication', entry_kind: 'publication' }, { subject_kind: 'thread_event', entry_kind: 'thread_event' }])
+    assert.equal(Object.hasOwn(first(patch), 'delivery'), false, JSON.stringify(patch));
+});
+
 test('lane groups preserve identity through equal titles, missing and unresolved inventory', () => {
   const row = (id, lane) => ({ ...wire.list.threads[0], thread_id: id, canonical_thread_id: id,
     filing: lane === undefined ? undefined : { home_lane: lane, color_key: 'gray', linked_lanes: ['elsewhere'] } });

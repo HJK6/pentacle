@@ -257,8 +257,9 @@ export function projectDotAt(p: MapPoint, size: number, index: number, count: nu
   const radius = size / 2 + 7;
   return { x: p.x + radius * Math.cos(angle), y: p.y + radius * Math.sin(angle) };
 }
-/** Interpolate radius and shortest angle, keeping nodes from cutting through the hub. */
+/** Interpolate radius and shortest angle, keeping nodes from cutting through the hub. A place that does not move stays exactly put. */
 export function mapSwing(a: MapPoint, b: MapPoint, t: number): MapPoint {
+  if (a.x === b.x && a.y === b.y) return { x: a.x, y: a.y };
   const ra = Math.hypot(a.x, a.y), rb = Math.hypot(b.x, b.y), start = Math.atan2(a.y, a.x);
   const delta = ((Math.atan2(b.y, b.x) - start + 3 * Math.PI) % (2 * Math.PI)) - Math.PI;
   const radius = ra + (rb - ra) * t, angle = start + delta * t;
@@ -288,52 +289,73 @@ export function projectConnector(ids: readonly string[], positions: ReadonlyMap<
   return path || null;
 }
 
-type ProjectNode = MapName & { entry: ReadableLaneEntry; group?: string; inner?: boolean };
+type ProjectNode = MapName & { entry: ReadableLaneEntry; group?: string };
 type ProjectPlace = MapPoint & { node: ProjectNode; ring: 'in' | 'out' };
 type ProjectPlan = {
   cx: number; cy: number; height: number; radius: number; outerRadius: number; size: number; hub: number;
   inner: MapPoint[]; outer: OuterNode[]; links: MapLink[]; innerBoxes?: MapBox[];
 };
-type ProjectState = { plans: Record<string, ProjectPlan>; at: Record<string, Record<string, ProjectPlace>>; dots: Record<string, string[]>; names: Record<string, { x: number; y: number; title: string } | null> };
+/**
+ * `back` names, for each state, the outer places that step back while it is shown: a lane or project by its id, a +N as `+busy`
+ * or `+quiet`. They keep their place in `at` and `outer` and are not drawn, pressed or focused in that state, so every reader of
+ * `at` or `outer` that means the places shown (drawing, pressing, focus, a name's room, a no-touch check) skips them.
+ */
+type ProjectState = { plans: Record<string, ProjectPlan>; at: Record<string, Record<string, ProjectPlace>>; dots: Record<string, string[]>; names: Record<string, { x: number; y: number; title: string } | null>; back: Record<string, string[]> };
 type RelativePlace = MapPoint & { node?: ProjectNode; chip?: { tone: 'busy' | 'quiet'; ids: string[] }; box: MapBox };
-type RelativePlan = { radius: number; size: number; inner: (MapPoint & { node: ProjectNode; box: MapBox })[]; outer: RelativePlace[]; outerRadius: number; top: number; bottom: number; pad: number; minHeight: number };
+/** `active`, `extra` and `quiet` are who stands on each ring, in the order the rings take them. */
+type RelativePlan = { radius: number; size: number; inner: (MapPoint & { node: ProjectNode; box: MapBox })[]; outer: RelativePlace[]; outerRadius: number; top: number; bottom: number; pad: number; minHeight: number;
+  active: ProjectNode[]; extra: ProjectNode[]; quiet: ProjectNode[] };
 const angleClock = (p: MapPoint) => (Math.atan2(p.x, -p.y) * 180 / Math.PI + 360) % 360;
 const angleDistance = (a: number, b: number) => { const d = Math.abs(a - b) % 360; return Math.min(d, 360 - d); };
 const touches = (a: MapBox, b: MapBox, gap: number) => a[0] < b[2] + gap && b[0] < a[2] + gap && a[1] < b[3] + gap && b[1] < a[3] + gap;
 const expandProjectBox = (box: MapBox, x: number, y: number, size: number, node?: ProjectNode): MapBox => node?.entry.project && !node.group ? [Math.min(box[0], x - size / 2 - 11), y - size / 2 - 11, Math.max(box[2], x + size / 2 + 11), box[3] + 11] : box;
-type PlanHint = { minRadius: number; previous?: Record<string, { ring: 'in' | 'out'; deg: number; r: number }>; anchor?: { ring: 'in' | 'out'; rad: number; deg: number; r: number } };
+/** An open project's plan starts from the closed plan; `anchor` is where the project stood on it and `members` are its lanes. */
+type PlanHint = { minRadius: number; closed?: RelativePlan; anchor?: { id: string; ring: 'in' | 'out'; rad: number; deg: number }; members?: ProjectNode[] };
+/* An open project's outer circle: each place may sway this far from where the rule below aims it, tried in these steps (degrees). */
+const SWAY = 60, SWAY_STEP = 2, MEMBER_WEIGHT = 4, MAX_UNIT = 36;
 function projectPlan(nodes: ProjectNode[], width: number, hint: PlanHint): RelativePlan {
-  const busy = nodes.filter(n => n.inner ?? (n.entry.cls === 'working' || n.entry.cls === 'moving'));
-  const quiet = readableByActivity(nodes.filter(n => !(n.inner ?? (n.entry.cls === 'working' || n.entry.cls === 'moving'))), n => n.entry.stamp);
-  const recent = (group: ProjectNode[]) => readableByActivity(group, n => n.entry.stamp);
-  const ranked = [...recent(busy.filter(n => n.entry.question)), ...recent(busy.filter(n => !n.entry.question && n.entry.cls === 'working')), ...recent(busy.filter(n => !n.entry.question && n.entry.cls !== 'working'))];
-  const active = busy.length <= 6 || busy.some(n => n.group) ? busy.slice(0, 8) : ranked.slice(0, 6);
-  const extra = ranked.filter(n => !active.includes(n));
+  let active: ProjectNode[], extra: ProjectNode[], quiet: ProjectNode[];
+  const closed = hint.closed, anchor = hint.anchor;
+  if (closed && anchor) {
+    // Each ring holds who it holds on the closed map, the project replaced by its lanes. An opened inner ring holds at most
+    // eight: the project's own lanes first, then the others in order. The rest are left out until it closes.
+    const swap = (list: ProjectNode[]) => list.flatMap(n => n.id === anchor.id ? hint.members! : [n]);
+    const kept = new Set([...hint.members!, ...closed.active.filter(n => n.id !== anchor.id)].slice(0, 8));
+    active = swap(closed.active).filter(n => kept.has(n)); extra = swap(closed.extra); quiet = swap(closed.quiet);
+  } else {
+    const isBusy = (n: ProjectNode) => n.entry.cls === 'working' || n.entry.cls === 'moving';
+    const busy = nodes.filter(isBusy), recent = (group: ProjectNode[]) => readableByActivity(group, n => n.entry.stamp);
+    const ranked = [...recent(busy.filter(n => n.entry.question)), ...recent(busy.filter(n => !n.entry.question && n.entry.cls === 'working')), ...recent(busy.filter(n => !n.entry.question && n.entry.cls !== 'working'))];
+    active = busy.length <= 6 ? busy : ranked.slice(0, 6);
+    extra = ranked.filter(n => !active.includes(n));
+    quiet = readableByActivity(nodes.filter(n => !isBusy(n)), n => n.entry.stamp);
+  }
   const indexes = active.flatMap((n, i) => n.group ? [i] : []);
   const rot = indexes.length && hint.anchor?.ring === 'in' ? hint.anchor.rad - (-Math.PI / 2 + 2 * Math.PI * (indexes.reduce((a, b) => a + b, 0) / indexes.length) / active.length) : 0;
   const wide = !quiet.length && !extra.length;
   const size = wide ? 52 : 46;
-  const radius = wide ? (active.length > 6 ? 118 : 108) : active.length <= 4 ? 94 : active.length === 5 ? 96 : active.length === 6 ? 98 : 104;
-  const inner = active.map((node, i) => {
+  // A project that opens on the outer circle leaves the inner ring as the closed map has it.
+  const still = closed && anchor?.ring === 'out' ? closed : undefined;
+  const radius = still ? still.radius : wide ? (active.length > 6 ? 118 : 108) : active.length <= 4 ? 94 : active.length === 5 ? 96 : active.length === 6 ? 98 : 104;
+  const inner = still ? still.inner : active.map((node, i) => {
     const angle = -Math.PI / 2 + rot + 2 * Math.PI * i / active.length, x = radius * Math.cos(angle), y = radius * Math.sin(angle);
     const base = wide ? [x - Math.max(size / 2, Math.min(124, 12 + 7.1 * node.title.length) / 2), y - size / 2, x + Math.max(size / 2, Math.min(124, 12 + 7.1 * node.title.length) / 2), y + size / 2 + 5 + 16 * Math.ceil(7.1 * node.title.length / 112) + 13] as MapBox : innerBox(x, y, node.title);
     return { node, x, y, box: expandProjectBox(base, x, y, size, node) };
   });
   if (wide) {
     const boxes: MapBox[] = [[-radius - size / 2, -radius - size / 2, radius + size / 2, radius + size / 2], ...inner.map(p => p.box)];
-    return { radius, size, inner, outer: [], outerRadius: 0, top: Math.min(...boxes.map(b => b[1])), bottom: Math.max(...boxes.map(b => b[3])), pad: 24, minHeight: 404 };
+    return { radius, size, inner, outer: [], outerRadius: 0, top: Math.min(...boxes.map(b => b[1])), bottom: Math.max(...boxes.map(b => b[3])), pad: 24, minHeight: 404, active, extra, quiet };
   }
   const edge = width / 2 - 3, maxRadius = Math.min(200, width / 2 - 26), total = extra.length + quiet.length;
   // Measure each label once. The exhaustive candidate search below only moves these boxes;
   // flat arrays avoid allocating a box and callback closures for every attempted placement.
   const outerNodes = [...extra, ...quiet], E = extra.length, Q = quiet.length, busyChip = total, quietChip = total + 1;
-  const half = new Float64Array(total + 2), above = new Float64Array(total + 2), lines = new Int32Array(total + 2), padded = new Uint8Array(total + 2);
+  const half = new Float64Array(total + 2), above = new Float64Array(total + 2), below = new Float64Array(total + 2);
   outerNodes.forEach((node, i) => {
     const box = expandProjectBox(outerBox(0, 0, node.title), 0, 0, 40, node);
-    half[i] = box[2]; above[i] = -box[1]; lines[i] = wrapName(node.title, OUTER.per).slice(0, OUTER.lines).length;
-    padded[i] = node.entry.project && !node.group ? 1 : 0;
+    half[i] = box[2]; above[i] = -box[1]; below[i] = box[3];
   });
-  half[busyChip] = half[quietChip] = above[busyChip] = above[quietChip] = 20;
+  half[busyChip] = half[quietChip] = above[busyChip] = above[quietChip] = below[busyChip] = below[quietChip] = 20;
   const fixed = Float64Array.from(inner.flatMap(p => p.box));
   type Units = { sin: Float64Array; cos: Float64Array; order: number[] };
   const unitCache = new Map<string, Units>();
@@ -352,9 +374,7 @@ function projectPlan(nodes: ProjectNode[], width: number, hint: PlanHint): Relat
     const left = new Float64Array(places), right = new Float64Array(places), top = new Float64Array(places), bottom = new Float64Array(places);
     for (let i=0;i<places;i++) {px[i]=ro*units.sin[i];py[i]=-ro*units.cos[i];}
     const put = (item: number, i: number) => {
-      const x=px[i], y=py[i], l=x-half[item], r=x+half[item], t=y-above[item];
-      let b=item<total ? y+20+OUTER.gap+lines[item]*OUTER.lh : y+20;
-      if (padded[item]) b += 11;
+      const x=px[i], y=py[i], l=x-half[item], r=x+half[item], t=y-above[item], b=y+below[item];
       if (l < -edge || r > edge) return false;
       for (let f=0;f<fixed.length;f+=4) if (l<fixed[f+2]+5 && fixed[f]<r+5 && t<fixed[f+3]+5 && fixed[f+1]<b+5) return false;
       for (let j=0;j<places;j++) if (at[j]>=0 && l<right[j]+3 && left[j]<r+3 && t<bottom[j]+3 && top[j]<b+3) return false;
@@ -374,24 +394,164 @@ function projectPlan(nodes: ProjectNode[], width: number, hint: PlanHint): Relat
     }
     return result;
   };
-  const cost = (places: RelativePlace[], r: number) => {
-    let c = 0; const group = places.filter(p => p.node?.group);
-    for (const p of places) { const before = p.node && hint.previous?.[p.node.id]; if (before?.ring === 'out') c += angleDistance(angleClock(p), before.deg) ** 2 + 4 * (r - before.r) ** 2; }
-    if (group.length && hint.anchor?.ring === 'out') { const centre = { x: group.reduce((a, p) => a + p.x, 0), y: group.reduce((a, p) => a + p.y, 0) }; c += 2 * group.length * (angleDistance(angleClock(centre), hint.anchor.deg) ** 2 + 4 * (r - hint.anchor.r) ** 2); }
-    return c;
+  const placeAt = (item: number, x: number, y: number): RelativePlace => {
+    const node = outerNodes[item] as ProjectNode | undefined;
+    return { ...(node ? { node } : {}), x, y, box: expandProjectBox(outerBox(x, y, node?.title), x, y, 40, node) };
   };
-  let best: { places: RelativePlace[]; r: number; cost: number } | undefined;
-  for (let n = Math.min(total, 18); n > 0 && !best; n--) for (let k = n; k <= Math.min(20, n + 4) && !(best && !hint.previous); k++)
-    for (let r = Math.min(Math.max(150, hint.minRadius), maxRadius); r <= maxRadius && !(best && !hint.previous); r += 4)
-      for (let turn = 0; turn < 360 / k && !(best && !hint.previous); turn += 180 / k) for (const dir of [1, -1]) {
-        if (best && !hint.previous) break;
-        const places = seat(n, k, r, turn, dir); if (!places) continue;
-        const value = hint.previous ? cost(places, r) : 0;
-        if (!best || value < best.cost) best = { places, r, cost: value };
+  /**
+   * The outer circle of a project that opens on it. Nothing is searched afresh: every place starts from where it stood on
+   * the closed map. The project's lanes stand next to each other in order, centred where the project stood, each name 8
+   * clear of the one before it and as close as steps of 2 degrees allow, never wider apart than a unit, with a unit and a
+   * half clear on each side; the other places keep their order and close up evenly over the rest of the circle (a unit is
+   * the circle shared by all places and one spare, at most 36 degrees, so a sparse circle does not move). Each place then
+   * sways the least it must (squared degrees, a project's lanes weighing four times) to clear the edge, the inner names and
+   * its neighbours, the project's lanes still 8 apart.
+   * Of the circles from the closed map's radius outward, the one with the least sway is taken, so a map with room for it
+   * keeps still. If the places cannot all stand on any, the least recent quiet lanes fold into +N, then busy lanes, as on
+   * the closed map; the open project's own lanes fold last.
+   */
+  const reseat = (closed: RelativePlan): { places: RelativePlace[]; r: number } | null => {
+    const start = Math.min(Math.max(150, hint.minRadius, closed.outerRadius), maxRadius), anchor = hint.anchor!.deg;
+    const was = new Map<string, number>();
+    for (const p of [...closed.inner, ...closed.outer]) if (p.node) was.set(p.node.id, angleClock(p));
+    const chipWas: Record<'busy' | 'quiet', number | undefined> = { busy: undefined, quiet: undefined };
+    for (const p of closed.outer) if (p.chip) chipWas[p.chip.tone] = angleClock(p);
+    const tone = (i: number) => i < E ? 'busy' as const : 'quiet' as const;
+    const hidden = new Set<number>();
+    outerNodes.forEach((node, i) => { if (!node.group && !was.has(node.id)) hidden.add(i); });
+    const down = (from: number, to: number, group: boolean) => Array.from({ length: from - to }, (_, k) => from - 1 - k).filter(i => !!outerNodes[i].group === group);
+    const foldable = [...down(total, E, false), ...down(E, 0, false), ...down(total, 0, true)].filter(i => !hidden.has(i));
+    const span = Math.hypot(2 * Math.max(...half) + 8, Math.max(...above) + Math.max(...below) + 8);
+    const W = 2 * SWAY / SWAY_STEP + 1, mid = SWAY / SWAY_STEP;
+    type Aim = { item: number; target: number; weight: number };
+    const settle = (round: Aim[], ro: number): { places: (RelativePlace & { item: number })[]; sway: number } | null => {
+      const n = round.length, reach = 2 * Math.asin(Math.min(1, span / (2 * ro))) * 180 / Math.PI;
+      if (!n) return { places: [], sway: 0 };
+      // The places are walked once round the circle in order, starting after the widest gap between their aims,
+      // where the first and the last are least likely to meet.
+      let cut = 0;
+      for (let i = 1, widest = round[0].target + 360 - round[n - 1].target; i < n; i++) if (round[i].target - round[i - 1].target > widest) { widest = round[i].target - round[i - 1].target; cut = i; }
+      const aims = [...round.slice(cut), ...round.slice(0, cut).map(aim => ({ ...aim, target: aim.target + 360 }))];
+      const px = new Float64Array(n * W), py = new Float64Array(n * W), ok = new Uint8Array(n * W);
+      const angle = (i: number, k: number) => aims[i].target + (k - mid) * SWAY_STEP;
+      for (let i = 0; i < n; i++) for (let k = 0; k < W; k++) {
+        const t = angle(i, k) * Math.PI / 180, x = ro * Math.sin(t), y = -ro * Math.cos(t), item = aims[i].item, at = i * W + k;
+        const l = x - half[item], r = x + half[item], top = y - above[item], b = y + below[item];
+        px[at] = x; py[at] = y; ok[at] = l < -edge || r > edge ? 0 : 1;
+        for (let f = 0; f < fixed.length && ok[at]; f += 4) if (l < fixed[f + 2] + 5 && fixed[f] < r + 5 && top < fixed[f + 3] + 5 && fixed[f + 1] < b + 5) ok[at] = 0;
       }
+      // Two lanes of the opened project keep 8 between them, as their aims do; any other two places keep 3.
+      const clear = (a: number, b: number) => {
+        const p = aims[(a / W) | 0].item, q = aims[(b / W) | 0].item, g = outerNodes[p]?.group && outerNodes[q]?.group ? 8 : 3;
+        return !(px[a] - half[p] < px[b] + half[q] + g && px[b] - half[q] < px[a] + half[p] + g && py[a] - above[p] < py[b] + below[q] + g && py[b] - above[q] < py[a] + below[p] + g);
+      };
+      const moved = (i: number, k: number) => aims[i].weight * ((k - mid) * SWAY_STEP) ** 2;
+      // cost[i * W + k] is the least sway of places 0 to i with place i at its angle k, each clear of the one before it.
+      const cost = new Float64Array(n * W), from = new Int16Array(n * W), low = new Float64Array(W), lowAt = new Int16Array(W);
+      for (let k = 0; k < W; k++) cost[k] = ok[k] ? moved(0, k) : Infinity;
+      for (let i = 1; i < n; i++) {
+        const before = (i - 1) * W;
+        for (let k = 0, run = Infinity, runAt = -1; k < W; k++) { if (cost[before + k] < run) { run = cost[before + k]; runAt = k; } low[k] = run; lowAt[k] = runAt; }
+        for (let k = 0; k < W; k++) {
+          const here = i * W + k, a = angle(i, k);
+          let c = Infinity, at = -1;
+          if (ok[here]) {
+            // Places further back than `reach` cannot touch this one, so only the best of them is looked at.
+            const far = Math.min(W - 1, Math.floor((a - reach - aims[i - 1].target) / SWAY_STEP) + mid);
+            if (far >= 0 && low[far] < c) { c = low[far]; at = lowAt[far]; }
+            for (let kk = Math.max(0, far + 1); kk < W && angle(i - 1, kk) < a; kk++) if (cost[before + kk] < c && clear(here, before + kk)) { c = cost[before + kk]; at = kk; }
+            c += moved(i, k);
+          }
+          cost[here] = c; from[here] = at;
+        }
+      }
+      // The least sway whose last place also stays clear of the first, and whose places further apart are clear too.
+      const last = (n - 1) * W, ends = Array.from({ length: W }, (_, k) => k).filter(k => cost[last + k] < Infinity).sort((a, b) => cost[last + a] - cost[last + b] || a - b);
+      for (const end of ends) {
+        const ks = [end];
+        for (let i = n - 1; i > 0; i--) ks.unshift(from[i * W + ks[0]]);
+        if (n > 1 && !(angle(n - 1, end) < angle(0, ks[0]) + 360 && clear(last + end, ks[0]))) continue;
+        if (ks.some((ka, i) => ks.some((kb, j) => j > i + 1 && !(i === 0 && j === n - 1) && !clear(i * W + ka, j * W + kb)))) continue;
+        return { places: ks.map((k, i) => ({ ...placeAt(aims[i].item, px[i * W + k], py[i * W + k]), item: aims[i].item })), sway: cost[last + end] };
+      }
+      return null;
+    };
+    for (;;) {
+      const shown = outerNodes.map((_, i) => i).filter(i => !hidden.has(i)), members = shown.filter(i => outerNodes[i].group);
+      const others = shown.filter(i => !outerNodes[i].group).map(i => ({ item: i, was: was.get(outerNodes[i].id)! }));
+      const chips = ([['busy', busyChip], ['quiet', quietChip]] as const).filter(([t]) => [...hidden].some(i => tone(i) === t));
+      for (const [t, item] of chips) others.push({ item, was: chipWas[t] ?? anchor });
+      let aimsAt: (ro: number) => Aim[];
+      if (members.length) {
+        const m = members.length, unit = Math.min(360 / (others.length + m + 1), MAX_UNIT);
+        const boxOn = (item: number, deg: number, ro: number): MapBox => { const t = deg * Math.PI / 180, x = ro * Math.sin(t), y = -ro * Math.cos(t); return [x - half[item], y - above[item], x + half[item], y + below[item]]; };
+        const rest = others.map(o => ({ item: o.item, off: (o.was - anchor + 720) % 360 })).sort((a, b) => a.off - b.off);
+        aimsAt = ro => {
+          // The gaps between the lanes, measured where they will stand: centred on the anchor on the circle of radius ro. Each gap
+          // is the least whole number of steps, or a unit, that keeps its two lanes 8 apart; a gap changing recentres the
+          // rest, so the gaps are settled again until none changes, then grown where a pair still comes closer than 8.
+          const gaps = members.map((_, j): number => j ? SWAY_STEP : 0);
+          const offsets = () => gaps.reduce<number[]>((offs, gap, j) => [...offs, j ? offs[j - 1] + gap : 0], []);
+          const close = (j: number) => { const offs = offsets(), from = anchor - offs[m - 1] / 2; return touches(boxOn(members[j - 1], from + offs[j - 1], ro), boxOn(members[j], from + offs[j], ro), 8); };
+          for (let round = 0, changed = true; changed && round < 2 * m; round++) {
+            changed = false;
+            for (let j = 1; j < m; j++) {
+              const was = gaps[j];
+              for (gaps[j] = SWAY_STEP; gaps[j] < unit && close(j); gaps[j] = Math.min(gaps[j] + SWAY_STEP, unit));
+              if (gaps[j] !== was) changed = true;
+            }
+          }
+          for (let j = 1; j < m;) if (gaps[j] < unit && close(j)) { gaps[j] = Math.min(gaps[j] + SWAY_STEP, unit); j = 1; } else j++;
+          const offs = offsets(), spread = offs[m - 1], side = spread / 2 + 1.5 * unit;
+          const beside = (off: number) => Math.min(Math.max(off, side), 360 - side);
+          const lo = rest.length ? rest[0].off : 0, hi = rest.length ? rest[rest.length - 1].off : 0, a = beside(lo), b = beside(hi);
+          return [...members.map((item, j) => ({ item, target: anchor - spread / 2 + offs[j], weight: MEMBER_WEIGHT })),
+            ...rest.map(o => ({ item: o.item, target: anchor + (hi > lo ? a + (o.off - lo) * (b - a) / (hi - lo) : a), weight: 1 }))];
+        };
+      } else { const aims = others.sort((a, b) => a.was - b.was).map(o => ({ item: o.item, target: o.was, weight: 1 })); aimsAt = () => aims; }
+      // The circle that lets the places sway least is taken, the narrower of equals; every state then takes the widest.
+      let settled: ReturnType<typeof settle> = null, ro = start;
+      for (let r = start; r <= maxRadius && settled?.sway !== 0; r += 4) {
+        const tried = settle(aimsAt(r), r);
+        if (tried && (!settled || tried.sway < settled.sway)) { settled = tried; ro = r; }
+      }
+      if (settled) return {
+        places: settled.places.map(({ item, ...place }) => {
+          const ids = (t: 'busy' | 'quiet') => outerNodes.flatMap((node, j) => hidden.has(j) && tone(j) === t ? [node.id] : []);
+          return item === busyChip ? { ...place, chip: { tone: 'busy' as const, ids: ids('busy') } } : item === quietChip ? { ...place, chip: { tone: 'quiet' as const, ids: ids('quiet') } } : place;
+        }), r: ro,
+      };
+      // Fold the next lane. A +N never counts one lane while another of its kind can join it.
+      const fold = () => {
+        const next = foldable.shift();
+        if (next === undefined) return false;
+        if (chipWas[tone(next)] === undefined) chipWas[tone(next)] = was.get(outerNodes[next].id) ?? anchor;
+        hidden.add(next);
+        return true;
+      };
+      const first = foldable[0];
+      if (!fold()) return null;
+      if ([...hidden].filter(i => tone(i) === tone(first)).length === 1 && foldable.length && tone(foldable[0]) === tone(first) && !outerNodes[foldable[0]].group === !outerNodes[first].group) fold();
+    }
+  };
+  const search = (): { places: RelativePlace[]; r: number } | null => {
+    for (let n = Math.min(total, 18); n > 0; n--) for (let k = n; k <= Math.min(20, n + 4); k++)
+      for (let r = Math.min(Math.max(150, hint.minRadius), maxRadius); r <= maxRadius; r += 4)
+        for (let turn = 0; turn < 360 / k; turn += 180 / k) for (const dir of [1, -1]) {
+          const places = seat(n, k, r, turn, dir);
+          if (places) return { places, r };
+        }
+    return null;
+  };
+  // A project that opens on the inner ring leaves the outer circle as the closed map has it.
+  const best = closed && anchor ? anchor.ring === 'in' ? { places: closed.outer, r: closed.outerRadius } : reseat(closed) ?? search() : search();
   const outer = best?.places ?? [];
-  return { radius, size, inner, outer, outerRadius: best?.r ?? 0, top: Math.min(-size / 2, ...inner.map(p => p.box[1]), ...outer.map(p => p.box[1])), bottom: Math.max(size / 2, ...inner.map(p => p.box[3]), ...outer.map(p => p.box[3])), pad: 18, minHeight: 0 };
+  return { radius, size, inner, outer, outerRadius: best?.r ?? 0, top: Math.min(-size / 2, ...inner.map(p => p.box[1]), ...outer.map(p => p.box[1])), bottom: Math.max(size / 2, ...inner.map(p => p.box[3]), ...outer.map(p => p.box[3])), pad: 18, minHeight: 0, active, extra, quiet };
 }
+/* An opened project's name: about 7 either side of its line and 14 plus 6.9 a letter wide. Round an outer project's line it may
+   stand on the circle, then just outside or inside it, at these offsets (the mock's of 2026-12-19). */
+const nameBox = (x: number, y: number, title: string): MapBox => { const w = 14 + 6.9 * title.length; return [x - w / 2, y - 7, x + w / 2, y + 7]; };
+const NAME_OFFSETS = [0, 18, -18, 28, -28, 38, -38, 48];
 /** Compute the closed layout and the layout for every project visible on it. */
 export function lanesMapStates(entries: ReadableLaneEntry[], width: number): ProjectState {
   const ranked = readableMapEntries(entries);
@@ -400,9 +560,10 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
     const raw = single ? mapLayout(ranked.inner.length, width) : ringedMapLayout(ranked.inner, ranked.extra, ranked.quiet, width);
     const plan = raw as ProjectPlan;
     const at: Record<string, ProjectPlace> = {};
-    ranked.inner.forEach((entry, i) => { at[entry.id] = { ...raw.inner[i], node: {id: entry.id, title: entry.title, entry}, ring: 'in' }; });
-    if (!single) (raw as ReturnType<typeof ringedMapLayout>).outer.forEach(place => { if (place.kind === 'lane') { const entry = entries.find(e => e.id === place.id)!; at[entry.id] = { x: place.x, y: place.y, node: {id: entry.id, title: entry.title, entry}, ring: 'out' }; } });
-    return { plans: { '': plan }, at: { '': at }, dots: {}, names: {} };
+    // Places are relative to the hub, as in every state below.
+    ranked.inner.forEach((entry, i) => { at[entry.id] = { x: raw.inner[i].x - raw.cx, y: raw.inner[i].y - raw.cy, node: {id: entry.id, title: entry.title, entry}, ring: 'in' }; });
+    if (!single) (raw as ReturnType<typeof ringedMapLayout>).outer.forEach(place => { if (place.kind === 'lane') { const entry = entries.find(e => e.id === place.id)!; at[entry.id] = { x: place.x - raw.cx, y: place.y - raw.cy, node: {id: entry.id, title: entry.title, entry}, ring: 'out' }; } });
+    return { plans: { '': plan }, at: { '': at }, dots: {}, names: {}, back: { '': [] } };
   }
   const top: ProjectNode[] = entries.map(entry => ({id: entry.id, title: entry.title, entry}));
   const where = (plan: RelativePlan) => {
@@ -413,20 +574,25 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
   };
   const build = (minRadius: number) => {
     const closed = projectPlan(top, width, {minRadius}), plans: Record<string, RelativePlan> = {'': closed}, at: Record<string, Record<string, ProjectPlace>> = {'': where(closed)};
-    const previous: NonNullable<PlanHint['previous']> = {};
-    Object.values(at['']).forEach(p => { previous[p.node.id] = {ring:p.ring, deg:angleClock(p), r:Math.hypot(p.x,p.y)}; });
     for (const entry of entries.filter(e => e.project && at[''][e.id])) {
       const was = at[''][entry.id];
-      const nodes = top.flatMap(n => n.id !== entry.id ? [n] : entry.lanes.map(member => ({id: member.lane.lane_id, title: member.lane.title, group: entry.id, inner: was.ring === 'in', entry: {id: member.lane.lane_id, title: member.lane.title, project:null, lanes:[member], cls:member.cls as Exclude<LaneClass, 'parked'>, question:member.question, stamp:entry.stamp}})));
-      plans[entry.id] = projectPlan(nodes, width, { minRadius, previous, anchor: {ring:was.ring, rad:Math.atan2(was.y,was.x), deg:angleClock(was), r:Math.hypot(was.x,was.y)} });
+      const members: ProjectNode[] = entry.lanes.map(member => ({id: member.lane.lane_id, title: member.lane.title, group: entry.id, entry: {id: member.lane.lane_id, title: member.lane.title, project:null, lanes:[member], cls:member.cls as Exclude<LaneClass, 'parked'>, question:member.question, stamp:entry.stamp}}));
+      plans[entry.id] = projectPlan(top, width, { minRadius, closed, members, anchor: {id:entry.id, ring:was.ring, rad:Math.atan2(was.y,was.x), deg:angleClock(was)} });
       at[entry.id] = where(plans[entry.id]);
     }
     return {plans, at};
   };
-  let result = build(0);
-  const widest = Math.max(...Object.values(result.plans).map(p => p.outerRadius));
-  if (Object.values(result.plans).some(p => p.outerRadius && p.outerRadius < widest)) result = build(widest);
-  const all = Object.values(result.plans), cy = Math.max(...all.map(p => p.pad - p.top)), height = Math.max(...all.map(p => Math.max(p.minHeight, cy + p.bottom + p.pad))), cx = width / 2;
+  // Every state shares the widest outer circle any of them needs.
+  let result = build(0), widest = 0;
+  for (;;) {
+    widest = Math.max(...Object.values(result.plans).map(p => p.outerRadius));
+    if (!Object.values(result.plans).some(p => p.outerRadius && p.outerRadius < widest)) break;
+    result = build(widest);
+  }
+  // While a project on the inner ring is open, an outer place whose box comes closer than 3 to an inner box steps back.
+  const back: ProjectState['back'] = {};
+  for (const [key, plan] of Object.entries(result.plans)) back[key] = key && result.at[''][key].ring === 'in'
+    ? plan.outer.filter(p => plan.inner.some(q => touches(p.box, q.box, 3))).map(p => p.node ? p.node.id : `+${p.chip!.tone}`) : [];
   const dots: ProjectState['dots'] = {}, names: ProjectState['names'] = {};
   for (const entry of entries.filter(e => e.project)) {
     const was = result.at[''][entry.id], opened = result.at[entry.id];
@@ -435,16 +601,33 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
       return {id:l.lane.lane_id, delta};
     }).sort((a,b) => a.delta - b.delta).map(v => v.id);
     if (!opened) continue;
-    const plan = result.plans[entry.id], taken = [...plan.inner.map(p => p.box), ...plan.outer.map(p => p.box)], ps = dots[entry.id].map(id => opened[id]).filter(Boolean), w = 14 + 6.9 * entry.title.length;
-    const gaps = ps.slice(1).map((b, i) => {
+    // Only shown places count: a stepped-back place is not drawn in this state.
+    const plan = result.plans[entry.id], hidden = new Set(back[entry.id]), shownOuter = plan.outer.filter(p => !hidden.has(p.node ? p.node.id : `+${p.chip!.tone}`));
+    const taken = [...plan.inner.map(p => p.box), ...shownOuter.map(p => p.box)], ps = dots[entry.id].map(id => opened[id]).filter(Boolean);
+    const offsets = was.ring === 'out' ? NAME_OFFSETS : [0], spots: (MapPoint & { off: number })[] = [];
+    const spotsAt = (r: number, angle: number, off: number) => offsets.forEach((dr, k) => spots.push({x:(r+dr)*Math.cos(angle), y:(r+dr)*Math.sin(angle), off:off+k/10}));
+    ps.slice(1).forEach((b, i) => {
       const a = ps[i], r = (Math.hypot(a.x,a.y) + Math.hypot(b.x,b.y)) / 2, start = Math.atan2(a.y,a.x), delta = ((Math.atan2(b.y,b.x)-start+3*Math.PI)%(2*Math.PI))-Math.PI;
       // Opposite lanes have two equal gaps. Match the connector's clockwise tie break.
-      const angle = start + (delta <= -Math.PI + 1e-12 ? Math.PI : delta) / 2;
-      return {x:r*Math.cos(angle), y:r*Math.sin(angle), off:Math.abs(i+1-ps.length/2)};
+      spotsAt(r, start + (delta <= -Math.PI + 1e-12 ? Math.PI : delta) / 2, Math.abs(i+1-ps.length/2));
     });
-    const free = gaps.filter(g => { const box: MapBox = [g.x-w/2,g.y-7,g.x+w/2,g.y+7]; return box[0] > 4-width/2 && box[2] < width/2-4 && !taken.some(b => touches(box,b,1)); }).sort((a,b) => a.off-b.off || a.y-b.y)[0];
+    // A single shown lane on the outer circle has its project's name beside it, so that it reads as that lane's: the nearest
+    // place round the circle first, never at or past the next shown place (a +N included) on either side, at most SWAY away.
+    if (ps.length === 1 && was.ring === 'out') {
+      const lone = angleClock(ps[0]), offs = shownOuter.map(p => (angleClock(p) - lone + 360) % 360).filter(d => d > 1e-9);
+      const reach = { 1: Math.min(SWAY + SWAY_STEP, ...offs), [-1]: Math.min(SWAY + SWAY_STEP, ...offs.map(d => 360 - d)) };
+      for (let k = 1; k <= SWAY / SWAY_STEP; k++) for (const side of [1, -1] as const)
+        if (k * SWAY_STEP < reach[side] - 1e-9) spotsAt(Math.hypot(ps[0].x, ps[0].y), Math.atan2(ps[0].y, ps[0].x) + side * k * SWAY_STEP * Math.PI / 180, k);
+    }
+    const free = spots.filter(g => { const box = nameBox(g.x, g.y, entry.title); return box[0] > 4-width/2 && box[2] < width/2-4 && !taken.some(b => touches(box,b,1)); }).sort((a,b) => a.off-b.off || a.y-b.y)[0];
     names[entry.id] = free ? {x:free.x,y:free.y,title:entry.title} : null;
   }
+  // The hub stands where every state's places and its project's name fit, and the map is as tall as the tallest state.
+  const reach = Object.entries(result.plans).map(([key, plan]) => {
+    const name = names[key], box = name ? nameBox(name.x, name.y, name.title) : null;
+    return { plan, top: Math.min(plan.top, box ? box[1] : Infinity), bottom: Math.max(plan.bottom, box ? box[3] : -Infinity) };
+  });
+  const cy = Math.max(...reach.map(p => p.plan.pad - p.top)), height = Math.max(...reach.map(p => Math.max(p.plan.minHeight, cy + p.bottom + p.plan.pad))), cx = width / 2;
   const plans: Record<string, ProjectPlan> = {};
   for (const [key, plan] of Object.entries(result.plans)) {
     const inner = plan.inner.map(p => ({x:cx+p.x,y:cy+p.y}));
@@ -452,5 +635,5 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
     const outer: OuterNode[] = plan.outer.map(p => p.node ? {kind:'lane',id:p.node.id,busy:p.node.entry.cls === 'working' || p.node.entry.cls === 'moving',x:cx+p.x,y:cy+p.y,box:shift(p.box)} : {kind:'more',tone:p.chip!.tone,ids:p.chip!.ids,x:cx+p.x,y:cy+p.y,box:shift(p.box)});
     plans[key] = {cx,cy,height,radius:plan.radius,outerRadius:widest,size:plan.size,hub:plan.size,inner,outer,innerBoxes:plan.inner.map(p => shift(p.box)),links:links(cx,cy,inner,plan.size,plan.size)};
   }
-  return {plans, at:result.at, dots, names};
+  return {plans, at:result.at, dots, names, back};
 }

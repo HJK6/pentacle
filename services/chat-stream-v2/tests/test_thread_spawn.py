@@ -235,7 +235,7 @@ def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(
 
 @pytest.mark.parametrize("host,case", [
     (host, case) for host in (HOST, "peer") for case in ("idle", "busy", "lost-reply")
-] + [("peer", case) for case in ("retry", "reassigned", "paste-error")])
+] + [("peer", case) for case in ("retry", "reassigned", "paste-error", "copy-mode", "scope")])
 def test_plus_chat_transport(tmp_path, monkeypatch, host, case):
     """Real operator sockets and Tmux transport, with executable ssh and tmux stand-ins."""
     import asyncio
@@ -269,6 +269,7 @@ def test_plus_chat_transport(tmp_path, monkeypatch, host, case):
         echo "$1" >> calls
         case "$1" in
           capture-pane) if test -f entered; then cat screen; else echo '❯ '; fi ;;
+          display-message) if test -f stuck; then echo '1 copy-mode'; fi ;;
           load-buffer) cp "$4" staged ;;
           paste-buffer) cp staged pasted; test ! -f refuse-paste ;;
           send-keys) test "$4" = Enter; touch entered ;;
@@ -276,6 +277,37 @@ def test_plus_chat_transport(tmp_path, monkeypatch, host, case):
     """)
     hosts = Hosts(HOST, {"peer": MachineConfig("peer", "fixture", tmux)}, tmux_bin=tmux, ssh_bin=ssh)
     hosts.breakers["peer"].online = True
+    probes = []
+    if case == "copy-mode":
+        monkeypatch.setattr("comms.SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
+        (tmp_path / "stuck").touch()
+        (tmp_path / "screen").write_text("")
+    if case == "scope":
+        from sessions import VerbError
+        from thread_public_transport import dispatch_barrier
+        run = Tmux.run
+
+        async def probe(awaitable):
+            try:
+                await awaitable
+            except VerbError as exc:
+                probes.append(exc.code)
+            else:
+                probes.append("allowed")
+
+        async def inspect_guard(self, *args, **kwargs):
+            result = await run(self, *args, **kwargs)
+            if args[0] == "load-buffer":
+                other = Tmux(tmux, ssh_bin=ssh, ssh_target="other")
+                await probe(asyncio.create_task(self.capture("fixture")))
+                await probe(other.capture("fixture"))
+                await probe(self.capture("other"))
+                await probe(other.stage_text(str(tmp_path / "other" / "body"), b"unrelated"))
+                with dispatch_barrier(tmp_path / "fixture.db"):
+                    await probe(self.capture("fixture"))
+            return result
+
+        monkeypatch.setattr(Tmux, "run", inspect_guard)
 
     async def journey(h):
         await prepare(h)
@@ -325,8 +357,9 @@ def test_plus_chat_transport(tmp_path, monkeypatch, host, case):
                     if case == "paste-error":
                         (tmp_path / "refuse-paste").touch()
                     result = await client.rpc("send", **msg)
-                    assert result.get("delivery") == ("committed_pending_proof" if case == "paste-error"
-                                                       else "landed"), result
+                    if case != "copy-mode":
+                        assert result.get("delivery") == ("committed_pending_proof" if case == "paste-error"
+                                                           else "landed"), result
                     assert bool(result.get("provider_queued")) == (case == "busy")
 
             async with operator(h, phone) as reconnected:
@@ -341,6 +374,12 @@ def test_plus_chat_transport(tmp_path, monkeypatch, host, case):
                         while (row := await h.store.get_send_receipt(sid, "same-key"))["delivery"] == "accepted":
                             await asyncio.sleep(0.02)
                     assert row["submission_confirmed"] and row["receipt_id"] == replay["receipt_id"]
+                elif case == "copy-mode":
+                    pastes = (tmp_path / "calls").read_text().splitlines().count("paste-buffer")
+                    assert (pastes, result["receipt_id"] == replay["receipt_id"]) == (1, True)
+                    assert result["reason"] == "pane_in_mode" and replay["coalesced"]
+                    for reply in (result, replay):
+                        assert reply["delivery"] == "committed_pending_proof" and reply["do_not_resubmit"]
                 elif case == "retry":
                     assert replay.get("submission_confirmed") and not replay.get("coalesced"), replay
                 else:
@@ -351,7 +390,10 @@ def test_plus_chat_transport(tmp_path, monkeypatch, host, case):
             calls = (tmp_path / "calls").read_text().splitlines()
             assert ("ssh" in calls) == remote
             assert calls.count("paste-buffer") == 1
-            assert calls.count("send-keys") == (0 if case == "paste-error" else 1)
+            assert calls.count("send-keys") == {"paste-error": 0, "copy-mode": 2}.get(case, 1)
+            if case == "scope":
+                assert probes == ["thread_chat_transport_mismatch"] * 4 + ["thread_public_append_remote_deferred"]
+                assert not (tmp_path / "other" / "body").exists()
             assert (tmp_path / "pasted").read_text() == text
 
     _run(tmp_path, journey, front_desk=True)

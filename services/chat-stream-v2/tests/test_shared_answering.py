@@ -62,6 +62,38 @@ def test_delegated_ack_and_final_share_one_event_per_phase(tmp_path):
     delegated.run(tmp_path, body)
 
 
+def test_combined_final_cannot_replace_member_answer(tmp_path, monkeypatch):
+    import store_routing
+
+    async def body(h):
+        await delegated.prepare(h, commit=False)
+        other = await h.route("b")
+        await delegated.classify(h, inputs={key: {"tags": ["thread:" + h.thread]} for key in ("a", "b")})
+        group, = (await h.ledger.request(PENDING, {"thread_id": h.thread}, h.lead))["reply_sets"]
+        args = dict(message_id="a", state="final", message="Both", reply_set=group["digest"])
+        for invalid in (1, "true"):
+            with pytest.raises(ValueError, match="thread_reply_invalid: next_final"):
+                await h.ledger.request("thread.reply", dict(args, next_final=invalid), h.lead)
+        record = store_routing.record_member_receipts
+
+        def already_answered(conn, stream, event, closing, **kwargs):
+            # Exercise the writer's own guard after the earlier selector checks passed.
+            assert conn.execute("""UPDATE v2_assistant_composite_routes SET answered_by_event_id=?
+                WHERE stream_id=? AND dispatch_id=?""", (event - 1, stream, other["dispatch_id"])).rowcount == 1
+            return record(conn, stream, event, closing, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store_routing, "record_member_receipts", already_answered)
+            with pytest.raises(ValueError, match="assistant_publish_reply_unverified"):
+                await h.ledger.request("thread.reply", args, h.lead)
+        assert not await h.publications(h.dispatch)
+        assert not await h.publications(other["dispatch_id"])
+        assert (await h.ledger.request(PENDING, {"thread_id": h.thread}, h.lead))["reply_sets"] == [group]
+        assert not (await h.ledger.request("thread.reply", args, h.lead))["duplicate"]
+
+    delegated.run(tmp_path, body)
+
+
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 @pytest.mark.parametrize("case", ["single", "undeclared", "declared", "subset", "late", "handoff",
                                   "restart", "archive", "interrupted", "late-proof", "delayed-filing", "legacy-link"])
@@ -467,8 +499,11 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
                 for paired in (False, True):
                     assert await h.store.read_feature(lambda c: identity in thread_organization.unanswered(
                         c, ledger.composite_stream, "operator:fixture"), slow=paired)
+                unrelated = await opened(h, "Unrelated")
+                assert (await decide(h, unrelated, "finish", "other", evidence="Done"))["state"] == "finished"
                 view = await rpc(h, "thread.list", view="open_attention", overview=True, include_context=True)
                 assert identity in {row["thread_id"] for row in view["threads"]}
+                assert unrelated not in {row["thread_id"] for row in view["threads"]}
                 assert not (await rpc(h, "thread.review"))["settled"]
                 with pytest.raises(VerbError, match="thread_pending_reply"):
                     await decide(h, identity, "finish", "close", evidence="receipt")

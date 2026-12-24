@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Real isolated installs and the exact UPGRADE.md Bash blocks, on macOS/Linux."""
+"""Real isolated installs by the README quick start and the exact UPGRADE.md Bash blocks, on macOS/Linux."""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -24,6 +26,16 @@ from pentacle import discovery as d
 from pentacle.install import atomic_json
 
 BASELINE = "5c6d154117dbde29ea34556e349fd825e490d2b4"
+OFFICIAL = "https://github.com/HJK6/pentacle.git"
+NO_RELEASE = "No stable Pentacle release is published yet"
+
+
+def readme_blocks(text):
+    """The quick start's fenced sh blocks: clone, select, install, credential, daemon, web."""
+    section = text.split("\n## Quick start\n", 1)[1].split("\n## ", 1)[0]
+    blocks = [block + "\n" for block in re.findall(r"```sh\n(.*?)\n```", section, flags=re.S)]
+    assert len(blocks) == 6, "The quick start has exactly six fenced sh blocks"
+    return blocks
 
 
 def free_port():
@@ -57,17 +69,20 @@ class Journey:
         self.blocks = re.findall(r"```bash\n(.*?)\n\s*```", (SOURCE / "UPGRADE.md").read_text(), flags=re.S)
         self.blocks = ["\n".join(line[3:] if line.startswith("   ") else line for line in block.splitlines()) + "\n" for block in self.blocks]
         assert len(self.blocks) == 9, "The reviewed checklist has exactly nine fenced Bash blocks"
+        self.readme = readme_blocks((SOURCE / "README.md").read_text())
+        self.empty_release = self.root / "empty release repo"
         harness = self.evidence / "harness"; harness.mkdir()
         hashes = {}
         for name in ("tools/pentacle/tests/checklist_journey.py", "tools/pentacle/tests/journey_client.py",
-                     "services/chat-stream-v2/tests/smoke/ingest_provider_stub.py", "UPGRADE.md"):
+                     "services/chat-stream-v2/tests/smoke/ingest_provider_stub.py", "UPGRADE.md", "README.md"):
             data = (SOURCE / name).read_bytes()
             (harness / Path(name).name).write_bytes(data)
             hashes[name] = hashlib.sha256(data).hexdigest()
         atomic_json(harness / "hashes.json", hashes)
         atomic_json(self.evidence / "identity.json", {"candidate": self.candidate, "baseline": BASELINE,
                     "platform": sys.platform, "python": sys.version, "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                    "checklist_sha256": hashlib.sha256((SOURCE / "UPGRADE.md").read_bytes()).hexdigest(), "fixture": str(self.root)})
+                    "checklist_sha256": hashlib.sha256((SOURCE / "UPGRADE.md").read_bytes()).hexdigest(),
+                    "readme_sha256": hashlib.sha256((SOURCE / "README.md").read_bytes()).hexdigest(), "fixture": str(self.root)})
 
     def run(self, argv, *, cwd=None, env=None, expected=0, timeout=900, input=None, secret=False):
         result = subprocess.run(list(map(str, argv)), cwd=cwd or self.checkout, env=self.env if env is None else env,
@@ -94,15 +109,7 @@ class Journey:
         self.git("remote", "set-url", "origin", "https://github.com/HJK6/pentacle.git")
         self.run([sys.executable, "-m", "venv", self.python.parent.parent])
         self.install_and_build()
-        # Existing provider identity parsing accepts an executable path without
-        # spaces. Only the provider lives here; the reviewed install, config,
-        # state and venv paths all retain spaces.
-        provider = self.socket_root / "OUTSIDE_DIRECTORY_SEED"
-        provider.mkdir()
-        shutil.copyfile(SOURCE / "services/chat-stream-v2/tests/smoke/ingest_provider_stub.py", provider / "ingest_provider_stub.py")
-        self.provider = provider / "claude"
-        self.provider.write_text("#!" + sys.executable + "\nimport runpy,sys\nfrom pathlib import Path\nif '--version' in sys.argv:\n print('2.1.312 (fixture)');sys.exit(0)\nrunpy.run_path(str(Path(__file__).with_name('ingest_provider_stub.py')),run_name='__main__')\n")
-        self.provider.chmod(0o700)
+        self.make_provider()
         self.config.parent.mkdir(parents=True, mode=0o700)
         self.config.parent.chmod(0o700)
         self.config.write_text("module.exports=" + json.dumps({"localHostId": "local", "features": {"mic": False},
@@ -111,8 +118,7 @@ class Journey:
         issued = self.run([self.python, "services/chat-stream-v2/tools/operator_auth_cli.py", "issue", "--client-kind", "pentacle", "--label", "fixture"], secret=True)
         self.token.write_text(json.loads(issued.stdout)["code"])
         self.token.chmod(0o600)
-        self.tmux.write_text("#!/bin/sh\nexec " + shlex.join([shutil.which("tmux"), "-S", str(self.socket_root / "socket")]) + ' "$@"\n')
-        self.tmux.chmod(0o700)
+        self.make_tmux()
         (self.home / "workspace").mkdir()
         (self.home / "state space").mkdir(mode=0o700)
         self.process_env = {**self.env, "PENTACLE_CONFIG": str(self.config), "CHAT_STREAM_STUB_ROOT": str(self.home / ".claude/projects")}
@@ -123,8 +129,33 @@ class Journey:
                        "--claude-bin", self.provider, "--tmux-bin", self.tmux],
             "web": [shutil.which("node"), self.checkout / "server", "--port", str(d.endpoint_port(self.web_url))]}
         self.make_release()
+        self.record_git()
+
+    def make_provider(self):
+        # Existing provider identity parsing accepts an executable path without
+        # spaces. Only the providers live here; the reviewed install, config,
+        # state and venv paths all retain spaces.
+        provider = self.socket_root / "OUTSIDE_DIRECTORY_SEED"
+        provider.mkdir()
+        shutil.copyfile(SOURCE / "services/chat-stream-v2/tests/smoke/ingest_provider_stub.py", provider / "ingest_provider_stub.py")
+        self.provider = provider / "claude"
+        self.provider.write_text("#!" + sys.executable + "\nimport runpy,sys\nfrom pathlib import Path\nif '--version' in sys.argv:\n print('2.1.312 (fixture)');sys.exit(0)\nrunpy.run_path(str(Path(__file__).with_name('ingest_provider_stub.py')),run_name='__main__')\n")
+        self.provider.chmod(0o700)
+        # The README names codex too; a version-only stub keeps any real CLI out.
+        codex = provider / "codex"
+        codex.write_text("#!/bin/sh\necho 0.0.0-fixture\n")
+        codex.chmod(0o700)
+        return provider
+
+    def make_tmux(self):
+        self.tmux.parent.mkdir(parents=True, exist_ok=True)
+        self.tmux.write_text("#!/bin/sh\nexec " + shlex.join([shutil.which("tmux"), "-S", str(self.socket_root / "socket")]) + ' "$@"\n')
+        self.tmux.chmod(0o700)
+
+    def record_git(self):
         # Every subsequent Git command, including the extracted blocks, passes
-        # a recording wrapper that refuses non-local fetch destinations.
+        # a recording wrapper that refuses non-local fetch destinations and
+        # clones the local release repository in place of the official URL.
         directory = self.root / "recording tools"; directory.mkdir()
         wrapper = directory / "git"
         real_git = shutil.which("git")
@@ -133,11 +164,101 @@ class Journey:
 args=sys.argv[1:]
 with open({str(self.git_calls)!r},'a') as out: out.write(json.dumps(args)+'\\n')
 verb=args[2:] if args[:1]==['-C'] else args
-if verb[:1]==['fetch'] and verb[1]!={str(self.release)!r}: sys.exit(93)
+if verb[:1]==['fetch'] and verb[1] not in {[str(self.release), str(self.empty_release)]!r}: sys.exit(93)
+if verb[:1]==['clone'] and {OFFICIAL!r} in args:
+    # Keep the directory name the official URL would give.
+    args=[{str(self.release)!r} if v=={OFFICIAL!r} else v for v in args]+(['pentacle'] if args[-1]=={OFFICIAL!r} else [])
 os.execv({real_git!r},[{real_git!r},*args])
 ''')
         wrapper.chmod(0o700)
         self.env["PATH"] = str(directory) + os.pathsep + self.env["PATH"]
+
+    def readme_setup(self):
+        """Install by the README quick start, isolating only ports, home, tmux, provider and release source."""
+        self.home.mkdir(parents=True)
+        provider = self.make_provider()
+        self.tmux = self.root / "isolated tools/tmux"
+        self.make_tmux()
+        self.make_release()
+        self.record_git()
+        parent = self.root / "install space"; parent.mkdir()
+        self.checkout = parent / "pentacle"
+        self.python = self.checkout / ".venv/bin/python"
+        self.config = self.home / ".config/pentacle/pentacle.config.js"
+        self.token = self.home / ".config/pentacle/desktop.token"
+        self.env["PATH"] = os.pathsep.join([self.env["PATH"].split(os.pathsep, 1)[0], str(provider), str(self.tmux.parent),
+                                            str(self.python.parent), *self.env["PATH"].split(os.pathsep)[1:]])
+        self.process_env = {**self.env, "CHAT_STREAM_STUB_ROOT": str(self.home / ".claude/projects")}
+        self.readme_block(0, cwd=parent)
+        self.git("remote", "set-url", "origin", OFFICIAL)
+        tip = self.git("rev-parse", "HEAD")
+        assert tip != self.candidate, "The cloned main tip must differ from the stable commit"
+        cases = []
+        # Empty release list: the select block stops and changes nothing.
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text("// existing config fixture\n")
+        before = (self.git("rev-parse", "HEAD"), self.git("status", "--porcelain", "--untracked-files=all"), self.config.read_bytes())
+        refused = self.readme_block(1, expected=None, remote=self.empty_release)
+        after = (self.git("rev-parse", "HEAD"), self.git("status", "--porcelain", "--untracked-files=all"), self.config.read_bytes())
+        assert refused.returncode != 0 and NO_RELEASE in refused.stderr and before == after, "Empty release list must stop unchanged"
+        cases.append({"case": "empty release list", "returncode": refused.returncode, "unchanged": True})
+        shutil.rmtree(self.config.parent)
+        # One applied README mutation: without its checkout, the journey must fail.
+        mutated = self.readme[1].replace('git checkout --detach "$stable"', ":")
+        assert mutated != self.readme[1]
+        self.run(["bash", "-c", mutated], env={**self.env, "PENTACLE_RELEASE_REMOTE": str(self.release)})
+        try:
+            self.assert_stable()
+            detected = False
+        except AssertionError:
+            detected = True
+        assert detected, "The journey did not detect the README mutation"
+        cases.append({"case": "mutation: select block without its checkout", "journey_failed": detected})
+        self.readme_block(1)
+        self.assert_stable()
+        cases.append({"case": "populated release list", "from": tip, "selected": self.candidate})
+        atomic_json(self.evidence / "readme-select.json", cases)
+        self.readme_block(2)
+        # Port isolation only: the copied example config names the default daemon port.
+        config = self.config.read_text()
+        assert "ws://127.0.0.1:7791" in config
+        self.config.write_text(config.replace("ws://127.0.0.1:7791", self.daemon_url))
+        self.readme_block(3)
+        self.capture_commands()
+
+    def assert_stable(self):
+        assert self.git("rev-parse", "HEAD") == self.candidate, "The select block did not check out the stable commit"
+
+    def readme_text(self, index):
+        ports = {"7791": str(d.endpoint_port(self.daemon_url)), "7795": str(d.endpoint_port(self.web_url))}
+        return re.sub(r"\b(7791|7795)\b", lambda m: ports[m.group(1)], self.readme[index])
+
+    def readme_block(self, index, *, cwd=None, expected=0, remote=None):
+        env = {**self.process_env, "PENTACLE_RELEASE_REMOTE": str(remote or self.release)}
+        return self.run(["bash", "-c", self.readme_text(index)], cwd=cwd, env=env, expected=expected)
+
+    def capture_commands(self):
+        """The exact argv and environment the README daemon and web blocks start."""
+        shadow = {4: 'python() { printf "%s\\0" "$(command -v python)" "$@"; }\n',
+                  5: 'npm() { :; }\nnode() { printf "%s\\0" "PENTACLE_CONFIG=${PENTACLE_CONFIG-}" "$(command -v node)" "$@"; }\n'}
+        captured = {}
+        for index, kind in ((4, "daemon"), (5, "web")):
+            result = self.run(["bash", "-c", shadow[index] + self.readme_text(index)], env=self.process_env)
+            captured[kind] = result.stdout.split("\0")[:-1]
+        config = captured["web"].pop(0)
+        assert config == "PENTACLE_CONFIG=" + str(self.config)
+        self.process_env["PENTACLE_CONFIG"] = str(self.config)
+        self.commands = captured
+        atomic_json(self.evidence / "readme-commands.json", {"daemon_options": captured["daemon"][2::2], "web_options": captured["web"][2::2]})
+
+    def readme_start(self):
+        """Run the README daemon and web blocks themselves, each in its own process group."""
+        for index, kind in ((4, "daemon"), (5, "web")):
+            with (self.evidence / (kind + ".log")).open("a") as log:
+                child = subprocess.Popen(["bash", "-c", self.readme_text(index)], cwd=self.checkout, env=self.process_env,
+                                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            self.children.append(child); self.active[kind] = child
+        self.wait_ready(timeout=900)
 
     def install_and_build(self):
         self.run([self.python, "-m", "pip", "install", "-r", "services/chat-stream-v2/requirements.txt", "-e", "services/agent-orch"])
@@ -146,6 +267,13 @@ os.execv({real_git!r},[{real_git!r},*args])
 
     def make_release(self):
         self.git("clone", "--no-hardlinks", "--no-checkout", SOURCE, self.release, cwd=self.root)
+        self.git("clone", "--no-hardlinks", "--no-checkout", SOURCE, self.empty_release, cwd=self.root)
+        self.git("checkout", "-B", "main", self.candidate, cwd=self.empty_release)
+        if d.read_json(self.empty_release / "releases/manifest.json") != {"schema_version": 1, "releases": []}:
+            self.git("config", "user.name", "Example Agent", cwd=self.empty_release)
+            self.git("config", "user.email", "agent@example.invalid", cwd=self.empty_release)
+            atomic_json(self.empty_release / "releases/manifest.json", {"schema_version": 1, "releases": []})
+            self.git("commit", "-qam", "Empty fixture release list", cwd=self.empty_release)
         self.git("checkout", "-B", "main", self.candidate, cwd=self.release)
         self.git("config", "user.name", "Example Agent", cwd=self.release)
         self.git("config", "user.email", "agent@example.invalid", cwd=self.release)
@@ -164,12 +292,13 @@ os.execv({real_git!r},[{real_git!r},*args])
         command = [self.plan / f"start-{kind}.sh"] if launchers else self.commands[kind]
         env = {} if launchers else self.process_env
         with (self.evidence / (kind + ".log")).open("a") as log:
-            child = subprocess.Popen(list(map(str, command)), cwd=self.checkout, env=env, stdout=log, stderr=subprocess.STDOUT)
+            child = subprocess.Popen(list(map(str, command)), cwd=self.checkout, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
         self.children.append(child); self.active[kind] = child
 
-    def wait_ready(self):
+    def wait_ready(self, timeout=60):
         head = self.git("rev-parse", "HEAD")
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             welcome = d.welcome(self.daemon_url, timeout=2); web = d.health(self.web_url, timeout=2)
             if welcome and welcome.get("runtime_sha") == head and web:
@@ -186,8 +315,10 @@ os.execv({real_git!r},[{real_git!r},*args])
     def stop_one(self, kind):
         child = self.active.pop(kind, None)
         if child:
-            if child.poll() is None:
-                child.terminate()
+            try:
+                os.killpg(child.pid, signal.SIGTERM)  # The README blocks run their service under bash.
+            except ProcessLookupError:
+                pass
             child.wait(timeout=20)
 
     def client(self, mode, marker=""):
@@ -198,11 +329,11 @@ os.execv({real_git!r},[{real_git!r},*args])
         self.stream = None if mode == "close" else value["stream"]
         return value
 
-    def block(self, index, expected=0, prepare_env=False):
+    def block(self, index, expected=0, prepare_env=False, remote=None):
         env = dict(self.env)
         if prepare_env:
             env.update(PENTACLE_CONFIG=str(self.config), PENTACLE_DAEMON_URL=self.daemon_url,
-                       PENTACLE_WEB_URL=self.web_url, PENTACLE_RELEASE_REMOTE=str(self.release), PENTACLE_KEEP_ENV="CHAT_STREAM_STUB_ROOT")
+                       PENTACLE_WEB_URL=self.web_url, PENTACLE_RELEASE_REMOTE=str(remote or self.release), PENTACLE_KEEP_ENV="CHAT_STREAM_STUB_ROOT")
         return self.run(["bash"], input=self.blocks[index], env=env, expected=expected)
 
     def doctor(self, *, live=False, env=None, expected=0):
@@ -268,6 +399,14 @@ os.execv({real_git!r},[{real_git!r},*args])
         self.client("spawn", "REHEARSAL_BEFORE_UPGRADE")
         self.client("send", "REHEARSAL_BEFORE_UPGRADE_SECOND")
         original_sessions = self.run([self.tmux, "list-sessions", "-F", "#{session_name}"]).stdout
+        earlier = self.checkout / ".pentacle-deploy/upgrade-helper/COMMIT"
+        earlier.parent.mkdir(parents=True)
+        earlier.write_text("earlier helper fixture\n")
+        before = (self.git("rev-parse", "HEAD"), self.git("status", "--porcelain", "--untracked-files=all"), self.config.read_bytes(), earlier.read_bytes())
+        refused = self.block(0, expected=None, prepare_env=True, remote=self.empty_release)
+        after = (self.git("rev-parse", "HEAD"), self.git("status", "--porcelain", "--untracked-files=all"), self.config.read_bytes(), earlier.read_bytes())
+        assert refused.returncode != 0 and NO_RELEASE in refused.stderr and before == after, "Block 1 must stop unchanged on an empty release list"
+        atomic_json(self.evidence / "empty-release-block-1.json", {"returncode": refused.returncode, "unchanged": True})
         self.block(0, prepare_env=True)
         refused = self.block(1, expected=2, prepare_env=True)
         assert "Confirm the fixture checklist action." in refused.stderr
@@ -347,8 +486,8 @@ os.execv({real_git!r},[{real_git!r},*args])
                     "rollback_reply": True, "retained_history": True, "explicit_restore": True})
 
     def install(self):
-        self.setup(baseline=False)
-        self.start()
+        self.readme_setup()
+        self.readme_start()
         healthy = self.doctor(live=True)
         assert healthy["summary"]["fail"] == 0
         expected = {key: "ok" for key in (
@@ -365,10 +504,19 @@ os.execv({real_git!r},[{real_git!r},*args])
             actual = {item["id"]: item["status"] for item in value["checks"]}
             cases.append({"fault": name, "expected": want, "actual": actual})
             atomic_json(self.evidence / "fault-status-table.json", cases)
+            if actual.get("deps.node") != want.get("deps.node"):
+                # Package names only: the npm error lines that explain the dependency verdict.
+                listing = subprocess.run(["npm", "ls", "--all", "--json"], cwd=self.checkout, env=env or self.env,
+                                         capture_output=True, text=True, timeout=300)
+                (self.evidence / "deps-node-diagnosis.log").write_text(
+                    f"returncode {listing.returncode}\n" + "\n".join(line for line in listing.stderr.splitlines() if line.startswith("npm error"))[:20000])
             assert actual == want, name + ": " + str({key: (want.get(key), actual.get(key)) for key in want.keys() | actual.keys() if want.get(key) != actual.get(key)})
             return value
 
         check("healthy")
+        self.stop()
+        self.start()
+        check("restarted by the captured README commands")
         tools = self.root / "fault tools"; tools.mkdir()
         node = tools / "node"
         node.write_text("#!/bin/sh\necho v18.0.0\n"); node.chmod(0o700)
@@ -394,6 +542,17 @@ os.execv({real_git!r},[{real_git!r},*args])
         hidden = self.root / "hidden metadata"; metadata.rename(hidden)
         check("missing Python requirement", {"deps.python": "fail"})
         hidden.rename(metadata)
+        site = metadata.parent
+        modules = [site / name for name in ("pip", "packaging") if (site / name).is_dir()]
+        assert site / "pip" in modules
+        for module in modules:
+            module.rename(self.root / ("hidden " + module.name))
+        check("interpreter without pip")
+        metadata.rename(hidden)
+        check("missing Python requirement without pip", {"deps.python": "fail"})
+        hidden.rename(metadata)
+        for module in modules:
+            (self.root / ("hidden " + module.name)).rename(module)
         second = self.root / "second checkout"
         self.git("clone", "--no-hardlinks", SOURCE, second, cwd=self.root)
         self.git("checkout", "--detach", self.candidate, cwd=second)
@@ -409,15 +568,44 @@ os.execv({real_git!r},[{real_git!r},*args])
         check("daemon from another checkout", {"daemon.process": "fail"})
         self.stop_one("daemon"); self.commands["daemon"] = first_command
         self.start_one("daemon"); self.wait_ready()
+        script = self.checkout / "services/chat-stream-v2/main.py"
+        def unit(script_path):
+            argv = [str(self.python), str(script_path), *map(str, self.commands["daemon"][2:])]
+            if sys.platform == "darwin":
+                path = self.home / "Library/LaunchAgents/com.pentacle.chat-streamd-v2.plist"
+                data = plistlib.dumps({"Label": "com.pentacle.chat-streamd-v2", "ProgramArguments": argv})
+            else:
+                path = self.home / ".config/systemd/user/pentacle-chat-streamd-v2.service"
+                data = ("[Service]\nExecStart=" + shlex.join(argv) + "\n").encode()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)  # Written only; never loaded into launchd or systemd.
+            return path
+        unit_path = unit(script)
+        check("unit by absolute path without working directory")
+        unit(second / "services/chat-stream-v2/main.py")
+        check("unit naming another checkout", {"daemon.service": "fail"})
+        unit_path.unlink()
         self.stop_one("web")
         build = self.checkout / "renderer/dist/web/build-commit.json"; original_build = build.read_bytes()
         build.write_text(json.dumps({"schema_version": 1, "build_commit": BASELINE}))
         self.start_one("web"); self.wait_ready()
         check("stale web build", {"web.commit": "fail"})
         self.stop_one("web"); build.write_bytes(original_build)
+        sign_in = self.root / "web login token"
+        sign_in.write_text(hashlib.sha256(os.urandom(32)).hexdigest()); sign_in.chmod(0o600)
+        first_web = list(self.commands["web"])
+        self.commands["web"] = [*first_web, "--token-file", sign_in]
+        self.start_one("web")
+        deadline = time.monotonic() + 60
+        while d.web_health(self.web_url, timeout=2)[0] != "challenge":
+            assert time.monotonic() < deadline and self.active["web"].poll() is None, "Sign-in web host did not answer"
+            time.sleep(0.2)
+        check("sign-in web host", {"web.reachable": "warn", "web.commit": "skip"})
+        self.stop_one("web"); self.commands["web"] = first_web
         self.start_one("web"); self.wait_ready()
         original_config = self.config.read_bytes()
-        self.config.write_bytes(b"module.exports.UNKNOWN_KEY_SEED='CONFIG_VALUE_SEED';\n" + original_config.replace(b"module.exports=", b"Object.assign(module.exports," ).replace(b";\n", b");\n"))
+        # Appended, so it works for the README's commented example config too.
+        self.config.write_bytes(original_config + b"\nmodule.exports.UNKNOWN_KEY_SEED='CONFIG_VALUE_SEED';\n")
         check("unknown config key", {"config.warnings": "warn"})
         self.config.write_bytes(original_config)
         self.token.chmod(0o644)

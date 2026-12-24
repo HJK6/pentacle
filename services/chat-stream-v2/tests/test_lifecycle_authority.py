@@ -513,8 +513,7 @@ def test_manager_close_of_protected_or_working_target_refuses(monkeypatch):
         await _refused(env.server._on_close(_close(manager, "helper")), "close_protected")
         await env.open("busy", role="worker")
         await env.report("busy")
-        reply = await env.server._on_close(_close(manager, "busy"))
-        assert reply["type"] != "close.ok"
+        await _refused(env.server._on_close(_close(manager, "busy")), "session_working")
         assert env.tmux.killed == []
         for name in ("helper", "busy"):
             assert (await env.store.fetch_session(HOST, name))["status"] == "open"

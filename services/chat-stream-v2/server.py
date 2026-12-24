@@ -59,6 +59,12 @@ except ImportError:  # pragma: no cover
 
 from _shared import operator_auth
 from _shared.asset_schema import hosted_dashboard_policy
+
+
+def hosted_dashboard_frame_policy():
+    """The policy clients read, plus `dashboardEmbed`: this release's Web serves /next/embed/dashboard/<id>."""
+    policy = hosted_dashboard_policy()
+    return None if policy is None else {**policy, "dashboardEmbed": True}
 from _shared.report_payload_v1 import is_advisor_rule_report
 from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
 from send_timing import send_counter
@@ -79,7 +85,7 @@ from seat_token_telemetry import (
     TOKEN_REASON_WRONG_SEAT,
 )
 from sessions import VerbError, _finish_despite_cancel, public_report, public_session_usage, with_bootstrap_state
-from design_links import validate_design_link
+from design_links import validate_dashboard_link
 from store import FeatureReadTimeout, SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
 from daemon_identity import (
     MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION,
@@ -506,13 +512,29 @@ RECENT_LIMIT = int(os.environ.get("PENTACLE_RECENT_LIMIT", "500"))
 # bound, not an operational knob.
 STREAM_EVENTS_PAGE_MAX = 8
 MOBILE_OLDER_PAGES_PER_MINUTE = 6  # Zero disables the temporary mobile walk limit.
+MOBILE_ORIGIN_PAGES_PER_MINUTE = 3  # Within the same total, leaving room for scrolling.
 # Mobile and desktop clients accept websocket messages below 1 MiB. Each
 # resumable frame is assembled to this fixed wire budget; unlike the retired
 # whole-reply cap, no oversized history is fetched and then trimmed.
 STREAM_EVENTS_FRAME_BUDGET_BYTES = 900 * 1024
 # Compact session fields a mobile summary client does not consume. Keeping them
 # off its inventory keeps that frame at its slim size.
-_MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({"assistant_activity", "summary_source_event", "last_tool_activity"})
+_MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({
+    "assistant_activity", "summary_source_event", "last_tool_activity",
+    "spec_binding_provenance", "spec_resolution", "usage", "preview", "pane_pid", "last_activity",
+    "busy_reasons", "background_busy", "background_label",
+    "requested_model", "requested_effort", "effective_model", "effective_effort",
+    "routing_integrity", "routing_integrity_reason",
+    "routing_integrity_event_id", "routing_integrity_updated_at",
+})
+# A mobile client gets the complete list again for every change. A list in which
+# only these fields moved waits, and the newest list goes out when the wait ends.
+_MOBILE_LIST_HELD_FIELDS = frozenset({
+    "working_label", "last_event_at", "last_text", "last_text_provenance", "last_kind",
+    "context_tokens", "context_level", "context_updated_at", "busy",
+    "model", "effort", "eta_at", "eta_set_at", "draft", "spec_issues", "objective", "objective_source",
+})
+MOBILE_LIST_HOLD_S = 5.0
 INSPECT_DEFAULT_EVENT_TAIL = 50
 INSPECT_TERMINAL_STATUSES = tuple(sorted(TERMINAL_REPORT_STATUSES))
 # v2's send path deliberately has no durable send-frame source. Returning a
@@ -579,6 +601,7 @@ def _event_frame_parts(
     stream_id: str,
     complete: bool,
     session_generation: str | None = None,
+    history_limited: bool = False,
 ) -> tuple[bytes, bytes]:
     """Return the JSON prefix/suffix around the events array.
 
@@ -592,6 +615,8 @@ def _event_frame_parts(
         "events": [],
         "complete": complete,
     }
+    if history_limited:
+        envelope["history_limited"] = True
     if session_generation:
         envelope["session_generation"] = session_generation
     if request_id is not None:
@@ -689,6 +714,7 @@ def _assemble_event_frames(
     force_chunks: bool,
     session_generation: str | None = None,
     complete: bool = True,
+    history_limited: bool = False,
 ) -> list[_EncodedFrame]:
     """Encode one bounded page in one pass and return wire-ready frames.
 
@@ -704,6 +730,7 @@ def _assemble_event_frames(
         request_id=request_id,
         stream_id=stream_id,
         complete=complete,
+        history_limited=history_limited,
         session_generation=session_generation,
     )
     direct_size = len(direct_prefix) + len(direct_suffix)
@@ -960,7 +987,7 @@ class Server:
         self._client_opened_by_host_ids: dict[Any, frozenset[str] | None] = {}
         self._client_exclude_event_types: dict[Any, frozenset[str]] = {}
         self._client_events_mode: dict[Any, str] = {}
-        self._mobile_older_pages: dict[Any, dict[str, list[float]]] = {}
+        self._mobile_older_pages: dict[Any, dict[str, list[tuple[float, bool]]]] = {}
         self._client_snapshot_requested: dict[Any, bool] = {}
         self._client_assistant_composite_v1: dict[Any, bool] = {}
         self._client_work_lanes_v1: dict[Any, bool] = {}
@@ -977,6 +1004,10 @@ class Server:
         #: last-delivered A as redundant while a different B for the same key
         #: is blocked in websocket.send().
         self._client_inflight_coalescible: dict[Any, tuple[str, str]] = {}
+        #: Mobile clients: (digest of the fields that never wait, time) of the last list queued.
+        self._mobile_list_sent: dict[Any, tuple[int, float]] = {}
+        self._mobile_list_held: set[Any] = set()
+        self._mobile_list_task: asyncio.Task[None] | None = None
         # Host stats fanout starts with the fresh replay in _admit_hello.
         # Ordinary broadcasts retain their pre-hello registration semantics.
         self._host_stats_clients: set[Any] = set()
@@ -1145,6 +1176,7 @@ class Server:
             **{f"coordination.queue.{action}": self._on_gate_queue for action in GATE_VERBS},
             "assistant.publish": self._on_assistant_publish,
             "assistant.classify": self._on_assistant_classify,
+            "assistant.open-discussion": self._on_assistant_classify,
             "assistant.pending-replies": self._on_assistant_pending_replies,
             **{"assistant.owed." + action: self._on_assistant_owed
                for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume",
@@ -1414,6 +1446,8 @@ class Server:
                 task.cancel()
             if still_running:
                 await settle(still_running)
+        if self._mobile_list_task is not None:
+            self._mobile_list_task.cancel()
         for task in tuple(self._client_writer_tasks.values()):
             task.cancel()
         self._client_writer_tasks.clear()
@@ -2237,26 +2271,9 @@ class Server:
             if projected is None:
                 continue
             encoded = _encode_frame(projected)
-            # Per-client byte-identical suppression for coalescible (latest-wins)
-            # frames: a frame equal to the one this client was last sent for the
-            # same key carries no new visible state. Append-only frames
-            # (chat.event) are never deduped.
-            dedupe = frame_type in COALESCIBLE_BROADCAST_FRAME_TYPES
-            key = self._coalesce_frame_key(frame_type, encoded) if dedupe else None
-            digest = hash(encoded) if dedupe else 0
-            for websocket in clients:
-                # Suppress only a frame byte-identical to the one last DELIVERED
-                # to this client for the same key — the digest is recorded by the
-                # writer loop AFTER a successful send, never at enqueue, so a
-                # frame coalesced-away or dropped before delivery is re-sent (it
-                # was never delivered) and the client always converges.
-                if (dedupe
-                        and self._client_last_sent_digest.get(websocket, {}).get(key) == digest
-                        and not self._has_different_pending_coalescible(
-                            websocket, key, encoded)):
-                    self._diag_traffic(websocket, frame_type, "deduped")
-                    continue
-                self._enqueue(websocket, frame_type, encoded)
+            if frame_type == "session.inventory" and self._uses_mobile_summary(clients[0]):
+                clients = self._mobile_lists_due(clients, projected)
+            self._enqueue_changed(clients, frame_type, encoded)
 
         # A committed ingest batch can call broadcast repeatedly without any
         # awaited operation suspending. Give the existing socket writers a turn
@@ -2264,6 +2281,69 @@ class Server:
         # overflow solely because its writer never ran. A blocked writer still
         # accumulates pressure and follows the unchanged overflow policy.
         await asyncio.sleep(0)
+
+    def _enqueue_changed(self, clients: list[Any], frame_type: str, encoded: str) -> None:
+        # Per-client byte-identical suppression for coalescible (latest-wins)
+        # frames: a frame equal to the one this client was last sent for the
+        # same key carries no new visible state. Append-only frames
+        # (chat.event) are never deduped.
+        dedupe = frame_type in COALESCIBLE_BROADCAST_FRAME_TYPES
+        key = self._coalesce_frame_key(frame_type, encoded) if dedupe else None
+        digest = hash(encoded) if dedupe else 0
+        for websocket in clients:
+            # Suppress only a frame byte-identical to the one last DELIVERED
+            # to this client for the same key — the digest is recorded by the
+            # writer loop AFTER a successful send, never at enqueue, so a
+            # frame coalesced-away or dropped before delivery is re-sent (it
+            # was never delivered) and the client always converges.
+            if (dedupe
+                    and self._client_last_sent_digest.get(websocket, {}).get(key) == digest
+                    and not self._has_different_pending_coalescible(
+                        websocket, key, encoded)):
+                self._diag_traffic(websocket, frame_type, "deduped")
+                continue
+            self._enqueue(websocket, frame_type, encoded)
+
+    def _mobile_lists_due(self, clients: list[Any], projected: dict[str, Any]) -> list[Any]:
+        """Return the mobile clients whose list goes out now; the others get the newest one later."""
+        urgent = hash(_encode_frame({"sessions": [
+            {field: value for field, value in row.items() if field not in _MOBILE_LIST_HELD_FIELDS}
+            for row in projected["sessions"]
+        ]}))
+        now, due = _monotonic(), []
+        for websocket in clients:
+            last = self._mobile_list_sent.get(websocket)
+            if last is not None and last[0] == urgent and now - last[1] < MOBILE_LIST_HOLD_S:
+                self._mobile_list_held.add(websocket)
+                continue
+            self._mobile_list_held.discard(websocket)
+            self._mobile_list_sent[websocket] = (urgent, now)
+            due.append(websocket)
+        if self._mobile_list_held and (self._mobile_list_task is None or self._mobile_list_task.done()):
+            self._mobile_list_task = asyncio.create_task(self._send_held_mobile_lists())
+        return due
+
+    async def _send_held_mobile_lists(self) -> None:
+        while self._mobile_list_held:
+            first = min(self._mobile_list_sent[websocket][1] for websocket in self._mobile_list_held)
+            await asyncio.sleep(max(0.01, first + MOBILE_LIST_HOLD_S - _monotonic()))
+            # Built when it is sent and without an await: a held list can never
+            # bring back an older start or stop of work.
+            for websocket in tuple(self._mobile_list_held):
+                if _monotonic() - self._mobile_list_sent[websocket][1] < MOBILE_LIST_HOLD_S:
+                    continue
+                self._mobile_list_held.discard(websocket)
+                try:
+                    projected = self._frame_for_client(websocket, "session.inventory", {
+                        "type": "session.inventory", "sessions": self.sessions.list_open()})
+                    if projected is not None:
+                        self._enqueue_changed(self._mobile_lists_due([websocket], projected),
+                                              "session.inventory", _encode_frame(projected))
+                except Exception:  # noqa: BLE001 - one client must not stop the others
+                    # Without this list the phone would keep an old one until the next
+                    # change. A new connection starts with a complete list.
+                    log.exception("held mobile session list failed")
+                    self._drop_slow_consumer(websocket, "session_list_failed")
 
     def _register_client(self, websocket: Any, *, broadcast: bool = True) -> None:
         websocket._pentacle_registration_live = True
@@ -2303,6 +2383,8 @@ class Server:
         if self.work_lanes is not None:
             self.work_lanes.update_clients.discard(websocket)
         self._client_last_sent_digest.pop(websocket, None)
+        self._mobile_list_sent.pop(websocket, None)
+        self._mobile_list_held.discard(websocket)
         self._client_inflight_coalescible.pop(websocket, None)
         self._host_stats_clients.discard(websocket)
         self._client_authenticated_streams.pop(websocket, None)
@@ -2371,7 +2453,11 @@ class Server:
                 state.writer_failed = True
                 if isinstance(exc, ConnectionClosed):
                     state.close_exception = exc
+            phone = self._uses_mobile_summary(websocket)
             self._unregister_client(websocket)
+            if phone and not isinstance(exc, ConnectionClosed):
+                # Left open, the phone would keep an old list without noticing.
+                asyncio.create_task(self._close_ws(websocket, 1011, "send_failed"))
 
     @staticmethod
     def _coalesce_frame_key(frame_type: str, frame: str) -> tuple:
@@ -2932,7 +3018,10 @@ class Server:
             # await_spawn can park at boot or on a read without blocking the actor's sends.
             unlocked_read = verb in self.lock_free_reads or (
                 verb in {"work_lanes.show", "work_lanes.list", "list_sessions"} and self._lane_updates_enabled(dispatch_msg))
-            if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
+            # A Home opening rechecks desk authority in each of its own transactions
+            # and must not hold the desk's actor lock across the planner launch.
+            if actor_reset is not None and verb not in {'spawn','assistant.open-discussion',
+                                                        'await_report','notification.await','request_stream_events',
                                                         'event.push','await_spawn'} and not unlocked_read:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
@@ -4284,7 +4373,7 @@ class Server:
         if not snapshot_requested:
             frames = [{
                 "type": "ready", "snapshot": False, "events_mode": events_mode,
-                "hostedDashboardPolicy": hosted_dashboard_policy(),
+                "hostedDashboardPolicy": hosted_dashboard_frame_policy(),
             }]
             if self._any_composite_enabled():
                 frames[0]["capabilities"] = {"assistant_composite_v1": True}
@@ -4418,7 +4507,7 @@ class Server:
             # on a busy advisory reader the next frame is sent even if unchanged.
             try: snapshot["work_lanes"] = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
             except StoreReadBusy: self.work_lanes.force_emit()
-        hello["hostedDashboardPolicy"] = hosted_dashboard_policy()
+        hello["hostedDashboardPolicy"] = hosted_dashboard_frame_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
         frames: list[dict[str, Any]] = [hello, snapshot]
         if "hosts.stats" not in exclude_event_types:
@@ -4610,7 +4699,29 @@ class Server:
             str(msg.get("display_name") or ""),
             str(msg.get("source") or "agent").strip() or "agent",
         )
-        return {"type": "rename.ok", "session": session}
+        stream_id = f"{host}:{name}"
+        # The follow is bound to the generation and title this rename committed.
+        await self._follow_thread_title(stream_id, explicit=True, session=session)
+        response = {"type": "rename.ok", "session": session}
+        auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+        ledger = getattr(self, "thread_ledger", None)
+        if (ledger is not None and ledger.available and auth.get("token_verified") is True
+                and auth.get("stream_id") == stream_id and auth.get("session_generation")
+                and not auth.get("dot_principal") and not auth.get("scoped_principal")):
+            # Only a verified current Plus lead titling itself learns how to file its thread.
+            generation = auth["session_generation"]
+            hint = await self.store.read_feature(
+                lambda conn: self.store.registered_chat.filing_hint(conn, ledger, stream_id, generation))
+            if hint:
+                response["thread"] = hint
+        return response
+
+    async def _follow_thread_title(self, stream_id: str, explicit: bool = False, *,
+                                   session: dict[str, Any] | None = None) -> None:
+        ledger = getattr(self, "thread_ledger", None)
+        if ledger is not None:
+            chosen = (session.get("session_generation"), str(session.get("title") or "")) if explicit else None
+            await self.store.registered_chat.follow(ledger, stream_id, chosen=chosen)
 
     async def _on_set_visibility(self, msg: dict[str, Any]) -> dict[str, Any]:
         host, name = await self._authorize_seat_mutation(msg)
@@ -5397,7 +5508,21 @@ class Server:
         host, name = self.sessions.split(stream_id)
         if not str(row.get("title") or "").strip():
             title = summary if len(summary) <= 80 else summary[:77].rstrip() + "..."
-            await self.sessions.rename(host, name, title, source="agent")
+            ledger = getattr(self, "thread_ledger", None)
+            recorded = True
+            generation = row.get("session_generation")
+            if ledger is not None and ledger.available:
+                # The first-message summary stands in until a chosen title replaces it. Its durable
+                # origin lands first, so a missed follow or a restart never promotes it.
+                try:
+                    await ledger.write(
+                        lambda conn: self.store.registered_chat.record_origin(conn, stream_id, generation, title))
+                except Exception:  # noqa: BLE001 - without its origin the title waits for the agent; the card still lands
+                    log.warning("first-message title origin failed stream=%s", stream_id, exc_info=True)
+                    recorded = False
+            # Fill only a still empty title of this generation. A title chosen meanwhile wins.
+            if recorded and await self.sessions.fill_empty_title(host, name, title, generation=generation):
+                await self._follow_thread_title(stream_id)
         if not isinstance(row.get("status_card"), dict):
             goal = summary if len(summary) <= 500 else summary[:497].rstrip() + "..."
             await self.sessions.set_status_card(host, name, {
@@ -5505,6 +5630,11 @@ class Server:
             except Exception as exc:  # noqa: BLE001 - stable public surface
                 raise VerbError("attachment_fetch_failed", str(exc)) from exc
         return attachments
+
+    async def _dashboard_catalog_boards(self):
+        """The live catalog's boards for dashboard link checks, or None when no catalog is configured."""
+        read = getattr(self, "dashboard_catalog", None)
+        return await read() if read is not None else None
 
     async def _assistant_publication_attachments(self, attachment_ids, route):
         """Use the existing authenticated, content-addressed blob boundary."""
@@ -6293,7 +6423,8 @@ class Server:
         request_id = str(msg.get("request_id") or "").strip()
         if not request_id:
             raise VerbError("bad_request", "request_id is required")
-        dashboard_link = validate_design_link(msg["dashboard_link"]) if "dashboard_link" in msg else None
+        dashboard_link = (await validate_dashboard_link(msg["dashboard_link"], self._dashboard_catalog_boards)
+                          if "dashboard_link" in msg else None)
         return await self.comms.post_self_image(
             stream_id=stream_id,
             raw_attachments=msg.get("attachments"),
@@ -6498,27 +6629,30 @@ class Server:
         if msg.get("include_thread_origins") is True and admit_operator and not recovered_history:
             origin_auth = dict(auth, current_operator=admit_operator())
         request_id = msg.get("request_id")
-        complete = True
+        limited = False
+        origin = isinstance(request_id, str) and request_id.startswith("assistant-origins-")
         trust = self._connection_trust.get(websocket)
         if (trust is not None and trust.client_kind == "pentacle-mobile"
                 and before_daemon_seq is not None and effective_limit > 0 and MOBILE_OLDER_PAGES_PER_MINUTE > 0):
             pages = self._mobile_older_pages.setdefault(websocket, {})
             now = _monotonic()
-            recent = [t for t in pages.get(stream_id, ()) if t > now - 60]
-            if len(recent) >= MOBILE_OLDER_PAGES_PER_MINUTE:
+            recent = [read for read in pages.get(stream_id, ()) if read[0] > now - 60]
+            limited = len(recent) >= MOBILE_OLDER_PAGES_PER_MINUTE or (
+                origin and sum(is_origin for _, is_origin in recent) >= MOBILE_ORIGIN_PAGES_PER_MINUTE)
+            if limited:
                 # A short success stops ordinary paging. Origin refreshes keep
                 # walking even on an empty page unless explicitly incomplete.
                 effective_limit = 0
-                complete = not (isinstance(request_id, str) and request_id.startswith("assistant-origins-"))
                 log.info("mobile_history_walk_limited conn_id=%s origin_refresh=%s",
-                         connection.conn_id if connection else None, not complete)
+                         connection.conn_id if connection else None, origin)
             else:
-                recent.append(now)
+                recent.append((now, origin))
                 pages[stream_id] = recent
         return self._stream_request_stream_events(
             stream_id=stream_id,
             request_id=request_id,
-            complete=complete,
+            complete=not (limited and origin),
+            history_limited=limited,
             limit=effective_limit,
             before_daemon_seq=before_daemon_seq,
             page_size=page_size,
@@ -6558,6 +6692,7 @@ class Server:
         client_kind: str = "unknown",
         origin_auth: dict[str, Any] | None = None,
         complete: bool = True,
+        history_limited: bool = False,
     ) -> Any:
         """Walk a bounded cursor page at a time, yielding wire-ready frames."""
         remaining = limit
@@ -6595,6 +6730,7 @@ class Server:
             try:
                 return await asyncio.to_thread(_assemble_event_frames, page, request_id=request_id,
                                                stream_id=stream_id, force_chunks=force_chunks, complete=complete,
+                                               history_limited=history_limited,
                                                session_generation=lifecycle[1] if lifecycle else None)
             finally:
                 frame_s += _monotonic() - started
@@ -6901,6 +7037,18 @@ class Server:
         requires_idle = bool(msg.get("requires_idle") or msg.get("reap"))
         if direct_self and not requires_idle:
             defer_if_working = True
+        # A parent or front desk close with no explicit choice gets the busy
+        # check; a literal `force` skips it. An explicit `defer_if_working` or
+        # `reap`/`requires_idle` wins over `force`. Every unforced parent or
+        # desk close is guarded. A released desk ruling always defers, so its
+        # durable retry loop closes the seat once idle, whichever guard it chose.
+        leader_close = coordinator_authorized or manager_generation is not None
+        guard_choice = defer_if_working or requires_idle
+        forced = leader_close and msg.get("force") is True and not guard_choice
+        guarded = leader_close and not forced
+        busy_guard = guarded and not guard_choice
+        if guarded and msg.get("_ruling_release") is not None:
+            defer_if_working = True
         # `closed_by` names the caller; an operator connection carries no seat
         # stream id, so fall back to its authenticated principal.
         closed_by = caller_stream_id or str(auth.get("operator_principal") or "")
@@ -6919,6 +7067,13 @@ class Server:
             expected_generation = manager_generation
         fd_instruction = bool(manager_generation is not None and self.sessions.assistant.front_desk_mode
                               and self.sessions.assistant.manager_request_code(msg) is None)
+        # A parent may no longer skip the check with `operator_override`. A
+        # forced legacy manager close is unguarded and keeps today's check.
+        operator_override = (fd_instruction and forced) or (
+            bool(msg.get("operator_override")) and operator_authenticated and manager_generation is None)
+        requires_idle = requires_idle or manager_generation is not None or busy_guard
+        # `Sessions` records "ran" only once its probe actually runs.
+        attribution["busy_check"] = "forced" if forced else "skipped"
         admission_state: dict[str, bool] = {}
         close = functools.partial(
             self.sessions.close,
@@ -6927,10 +7082,8 @@ class Server:
             str(msg.get("reason") or ""),
             expected_generation=expected_generation,
             close_kind=close_kind,
-            requires_idle=requires_idle or manager_generation is not None,
-            operator_override=(fd_instruction and not requires_idle and not msg.get("defer_if_working"))
-            or (bool(msg.get("operator_override"))
-                and (operator_authenticated or coordinator_authorized) and manager_generation is None),
+            requires_idle=requires_idle,
+            operator_override=operator_override,
             operator_confirm=msg.get("operator_confirm") is True
             and manager_generation is None,
             defer_if_working=defer_if_working,
@@ -6938,6 +7091,7 @@ class Server:
             allow_absent_pane=bool(direct_self and auth.get("session_generation") and not requires_idle),
             attribution=attribution,
             front_desk_override=fd_instruction,
+            guarded=guarded,
             admission_guard=(
                 (lambda row: self._seat_close_admission(auth, caller_stream_id, target_stream_id, row))
                 if manager_generation is None and auth.get('token_verified')
@@ -6978,6 +7132,14 @@ class Server:
         # that could not be verified is now either recovered to `close.ok`
         # (SIGKILL/carcass) or an honest `close.failed` with the row left open —
         # local (no deliverable signal) and remote (`ssh_unreachable`) alike.
+        if busy_guard and result.get("fenced"):
+            raise VerbError(
+                "session_working",
+                f"{result.get('reason')} To close it anyway, repeat the close with --force.",
+                host=host, session_name=name,
+                **{k: result[k] for k in (
+                    "fence_cause", "capture_liveness", "working", "working_label", "retry_when") if k in result},
+            )
         if result.get("failed"):
             return {
                 "type": "close.failed", "ok": False, "host": host, "session_name": name,

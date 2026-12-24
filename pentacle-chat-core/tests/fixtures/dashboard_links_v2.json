@@ -1,0 +1,348 @@
+{
+  "version": 2,
+  "event_cases": [
+    {
+      "name": "home-ignores-event-path-and-presentation",
+      "event": {
+        "kind": "ASSIST",
+        "text": "Browse the sample designs.",
+        "raw": {
+          "dashboard_link": {
+            "dashboard": "design",
+            "path": "/next/embed/design/sample-project/sample-board",
+            "presentation": "embed"
+          }
+        }
+      },
+      "link": { "dashboard": "design" },
+      "paths": { "workspace": "/next/design", "embed": "/next/embed/design" }
+    },
+    {
+      "name": "board-uses-attachment-and-caption-without-display-fields",
+      "event": {
+        "kind": "ASSIST",
+        "text": "Sample board caption",
+        "raw": { "dashboard_link": { "dashboard": "design", "target": { "project_id": "sample-project", "design_id": "sample-board" } } },
+        "attachments": [{ "key": "1111111111111111111111111111111111111111111111111111111111111111", "mime": "image/png" }]
+      },
+      "link": { "dashboard": "design", "target": { "project_id": "sample-project", "design_id": "sample-board" } },
+      "paths": { "workspace": "/next/design/sample-project/sample-board", "embed": "/next/embed/design/sample-project/sample-board" },
+      "previews": [{ "media_available": false, "attachment_available": true, "image": "attachment", "title": "Sample board caption" }]
+    },
+    {
+      "name": "screen-prefers-pinned-preview-and-falls-back-to-attachment-or-text",
+      "event": {
+        "kind": "ASSIST",
+        "text": "Sample screen caption",
+        "raw": {
+          "dashboard_link": {
+            "dashboard": "design",
+            "target": { "project_id": "sample-project", "design_id": "sample-board", "view_id": "sample-screen" },
+            "title": " Sample screen ",
+            "subtitle": "Sample board",
+            "revision_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        },
+        "attachments": [{ "key": "2222222222222222222222222222222222222222222222222222222222222222", "mime": "image/png" }]
+      },
+      "link": {
+        "dashboard": "design",
+        "target": { "project_id": "sample-project", "design_id": "sample-board", "view_id": "sample-screen" },
+        "title": "Sample screen",
+        "subtitle": "Sample board",
+        "revision_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "paths": {
+        "workspace": "/next/design/sample-project/sample-board/sample-screen?rev=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "embed": "/next/embed/design/sample-project/sample-board/sample-screen?rev=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "previews": [
+        { "media_available": true, "attachment_available": true, "image": "revision", "title": "Sample screen" },
+        { "media_available": false, "attachment_available": true, "image": "attachment", "title": "Sample screen" },
+        { "media_available": false, "attachment_available": false, "image": null, "title": "Sample screen" }
+      ]
+    },
+    {
+      "name": "bad-optional-metadata-keeps-target-and-uses-available-attachment",
+      "event": {
+        "kind": "ASSIST",
+        "text": "Sample fallback caption",
+        "raw": {
+          "dashboard_link": {
+            "dashboard": "design",
+            "target": { "project_id": "0", "design_id": "board--", "view_id": "1" },
+            "title": [],
+            "subtitle": "  ",
+            "revision_id": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+          }
+        },
+        "attachments": [{ "key": "3333333333333333333333333333333333333333333333333333333333333333", "mime": "image/png" }]
+      },
+      "link": { "dashboard": "design", "target": { "project_id": "0", "design_id": "board--", "view_id": "1" } },
+      "paths": { "workspace": "/next/design/0/board--/1", "embed": "/next/embed/design/0/board--/1" },
+      "previews": [{ "media_available": false, "attachment_available": true, "image": "attachment", "title": "Sample fallback caption" }]
+    },
+    {
+      "name": "target-without-display-text-or-image-remains-actionable",
+      "event": {
+        "kind": "ASSIST",
+        "text": "",
+        "raw": { "dashboard_link": { "dashboard": "design", "target": { "project_id": "sample-project", "design_id": "sample-board" } } }
+      },
+      "link": { "dashboard": "design", "target": { "project_id": "sample-project", "design_id": "sample-board" } },
+      "paths": { "workspace": "/next/design/sample-project/sample-board", "embed": "/next/embed/design/sample-project/sample-board" },
+      "previews": [{ "media_available": false, "attachment_available": false, "image": null, "title": "Design" }]
+    },
+    {
+      "name": "ordinary-markdown-and-top-level-lookalike",
+      "event": {
+        "kind": "ASSIST",
+        "text": "[Sample design](/next/design/sample-project/sample-board)",
+        "dashboard_link": { "dashboard": "design" },
+        "raw": { "source": "agent_image" },
+        "attachments": [{ "key": "4444444444444444444444444444444444444444444444444444444444444444", "mime": "image/png" }]
+      },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "unknown-dashboard-keeps-ordinary-caption-and-attachment",
+      "event": {
+        "kind": "ASSIST",
+        "text": "Sample ordinary caption",
+        "raw": { "dashboard_link": { "dashboard": "sample-dashboard" } },
+        "attachments": [{ "key": "5555555555555555555555555555555555555555555555555555555555555555", "mime": "image/png" }]
+      },
+      "note": "Changed in v2: a well-formed board id parses to a generic link. Each client draws it only when its own catalog holds that board as one it can open, and otherwise keeps the ordinary caption and attachment.",
+      "link": { "dashboard": "sample-dashboard" },
+      "paths": { "workspace": null, "embed": null },
+      "embed_path": "/next/embed/dashboard/sample-dashboard"
+    },
+    {
+      "name": "explicit-null-target-is-not-home",
+      "event": {
+        "kind": "ASSIST",
+        "text": "Sample malformed link caption",
+        "raw": { "dashboard_link": { "dashboard": "design", "target": null } },
+        "attachments": [{ "key": "6666666666666666666666666666666666666666666666666666666666666666", "mime": "image/png" }]
+      },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "missing-required-design-id",
+      "event": { "raw": { "dashboard_link": { "dashboard": "design", "target": { "project_id": "sample-project" } } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "explicit-null-view-is-not-a-board",
+      "event": {
+        "raw": { "dashboard_link": { "dashboard": "design", "target": { "project_id": "sample-project", "design_id": "sample-board", "view_id": null } } }
+      },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "encoded-id",
+      "event": {
+        "raw": { "dashboard_link": { "dashboard": "design", "target": { "project_id": "sample-project", "design_id": "%73ample-board" } } }
+      },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "extra-target-key",
+      "event": {
+        "raw": { "dashboard_link": { "dashboard": "design", "target": { "project_id": "sample-project", "design_id": "sample-board", "screen_id": "sample-screen" } } }
+      },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-bare-id-is-text-only",
+      "event": {
+        "kind": "ASSIST",
+        "text": "Dashboard: sample-hosted",
+        "raw": { "dashboard_link": { "dashboard": "sample-hosted" } }
+      },
+      "link": { "dashboard": "sample-hosted" },
+      "paths": { "workspace": null, "embed": null },
+      "embed_path": "/next/embed/dashboard/sample-hosted"
+    },
+    {
+      "name": "catalog-one-segment-with-display-text",
+      "event": {
+        "kind": "ASSIST",
+        "text": "Sample shelf",
+        "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf"] }, "title": " Sample shelf ", "subtitle": "Sample adapter" } }
+      },
+      "link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf"] }, "title": "Sample shelf", "subtitle": "Sample adapter" },
+      "paths": { "workspace": null, "embed": null },
+      "embed_path": "/next/embed/dashboard/sample-adapter/sample-shelf"
+    },
+    {
+      "name": "catalog-two-segments-with-picture",
+      "event": {
+        "kind": "ASSIST",
+        "text": "Sample item caption",
+        "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf", "sample-item"] }, "title": "Sample item" } },
+        "attachments": [{ "key": "7777777777777777777777777777777777777777777777777777777777777777", "mime": "image/png" }]
+      },
+      "link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf", "sample-item"] }, "title": "Sample item" },
+      "paths": { "workspace": null, "embed": null },
+      "embed_path": "/next/embed/dashboard/sample-adapter/sample-shelf/sample-item"
+    },
+    {
+      "name": "catalog-three-segments",
+      "event": {
+        "kind": "ASSIST",
+        "text": "Sample view caption",
+        "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf", "sample-item", "0"] } } }
+      },
+      "link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf", "sample-item", "0"] } },
+      "paths": { "workspace": null, "embed": null },
+      "embed_path": "/next/embed/dashboard/sample-adapter/sample-shelf/sample-item/0"
+    },
+    {
+      "name": "catalog-fourth-segment",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": { "path": ["a", "b", "c", "d"] } } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-empty-path",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": { "path": [] } } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-bad-segment",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf", "Sample-Item"] } } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-encoded-segment",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": { "path": ["%73ample-shelf"] } } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-bad-id",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "Sample_Board" } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-one-character-id",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "s" } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-unexpected-link-key",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "presentation": "embed" } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-unexpected-target-key",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf"], "view_id": "sample-view" } } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-revision-id-is-design-only",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "revision_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-blank-title",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "title": "  " } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-null-title",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "title": null } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-non-string-title",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "title": [] } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-blank-subtitle",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "subtitle": "" } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-null-subtitle",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "subtitle": null } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-non-string-subtitle",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "subtitle": 7 } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    },
+    {
+      "name": "catalog-null-target",
+      "event": { "kind": "ASSIST", "text": "Sample caption", "raw": { "dashboard_link": { "dashboard": "sample-adapter", "target": null } } },
+      "link": null,
+      "paths": { "workspace": null, "embed": null }
+    }
+  ],
+  "rejected_paths": [
+    { "name": "home-trailing-slash", "workspace": "/next/design/", "embed": "/next/embed/design/" },
+    { "name": "board-trailing-slash", "workspace": "/next/design/demo/board/", "embed": "/next/embed/design/demo/board/" },
+    { "name": "project-only", "workspace": "/next/design/demo", "embed": "/next/embed/design/demo" },
+    { "name": "empty-segment", "workspace": "/next/design//board", "embed": "/next/embed/design//board" },
+    { "name": "extra-segment", "workspace": "/next/design/demo/board/screen/extra", "embed": "/next/embed/design/demo/board/screen/extra" },
+    { "name": "encoded-ascii", "workspace": "/next/design/%64emo/board", "embed": "/next/embed/design/%64emo/board" },
+    { "name": "encoded-slash", "workspace": "/next/design/demo%2fboard/screen", "embed": "/next/embed/design/demo%2fboard/screen" },
+    { "name": "uppercase-id", "workspace": "/next/design/Demo/board", "embed": "/next/embed/design/Demo/board" },
+    { "name": "dot-segment", "workspace": "/next/design/demo/../board", "embed": "/next/embed/design/demo/../board" },
+    { "name": "query", "workspace": "/next/design?show=board", "embed": "/next/embed/design?show=board" },
+    { "name": "empty-query", "workspace": "/next/design/demo/board?", "embed": "/next/embed/design/demo/board?" },
+    { "name": "fragment", "workspace": "/next/design/demo/board#screen", "embed": "/next/embed/design/demo/board#screen" },
+    { "name": "empty-fragment", "workspace": "/next/design/demo/board#", "embed": "/next/embed/design/demo/board#" }
+  ],
+  "embed_paths": [
+    { "name": "bare-board", "dashboard": "sample-adapter", "path": "/next/embed/dashboard/sample-adapter", "parsed": { "dashboard": "sample-adapter" } },
+    { "name": "one-segment", "dashboard": "sample-adapter", "target": { "path": ["sample-shelf"] }, "path": "/next/embed/dashboard/sample-adapter/sample-shelf", "parsed": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf"] } } },
+    { "name": "three-segments", "dashboard": "sample-adapter", "target": { "path": ["sample-shelf", "sample-item", "sample-view"] }, "path": "/next/embed/dashboard/sample-adapter/sample-shelf/sample-item/sample-view", "parsed": { "dashboard": "sample-adapter", "target": { "path": ["sample-shelf", "sample-item", "sample-view"] } } }
+  ],
+  "rejected_embed_builds": [
+    { "name": "design-has-its-own-page", "dashboard": "design" },
+    { "name": "bad-id", "dashboard": "Sample" },
+    { "name": "fourth-segment", "dashboard": "sample-adapter", "target": { "path": ["a", "b", "c", "d"] } },
+    { "name": "empty-path", "dashboard": "sample-adapter", "target": { "path": [] } },
+    { "name": "bad-segment", "dashboard": "sample-adapter", "target": { "path": ["a/b"] } }
+  ],
+  "rejected_embed_paths": [
+    { "name": "no-board", "path": "/next/embed/dashboard" },
+    { "name": "no-board-trailing-slash", "path": "/next/embed/dashboard/" },
+    { "name": "design-board", "path": "/next/embed/dashboard/design" },
+    { "name": "board-trailing-slash", "path": "/next/embed/dashboard/sample-adapter/" },
+    { "name": "segment-trailing-slash", "path": "/next/embed/dashboard/sample-adapter/sample-shelf/" },
+    { "name": "empty-segment", "path": "/next/embed/dashboard/sample-adapter//sample-item" },
+    { "name": "fourth-segment", "path": "/next/embed/dashboard/sample-adapter/a/b/c/d" },
+    { "name": "encoded-ascii", "path": "/next/embed/dashboard/sample-adapter/%73ample-shelf" },
+    { "name": "encoded-slash", "path": "/next/embed/dashboard/sample-adapter/a%2fb" },
+    { "name": "uppercase-segment", "path": "/next/embed/dashboard/sample-adapter/Sample" },
+    { "name": "dot-segment", "path": "/next/embed/dashboard/sample-adapter/../design" },
+    { "name": "query", "path": "/next/embed/dashboard/sample-adapter?view=x" },
+    { "name": "empty-query", "path": "/next/embed/dashboard/sample-adapter/sample-shelf?" },
+    { "name": "fragment", "path": "/next/embed/dashboard/sample-adapter#x" },
+    { "name": "empty-fragment", "path": "/next/embed/dashboard/sample-adapter/sample-shelf#" }
+  ]
+}

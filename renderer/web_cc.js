@@ -428,6 +428,8 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     promptSnooze: (args) => call('chat-stream:prompt-snooze', args || {}),
     notificationList: (args) => call('chat-stream:notification-list', args || null),
     workLanesShow: (laneId, options) => call('chat-stream:work-lanes-show', laneId, options || {}),
+    workLanesUpdates: (request) => call('chat-stream:work-lanes-updates', request || {}),
+    workLanesUpdatesSeen: (request) => call('chat-stream:work-lanes-updates-seen', request || {}),
     threadScopeGet: async () => {
       const before = transport.connectionState;
       if (!before?.open) return null;

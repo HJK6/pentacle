@@ -104,7 +104,7 @@ from _shared.spawn_profiles import (  # noqa: E402
 )
 from store_specs import EXPLICIT_GRANTS  # noqa: E402
 from work_attendance import CARRIED_KEYS, grant_class, settle_spawn_grants_conn, successor_grants_conn  # noqa: E402
-from store import STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
+from store import FeatureReadTimeout, StoreReadBusy, STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.spawnctl")
 
@@ -336,6 +336,15 @@ def _launch_payload(msg: dict[str, Any]) -> dict[str, Any]:
     return msg
 
 
+def _replay_eligible(recorded: dict[str, Any] | None) -> bool:
+    """A key's record that an exact retry replays: the store's live/retained rule."""
+    if recorded is None:
+        return False
+    prior = recorded["row"]
+    return (recorded["kind"] == "terminal" or float(prior.get("expires_at") or 0) >= time.time()
+            or bool(prior.get("tmux_created")) or prior.get("payload") is not None)
+
+
 def authority_restore_request(msg: dict[str, Any]) -> bool:
     """The daemon's own authority restore (assistant_authority_restore.AuthorityRestore.step).
 
@@ -464,6 +473,7 @@ class SpawnCtl:
         self.token_telemetry = token_telemetry or SeatTokenTelemetry()
         self.hooks = SpawnCtlHooks()
         self.commissioner_claim = None
+        self.home_launch = None
         self.commissioner_refusal = None
         # Per-reserved-stream submit-key count used to make failure evidence
         # truthful. Stream reservations prevent two live confirmations from
@@ -961,15 +971,18 @@ class SpawnCtl:
         """``_lane_admission`` decides provisioning only for an assigned binding."""
         return bool(effective_assignment(binding)) and self._provisioning_form(msg, role)
 
-    async def _lane_admission(self, msg, binding, role, *, scheduling=False):
-        """The same guard covers new work, supporting work, resume and scheduled fire."""
+    async def _lane_admission(self, msg, binding, role, *, scheduling=False, question_refusal=None):
+        """The same guard covers new work, supporting work, resume and scheduled fire.
+
+        Given the question's refusal already, it never admits: it raises that refusal,
+        after the lane's own when both refuse."""
         # A guarded start waits on its question whatever its lane binding, so this
         # runs before the unassigned return (spec_pentacle__chat_answer_dependency_2026_12).
-        try:
-            await self._question_admission(msg)
-            question_refusal = None
-        except VerbError as exc:
-            question_refusal = exc
+        if question_refusal is None:
+            try:
+                await self._question_admission(msg)
+            except VerbError as exc:
+                question_refusal = exc
         spec = effective_assignment(binding)
         if not spec:
             if question_refusal:
@@ -1006,6 +1019,46 @@ class SpawnCtl:
         elif any(msg.get(field) is not None for field in
                  ("question_id", "question_permit_value", "question_confirm_token")):
             raise VerbError("question_guard_unsupported", "this daemon cannot hold a start on a question")
+
+    async def _refuse_before_contact(self, msg, host, local_host, name) -> None:
+        """Refuse a start to another machine that local records already refuse, before
+        that machine is contacted: lane reason first, question second, as admission
+        reports them (spec_pentacle__question_guard_before_reachability_probe_2026_12).
+
+        This check is an extra: a key with a record that can be replayed, or a busy
+        or late reader, leaves the start to today's path."""
+        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+        if key and _replay_eligible(await self.store.spawn_record_for_key(host, key)):
+            return
+        guard = getattr(self, "question_guard", None)
+        if guard is not None:
+            try:
+                refusal = await guard.early_refusal(msg)
+            except (FeatureReadTimeout, StoreReadBusy):
+                return
+        else:
+            try:
+                await self._question_admission(msg)
+                return
+            except VerbError as exc:
+                refusal = exc
+        if refusal is None:
+            return
+        # The guard refuses here only before a permit, so nothing was admitted for
+        # this key; a record that appeared meanwhile still takes the full path.
+        if key and _replay_eligible(await self.store.spawn_record_for_key(host, key)):
+            return
+        binding = await self._resolve_spec_binding(msg, host, name)
+        await self._lane_admission(msg, binding, msg.get("role"), question_refusal=refusal)
+
+    def require_known_host(self, host: str, local_host: str, what: str) -> None:
+        """Today's refusal of a target outside the host pool, before any probe."""
+        if host == local_host:
+            return
+        if self.hosts is None:
+            raise VerbError("unsupported_host", "v2 spawn is localhost-only")
+        if not self.hosts.known(host):
+            raise VerbError("unsupported_host", f"{host} is not a configured peer for v2 {what}")
 
     async def work_checkpoint_warning(self, msg: dict[str, Any], stream_id: str) -> dict[str, Any] | None:
         """A5: report the assignment's display deficiencies; never a refusal."""
@@ -2257,10 +2310,9 @@ class SpawnCtl:
         stage a token, create a pane, or otherwise begin dispatch.
         """
         host = str(msg.get("host") or local_host).strip()
-        if host != local_host:
-            if self.hosts is None:
-                raise VerbError("unsupported_host", "v2 spawn is localhost-only")
-            await self.hosts.ensure_reachable(host, "schedule.insert")
+        # Everything up to the lane check is local, so a refused insert never
+        # contacts the target; an unknown target is still refused first.
+        self.require_known_host(host, local_host, "schedule.insert")
         brief = await self._brief_from_message(msg)
         if brief:
             tmux_transport.assert_injectable(brief, "brief")
@@ -2275,6 +2327,8 @@ class SpawnCtl:
             binding["spec_binding_provenance"] = await self.store.read_feature(
                 lambda conn: settle_spawn_grants_conn(conn, binding["spec_binding_provenance"], binding.grant_reads))
         await self._lane_admission(msg, binding, msg.get("role"), scheduling=True)
+        if host != local_host:
+            await self.hosts.ensure_reachable(host, "schedule.insert")
         provider = str(msg.get("provider") or "").strip()
         requested_model = msg.get("model")
         requested_effort = msg.get("effort")
@@ -2546,6 +2600,10 @@ class SpawnCtl:
         if host != local_host:
             if self.hosts is None:
                 raise VerbError("unsupported_host", "v2 spawn is localhost-only in this increment")
+            if raw_resume_session_id is None:
+                # A resume's lane needs its old seat, confirmed on the target: today's order.
+                self.require_known_host(host, local_host, "spawn")
+                await self._refuse_before_contact(msg, host, local_host, name)
             await self.hosts.ensure_reachable(host, "spawn")
         tmux = self._tmux_for(host)
         resume_session_id = (
@@ -2687,14 +2745,9 @@ class SpawnCtl:
             if not idempotency_key:
                 return None
             recorded = await self.store.spawn_record_for_key(host, idempotency_key)
-            if recorded is None:
+            if not _replay_eligible(recorded):
                 return None
             prior = recorded["row"]
-            eligible = (recorded["kind"] == "terminal"
-                        or float(prior.get("expires_at") or 0) >= time.time()
-                        or bool(prior.get("tmux_created")) or prior.get("payload") is not None)
-            if not eligible:
-                return None
             old_hash = str(prior.get("request_payload_hash") or "")
             if require_hash and not (old_hash and payload_hash):
                 return None
@@ -3822,6 +3875,12 @@ class SpawnCtl:
         model_routing = self.store.model_routing.launch
         routing_row = {**open_flds, "stream_id": f"{host}:{name}"}
         await model_routing.effect(self, msg, routing_row)
+        auth = msg.get("_auth_context") or {}
+        if auth.get("service_authenticated") and auth.get("service_actor") == "daemon:home-discussion":
+            # The boot permit can be queued long after the initial capacity claim.
+            if self.home_launch is None:
+                raise VerbError("home_discussion_unavailable", "Home admission is unavailable")
+            await self.home_launch(msg)
         creation_succeeded = False
         try:
             # Inject the creation nonce into the pane's environment (spec §D1) so

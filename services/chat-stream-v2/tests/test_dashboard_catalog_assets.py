@@ -467,6 +467,25 @@ def test_authenticated_hello_snapshot_carries_host_owned_policy(tmp_path, monkey
     asyncio.run(main())
 
 
+def test_policy_frame_says_the_embed_page_is_served_and_no_policy_stays_null(monkeypatch):
+    from main import assemble_server
+    from _shared.asset_schema import hosted_dashboard_policy
+
+    async def frames():
+        server = assemble_server(local_host="node-alpha")
+        hello = await server._on_hello({"type": "hello"})
+        ready = await server._on_hello({"type": "hello", "subscribe": {"mode": "rpc"}})
+        return [frame["hostedDashboardPolicy"] for frame in hello if frame["type"] in ("hello", "snapshot")] + [ready[0]["hostedDashboardPolicy"]]
+
+    monkeypatch.setenv("PENTACLE_HOSTED_DASHBOARD_TAILNET_SUFFIX", POLICY["tailnetSuffix"])
+    monkeypatch.setenv("PENTACLE_HOSTED_DASHBOARD_PENTACLE_ORIGIN", POLICY["pentacleOrigin"])
+    assert asyncio.run(frames()) == [{**hosted_dashboard_policy(), "dashboardEmbed": True}] * 3
+    # URL admission reads only the two policy fields; the flag is for clients.
+    assert "dashboardEmbed" not in hosted_dashboard_policy()
+    monkeypatch.delenv("PENTACLE_HOSTED_DASHBOARD_TAILNET_SUFFIX")
+    assert asyncio.run(frames()) == [None] * 3
+
+
 @pytest.mark.parametrize("suffix,origin", [(None,None), ("example.ts.net","http://pentacle.example.ts.net"), ("foreign.test","https://pentacle.foreign.test"), ("example.ts.net","https://pentacle.example.ts.net/?x"), ("example.ts.net","https://foreign.test")])
 def test_missing_invalid_policy_hello_has_explicit_null(monkeypatch,suffix,origin):
     from server import Server

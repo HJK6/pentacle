@@ -305,6 +305,11 @@ class AssetStore:
                 "audit_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, "
                 "request_id TEXT NOT NULL, details TEXT NOT NULL)"
             )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS desk_comment_audit ("
+                "audit_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, "
+                "request_id TEXT NOT NULL, details TEXT NOT NULL)"
+            )
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self._conn.commit()
 
@@ -466,7 +471,7 @@ class AssetStore:
             return [r for r in rows if (operator or r["sent_revision"] is not None)
                     and (not unresolved or (r["parent_comment_id"] or r["comment_id"]) not in resolved)]
 
-    def review_write(self, record, actor, msg, question, *, home_answer_actor=None):
+    def review_write(self, record, actor, msg, question, *, home_answer_actor=None, desk=None):
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             current = self._get_locked(*review.row_key(record))
@@ -475,6 +480,8 @@ class AssetStore:
             if actor == "operator":
                 review.check_revision(current, msg)
             doc = review.document(current)
+            if desk:
+                return self._desk_comment(current, doc, actor, msg, desk)
             if not doc and current.get("origin_thread_id") and actor != "operator":
                 # A submitted V1 comment has the same author, parent and resolution rules.
                 return review.Review(self._conn, current, json.loads(current["body"])).comment(msg, actor, _iso_now())
@@ -487,6 +494,25 @@ class AssetStore:
                 result = state.comment(msg, actor, _iso_now())
             state.save()
             return result
+
+    def _desk_comment(self, record, doc, actor, msg, desk):
+        """One front desk reply or resolution and its audit row, in the caller's transaction."""
+        state = review.Review(self._conn, record, doc or json.loads(record["body"]))
+        now = _iso_now()
+        before = self._conn.total_changes
+        result = state.comment(msg, actor, now, resolve_once=True)
+        if self._conn.total_changes == before:
+            return result  # A replayed reply wrote nothing.
+        if doc:
+            state.save()
+        details = {"actor": {key: desk[key] for key in ("kind", "identity", "generation")},
+                   "reason": desk["reason"], "verb": msg["type"], "stream_id": record["stream_id"],
+                   "asset_id": record["asset_id"], "revision": record["revision"],
+                   "comment_id": result["comment"]["comment_id"]}
+        self._conn.execute(
+            "INSERT INTO desk_comment_audit (audit_id, created_at, request_id, details) VALUES (?, ?, ?, ?)",
+            (str(uuid.uuid4()), now, desk["request_id"], json.dumps(details, sort_keys=True)))
+        return result
 
     def submit_bound_review(self, record, status):
         """Commit one standalone schema-1 decision and its existing outbox receipt together."""

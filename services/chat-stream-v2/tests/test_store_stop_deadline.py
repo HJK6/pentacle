@@ -317,33 +317,34 @@ def test_other_store_unaffected_by_a_timed_out_store():
 
 
 def test_worker_that_dies_unexpectedly_leaves_no_stale_sentinel_for_a_restart():
-    """QA reject 1: a worker killed by an unexpected error (here its result is
-    delivered to a closed loop) must close admission before draining, so a
+    """QA reject 1: a worker killed by an unexpected error (here its progress
+    bookkeeping fails after a call) must close admission before draining, so a
     later stop queues no sentinel and a restarted worker serves requests."""
     store = Store(":memory:")
     store.start()
     worker = store._thread
-    entered, release = threading.Event(), threading.Event()
     hook, errors = threading.excepthook, []
     threading.excepthook = lambda args: errors.append(args.exc_value)
+    finish = store.progress.finish
 
-    def held(conn):
-        entered.set()
-        release.wait(SELF_RELEASE_S)
-        return "yes"
+    def failing_finish():
+        finish()
+        store.progress.finish = finish
+        raise RuntimeError("injected worker fault")
 
-    async def submit_then_close_loop():
-        task = asyncio.ensure_future(store.submit(held))
-        assert await asyncio.to_thread(entered.wait, 2)
+    async def submit_into_the_fault():
+        # The dying worker never answers its in-flight call; stop waiting once it is gone.
+        task = asyncio.ensure_future(store.submit(lambda conn: "yes"))
+        await asyncio.to_thread(worker.join, 2)
         task.cancel()
 
+    store.progress.finish = failing_finish
     try:
-        asyncio.run(submit_then_close_loop())  # the caller's loop is now closed
-        release.set()
+        asyncio.run(submit_into_the_fault())
         worker.join(2)
     finally:
         threading.excepthook = hook
-    assert not worker.is_alive() and errors, "worker should have died delivering to a closed loop"
+    assert not worker.is_alive() and errors, "worker should have died on the injected fault"
     assert store._closing, "a dead worker must leave admission closed"
 
     async def refused():

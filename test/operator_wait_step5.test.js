@@ -15,13 +15,16 @@ const goal = (rank, extra = {}) => ({
   done: 0, total: 1, moving: 0, blocked: 1, working: false, ...extra,
 });
 
-function mountLanes(t, { goals, preview = goals, selected, members = [], full = true } = {}) {
+const feedOn = { getFeed: () => ({ read: async () => ({ type: 'work_lanes.updates.ok', rows: [], next: null, new_total: 0, head: 0 }), mark: async () => ({ type: 'work_lanes.updates.seen.ok', mark: 1 }) }), subscribe: () => () => {} };
+
+function mountLanes(t, { goals, preview = goals, selected, members = [], full = true, updates = null } = {}) {
   const dom = new JSDOM('<main></main>');
   const root = dom.window.document.querySelector('main');
+  const letter = row => row.blocked ? 'b' : row.moving ? 'm' : 'q';
   const lane = {
     lane_id: 'fixture-lane', title: 'Workspace', state: 'active', detail_revision: 'revision',
-    goals: preview, goals_total: goals.length, goal_road: null, goal_classes: preview.map(row => row.blocked ? 'b' : 'q').join('') + '-',
-    goal_counts: [0, goals.filter(row => row.blocked).length, goals.filter(row => !row.blocked).length, 0],
+    goals: preview, goals_total: goals.length, goal_road: null, goal_classes: preview.map(letter).join('') + '-',
+    goal_counts: [goals.filter(row => letter(row) === 'm').length, goals.filter(row => row.blocked).length, goals.filter(row => letter(row) === 'q').length, 0],
     progress: { members: [], members_total: members.length },
   };
   const reply = {
@@ -31,12 +34,13 @@ function mountLanes(t, { goals, preview = goals, selected, members = [], full = 
   const control = mountLanesCard(root, {
     getState: () => ({ inventory: { lanes: [lane], counts: { open: 1 } } }),
     reads: { getRead: () => full ? { status: 'held', reply } : null },
+    updates,
   });
   t.after(() => { control.destroy(); dom.window.close(); });
   return { root, control, lane };
 }
 
-test('full web goal list renders Parked in sent order and the goal still lists its items', t => {
+test('full web goal list keeps open goals in sent order, folds a parked goal into Parked with its date, and the goal still lists its items', t => {
   const parked = goal(0, { parked_at: parkDate, blocked: 0 });
   const activeGoals = Array.from({ length: 64 }, (_, index) => goal(index + 1));
   const goals = [...activeGoals, parked];
@@ -45,24 +49,27 @@ test('full web goal list renders Parked in sent order and the goal still lists i
     goals, preview: goals.slice(0, 8), members, selected: { ...parked, parked: { at: parkDate, reason: parkReason } },
   });
   control.openLane(lane.lane_id);
-  const titles = [...root.querySelectorAll('.next-lanes-stop .gt')];
-  assert.deepEqual(titles.map(node => node.textContent), goals.map(row => row.title));
-  assert.match(titles.at(-1).closest('.next-lanes-stop').textContent, /Parked.*2026-12-03/);
-  assert.doesNotMatch(titles[0].closest('.next-lanes-stop').textContent, /Parked/);
-  assert.match(titles[0].closest('.next-lanes-stop').textContent, /0\/1/);
+  const titles = [...root.querySelectorAll('[data-testid="next-lanes-lane-group-blocked"] .next-lanes-goalrow-title')];
+  assert.deepEqual(titles.map(node => node.textContent), activeGoals.map(row => row.title));
+  assert.equal(root.querySelector('[data-testid="next-lanes-goal-meter-goal-1-label"] b').textContent, '0/1');
+  assert.equal(root.querySelector('[data-goal-id="goal-0"]'), null, 'a parked goal waits in its fold');
+  root.querySelector('[data-testid="next-lanes-fold-parked-goals"]').click();
+  assert.equal(root.querySelector('[data-testid="next-lanes-fold-parked-goals-row-goal-0"] .next-lanes-fold-when').textContent, 'parked 2026-12-03');
   control.openGoal(lane.lane_id, parked.goal_id, parked.title);
-  assert.match(root.textContent, /Parked 2026-12-03 · Resume after the review/);
+  assert.equal(root.querySelector('[data-testid="next-lanes-goal-parked-reason"]').textContent, 'Parked 2026-12-03 · Resume after the review');
   assert.match(root.textContent, /Review notes/);
 });
 
-test('web preview keeps existing goal text and attention shows only the first two goals needing attention', t => {
-  const parked = goal(0, { parked_at: parkDate });
-  const goals = [goal(1), goal(2), parked, goal(3, { parked_at: parkDate, blocked: 0, state: 'not_started' })];
-  const { root } = mountLanes(t, { goals });
-  const visible = root.textContent;
-  assert.match(visible, /Goal 1/);
-  assert.match(visible, /Goal 2/);
-  assert.doesNotMatch(visible, /Goal 0|Goal 3|Parked/);
+test('web home card leads with the first two previews that are neither finished nor parked, and only while the updates feed is on', t => {
+  const goals = [goal(1, { moving: 1, blocked: 0 }), goal(2), goal(0, { parked_at: parkDate }), goal(3, { moving: 1, blocked: 0 })];
+  const { root } = mountLanes(t, { goals, updates: feedOn });
+  const lead = [...root.querySelectorAll('[data-testid^="next-lanes-goal-line-fixture-lane-"]')].map(node => node.textContent);
+  assert.equal(lead.length, 2);
+  assert.match(lead[0], /^Goal 1/);
+  assert.match(lead[1], /^Goal 2/);
+  assert.doesNotMatch(lead.join(' '), /Goal 0|Goal 3/);
+  const off = mountLanes(t, { goals });
+  assert.equal(off.root.querySelector('[data-testid^="next-lanes-goal-line-fixture-lane-"]'), null, 'no lead goals without the feed');
 });
 
 const notification = (id, fields = {}) => ({

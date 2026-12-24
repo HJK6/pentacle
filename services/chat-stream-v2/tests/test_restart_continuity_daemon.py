@@ -236,6 +236,7 @@ def _stalled_shutdown(calls, budget_s, *, only_server=False):
         server.spawn_ready = asyncio.Event()
         server._consent_expiry_task = asyncio.ensure_future(stall("consent-expiry"))
         server._detached_send_tasks = {asyncio.ensure_future(stall("accepted-send"))}
+        server._mobile_list_task = None
         server._client_writer_tasks = {}
         server._tls_ws_server, server._ws_server = Listener("tls"), Listener("plain")
         await asyncio.sleep(0)

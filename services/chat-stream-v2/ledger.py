@@ -48,6 +48,7 @@ from store import (
 from outbound_notices import (
     NOTICE_KIND_STATUS_CARD,
     NOTICE_KIND_STATUS_CARD_COMBINED,
+    THREAD_LEAD_PROMPTS,
     NoticeDecision,
     OutboundNoticeQueue,
 )
@@ -1716,6 +1717,8 @@ class NudgeJob:
                 on_delivered=self._status_notice_delivered,
             )
             self.outbound.register_kind("title_nudge", guard=self._title_notice_guard)
+            for kind in THREAD_LEAD_PROMPTS:
+                self.outbound.register_kind(kind, guard=self._thread_prompt_guard)
 
     async def _card_exempt(self, row: dict[str, Any]) -> bool:
         ledger = getattr(self.outbound, "thread_ledger", None)
@@ -1727,11 +1730,21 @@ class NudgeJob:
             conn, ledger, row["stream_id"], row.get("session_generation")))
 
     async def _status_notice_guard(self, notice: dict[str, Any]) -> NoticeDecision | None:
-        # A possibly pasted legacy card still uses its original receipt path.
-        if (notice["attempts"] > 1 or await self.store.get_tell_delivery(notice["tell_id"])):
+        # Only a possibly pasted legacy card, one with a reservation receipt, keeps its original receipt path.
+        if await self.store.get_tell_delivery(notice["tell_id"]):
             return None
         row = self.sessions.get(notice["recipient_stream_id"])
-        if row is None or not await self._card_exempt(row):
+        if row is None:
+            return None
+        if not await self._card_exempt(row):
+            from thread_chat import PLUS_TITLE
+            if notice["kind"] == NOTICE_KIND_STATUS_CARD_COMBINED and await self._title_reminded(row, {PLUS_TITLE}):
+                # The Plus title reminder already covers the title. Keep only the card.
+                card_id = notice["notice_id"] + ":card"
+                await self.outbound.enqueue(kind=NOTICE_KIND_STATUS_CARD, dedupe_key=card_id, tell_id=card_id,
+                                            recipient_stream_id=row["stream_id"], body=NUDGE_CARD_TEXT,
+                                            metadata={"producer": "nudge_job"})
+                return NoticeDecision.terminal("title_nudge_stale", "the Plus title reminder covers this title")
             return None
         if (notice["kind"] == NOTICE_KIND_STATUS_CARD_COMBINED and self._eligible(row)
                 and self._known_capture(row) and row.get("working") is False
@@ -1746,7 +1759,8 @@ class NudgeJob:
         return NoticeDecision.terminal("thread_status_card_exempt", "use thread status coverage")
 
     async def _title_notice_guard(self, notice: dict[str, Any]) -> NoticeDecision | None:
-        if notice["attempts"] > 1 or await self.store.get_tell_delivery(notice["tell_id"]):
+        # An attempt that failed before input left no receipt and is rechecked like a first one.
+        if await self.store.get_tell_delivery(notice["tell_id"]):
             return None
         row = self.sessions.get(notice["recipient_stream_id"])
         metadata = json.loads(notice["metadata"]) if isinstance(notice["metadata"], str) else notice["metadata"]
@@ -1757,6 +1771,116 @@ class NudgeJob:
             return NoticeDecision.defer("title_nudge_waiting", "wait for the ordinary title reminder conditions")
         if not self._has_activity_floor(row, now=time.time()) or not await self._passes_user_turn_grace(row):
             return NoticeDecision.terminal("title_nudge_stale", "title is no longer due")
+        from thread_chat import PLUS_TITLE
+        if await self._title_reminded(row, {PLUS_TITLE}):
+            return NoticeDecision.terminal("title_nudge_stale", "the Plus title reminder covers this generation")
+        return None
+
+    async def _title_reminded(self, row: dict[str, Any], kinds: set[str], *, direct: bool = False) -> bool:
+        """A title reminder of these kinds may have reached the pane in this generation."""
+        sid, generation = row["stream_id"], row.get("session_generation")
+        floor = _nudge_epoch(row.get("created_at"))
+        prefix = f"nudge:{NUDGE_KIND_TITLE}:{sid}:"
+
+        from thread_chat import REMINDED
+
+        def read(conn):
+            notices = [tuple(r) for r in conn.execute(f"""SELECT n.metadata,n.created_at FROM v2_outbound_notices n
+                WHERE n.recipient_stream_id=? AND n.kind IN ({",".join("?" * len(kinds))})
+                  AND {REMINDED}""", (sid, *sorted(kinds)))]
+            # The exact prefix as a primary-key range: ';' is the character after the closing ':'.
+            tells = [r[0] for r in conn.execute("SELECT reply FROM v2_tell_deliveries WHERE tell_id>=? AND tell_id<?",
+                                                (prefix, prefix[:-1] + ";"))] if direct else []
+            return notices, tells
+
+        notices, tells = await self.store.read_feature(read)
+        for envelope in tells:
+            # A direct ordinary title tell counts only with its retained delivery proof for this generation.
+            delivery = (json.loads(envelope) or {}).get("delivery") or {}
+            if (delivery.get("delivery_status") == "delivered" and delivery.get("submission_confirmed") is True
+                    and delivery.get("proof_generation") == generation):
+                return True
+        for metadata, created_at in notices:
+            metadata = json.loads(metadata or "{}")
+            if "recipient_generation" in metadata:
+                if metadata["recipient_generation"] == generation:
+                    return True
+            elif floor is None or (_nudge_epoch(created_at) or 0.0) >= floor:
+                # Legacy combined cards carry no generation: date them by the session's start.
+                return True
+        return False
+
+    async def _thread_prompt_guard(self, notice: dict[str, Any]) -> NoticeDecision | None:
+        """Timing only: an idle current lead. The pre-input fence rechecks the prompt itself."""
+        if await self.store.get_tell_delivery(notice["tell_id"]):
+            return None  # A possibly pasted prompt is reconciled from its own receipt.
+        ledger = getattr(self.outbound, "thread_ledger", None)
+        if ledger is None or not ledger.available:
+            return NoticeDecision.defer("thread_prompt_waiting", "wait for the thread ledger")
+        metadata = json.loads(notice["metadata"]) if isinstance(notice["metadata"], str) else notice["metadata"]
+        row = self.sessions.get(notice["recipient_stream_id"])
+        if not row or row.get("session_generation") != metadata["recipient_generation"]:
+            return NoticeDecision.terminal("thread_prompt_stale", "the addressed lead generation changed")
+        if not self._known_capture(row) or row.get("working") is not False:
+            return NoticeDecision.defer("thread_prompt_waiting", "wait for an idle lead")
+        return None
+
+    async def _plus_state(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """What a current Plus lead still lacks, or None when the row leads no Plus thread."""
+        ledger = getattr(self.outbound, "thread_ledger", None)
+        if self.outbound is None or ledger is None or not ledger.available:
+            return None
+        from thread_chat import plus_thread, thread_title, title_missing
+        import thread_organization as organization
+
+        lead = dict(stream_id=row["stream_id"], generation=row.get("session_generation"))
+
+        def read(conn):
+            identity = plus_thread(conn, ledger, lead["stream_id"], lead["generation"])
+            if not identity:
+                return None
+            return dict(thread_id=identity, title=title_missing(conn, identity), name=thread_title(conn, identity),
+                        lane=organization._lane_lead(conn, ledger, identity, "plus") == lead)
+
+        return await self.store.read_feature(read)
+
+    async def _plus_prompt(self, row: dict[str, Any], plus: dict[str, Any], title_state: dict[str, Any] | None,
+                           now: float) -> str | None:
+        """Queue at most one once-only follow-up. The caller already applied the usual grace."""
+        from thread_chat import PLUS_TITLE, follow, lane_text, title_text
+        import thread_organization as organization
+
+        ledger = self.outbound.thread_ledger
+        sid, generation, identity = row["stream_id"], row["session_generation"], plus["thread_id"]
+        if plus["title"] and not self._needs_title(row) and str(row.get("title") or "").strip() != plus["name"]:
+            # A different session title missed its copy: repair instead of reminding. The follow
+            # keeps the recorded first-message origin provisional, so this never promotes it.
+            await follow(ledger, sid)
+            return None
+        if plus["title"]:
+            notice = f"plus-title-{identity}:{generation}"
+            # One title reminder per generation across the ordinary, combined and Plus kinds.
+            if (await self.store.outbound_notice_for_dedupe(notice) is None
+                    and not self._within_cooldown(row, NUDGE_KIND_TITLE, title_state, now=now)
+                    and not await self._title_reminded(row, {"title_nudge", NOTICE_KIND_STATUS_CARD_COMBINED},
+                                                       direct=True)):
+                await self.outbound.enqueue(kind=PLUS_TITLE, dedupe_key=notice, tell_id=notice,
+                                            recipient_stream_id=sid, body=title_text(identity),
+                                            metadata={"recipient_generation": generation, "thread_id": identity})
+                await self.store.record_nudge(sid, NUDGE_KIND_TITLE, now, "")
+                return notice
+        if plus["lane"]:
+            notice = f"plus-lane-{identity}:{generation}"
+
+            def queue(conn):
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    lead = organization.queue_lane_notice(conn, ledger, identity, notice, lane_text(identity),
+                                                          source="plus")
+                    return lead == dict(stream_id=sid, generation=generation)
+
+            if await ledger.write(queue):
+                return notice
         return None
 
     async def _status_notice_delivered(self, row: dict[str, Any]) -> None:
@@ -2403,6 +2527,8 @@ class NudgeJob:
         # with two due kinds is one tell candidate, while a partial cooldown
         # leaves the other kind as a single-kind candidate.
         candidates: list[tuple[str, tuple[str, ...], dict[str, Any]]] = []
+        prompts: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]] = []
+        from thread_chat import PLUS_TITLE
         for row in sorted(rows, key=lambda r: str(r.get("stream_id") or "")):
             sid = str(row.get("stream_id") or "")
             if not sid or not self._eligible(row) or not self._known_capture(row):
@@ -2431,7 +2557,13 @@ class NudgeJob:
             if not await self._passes_user_turn_grace(row):
                 continue
             due: list[str] = []
-            if self._needs_title(row) and row.get("working") is False:
+            plus = await self._plus_state(row)
+            if plus is not None:
+                prompts.append((row, plus, states.get((sid, NUDGE_KIND_TITLE))))
+            # A Plus lead's unresolved thread title has its own once-only reminder, and once it
+            # exists for this generation no ordinary title reminder follows, even after a manual name.
+            if (self._needs_title(row) and row.get("working") is False and not (plus and plus["title"])
+                    and not (plus and await self._title_reminded(row, {PLUS_TITLE}))):
                 if not self._within_cooldown(row, NUDGE_KIND_TITLE, states.get((sid, NUDGE_KIND_TITLE)), now=now):
                     due.append(NUDGE_KIND_TITLE)
             card_state = states.get((sid, NUDGE_KIND_CARD))
@@ -2528,6 +2660,25 @@ class NudgeJob:
                 # Stamp the cooldown on success OR failure: a pane that fails the
                 # echo receipt must still be paced, never re-nudged every pass.
                 await self.store.record_nudge(sid, kind, now, basis)
+        for row, plus, title_state in prompts:
+            if remaining <= 0:
+                result._capped = True
+                break
+            try:
+                notice = await self._plus_prompt(row, plus, title_state, now)
+                if notice is None:
+                    continue
+                remaining -= 1
+                result.attempted += 1
+                if await self.outbound.deliver_now(notice):
+                    result.sent += 1
+                else:
+                    result.pending += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one lead never fails the pass
+                result.errors += 1
+                log.warning("plus prompt failed stream=%s: %s", row.get("stream_id"), exc)
         return result
 
     async def run_forever(self) -> None:

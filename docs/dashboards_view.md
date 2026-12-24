@@ -38,9 +38,29 @@ alone. A web-adapter entry mounts in the dash card
 through the shared catalog loader (SRI, versioned `/dashboards/private/<v>/`
 files, register-only-own-id) with its loading, error and unavailable states, and
 unmounts on close or switch. The adapter receives
-`{ mode: 'interactive', width, onClose, onFullScreen, apiBase, actions }`;
-`apiBase` is `/dashboards/private-api/<board id>/`. The card supplies the board
+`{ mode: 'interactive', width, target, onClose, onFullScreen, apiBase, actions }`;
+`apiBase` is `/dashboards/private-api/<board id>/`. `target` is the path a
+typed chat link carried, one to three segments, or `[]` when the board opens
+from the menu or a link without a target. The card supplies the board
 name, Full screen and Close.
+
+**App embed page.** `GET /next/embed/dashboard/<id>[/<segment>]{0,3}` serves
+`next/dashboard-embed.html`, which mounts that `web-adapter` alone, full window,
+in the cosmic theme, with `{ mode: 'embed', width, target, apiBase, actions }`.
+An adapter uses its phone layout when `mode` is `embed`. The page has no bridge
+to the daemon: `GET /api/dashboard-embed/<id>` returns a one-board catalog
+(version, package, libs, script, style and hashes) that the host resolved from
+the live catalog, and the page loads it through the shared catalog loader with
+the same integrity checks as the shell (`server/dashboard_embed.js`). Both
+routes answer only a GET from the operator viewer on an identity host, and
+only for a visible `web-adapter` with no actions. Every other case answers 404,
+as private files do: a token or loopback host, a signed-in viewer who is not
+the operator, another method, an unknown, hidden, hosted or action-needing
+board, a fourth segment, an encoded or empty segment, a trailing slash, a query
+or a fragment. A request with no signed-in viewer gets the identity host's 401
+first, as on every path. The page's addresses come from the shared core's
+`buildDashboardEmbedPath`; `lib/dashboard_embed_routes.cjs` reads them by the
+same fixture (`pentacle-chat-core/tests/fixtures/dashboard_links_v2.json`).
 
 **Private server modules.** The profile's `dashboards.serverModules` lists
 `{ id, path, options, methods? }` entries. `id` matches
@@ -126,8 +146,11 @@ The daemon service owns these runtime inputs:
 - `PENTACLE_HOSTED_DASHBOARD_PENTACLE_ORIGIN`: canonical HTTPS Pentacle origin,
   matching the web server's configured origin.
 
-Clients receive the nonsecret `{tailnetSuffix, pentacleOrigin}` policy through
-`hostedDashboardPolicy` on the authenticated daemon connection. Policy is never
+Clients receive the nonsecret `{tailnetSuffix, pentacleOrigin, dashboardEmbed}`
+policy through `hostedDashboardPolicy` on the authenticated daemon connection.
+`dashboardEmbed: true` says this release's Web serves the app embed page; a
+client offers adapter boards in its app only when it is present. A host
+without a policy sends `null`. Readers ignore keys they do not know. Policy is never
 accepted from catalog content or persisted with cached entries. Missing or
 invalid policy refuses hosted writes and opening.
 

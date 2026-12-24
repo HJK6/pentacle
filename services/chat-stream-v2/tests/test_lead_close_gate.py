@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import time
 
 import pytest
 
@@ -9,7 +10,7 @@ from websockets.asyncio.client import connect
 
 from server import Server
 from main import assemble_server
-from sessions import Sessions, VerbError
+from sessions import LEAD_CLOSE_REFRESH_TIMEOUT_S, Sessions, VerbError
 from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from test_close_defer_and_attribution import HOST, IdleTmux
@@ -144,22 +145,37 @@ def test_nonlead_and_unassigned_seats_are_not_gated(fields):
 
 
 
-def test_refresh_timeout_is_pending_and_cancels_only_its_waiter(monkeypatch):
-    monkeypatch.setattr("sessions.LEAD_CLOSE_REFRESH_TIMEOUT_S", 0.01)
+@pytest.mark.parametrize("expires_during", ["lookup", "refresh"])
+def test_refresh_timeout_is_pending_and_cancels_only_its_waiter(monkeypatch, expires_during):
+    # The event loop reads the same clock, so advancing it also fires the refresh timeout.
+    real_monotonic, advanced = time.monotonic, [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + advanced[0])
     async def run():
         store, sessions, server, tmux, row = await environment()
-        cancelled = []
+        lookup, events = sessions._close_attendance_ids, []
+        async def identities(*args):
+            found = await lookup(*args)
+            if expires_during == "lookup" and not advanced[0]:
+                assert found == {"spec_demo__item_00"}
+                advanced[0] = LEAD_CLOSE_REFRESH_TIMEOUT_S
+            return found
         async def refresh():
+            events.append("started")
+            if expires_during == "refresh":
+                advanced[0] = LEAD_CLOSE_REFRESH_TIMEOUT_S
             try:
                 await asyncio.Event().wait()
-            finally:
-                cancelled.append(True)
+            except asyncio.CancelledError:
+                events.append("cancelled")
+                raise
+        sessions._close_attendance_ids = identities
         sessions.refresh_work_for_close = refresh
         try:
             reply = await server._on_close(request(row))
             assert reply["type"] == "close.ok"
-            assert any(w.get("status") == "unknown" for w in reply["warnings"])
-            assert cancelled == [True] and tmux.kills == 1
+            assert [w["status"] for w in reply["warnings"] if w["kind"] == "disposition"] == ["unknown"]
+            assert events == ([] if expires_during == "lookup" else ["started", "cancelled"])
+            assert tmux.kills == 1
         finally:
             store.stop()
     asyncio.run(run())
@@ -287,7 +303,13 @@ def test_parent_confirmed_offline_recovery_disposes_analysis():
             msg = {"stream_id": "remote-peer:v2-offline", "expected_generation": row["session_generation"],
                 "operator_confirm": True, "_auth_context": {"token_verified": True,
                 "stream_id": "local-peer:parent", "session_generation": parent["session_generation"]}}
-            reply = await server._on_close(msg)
+            # An unreachable host is not proof the seat is idle; the parent must force it.
+            with pytest.raises(VerbError) as refused:
+                await server._on_close(msg)
+            assert refused.value.code == "session_working"
+            assert refused.value.extra["fence_cause"] == "capture_unproven"
+            assert (await store.fetch_session("remote-peer", "v2-offline"))["status"] == "open"
+            reply = await server._on_close({**msg, "force": True})
             assert reply["type"] == "close.ok" and reply["reap_status"] == "deferred_host_offline"
             owed = await store.work_owed()
             assert owed["total"] == 0
@@ -371,8 +393,8 @@ def test_fd_parent_closes_reported_literal_work_without_extra_disposition(role, 
 
 @pytest.mark.parametrize("case", ["busy", "idle", "unknown", "no_force", "nonchild", "children", "pending_spawn", "missing_reason", "missing_request", "stale_fd"])
 def test_bound_fd_busy_override_is_explicit_recovery_with_debt(case):
-    # Retain the historical test ID; an explicit FD close now also covers
-    # nonchildren and does not require a separate force flag.
+    # Retain the historical test ID; an explicit FD close also covers
+    # nonchildren. A busy seat needs a literal force: `no_force` is refused.
     from test_fd_close_visible import setup, close, FD
     from test_lifecycle_authority import HOST as FD_HOST, scenario
     async def run(env):
@@ -400,7 +422,13 @@ def test_bound_fd_busy_override_is_explicit_recovery_with_debt(case):
             msg.pop("request_id")
         if case == "stale_fd":
             auth["session_generation"] = "stale"
-        if case in {"busy", "idle", "children", "unknown", "no_force", "nonchild"}:
+        if case == "no_force":
+            with pytest.raises(VerbError) as refused:
+                await env.server._on_close(msg)
+            assert refused.value.code == "session_working" and refused.value.extra["fence_cause"] == "working"
+            assert env.tmux.killed == []
+            assert (await env.store.fetch_session(FD_HOST, "target"))["status"] == "open"
+        elif case in {"busy", "idle", "children", "unknown", "nonchild"}:
             reply = await env.server._on_close(msg)
             assert reply["type"] == "close.ok" and env.tmux.killed == ["target"]
             assert any(w.get("cause") == "last_owner" for w in reply["warnings"])

@@ -645,6 +645,7 @@ def assemble_server(**kwargs) -> Server:
     server.lock_free_reads.add(CAPACITY_VERB)
     if isinstance(server.spawnctl, SpawnCtl):
         server.spawnctl.commissioner_claim = capacity.prepare_claim
+        server.spawnctl.home_launch = capacity.home_launch
         server.spawnctl.commissioner_refusal = capacity.pane_collision_before_refusal
     _attach_server_reactions(server)
     return server
@@ -969,6 +970,7 @@ async def run(args: argparse.Namespace) -> int:
             home_question_state=server._assistant_home_question_state,
             home_question_recover=server._recover_assistant_home_question,
             publication_attachments=server._assistant_publication_attachments,
+            dashboard_boards=server._dashboard_catalog_boards,
             voice_answers_validate=_validate_voice_answers,
             sessions=sessions,
         )
@@ -1198,6 +1200,7 @@ async def run(args: argparse.Namespace) -> int:
                     assistant_binding=assistant_composite.binding if assistant_composite.enabled else None,
                     chat_roots=_asset_chat_roots)
     server.handlers.update(assets.wire_handlers())
+    server.dashboard_catalog = assets.dashboard_boards
     # Report review cards: questions read report rows, and a report's publish and delete consult its card.
     notify.report_assets = assets
     assets.notify = notify

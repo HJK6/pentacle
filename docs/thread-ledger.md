@@ -681,6 +681,73 @@ Unmarked requests allow only the desk's initial placement, including exact
 retry and registration. Other filing, linked lanes and goals are refused
 with `thread_evolution_disabled`.
 
+#### Plus Chat title and lane
+
+A Plus thread opens as `New chat · <host>`. While it keeps that placeholder,
+it takes its lead's durable session title once, inside one write
+transaction. The daemon's first-turn summary of the operator's message is a
+provisional copy that the agent's own title replaces once. Until then it
+still counts as a missing title for the reminder below. Before that summary
+becomes the session title, the daemon records its digest for the exact Plus
+thread and lead generation, so a missed copy, a restart or the nudge pass's
+repair keeps it provisional. The summary only fills a session title that is
+still empty in that generation, under the session lifecycle lock, so a title
+chosen meanwhile wins. An explicit rename copies only the title it committed,
+for the generation it committed it in. A thread opened before this tracking
+keeps any copy provisional until an explicit title. Renaming the seat or the thread to
+the same text chooses it without a new rename event. Any operator or desk
+rename ends copying. Later agent titles never rename the thread.
+
+When the exact current lead of an unfiled Plus thread runs `agent-orch title`
+on itself, the reply adds `thread: {thread_id, filing_sequence}`. Other
+callers and filed threads see the usual reply. The operator-facing launch
+instruction tells the agent to read `lane_choices` with the contextual show
+above and file only a fitting lane with that sequence. `lane_choices` lists
+only the ids and titles of open lanes on this desk, and only that proved
+Plus lead sees it (`LANE_CHOICE_SOURCES`). Other leads keep their filing
+authority without the list. A seat still cannot run `thread list`.
+
+After the usual two-operator-turn grace, the nudge pass sends that lead one
+private title reminder while the thread has no chosen name, in place of
+the ordinary title nudge, and one private lane reminder while the thread was
+never filed. Notice ids make each reminder once per thread and lead
+generation across restarts. The title reminder shares the ordinary title
+cooldown. It is skipped while an ordinary or combined title reminder for the
+same generation is pending, delivered or ended with a possible-input receipt.
+A reminder that failed before input stays eligible. A direct ordinary title tell counts
+once its retained delivery proof names that generation. A send without
+proof only starts the cooldown. Once it exists, a pending ordinary
+title reminder is retired, no ordinary title reminder is selected for that
+generation, even after a manual thread name, and a queued combined card keeps
+only its card reminder. Each retry without a possible-input receipt is
+rechecked like a first attempt, and the ordinary reminder's check commits with
+its tell reservation. Each reminder is rechecked before pane input and
+retired once the thread is named, filed or the lead changes. An explicit
+clear counts as filing, including that lead's clear of a lane that was never
+set, which adds no filing sequence. A reminder that ends undelivered keeps
+its terminal reason on the row and sends no delivery outcome, so nothing can
+paste it twice. Nothing is posted to the thread or chosen for the lead.
+`thread_organization.queue_lane_notice` and its `source` table let another
+producer reuse the lane reminder and its delivery fence.
+
+Before you start a daemon older than these reminders, retire them. Older
+queues deliver unknown kinds without their fences, even an already attempted
+one. Stop the current daemon, then run this once against the sessions
+database:
+
+    UPDATE v2_outbound_notices
+      SET terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), terminal_reason='retired_before_rollback',
+          next_action='kept as evidence; an older daemon cannot fence this private prompt',
+          lease_owner=NULL, lease_until=NULL
+      WHERE delivered_at IS NULL AND terminal_at IS NULL
+        AND kind IN ('thread_plus_title','thread_lane');
+
+Rows, attempt counts, errors and tell evidence stay. For a retired row with
+attempts, check the lead's transcript before assuming it was never seen. The
+older daemon ignores `v2_thread_title_origins` and the `lane_declined` and
+`plus_provisional` markers. After an upgrade, the retired notice ids keep
+each reminder from being sent again.
+
 To open an existing visible Chat from an ordinary thread on request, the
 current desk opens the thread and assigns the existing seat with
 `thread.lead.set`. Check the exact stream and generation against the
@@ -775,6 +842,122 @@ that would lose its lead blocks cleanup.
 These decisions need no setting. Untouched legacy threads retain their
 original commands.
 
+### Discuss an idea from protected Home
+
+`assistant.home.discussions` is `off` by default. Only a registered
+operator can set it to `enforce`. Enforcement requires protected Home,
+first-reply enforcement, V2 append, filing and the `idea` and `thread`
+kinds. Turn the switch off before you change any of them. Status marks
+are independent. Either switch can change without the other. A
+discussion grants no authority to build.
+
+When the switch is on, `assistant pending-replies` lists the protected
+Home inputs without a decision in `home_decisions_required`. Add one
+`home_decision` to each listed member in the usual `assistant classify`
+map. Keep the required Home `thread:` tag as the only thread tag.
+A protected Home input takes no `status_by_thread` hint in any mode,
+because the Home thread is not an ordinary thread. `about_thread_ids`
+stay optional and independent. This Start selects one exact quote.
+
+```json
+{
+  "input-1": {
+    "tags": ["thread:thr-0123456789abcdef0123456789abcdef", "idea"],
+    "home_decision": {
+      "kind": "new_discussion", "title": "Color choices",
+      "quotes": ["Which blue works?"], "attachment_ids": []
+    }
+  }
+}
+```
+
+- `new_discussion` needs the `idea` tag and a short `title`. Select the
+  whole input with `"whole": true`, or give unique, ordered,
+  nonoverlapping exact `quotes`. Always include `attachment_ids`, using
+  the selected image keys or an empty list. An image alone is enough.
+  Only a whole transcript keeps its voice duration. An optional private
+  `fix_reason` records a separate clear action.
+- `continue` needs one `reference`: an earlier Home `message:ID` from the
+  same operator, or an existing ordinary `thread:ID`.
+- `direct_action` needs a private `reason` on one nonblank line of at
+  most 200 characters.
+- `no_action` takes no other fields.
+
+A missing decision, an unknown field or an invalid selection rejects the
+whole batch and writes nothing. A retry with the same request ID replays
+the saved decision, even after the switch is turned off. The daemon's
+source pin is never part of the replay. A correction can change the
+decision of an unanswered member only. A tag-only correction keeps the
+decision. Removing `idea` from a saved Start is refused in every mode.
+Turning the switch off permanently retires pending Starts. An unanswered
+input can still change to another decision. Correcting it back to a Start
+returns `home_discussion_retired`. Editing tags alone never reopens it.
+
+Each Start creates one durable duty. Acknowledge the reply set within 60
+seconds. Until the Start opens, the writer refuses any final or result
+that covers it, alone or in a group. After acknowledgment each member
+proceeds separately. Run this promptly for each Start, using the revision
+from `pending-replies`.
+
+```sh
+agent-orch assistant open-discussion --dispatch-id DISPATCH --expected-revision REVISION
+```
+
+The daemon reconstructs the selection from the original Home receipt. It
+claims the Start once, stages a private planner and sends only the
+selection as that planner's first turn. It then shows the Chat and its
+first turn together. The Chat takes the `title` from the saved decision.
+
+A repeat of the command reads back the result or finishes an already
+proven registration. It never launches or sends again. The command keeps
+the dispatch and revision only. It accepts no delivery flags.
+
+The new Chat starts without a home lane, and the daemon never guesses
+one. A Home Chat takes no title hint, since its title comes from the saved
+decision.
+
+`pending-replies` also returns `home_handoffs` to the current desk,
+including after a restart or transfer. Each item names what is still
+missing: `acknowledgment`, `start`, `planner`, `opening`, `lead`, `answer`
+or `linked_final`. Before acknowledgment the item has no command. Use the
+reply set's usual `ack_command`. The launch command appears only after
+the acknowledgment. When the planner's first answer is verified, the item
+includes the exact `final_message`. Publish it once as the Start's final.
+The writer rejects any other text, a grouped final and a result. That final
+answers the Start. While Home is on, any later final or result that covers
+it returns `home_discussion_completed`. A grouped attempt can be rejected
+earlier by the ordinary membership checks. A retry with the same request ID
+still replays the credited final.
+
+An unclaimed Start includes its `command` only for the original owner of
+the reply pass or its host-transfer successor. A desk rebound after the
+pass sees the duty with `blocked: "owner_unavailable"` and no command. It cannot start the launch. Any current desk can repeat
+the command for an already claimed Start to read back or finish its proof.
+
+After acknowledgment, withdraw a Start only for a later operator
+cancellation or correction.
+
+```sh
+agent-orch assistant open-discussion --dispatch-id DISPATCH --expected-revision REVISION \
+  --withdraw message:LATER_ID --reason "The operator cancelled the idea."
+```
+
+Withdrawal releases the final and keeps every delivery record. It never
+opens a replacement. Turning the switch off releases every Home final at
+once. Saved decisions and receipts stay readable.
+
+Before you start a daemon older than Home discussions, let the desk
+finish or withdraw each Start that `pending-replies` lists. Then record the
+Starts that remain, for manual recovery:
+
+```sh
+sqlite3 /path/to/sessions.db "SELECT stream_id, input_id, dispatch_id, thread_id, claimed_at, failure
+  FROM v2_home_discussions WHERE stopped IS NULL AND completed_at IS NULL"
+```
+
+The older daemon ignores `v2_home_discussions` and does not guard those
+Starts' finals.
+
 ### Start a new idea with a planner
 
 The assistant handles intake. The ledger stores a choice for the assistant
@@ -846,6 +1029,9 @@ complete message. With `--json`, these entries keep `opening_words` and add
 `text` and `full_text`. If a record or archive is unavailable, `text` contains
 the opening words, `full_text` is false and the plain output marks that entry
 `[not read in full]`. The rest of the page and its cursor remain available.
+In a full read by an unscoped operator, on any of their clients, an operator's
+lead-bound message that was refused before input also carries `delivery: "not_delivered"`, including
+in a surviving thread after a merge. Every other row omits the field.
 Other entry kinds keep their normal format.
 
 The latest `lead_set`, `lead_cleared`, `parked` or `finished` event determines
@@ -1102,8 +1288,8 @@ the pass and cannot be reclaimed with `assistant classify --correct`.
 
 ## Publish and correct tags
 
-Use repeatable `--tag` with `assistant publish`, `send-file`, `send-image` and
-`send-design-link`. Use `goal:<epic-id>` for a goal's work or `lane:<lane-id>`
+Use repeatable `--tag` with `assistant publish`, `send-file`, `send-image`,
+`send-design-link` and `send-dashboard-link`. Use `goal:<epic-id>` for a goal's work or `lane:<lane-id>`
 for work about a lane. A lane can stand alone. When enabled, `management`
 means assistant or fleet operations, `idea` means a new idea without a lane,
 and `issue` means an operator-reported problem with a product or delivered

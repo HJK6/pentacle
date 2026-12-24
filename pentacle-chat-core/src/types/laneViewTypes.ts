@@ -32,6 +32,7 @@ export type LaneViewMember = {
   status_line?: string | null;
   blocked_line?: string | null;
   next_line?: string | null;
+  next_action_text?: string | null;
   expected_wait?: { state: string; until: string; reason: string } | null;
   estimate_first?: { p25: number; median: number; p75: number } | null;
   worked?: { elapsed_h: number | null; censored: boolean; active_h: number | null; seats: number; qa_rounds: number; as_of: string } | null;

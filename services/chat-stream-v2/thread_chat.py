@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import hashlib
+import logging
 
 import desk_stamp
 from store_assistant_binding import _seat_conn
@@ -15,9 +16,12 @@ import thread_registry as registry
 import thread_start
 import thread_tags as tags
 
+log = logging.getLogger(__name__)
 SPAWN = "thread.spawn"
 DESK_CHAT = "desk-chat-"
 CHOICES = {"host", "provider", "model", "effort", "catalog_version", "resolution_source"}
+# The one private title follow-up for a Plus lead.
+PLUS_TITLE = "thread_plus_title"
 
 
 def initialize(conn):
@@ -25,6 +29,28 @@ def initialize(conn):
         thread_id TEXT PRIMARY KEY REFERENCES v2_threads(thread_id),
         spawn_key TEXT NOT NULL UNIQUE, stream_id TEXT NOT NULL, generation TEXT NOT NULL,
         UNIQUE(stream_id, generation))""")
+    # A tracked Plus thread's first-message title digest. Without a row (older threads) a copy stays provisional.
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_title_origins (
+        thread_id TEXT PRIMARY KEY REFERENCES v2_threads(thread_id),
+        stream_id TEXT NOT NULL, generation TEXT NOT NULL, digest TEXT)""")
+
+
+def _digest(title):
+    return hashlib.sha256(title.strip().encode()).hexdigest()
+
+
+def record_origin(conn, stream, generation, title):
+    """Before the provisional session title lands, so a missed follow cannot make it a choice."""
+    with conn:
+        conn.execute("UPDATE v2_thread_title_origins SET digest=? WHERE stream_id=? AND generation=?",
+                     (_digest(title), stream, generation))
+
+
+def _first_copy(conn, identity, stream, generation, title):
+    """Only the exact Plus binding's recorded first-message title, or any copy of an untracked thread."""
+    row = conn.execute("SELECT stream_id,generation,digest FROM v2_thread_title_origins WHERE thread_id=?",
+                       (identity,)).fetchone()
+    return row is None or (tuple(row) == (stream, generation, _digest(title)))
 
 
 def _visible_lead(conn, parent, identity, binding):
@@ -61,12 +87,15 @@ def _plus(conn, identity):
           AND l.lead_stream_id=c.stream_id AND l.lead_generation=c.generation""", (identity,)).fetchone()
 
 
-def _human_operator(actor):
-    return (isinstance(actor, str) and actor.startswith("operator:") and len(actor) > len("operator:")
-            and desk_stamp.principal_label(actor) == (None, True))
+def _human_operator(actor) -> bool | None:
+    """None means the desk map could not be read. Only True grants input."""
+    if not isinstance(actor, str) or not actor.startswith("operator:") or not actor.removeprefix("operator:"):
+        return False
+    label, available = desk_stamp.principal_label(actor)
+    return label is None if available else None
 
 
-def plus_operator(conn, identity, actor):
+def plus_operator(conn, identity, actor) -> bool | None:
     # The opener and sender may be different credentials of the same operator.
     # Authentication and receipt ownership stay bound to the sending device.
     return _human_operator(actor) and _plus(conn, identity) is not None
@@ -91,6 +120,183 @@ def session_row(conn, stream):
     return conn.execute("""SELECT s.*,g.generation AS session_generation
         FROM receipt_archive.sessions s JOIN main.v2_session_generations g USING(host,session_name)
         WHERE g.host=? AND g.session_name=?""", stream.split(":", 1)).fetchone(), True
+
+
+def placeholder(title):
+    from sessions import _title_is_untitled
+    return _title_is_untitled(title) or str(title).startswith("New chat · ")
+
+
+def plus_lead(conn, ledger, identity):
+    """The exact Plus binding while it still visibly leads its open thread."""
+    chat = _plus(conn, identity)
+    if not chat:
+        return None
+    binding = dict(stream_id=chat["stream_id"], generation=chat["generation"])
+    current = registry._show(conn, ledger.composite_stream, identity)
+    if (current["state"] != "open" or current["merged_into"] is not None
+            or not _visible_lead(conn, ledger.composite_stream, identity, binding)):
+        return None
+    return binding
+
+
+def plus_thread(conn, ledger, stream, generation):
+    row = conn.execute("SELECT thread_id FROM v2_thread_chats WHERE stream_id=? AND generation=?",
+                       (stream, generation)).fetchone()
+    if row and plus_lead(conn, ledger, row[0]) == dict(stream_id=stream, generation=generation):
+        return row[0]
+
+
+def _named(conn, identity):
+    return conn.execute("""SELECT sequence,operation,title,actor,actor_generation FROM v2_thread_events
+        WHERE thread_id=? AND operation IN ('opened','renamed') ORDER BY sequence DESC LIMIT 1""",
+        (identity,)).fetchone()
+
+
+def needs_title(conn, identity):
+    """Only the opening placeholder may be replaced by a first copy."""
+    row = _named(conn, identity)
+    return bool(row and row["operation"] == "opened" and placeholder(row["title"]))
+
+
+def _provisional(conn, identity, named):
+    return bool(named and named["operation"] == "renamed" and conn.execute("""SELECT 1 FROM v2_thread_filing_state
+        WHERE source='plus_provisional' AND subject_id=? AND position=?""", (identity, named["sequence"])).fetchone())
+
+
+def title_missing(conn, identity):
+    """For reminders: the placeholder or the daemon's provisional first-message copy is not a chosen name."""
+    return needs_title(conn, identity) or _provisional(conn, identity, _named(conn, identity))
+
+
+def thread_title(conn, identity):
+    named = _named(conn, identity)
+    return named["title"] if named else None
+
+
+def follow_title(conn, ledger, stream, generation, chosen=None):
+    """Copy the lead's durable title until someone chooses one. The first-message copy stays provisional.
+
+    `chosen` is the title an explicit rename committed. It applies only while the seat still has it."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # Read the title under the write lock: a cached or earlier title can never land late.
+        seat = _seat_conn(conn, stream)
+        identity = plus_thread(conn, ledger, stream, generation)
+        named = identity and _named(conn, identity)
+        if (not named or not seat or seat["session_generation"] != generation
+                or not seat["title"] or placeholder(seat["title"])):
+            return None
+        title = seat["title"].strip()
+        explicit = chosen is not None
+        if explicit and title != chosen.strip():
+            return None  # A later title replaced this choice. Its own follow decides.
+        upgrade = _provisional(conn, identity, named)
+        if not needs_title(conn, identity) and not upgrade:
+            return None
+        if upgrade and title == named["title"]:
+            if explicit:
+                # Choosing the provisional text names the thread. The rename itself would be a no-op.
+                conn.execute("""DELETE FROM v2_thread_filing_state WHERE source='plus_provisional'
+                    AND subject_id=?""", (identity,))
+            return None
+        first = not explicit and _first_copy(conn, identity, stream, generation, title)
+        # Only the daemon copy writes a rename as the lead, and only a provisional copy is marked.
+        result = registry.request(conn, ledger.composite_stream, "thread.rename",
+                                  {"thread_id": identity, "title": title}, stream, generation)
+        if first:
+            # An untracked thread may be copied provisionally again. The marker follows its latest copy.
+            conn.execute("""INSERT OR REPLACE INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
+                VALUES ('plus_provisional',?,?,?)""", (stream, identity, _named(conn, identity)["sequence"]))
+        return result
+
+
+async def follow(ledger, stream, *, chosen=None):
+    """After a session title, give its Plus thread that name while nobody has chosen one.
+
+    `chosen` is the (generation, title) an explicit rename committed."""
+    if chosen is not None:
+        generation, title = chosen
+    else:
+        sessions = getattr(ledger.server, "sessions", None)
+        row = sessions.get(stream) if sessions is not None else None
+        generation, title = row and row.get("session_generation"), None
+    if not ledger.available or not generation:
+        return None
+    try:
+        return await ledger.write(lambda conn: follow_title(conn, ledger, stream, generation, title))
+    except ValueError:
+        return None
+    except Exception:  # noqa: BLE001 - a title copy never fails its caller; the nudge pass repairs it
+        log.warning("plus title follow failed stream=%s", stream, exc_info=True)
+        return None
+
+
+TITLE_STALE = "title_nudge_stale"
+
+
+# Pending, delivered, or ended with a possible-input receipt: a failure before input stays eligible.
+REMINDED = """(n.delivered_at IS NOT NULL OR n.terminal_at IS NULL
+    OR EXISTS (SELECT 1 FROM v2_tell_deliveries d WHERE d.tell_id=n.tell_id))"""
+
+
+def plus_title_reminded(conn, stream, generation):
+    """A Plus title reminder for this lead generation may have reached the pane."""
+    return conn.execute(f"""SELECT 1 FROM v2_outbound_notices n WHERE n.kind=? AND n.recipient_stream_id=?
+        AND json_extract(n.metadata,'$.recipient_generation')=? AND {REMINDED}""",
+        (PLUS_TITLE, stream, generation)).fetchone() is not None
+
+
+def check_title_input(owner, conn, tell_id, delivery):
+    """Pre-input fence for an ordinary title reminder, committed with its tell reservation."""
+    from sessions import VerbError
+
+    notice = conn.execute("SELECT lease_owner,delivered_at,terminal_at FROM v2_outbound_notices WHERE tell_id=?",
+                          (tell_id,)).fetchone()
+    if (not notice or notice["lease_owner"] != owner or notice["delivered_at"] or notice["terminal_at"]
+            or plus_title_reminded(conn, delivery["to_stream_id"], delivery["notification_answer_generation"])):
+        raise VerbError(TITLE_STALE, TITLE_STALE, phase="not_started")
+
+
+def check_prompt_input(ledger, owner, conn, tell_id, delivery):
+    """Pre-input fence for the Plus title prompt: still this lead and still no chosen name."""
+    from sessions import VerbError
+    import thread_organization as organization
+
+    notice = conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id=?", (tell_id,)).fetchone()
+    if notice is not None and notice["kind"] == organization.LANE_NOTICE:
+        return organization.check_lane_input(ledger, owner, conn, tell_id, delivery)
+    meta = json.loads(notice["metadata"]) if notice else {}
+    lead = dict(stream_id=delivery["to_stream_id"], generation=delivery["notification_answer_generation"])
+    identity = meta.get("thread_id")
+    if (not notice or notice["lease_owner"] != owner or notice["delivered_at"] or notice["terminal_at"]
+            or (notice["recipient_stream_id"], meta.get("recipient_generation")) != tuple(lead.values())
+            or plus_lead(conn, ledger, identity) != lead or not title_missing(conn, identity)):
+        raise VerbError(organization.PROMPT_STALE, organization.PROMPT_STALE, phase="not_started")
+
+
+def filing_hint(conn, ledger, stream, generation):
+    """The thread and filing sequence a current Plus lead needs to file its own unfiled thread."""
+    import thread_organization as organization
+
+    identity = plus_thread(conn, ledger, stream, generation)
+    if not identity or organization._lane_lead(conn, ledger, identity, "plus") != dict(
+            stream_id=stream, generation=generation):
+        return None
+    return {"thread_id": identity, "filing_sequence": organization.filing(conn, identity)["sequence"]}
+
+
+def title_text(identity):
+    return (f"Private daemon reminder: Pentacle thread {identity} has no chosen name yet. "
+            "Set a succinct durable goal of 2-7 words and the thread takes it:\n"
+            'agent-orch title "<succinct durable goal>"')
+
+
+def lane_text(identity):
+    return (f"Private daemon reminder: Pentacle thread {identity} has no lane. List lane_choices:\n"
+            f"agent-orch thread-ledger thread show {identity} --include-context --json\n"
+            "If one fits, file it. Otherwise leave it unfiled. Do not guess:\n"
+            f"agent-orch thread-ledger thread file {identity} --expected-filing 0 --home-lane LANE_ID")
 
 
 def _closed(conn, chat):
@@ -255,8 +461,24 @@ async def spawn(ledger, args, auth):
     # A lost response reuses both the daemon's spawn receipt and the thread registration.
     token = "thread-chat-" + hashlib.sha256(f"{actor}/{key}".encode()).hexdigest()
     proof = {k: v for k, v in auth.items() if k != "current_operator"}
+    session = await launch(ledger, {k: args[k] for k in fields}, proof, token)
+
+    def bind(conn):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not thread_start.available(conn, ledger, auth):
+                raise ValueError("thread_spawn_unavailable")
+            return bind_ready(conn, ledger, actor, None, token, session)
+
+    result = await ledger.write(bind, settle_on_cancel=True)
+    # A title set before binding is copied now. Later titles follow from rename.
+    await follow(ledger, session["stream_id"])
+    return result
+
+
+async def launch(ledger, choices, proof, token):
     result = await ledger.server._on_spawn({
-        **{k: args[k] for k in fields}, "schema": "SpawnRequestV2", "spawn_profile": "desktop_manual",
+        **choices, "schema": "SpawnRequestV2", "spawn_profile": "desktop_manual",
         "request_id": token, "idempotency_key": token, "_auth_context": proof,
     })
     sid = result.get("stream_id")
@@ -276,36 +498,41 @@ async def spawn(ledger, args, auth):
             or session.get("status", "open") != "open"
             or result.get("stream_id") != sid or session.get("stream_id") != sid):
         raise ValueError(result.get("error_code") or "thread_spawn_unavailable")
+    return session
 
-    def bind(conn):
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if (not thread_start.available(conn, ledger, auth)
-                    or not thread_leads.seat_active(conn, sid, generation)):
-                raise ValueError("thread_spawn_unavailable")
-            parent = ledger.composite_stream
-            prior = conn.execute("SELECT * FROM v2_thread_chats WHERE spawn_key=?", (token,)).fetchone()
-            if prior:
-                if (prior["stream_id"], prior["generation"]) != (sid, generation):
-                    raise ValueError("thread_spawn_conflict")
-                identity = prior["thread_id"]
-                item = registry.request(conn, parent, "thread.show", {"thread_id": identity}, actor, None)
-                if item["state"] != "open" or item.get("merged_into"):
-                    raise ValueError("thread_spawn_unavailable")
-            else:
-                title = session.get("display_name") or session.get("title") or f"New chat · {session['host']}"
-                opened = registry.request(conn, parent, "thread.open", {"title": title}, actor, None)
-                identity = opened["thread_id"]
-                registry.request(conn, parent, "thread.lead.set", {"thread_id": identity, "stream": sid},
-                                 actor, None, front_desk=front_desk_spec(ledger.composite))
-                conn.execute("INSERT INTO v2_thread_chats VALUES (?,?,?,?)", (identity, token, sid, generation))
-                conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
-                    VALUES ('plus_started',?,?,?)""", (sid, identity, tags.send_receipt_high_water(conn)))
-            if not thread_leads.lead_may_read(conn, sid, generation, identity):
-                raise ValueError("thread_spawn_unavailable")
-            return {"thread_id": identity, "chat": {"stream_id": sid, "generation": generation}}
-
-    return await ledger.write(bind, settle_on_cancel=True)
+def bind_ready(conn, ledger, actor, actor_generation, token, session, *, title=None):
+    sid, generation = session["stream_id"], session["session_generation"]
+    if not thread_leads.seat_active(conn, sid, generation):
+        raise ValueError("thread_spawn_unavailable")
+    parent = ledger.composite_stream
+    prior = conn.execute("SELECT * FROM v2_thread_chats WHERE spawn_key=?", (token,)).fetchone()
+    if prior:
+        if (prior["stream_id"], prior["generation"]) != (sid, generation):
+            raise ValueError("thread_spawn_conflict")
+        identity = prior["thread_id"]
+        item = registry.request(conn, parent, "thread.show", {"thread_id": identity}, actor, actor_generation)
+        if item["state"] != "open" or item.get("merged_into"):
+            raise ValueError("thread_spawn_unavailable")
+    else:
+        if not title:
+            title = session.get("display_name") or session.get("title")
+            if not title or placeholder(title) or session.get("title_source") == "placeholder":
+                title = f"New chat · {session['host']}"
+        opened = registry.request(conn, parent, "thread.open", {"title": title}, actor, actor_generation)
+        identity = opened["thread_id"]
+        registry.request(conn, parent, "thread.lead.set", {"thread_id": identity, "stream": sid},
+                         actor, actor_generation, front_desk=front_desk_spec(ledger.composite))
+        if actor_generation is not None:
+            register_existing(conn, {"thread_id": identity, "stream_id": parent}, dict(stream_id=sid, generation=generation))
+        else:
+            conn.execute("INSERT INTO v2_thread_chats VALUES (?,?,?,?)", (identity, token, sid, generation))
+            conn.execute("INSERT INTO v2_thread_title_origins(thread_id,stream_id,generation) VALUES (?,?,?)",
+                         (identity, sid, generation))
+            conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
+                VALUES ('plus_started',?,?,?)""", (sid, identity, tags.send_receipt_high_water(conn)))
+    if not thread_leads.lead_may_read(conn, sid, generation, identity):
+        raise ValueError("thread_spawn_unavailable")
+    return {"thread_id": identity, "chat": {"stream_id": sid, "generation": generation}}
 
 
 def send_binding(conn, stream, generation=None, *, actor=None):
@@ -390,7 +617,9 @@ async def input_guard(comms, stream, request, actor, original=None, *, queued=Fa
         with conn:
             conn.execute("DELETE FROM v2_chat_send_fences WHERE request_id=?", (key,))
 
-    with dispatch_barrier(ledger.store.path, chat=True):
+    host, name = comms.sessions.split(stream)
+    tmux = comms.hosts.tmux_for(host) if comms.hosts is not None else comms.spawnctl.tmux
+    with dispatch_barrier(ledger.store.path, chat=(tmux, name)):
         try:
             try:
                 await ledger.write(acquire, settle_on_cancel=True)

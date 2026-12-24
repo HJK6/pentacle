@@ -11,6 +11,7 @@ const NO_GOAL_ID = fixtureLaneId('no-goal');
 const PARKED_ID = fixtureLaneId('parked');
 const QUIET_ID = fixtureLaneId('quiet');
 const L65_ID = fixtureLaneId('l65');
+const SLICED_ID = fixtureLaneId('sliced');
 
 const REVISION_A = revision('revision-a');
 const REVISION_B = revision('revision-b');
@@ -320,6 +321,10 @@ function visibilityCounts(members) {
 }
 
 function pageLaneDetail(lane, options = {}) {
+  // As the daemon: slices come only with a full first read, and any cursor or goal key with them is refused.
+  if (options.withSlices === true && ['goalId', 'membersAfter', 'changedAfter', 'eventsAfter'].some(key => options[key] != null)) {
+    return { type: 'work_lanes.show.error', error_code: 'work_lane_slice_read_invalid', error: 'slices require a full lane detail read' };
+  }
   const pageSize = 32;
   const nowIso = options.nowIso || '2026-11-20T12:00:00Z';
   const trailEvents = lane.trailEvents || [];
@@ -469,6 +474,7 @@ function pageLaneDetail(lane, options = {}) {
       return index < 0 ? [] : [[member.spec_id, index]];
     })),
     detail_revision: lane.detailRevision || lane.inventory?.detail_revision || null,
+    ...(options.withSlices === true ? { slices: cloneValue(lane.slices || []), slice_links: cloneValue(lane.sliceLinks || {}) } : {}),
     work_index: cloneValue(lane.workIndex || { available: true, root_configured: true, snapshot_at: null, last_sweep_at: null, error: null }),
   };
 }
@@ -743,6 +749,43 @@ function makeOrdinaryLane({ laneId = ORDINARY_A_ID, title = 'Fixture ordinary la
     activity, icon, hue, parked: state === 'paused' ? { at: '2026-11-20T12:00:00Z', reason: 'Synthetic fixture pause.' } : null });
 }
 
+/**
+ * A lane with three slices sent in creation order (not name order), goals of every state in them, a parked and finished
+ * goals inside the slices, and one goal in no slice. Every name is invented.
+ */
+function makeSlicedLane({ revision: revisionValue = REVISION_A } = {}) {
+  const slices = [['sl-fixture-seedlings', 'Seedlings'], ['sl-fixture-greenhouse', 'Greenhouse'], ['sl-fixture-tools', 'Tools and paths, with the long wall by the lower meadow, its gates, hinges and every loose stone']];
+  const plan = [
+    ['Sow the tomato trays', 'w', 0], ['Prick out the peppers', 'm', 0], ['Harden off the squash', 'b', 0], ['Label the seed packets', 'd', 0],
+    ['Fix the greenhouse vent', 'm', 1], ['Glaze the north wall', 'q', 1], ['Paint the frames', 'd', 1], ['Order a heater', 'm', 1, '2026-11-02'],
+    ['Sharpen the hoes', 'm', 2], ['Gravel the main path', 'b', 2], ['Oil the shears', 'd', 2], ['Build the tool rack', 'd', 2], ['Mend the barrow', 'd', 2],
+    ['Water the lawn', 'q', null],
+  ];
+  const seat = activity => ({ stream_id: 'local:fixture-garden-seat', role: 'lead', host: null, visibility: null, activity, last_activity: null });
+  const byClass = {
+    w: { status: 'in_progress', lead_seat: { stream_id: 'local:fixture-garden-seat' }, seats: [seat('working')] },
+    m: { status: 'in_progress', lead_seat: { stream_id: 'local:fixture-garden-seat' } },
+    b: { status: 'blocked', blocked_line: 'Synthetic fixture blocker.' },
+    q: { status: 'ready_for_dev' },
+    d: { status: 'completed', terminal: 'completed' },
+  };
+  const goals = [], members = [], sliceLinks = {};
+  plan.forEach(([title, cls, slice, parkedAt], index) => {
+    const id = goalId(`epic_fixture_sliced_goal_${String(index).padStart(2, '0')}`);
+    goals.push({ goal_id: id, title, rank: index, ...(parkedAt ? { parked_at: parkedAt } : {}) });
+    if (slice !== null) sliceLinks[id] = slices[slice][0];
+    for (const part of [0, 1]) {
+      const specId = `spec_gate__next_lanes_sliced_${String(index).padStart(2, '0')}_${part}`;
+      members.push(makeMember(specId, id, { title: `${title}, part ${part + 1}`, ...(part === 0 || cls === 'd' ? byClass[cls] : byClass.q) }));
+    }
+  });
+  const lane = makeLane({ laneId: SLICED_ID, title: 'Fixture garden lane', revision: revisionValue, detailRevision: revisionValue,
+    members, goals, activity: 'working', icon: 'flask', hue: 'mint' });
+  lane.slices = slices.map(([sliceId, name]) => ({ lane_id: SLICED_ID, slice_id: sliceId, name }));
+  lane.sliceLinks = sliceLinks;
+  return lane;
+}
+
 function makeParkedLane({ questionIds = [] } = {}) {
   const goal = { goal_id: goalId('epic_fixture_parked_goal_01'), title: 'Fixture parked goal', rank: 0, pos: 0 };
   const members = Array.from({ length: 12 }, (_, index) => makeMember(`spec_gate__next_lanes_parked_${String(index).padStart(2, '0')}`, goal.goal_id, {
@@ -921,6 +964,7 @@ module.exports = {
   REVISION_B,
   REVISION_C,
   REVISION_D,
+  SLICED_ID,
   fixtureLaneId,
   goalId,
   inventoryFrame,
@@ -934,6 +978,7 @@ module.exports = {
   makeOrdinaryLane,
   makeParkedLane,
   makeQuietLane,
+  makeSlicedLane,
   questionFixture,
   staleQuestionPreview,
   e9MovedRevisionFixture,

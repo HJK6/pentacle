@@ -118,6 +118,7 @@ const DRAWINGS = {
   queued: ['Queued', 'chevron'],
   cancelled: ['Cancelled', null],
   failed: ['Failed sending', 'alert'],
+  'not-delivered': ['Not delivered', 'alert'],
   'approval-waiting': ['Not delivered: approval prompt waiting', 'alert'],
   indeterminate: ['Sending', 'stream'],
 };

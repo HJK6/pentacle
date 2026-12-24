@@ -384,7 +384,7 @@ async function nextLaneLinks(ctx) {
     await clickAndCheck(ctx, goalSelector, 'click goal name');
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal'`, 'click goal name opens goal');
     check(ctx, 'clicking the unique goal name opens the exact goal',
-      await ctx.session.eval(`document.querySelector('.next-lanes-goal-title')?.textContent === ${json(GOAL_TITLE)}`));
+      await ctx.session.eval(`document.querySelector('.next-lanes-hero-title')?.textContent === ${json(GOAL_TITLE)}`));
     await closeToAllLanes(ctx, 'goal', LANE_TITLE);
 
     await focusPredecessorThenTab(ctx, laneSelector, updateSelector, 'lane name');
@@ -396,15 +396,15 @@ async function nextLaneLinks(ctx) {
     await focusPredecessorThenTab(ctx, goalSelector, laneSelector, 'unique goal name');
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal'`, 'Tab then Enter opens goal');
     check(ctx, 'Tab then Enter on the unique goal name opens that goal',
-      await ctx.session.eval(`document.querySelector('.next-lanes-goal-title')?.textContent === ${json(GOAL_TITLE)}`));
+      await ctx.session.eval(`document.querySelector('.next-lanes-hero-title')?.textContent === ${json(GOAL_TITLE)}`));
     await closeToAllLanes(ctx, 'goal', LANE_TITLE);
 
     await focusPredecessorThenTab(ctx, goalSelector, laneSelector, 'unique goal name', 'Space');
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal'
-      && document.querySelector('.next-lanes-goal-title')?.textContent === ${json(GOAL_TITLE)}`,
+      && document.querySelector('.next-lanes-hero-title')?.textContent === ${json(GOAL_TITLE)}`,
       'Tab then Space opens the exact goal');
     check(ctx, 'Tab then Space on the unique goal name opens that exact goal',
-      await ctx.session.eval(`document.querySelector('.next-lanes-goal-title')?.textContent === ${json(GOAL_TITLE)}`));
+      await ctx.session.eval(`document.querySelector('.next-lanes-hero-title')?.textContent === ${json(GOAL_TITLE)}`));
     await closeToAllLanes(ctx, 'goal', LANE_TITLE);
 
     await focusSuccessorThenShiftTab(ctx, updateSelector, laneSelector);

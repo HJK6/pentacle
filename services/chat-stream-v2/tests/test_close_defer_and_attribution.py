@@ -332,7 +332,7 @@ def test_operator_close_writes_attribution_audit_and_inspect_exposes_it() -> Non
             assert audit["close_kind"] == "operator_close"
             assert audit["actor_kind"] == "operator"
             assert audit["auth_kind"] == "operator_authenticated"
-            assert audit["reason"] == "operator asked"
+            assert audit["reason"] == "operator asked [busy_check=skipped]"
             assert audit["request_id"] == "req-abc"
             # closed_by falls back to the operator principal when the operator
             # connection carries no caller stream id.
@@ -343,7 +343,7 @@ def test_operator_close_writes_attribution_audit_and_inspect_exposes_it() -> Non
             assert isinstance(block, dict)
             assert block["closed_by"] == "operator:TEST"
             assert block["actor_kind"] == "operator"
-            assert block["reason"] == "operator asked"
+            assert block["reason"] == "operator asked [busy_check=skipped]"
         finally:
             store.stop()
 
@@ -467,4 +467,367 @@ def test_self_close_still_closes_and_audits_as_self() -> None:
         finally:
             store.stop()
 
+    asyncio.run(go())
+
+
+# --- Parent and front desk close: the default busy check -------------------- #
+
+STREAMING_REPLY = (Path(__file__).parent / "fixtures" / "working_state"
+                   / "claude_v5_streaming_reply_no_spinner.txt")
+
+
+class _StateTmux(_BaseTmux):
+    """A pane whose capture and tri-state liveness are set by the test."""
+
+    def __init__(self, text: str = "Working (esc to interrupt)\n", *, state: str = "alive",
+                 capture_ok: bool = True) -> None:
+        super().__init__()
+        self.text, self.state, self.capture_ok = text, state, capture_ok
+        self.alive = state == "alive"
+
+    async def capture_checked(self, _name: str, **_: object) -> tuple[bool, str]:
+        return self.capture_ok, self.text
+
+    async def session_state(self, _name: str) -> str:
+        return "gone" if self.state == "alive" and not self.alive else self.state
+
+    async def kill_session(self, name: str) -> None:
+        await super().kill_session(name)
+        self.state = "gone"
+
+
+class _OfflinePeer(_PeerHosts):
+    async def probe_once(self, host: str) -> bool:
+        return False
+
+
+async def _parent_env(tmux: _BaseTmux, *, host: str = HOST, hosts: object = None,
+                      provider: str = "codex") -> tuple[Store, Sessions, Server, dict]:
+    store = Store(":memory:")
+    store.start()
+    sessions = assemble_sessions(store, tmux=None if hosts else tmux, local_host=HOST, hosts=hosts)
+    server = assemble_server(store=store, sessions=sessions, local_host=HOST)
+    parent = await store.open_session(HOST, "parent", visibility="hidden", role="lead")
+    await store.open_session(host, "child", visibility="hidden", provider=provider,
+                             parent_stream_id=f"{HOST}:parent")
+    await sessions.refresh()
+    auth = {"token_verified": True, "stream_id": f"{HOST}:parent",
+            "session_generation": parent["session_generation"]}
+    return store, sessions, server, auth
+
+
+def _child_close(auth: dict, *, host: str = HOST, **extra: object) -> dict:
+    return {"stream_id": f"{host}:child", "reason": "child finished", "request_id": "close-child",
+            "_auth_context": auth, **extra}
+
+
+async def _audits(store: Store, stream_id: str) -> list[dict]:
+    return await store.submit(lambda conn: [dict(zip(("disposition", "reason"), row)) for row in conn.execute(
+        "SELECT disposition, reason FROM v2_close_audit WHERE stream_id=? ORDER BY rowid", (stream_id,))])
+
+
+@pytest.mark.parametrize("pane", ["spinner", "streaming_reply"])
+def test_parent_plain_close_refuses_working_seat_with_session_working(pane: str) -> None:
+    """A parent's plain close of a busy seat is refused with `session_working`
+    and the cause; nothing is killed and the refusal is audited as checked."""
+    async def go() -> None:
+        text = "Working (esc to interrupt)\n" if pane == "spinner" else STREAMING_REPLY.read_text()
+        tmux = _StateTmux(text)
+        store, _sessions, server, auth = await _parent_env(
+            tmux, provider="codex" if pane == "spinner" else "claude")
+        try:
+            with pytest.raises(VerbError) as refused:
+                await server._on_close(_child_close(auth))
+            assert refused.value.code == "session_working"
+            assert refused.value.extra["fence_cause"] == "working"
+            assert refused.value.extra["retry_when"] == "idle"
+            assert "--force" in str(refused.value)
+            assert tmux.kills == 0
+            assert (await store.fetch_session(HOST, "child"))["status"] == "open"
+            audits = await _audits(store, f"{HOST}:child")
+            assert [a["disposition"] for a in audits] == ["fenced"]
+            assert audits[0]["reason"].endswith("[busy_check=ran]")
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_parent_force_closes_working_seat_and_audits_forced() -> None:
+    async def go() -> None:
+        tmux = _StateTmux()
+        store, _sessions, server, auth = await _parent_env(tmux)
+        try:
+            reply = await server._on_close(_child_close(auth, force=True))
+            assert reply["type"] == "close.ok" and tmux.kills == 1
+            audit = await store.latest_close_audit(f"{HOST}:child")
+            assert audit["disposition"] == "closed"
+            assert audit["reason"] == "child finished [busy_check=forced]"
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_parent_plain_close_of_idle_seat_closes_after_the_check() -> None:
+    async def go() -> None:
+        tmux = _StateTmux("ready\n")
+        store, _sessions, server, auth = await _parent_env(tmux)
+        try:
+            reply = await server._on_close(_child_close(auth))
+            assert reply["type"] == "close.ok" and tmux.kills == 1
+            audit = await store.latest_close_audit(f"{HOST}:child")
+            assert audit["reason"] == "child finished [busy_check=ran]"
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_parent_operator_override_no_longer_skips_the_check() -> None:
+    async def go() -> None:
+        tmux = _StateTmux()
+        store, _sessions, server, auth = await _parent_env(tmux)
+        try:
+            with pytest.raises(VerbError) as refused:
+                await server._on_close(_child_close(auth, operator_override=True, operator_confirm=True))
+            assert refused.value.code == "session_working" and tmux.kills == 0
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("guard", ["defer_if_working", "requires_idle", "reap"])
+def test_parent_guard_choice_wins_over_force(guard: str) -> None:
+    """Force combined with defer_if_working or reap keeps the guard: defer
+    defers, reap/requires_idle fences as before. Neither kills a busy seat."""
+    async def go() -> None:
+        tmux = _StateTmux()
+        store, _sessions, server, auth = await _parent_env(tmux)
+        try:
+            reply = await server._on_close(_child_close(auth, force=True, **{guard: True}))
+            if guard == "defer_if_working":
+                assert reply["type"] == "close.deferred"
+            else:
+                assert reply["type"] == "close.failed" and reply["fenced"] is True
+            assert tmux.kills == 0
+            assert (await store.fetch_session(HOST, "child"))["status"] == "open"
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("peer", [False, True], ids=["local", "peer"])
+def test_parent_plain_close_of_proven_gone_pane_closes(peer: bool) -> None:
+    async def go() -> None:
+        tmux = _StateTmux(capture_ok=False, state="gone")
+        host = "hostb" if peer else HOST
+        store, _sessions, server, auth = await _parent_env(
+            tmux, host=host, hosts=_PeerHosts(tmux) if peer else None)
+        try:
+            reply = await server._on_close(_child_close(auth, host=host))
+            assert reply["type"] == "close.ok", reply
+            assert (await store.fetch_session(host, "child"))["status"] == "closed"
+            audit = await store.latest_close_audit(f"{host}:child")
+            assert audit["reason"] == "child finished [busy_check=skipped]"
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("case", ["unreachable_local", "offline_peer", "unknown_screen"])
+def test_parent_plain_close_without_proof_is_refused(case: str) -> None:
+    """An unreachable host or an unreadable screen is not proof the seat is idle
+    or gone: the close is refused and the row stays open."""
+    async def go() -> None:
+        if case == "unreachable_local":
+            tmux, host, hosts = _StateTmux(capture_ok=False, state="unreachable"), HOST, None
+        elif case == "offline_peer":
+            tmux = _StateTmux(capture_ok=False, state="unreachable")
+            host, hosts = "hostb", _OfflinePeer(tmux)
+        else:
+            tmux, host, hosts = _StateTmux(capture_ok=False), HOST, None
+        store, _sessions, server, auth = await _parent_env(tmux, host=host, hosts=hosts)
+        try:
+            with pytest.raises(VerbError) as refused:
+                await server._on_close(_child_close(auth, host=host))
+            assert refused.value.code == "session_working"
+            assert refused.value.extra["fence_cause"] == "capture_unproven"
+            assert tmux.kills == 0
+            assert (await store.fetch_session(host, "child"))["status"] == "open"
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_reap_fenced_alert_carries_fixed_cause_code() -> None:
+    async def go() -> None:
+        tmux = _StateTmux()
+        alerts = _Alerts()
+        store = Store(":memory:")
+        store.start()
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST, alerts=alerts)
+        try:
+            await store.open_session(HOST, "reap", visibility="hidden")
+            await sessions.refresh()
+            await sessions.reap_idle(HOST, "reap")
+            from error_adapters import adapt
+            kind, fields = alerts.emitted[-1]
+            fact = adapt(kind, fields)
+            assert fact is not None and fact.code == "reap_fenced" and fact.stage == "working"
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("path", ["report_terminate", "upgrade_canary", "advisor_end",
+                                  "host_transfer", "account_control"])
+def test_internal_cleanup_closes_keep_todays_behaviour(path: str) -> None:
+    """Internal cleanup calls `Sessions.close` directly. The parent/desk busy
+    check is set only at the authenticated entry point, so these still close a
+    working pane without a busy check, exactly as before."""
+    async def go() -> None:
+        tmux = _StateTmux()
+        store = Store(":memory:")
+        store.start()
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+        try:
+            row = await store.open_session(HOST, "worker", visibility="hidden")
+            await sessions.refresh()
+            generation = row["session_generation"]
+            kwargs = {
+                "report_terminate": {"expected_generation": generation},
+                "upgrade_canary": {"close_kind": "session_close", "expected_generation": generation},
+                "advisor_end": {"expected_generation": generation, "operator_confirm": True},
+                "host_transfer": {"expected_generation": generation, "operator_confirm": True},
+                "account_control": {"expected_generation": generation, "close_kind": "account_control",
+                                    "allow_absent_pane": True},
+            }[path]
+            result = await sessions.close(HOST, "worker", path, **kwargs)
+            assert result.get("closed") is True and tmux.kills == 1
+            audit = await store.latest_close_audit(f"{HOST}:worker")
+            assert audit["reason"] == path
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+SUBAGENT_IDLE = (Path(__file__).parent / "fixtures" / "working_state" / "claude_bg_subagent_idle.txt")
+
+
+def test_guarded_close_refuses_ambiguous_subagent_hint_but_self_close_does_not() -> None:
+    """A running subagent keeps `esc to interrupt` on an idle seat. A parent's
+    guarded close cannot tell that from a reply, so it refuses; the seat's own
+    deferred self-close keeps reading the screen as idle and closes."""
+    async def go() -> None:
+        tmux = _StateTmux(SUBAGENT_IDLE.read_text())
+        store, sessions, server, auth = await _parent_env(tmux, provider="claude")
+        try:
+            with pytest.raises(VerbError) as refused:
+                await server._on_close(_child_close(auth))
+            assert refused.value.code == "session_working"
+            assert refused.value.extra["fence_cause"] == "subagent_running"
+            assert sessions.get(f"{HOST}:child").get("working") is False
+            child = await store.fetch_session(HOST, "child")
+            reply = await server._on_close({
+                "stream_id": f"{HOST}:child", "reason": "done", "request_id": "self-close",
+                "_auth_context": {"token_verified": True, "stream_id": f"{HOST}:child",
+                                  "session_generation": child["session_generation"]}})
+            assert reply["type"] == "close.ok" and tmux.kills == 1
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_operator_plain_close_still_closes_working_seat() -> None:
+    async def go() -> None:
+        tmux = _StateTmux()
+        store, _sessions, server, _auth = await _parent_env(tmux)
+        try:
+            reply = await server._on_close({"stream_id": f"{HOST}:child", "reason": "operator asked",
+                                            "_auth_context": _operator()})
+            assert reply["type"] == "close.ok" and tmux.kills == 1
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+
+# --- Review repairs ---------------------------------------------------------- #
+
+DONE_IDLE = (Path(__file__).parent / "fixtures" / "working_state" / "claude_bg_done_idle.txt")
+
+
+@pytest.mark.parametrize("extra", [{"defer_if_working": True}, {"defer_if_working": True, "force": True}],
+                         ids=["defer", "defer_force"])
+def test_parent_defer_still_refuses_a_running_subagent_screen(extra: dict) -> None:
+    """Every guarded parent close reads a running subagent's hint as unproven,
+    also when it chose defer; only a genuine self-close keeps the idle reading."""
+    async def go() -> None:
+        tmux = _StateTmux(SUBAGENT_IDLE.read_text())
+        store, _sessions, server, auth = await _parent_env(tmux, provider="claude")
+        try:
+            reply = await server._on_close(_child_close(auth, **extra))
+            assert reply["type"] == "close.deferred", reply
+            assert tmux.kills == 0
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_guarded_close_reads_completed_subagent_footer_as_idle() -> None:
+    """`/tasks to see subagents` is not a running subagent: only a proven
+    running-subagent label makes the screen ambiguous."""
+    async def go() -> None:
+        tmux = _StateTmux(DONE_IDLE.read_text())
+        store, _sessions, server, auth = await _parent_env(tmux, provider="claude")
+        try:
+            reply = await server._on_close(_child_close(auth))
+            assert reply["type"] == "close.ok" and tmux.kills == 1
+            audit = await store.latest_close_audit(f"{HOST}:child")
+            assert audit["disposition"] == "closed" and "[busy_check=ran]" in audit["reason"]
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_parent_close_with_unknown_liveness_is_refused_even_if_capture_reads_idle() -> None:
+    """has-session says no, the tri-state probe cannot say gone, and a later
+    capture looks idle: that is not proof of death, so the close is refused."""
+    async def go() -> None:
+        tmux = _StateTmux("ready\n", state="unreachable")
+        store, _sessions, server, auth = await _parent_env(tmux)
+        try:
+            with pytest.raises(VerbError) as refused:
+                await server._on_close(_child_close(auth))
+            assert refused.value.code == "session_working"
+            assert refused.value.extra["fence_cause"] == "pane_unconfirmed"
+            assert (await store.fetch_session(HOST, "child"))["status"] == "open"
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+class _UnreachableAfterCapturePeer(_PeerHosts):
+    """tmux answers and the screen is idle, then the host probe fails."""
+
+    async def probe_once(self, host: str) -> bool:
+        return False
+
+
+def test_parent_operator_confirm_does_not_retire_an_unreachable_seat() -> None:
+    """A parent's `operator_confirm` is not the operator's confirmation: a
+    guarded close that loses the host is refused, and no offline retirement
+    or deferred kill is stored."""
+    async def go() -> None:
+        tmux = _StateTmux("ready\n")
+        store, _sessions, server, auth = await _parent_env(
+            tmux, host="hostb", hosts=_UnreachableAfterCapturePeer(tmux))
+        try:
+            with pytest.raises(VerbError) as refused:
+                await server._on_close(_child_close(auth, host="hostb", operator_confirm=True))
+            assert refused.value.code == "session_working"
+            assert refused.value.extra["fence_cause"] == "host_unreachable"
+            assert (await store.fetch_session("hostb", "child"))["status"] == "open"
+            assert await store.get_deferred_reap("hostb:child") is None
+            assert tmux.kills == 0
+        finally:
+            store.stop()
     asyncio.run(go())

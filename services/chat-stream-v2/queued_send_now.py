@@ -325,21 +325,27 @@ class QueuedSendNow:
                 await self._record(key, expected={"dispatch_claimed"},
                                    update={"state": "cancelled", "reason": "binding_changed"})
                 raise VerbError("stale_session_generation", "Selected source binding changed")
+
+            async def dispatch():
+                if chat:
+                    try:
+                        check_operator(self.comms, auth, chat)
+                    except VerbError:
+                        # No keys attempted. A fresh request must repeat every check.
+                        await self._record(key, expected={"dispatch_claimed"}, update=previous)
+                        raise
+                return await tmux.run("send-keys", "-t", f"={name}:", "C-x", "C-s")
+
             try:
-                keys = ("C-x", "C-s")
                 if account_runtime is not None:
                     try:
                         async with account_runtime.input_guard(row,message={'_auth_context':auth,'request_id':request},claim=True):
-                            if chat:
-                                check_operator(self.comms, auth, chat)
-                            result = await tmux.run("send-keys", "-t", f"={name}:", *keys)
+                            result = await dispatch()
                     except AccountError as exc:
                         await self._record(key, expected={"dispatch_claimed"},update={"state":"cancelled","reason":str(exc)})
                         raise VerbError(str(exc),str(exc),phase="not_started",**exc.context) from None
                 else:
-                    if chat:
-                        check_operator(self.comms, auth, chat)
-                    result = await tmux.run("send-keys", "-t", f"={name}:", *keys)
+                    result = await dispatch()
                 if result and result[0] != 0:
                     raise VerbError("queued_send_now_key_uncertain", "Native control dispatch is unconfirmed")
             except VerbError as exc:

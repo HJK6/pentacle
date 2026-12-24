@@ -19,6 +19,16 @@ function mount(html: string) {
   return dom.window.document;
 }
 
+/**
+ * A lane's row on the lanes card's first page, as the phone draws it (D20 to D22): a busy lane is a card, a quiet or paused
+ * one a row of the Quiet lanes fold, a parked one a row of the Parked lanes fold. The folds are opened first.
+ */
+function laneRow(root: HTMLElement, laneId: string) {
+  for (const key of ['quiet', 'parked']) root.querySelector<HTMLButtonElement>(`[data-testid="next-lanes-fold-${key}"][aria-expanded="false"]`)?.click();
+  return root.querySelector<HTMLElement>(`[data-testid="next-lanes-card-${laneId}"], [data-testid="next-lanes-fold-row-${laneId}"]`)!;
+}
+const foldOf = (row: HTMLElement) => row.closest<HTMLElement>('[data-testid$="-rows"]')?.dataset.testid ?? null;
+
 test('both web rows display lifecycle, activity and question availability independently', () => {
   const source = fixture.inventory_frame.lanes.find(lane => lane.lane_id === 'wl-active-0002')!;
   const closedLead = { ...source.lead!, status: 'closed' as const, presence: { ...source.lead!.presence, online: false } };
@@ -41,22 +51,24 @@ test('both web rows display lifecycle, activity and question availability indepe
     const dom = new JSDOM('<div id="next"></div>');
     const next = dom.window.document.getElementById('next')!;
     const control = mountLanesCard(next, { getState: () => ({ inventory: single }) });
-    next.querySelector<HTMLButtonElement>('.next-lanes-parked-toggle')?.click();
-    const nextRow = next.querySelector('.next-lanes-card-wrap')!;
-    // The classic row says the lane's activity; the lanes card is the phone's card, which says the state word and, for a
-    // question on a member, the needs-you mark with Waiting on you. Activity alone does not mark a card.
+    const nextRow = laneRow(next, source.lane_id);
+    // The classic row says the lane's activity. The lanes card is the phone's (D21 to D23): a busy lane's card says its state
+    // word when it has no newest update, a quiet or parked lane is a fold row without one, and a question on a member marks
+    // either with a bare "?" whatever the lifecycle and activity; nothing says Waiting on you. Activity alone marks nothing.
     const lifecycle = readableLaneRowStatus(single.lanes[0]).lifecycle!.toLowerCase();
+    const card = nextRow.classList.contains('next-lanes-card-wrap');
     for (const row of [classic.querySelector('.lane-row')!, nextRow]) {
       const text = row.textContent!.toLowerCase();
-      for (const word of row === nextRow ? [lifecycle] : entry.words) assert(text.includes(word.toLowerCase()), word);
+      for (const word of row === nextRow ? (card ? [lifecycle] : []) : entry.words) assert(text.includes(word.toLowerCase()), word);
       assert.doesNotMatch(text, /lead offline|lead working|lead idle|no visible lead/);
       if (entry.hold && row !== nextRow) assert(text.indexOf(entry.words[0].toLowerCase()) < text.indexOf(entry.words[1].toLowerCase()));
     }
     const link = classic.querySelector('.lane-question-link');
     assert.equal(!!link, entry.route);
     const memberQuestion = !!entry.patch.members?.length;
-    assert.equal(!!nextRow.querySelector('.next-lanes-question-mark'), memberQuestion);
-    assert.equal(nextRow.textContent!.includes('Waiting on you'), memberQuestion);
+    assert.equal(!!nextRow.querySelector('.next-lanes-qm'), memberQuestion);
+    assert.equal(nextRow.textContent!.includes('Waiting on you'), false);
+    if (!card) assert.equal(foldOf(nextRow), single.lanes[0].parked ? 'next-lanes-fold-parked-rows' : 'next-lanes-fold-quiet-rows');
     if (link) {
       assert.equal(link.getAttribute('href'), `/next/?lane=${source.lane_id}`);
       assert.equal(link.closest('[role="button"]'), null);
@@ -74,12 +86,12 @@ test('neither web row describes retained activity, lead health or an actionable 
   const dom = new JSDOM('<div id="next"></div>');
   const next = dom.window.document.getElementById('next')!;
   const control = mountLanesCard(next, { getState: () => ({ inventory: single, current: false }) });
-  const classicRow = classic.querySelector('.lane-row')!, nextRow = next.querySelector('.next-lanes-card-wrap')!;
+  const classicRow = classic.querySelector('.lane-row')!, nextRow = laneRow(next, source.lane_id);
   assert.match(classicRow.textContent!, /Connection lost/);
   assert.match(classicRow.textContent!, /Last known/);
   for (const row of [classicRow, nextRow]) assert.doesNotMatch(row.textContent!, /Waiting on you|Lead idle|Lead offline|Lead working/);
   assert.equal(classic.querySelector('.lane-question-link, .lane-presence'), null);
-  assert.equal(next.querySelector('.next-lanes-question-mark, .next-lanes-row-working'), null);
+  assert.equal(next.querySelector('.next-lanes-qm, .next-lanes-row-working'), null);
   control.destroy();
   next.ownerDocument.defaultView?.close();
   classic.defaultView?.close();
@@ -196,10 +208,14 @@ test('foundation lane states render on both row surfaces without lead health or 
     const classic = mount(renderWorkLanesPanelHtml(single, helpers));
     const dom = new JSDOM('<div id="next"></div>'); const next = dom.window.document.getElementById('next')!;
     const control = mountLanesCard(next, { getState: () => ({ inventory: single }) });
-    next.querySelector<HTMLButtonElement>('.next-lanes-parked-toggle')?.click();
-    for (const row of [classic.querySelector('.lane-row')!, next.querySelector('.next-lanes-card-wrap')!]) {
-      assert.match(row.textContent!, new RegExp(expected, 'i'));
+    // On the lanes card a busy lane's card line says the state; a quiet, paused or parked lane is a row of its fold, which
+    // carries no state word (D21, D22): the fold it sits in says it.
+    const nextRow = laneRow(next, source.lane_id);
+    if (!nextRow.classList.contains('next-lanes-card-wrap')) assert.equal(foldOf(nextRow), parked ? 'next-lanes-fold-parked-rows' : 'next-lanes-fold-quiet-rows', expected);
+    for (const row of [classic.querySelector<HTMLElement>('.lane-row')!, nextRow]) {
+      if (row.classList.contains('lane-row') || row.classList.contains('next-lanes-card-wrap')) assert.match(row.textContent!, new RegExp(expected, 'i'));
       if (row.classList.contains('lane-row')) assert.match(row.textContent!, /Waiting on you/i);
+      else assert.doesNotMatch(row.textContent!, /Waiting on you/i);
       assert.doesNotMatch(row.textContent!, /lead lost|lead offline|lead idle|lead working|no visible lead/i);
       assert.equal(row.querySelector('.lane-owner, .lane-presence'), null);
     }
@@ -223,7 +239,12 @@ test('lane detail and sidebar separate the owning thread from the current execut
     });
     const classic = mount(renderWorkLanesPanelHtml(single, helpers));
     const next = mount('').getElementById('root')!;
-    const control = mountLanesCard(next, { getState: () => ({ inventory: single }) });
+    // The lane page draws once its members read is held (D38); the ownership line follows the lead line, as on the phone.
+    const lane = single.lanes[0];
+    const reply = { type: 'work_lanes.show.ok', lane: { lane_id: lane.lane_id }, projection: { lane_id: lane.lane_id, goals: lane.goals ?? [], members: [], members_total: 0 },
+      members: [], members_total: 0, detail_revision: lane.detail_revision ?? null };
+    const reads = { subscribe: () => () => {}, getRead: () => ({ status: 'held', reply }), requestMembers() {}, requestGoal() {} };
+    const control = mountLanesCard(next, { getState: () => ({ inventory: single }), reads });
     control.openLane(source.lane_id);
     for (const root of [classic, next]) {
       const row = root.querySelector('.lane-ownership')!;

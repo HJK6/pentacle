@@ -61,6 +61,9 @@ class PeerHosts:
     def is_online(self, host):
         return host == PEER and self.online
 
+    def known(self, host):
+        return host in {LOCAL, *self.peers}
+
     async def ensure_reachable(self, host, what):
         assert host == PEER and self.online
 

@@ -45,13 +45,12 @@ function fixture(t) {
   return dom.window.document.querySelector('main');
 }
 
-test('status ring, objective, progress, exact question, criteria and freshness render together', t => {
+test('objective, progress, exact question, criteria and freshness render together', t => {
   const root = fixture(t);
   const questions = [];
   renderThreadStatusContent(root, model, { onQuestion: id => questions.push(id) });
-  assert.deepEqual(statusProgress(current), { checks, met: 1, total: 2, ratio: 0.5 });
-  assert.equal(root.querySelector('.thread-status-ring-progress').getAttribute('stroke-dasharray'), '0.5 1');
-  assert.match(root.querySelector('.thread-status-seal').getAttribute('aria-label'), /1 of 2/);
+  assert.deepEqual(statusProgress(current), { checks, met: 1, total: 2 });
+  assert.equal(root.querySelector('[class*=ring], .thread-status-seal, .thread-status-hero svg'), null, 'no ring and no seal');
   assert.match(root.querySelector('.thread-status-objective').textContent, /Write a beat and melody/);
   assert.match(root.querySelector('.thread-status-progress').textContent, /The editor is ready.*Next Assistant will check/);
   assert.equal(root.querySelector('.thread-status-count').textContent, '1 of 2');
@@ -106,10 +105,11 @@ test('unknown denominator has no arc, waiting without an exact card has no amber
     waiting: true, questions: [], summary: { current: null, freshness: null, decisionsError: true },
     timelineError: true, eventHistory: [], designs: [],
   }, { decisionsOnly: true, onRetry: value => retry.push(value), onOlder: () => retry.push('older') });
-  assert.equal(root.querySelector('.thread-status-ring-progress'), null);
+  assert.equal(root.querySelector('[class*=ring], .thread-status-seal'), null);
   assert.equal(root.querySelector('.thread-status-ask'), null);
   assert.match(root.textContent, /Objective unknown/);
-  assert.match(root.textContent, /Message count unknown/);
+  assert.doesNotMatch(root.textContent, /Message count unknown/);
+  assert.equal(root.querySelector('.thread-status-freshness').textContent, 'Update unknown');
   assert.doesNotMatch(root.textContent, /Keep two tracks|Which phone|One grid/);
   [...root.querySelectorAll('button')].find(b => b.textContent === 'Retry status').click();
   [...root.querySelectorAll('button')].find(b => b.textContent === 'Retry thread history').click();
@@ -130,4 +130,42 @@ test('empty Event log is asserted only after both selected feeds complete succes
     renderThreadStatusContent(root, { ...settled, hasOlder: true }, { decisionsOnly });
     assert.doesNotMatch(root.textContent, /No events yet/);
   }
+});
+
+test('an objective row reads Objective set with the target mark, and every row has kind and time on one line', t => {
+  const root = fixture(t);
+  const aim = { sequence: 4, kind: 'objective', saved_at: '2026-12-20T08:05:00Z', text: 'Write a beat and melody on a phone', source };
+  renderThreadStatusContent(root, { ...model, summary: { ...model.summary, events: [progress, decision, oldDecision, aim] } },
+    { expanded: new Set(['record:4']) });
+  const row = root.querySelector('[data-summary-row="record:4"]');
+  assert.equal(row.querySelector('small').textContent, 'Objective set');
+  assert.equal(row.classList.contains('objective-event'), true);
+  const mark = row.querySelector('.thread-status-dot.is-objective > svg');
+  assert.deepEqual(['viewBox', 'fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin'].map(name => mark.getAttribute(name)),
+    ['0 0 24 24', 'none', 'currentColor', '1.6', 'round', 'round']);
+  assert.deepEqual([...mark.children].map(circle => ['cx', 'cy', 'r', 'fill', 'stroke'].map(name => circle.getAttribute(name))),
+    [['12', '12', '9', null, null], ['12', '12', '5', null, null], ['12', '12', '1.6', 'currentColor', 'none']]);
+  assert.equal(root.querySelectorAll('.thread-status-dot svg').length, 1, 'only the objective takes the mark');
+  for (const event of root.querySelectorAll('.thread-status-event')) {
+    const line = event.querySelector('.thread-status-event-line');
+    assert.deepEqual([...line.children].map(node => node.tagName), ['SMALL', 'TIME']);
+    assert.equal(line.nextElementSibling.tagName, 'B', 'the title sits below');
+  }
+  assert.ok(row.querySelector('.thread-status-event-detail .thread-status-link'), 'an opened row keeps Show in thread');
+});
+
+test('the footer gives the save time and a message count only when the service sends a number', t => {
+  const root = fixture(t);
+  const footer = freshness => {
+    renderThreadStatusContent(root, { summary: { current, freshness, events: [] } });
+    return root.querySelector('.thread-status-freshness').textContent;
+  };
+  const saved = footer({ last_visible_save_at: stamp, operator_messages_since_save: null });
+  assert.match(saved, /^Updated [^·]+ · [^·]+$/, 'the save time alone');
+  assert.equal(footer({ last_visible_save_at: null, operator_messages_since_save: null }), 'Update unknown');
+  assert.equal(footer({ last_visible_save_at: null, operator_messages_since_save: 2 }), 'Update unknown · 2 messages since save');
+  assert.equal(footer({ last_visible_save_at: stamp, operator_messages_since_save: 0 }), saved + ' · 0 messages since save');
+  assert.equal(footer({ last_visible_save_at: stamp, operator_messages_since_save: 1 }), saved + ' · 1 message since save');
+  assert.equal(footer({ last_visible_save_at: stamp, operator_messages_since_save: 2 }), saved + ' · 2 messages since save');
+  assert.equal(footer({ last_visible_save_at: stamp, operator_messages_since_save: 3 }), saved + ' · 3 messages since save · May be behind');
 });

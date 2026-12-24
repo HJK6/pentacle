@@ -308,7 +308,7 @@ test('a pending automatic page cannot continue after the reader switches chats',
 
 test('Assistant reads opt in only on the unique primary and replace loaded evidence after a complete refresh', async () => {
   const stream = 'assistant:assistant', primary = { stream_id: stream, session_generation: 'exact' };
-  const calls = [], updates = [], requests = [];
+  const calls = [], updates = [], requests = [], timers = [];
   let retained = [];
   const history = createChatHistory({
     cc: { requestStreamEvents(args) { calls.push(args); return new Promise(resolve => requests.push(resolve)); } },
@@ -317,7 +317,7 @@ test('Assistant reads opt in only on the unique primary and replace loaded evide
       selectSessionDetail: () => ({ transcriptItems: [{id:'held'}] }),
       replaceThreadOrigins: (id, page) => updates.push([id, page]),
     },
-    primary: () => primary, onChange() {}, logger: { warn() {} },
+    primary: () => primary, onChange() {}, logger: { warn() {} }, setTimer: (fn, ms) => timers.push({ fn, ms }),
   });
   history.setConnected(true);
   history.focus([stream, 'fixture:agent']);
@@ -333,15 +333,23 @@ test('Assistant reads opt in only on the unique primary and replace loaded evide
   retained = Array.from({length:100}, (_, index) => ({daemon_seq:index + 1}));
   history.invalidateOrigins(stream);
   assert.deepEqual(updates.at(-1), [stream,null]);
-  assert.deepEqual(calls.at(-1), {streamId:stream, limit:64, includeThreadOrigins:true});
+  assert.deepEqual(calls.at(-1), {streamId:stream, limit:64, includeThreadOrigins:true, originsOnly:true});
   requests[2]({ ok:true, complete:true, stream_id:stream, nextBeforeDaemonSeq:37, originEvents:evidence });
   await flush();
-  assert.deepEqual(calls.at(-1), {streamId:stream, limit:64, beforeDaemonSeq:37, includeThreadOrigins:true});
+  assert.deepEqual(calls.at(-1), {streamId:stream, limit:64, beforeDaemonSeq:37, includeThreadOrigins:true, originsOnly:true});
   const older = [{daemon_seq:1}];
   requests[3]({ ok:true, complete:true, stream_id:stream, exhausted:true, originEvents:older });
   await flush();
   assert.deepEqual(updates.at(-1), [stream, [...evidence, ...older]]);
-  history.invalidateOrigins(stream);
+  for (let change = 0; change < 5; change++) history.invalidateOrigins(stream);
+  assert.deepEqual(updates.at(-1), [stream,null], 'old labels go at once');
+  assert.equal(calls.length, 4, 'a burst of changes waits for one shared refresh');
+  assert.equal(timers.length, 1);
+  assert.ok(timers[0].ms > 0 && timers[0].ms <= 5000);
+  const now = Date.now;
+  Date.now = () => now() + 5000;
+  try { timers[0].fn(); } finally { Date.now = now; }
+  assert.equal(calls.length, 5);
   history.setConnected(false);
   requests[4]({ ok:true, complete:true, stream_id:stream, exhausted:true, originEvents:evidence });
   await flush();

@@ -144,9 +144,18 @@ node scripts/design-library.cjs board --drop /private/design-drop
 ## Prepare and publish
 
 Install the repository development dependencies and Playwright's recording
-helper (`npx playwright install ffmpeg`). Chromium/Chrome and system `ffmpeg` /
-`ffprobe` must be installed. `PENTACLE_CHROME`, `PENTACLE_FFMPEG`,
-`PENTACLE_FFPROBE` and `PENTACLE_PYTHON` can name the provisioned executables.
+helper (`npx playwright install ffmpeg`). System `ffmpeg` / `ffprobe` must be
+installed. `PENTACLE_CHROME`, `PENTACLE_FFMPEG`, `PENTACLE_FFPROBE` and
+`PENTACLE_PYTHON` can name the provisioned executables.
+
+Capture uses `PENTACLE_CHROME` when set; a browser named that way is not checked
+against the pin. Otherwise it uses one pinned build,
+Chrome for Testing 153.0.8010.12, from Playwright's browser cache. Install it
+with `npx playwright@1.63.0 install chromium` (the repository's own Playwright
+installs a different build). The version and SHA-256 are in
+`lib/design_record.cjs` and are checked before use; only the macOS arm64 build
+is recorded, so other hosts must set `PENTACLE_CHROME`. System Chrome is never
+used by default: versions 158 and 159 crash during capture.
 When changed screens need parity checks, the publisher also needs macOS with
 Swift (`/usr/bin/swift`) and system WebKit/WKWebView. The browser uses its
 sandbox; there are no certificate or harness bypass flags.
@@ -167,7 +176,15 @@ The parity check measures new or changed prepared screens before selection; it
 reuses a screen in the currently selected verified revision only when its ID,
 capture key and viewport match. Reselecting an older revision checks its changed
 screens first. A mismatch or failed check preserves current. Failed flows preserve current. Incomplete drops remain indexed
-drafts and never select current. An identical input with verified retained
+drafts and never select current. A complete drop with any `incomplete` view, from
+a failed preparation or capture, is refused with that view's ID and reason, and
+current is unchanged. A failed capture leaves any earlier picture file as it was
+and is not reused from. A browser that cannot start, or goes away, stops the
+recording at the first view. A flow that fails to record keeps no video, pictures
+or generated reference from an earlier run, is marked `incomplete`, and is
+refused the same way; a failed recording leaves the earlier files. A recording that
+is cut off leaves the folder marked `recording`, which cannot be finalized: record
+it again. An identical input with verified retained
 output is reused. Tool/dependency/output changes produce a new revision.
 
 Preparation runs for every view on every publish; it needs no browser. Only a
@@ -257,12 +274,64 @@ projects/<project>/current.json
 projects/<project>/history/<pointer-preimage>.json
 ```
 
-`manifest.json` uses `design-library.v1`. `input_id` identifies normalized source
-inventory, view/flow definitions and preparation profile. `revision_id` hashes
+By default, `publish` writes plain `design-library.v1` pages. After the reader
+and recovery checks below, add `--storage shared-data.v1` to a publication
+to enable compaction. The writer finishes recording and making thumbnails
+before it factors repeated base64 data URL payloads of at least 4,096 encoded
+bytes. It matches the exact payload across all views in this revision, including
+repetitions on one page. Unique payloads, smaller values and data URLs with
+MIME parameters stay inline. Reserve staging space for the full prepared pages
+alongside the source and recordings.
+
+Revisions with shared data use `design-library.v2`. In either manifest,
+`input_id` identifies normalized source inventory, view and flow definitions
+and the preparation profile. `revision_id` hashes
 the final canonical source/prepared/generated inventory and metadata, excluding
 its own identity/import timestamps and generated self-references. Generated
 bindings identify their containing revision. Files and outputs are hash-checked
 before exposure; raw HTML/JS and arbitrary paths have no public file route.
+
+The writer includes `profile.storage` in the input identity before it looks
+for a verified match. Compact revisions require `shared-data.v1`. Switching
+from plain to compact therefore runs preparation again while allowing reuse
+of matching captures and thumbnails. If nothing repeats, the result is a
+v1 revision with the requested storage marker. A later compact run rechecks
+those pages for repeats before reusing it. Default publication only reuses
+verified v1 revisions without a storage marker.
+
+In a compact revision, a page can refer to repeated inline base64 payloads
+stored in `prepared/shared/<sha256>.b64`. The physical inventory covers
+the files on disk. The manifest's `documents` entry for each compact page
+contains its complete HTML digest and ordered pairs of byte offset in the
+stored page and payload digest. The verifier checks the complete expansion
+budget before restoring the first page. Each page is limited to 32 MiB and
+all prepared HTML to 512 MiB. The expanded source and the complete stored
+revision including its manifest each have an independent 512 MiB limit.
+
+The web worker and command-line verifier use the same checks. Both document
+routes restore the full bytes and check all components on every read. Capture
+keys and public hash URLs refer to complete HTML. Board history continues to
+use the content digest taken before adding navigation. Recording a retained
+revision verifies a private copy and restores its pages before running the
+recorder. The derivative stays plain. Allow temporary space for that expansion.
+A compact revision can fit the 512 MiB limit on a complete stored revision
+while its plain form does not. Recording it again is then refused when the
+derivative is finalized (`expanded drop limit exceeded`). In that case export
+its source, reduce it if needed, and publish it with `--storage shared-data.v1`.
+The publication checks the limit after compaction and can reuse matching
+captures.
+
+Before enabling any compact output, verify both formats on every reader,
+including the web server, preview and review-card tools and nightly maintenance.
+Check the nightly decision with `prune --all-projects` in preview mode. Verify
+the actual retained plain predecessor just before switching. Recheck it before
+using it for rollback. Stop if any required reader, recovery build or selection
+is unavailable. To roll back, suspend compact publications, verify the retained
+plain target with `verify --library … --project … --revision …` and run
+`rollback` with those same arguments. Omit the storage option when resuming
+plain publication. Keep dual-schema builds for automatic recovery and manual
+rollback while any compact revisions remain. Check both revision and hash
+links to a retained compact page after switching. Retention rules still apply.
 
 Keep one project writer. On each execution host, export the selected revision
 into an unsynced task workspace, edit that writable copy, refresh its file list
@@ -378,7 +447,8 @@ node scripts/design-library.cjs rollback --library /private/design-library \
 ```
 
 The command preserves the previous pointer and atomically replaces current.
-Only retained revisions can be selected; a pruned one cannot. Keep failed revisions/evidence. A web build/config rollback is separate from a
+Only retained revisions can be selected; a pruned one cannot. A revision with an
+`incomplete` view still verifies and stays readable, but cannot be selected again. Keep failed revisions/evidence. A web build/config rollback is separate from a
 library pointer rollback; verify the actual authenticated browser journey after
 both. Deploying the chat daemon does not activate a new web build.
 
@@ -458,7 +528,7 @@ keys when focus is outside editable controls and the prototype has not handled
 the key. Other viewers keep their normal keyboard behavior.
 
 ```sh
-node --test test/design_library.test.js test/design_library_http.test.js
+node --test test/design_library.test.js test/design_document_compat.test.js test/design_library_http.test.js
 PENTACLE_TEST_REAL_CHROME=1 node --test --test-name-pattern 'real encoder' test/design_library.test.js
 node test/e2e/design_load_probe.cjs --url https://<web host> --out /private/load-evidence \
   --screen /next/design/<project>/<board>/<screen> --board /next/design/<project>/<board>

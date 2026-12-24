@@ -1,5 +1,6 @@
 'use strict';
 const WebSocket = require('ws');
+const { WORKSPACE_KEY, reloadWith } = require('./workspace_scenario');
 
 // Control only the hermetic seed sessions. No fixture token enters the page.
 async function fixtureRequest(runtime, streamId, message) {
@@ -44,6 +45,10 @@ async function closedChatSlot(ctx) {
     return;
   }
   const { waitForValue } = require('./web_scenarios');
+  await reloadWith(ctx, { [WORKSPACE_KEY]: JSON.stringify({ paneCount: 4, activeSlot: 0 }) });
+  await waitForValue(session, cdp, `document.readyState === 'complete' && !!document.getElementById('session-list')
+    && typeof window.focusStreamId === 'function' && typeof window.cc?.createPty === 'function'`,
+    Boolean, { timeoutMs, label: 'classic fixture and bridge ready' });
   const survivor = 'local:web-gate-survivor';
   for (const streamId of [fixture.streamId, survivor]) {
     const result = await ask(runtime, streamId);
@@ -64,7 +69,8 @@ async function closedChatSlot(ctx) {
   })()`);
   try {
     for (const [slot, streamId] of [fixture.streamId, survivor].entries()) {
-      await session.eval(`window.focusStreamId(${JSON.stringify(streamId)})`);
+      await session.waitFor(`window.focusStreamId(${JSON.stringify(streamId)}) === true`,
+        { timeoutMs, label: `fixture stream available for slot ${slot}` });
       await waitForValue(session, cdp, `!!document.querySelector('#header-${slot} [data-mode="chat"]')`, Boolean, { timeoutMs });
       await session.eval(`document.querySelector('#header-${slot} [data-mode="chat"]').click()`);
       await waitForValue(session, cdp, `!!document.querySelector('#cell-${slot} .slot-chat-question-open')`, Boolean,

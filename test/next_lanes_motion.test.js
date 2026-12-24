@@ -34,14 +34,34 @@ test('motion: going back is the same two poses run the other way', () => {
   }
 });
 
+// Timers by hand, so no test waits on real time: `tick` moves their clock and runs what is due, in order.
+function handTimers() {
+  const pending = new Map();
+  let next = 1, now = 0;
+  return {
+    setTimeout(fn, ms) { const id = next++; pending.set(id, { fn, at: now + ms }); return id; },
+    clearTimeout(id) { pending.delete(id); },
+    tick(ms) {
+      now += ms;
+      for (;;) {
+        const due = [...pending].filter(([, job]) => job.at <= now).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) return;
+        pending.delete(due[0]);
+        due[1].fn();
+      }
+    },
+  };
+}
+
 function rig() {
   const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>');
   const doc = dom.window.document, root = doc.getElementById('root');
   let frames = [], clock = 0;
-  const motion = createStackMotion({ doc, reduced: () => false, schedule: fn => frames.push(fn), stamp: () => clock });
+  const timers = handTimers();
+  const motion = createStackMotion({ doc, reduced: () => false, schedule: fn => frames.push(fn), stamp: () => clock, timers });
   const advance = ms => { clock += ms; const run = frames; frames = []; for (const fn of run) fn(clock); };
   const screen = name => { const node = doc.createElement('section'); node.dataset.name = name; return node; };
-  return { dom, doc, root, motion, advance, screen, pending: () => frames.length };
+  return { dom, doc, root, motion, advance, screen, timers, pending: () => frames.length };
 }
 
 test('motion: a push stacks both screens, ends with only the new one in place and no leftovers, in the stated time', () => {
@@ -81,6 +101,74 @@ test('motion: a second press settles the first at once, and reduced motion repla
   assert.equal(root.querySelector('[data-testid="next-lanes-stack"]'), null);
 });
 
+// F14: the mark flies on its own 460 ms clock; the push ending at 430 does not cut it short, and an interruption still does.
+function flyRig() {
+  const parts = rig();
+  const { doc, root, motion, screen } = parts;
+  const box = (left, top, size) => ({ left, top, width: size, height: size });
+  const source = doc.createElement('span'), target = doc.createElement('span');
+  source.getBoundingClientRect = () => box(10, 20, 36);
+  target.getBoundingClientRect = () => box(110, 70, 34);
+  doc.body.append(source, target);
+  const outgoing = screen('home'), incoming = screen('lane');
+  root.appendChild(incoming);
+  motion.run({ root, kind: 'push', incoming, outgoing, mark: { source, target } });
+  return { ...parts, target, incoming, flyer: () => doc.querySelector('[data-testid="next-lanes-flying-mark"]') };
+}
+
+test('motion: after a push ends at 430 the mark is still flying at 440 and lands after 460', () => {
+  const { motion, advance, target, flyer } = flyRig();
+  advance(431);
+  assert.equal(motion.running, null, 'the push has ended');
+  advance(9);
+  assert.ok(flyer(), 'the mark is still flying at 440');
+  assert.equal(target.style.visibility, 'hidden', 'the head mark waits for it');
+  const at440 = flyer().style.transform;
+  advance(10);
+  assert.notEqual(flyer().style.transform, at440, 'it keeps moving');
+  advance(11);
+  assert.equal(flyer(), null, 'it has landed after 460');
+  assert.equal(target.style.visibility, '');
+});
+
+test('motion: a new press or a settle during the last 30 ms of the flight still cancels it at once', () => {
+  for (const interrupt of ['settle', 'run']) {
+    const { motion, advance, target, flyer, root, screen, incoming } = flyRig();
+    advance(440);
+    assert.ok(flyer());
+    if (interrupt === 'settle') motion.settle();
+    else { const next = screen('goal'); root.appendChild(next); motion.run({ root, kind: 'push', incoming: next, outgoing: incoming }); }
+    assert.equal(flyer(), null, `${interrupt} cancels the flight`);
+    assert.equal(target.style.visibility, '');
+  }
+});
+
+test('motion: a landing whose frames stop after 440 still ends on its own clock: the head mark is shown and no flying mark is left', () => {
+  const { motion, advance, target, flyer, timers } = flyRig();
+  advance(431);
+  advance(9);
+  assert.equal(motion.running, null);
+  assert.ok(flyer(), 'still landing at 440');
+  // No frame comes after 440 (the window was hidden): only the landing's own timer is left.
+  timers.tick(FLY_MS + 100);
+  assert.ok(flyer(), 'its clock is the flight\'s length plus a margin');
+  timers.tick(30);
+  assert.equal(flyer(), null, 'no flying mark is left');
+  assert.equal(target.style.visibility, '', 'the head mark is shown');
+});
+
+test('motion: a cancelled landing\'s timer does nothing to the next flight', () => {
+  const first = flyRig();
+  first.advance(440);
+  first.motion.settle();
+  assert.equal(first.flyer(), null);
+  first.timers.tick(FLY_MS + 50);
+  const second = flyRig();
+  second.timers.tick(FLY_MS + 50);
+  assert.ok(second.flyer(), 'the second flight is still in the air after the first one\'s time');
+  second.motion.settle();
+});
+
 test('motion: a pressed lane\'s mark flies to the head mark in 460 ms, the head mark stays hidden until it lands, and the flyer is removed', () => {
   const { doc, root, motion, advance, screen } = rig();
   const box = (left, top, size) => ({ left, top, width: size, height: size });
@@ -100,4 +188,53 @@ test('motion: a pressed lane\'s mark flies to the head mark in 460 ms, the head 
   assert.equal(doc.querySelector('[data-testid="next-lanes-flying-mark"]'), null);
   assert.equal(target.style.visibility, '');
   assert.equal(root.querySelector('[data-testid="next-lanes-stack"]'), null);
+});
+
+test('F5b: a push or back whose last frames never come still ends on its own, its length plus a margin after it starts; a replaced run\'s finish does nothing', () => {
+  for (const kind of ['push', 'pop']) {
+    const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>');
+    const doc = dom.window.document, root = doc.getElementById('root');
+    const pending = new Map();
+    const armed = [];
+    let next = 1, clock = 0, frames = [], done = 0;
+    const timers = { setTimeout(fn, ms) { const id = next++; pending.set(id, { fn, ms }); armed.push(ms); return id; }, clearTimeout(id) { pending.delete(id); } };
+    const fire = () => { for (const [id, job] of [...pending]) { pending.delete(id); job.fn(); } };
+    const motion = createStackMotion({ doc, reduced: () => false, schedule: fn => frames.push(fn), stamp: () => clock, timers, onDone: () => { done += 1; } });
+    const screen = name => { const node = doc.createElement('section'); node.dataset.name = name; node.appendChild(doc.createElement('button')); return node; };
+    const outgoing = screen('home'), incoming = screen('lane');
+    root.appendChild(incoming);
+    motion.run({ root, kind, incoming, outgoing, point: { x: 40, y: 60 } });
+    // Frames come up to 230 ms, then never again.
+    for (clock = 0; clock <= 230; clock += 20) { const run = frames; frames = []; for (const fn of run) fn(clock); }
+    frames = [];
+    assert.ok(motion.running, `${kind}: still running at 230 ms`);
+    fire();
+    assert.equal(motion.running, null, `${kind}: it has ended`);
+    assert.equal(root.querySelector('[data-testid="next-lanes-stack"]'), null, `${kind}: no stack is left`);
+    assert.deepEqual([...root.children], [incoming], `${kind}: one screen is left, in place`);
+    assert.equal(root.dataset.motion, '', `${kind}: data-motion is empty`);
+    assert.equal(incoming.style.cssText, '', `${kind}: the screen keeps no pose and can be pressed`);
+    assert.equal(incoming.classList.contains('next-lanes-screen'), false);
+    assert.equal(done, 1, `${kind}: onDone runs once`);
+    assert.equal(pending.size, 0, `${kind}: no finish is left armed`);
+    assert.deepEqual(armed, [(kind === 'push' ? PUSH_MS : POP_MS) + 120], `${kind}: it was one finish, its length plus 120 ms`);
+
+    // A run replaced by another: the first one's finish is cleared, and run late anyway it changes nothing.
+    const third = screen('goal');
+    root.replaceChildren(third);
+    motion.run({ root, kind, incoming: third, outgoing: incoming });
+    const [[, first]] = [...pending];
+    const fourth = screen('item');
+    root.replaceChildren(fourth);
+    motion.run({ root, kind, incoming: fourth, outgoing: third });
+    assert.equal(pending.size, 1, `${kind}: the replaced run's finish is cleared`);
+    const before = root.innerHTML, ran = done;
+    first.fn();
+    assert.equal(root.innerHTML, before, `${kind}: the replaced run's finish, run late, changes nothing`);
+    assert.equal(done, ran, `${kind}: and does not end the newer run`);
+    assert.ok(motion.running, `${kind}: the newer run is still under way`);
+    motion.settle();
+    assert.equal(pending.size, 0, `${kind}: settling clears the finish`);
+    dom.window.close();
+  }
 });

@@ -229,6 +229,14 @@ transport and renderer. Its MutationObserver checks intermediate DOM for
 duplicate preview flicker; missing/malformed/legacy optional-summary controls
 are explicitly synthetic model checks. It does not certify native rendering.
 
+With an installed consumer it also opens one Plus Chat through the real
+spawn RPC, standing in only for the provider launch. The lead titles
+itself, files the thread from its lane choices and has one exchange. The
+browser lists Threads by lane, then checks the row title, the lane group it
+sits under and the exact exchange on first view, after a socket reconnect
+and on a fresh document. It reads both the older and the newer lane list.
+An untitled, unfiled Chat is the negative control.
+
 Run the named scope through the supported entry:
 
 ```bash

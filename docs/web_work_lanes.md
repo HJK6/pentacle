@@ -17,9 +17,11 @@ A lane cannot be created without a goal. Every `work_lane.adopt` names 1–16 ob
 
 The Lanes card at `/` draws the same view as the phone's lanes screen, from the same rules.
 
-**What it shows.** The first page is a line of counts (`1 working · 2 in progress · 3 quiet`), the map, then sections of lane cards (Working now, In progress, Idle, Paused) and a folded Parked list. A project heads its lanes in the section of its busiest lane; a lane with no project stands alone. The map puts the busy lanes and projects on the inner circle, the rest on the outer one and the lamp at the centre; pressing a project opens its lanes in place, pressing a lane opens its page. The connector follows the visible lanes as they move, ending at the first and last marks. Lead goals have a 36 ring, a bar and the items in hand. Other goals have a 26 ring and one line each. Finished goals open in a separate group at the bottom. Blocked rows show the reason directly. Opening a level moves the screens as on the phone (430 ms in, 340 ms back, the lane's mark flying to the head of its page in 460 ms); with reduced motion, or without animation frames, the screen is replaced at once. A live update during a move waits for it to end.
+**What it shows.** The first page is the map, the updates tile, then the busy lanes under Working now and In progress, and the rest folded as Quiet lanes and Parked lanes (see [Screens](#screens-and-lane-updates)). Home makes no lane reads: a lane card shows its mark, title, age, one line and its bar, and lead goals only while the updates feed is on. A project heads its lanes in the section of its busiest lane; a lane with no project stands alone. The map puts the busy lanes and projects on the inner circle, the rest on the outer one and the lamp at the centre; pressing a project opens its lanes in place, pressing a lane opens its page, which says Loading lane until its members are read; a failed read shows its error and Retry in place of the page, also when an earlier read is held. The connector follows the visible lanes as they move, ending at the first and last marks. Opening a level moves the screens as on the phone (430 ms in, 340 ms back, the lane's mark flying to the head of its page in 460 ms); with reduced motion, or without animation frames, the screen is replaced at once. A live update during a move waits for it to end.
 
-**Where the rules live.** The classification, counts, order, dots, grouping and map plan are the shared files below. Each app keeps its own `workLanes.ts` (wire types and normalizer) and turns its inventory into the shared input in local code; on the web that is `renderer/next/lanes_input.js`. The web's own pieces are `lanes_card.js` (cards, groups, road), `lanes_map.js` (the map), `lanes_motion.js` (the screens' movement) and `lane_icon_words.js` (the phone's keyword rows for a lane with no stored icon).
+**Which ring moves.** Only the ring the opened project stands on changes. When a project on the inner ring opens, switches or closes, every place on the outer circle stays where the closed map has it, and the few outer places (lanes, projects or +N) whose box would come within 3 of the opened inner ring fade out where they stand while it is open, cannot be pressed, and fade back on close. When a project on the outer circle opens, the inner ring and its radius stay as on the closed map. A switch between an inner and an outer project moves both rings, each for its own project. An opened inner ring holds at most eight places: the project's lanes first, then the other inner entries in order; any beyond eight are left out until it closes. A quiet lane of an open project is drawn muted at every ring size (the phone draws it with green rings on a ring of 52, D19, which Web does not copy). Every move of the map and of the screens also ends on its own clock: if no further animation frame comes, it sets its end state 120 ms after its length.
+
+**Where the rules live.** The classification, counts, order, dots, grouping and map plan are the shared files below. Each app keeps its own `workLanes.ts` (wire types and normalizer) and turns its inventory into the shared input in local code; on the web that is `renderer/next/lanes_input.js`. The web's own pieces are `lanes_card.js` (home, lane, goal and item pages), `lanes_map.js` (the map), `lanes_motion.js` (the screens' movement) and `lane_icon_words.js` (the phone's keyword rows for a lane with no stored icon).
 
 **The shared files.** These nine paths exist in both `HJK6/pentacle` and `HJK6/pentacle-mobile` with the same bytes, under `pentacle-chat-core/`:
 
@@ -32,13 +34,14 @@ The Lanes card at `/` draws the same view as the phone's lanes screen, from the 
 
 **Plain node and the shared files.** The phone's bundler and `tsc` need the shared files to import their siblings without a suffix, which plain node cannot load for `.ts`. The web test runner therefore starts every test with a narrow resolve hook, `scripts/lib/shared-lanes-resolve.js`: it adds `.ts` to a suffixless relative import made by one of the four shared source files and fails, naming the importer and the specifier, for anything else. The served bundle needs no hook (esbuild resolves the suffix), and `test/shared_lanes_resolve.test.js` fails if the shared file starts loading without the hook, so the dependency stays explicit. Web code outside the shared files imports `.ts` files with their suffix.
 
-**Sizes.** The card is drawn 480 wide in the 492 px it is allotted; the map is 440 wide, or as wide as the room the list has when a window or a scrollbar leaves less, and at 375 or 440 px the card fills the screen. Rings are 36 on the road's lead goals and on a lane card's mark, 34 in a lane page's head, 26 on the other stops, 20 on a project's heading and 18 on a card's goal lines.
+**Sizes.** The card is drawn 480 wide in the 492 px it is allotted; the map is 440 wide, or as wide as the room the list has when a window or a scrollbar leaves less, and at 375 or 440 px the card fills the screen. Marks are 36 on a lane card, 26 on a folded lane and 20 on a project's heading.
 
-**Tests.** `test/next_lanes_input.test.js`, `next_lanes_map.test.js`, `next_lanes_projects.test.js`, `next_lanes_motion.test.js` and `next_lanes_icons.test.js` in the unit run; the registered browser scenarios `next-lanes-root`, `next-lanes-drill`, `next-lanes-phone`, `next-lanes-fixed-width`, `next-lanes-stop-layout`, `next-lanes-questions` and `next-lanes-projects` (two projects, in dark, light and cosmic).
+**Tests.** `test/next_lanes_input.test.js`, `next_lanes_map.test.js`, `next_lanes_projects.test.js`, `next_lanes_motion.test.js`, `next_lanes_icons.test.js`, `next_lanes_slices.test.js` and `next_lane_reads_slices.test.js` in the unit run; the registered browser scenarios `next-lanes-root`, `next-lanes-drill`, `next-lanes-phone`, `next-lanes-fixed-width`, `next-lanes-stop-layout`, `next-lanes-questions`, `next-lanes-projects` (two projects, in dark, light and cosmic), `next-lanes-slices` (a lane with slices, closed, one
+opened and the end of an opened slice, and a lane without slices, in dark and light) and `next-lanes-side-by-side` (the fleet in `test/e2e/lib/next_lanes_side_by_side.js`, which the phone's screenshot harness also loads, pictured in dark and light; `test/next_lanes_side_by_side_offline.test.js` walks the same journey without Chrome).
 
 ## Opening a lane
 
-Open **Lanes**, choose a project if needed, then choose a lane. Select
+Open **Atlas**, choose a project if needed, then choose a lane. Select
 a goal to inspect its work items. The daemon can also group goals in
 [slices](../services/chat-stream-v2/docs/work-lanes.md#lane-slices).
 Use **Questions** for pending decisions.
@@ -46,6 +49,76 @@ Use **Questions** for pending decisions.
 `renderer/next/entry.js` receives inventory updates. The card uses
 `renderer/next/lane_reads.js` to collect paginated detail from one
 revision and offers Retry on failure. See [the workspace guide](WEB_NEXT.md).
+
+## Screens and lane updates
+
+**Screens.** The card keeps a stack of the screens visited: home, a lane, a goal, an item and an updates list. Back pops
+the stack, so a goal opened from an updates list returns to that list. Home groups its lanes under Working now and In
+progress (`next-lanes-group-<class>`) and folds the rest as Quiet lanes and Parked lanes (`next-lanes-fold-quiet`,
+`next-lanes-fold-parked`). A lane page groups its goals as Working now, In progress, Blocked, Up next and Waiting
+(`next-lanes-lane-group-<class>`), with folds for Parked, Finished and Finished earlier. A goal page groups its items as
+Needs you, Working now, Blocked, Waiting, In progress, Not started and Done, showing three done items
+(`next-lanes-goal-group-<id>`). A head's crumb is in capitals and its title runs to two lines. The lane page's
+`Loading lane` and the goal page's `Loading more specs` are still words, where the phone shows an indicator. On a
+blocked item, once the person's stored answer loads, its `You said` line takes the place of the Reason fact.
+
+**Slices.** A lane with slices shows, where its goal sections start, one heading per slice that has goals, in the order
+the daemon sends them; the card never orders or names a slice itself. A heading is one button
+(`next-lanes-slice-head-<slice id>`): the slice's name (two lines at most), under it the state line ("2 working · 2 in
+progress · 1 blocked · 1 waiting", non-zero parts only, none when the slice has no such goal), and at the right its count
+of every goal in it ("N goals", "1 goal") and a chevron; it is spoken as name, count and state line and carries
+`aria-expanded`. Every heading is closed when the lane page opens. Opened, a slice shows its open goals as the lane's
+goal rows in state order and road order, without state headings, then its own Parked and Finished folds, beside one
+accent line from the heading to its last row. Goals in no slice, or in a slice the reply does not have, keep the state
+sections and the lane's Parked and Finished folds below the headings, and Finished earlier stays last at lane level.
+Open slices are keys on the lane screen's folds (`slice:<id>`, `slice:<id>:parked`, `slice:<id>:finished`): they last
+over a goal and back and over a refresh and are forgotten when the page is left; closing a slice closes its folds. The
+rules (`parseLaneSlices`, `laneSliceGroups`, `laneSliceStateLine`, `laneSliceCount`) are the shared
+`pentacle-chat-core/src/services/laneSlices.ts`, byte-identical with the phone.
+
+**Reading slices.** The daemon sends slices only on a full first read, so `lane_reads.js` asks for them in a read of its
+own (`with_slices`, one member, no cursor or filter key), started together with the lane-level detail read wherever
+that starts (the lane page, a spec page without a goal, question placement), once per pair, and never merged into it. The answer is held under the inventory's pair of `version` and `detail_revision` when it was asked; a different pair,
+and the first inventory after a disconnect, read it again, and an older answer is never used again, also when the pair
+comes back. The first draw of a lane page waits for the answer, at most two seconds after its detail is ready; after
+that the page draws as before and a late answer for the current pair is applied when it comes. A drawn page keeps the
+slices it showed until a new answer replaces them. A refused or failed read, or a reply without slices from an older
+daemon, draws the page as before and is not asked again until the next pair. The host shares a slices read only while
+it is in flight, never once complete.
+
+**Lane updates.** The feed is one line per change on a lane: an item done or unblocked, blocked or waiting, a milestone,
+a lane started, completed, blocked or unblocked, or a decision. Questions are never updates. The hello asks for
+`work_lane_updates_v1`; only after the snapshot confirms it does `window.cc` send `workLanesUpdates` (a page of
+`work_lanes.updates`) and `workLanesUpdatesSeen` (`work_lanes.updates.seen`), and only then do the inventory's
+`updates_new` and `latest_update` fields arrive. `renderer/next/lanes_updates.js` keeps one feed per confirmed connection:
+a reconnect gives a new one, and a reply to the old one changes nothing. Web reads every reply through the same
+`parseWorkLaneUpdatesReply` as the phone, so one row of an unknown kind turns the whole page into an `invalid_reply`
+error (the list says it is unavailable, a next page or a goal's holds draw nothing), an inventory `latest_update` of an
+unknown kind counts as none, and an added field on a row passes through unused.
+
+- **Tile.** Home and a lane page show one Updates tile: the heading `Updates` or `Updates · N new`, the newest line and an
+  arrow. Its line opens nothing of its own; the whole tile opens the list. An empty feed reads `No updates yet.`
+- **List.** All lanes or one lane, newest first, in day groups (`Today`, `Yesterday`, then the date in the viewer's zone),
+  30 rows a page and the next page read 240 px before the end. A row opens its goal; in the all-lanes list a row without
+  a live goal opens its lane; a row of a lane that left the inventory opens nothing. A failed read says
+  `Updates are unavailable right now.`
+- **Marks.** Finished is a check, blocked a struck ring, waiting a clock, a decision a diamond. A new line has a dot beside
+  its time and its spoken label ends with `new`.
+- **Seen.** Seen marks are shared with the phone. Opening a list sends one mark for its scope (the lane, or `all`) through
+  the head of its first page, and the rows keep their dot for the visit. When a screen stops being on top its shown lines
+  are sent by id (at most 100), except when it opens its own tile's list. Nothing is sent on a redraw, without the
+  capability, from a stale reply or on a reconnect, and a failed mark is not retried.
+- **Goal holds.** A goal page lists its newest blocks, waits and decisions, at most five; they open nothing.
+- **Kept Web differences.** The list's loader is a still arc, because only live work moves in the lanes card.
+
+**Tests.** `test/next_lanes_updates.test.js` (the phone's update cases with the same words) and
+`test/work_lanes_updates_transport.test.js` in the unit run. The browser scenario `next-lanes-updates` seeds two synthetic
+lanes into the gate's stopped daemon (`test/e2e/lib/lane_updates_gate_fixture.py`, which refuses any other folder), checks
+the feed and seen rules through the real bridge and restores the daemon. `test/e2e/next_lanes_updates_wire.test.js` runs
+the seed and the wire steps without a browser. Beside it, `test/e2e/next_lanes_slices_wire.test.js` seeds a lane with slices
+(`test/e2e/lib/lane_slices_wire_fixture.py`) and reads them from the real daemon on loopback through the real client, bridge
+and `lane_reads.js`. Both are outside `npm test`; run each with `node --import tsx --test <file>`, and set `PENTACLE_PYTHON`
+when the default Python lacks the daemon's modules.
 
 ## Structured spec facts
 
@@ -159,7 +232,7 @@ When the daemon sends `goal_view_classes` and five `goal_view_counts`, the
 shared-core parser shows them in place of the raw letters, road, positions and
 counts; the raw wire is unchanged. The letter `x` reads as the `waiting` class:
 a dashed dot, a stop word of `waiting until <day>`, no hatch. A member with a
-valid `expected_wait` sits in the **Waiting** section after Later, and its detail
+valid `expected_wait` sits in the goal page's **Waiting** group, after Blocked and before In progress, and its detail
 shows **Waiting** beside the raw Blocked reason. A wait that is due, ended or
 held by a question reads as **Review** and the item stays Blocked. A `shipped`
 fact shows as **Shipped**. The lane word reads `waiting until <day>` only when

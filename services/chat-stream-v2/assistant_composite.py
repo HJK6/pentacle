@@ -391,6 +391,7 @@ class AssistantComposite:
         home_question_state: Callable[[str, str], Awaitable[str | None]] | None = None,
         home_question_recover: Callable[[str, str, str], Awaitable[bool]] | None = None,
         publication_attachments: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+        dashboard_boards: Callable[[], Awaitable[list[dict[str, Any]] | None]] | None = None,
         voice_answers_validate: VoiceAnswersValidate | None = None,
         sessions: Any = None,
     ) -> None:
@@ -414,6 +415,7 @@ class AssistantComposite:
         self.home_question_recover = home_question_recover
         self.voice_answers_validate = voice_answers_validate
         self.publication_attachments = publication_attachments
+        self.dashboard_boards = dashboard_boards
         self._worker: asyncio.Task[None] | None = None
         self._worker_lock = asyncio.Lock()
         # Set by _wake_worker; consumed at each worker exit decision so a wake
@@ -782,7 +784,7 @@ class AssistantComposite:
         )
         try:
             await self.reconcile_direct_delivery()
-        except (TimeoutError, sqlite3.Error, ValueError):
+        except (TimeoutError, sqlite3.Error, ValueError, AttributeError, TypeError):
             log.warning("Direct delivery recovery unavailable stream=%s", self.config.stream_id)
         await self.refresh_activity()
         self._wake_worker()
@@ -815,7 +817,9 @@ class AssistantComposite:
                      "WHERE stream_id=? AND route_target=? AND route_target_generation=? "
                      "AND routing_state='resolved' "
                      "AND delivery_state IN ('committed_pending','uncertain') "
-                     "AND json_extract(route_json,'$.admission_mode')='direct_primary'")
+                     "AND (CASE WHEN json_valid(route_json) THEN "
+                     "json_type(route_json) IS NOT 'object' OR "
+                     "json_extract(route_json,'$.admission_mode')='direct_primary' ELSE 1 END)")
             args = [self.config.stream_id, target, generation]
             if dispatch_ids is not None:
                 query += " AND dispatch_id IN (" + ",".join("?" for _ in dispatch_ids) + ")"
@@ -842,7 +846,7 @@ class AssistantComposite:
                         expected_route_target_generation=generation, require_direct_user_proof=True,
                     )
                     changed |= applied is not None
-            except (TimeoutError, sqlite3.Error, ValueError):
+            except (TimeoutError, sqlite3.Error, ValueError, AttributeError, TypeError):
                 log.warning("Direct delivery row unavailable stream=%s dispatch=%s",
                             self.config.stream_id, route["dispatch_id"])
         if changed:
@@ -867,7 +871,7 @@ class AssistantComposite:
             if selected:
                 try:
                     await self.reconcile_direct_delivery(selected, limit=batch_size)
-                except (TimeoutError, sqlite3.Error, ValueError):
+                except (TimeoutError, sqlite3.Error, ValueError, AttributeError, TypeError):
                     self._direct_delivery_ids.update(selected)
                     log.warning("Direct delivery batch unavailable stream=%s", self.config.stream_id)
 
@@ -877,7 +881,7 @@ class AssistantComposite:
             try:
                 sweep_cursor, has_more = await self.reconcile_direct_delivery(
                     after_rowid=sweep_cursor, limit=batch_size)
-            except (TimeoutError, sqlite3.Error, ValueError):
+            except (TimeoutError, sqlite3.Error, ValueError, AttributeError, TypeError):
                 log.warning("Direct delivery sweep unavailable stream=%s", self.config.stream_id)
                 next_sweep = loop.time() + interval
                 continue
@@ -1281,8 +1285,7 @@ class AssistantComposite:
         import retro_proposals
         stream = self.config.stream_id
         def probe(conn):
-            from learning_loops import recorded_reply
-            return retro_proposals.report_for(conn, stream, reply_id) is not None or recorded_reply(conn, stream, reply_id)
+            return retro_proposals.report_for(conn, stream, reply_id) is not None
         try:
             return bool(await self.store.read_feature(probe))
         except Exception:  # noqa: BLE001 - retro tables not initialised or a reader error: nothing is admitted
@@ -2113,6 +2116,11 @@ class AssistantComposite:
         body = msg.get("message")
         body = "" if body is None else str(body)
         attachment_ids = _id_list(msg.get("attachment_ids"), "assistant_publish_attachment_ids_invalid")
+        if "dashboard_link" in msg:
+            from design_links import require_catalog_link_shape
+
+            # A catalog link's text and upload count answer before the ordinary required fields.
+            require_catalog_link_shape(msg["dashboard_link"], body, len(attachment_ids))
         if (not publication_key or (not body and not attachment_ids)
                 or "dispatch_id" in msg and not dispatch_id):
             raise ValueError("assistant_publish_required_fields")
@@ -2216,12 +2224,12 @@ class AssistantComposite:
                 attachment["publisher"] = {"stream_id": actor_stream_id, "generation": actor_generation}
         dashboard_link = None
         if "dashboard_link" in msg:
-            from design_links import require_design_png, validate_design_link
+            from design_links import require_link_content, validate_dashboard_link
 
             if not proactive:
                 raise ValueError("assistant_publish_payload_invalid")
-            dashboard_link = validate_design_link(msg["dashboard_link"])
-            require_design_png(attachments)
+            dashboard_link = await validate_dashboard_link(msg["dashboard_link"], self.dashboard_boards)
+            require_link_content(dashboard_link, body, attachments)
         canonical_payload = {
             "composite_stream_id": self.config.stream_id,
             "dispatch_id": dispatch_id,
@@ -2378,6 +2386,11 @@ class AssistantComposite:
         if "correct_about" in msg and not about:
             raise ValueError("assistant_about_invalid")
         dispatch_id, actor, actor_generation = await self._classification_auth(msg, actor_stream_id, require_dispatch=not about)
+        if msg.get("type") == "assistant.open-discussion":
+            if about:
+                raise ValueError("home_discussion_request_invalid")
+            import home_discussion
+            return await home_discussion.open_chat(self, msg, dispatch_id, actor, actor_generation)
         request_id = str(msg.get("request_id") or "")
         inputs = msg.get("inputs")
         if not request_id or not isinstance(inputs, dict) or not inputs:
@@ -2422,11 +2435,23 @@ class AssistantComposite:
             result = await self.thread_ledger.read_assistant_about(
                 stream_id=self.config.stream_id, message_id=msg["about_id"], actor=actor, generation=actor_generation)
             return {"type": "assistant.pending-replies.ok", **result}
-        result = await self.store.assistant_pending_replies(
-            stream_id=self.config.stream_id, dispatch_id=dispatch_id,
-            actor_stream_id=actor, actor_generation=actor_generation,
-            defer_tag_filing=not await self.thread_ledger.wait_ready())
-        return {"type": "assistant.pending-replies.ok", **result}
+        import home_discussion
+        ready = await self.thread_ledger.wait_ready()
+        # Opening proof can sit in archived receipts, so read history for the private lookup.
+        # It is scoped to the current bound desk, which may differ from the dispatch owner.
+        handoffs = (await self.store.read_history(lambda conn: home_discussion.lookup(
+            conn, self.config.stream_id, actor, actor_generation, dispatch_id))) if ready else {}
+        try:
+            result = await self.store.assistant_pending_replies(
+                stream_id=self.config.stream_id, dispatch_id=dispatch_id,
+                actor_stream_id=actor, actor_generation=actor_generation,
+                defer_tag_filing=not ready)
+        except ValueError as exc:
+            if not handoffs or str(exc) != "assistant_dispatch_actor_unverified":
+                raise
+            # A rebound desk sees only the Home handoff, never the earlier owner's pass.
+            result = {"dispatch_id": dispatch_id}
+        return {"type": "assistant.pending-replies.ok", **result, **handoffs}
 
     async def operation(self, msg: dict[str, Any], *, actor_stream_id: str | None,
                         resolved_append: str | None = None) -> dict[str, Any]:

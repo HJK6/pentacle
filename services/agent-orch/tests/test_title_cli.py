@@ -222,3 +222,29 @@ def test_title_sanitizes_daemon_reply(monkeypatch, capsys, tmp_path, reply, expe
         assert not captured.err
         assert json.loads(captured.out) == expected
 
+
+
+@pytest.mark.parametrize(
+    ("thread", "expected"),
+    [
+        ({"thread_id": "thr-" + "a" * 32, "filing_sequence": 0, "extra": "x"},
+         {"thread_id": "thr-" + "a" * 32, "filing_sequence": 0}),
+        ({"thread_id": "thr-" + "a" * 32, "filing_sequence": True}, None),
+        ({"thread_id": 7, "filing_sequence": 0}, None),
+        (None, None),
+    ],
+)
+def test_title_prints_a_plus_leads_thread_and_filing_sequence_only(monkeypatch, capsys, tmp_path, thread, expected):
+    async def fake_rename_once(config, host, session_name, display_name, *, source, timeout):
+        reply = {"type": "rename.ok", "session": {"stream_id": f"{host}:{session_name}", "display_name": display_name}}
+        return reply if thread is None else {**reply, "thread": thread}
+
+    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "hostb:lead")
+    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "tok", "hostb", tmp_path))
+    monkeypatch.setattr(cli, "rename_once", fake_rename_once)
+
+    assert cli.title(_args()) == 0
+    printed = json.loads(capsys.readouterr().out)
+    session = {"stream_id": "hostb:lead", "display_name": "Foo Bar"}
+    assert printed == ({"type": "rename.ok", "session": session} if expected is None
+                       else {"type": "rename.ok", "session": session, "thread": expected})

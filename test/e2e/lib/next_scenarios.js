@@ -47,14 +47,14 @@ async function homeRail(ctx) {
       return new Set(open.map(question => question.question_id)).size;
     })()`);
     const expectedLabel = expectedCount ? `Questions (${expectedCount})` : 'Questions';
-    const expectedNames = ['Assistant Fixture', 'Lanes', 'Dashboards', 'Threads', expectedLabel, 'Limits and machines', 'Settings'];
+    const expectedNames = ['Assistant Fixture', 'Threads', 'Atlas', 'Dashboards', expectedLabel, 'Limits and machines', 'Settings'];
     await session.waitFor(`document.querySelectorAll('.rail-button')[4]?.getAttribute('aria-label') === ${JSON.stringify(expectedLabel)}
       && document.querySelectorAll('.rail-button')[4]?.dataset.count === ${JSON.stringify(String(expectedCount))}`,
       { timeoutMs: ctx.timeoutMs, label: `home rail hydrates the daemon's ${expectedCount} open questions at ${width}` });
     const info = await session.eval(`(() => {
       const rail = document.querySelector('.rail');
       const buttons = [...rail.querySelectorAll('.rail-button')];
-      const yarn = buttons[3]?.querySelector('svg[aria-hidden="true"]');
+      const yarn = rail.querySelector('.rail-button[aria-label="Threads"]')?.querySelector('svg[aria-hidden="true"]');
       const iconBounds = yarn?.getBoundingClientRect();
       const threadYarnIcon = Boolean(
         yarn?.querySelector('circle[cx="10.5"][cy="10.5"][r="8.1"]')
@@ -619,13 +619,14 @@ async function lanesQuestions(ctx) {
       const emit=frame=>window.__fixtureSocket.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({event:'chat-stream:frame',args:[frame],fixture:true})}));
       emit(${JSON.stringify(fixture.inventory_frame)}); emit({type:'notification',notification:${JSON.stringify(notice)}}); return true;
     })()`);
-    await session.waitFor("document.querySelector('.next-lanes-row-title')?.textContent==='Mobile release' && document.querySelector('[data-count=\"1\"]')", { timeoutMs:ctx.timeoutMs });
-    report.ok('an unversioned lane push reaches the card and one question reaches the rail', await session.eval("document.querySelector('.next-lanes-row-title').textContent==='Mobile release' && document.querySelector('[data-count=\"1\"]')!==null"));
+    // A lane with no working seat sits in the Quiet lanes fold, as on the phone; open the folds before looking for it.
+    await session.waitFor("(document.querySelectorAll('[data-testid=next-lanes-fold-quiet][aria-expanded=false],[data-testid=next-lanes-fold-parked][aria-expanded=false]').forEach(b=>b.click()), [...document.querySelectorAll('[data-lanes-action=open-lane]')].some(n=>n.textContent.includes('Mobile release'))) && document.querySelector('[data-count=\"1\"]')", { timeoutMs:ctx.timeoutMs });
+    report.ok('an unversioned lane push reaches the card and one question reaches the rail', await session.eval("[...document.querySelectorAll('[data-lanes-action=open-lane]')].some(n=>n.textContent.includes('Mobile release')) && document.querySelector('[data-count=\"1\"]')!==null"));
     report.ok('desktop lanes card keeps its 480 width', await session.eval("Math.abs(document.querySelector('.lanes-card').getBoundingClientRect().width-480)<2"));
     await session.screenshot(path.join(report.dir,'next-lanes-fixture.png'));
-    await session.click('.next-lanes-card'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='lane' && !!document.querySelector('.next-lanes-stop-open')", {timeoutMs:ctx.timeoutMs});
+    await session.click('.next-lanes-scroll [data-lanes-action="open-lane"]'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='lane' && !!document.querySelector('.next-lanes-scroll [data-lanes-action=open-goal]')", {timeoutMs:ctx.timeoutMs});
     await session.screenshot(path.join(report.dir,'next-lane-fixture.png'));
-    await session.click('.next-lanes-stop-open'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='goal'", {timeoutMs:ctx.timeoutMs});
+    await session.click('.next-lanes-scroll [data-lanes-action="open-goal"]'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='goal'", {timeoutMs:ctx.timeoutMs});
     await session.screenshot(path.join(report.dir,'next-goal-fixture.png'));
     await session.click('.next-lanes-back'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='lane'", {timeoutMs:ctx.timeoutMs});
     await session.click('.next-lanes-back'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='all'", {timeoutMs:ctx.timeoutMs});
@@ -654,7 +655,7 @@ async function lanesQuestions(ctx) {
     await session.waitFor("document.querySelector('.next-lanes-scroll')?.textContent.includes('You said') && document.querySelector('.next-lanes-scroll')?.textContent.includes('Keep')", {timeoutMs:ctx.timeoutMs});
     report.ok('spec reads the stored answer back', await session.eval("document.querySelector('.next-lanes-scroll').textContent.includes('You said')"));
     await session.click('.next-lanes-back'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='goal'", {timeoutMs:ctx.timeoutMs});
-    await session.click('.next-lanes-member-title'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='spec' && document.querySelector('.next-lanes-scroll').textContent.includes('You said')", {timeoutMs:ctx.timeoutMs});
+    await session.click('.next-lanes-scroll [data-lanes-action="open-spec"]'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='spec' && document.querySelector('.next-lanes-scroll').textContent.includes('You said')", {timeoutMs:ctx.timeoutMs});
     report.ok('returning to the spec retains its stored answer', await session.eval("document.querySelector('.next-lanes-scroll').textContent.includes('Keep') && window.__fixtureAnswers.length===1"));
   } finally { await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier:capture.identifier }); }
 }
@@ -795,7 +796,7 @@ async function fluidVisit(ctx, width = 1440, lanes = false) {
   const { session: s } = ctx;
   await visit(ctx, width);
   await s.waitFor("document.querySelector('.rail .brand').getAttribute('aria-label') === 'Assistant Fixture'", { timeoutMs: ctx.timeoutMs });
-  if (!lanes && await s.eval("!document.querySelector('.lanes-card').hidden")) await railClick(s, 'Lanes');
+  if (!lanes && await s.eval("!document.querySelector('.lanes-card').hidden")) await railClick(s, 'Atlas');
 }
 const noMotion = (s, reduce = true) => s.send('Emulation.setEmulatedMedia', { features: reduce ? [{ name: 'prefers-reduced-motion', value: 'reduce' }] : [] });
 
@@ -1005,7 +1006,8 @@ module.exports.fluidTwoChats = isolated(async ctx => {
   const secondSlot = (await fluidRead(s)).streams.chat2;
   await s.eval(`(() => {
     const link = document.createElement('button'); link.textContent='Synthetic Design link';
-    link.dataset.nextDesignLink='/next/design'; link.className='fluid-test-link';
+    link.dataset.nextDesignLink='/next/design';
+    link.dataset.nextDashboardLink='design:/next/design'; link.className='fluid-test-link';
     document.querySelector('${pane('chat2')} .thread-inner').append(link); return true;
   })()`);
   await s.click('.fluid-test-link');
@@ -1245,9 +1247,9 @@ module.exports.headCopyMachine = isolated(async ctx => {
 module.exports.assistantFull = isolated(async ctx => {
   const {session:s}=ctx; await fluidVisit(ctx);
   fluidCheck(ctx,'Assistant alone has no full screen action',await s.eval("document.querySelector('.assistant-head button').hidden"));
-  await railClick(s,'Lanes');
+  await railClick(s,'Atlas');
   fluidCheck(ctx,'Assistant beside lanes alone has no full screen action',await s.eval("document.querySelector('.assistant-head button').hidden"));
-  await railClick(s,'Lanes'); await chooseChat(s,fluidA);
+  await railClick(s,'Atlas'); await chooseChat(s,fluidA);
   const centers=()=>s.eval(`(() => {const a=document.querySelector('.assistant-head button').getBoundingClientRect(),b=document.querySelector('${pane('chat')} [aria-label="Full screen"]').getBoundingClientRect();return Math.abs((a.top+a.bottom-b.top-b.bottom)/2)})()`);
   let delta=await centers(); fluidCheck(ctx,'Assistant and chat buttons align with left rail',delta<=.5,{delta});
   await railClick(s,'Settings'); await s.click('.sidebar-choice[aria-label=Top]');
@@ -1338,14 +1340,21 @@ module.exports.assistantCarry = isolated(async ctx => {
   await mouse(s,'mouseReleased',box.left+150,box.top+200);
   cancelled=await fluidRead(s); fluidCheck(ctx,'lost capture cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
   await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200);
-  await s.send('Emulation.setDeviceMetricsOverride',{width:1300,height:900,deviceScaleFactor:1,mobile:false});
-  await s.waitFor('window.innerWidth===1300',{timeoutMs:ctx.timeoutMs});
+  // The width changes before its resize event runs, and a resize that lands after a later
+  // press cancels that carry. Wait for the event that reports the requested width.
+  const resizeTo=async width=>{
+    await s.eval(`(() => {window.__resizedTo=0; const seen=()=>{if(window.innerWidth!==${width})return; window.__resizedTo=${width}; window.removeEventListener('resize',seen);}; window.addEventListener('resize',seen);})()`);
+    await s.send('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
+    await s.waitFor(`window.__resizedTo===${width}`,{timeoutMs:ctx.timeoutMs});
+  };
+  await resizeTo(1300);
   await mouse(s,'mouseReleased',box.left+150,box.top+200);
   cancelled=await fluidRead(s); fluidCheck(ctx,'resize cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
-  await s.send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+  await resizeTo(1440);
   await s.eval(`(() => {const b=document.querySelector('.rail .brand');b.dispatchEvent(new PointerEvent('pointerdown',{pointerId:7,pointerType:'touch',button:0,bubbles:true,clientX:80,clientY:80}));b.dispatchEvent(new PointerEvent('pointermove',{pointerId:7,pointerType:'touch',bubbles:true,clientX:400,clientY:300}));b.dispatchEvent(new PointerEvent('pointerup',{pointerId:7,pointerType:'touch',bubbles:true,clientX:400,clientY:300}));})()`);
   fluidCheck(ctx,'touch never carries',!(await fluidRead(s)).zone && !(await s.eval("!!document.querySelector('.assistant-carry-tag:not([hidden])')")));
   await railClick(s,'Threads');
+  fluidCheck(ctx,'the list is open before the press',await s.eval("!document.querySelector('.popover').hidden"));
   await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+160,box.top+200);
   fluidCheck(ctx,'starting carry closes the open list',await s.eval("document.querySelector('.popover').hidden"));
   await esc(s); await mouse(s,'mouseReleased',box.left+160,box.top+200);

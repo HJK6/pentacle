@@ -507,6 +507,20 @@ def _deadline_check(deadline: dict[str, Any] | None, clock_start: float, stage: 
     if check["ok"]:
         return None
     return _result(stage, code=2, passed=False, reason="deadline_envelope_exceeded", deadline_check=check)
+def _unit_selection(selection: list[str], unmapped: list[str]) -> tuple[list[str] | None, str | None]:
+    """The unit tests a stack selects, or None with the reason every unit test runs."""
+    unit = [p for p in selection if not p.startswith(("tests/contract/", "tests/smoke/", "tests/soak/"))]
+    # A change to the gate or CI harness can break unit execution itself, so it runs every unit test.
+    # So does a test data file no module names: whichever test reads it is unknown.
+    harness = [p for p in unmapped if p.startswith((".github/workflows/", "scripts/gate_env.py", "scripts/select_tests.py", "scripts/quarantine_list.py"))
+               or p.startswith("services/chat-stream-v2/tests/") and not p.endswith(".py")]
+    if harness:
+        return None, f"harness change {harness[0]}"
+    if not unit:
+        return None, "empty selection"
+    return unit, None
+
+
 def main() -> int:
     global _ACTIVE_MANIFEST_PATH, _ACTIVE_RUN_ID, _TERMINATION_REQUESTED, _TERMINATION_SIGNAL
     clock_start = time.monotonic()
@@ -652,14 +666,9 @@ def main() -> int:
                     selection, unmapped = stack(REPO_ROOT, base)
                     print("[v2-gate] selected:", *selection, sep="\n  ")
                     print("[v2-gate] unmapped:", *unmapped, sep="\n  ")
-                    unit_selection = [p for p in selection if not p.startswith(("tests/contract/", "tests/smoke/", "tests/soak/"))]
-                    # A change to the gate or CI harness can break unit execution itself, so it runs every unit test.
-                    # So does a test data file no module names: whichever test reads it is unknown.
-                    harness = [p for p in unmapped if p.startswith((".github/workflows/", "scripts/gate_env.py", "scripts/select_tests.py", "scripts/quarantine_list.py"))
-                               or p.startswith("services/chat-stream-v2/tests/") and not p.endswith(".py")]
-                    if harness or not unit_selection:
-                        print("[v2-gate] full unit tier:", f"harness change {harness[0]}" if harness else "empty selection")
-                        unit_selection = None
+                    unit_selection, full = _unit_selection(selection, unmapped)
+                    if full:
+                        print("[v2-gate] full unit tier:", full)
                 for index, (tier, limit) in enumerate(limits):
                     if _TERMINATION_REQUESTED:
                         raise KeyboardInterrupt

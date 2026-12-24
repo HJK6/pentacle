@@ -41,6 +41,8 @@ if '--record-override' in sys.argv:
     data['record_before_fact'] = bool(records) and any(pathlib.Path(records).glob('*.json'))
     state.write_text(json.dumps(data))
     fact = data.get('fact', 'ok')
+    if fact == 'starting':
+        fact = 'sink' if sum('--record-override' in call for call in data['orch']) < 3 else 'ok'
     if fact == 'interrupt':
         # Ctrl-C reaches the release script (restart_windows.py's parent) mid-fact.
         import signal
@@ -1318,7 +1320,35 @@ def test_override_fact_failure_exits_7_without_another_restart(rig, tmp_path):
     record = only_record(records)
     assert record["outcome"] == "released" and record["exit_code"] == 7
     assert record["restart_windows"]["override_fact"] == "failed"
-    assert json.loads(state.read_text())["restarts"] == [shas["target"]] and len(fact_calls(state)) == 1
+    assert json.loads(state.read_text())["restarts"] == [shas["target"]] and len(fact_calls(state)) == 12
+
+
+def test_override_fact_waits_for_the_alert_store_of_a_starting_daemon(rig, tmp_path):
+    env, rt, state, shas, records = override_rig(rig, tmp_path, fact="starting")
+    result = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    assert result.returncode == 0 and "asking again" in result.stdout + result.stderr, result
+    record = only_record(records)
+    assert record["exit_code"] == 0 and record["restart_windows"]["override_fact"] == "recorded"
+    assert json.loads(state.read_text())["restarts"] == [shas["target"]] and len(fact_calls(state)) == 3
+
+
+def test_interrupt_while_waiting_for_the_alert_store_still_finishes_the_record(rig, tmp_path):
+    env, rt, state, shas, records = override_rig(rig, tmp_path, fact="starting")
+    executable(Path(env["PATH"].split(os.pathsep)[0]) / "sleep", """
+import os, signal, subprocess, sys
+if sys.argv[1:] == ["5"]:
+    script = subprocess.check_output(["/bin/ps", "-o", "ppid=", "-p", str(os.getppid())]).strip()
+    os.kill(int(script), signal.SIGINT)
+""")
+    result = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    assert only_record(records)["restart_windows"]["override_fact"] == "recorded"
+
+
+def test_override_fact_the_daemon_does_not_know_is_asked_once(rig, tmp_path):
+    env, rt, state, shas, records = override_rig(rig, tmp_path, fact="unsupported")
+    assert invoke(env, shas["target"], "--override-windows", "urgent fix").returncode == 7
+    assert len(fact_calls(state)) == 1
 
 
 def test_override_record_failure_exits_7_and_still_sends_the_fact(rig, tmp_path):
@@ -1412,6 +1442,30 @@ def test_old_cli_without_restart_windows_is_unsupported_not_unreadable(rig, tmp_
     assert result.returncode == 0 and "RELEASED" in result.stdout, result
     assert "restart windows unsupported" in result.stdout and "predates restart-windows" in result.stderr
     assert only_record(records)["restart_windows"]["outcome"] == "unsupported"
+
+
+SINK_NOT_READY = json.dumps({"type": "restart.override_fact.error", "error_code": "restart_override_sink_unavailable"})
+
+
+@pytest.mark.parametrize("code,reply,calls", [
+    (1, SINK_NOT_READY, 2),  # each answer takes 25 s: the minute ends the asking, not a count
+    (75, '{"error_code": "busy"}', 1),
+    (1, '{"error_code": "other", "error": "restart_override_sink_unavailable"}', 1),
+    (1, "restart_override_sink_unavailable", 1),
+    (1, "", 1),
+])
+def test_override_fact_asks_again_only_for_the_alert_store_and_within_a_minute(monkeypatch, code, reply, calls):
+    from deploy import restart_windows
+    now, asked = [0.0], []
+
+    def slow(args, timeout):
+        asked.append((int(args[args.index("--timeout") + 1]), timeout))
+        now[0] += min(25, timeout)
+        return subprocess.CompletedProcess(args, code, reply, "")
+    monkeypatch.setattr(restart_windows, "run_cli", slow)
+    monkeypatch.setattr(restart_windows.subprocess, "run", lambda *a, **k: now.__setitem__(0, now[0] + 5))
+    assert restart_windows.fact("a" * 40, "2026-12-13T05:00:00Z", "why", clock=lambda: now[0]) == code
+    assert len(asked) == calls and asked[0] == (30, 60) and now[0] <= 60
 
 
 def test_default_cli_is_the_tooling_checkouts_own(monkeypatch):

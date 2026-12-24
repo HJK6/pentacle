@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +20,10 @@ from store import (
 
 PREVIOUS = "a" * 40
 TARGET = "b" * 40
+
+
+async def _all_ready(store, participants, *args, **kwargs):
+    return {row["host"]: {"ready": True, "required": True} for row in participants}
 
 
 def test_stage_records_previous_before_target_and_reads_back() -> None:
@@ -304,3 +311,159 @@ def test_online_required_satellite_with_recovery_gaps_refuses_before_stage(tmp_p
         with pytest.raises(ValueError, match='workstation reports recovery gaps'):
             await event_push_pin._run(db, stage=TARGET, rollback=False, gate_evidence=tmp_path / 'gate.json')
     asyncio.run(run())
+
+
+def _repeat_pin(tmp_path, monkeypatch, rows, *, restarts=()):
+    """Stage TARGET while it is already pinned; only `restarts` hosts boot again."""
+    monkeypatch.setattr(event_push_pin, 'SATELLITE_HOSTS', tuple(rows))
+    monkeypatch.setattr(event_push_pin, 'OPTIONAL_SATELLITE_HOSTS', tuple(h for h in rows if h == 'optional'))
+    monkeypatch.setattr(event_push_pin, '_load_gate_evidence', lambda path, sha: {'sha': sha})
+    monkeypatch.setattr(event_push_pin, 'SATELLITE_READBACK_DEADLINE_SECONDS', 0.01)
+    canaried = []
+    def smoke(command, **kwargs):
+        canaried.append(command[3])
+        return subprocess.CompletedProcess(command, 0, json.dumps({
+            'ok': True, 'status': 'PASS', 'failures': [], 'untested': []}), '')
+    monkeypatch.setattr(event_push_pin.subprocess, 'run', smoke)
+    follow(monkeypatch, Store, restarts)
+
+    async def run():
+        db = str(tmp_path / 'sessions.db')
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, TARGET)
+            for host, row in rows.items():
+                await store.put(f'event_push.runtime.{host}', json.dumps(row))
+        finally:
+            store.stop()
+        return await event_push_pin._run(db, stage=TARGET, rollback=False, gate_evidence=tmp_path / 'gate.json')
+
+    return asyncio.run(run()), canaried
+
+
+def test_repeating_a_pin_a_required_peer_already_runs_demands_no_restart(tmp_path, monkeypatch):
+    result, canaried = _repeat_pin(tmp_path, monkeypatch, {'workstation': runtime(TARGET)})
+    assert result['status'] == 'PASS' and result['pending'] == []
+    assert canaried == ['workstation']
+
+
+def test_repeating_a_pin_an_optional_peer_already_runs_demands_no_restart(tmp_path, monkeypatch):
+    on_target = {**runtime(TARGET), 'target_sha': TARGET, 'observation_generation': 'fixture'}
+    result, _ = _repeat_pin(tmp_path, monkeypatch, {'workstation': prior_runtime(TARGET), 'optional': on_target},
+                            restarts=('workstation',))
+    assert result['reasons'] == {'optional': 'delivered'} and result['status'] == 'PASS'
+
+
+def test_repeating_a_pin_still_requires_a_useful_event(tmp_path, monkeypatch):
+    with pytest.raises(RuntimeError, match='activation deadline'):
+        _repeat_pin(tmp_path, monkeypatch, {'workstation': {**runtime(TARGET), 'useful_events': 0}})
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_pin_waits_for_a_database_the_new_daemon_still_holds(tmp_path, monkeypatch, capsys, rollback):
+    """The opening is repeated until the lock is free; then the pin moves once."""
+    db = str(tmp_path / "sessions.db")
+    monkeypatch.setattr(event_push_pin, "SATELLITE_HOSTS", () if rollback else ("workstation",))
+    monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda path, sha: {"sha": sha})
+    monkeypatch.setattr(event_push_pin, "_observe", _all_ready)
+    monkeypatch.setattr(event_push_pin.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="{}", stderr="", returncode=0))
+    monkeypatch.setattr(event_push_pin, "_smoke_quota_note", lambda smoke: [])
+
+    async def seed():
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            await store.put(EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY, "" if rollback else "c" * 40)
+            await store.put("event_push.runtime.workstation", json.dumps(prior_runtime(PREVIOUS)))
+        finally:
+            store.stop()
+    asyncio.run(seed())
+
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **{"timeout": 0.05, **k}))
+    holder = connect(db, isolation_level=None, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    waits = []
+
+    async def released(_seconds):
+        waits.append(await asyncio.to_thread(lambda: holder.in_transaction))
+        if len(waits) == 2:
+            holder.execute("COMMIT")
+    monkeypatch.setattr(event_push_pin.asyncio, "sleep", released)
+    try:
+        result = asyncio.run(event_push_pin._run(
+            db, stage=None if rollback else TARGET, rollback=rollback, gate_evidence=tmp_path / "gate.json"))
+    finally:
+        holder.close()
+    assert waits == [True, True] and capsys.readouterr().err.count("store busy") == 2
+    if rollback:
+        assert result == {"action": "rollback", "target_sha": None, "readback": ""}
+    else:
+        assert (result["status"], result["readback"], result["previous"]) == ("PASS", TARGET, PREVIOUS)
+
+
+def test_pin_gives_up_on_a_database_that_stays_locked_and_changes_nothing(tmp_path, monkeypatch):
+    db = str(tmp_path / "sessions.db")
+    monkeypatch.setattr(event_push_pin, "SATELLITE_HOSTS", ("workstation",))
+    monkeypatch.setattr(event_push_pin, "STORE_BUSY_DEADLINE_SECONDS", 0)
+    store = Store(db)
+    store.start()
+    store.stop()
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **{"timeout": 0.05, **k}))
+    holder = connect(db, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            asyncio.run(event_push_pin._run(db, stage=TARGET, rollback=False, gate_evidence=tmp_path / "gate.json"))
+    finally:
+        holder.close()
+    assert connect(db).execute("SELECT count(*) FROM kv WHERE k GLOB 'event_push.target_sha*'").fetchone() == (0,)
+
+
+def test_only_a_busy_database_is_opened_again():
+    starts = []
+
+    def broken():
+        starts.append(1)
+        raise sqlite3.OperationalError("no such table: kv")
+
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        asyncio.run(event_push_pin._open(SimpleNamespace(start=broken)))
+    assert starts == [1]
+
+
+def test_peers_are_checked_after_the_wait(tmp_path, monkeypatch):
+    """A peer that reports gaps while the database is busy keeps the pin where it is."""
+    db = str(tmp_path / "sessions.db")
+    monkeypatch.setattr(event_push_pin, "SATELLITE_HOSTS", ("workstation",))
+    monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda path, sha: {"sha": sha})
+    start, starts = Store.start, []
+
+    def busy_once(store, *args):
+        starts.append(1)
+        if len(starts) == 1:
+            raise TimeoutError("store worker still initializing after 10s")
+        start(store, *args)
+
+    async def seed(gaps):
+        store = Store(db)
+        start(store)
+        try:
+            await store.put("event_push.runtime.workstation",
+                            json.dumps({**prior_runtime(PREVIOUS), "recovery_gaps": gaps}))
+            return await store.get(EVENT_PUSH_TARGET_SHA_KEY)
+        finally:
+            store.stop()
+    asyncio.run(seed([]))
+    monkeypatch.setattr(Store, "start", busy_once)
+
+    async def gapped(_seconds):
+        await seed(["gap"])
+    monkeypatch.setattr(event_push_pin.asyncio, "sleep", gapped)
+    with pytest.raises(ValueError, match="recovery gaps"):
+        asyncio.run(event_push_pin._run(db, stage=TARGET, rollback=False, gate_evidence=tmp_path / "gate.json"))
+    monkeypatch.undo()
+    assert asyncio.run(seed([])) is None and len(starts) == 2

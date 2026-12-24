@@ -44,10 +44,30 @@ For agent-assisted setup, give your coding agent [AGENT_SETUP.md](AGENT_SETUP.md
 It holds the full setup checklist. Keep your provider account ready; sign-in
 and device approvals may need you.
 
-For a fresh single-machine install, run the following commands from the repository root.
+For a fresh single-machine install, clone the repository, select the latest
+stable release and run the remaining commands from the repository root.
 
 **Prerequisites.** Use macOS or Linux, Git, Node.js 22.12+, Python 3.11+, tmux, and at
 least one signed-in agent CLI (`claude` or `codex`). On Windows, run the commands inside WSL, including the Node host. For a Windows-native host attaching to WSL, see [terminal transport](docs/desktop_config.md#connection-and-terminal-transport).
+
+**Get the latest stable release.** Clone the repository:
+
+```sh
+git clone https://github.com/HJK6/pentacle.git
+cd pentacle
+```
+
+Then check out the latest stable commit named in the release list on `main`.
+If no stable release is published yet, the command says so, changes nothing and
+exits non-zero; staying on `main` means running a development build. `bin/pentacle
+version` shows which one you have.
+
+```sh
+remote="${PENTACLE_RELEASE_REMOTE:-https://github.com/HJK6/pentacle.git}"
+git fetch "$remote" main &&
+stable=$(git show FETCH_HEAD:releases/manifest.json | python3 -c 'import json,sys; r=json.load(sys.stdin)["releases"]; print(r[-1]["commit"] if r else "")') &&
+if [ -n "$stable" ]; then git checkout --detach "$stable"; else echo "No stable Pentacle release is published yet; nothing was changed. Staying on main means a development build." >&2; false; fi
+```
 
 **1. Install dependencies and copy the example configuration.**
 
@@ -102,7 +122,7 @@ security boundary. For a phone, install
 [Pentacle Mobile](https://github.com/HJK6/pentacle-mobile) against the same
 daemon.
 
-With the virtual environment active, run `bin/pentacle doctor` for read-only checks. The optional `bin/pentacle doctor --live` creates and closes a short provider conversation. Use
+With the virtual environment active, run `bin/pentacle doctor` for read-only checks. A web host with sign-in on hides its health, so doctor warns that the web build is unverified. The optional `bin/pentacle doctor --live` creates and closes a short provider conversation. Use
 `bin/pentacle version` for identities and [UPGRADE.md](UPGRADE.md) for upgrades.
 The optional [daemon unit guide](services/chat-stream-v2/deploy/daemon/README.md)
 uses `--state-dir`, unlike this quick start's `--db` path. Keep an existing

@@ -367,7 +367,7 @@ def test_point_read_failure_uses_legacy_result_or_error(monkeypatch, failure):
     asyncio.run(run())
 
 
-def test_uncertain_dispatch_keeps_earlier_legacy_error():
+def test_a_malformed_route_is_skipped_and_the_other_row_is_still_no_proof():
     async def run():
         store = Store(); store.start()
         try:
@@ -377,8 +377,8 @@ def test_uncertain_dispatch_keeps_earlier_legacy_error():
                 event(conn, 'earlier', wire)
                 selected = event(conn, 'selected', 'not the proof wire')
                 payload = delivery(conn, 'proof', wire, proof_event_id=selected)
-                # The legacy dispatch probe considers the earlier matching
-                # wire before its post-filter rejects the non-anchor ID.
+                # The dispatch probe considers the earlier matching wire before its
+                # post-filter rejects the non-anchor ID. A route that is no JSON has no say.
                 route(conn, 'malformed-route', None, raw='{')
                 conn.commit()
                 table = tell_proof.ProjectionDeliveries()
@@ -387,8 +387,7 @@ def test_uncertain_dispatch_keeps_earlier_legacy_error():
                     table.reuse.enable_exact_anchors()
                 conn.execute('SAVEPOINT fixture_read')
                 try:
-                    with pytest.raises(sqlite3.OperationalError, match='malformed JSON'):
-                        tell_proof.retained_proof(conn, payload, deliveries=table)
+                    assert tell_proof.retained_proof(conn, payload, deliveries=table) is None
                 finally:
                     conn.execute('RELEASE fixture_read')
             await store.submit(prove)

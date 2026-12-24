@@ -15,7 +15,7 @@ const NOW = Date.parse('2026-12-15T06:00:00Z');
 const GID = Object.fromEntries([['a', 'a'], ['b', 'b'], ['c', 'c'], ['d', 'd'], ['e', 'e'], ['f', 'f'], ['m', '1']].map(([name, hex]) => [name, `g_${hex.repeat(24)}`]));
 const quiet = { subscribe: () => () => {}, getRead: () => ({ status: 'idle', reply: null }) };
 
-function rig({ inventory = normalizeWorkLanesInventory(frame), reads = quiet, width, frames = false, questions } = {}) {
+function rig({ inventory = normalizeWorkLanesInventory(frame), reads = quiet, width, frames = false, questions, updates } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>');
   const doc = dom.window.document, root = doc.getElementById('root');
   globalThis.window = dom.window;
@@ -27,7 +27,7 @@ function rig({ inventory = normalizeWorkLanesInventory(frame), reads = quiet, wi
     Object.defineProperty(dom.window, 'performance', { value: { now: () => clock } });
   }
   const navigations = [];
-  const control = mountLanesCard(root, { getState: () => ({ inventory }), reads, questions, now: () => NOW, navigation: { onNavigate: route => navigations.push(route) } });
+  const control = mountLanesCard(root, { getState: () => ({ inventory }), reads, questions, updates, now: () => NOW, navigation: { onNavigate: route => navigations.push(route) } });
   const advance = ms => { clock += ms; const run = queue.splice(0); for (const fn of run) fn(clock); };
   return { dom, doc, root, control, navigations, advance, pending: () => queue.length };
 }
@@ -35,48 +35,60 @@ const byId = (root, id) => root.querySelector(`[data-testid="${id}"]`);
 const texts = (root, selector) => [...root.querySelectorAll(selector)].map(node => node.textContent);
 const done = (...rigs) => { for (const item of rigs) { item.control.destroy(); item.dom.window.close(); } };
 
-test('root: the line of counts, the map, then sections of lane cards; a project heads its lanes in stored order in the section of its busiest lane', () => {
+const feedOn = { getFeed: () => ({ read: async () => ({ type: 'work_lanes.updates.ok', rows: [], next: null, new_total: 0, head: 0 }), mark: async () => ({ type: 'work_lanes.updates.seen.ok', mark: 1 }) }), subscribe: () => () => {} };
+
+test('root: the head counts as the phone does, then the map, then Working now and In progress; a project heads its lanes in stored order in the section of its busiest lane', () => {
   const { root, control, dom } = rig();
   const home = byId(root, 'next-lanes-home');
-  assert.equal(byId(root, 'next-lanes-counts').textContent, '1 working · 2 in progress · 3 quiet');
+  assert.equal(byId(root, 'next-lanes-counts').textContent, '1 working · 2 in progress · 1 needs you · 3 quiet');
   assert.equal(root.querySelector('header').nextElementSibling.contains(home), true);
   assert.ok(home.firstElementChild.matches('[data-testid="next-lanes-map"]'), 'the map comes first');
-  const sections = [...home.querySelectorAll(':scope > section')].map(section => section.dataset.testid.replace('next-lanes-section-', ''));
-  assert.deepEqual(sections, expected.sections.map(section => section.cls));
-  const working = byId(root, 'next-lanes-section-working');
+  const sections = [...home.querySelectorAll(':scope > section')].map(section => section.dataset.testid.replace('next-lanes-group-', ''));
+  assert.deepEqual(sections, ['working', 'moving'], 'only the busy classes are sections; quiet lanes fold');
+  assert.deepEqual(texts(root, '.next-lanes-home-section > .next-lanes-label'), ['Working now · 1', 'In progress · 2']);
+  assert.ok(byId(root, 'next-lanes-section-working-now').classList.contains('t-green'), 'Working now is green');
+  const working = byId(root, 'next-lanes-group-working');
   const group = working.querySelector('[data-testid="next-lanes-project-p1"]');
   assert.ok(group, 'the project is in the section of its busiest lane');
   assert.deepEqual([...group.querySelectorAll('[data-testid^="next-lanes-card-"]')].map(card => card.dataset.laneId), ['wl-seat', 'wl-idle'], 'stored order');
-  assert.equal(group.querySelector('.next-lanes-phead .next-lanes-row-title').textContent, 'Project One');
-  assert.equal(byId(root, 'next-lanes-section-idle').querySelector('[data-testid="next-lanes-card-wl-idle"]'), null, 'the project\'s quiet lane stays with its project');
+  assert.equal(group.querySelector('.next-lanes-ptitle').textContent, 'Project One');
+  assert.ok(byId(root, 'next-lanes-project-line-p1'), 'one line joins the project\'s lanes');
+  assert.equal(byId(root, 'next-lanes-fold-quiet-rows'), null);
+  assert.equal(byId(root, 'next-lanes-fold-row-wl-idle'), null, 'the project\'s quiet lane stays with its project');
   dom.window.close(); control.destroy();
 });
 
-test('root: the line of counts equals readableHomeCounts over the lanes\' classes', () => {
+test('root: the head counts leave out a zero in progress and zero needs you, and always say working and quiet', () => {
   const inventory = normalizeWorkLanesInventory(frame);
   const counts = readableHomeCounts(laneInputs(inventory.lanes, {}).map(input => input.cls));
-  const model = buildLanesViewModel({ inventory, now: NOW });
-  assert.deepEqual(model.counts, counts);
-  assert.equal(model.countsLine, `${counts.working} working · ${counts.moving} in progress · ${counts.quiet} quiet`);
-  assert.deepEqual(model.counts, expected.counts);
+  assert.deepEqual(counts, expected.counts);
+  assert.equal(buildLanesViewModel({ inventory, now: NOW }).countsLine, `${counts.working} working · ${counts.moving} in progress · 1 needs you · ${counts.quiet} quiet`);
+  const calm = normalizeWorkLanesInventory({ ...frame, lanes: frame.lanes.filter(lane => lane.lane_id === 'wl-parked' || lane.lane_id === 'wl-paused') });
+  assert.equal(buildLanesViewModel({ inventory: calm, now: NOW }).countsLine, '0 working · 1 quiet');
 });
 
-test('root: with no projects there is no project group and every unparked lane has a card', () => {
+test('root: with no projects there is no project group, every busy lane has a card and quiet and parked lanes are fold rows', () => {
   const plain = normalizeWorkLanesInventory({ ...frame, projects: [], lanes: frame.lanes.map(lane => ({ ...lane, project_id: null })) });
   const item = rig({ inventory: plain });
   assert.equal(item.root.querySelectorAll('[data-testid^="next-lanes-project-"]').length, 0);
   const cards = [...item.root.querySelectorAll('[data-testid^="next-lanes-card-"]')].map(card => card.dataset.laneId).sort();
-  assert.deepEqual(cards, plain.lanes.filter(lane => !lane.parked).map(lane => lane.lane_id).sort());
-  assert.equal(item.root.querySelectorAll('.next-lanes-parked-list').length, 0);
-  assert.match(item.root.querySelector('.next-lanes-parked-toggle').textContent, /Parked · 1/);
+  assert.deepEqual(cards, ['wl-noroad', 'wl-question', 'wl-seat']);
+  assert.deepEqual(texts(item.root, '.next-lanes-fold .next-lanes-fold-text'), ['Quiet lanes', 'Parked lanes']);
+  assert.deepEqual(texts(item.root, '.next-lanes-fold .next-lanes-fold-count'), ['3', '1']);
+  byId(item.root, 'next-lanes-fold-quiet').click();
+  assert.deepEqual([...item.root.querySelectorAll('[data-testid="next-lanes-fold-quiet-rows"] .next-lanes-fold-row')].map(row => row.dataset.laneId).sort(), ['wl-badroad', 'wl-idle', 'wl-paused']);
   done(item);
 });
 
-test('root: a section\'s count is its number of entries, so a project counts once', () => {
-  const { root, control, dom } = rig();
-  assert.equal(root.querySelector('[data-testid="next-lanes-section-working"] .next-lanes-section-count').textContent, '1');
-  assert.equal(root.querySelectorAll('[data-testid="next-lanes-section-working"] [data-testid^="next-lanes-card-"]').length, 2);
-  dom.window.close(); control.destroy();
+test('root: an empty connected inventory says No open lanes; a stale work index shows its banner', () => {
+  const empty = rig({ inventory: normalizeWorkLanesInventory({ type: 'work_lanes.inventory', lanes: [], counts: { open: 0 } }) });
+  assert.equal(byId(empty.root, 'next-lanes-empty').textContent, 'No open lanes');
+  assert.equal(byId(empty.root, 'next-lanes-index-banner'), null);
+  done(empty);
+  const stale = rig({ inventory: normalizeWorkLanesInventory({ ...frame, work_index: { available: false, root_configured: true, snapshot_at: '2026-12-15T05:00:00Z' } }) });
+  assert.equal(byId(stale.root, 'next-lanes-index-banner').textContent, 'DATA AS OF 2026-12-15T05:00:00Z');
+  assert.equal(byId(stale.root, 'next-lanes-empty'), null);
+  done(stale);
 });
 
 test('root: a lane card inside a project whose class differs from the project\'s writes its class word before its age', () => {
@@ -90,7 +102,7 @@ test('root: a lane card inside a project whose class differs from the project\'s
 
 test('root: sections follow readableLaneSections: newest activity first, needs you on top, a project at its most recently active lane', () => {
   const { root, control, dom } = rig();
-  assert.deepEqual(texts(root, '[data-testid="next-lanes-section-moving"] .next-lanes-card .next-lanes-row-title'), ['Needs you', 'No road']);
+  assert.deepEqual(texts(root, '[data-testid="next-lanes-group-moving"] .next-lanes-card .next-lanes-row-title'), ['Needs you', 'No road']);
   assert.deepEqual(expected.sections.find(section => section.cls === 'moving').ids, ['wl-question', 'wl-noroad']);
   dom.window.close(); control.destroy();
 });
@@ -104,9 +116,8 @@ test('root: a live update while the root is shown does not move a card that stay
   const listeners = new Set();
   const reads = { subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); }, getRead: () => ({ status: 'idle', reply: null }) };
   const control = mountLanesCard(root, { getState: () => ({ inventory }), reads, now: () => NOW });
-  const order = () => texts(root, '[data-testid="next-lanes-section-moving"] .next-lanes-card .next-lanes-row-title');
+  const order = () => texts(root, '[data-testid="next-lanes-group-moving"] .next-lanes-card .next-lanes-row-title');
   assert.deepEqual(order(), ['Needs you', 'No road']);
-  // No road becomes the newest, but the question lane still sits above it for needs you; make the other move instead.
   const newer = normalizeWorkLanesInventory({ ...frame, lanes: frame.lanes.map(lane => lane.lane_id === 'wl-noroad' ? { ...lane, progress_at: '2026-12-15T05:59:00Z' } : lane.lane_id === 'wl-question' ? { ...lane, questions: undefined, progress_at: '2026-12-15T05:10:00Z' } : lane) });
   inventory = newer;
   for (const listener of listeners) listener();
@@ -117,53 +128,85 @@ test('root: a live update while the root is shown does not move a card that stay
   control.destroy(); dom.window.close();
 });
 
-test('lane card: pips equal readableDots and goal lines equal readableCardGoals; a goal line ends in done over total', () => {
-  const inventory = normalizeWorkLanesInventory(frame);
-  const { root, control, dom } = rig({ inventory });
-  for (const input of laneInputs(inventory.lanes, {})) {
-    const id = input.source.lane_id;
-    const dots = readableDots(input.lane);
-    const row = byId(root, `next-lanes-dots-${id}`);
-    assert.deepEqual(row ? [...row.querySelectorAll('.next-lanes-pip')].map(pip => pip.dataset.kind) : [], dots.dots.map(dot => dot === 'next' ? 'next' : dot), id);
-    const lines = readableCardGoals(input.lane).map(stop => `${stop.goal.title}|${stop.goal.done}/${stop.goal.total}`);
-    const drawn = [...root.querySelectorAll(`[data-testid^="next-lanes-goal-line-${id}-"]`)].map(line => `${line.querySelector('.gl').textContent}|${line.querySelector('.gm').textContent.replace('blocked · ', '')}`);
-    if (!input.source.goals_total || input.source.goal_road == null) continue;
-    assert.deepEqual(drawn, lines, id);
-  }
-  dom.window.close(); control.destroy();
+test('lane card: the badge arc is the lane\'s goals done, the line is the newest update or the lifecycle word, and the meter says goals done and hours left', () => {
+  const lanes = [
+    { lane_id: 'wl-meter', title: 'Meter lane', state: 'active', progress_at: '2026-12-15T05:57:00Z', goal_road: 'dwmbq', goals_total: 5, goal_classes: 'dwmbq-', goal_counts: [2, 1, 1, 1],
+      goals: [
+        { goal_id: GID.a, title: 'Shipped', rank: 1, pos: 0, state: 'done', done: 2, total: 2 },
+        { goal_id: GID.b, title: 'Keep work owned', rank: 2, pos: 1, state: 'in_progress', done: 1, total: 4, moving: 0, blocked: 0, working: true, left_h: 6.2, eta_at: '2026-12-15T20:00:00Z' },
+        { goal_id: GID.c, title: 'Separate waiting', rank: 3, pos: 2, state: 'in_progress', done: 0, total: 3, moving: 1, blocked: 0, working: false, left_h: null },
+        { goal_id: GID.d, title: 'Stuck', rank: 4, pos: 3, state: 'in_progress', done: 0, total: 2, moving: 0, blocked: 1, working: false },
+        { goal_id: GID.e, title: 'Later', rank: 5, pos: 4, state: 'not_started', done: 0, total: 0 }],
+      latest_update: { seq: 7, update_id: 'u-7', lane_id: 'wl-meter', lane_title: 'Meter lane', goal_id: GID.b, goal_title: 'Keep work owned', spec_id: null, until: null, kind: 'item_done', text: 'Release items keep an owner', ts: '2026-12-15T05:50:00Z', seen_mark: null },
+      members: [], members_total: 0, open_estimate_h: { p25: 40, median: 51.2, p75: 70 }, estimate_complete: false },
+    { lane_id: 'wl-plain', title: 'Plain lane', state: 'paused', progress_at: '2026-12-14T05:00:00Z', goals: [], goals_total: 0, goal_road: '', goal_classes: '-', goal_counts: [0, 0, 0, 0] },
+  ];
+  const inventory = normalizeWorkLanesInventory({ type: 'work_lanes.inventory', counts: { open: 2 }, lanes });
+  const item = rig({ inventory });
+  const card = byId(item.root, 'next-lanes-card-wl-meter');
+  assert.equal(byId(item.root, 'next-lanes-line-wl-meter').textContent, 'Release items keep an owner');
+  assert.equal(byId(item.root, 'next-lanes-meter-wl-meter-label').textContent, '1/5 goals · ~51h+ left');
+  assert.ok(byId(item.root, 'next-lanes-meter-wl-meter-bar-done'));
+  assert.ok(byId(item.root, 'next-lanes-meter-wl-meter-bar-moving'));
+  assert.ok(byId(item.root, 'next-lanes-meter-wl-meter-bar-blocked'), 'a blocked goal is a hatched stretch');
+  assert.equal(byId(item.root, 'next-lanes-meter-wl-meter-bar-moving').style.width, '40%');
+  const arc = byId(item.root, 'next-lanes-badge-wl-meter-arc');
+  assert.equal(arc.getAttribute('stroke-dasharray').split(' ')[0], String(0.2 * 2 * Math.PI * 46));
+  assert.equal(card.querySelectorAll('[data-testid^="next-lanes-goal-line-"]').length, 0, 'no lead goals without the updates feed');
+  assert.equal(card.querySelector('.next-lanes-qm'), null);
+  done(item);
+  const fed = (() => {
+    const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>');
+    globalThis.window = dom.window;
+    const root = dom.window.document.getElementById('root');
+    const control = mountLanesCard(root, { getState: () => ({ inventory }), reads: quiet, now: () => Date.parse('2026-12-15T12:00:00Z'), updates: feedOn });
+    return { dom, root, control };
+  })();
+  const line = id => byId(fed.root, `next-lanes-goal-line-wl-meter-${id}`);
+  assert.deepEqual([line(GID.b).querySelector('.gl').textContent, line(GID.b).querySelector('.gm').textContent], ['Keep work owned', '~6h · Today']);
+  assert.deepEqual([line(GID.c).querySelector('.gl').textContent, line(GID.c).querySelector('.gm').textContent], ['Separate waiting', 'no estimate']);
+  assert.equal(line(GID.d), null, 'two lead goals at most');
+  assert.ok(line(GID.b).querySelector('.next-lanes-im.k-working.halo'), 'a working goal\'s mark has a halo');
+  assert.equal(buildLanesViewModel({ inventory, now: NOW }).cards.get('wl-plain').line, 'Paused', 'without an update the line is the lifecycle word');
+  assert.equal(byId(fed.root, 'next-lanes-card-wl-plain'), null, 'a paused lane is a fold row');
+  done(fed);
 });
 
-test('lane card: blocked comes before done over total only for a blocked goal, and a lane that needs you shows the mark and Waiting on you by its name', () => {
+test('lane card: a blocked lead goal says blocked, and a lane that needs you shows only the question mark by its name', () => {
   const blocked = normalizeWorkLanesInventory({ type: 'work_lanes.inventory', counts: { open: 1 }, lanes: [{ lane_id: 'wl-b', title: 'Blocked lane', state: 'active', goal_road: 'bm', goal_classes: 'bm-', goal_counts: [1, 1, 0, 0], goals: [
-    { goal_id: GID.b, title: 'Stuck', rank: 1, state: 'in_progress', done: 1, total: 4, moving: 0, blocked: 2, working: false, pos: 0 },
+    { goal_id: GID.b, title: 'Stuck', rank: 1, state: 'in_progress', done: 1, total: 4, moving: 0, blocked: 2, working: false, pos: 0, left_h: 3 },
     { goal_id: GID.m, title: 'Going', rank: 2, state: 'in_progress', done: 0, total: 2, moving: 1, blocked: 0, working: false, pos: 1 }], goals_total: 2 }] });
-  const item = rig({ inventory: blocked });
-  assert.equal(byId(item.root, 'next-lanes-goal-line-wl-b-' + GID.b).querySelector('.gm').textContent, 'blocked · 1/4');
-  assert.equal(byId(item.root, 'next-lanes-goal-line-wl-b-' + GID.m).querySelector('.gm').textContent, '0/2');
-  done(item);
+  const model = buildLanesViewModel({ inventory: blocked, now: NOW, feed: true });
+  assert.deepEqual(model.cards.get('wl-b').lead.map(line => [line.title, line.blocked, line.mark]), [['Stuck', true, 'blocked'], ['Going', false, 'in_progress']]);
   const asking = rig();
   const card = byId(asking.root, 'next-lanes-card-wl-question');
-  assert.equal(card.querySelector('.next-lanes-question-mark').textContent, '?');
-  assert.equal(card.querySelector('.next-lanes-waiting').textContent, 'Waiting on you');
-  assert.ok(card.querySelector('.next-lanes-row-title').compareDocumentPosition(card.querySelector('.next-lanes-waiting')) & 4, 'the words follow the name');
-  assert.equal(byId(asking.root, 'next-lanes-card-wl-badroad').querySelector('.next-lanes-waiting'), null, 'a quiet card shows none');
-  assert.equal(byId(asking.root, 'next-lanes-card-wl-idle').querySelector('.next-lanes-gmore'), null, 'a quiet card shows no more-in-progress line');
+  assert.ok(card.querySelector('.next-lanes-qm'), 'a question mark');
+  assert.equal(card.querySelector('.next-lanes-waiting'), null, 'no words beside it');
+  assert.ok(card.querySelector('.next-lanes-row-title').compareDocumentPosition(card.querySelector('.next-lanes-qm')) & 4, 'the mark follows the name');
   done(asking);
 });
 
-test('lane card: goals not loaded show Loading goals, Goals unavailable with Open lane to retry, or Waiting for connection', () => {
-  const states = status => rig({ reads: { subscribe: () => () => {}, getRead: () => ({ status, reply: null }) } });
-  const loading = states('idle');
-  assert.equal(byId(loading.root, 'next-lanes-goals-state-wl-noroad').textContent, 'Loading goals…');
-  done(loading);
-  const failed = states('failed');
-  assert.equal(byId(failed.root, 'next-lanes-goals-state-wl-noroad').textContent, 'Goals unavailable · Open lane to retry');
-  assert.ok(failed.root.querySelector('[data-testid="next-lanes-card-wl-noroad"] [data-lanes-action="retry"], [data-testid="next-lanes-card-wl-noroad"] .next-lanes-retry'), 'a retry control');
-  done(failed);
-  const offline = rig({ inventory: Object.assign(normalizeWorkLanesInventory(frame), {}), reads: quiet });
-  const model = buildLanesViewModel({ inventory: normalizeWorkLanesInventory(frame), reads: quiet, now: NOW, current: false });
-  assert.equal(model.cards.get('wl-noroad').goalsState, 'Waiting for connection');
-  done(offline);
+test('home makes no detail request: lane cards read the inventory alone', () => {
+  const requests = [];
+  const reads = { subscribe: () => () => {}, getRead: () => ({ status: 'idle', reply: null }),
+    requestGoals: id => requests.push(['goals', id]), requestMembers: id => requests.push(['members', id]), requestGoal: id => requests.push(['goal', id]) };
+  const item = rig({ reads });
+  item.control.render();
+  assert.deepEqual(requests, []);
+  assert.equal(item.root.querySelector('[data-goals-read-needed]'), null);
+  done(item);
+});
+
+test('+N: a quiet lane it counts opens Quiet lanes, and the list scrolls to the top-most of the fold and the counted cards', () => {
+  const item = rig();
+  const scrolls = [];
+  item.dom.window.HTMLElement.prototype.scrollTo = function (options) { scrolls.push({ ...options, testid: this.className }); };
+  item.control.showLanes(['wl-paused', 'wl-noroad']);
+  assert.equal(byId(item.root, 'next-lanes-fold-quiet').getAttribute('aria-expanded'), 'true');
+  assert.ok(byId(item.root, 'next-lanes-fold-row-wl-paused'));
+  assert.equal(scrolls.length, 1);
+  assert.equal(scrolls[0].behavior, 'auto', 'no animation frames here, so motion is reduced');
+  done(item);
 });
 
 const roadLane = (extra = {}) => ({ lane_id: 'wl-road', title: 'Road lane', state: 'active', activity: 'working', progress_at: '2026-12-15T05:50:00Z', project_id: 'p9',
@@ -176,96 +219,93 @@ const roadLane = (extra = {}) => ({ lane_id: 'wl-road', title: 'Road lane', stat
     { goal_id: GID.f, title: 'Done goal', rank: 6, pos: 5, state: 'done', done: 2, total: 2, moving: 0, blocked: 0, working: false }], goals_total: 6, ...extra });
 const roadInventory = extra => normalizeWorkLanesInventory({ type: 'work_lanes.inventory', counts: { open: 1 }, projects: [{ project_id: 'p9', title: 'Nine', icon: 'pentacle', version: 1, lanes: ['wl-road'] }], lanes: [roadLane(extra)] });
 
-test('lane page: lead goals come from readableLeadGoals with a ring at 36, a bar and items in hand; other goals are one line with a ring at 26; the head\'s mark is 34', () => {
-  const inventory = roadInventory();
-  const input = laneInputs(inventory.lanes, {})[0];
-  const lead = new Set(readableLeadGoals(input.lane).map(stop => stop.goal.goal_id));
-  const item = rig({ inventory });
+const heldRoad = (goals = roadLane().goals, members = []) => {
+  const reply = { type: 'work_lanes.show.ok', lane: { lane_id: 'wl-road' }, projection: { lane_id: 'wl-road', goals, members, members_total: members.length, goal_classes: 'wmbqqd-', goal_road: 'wmbqqd', goal_counts: [2, 1, 2, 1] }, members, members_total: members.length, detail_revision: 'rev' };
+  return { subscribe: () => () => {}, getRead: () => ({ status: 'held', reply }), requestMembers() {} };
+};
+
+test('lane page: it waits for the lane read, then every open goal is the phone\'s goal row: its mark, title, age, newest line and a bar of done over total; the head badge is 34', () => {
+  const waiting = rig({ inventory: roadInventory() });
+  waiting.control.openLane('wl-road');
+  assert.equal(byId(waiting.root, 'next-lanes-lane-loading').getAttribute('aria-label'), 'Loading lane');
+  assert.equal(waiting.root.querySelector('.next-lanes-goalrow'), null, 'no goal row before the lane read');
+  done(waiting);
+  const goals = roadLane().goals.map(goal => goal.goal_id === GID.a ? { ...goal, progress_at: '2026-12-15T05:00:00Z', summary_line: 'Writing the parser' } : goal);
+  const item = rig({ inventory: roadInventory(), reads: heldRoad(goals) });
   item.control.openLane('wl-road');
-  item.root.querySelector('[data-lanes-action="toggle-finished-goals"]').click();
-  const stops = [...item.root.querySelectorAll('.next-lanes-stop')];
-  assert.equal(stops.length, 6);
-  for (const stop of stops) {
-    const id = stop.dataset.testid.replace('next-lanes-stop-', '');
-    const isLead = lead.has(id);
-    assert.equal(stop.classList.contains('big'), isLead, id);
-    assert.equal(stop.querySelector('.next-lanes-nr').dataset.size, isLead ? '36' : '26', id);
-    if (isLead && stop.querySelector('.next-lanes-nr').dataset.kind !== 'queued') assert.ok(stop.querySelector('.next-lanes-barline'), id);
-    assert.equal(stop.querySelector('.next-lanes-stopbody') !== null, isLead, `${id} body`);
-  }
-  assert.equal(item.root.querySelector('.next-lanes-hero .next-lanes-mk').style.width, '34px');
+  const row = byId(item.root, `next-lanes-goal-head-${GID.a}`);
+  assert.equal(row.dataset.lanesAction, 'open-goal');
+  assert.ok(row.querySelector(`[data-testid="next-lanes-goal-mark-${GID.a}-working"]`));
+  assert.equal(row.querySelector('.next-lanes-goalrow-title').textContent, 'Working goal');
+  assert.equal(row.querySelector('.next-lanes-goalrow-age').textContent, readableAge('2026-12-15T05:00:00Z', NOW));
+  assert.equal(byId(item.root, `next-lanes-goal-line-${GID.a}`).textContent, 'Writing the parser');
+  assert.equal(byId(item.root, `next-lanes-goal-meter-${GID.a}-label`).querySelector('b').textContent, '1/4');
+  assert.equal(byId(item.root, `next-lanes-goal-meter-${GID.d}-empty`).textContent, 'no items yet');
+  assert.equal(byId(item.root, 'next-lanes-hero-badge').style.width, '34px');
   done(item);
 });
 
-test('lane page: an item in hand is the phone\'s ItemRow: title, age on the right, the stage, and one sentence that is yellow when it needs you or is blocked', () => {
+test('goal page: an item is the phone\'s ItemRow: title, age on the right, and one sentence that is yellow when it is blocked', () => {
   const members = [
     { spec_id: 'spec_w', title: 'Working item', goal_id: GID.a, status: 'in_progress', lead_seat: 'seat-1', progress_at: '2026-12-15T04:00:00Z', status_line: 'Writing the tests' },
     { spec_id: 'spec_b', title: 'Blocked item', goal_id: GID.a, status: 'blocked', blocked_line: 'the review', progress_at: '2026-12-15T05:30:00Z' },
   ];
-  const inventory = roadInventory();
-  const reply = { type: 'work_lanes.show.ok', lane: { lane_id: 'wl-road' }, projection: { lane_id: 'wl-road', goals: roadLane().goals, members: [], members_total: 0, goal_classes: 'wmbqqd', goal_road: 'wmbqqd', goal_counts: [2, 1, 2, 1] }, members, members_total: members.length, detail_revision: 'rev' };
-  const held = { subscribe: () => () => {}, getRead: () => ({ status: 'held', reply }), requestMembers() {} };
-  const item = rig({ inventory, reads: held });
-  item.control.openLane('wl-road');
-  const model = buildLanesViewModel({ inventory, reads: held, route: { level: 'lane', laneId: 'wl-road' }, now: NOW });
-  const stop = model.stops.find(entry => entry.goalId === GID.a);
-  const ordered = model.items.get(stop).map(row => row.member.spec_id);
-  const rows = [...item.root.querySelectorAll(`[data-testid="next-lanes-stop-${GID.a}"] .next-lanes-hand .next-lanes-member`)];
-  assert.equal(rows.length, ordered.length, 'every item in hand is a row');
-  assert.ok(rows.length >= 1, 'a row is drawn');
-  for (const row of rows) {
-    const spec = row.querySelector('.next-lanes-member-title').dataset.specId;
-    const member = members.find(entry => entry.spec_id === spec);
-    assert.equal(row.querySelector('.next-lanes-member-age').textContent, readableAge(member.progress_at, Date.now()), `${spec} age`);
-    assert.equal(row.querySelector('.next-lanes-member-stage').textContent, readableItemStage(member), `${spec} stage`);
-    assert.equal(row.querySelector('.next-lanes-member-line').textContent, readableSentence(member), `${spec} sentence`);
-    assert.equal(row.querySelector('.next-lanes-member-line').classList.contains('attention'), member.status === 'blocked', `${spec} yellow`);
+  const item = rig({ inventory: roadInventory(), reads: heldRoad(roadLane().goals, members) });
+  item.control.openGoal('wl-road', GID.a, 'Working goal');
+  for (const member of members) {
+    const row = byId(item.root, `next-lanes-spec-row-${member.spec_id}`);
+    assert.ok(row, `${member.spec_id} is a row`);
+    assert.equal(row.querySelector('.next-lanes-itemrow-title').textContent, member.title);
+    assert.equal(byId(item.root, `next-lanes-spec-right-${member.spec_id}`).textContent, readableAge(member.progress_at, NOW), `${member.spec_id} age`);
+    const blocked = member.status === 'blocked';
+    const line = row.querySelector('.next-lanes-itemrow-line');
+    assert.equal(line.textContent, blocked ? member.status_line || readableSentence(member) : readableSentence(member), `${member.spec_id} sentence`);
+    assert.equal(line.classList.contains('attention'), blocked, `${member.spec_id} yellow`);
   }
   done(item);
 });
 
-test('lane page: each group ends its own rail unless the final goal is working', () => {
-  const item = rig({ inventory: roadInventory() });
+test('lane page: open goals group as Working now, In progress, Blocked and Up next with counts; finished goals fold into Finished', () => {
+  const item = rig({ inventory: roadInventory(), reads: heldRoad() });
   item.control.openLane('wl-road');
-  const kind = id => byId(item.root, `next-lanes-rail-${id}`)?.dataset.kind ?? null;
-  assert.deepEqual([GID.a, GID.b, GID.c, GID.d, GID.e, GID.f].map(kind), ['live', 'open', 'faint', 'faint', null, null]);
-  done(item);
-  const last = rig({ inventory: roadInventory({ goal_road: 'dw', goal_classes: 'dw-', goal_counts: [1, 0, 0, 1], goals: roadLane().goals.slice(0, 2).map((goal, index) => ({ ...goal, ...(index ? {} : { state: 'done', done: 2, total: 2, working: false }) })), goals_total: 2 }) });
-  last.control.openLane('wl-road');
-  assert.equal(byId(last.root, 'next-lanes-rail-' + GID.b)?.dataset.kind, 'live', 'a working last stop keeps its segment');
-  last.root.querySelector('[data-lanes-action="toggle-finished-goals"]').click();
-  assert.ok(byId(last.root, 'next-lanes-stop-' + GID.a));
-  assert.equal(byId(last.root, 'next-lanes-rail-' + GID.a), null);
-  done(last);
-});
-
-test('lane page: a parked goal shows Parked and its date; every other stop word equals readableStopWord', () => {
-  const inventory = roadInventory();
-  const reply = { type: 'work_lanes.show.ok', lane: { lane_id: 'wl-road' }, projection: { lane_id: 'wl-road', goals: roadLane().goals.map(goal => goal.goal_id === GID.e ? { ...goal, parked_at: '2026-12-01' } : goal), members: [], members_total: 0, goal_classes: 'wmbqqd', goal_road: 'wmbqqd', goal_counts: [2, 1, 2, 1] }, members: [], members_total: 0, detail_revision: 'rev' };
-  const held = { subscribe: () => () => {}, getRead: () => ({ status: 'held', reply }), requestMembers() {} };
-  const item = rig({ inventory, reads: held });
-  item.control.openLane('wl-road');
-  const model = buildLanesViewModel({ inventory, reads: held, route: { level: 'lane', laneId: 'wl-road' }, now: NOW });
-  item.root.querySelector('[data-lanes-action="toggle-finished-goals"]').click();
-  for (const stop of model.stops) {
-    const key = stop.isDefault ? 'default' : stop.goalId;
-    const drawn = byId(item.root, `next-lanes-stop-word-${key}`);
-    const lead = model.leadIds.has(stop.goal.goal_id);
-    const word = stop.goal.parked_at ? { text: `Parked ${stop.goal.parked_at}` } : readableStopWord(stop, { expanded: lead, needsYou: stop.question });
-    assert.equal(drawn ? drawn.textContent : null, word ? word.text : null, key);
-  }
-  assert.equal(byId(item.root, 'next-lanes-stop-word-' + GID.e).textContent, 'Parked 2026-12-01');
+  const groups = [...item.root.querySelectorAll('[data-testid^="next-lanes-lane-group-"]')].map(node => [
+    node.querySelector('.next-lanes-label').textContent, [...node.querySelectorAll('.next-lanes-goalrow')].map(row => row.dataset.goalId)]);
+  assert.deepEqual(groups, [['Working now · 1', [GID.a]], ['In progress · 1', [GID.b]], ['Blocked · 1', [GID.c]], ['Up next · 2', [GID.d, GID.e]]]);
+  assert.ok(byId(item.root, 'next-lanes-section-working-now').classList.contains('t-green'));
+  assert.ok(byId(item.root, 'next-lanes-section-blocked').classList.contains('t-yellow'));
+  const fold = byId(item.root, 'next-lanes-fold-finished-goals');
+  assert.equal(fold.querySelector('.next-lanes-fold-count').textContent, '1');
+  assert.equal(byId(item.root, `next-lanes-fold-finished-goals-row-${GID.f}`), null);
+  fold.click();
+  assert.equal(byId(item.root, `next-lanes-fold-finished-goals-row-${GID.f}`).querySelector('.next-lanes-fold-title').textContent, 'Done goal');
   done(item);
 });
 
-test('lane page: a parked lane\'s reason is drawn on its page, as on the phone, and a lane with none draws no line', () => {
-  const parkedItem = rig({ inventory: roadInventory({ parked: { at: '2026-12-01', reason: 'Waiting for the vendor to answer' } }) });
+test('lane page: a parked goal leaves its group for the Parked fold, which says parked and its date', () => {
+  const goals = roadLane().goals.map(goal => goal.goal_id === GID.e ? { ...goal, parked_at: '2026-12-01' } : goal);
+  const item = rig({ inventory: roadInventory(), reads: heldRoad(goals) });
+  item.control.openLane('wl-road');
+  assert.deepEqual([...byId(item.root, 'next-lanes-lane-group-queued').querySelectorAll('.next-lanes-goalrow')].map(row => row.dataset.goalId), [GID.d]);
+  const fold = byId(item.root, 'next-lanes-fold-parked-goals');
+  assert.equal(fold.querySelector('.next-lanes-fold-text').textContent, 'Parked');
+  assert.equal(fold.querySelector('.next-lanes-fold-count').textContent, '1');
+  fold.click();
+  const row = byId(item.root, `next-lanes-fold-parked-goals-row-${GID.e}`);
+  assert.equal(row.querySelector('.next-lanes-fold-when').textContent, 'parked 2026-12-01');
+  row.click();
+  assert.equal(item.control.getRoute().level, 'goal');
+  assert.equal(item.control.getRoute().goalId, GID.e);
+  done(item);
+});
+
+test('lane page: the lead line is a parked lane\'s reason, else its newest update, else its lifecycle word', () => {
+  const parkedItem = rig({ inventory: roadInventory({ parked: { at: '2026-12-01', reason: 'Waiting for the vendor to answer' } }), reads: heldRoad() });
   parkedItem.control.openLane('wl-road');
-  assert.equal(byId(parkedItem.root, 'lane-parked-reason').textContent, 'Waiting for the vendor to answer');
+  assert.equal(byId(parkedItem.root, 'next-lanes-lane-lead').textContent, 'Waiting for the vendor to answer');
   done(parkedItem);
-  const plain = rig({ inventory: roadInventory() });
+  const plain = rig({ inventory: roadInventory(), reads: heldRoad() });
   plain.control.openLane('wl-road');
-  assert.equal(byId(plain.root, 'lane-parked-reason'), null);
+  assert.equal(byId(plain.root, 'next-lanes-lane-lead').textContent, 'In progress');
   done(plain);
 });
 
@@ -368,4 +408,104 @@ test('motion: only a link, dot, road, goal or item being worked on right now mov
   const moving = [...block.matchAll(/([^{}]+)\{[^}]*animation:(?!none)[^}]*\}/g)].map(match => match[1].trim());
   assert.ok(moving.length > 0);
   for (const selector of moving) assert.match(selector, /live|working|\.cur|\.on|lamp|sat\.busy|\.s-now|\.link|dash|pip|trail|nr|cluster|mk/, `${selector} moves only while work is live`);
+});
+
+test('motion: a pressed lane card\'s mark and a pressed goal row\'s mark fly to the head of the page they open; an item has no flight (D52)', () => {
+  const members = [{ spec_id: 'spec_w', title: 'Working item', goal_id: GID.a, status: 'in_progress', lead_seat: 'seat-1', progress_at: '2026-12-15T04:00:00Z' }];
+  const item = rig({ frames: true, inventory: roadInventory(), reads: heldRoad(roadLane().goals, members) });
+  const press = node => node.dispatchEvent(new item.dom.window.MouseEvent('click', { bubbles: true }));
+  const flyer = () => item.doc.querySelector('[data-testid="next-lanes-flying-mark"]');
+  press(item.root.querySelector('.next-lanes-card'));
+  assert.equal(item.control.getRoute().level, 'lane');
+  assert.ok(flyer(), 'the lane card\'s mark flies');
+  item.advance(600);
+  assert.equal(flyer(), null);
+  press(byId(item.root, `next-lanes-goal-head-${GID.a}`));
+  assert.equal(item.control.getRoute().level, 'goal');
+  assert.ok(flyer(), 'the goal row\'s mark flies');
+  item.advance(600);
+  press(byId(item.root, 'next-lanes-spec-row-spec_w'));
+  assert.equal(item.control.getRoute().level, 'spec');
+  assert.equal(flyer(), null, 'an item has no flight');
+  done(item);
+});
+
+test('lane page: the body runs lead, ownership, bar, counts, questions, tile, goals by state, then the folds, as on the phone (D39)', () => {
+  // Every optional part is present, so the order of all of them is checked (F17).
+  const line = { seq: 3, update_id: 'u-road', lane_id: 'wl-road', lane_title: 'Road lane', goal_id: null, goal_title: null, spec_id: null, until: null, kind: 'item_done', text: 'Road line', ts: '2026-12-15T05:50:00Z', seen_mark: null };
+  const inventory = roadInventory({ accountable_thread_id: `thr-${'0'.repeat(32)}`, executor: null, latest_update: line, updates_new: 1 });
+  const questions = {
+    getSnapshot: () => ({ byLane: { 'wl-road': [{ question_id: 'q-road', title: 'Synthetic road question' }] } }),
+    mountCards: host => { host.dataset.testid = 'fixture-question-cards'; return () => {}; },
+  };
+  const item = rig({ inventory, reads: heldRoad(), questions, updates: feedOn });
+  item.control.openLane('wl-road');
+  const page = byId(item.root, 'next-lanes-lane');
+  assert.ok(page, 'the lane page is drawn');
+  const order = [...page.children].map(node => node.dataset.testid || node.className)
+    .map(name => name.replace(/^next-lanes-lane-group-.*/, 'group')).filter((name, index, all) => name !== 'group' || all[index - 1] !== 'group');
+  assert.deepEqual(order, ['next-lanes-lane-lead', 'next-lanes-lane-ownership', 'next-lanes-lane-meter', 'next-lanes-lane-counts', 'fixture-question-cards', 'updates-tile-wl-road', 'group', 'next-lanes-folds']);
+  done(item);
+});
+
+test('F6: pressing a +N that counts only projects opens Quiet lanes and scrolls to their lanes (D17)', () => {
+  const at = '2026-12-15T05:00:00Z';
+  const busy = [0, 1, 2].map(i => ({ lane_id: `wl-busy-${i}`, title: `Busy lane ${i}`, state: 'active', activity: 'working', progress_at: at, goals: [], goals_total: 0 }));
+  const projects = Array.from({ length: 8 }, (_, i) => ({ project_id: `p${i}`, title: `Starling garden ${i}`, icon: 'pentacle', version: 1, lanes: [`wl-p${i}-a`, `wl-p${i}-b`] }));
+  const quiet = projects.flatMap(project => project.lanes.map(laneId => ({ lane_id: laneId, title: `Lane ${laneId}`, state: 'active', activity: 'idle', progress_at: at, project_id: project.project_id, goals: [], goals_total: 0 })));
+  const inventory = normalizeWorkLanesInventory({ type: 'work_lanes.inventory', counts: { open: busy.length + quiet.length }, projects, lanes: [...busy, ...quiet] });
+  const item = rig({ inventory, width: 375 });
+  const scrolls = [];
+  item.dom.window.HTMLElement.prototype.scrollTo = function (options) { scrolls.push(options); };
+  const chip = item.root.querySelector('[data-more]');
+  assert.ok(chip, 'the map has a +N');
+  const counted = chip.dataset.more.split(' ');
+  assert.ok(counted.length && counted.every(id => projects.some(project => project.project_id === id)), `this +N counts only projects: ${counted.join(' ')}`);
+  chip.dispatchEvent(new item.dom.window.MouseEvent('click', { bubbles: true }));
+  assert.equal(byId(item.root, 'next-lanes-fold-quiet')?.getAttribute('aria-expanded'), 'true', 'Quiet lanes opens');
+  for (const id of counted) for (const laneId of projects.find(project => project.project_id === id).lanes) assert.ok(byId(item.root, `next-lanes-fold-row-${laneId}`), `${laneId} is shown`);
+  assert.equal(scrolls.length, 1, 'and the list scrolls to them');
+  done(item);
+});
+
+// The name a screen reader gives a control, by the accessible-name steps these controls use: hidden parts say nothing,
+// an aria-label replaces its element's content, an img is its label, anything else is its children's names in order.
+function spokenName(node, top = true) {
+  if (node.nodeType === 3) return node.textContent;
+  if (node.nodeType !== 1 || node.getAttribute('aria-hidden') === 'true') return '';
+  const label = node.getAttribute('aria-label');
+  if (label && (top || node.getAttribute('role') === 'img')) return label;
+  if (!top && node.getAttribute('role') === 'img') return '';
+  return [...node.childNodes].map(child => spokenName(child, false)).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+}
+
+test('F8: where the needs-you mark is drawn, the map place says Needs you and the lane card and folded row say Needs your answer', () => {
+  const at = '2026-12-15T05:30:00Z';
+  const asking = { spec_id: 'spec-ask', goal_id: null, title: 'Synthetic asking item', status: 'in_progress', open_questions: { count: 1 } };
+  const lanes = [
+    { lane_id: 'wl-ask', title: 'Asking lane', state: 'active', activity: 'working', progress_at: at, goals: [], goals_total: 0, members: [asking], members_total: 1 },
+    { lane_id: 'wl-calm', title: 'Calm lane', state: 'active', activity: 'working', progress_at: at, goals: [], goals_total: 0 },
+    { lane_id: 'wl-asleep', title: 'Asleep lane', state: 'active', activity: 'idle', progress_at: at, goals: [], goals_total: 0, members: [asking], members_total: 1 },
+    { lane_id: 'wl-pa', title: 'Project lane a', state: 'active', activity: 'working', progress_at: at, project_id: 'p-ask', goals: [], goals_total: 0, members: [asking], members_total: 1 },
+    { lane_id: 'wl-pb', title: 'Project lane b', state: 'active', activity: 'working', progress_at: at, project_id: 'p-ask', goals: [], goals_total: 0 },
+  ];
+  const projects = [{ project_id: 'p-ask', title: 'Asking project', icon: 'pentacle', version: 1, lanes: ['wl-pa', 'wl-pb'] }];
+  const inventory = normalizeWorkLanesInventory({ type: 'work_lanes.inventory', counts: { open: lanes.length }, projects, lanes });
+  const item = rig({ inventory, width: 440 });
+  const place = byId(item.root, 'next-lanes-map-lane-wl-ask');
+  assert.ok(place.querySelector('.next-lanes-q'), 'the map draws the mark on the asking lane');
+  assert.equal(spokenName(place), 'Asking lane, 30m ago, Needs you');
+  assert.equal(spokenName(byId(item.root, 'next-lanes-map-lane-wl-calm')), 'Calm lane, 30m ago', 'a lane without the mark says nothing of it');
+  const project = byId(item.root, 'next-lanes-map-project-p-ask');
+  assert.ok(project.querySelector('.next-lanes-q'), 'the map draws the mark on the asking project');
+  assert.equal(spokenName(project), 'Asking project, project, 2 lanes, Needs you');
+  const card = byId(item.root, 'next-lanes-card-wl-ask').querySelector('button');
+  assert.ok(card.querySelector('.next-lanes-qm'), 'the card draws the mark');
+  assert.match(spokenName(card), /\bAsking lane Needs your answer\b/);
+  assert.doesNotMatch(spokenName(byId(item.root, 'next-lanes-card-wl-calm').querySelector('button')), /Needs/);
+  byId(item.root, 'next-lanes-fold-quiet').dispatchEvent(new item.dom.window.MouseEvent('click', { bubbles: true }));
+  const row = byId(item.root, 'next-lanes-fold-row-wl-asleep');
+  assert.ok(row.querySelector('.next-lanes-qm'), 'the folded row draws the mark');
+  assert.match(spokenName(row), /\bAsleep lane Needs your answer\b/);
+  done(item);
 });

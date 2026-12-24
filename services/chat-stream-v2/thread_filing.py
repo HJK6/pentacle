@@ -227,6 +227,10 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
     if _send_is_alias(row):
         return
     stream, identity = row["to_stream_id"], row["request_id"]
+    # The opening writer projects its receipt atomically with registration.
+    if identity.startswith("home-input-") and conn.execute(
+            "SELECT 1 FROM v2_home_discussions WHERE send_key=? AND target=?", (identity, stream)).fetchone():
+        return
     composite = thread_composite.route(conn, identity)
     if composite and stream == composite["stream_id"]:
         return
@@ -283,7 +287,7 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
             import thread_native
             rows = tags.receipt_rows(conn, identity, stream).fetchall()
             if thread_native.registration(conn, stream, rows):
-                original = thread_native.admission(conn, stream, rows)
+                original = thread_native.admission(conn, stream, rows, for_filing=True)
                 if not original:
                     return
                 direct = original["thread_id"]

@@ -167,7 +167,7 @@ def test_only_the_desk_binding_or_an_operator_may_use_the_verbs_and_unknown_fiel
     run(tmp_path, body)
 
 
-def test_the_guidance_verbs_read_the_stored_packet_and_record_the_review(tmp_path):
+def pending_guidance(tmp_path):
     repo = tmp_path / 'memory'
     repo.mkdir()
     env = {'GIT_AUTHOR_NAME': 'f', 'GIT_AUTHOR_EMAIL': 'f@example.invalid', 'GIT_COMMITTER_NAME': 'f', 'GIT_COMMITTER_EMAIL': 'f@example.invalid'}
@@ -180,7 +180,11 @@ def test_the_guidance_verbs_read_the_stored_packet_and_record_the_review(tmp_pat
     base = git('rev-parse', 'HEAD')
     (repo / 'AGENTS.md').write_text('# T\n\n## Rule A\n\ntwo\n')
     git('add', '-A'); git('commit', '-q', '-m', 'Fix\n\nOperator instruction 5')
-    cfg = sel.Config(repo=str(repo), initial_from=base)
+    return sel.Config(repo=str(repo), initial_from=base)
+
+
+def test_the_guidance_verbs_read_the_stored_packet_and_record_the_review(tmp_path):
+    cfg = pending_guidance(tmp_path)
 
     async def body(store, h):
         out = await store.submit(lambda c: gc.run_check(c, NOW, 'on', cfg=cfg, desk={'stream_id': ROOT, 'generation': h.generation}))
@@ -198,6 +202,16 @@ def test_the_guidance_verbs_read_the_stored_packet_and_record_the_review(tmp_pat
     run(tmp_path, body)
 
 
+def test_guidance_review_accepts_and_ignores_an_epoch_from_an_older_caller(tmp_path):
+    cfg = pending_guidance(tmp_path)
+
+    async def body(store, h):
+        out = await store.submit(lambda c: gc.run_check(c, NOW, 'on', cfg=cfg, desk={'stream_id': ROOT, 'generation': h.generation}))
+        done = await call(h, 'assistant.guidance.review', {'batch_id': out['batch_id'], 'status': 'reviewed', 'covered_parts': [1], 'epoch': 'stale-ticket'})
+        assert done == {'status': 'reviewed', 'batch_id': out['batch_id'], 'covered_parts': [1]}
+    run(tmp_path, body)
+
+
 def test_the_daemon_registers_exactly_the_desk_verbs():
     from pathlib import Path
     root = Path(rpc.__file__).parent
@@ -205,7 +219,7 @@ def test_the_daemon_registers_exactly_the_desk_verbs():
     wiring = (root / 'main.py').read_text()
     assert 'RetroGuidance(server)' in wiring and 'retro_guidance.wire_handlers()' in wiring and 'retro_guidance.attach(outbound, fleet=' in wiring
     assert sorted(rpc.VERBS) == sorted([
-        'assistant.learning.manage', 'assistant.guidance.read', 'assistant.guidance.review', 'assistant.retro.open', 'assistant.retro.show', 'assistant.retro.decide',
+        'assistant.guidance.read', 'assistant.guidance.review', 'assistant.retro.open', 'assistant.retro.show', 'assistant.retro.decide',
         'assistant.retro.revise', 'assistant.retro.withdraw', 'assistant.retro.dispatch', 'assistant.retro.settle',
         'assistant.retro.note', 'assistant.retro.feedback', 'assistant.retro.context'])
 

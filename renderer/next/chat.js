@@ -101,7 +101,7 @@ function ledgerDetail(entries) {
     id: threadChatEntryKey(entry),
     timestamp: entry.happenedAt, timestampLabel: '',
     attachments: entry.attachments, voice: entry.voice, dashboardLink: entry.dashboardLink,
-    sendState: entry.sendState, receiptCaption: entry.receiptCaption, optimisticId: entry.optimisticId,
+    sendState: entry.sendState, receiptCaption: entry.delivery === 'not_delivered' ? 'not-delivered' : entry.receiptCaption, optimisticId: entry.optimisticId,
     label: '', text: entry.text, kind: entry.kind === 'input' ? 'USER' : entry.kind === 'event' ? 'SYSTEM' : 'ASSIST_TEXT',
     tone: entry.kind === 'input' ? 'user' : entry.kind === 'event' ? 'system' : 'assistant', isUser: entry.kind === 'input',
     displayRule: entry.kind === 'input' ? 'bubble:user' : entry.kind === 'event' ? 'activity:thread-event' : 'bubble:assistant',
@@ -167,6 +167,19 @@ async function revealChatRow(body, findRow, current) {
   return bounds && bounds.height > 0 && viewport.height > 0 && bounds.bottom > viewport.top && bounds.top < viewport.bottom ? row : null;
 }
 
+// The page's catalog boards (renderer/next/hosted_dashboards.js entries) a typed link to
+// a catalog board may draw as a card. Thread histories repaint when they change; the
+// page repaints its transcripts.
+let dashboardBoards = [];
+const ledgerChats = new Set();
+function setDashboardBoards(boards) {
+  const next = (boards || []).map(({ id, name, kind }) => ({ id, name, kind }));
+  if (JSON.stringify(next) === JSON.stringify(dashboardBoards)) return false;
+  dashboardBoards = next;
+  for (const repaint of ledgerChats) repaint();
+  return true;
+}
+
 const chatMounts = new WeakMap();
 function mountChat(host, conversation = {}) {
   if (chatMounts.has(host)) throw new Error('Chat is already mounted in this pane');
@@ -176,7 +189,7 @@ function mountChat(host, conversation = {}) {
   const view = () => sharedView(host);
   function markup({ source, extras = {} } = current) {
     return (source.note || '') + (view().renderTranscriptTimelineHtml(source.detail, undefined, {
-      showDashboardLinks: true, pictureCards: true, ...extras.renderOptions,
+      showDashboardLinks: true, dashboardBoards, pictureCards: true, ...extras.renderOptions,
     }) || source.empty || '');
   }
   function replace(html) {
@@ -188,8 +201,16 @@ function mountChat(host, conversation = {}) {
     const older = '<button type="button" class="next-history-earlier threads-older" data-chat-control-key="older"' + (!thread.hasOlder ? ' hidden' : '') + (thread.loadingOlder ? ' disabled' : '') + '>Show earlier messages</button>';
     return older + error;
   }
+  let ledgerThread = null;
+  const repaintLedger = () => {
+    // A pane whose page or element is gone without destroy() leaves the registry.
+    if (!host.isConnected || !host.ownerDocument.defaultView) { ledgerChats.delete(repaintLedger); return; }
+    if (ledgerThread) paintLedger(ledgerThread, true);
+  };
   function paintLedger(thread, preservePlace, reveal = false) {
     if (destroyed) return;
+    ledgerThread = thread;
+    ledgerChats.add(repaintLedger);
     if (!thread.historyRevoked && (!reveal && scroller.hidden || selecting(host))) { pending = thread; return; }
     pending = null;
     const savedPosition = thread.historyRevoked ? null : pendingPosition;
@@ -300,6 +321,7 @@ function mountChat(host, conversation = {}) {
     destroy() {
       if (destroyed) return;
       destroyed = true; pending = null; paintedHistory = []; paintedSummary = null; clearQuestions();
+      ledgerChats.delete(repaintLedger); ledgerThread = null;
       doc.removeEventListener('selectionchange', resume); host.removeEventListener('click', click);
       scroll?.dispose(); chatMounts.delete(host);
     },
@@ -314,7 +336,7 @@ function renderLedgerDelivery(host, history, sends, latestAccepted) {
   const entries = withThreadSends(history, sends, latestAccepted).filter(row => row.local === true);
   const renderer = sharedView(host);
   renderer.replaceTranscriptHtml(host, renderer.renderTranscriptTimelineHtml(ledgerDetail(entries), undefined, {
-    showDashboardLinks: true, pictureCards: true, allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: true,
+    showDashboardLinks: true, dashboardBoards, pictureCards: true, allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: true,
   }));
   decorateSendLines(host);
   host.hidden = entries.length === 0;
@@ -706,5 +728,5 @@ function createChatWindow({ source, actions, extras, env }) {
   return { paintTranscript, paintRows, showEarlier, attachTranscriptScroll, revealNativeSource, revealNativeOccurrence, revealNativeMessage, updateNativeSummary, clearBoundMarkers() { boundMarkers.clear(); }, clearMarkers() { homeMarkers.clear(); boundMarkers.clear(); } };
 }
 
-module.exports = { createChatWindow, mountChat, chatFor, renderLedgerHistory, renderLedgerDelivery, revealChatRow, withThreadSends, threadChatEntryKey, threadMarkSvg,
+module.exports = { createChatWindow, mountChat, chatFor, renderLedgerHistory, renderLedgerDelivery, setDashboardBoards, revealChatRow, withThreadSends, threadChatEntryKey, threadMarkSvg,
   paneFor, selecting, atLatest, moveTo, transcriptRows, transcriptPlace, restoreTranscriptPlace };

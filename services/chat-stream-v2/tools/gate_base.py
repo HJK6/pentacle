@@ -18,6 +18,17 @@ AUTHORITY = "https://github.com/HJK6/pentacle.git"
 TARGET_REF = "refs/heads/main"
 PIN_PREFIX = "refs/pentacle/gate-targets/"
 BASE_TIMEOUT_S = 20.0
+GIT_REASONS = (
+    "could not resolve host", "connection timed out", "operation timed out", "connection refused", "connection reset",
+    "failed to connect", "couldn't connect to server", "no route to host", "network is unreachable",
+    "hung up unexpectedly", "ssl certificate problem", "server certificate verification failed",
+    "authentication failed", "could not read username",
+    "could not read password", "terminal prompts disabled", "permission denied", "host key verification failed",
+    "repository not found", "does not appear to be a git repository", "not a git repository",
+    "could not read from remote repository", "couldn't find remote ref", "unknown revision", "bad object",
+    "bad revision", "ambiguous argument", "needed a single revision", "not our ref", "early eof",
+    "index file corrupt", "no space left on device", "dubious ownership", "cannot lock ref",
+)
 WINDOW_ENV = "PENTACLE_GATE_WINDOW"
 SHA = re.compile(r"[0-9a-f]{40}")
 PIN_REF = re.compile(PIN_PREFIX + r"[0-9a-f]{32}")
@@ -39,6 +50,17 @@ def _provenance(candidate: str | None) -> BasePin:
     }
 
 
+def _git_reason(stderr: str) -> str:
+    """The known git reasons in `stderr`, in our own words: git's text can hold an address or a
+    credential in any shape, so none of it is ever repeated."""
+    text = " ".join(stderr.lower().split())
+    found = sorted((text.find(reason), reason) for reason in GIT_REASONS if reason in text)
+    reasons = [reason for _, reason in found]
+    if status := re.search(r"the requested url returned error: ([0-9]{3})(?![0-9])", text):
+        reasons.append(f"the requested url returned error: {status[1]}")
+    return "; ".join(reasons[:3]) or ("a reason this check does not print" if text else "")
+
+
 def _git(repo: Path, deadline: float, *args: str) -> str:
     timeout = deadline - time.monotonic()
     if timeout <= 0:
@@ -49,7 +71,8 @@ def _git(repo: Path, deadline: float, *args: str) -> str:
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
     )
     if result.returncode:
-        raise ValueError(f"git {args[0]} failed (exit {result.returncode})")
+        detail = _git_reason(result.stderr)
+        raise ValueError(f"git {args[0]} failed (exit {result.returncode})" + (f": {detail}" if detail else ""))
     return result.stdout.strip()
 
 
