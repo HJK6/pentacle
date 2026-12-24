@@ -21,10 +21,10 @@ def sent(monkeypatch, tmp_path):
 
     async def fake(_config, payload, timeout):
         captured.append(dict(payload))
-        return {"type": "spawn.ok", "ok": True, "stream_id": "hosta:child"}
+        return {"type": "spawn.ok", "ok": True, "stream_id": "host-a:child"}
 
-    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "", "hosta", tmp_path))
-    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "hosta:leader")
+    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "", "host-a", tmp_path))
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "host-a:leader")
     monkeypatch.setattr(cli, "spawn_once", fake)
     monkeypatch.setattr(cli, "schedule_once", fake)
     return captured
@@ -54,11 +54,11 @@ def test_schedule_with_the_option_is_refused_in_words(sent, capsys, argv):
                          ids=["none", "same", "same_request", "new"])
 def test_older_saved_handoff_never_drops_the_option(sent, monkeypatch, tmp_path, capsys, key):
     monkeypatch.setattr(cli, "_handoff_source_row", lambda *_a, **_k: {
-        "stream_id": "hosta:leader", "provider": "claude", "effective_model": "claude-opus-5-5", "effective_effort": "high"})
-    saved = {"type": "spawn", "handoff": True, "handoff_from_stream_id": "hosta:leader", "idempotency_key": "old-key"}
+        "stream_id": "host-a:leader", "provider": "claude", "effective_model": "claude-opus-5-5", "effective_effort": "high"})
+    saved = {"type": "spawn", "handoff": True, "handoff_from_stream_id": "host-a:leader", "idempotency_key": "old-key"}
     # An older client saved no digest of what was asked.
-    cli._write_handoff_entry(Config("ws://test", "", "hosta", tmp_path), "hosta:leader",
-                             {"source_stream_id": "hosta:leader", "payload": saved})
+    cli._write_handoff_entry(Config("ws://test", "", "host-a", tmp_path), "host-a:leader",
+                             {"source_stream_id": "host-a:leader", "payload": saved})
     status = cli.main(["spawn", "--handoff", *key, "--no-connectors"])
     if key[-1:] == ["new-key"]:
         assert status == 0 and sent[0]["no_connectors"] is True and sent[0]["idempotency_key"] == "new-key"
@@ -101,13 +101,13 @@ def test_request_is_sent_only_to_a_daemon_that_knows_the_option(monkeypatch, tmp
                                           **({"capabilities": {"seat_no_connectors_v1": True}} if known and asked else {})}))
                 continue
             await ws.send(json.dumps({"type": "spawn.ok", "ok": True, "request_id": frame["request_id"],
-                                      "stream_id": "hosta:child"}))
+                                      "stream_id": "host-a:child"}))
 
     async def run(args):
         async with websockets.serve(handler, "127.0.0.1", 0) as server:
             url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-            monkeypatch.setattr(cli, "load_config", lambda: Config(url, "tok", "hosta", tmp_path))
-            monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "hosta:leader")
+            monkeypatch.setattr(cli, "load_config", lambda: Config(url, "tok", "host-a", tmp_path))
+            monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "host-a:leader")
             return await asyncio.to_thread(cli.main, args)
 
     status = asyncio.run(run([*SPAWN, "--no-connectors"]))

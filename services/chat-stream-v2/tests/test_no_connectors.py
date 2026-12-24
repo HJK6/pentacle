@@ -544,7 +544,7 @@ def test_schedule_is_refused_in_words_and_nothing_is_stored(tmp_path, verb, why)
     try:
         rule = create_rule(surface) if verb == "update" else None
         run(store.submit(lambda conn: (conn.execute(
-            "INSERT OR IGNORE INTO sessions(host,session_name,created_at,status) VALUES('hosta','requester','c','open')"),
+            "INSERT OR IGNORE INTO sessions(host,session_name,created_at,status) VALUES(?,'requester','c','open')", (_sessions.local_host,)),
             conn.commit())))
         stored = lambda: run(store.submit(lambda conn: [  # noqa: E731
             [tuple(row) for row in conn.execute(f"SELECT * FROM {table}")]
@@ -563,7 +563,7 @@ def test_schedule_is_refused_in_words_and_nothing_is_stored(tmp_path, verb, why)
             elif verb == "create":
                 create_rule(surface, **asked)
             else:
-                run(surface.recurring_update(message("schedule.recurring.update", "hosta:requester",
+                run(surface.recurring_update(message("schedule.recurring.update", f"{_sessions.local_host}:requester",
                                                      recurring_id=rule["recurring_id"], initial_prompt="Other work.", **asked)))
         assert caught.value.code == "no_connectors_schedule_unsupported"
         words = "cannot be started by a schedule" if why == "request" else "cannot create or change a schedule"
@@ -592,7 +592,7 @@ def test_schedule_from_elsewhere_never_brings_the_tools_back(tmp_path, provider,
         surface._session = session_of
         model = "claude-opus-5-5" if provider == "claude" else "gpt-6.2-sol"
         schedule = (await surface.schedule_insert(message(
-            "schedule.insert", "hosta:requester", objective="Fixture", fires_at_utc=future_time(), target_host=HOST,
+            "schedule.insert", f"{surface.sessions.local_host}:requester", objective="Fixture", fires_at_utc=future_time(), target_host=HOST,
             provider=provider, model=model, effort="high", spec_ids=[SPEC], parent_stream_id=f"{HOST}:source")))["schedule"]
         surface.spawnctl, resolve = env.ctl, env.ctl._resolve_spec_binding
         # No spec tree here: the start binds nothing, all else is the real path.

@@ -72,6 +72,11 @@ class RecordingTmux:
         return self._panes.get(name, self.IDLE)
 
     async def run(self, *args: str, **kwargs: object) -> tuple[int, str]:
+        if len(args) == 5 and args[:3] == ("display-message", "-p", "-t") and args[4] == "#{pane_id}":
+            for pane, name in enumerate(sorted(self.names), 1):
+                if args[3] == f"={name}:" and name not in self.dead:
+                    return 0, f"%{pane}"
+            return 0, ""
         if args == ("list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}"):
             return 0, "\n".join(f"{name}\t1234" for name in self.names - self.dead)
         return (0, "")

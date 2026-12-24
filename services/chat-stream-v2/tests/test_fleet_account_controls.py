@@ -280,7 +280,7 @@ def test_launch_override_is_absent_on_eligible_launch_and_does_not_inherit(daemo
                 })
             assert refused.get("error_code") == "account_pool_blocked" and native.created == 2, refused
             source = await daemon.store.fetch_session(host, session)
-            await daemon.store.open_session(
+            await daemon.sessions.open(
                 host, session, provider=provider, account_binding=source["account_binding"],
                 session_generation="replacement-without-override",
             )

@@ -25,10 +25,10 @@ def sent(monkeypatch, tmp_path):
 
     async def reply(_config, payload, timeout):
         payloads.append(dict(payload))
-        return {"type": payload["type"] + ".ok", "ok": True, "stream_id": "hosta:child"}
+        return {"type": payload["type"] + ".ok", "ok": True, "stream_id": "host-a:child"}
 
-    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "", "hosta", tmp_path))
-    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "hosta:leader")
+    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "", "host-a", tmp_path))
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "host-a:leader")
     monkeypatch.setattr(cli, "spawn_once", reply)
     monkeypatch.setattr(cli, "schedule_once", reply)
     return payloads

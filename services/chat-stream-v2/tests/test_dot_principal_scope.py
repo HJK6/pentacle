@@ -281,6 +281,9 @@ class _FakeComms:
 
 
 class _FakeSessions:
+    def get(self, stream_id):
+        return None  # home:assistant is no session of its own
+
     async def resolve(self, msg):
         sid = str(msg.get("to_stream_id") or msg.get("stream_id") or "")
         host, _, name = sid.partition(":")
