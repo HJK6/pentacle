@@ -211,7 +211,7 @@ def test_only_current_registrations_of_the_operators_phones_are_used():
         row("revoked", "revoked"), row("scoped", "scoped"), row("desktop", "desktop"), row("one"), row("two"), row("one"))
     push = thread_finish_notice.FinishPush(table_factory=lambda: phones, registry=phones, transport=phones.transport)
     notice = {"thread_id": "thr-1", "title": "Title", "text": "Thread closed: Done", "publication": None}
-    assert asyncio.run(push(notice, stream_id="bart:assistant")) == 2
+    assert asyncio.run(push(notice, stream_id="fixture:assistant")) == 2
     assert [item["to"] for item in phones.sent] == ["one", "two"]
 
 
@@ -241,5 +241,5 @@ def test_each_phone_is_checked_again_right_before_its_notification(change):
         return send(url, body)
     push = thread_finish_notice.FinishPush(table_factory=lambda: phones, registry=phones, transport=changes_after_the_first)
     notice = {"thread_id": "thr-1", "title": "Title", "text": "Thread closed: Done", "publication": None}
-    assert asyncio.run(push(notice, stream_id="bart:assistant")) == 2
+    assert asyncio.run(push(notice, stream_id="fixture:assistant")) == 2
     assert [item["to"] for item in phones.sent] == ["one", "three"]

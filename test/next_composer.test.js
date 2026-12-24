@@ -483,14 +483,21 @@ test('a stored voice take keeps the registration of its own thread message', asy
   const u = fixture(t, { registered: { verify: Object.assign(async () => {}, { registration }) },
     sessions: [{ stream_id: 'fixture:chat', session_kind: 'agent', session_generation: 'first' }] });
   u.env.crypto.randomUUID = () => '0d5e8c52-6a0e-4f0e-9a43-2b1f5d0c7e11';
-  const units = [];
-  u.cc.chatOutboundCommit = async unit => { units.push(unit); return { ok: true, server_send: true }; };
   u.cc.chatOutboundGet = async () => ({ ok: true, state: 'committed' });
   await startRecording(u);
   u.setSample(0.5, 3000); u.tick();
+  const committed = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for the voice commit')), 10000);
+    t.after(() => clearTimeout(timer));
+    u.cc.chatOutboundCommit = async unit => {
+      clearTimeout(timer);
+      resolve(unit);
+      return { ok: true, server_send: true };
+    };
+  });
   u.panel.querySelector('[data-next-voice-send]').click();
-  await waitFor(() => units.length, 'the voice commit');
-  assert.deepEqual(units[0].send_mandate.expected_chat, { thread_id: 'thr-one', generation: 'first' });
+  const unit = await committed;
+  assert.deepEqual(unit.send_mandate.expected_chat, { thread_id: 'thr-one', generation: 'first' });
 });
 
 test('a refusal after admission says why and does not release a newer send', async t => {
