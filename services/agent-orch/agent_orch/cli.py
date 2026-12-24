@@ -1436,7 +1436,7 @@ def spawn(args: argparse.Namespace) -> int:
             _print_response(response)
             print(f"agent-orch spawn: {message}", file=sys.stderr)
             return exit_code
-        _print_spawn_reply(response)
+        _print_response(_public_session_reply(response))
         return 0 if response.get("type") == "spawn.ok" and response.get("ok") is not False else 1
     try:
         if routing is not None:
