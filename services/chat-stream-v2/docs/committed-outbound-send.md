@@ -11,7 +11,7 @@ The snapshot advertises `capabilities.outbound_commit_v1: true` to an authentica
 
 ## Mandate
 
-`send_mandate` (version 1) contains the client's `request_id`, `optimistic_id`, `msg_id` (present exactly when the origin is an assistant composite, and equal to `optimistic_id`), `sequence`, and `meta` and `client_build` (equal to the operation's). It also has optional `attachments` (≤5 sha256 keys), `reply_to_*` and the following:
+`send_mandate` (version 1) contains the client's `request_id`, `optimistic_id`, `msg_id` (present exactly when the origin is an assistant composite, and equal to `optimistic_id`), `sequence`, and `meta` and `client_build` (equal to the operation's). It also has optional `attachments` (≤5 sha256 keys), `reply_to_*`, `expected_chat` for a message written in a thread (see [Message recipient](../../../docs/chat_protocol.md#message-recipient)) and the following:
 
 - voice: `original_request` (voice-v1 proof; `request_id` must equal its derivation for the operation's origin and generation), `text_prefix`, an optional `audio` descriptor, and `meta.voice_answers` whose `recording_id` is the operation and whose `blob_sha` is the audio.
 - message: `text` (it may be empty when attachments are present).

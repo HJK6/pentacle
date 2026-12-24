@@ -3091,6 +3091,30 @@ class Comms:
             result["provider_queued"] = True
         return result
 
+    async def replayed_send(
+        self, msg: dict[str, Any], target: str, expected_chat: dict[str, str] | None,
+    ) -> dict[str, Any] | None:
+        """The first receipt of a thread message sent before its thread changed the lead."""
+        request_id = str(msg.get("request_id") or "")
+        body = str((msg.get("message") if "message" in msg else msg.get("text")) or "")
+        if msg.get("sanitize"):
+            body = sanitize_injectable(body)
+        try:
+            attachments = validate_send_attachments(msg["attachments"]) if msg.get("attachments") else []
+        except AttachmentValidationError:
+            return None
+        plan = SendPlan(
+            message=msg, route={"original_target": target, "final_target": target, "forwarded": False, "hops": [target]},
+            body=body, display_text=body.strip() if attachments else body, attachments=attachments, wire_text="",
+            optimistic_id=str(msg.get("optimistic_id") or "").strip() or None)
+        _, actor_stream_id, actor_trusted = self._send_provenance(msg)
+        winner = await self.store.replayed_send(
+            target, request_id, display_text=plan.display_text, attachments=attachments,
+            optimistic_id=plan.optimistic_id, actor_stream_id=actor_stream_id, actor_trusted=actor_trusted,
+            thread_id=(expected_chat or {}).get("thread_id")) if request_id else None
+        return None if winner is None else await self._coalesced_send_result(
+            plan, request_id=request_id, receipt_id=str(winner["receipt_id"]), winner=winner)
+
     async def send(self, msg: dict[str, Any]) -> dict[str, Any]:
         started = time.monotonic()
         request_id = str(msg.get("request_id") or f"send-{uuid.uuid4()}")
@@ -3229,7 +3253,7 @@ class Comms:
             fact = self.front_desk_digest.delivery(target, msg, "send", request_id)
             if fact is not None:
                 plan.meta["_front_desk_delivery"] = fact
-        claim = await self.store.claim_or_coalesce_send(
+        try: claim = await self.store.claim_or_coalesce_send(
             to_stream_id=target,
             request_id=request_id,
             receipt_id=receipt_id,
@@ -3245,6 +3269,9 @@ class Comms:
             thread_public_claim=public_claim,
             **({"home_guard": msg["_auth_context"]["home_opening"][0]} if "_home_opening" in plan.meta else {}),
         )
+        except ValueError as exc:
+            if not str(exc).startswith("thread_chat_"): raise
+            raise VerbError(str(exc), "The registered Chat assignment changed", phase="not_started") from exc
         if claim.get("coalesced"):
             return await self._coalesced_send_result(
                 plan, request_id=request_id, receipt_id=receipt_id, winner=claim["winner"],

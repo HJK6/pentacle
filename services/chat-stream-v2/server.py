@@ -5415,8 +5415,12 @@ class Server:
         if is_direct_stream(stream_id):
             raise VerbError("thread_direct_unauthorized", "Use the direct thread input operation")
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+        from thread_chat import expected_chat as read_expected_chat
+        expected_chat = read_expected_chat(msg)
         composite = self._composite_for(stream_id)
         if composite is not None:
+            if expected_chat is not None:
+                raise VerbError("thread_chat_stale", "The assistant is no thread's Chat", phase="not_started")
             if auth.get("dot_principal"):
                 # Attributed external handoff to the CURRENT assistant binding, not an
                 # operator grant; bypasses the operator-only composite intake.
@@ -5503,9 +5507,21 @@ class Server:
         direct_msg.pop("_assistant_composite_backend_dispatch", None)
         direct_msg.pop("_thread_public_delivery", None)
         direct_msg.pop("_registered_chat", None)
-        if auth.get("operator_authenticated") and auth.get("operator_principal") and self.store.registered_chat is not None:
-            direct_msg["_registered_chat"] = await self.store.registered_chat.ingress(
-                self.store, stream_id, auth["operator_principal"], msg.get("expected_session_generation"))
+        operator = auth.get("operator_principal") if auth.get("operator_authenticated") else None
+        if expected_chat is not None and self.store.registered_chat is None:
+            raise VerbError("thread_chat_stale", "Chat registration unavailable", phase="not_started")
+        if (operator or expected_chat is not None) and self.store.registered_chat is not None:
+            try:
+                binding = await self.store.registered_chat.ingress(
+                    self.store, stream_id, operator, msg.get("expected_session_generation"), expected_chat)
+            except VerbError:
+                # A repeated message gets its first receipt, also after its thread changed the lead.
+                replay = await self.comms.replayed_send(msg, stream_id, expected_chat)
+                if replay is None:
+                    raise
+                return replay
+            if operator:
+                direct_msg["_registered_chat"] = binding
         direct_msg[_INGRESS_ROUTE] = True
         # Routine backend-ingress suppression applies to a composite's hidden
         # backend seats (the primary's astra/luna); resolve the owning composite for the

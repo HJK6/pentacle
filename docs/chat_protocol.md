@@ -422,6 +422,18 @@ Enter in that pane. An urgent message's Escape has the same look before it.
 Without a pane ID, or when the pane is gone, nothing was sent and the message
 is reported as not started. The same order applies on a remote host.
 
+A `send` written in a thread can carry
+`expected_chat: {thread_id, generation}`. The daemon then takes it only while
+the addressed session, in that generation, is this thread's registered Chat.
+Otherwise it answers `thread_chat_stale` and sends nothing to anyone. A
+malformed field is a `bad_request`. The check runs again at the pane. A repeat
+with the same ID, text, files and thread returns the first receipt, also after
+the thread has another lead; a receipt that says `not_landed` is no such
+answer. Without the field a session that is no thread's Chat gets the message
+as ordinary input. An older daemon ignores the field, so a client keeps its own
+check before the send. A committed voice send carries the field in its
+`send_mandate`.
+
 ## Session interrupt
 
 The operator web composer uses ordinary `send` for Send, Enter and Alt+Enter; Shift+Enter inserts a newline. The operator-only `chat-stream:send` IPC handler drops urgency, including stale-tab `reply.urgent=true`. Intentional lower-level agent sends/tells and scheduled urgent wakes retain their existing urgency. Explicit Stop remains generation-fenced and cancels pending Send now controls.

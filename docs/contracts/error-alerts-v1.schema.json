@@ -188,6 +188,26 @@
           "minLength": 1,
           "maxLength": 160
         },
+        "expected_chat": {
+          "type": "object",
+          "properties": {
+            "thread_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "generation": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            }
+          },
+          "required": [
+            "thread_id",
+            "generation"
+          ],
+          "additionalProperties": false
+        },
         "meta": {
           "type": "object"
         },

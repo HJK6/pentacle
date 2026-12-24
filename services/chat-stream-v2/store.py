@@ -1311,6 +1311,19 @@ def _unconfirmed_send_projection(result):
     return result
 
 
+def _replayed_thread_send(conn, target, history, identity, thread_id):
+    """The receipt of the same message already sent in the same thread, whoever leads it now."""
+    if not history or _send_logical_identity(history[0]) != identity:
+        return None
+    chat = (_send_metadata(history[0]) or {}).get("_registered_chat")
+    if not chat or thread_id not in (None, chat["thread_id"]):
+        return None
+    exact = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
+    if exact is None or "not_landed" in (exact["state"], exact["delivery"]):
+        return None
+    return _coalesced_winner(conn, exact)
+
+
 def _coalesced_winner(conn, row):
     import receipt_proof
     from tell_proof import delivery_wire, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE
@@ -9410,6 +9423,17 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
+    async def replayed_send(
+        self, to_stream_id: str, request_id: str, *, display_text: str, attachments: list[dict[str, Any]],
+        optimistic_id: str | None, actor_stream_id: str | None, actor_trusted: bool, thread_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Read-only: `_replayed_thread_send` for a message whose assignment check failed."""
+        identity = (to_stream_id, _safe_provenance_id(actor_stream_id), actor_trusted, optimistic_id, display_text,
+                    json.dumps(attachments, separators=(",", ":"), sort_keys=True))
+        return await self.submit(lambda conn: _replayed_thread_send(
+            conn, to_stream_id, _send_receipt_history(conn, to_stream_id, request_id, receipt_stream=to_stream_id),
+            identity, thread_id))
+
     async def reconcile_send_receipt(
         self, to_stream_id: str, request_id: str, *, original_generation: str | None = None,
         allow_bound_tell: bool = False, settle_unproved_before: float | None = None,
@@ -9749,6 +9773,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 # The name may belong to another session by now; this ID was not meant for it.
                 return {"coalesced": True, "winner": _send_receipt_row(refused, include_rowid=True)}
             if history:
+                if (history[0]["wire_digest"] == wire_digest and (winner := _replayed_thread_send(
+                        conn, target, history, identity, chat["thread_id"] if chat else None)) is not None):
+                    return {"coalesced": True, "winner": winner}
                 require_same_chat(history[0])
             exact = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
             prior_delivery = None
