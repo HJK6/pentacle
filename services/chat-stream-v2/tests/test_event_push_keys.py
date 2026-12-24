@@ -624,10 +624,10 @@ def test_pin_order_rehearsal_with_hold_open_and_restart_during_the_wait(tmp_path
             {"sha": prior, "pid": 5, "incarnation": "old-boot", "admitted": True, "observed_at": "t0",
              "observed_at_epoch": clock[0], "recovery_gaps": []}))
         clock[0] += 30
-        assert (await event_push_pin._participants(store))[0]["online"]  # still eligible: too early to release
+        assert (await event_push_pin._participants(store, target))[0]["online"]  # still eligible: too early to release
         clock[0] += 31
         with pytest.raises(ValueError, match="no runtime observation in the last 60 s"):
-            await event_push_pin._participants(store)  # the release's pin step refuses before writing (exit 8)
+            await event_push_pin._participants(store, target)  # the release's pin step refuses before writing (exit 8)
         assert await store.get("event_push.target_sha") == prior  # read back: pin still P
 
     asyncio.run(_with_store(tmp_path, before))
@@ -648,7 +648,7 @@ def test_pin_order_rehearsal_with_hold_open_and_restart_during_the_wait(tmp_path
         # The required satellite at M, auto-update off: refused as mismatched, but observed.
         reply = await ep.handle_push(frame(target, "boot-1", 11))
         assert reply["error"] == "satellite_version_mismatch"
-        participants = await event_push_pin._participants(store)
+        participants = await event_push_pin._participants(store, target)
         assert participants[0]["online"] and participants[0]["previous_incarnation"] == "boot-1"
         since = time.time()
         await store.stage_event_push_target_sha(target)
