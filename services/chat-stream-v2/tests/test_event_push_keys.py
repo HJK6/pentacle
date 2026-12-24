@@ -841,7 +841,7 @@ def _wrapper_pin_status(rc: int, out: str) -> str:
 
 @pytest.mark.parametrize("mode", ["both_join", "optional_absent", "no_restart"])
 def test_pin_order_through_the_release_wrapper_with_the_optional_peer(tmp_path, monkeypatch, capsys, caplog, mode):
-    """Two satellites, worker-two optional (as Merlin is). The release's pin step refuses
+    """Two satellites, worker-two optional (a smoke_optional peer). The release's pin step refuses
     with the exact expired-observation error (wrapper: failed, exit 8). After switch and
     open, the required one runs at M with auto-update off; the direct pin step stages M,
     and during its wait the optional one joins and the required one restarts (PASS, 0).
