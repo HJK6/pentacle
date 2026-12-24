@@ -199,6 +199,110 @@ test('fluid terminal controllers own two independent bridge slots and preserve t
   assert.equal(s.$('[data-pane=chat2] .terminal').textContent,'beta stays');
 });
 
+// The Web bridge as the page sees it: a drop fails what is in flight, calls made
+// while it is down wait for the next connection, and the host forgets its terminals.
+function terminalLink(t) {
+  let up = true, epoch = 1, down, back;
+  const waiting = [], inFlight = new Set(), host = new Map(), opened = [];
+  const call = run => new Promise((resolve, reject) => {
+    const entry = { run: () => { if (!hold) { inFlight.delete(entry); resolve(run()); } }, reject };
+    inFlight.add(entry);
+    if (up) entry.run(); else waiting.push(entry);
+  });
+  let hold = false;
+  const s = openShell(t, 1440, null, false, window => Object.assign(window.cc, {
+    createPty: (slot, name) => call(() => { opened.push(name); host.set(slot, name); return `pane-${opened.length}`; }),
+    killPty: slot => call(() => { host.delete(slot); }),
+    onDisconnect(fn) { down = fn; }, onReconnect(fn) { back = fn; },
+  }));
+  return { ...s, opened, host: () => [...host],
+    hold(value) { hold = value; },
+    drop() {
+      up = false; host.clear(); waiting.length = 0;
+      for (const entry of inFlight) entry.reject(new Error('pentacle web host connection lost'));
+      inFlight.clear();
+      down({ epoch });
+    },
+    restore() { up = true; epoch++; waiting.splice(0).forEach(entry => entry.run()); back({ epoch }); },
+    terminal: pane => s.$(`[data-pane=${pane}] .terminal`),
+    press: (pane, label) => s.$(`[data-pane=${pane}] [aria-label=${label}]`).click() };
+}
+const turns = async () => { for (let i = 0; i < 8; i++) await flush(); };
+
+test('the session list stops being current before a card ends its terminal at a drop', async t => {
+  const s = terminalLink(t);
+  await flush(); s.choose('a'); s.press('chat', 'Terminal'); await turns();
+  s.inventory();
+  const screen = s.terminal('chat').querySelector('i'), remove = screen.remove;
+  let ended = 0;
+  screen.remove = function () {
+    ended++;
+    // Against a list that still counted as current, this one would say that the chat is gone.
+    s.frame({ type: 'session.inventory', sessions: s.rows.filter(row => row.session_name !== 'a') });
+    remove.call(this);
+  };
+  s.drop(); await turns();
+  assert.equal(ended, 1);
+  assert.equal(s.$('[data-pane=chat]').hidden, false, 'the card stays');
+  assert.match(s.terminal('chat').textContent, /^Connection lost\./);
+});
+
+test('a card takes its terminal up again before the page reads the snapshot at a reconnect', async t => {
+  const s = terminalLink(t);
+  await flush(); s.choose('a'); s.press('chat', 'Terminal'); await turns();
+  s.drop(); await turns();
+  const read = s.window.cc.getChatStreamState, seen = [];
+  s.window.cc.getChatStreamState = () => { seen.push(s.terminal('chat').textContent); return read(); };
+  s.restore();
+  assert.deepEqual(seen, [''], 'the pane no longer says that the connection is lost');
+  await turns();
+  assert.deepEqual([s.opened, s.host()], [['a', 'a'], [[0, 'a']]]);
+});
+
+test('a terminal says the connection is lost and opens again once when it is back, also after a second drop', async t => {
+  const s = terminalLink(t);
+  await flush(); s.choose('a'); s.choose('b');
+  s.press('chat', 'Terminal'); s.press('chat2', 'Terminal'); await turns();
+  assert.deepEqual(s.opened, ['a', 'b']);
+  for (const count of [4, 6]) {
+    s.drop(); await turns();
+    assert.match(s.terminal('chat').textContent, /^Connection lost\./);
+    assert.deepEqual(s.host(), []);
+    s.restore(); await turns();
+    assert.equal(s.opened.length, count, 'each terminal is opened once per drop');
+    assert.deepEqual(s.host(), [[0, 'a'], [1, 'b']]);
+  }
+  s.onData(0, 'alive'); s.onData(1, 'too');
+  assert.equal(s.terminal('chat').textContent, 'alive');
+  assert.equal(s.terminal('chat2').textContent, 'too');
+});
+
+test('a second drop before the terminal is back leaves one terminal, not an error', async t => {
+  const s = terminalLink(t);
+  await flush(); s.choose('a'); s.press('chat', 'Terminal'); await turns();
+  s.drop(); s.hold(true); s.restore(); await turns();
+  s.drop(); s.hold(false); await turns();
+  assert.match(s.terminal('chat').textContent, /^Connection lost\./);
+  s.restore(); await turns();
+  assert.deepEqual([s.opened, s.host()], [['a', 'a'], [[0, 'a']]]);
+  s.onData(0, 'alive');
+  assert.equal(s.terminal('chat').textContent, 'alive');
+});
+
+test('a card closed or turned back to its thread during the drop opens no terminal, and one asked for meanwhile opens once', async t => {
+  const s = terminalLink(t);
+  await flush(); s.choose('a'); s.choose('b');
+  s.press('chat', 'Terminal'); s.press('chat2', 'Terminal'); await turns();
+  s.drop(); await turns();
+  s.press('chat', 'Terminal'); s.press('chat2', 'Close'); await turns();
+  assert.equal(s.terminal('chat').hidden, true);
+  s.restore(); await turns();
+  assert.deepEqual([s.opened, s.host()], [['a', 'b'], []]);
+  s.drop(); s.press('chat', 'Terminal'); await turns();
+  s.restore(); await turns();
+  assert.deepEqual([s.opened, s.host()], [['a', 'b', 'a'], [[0, 'a']]]);
+});
+
 test('fluid shell sidebar reads storage and mark preserves the hidden chat beneath its overlay', async t => {
   const s = openShell(t, 1440, 'top');
   await flush();

@@ -1877,8 +1877,10 @@ cc.onDisconnect?.(({ epoch }) => {
   closeThread();
   reconnectThread = id && namespace ? { id, namespace, layout: state.layout } : null;
   recoveryEpoch = null;
+  // The session list stops being current before the cards hear of the drop.
   inventoryIds = null;
   setListCurrent(false);
+  for (const card of Object.values(cards)) card.setConnected(false);
   invalidateLaneInventory();
   laneFeed.disconnect();
   // The host socket dropped with no connected:false frame: slices are read again once the reconnect snapshot arrives.
@@ -1889,7 +1891,7 @@ cc.onDisconnect?.(({ epoch }) => {
   lanesControl?.render();
   store.webHostDisconnected?.(epoch);
 });
-cc.onReconnect?.(({ epoch }) => { void checkReplyAccount(); questionsControl?.assetFrame({ type: '__reconnect' }); hostedDashboards.frame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; void loadSnapshot().catch(() => {}); checkForUpdate(); });
+cc.onReconnect?.(({ epoch }) => { void checkReplyAccount(); questionsControl?.assetFrame({ type: '__reconnect' }); hostedDashboards.frame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; for (const card of Object.values(cards)) card.setConnected(true); void loadSnapshot().catch(() => {}); checkForUpdate(); });
 const designRoute = initialDesignRoute(window, 'workspace');
 if (designRoute) openDesign(designRoute.target);
 else syncLayout();

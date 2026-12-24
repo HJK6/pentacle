@@ -287,6 +287,16 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     });
   }
 
+  // The host ends a tab's terminals with its connection. Say so while it is down,
+  // and open the terminal again in a card that still shows one.
+  function setConnected(connected) {
+    if (mode !== 'terminal' || card.hidden) return;
+    if (!connected) {
+      disposeTerminal();
+      terminalMount.textContent = 'Connection lost. The terminal opens again when the connection is back.';
+    } else if (!terminal) startTerminal();
+  }
+
   function setMode(requested) {
     const s = session();
     if (!s) return;
@@ -406,7 +416,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     workingShown: () => !card.hidden && !composerMount.hidden,
     // After a layout pass: take a saved place that was waiting for final widths.
     settle() { if (restoredScroll !== null) render(); },
-    writeTerminal(data) { terminal?.term.write(data); },
+    writeTerminal(data) { terminal?.term.write(data); }, setConnected,
     focus() { composer?.focus(); }, get id() { return selected; } };
 }
 
