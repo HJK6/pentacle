@@ -978,6 +978,8 @@ class Satellite:
                         or chat_recovery.HEX64.fullmatch(fixed['digest']) is None):
                     raise ValueError('malformed fixed range')
                 key = (tail.binding or {}).get('checkpoint_id') or tail.session_name
+                while not tail.binding and key in self._recovering:
+                    key += '+'  # one name may have several entries without proof
                 self._recovering[key] = tail
         except FileNotFoundError:
             pass
@@ -1094,6 +1096,55 @@ class Satellite:
             tail.observed_size = size
             tail.observed_digest = self._prefix_digest(tail.path, size)
 
+    def _settle_unproven(self, discovered):
+        """Settle saved sources whose satellite stopped before their first proof.
+
+        Only known facts settle an entry. It is dropped for a bound entry of the
+        lifecycle that the daemon reports for this very process, once that entry has
+        passed its size. It is the live tail again if this pass found its pane with
+        the same process and transcript. Everything else keeps it, reported as
+        original_identity_unproven, and the next pass looks again.
+        """
+        for key, tail in list(self._recovering.items()):
+            if (tail.binding or tail.recovery_range is not None or tail.recovery_parent
+                    or tail.recovery_gap not in ('', 'original_identity_unproven')):
+                continue
+            name, pid = tail.session_name, str(tail.source_pane_pid or '').removeprefix('!')
+            pane, live = discovered.get(name), self._tails.get(name)
+            if pane is None or not pid or str(pane.pane_pid or '') != pid or not pane.transcript_path:
+                continue
+            fence = self._usage_fences.get(f'{self.config.host}:{name}') or {}
+            generation = fence.get('session_generation') if str(fence.get('source_pane_pid') or '') == pid else None
+            bound = [t for t in [*self._recovering.values(), *self._tails.values()]
+                     if generation and t.binding and t.binding['generation'] == generation and not t.recovery_gap
+                     and (t.session_name, t.path, t.provider) == (name, tail.path, tail.provider)
+                     and str(t.source_pane_pid or '').removeprefix('!') == pid
+                     and tail.provider_session_id in ('', t.provider_session_id)]
+            if bound:
+                if all((self._replay_offset(t) if t is live else t.offset) < tail.observed_size for t in bound):
+                    continue
+            elif pane.transcript_path != tail.path or (
+                    live is not None and (live.binding or live.path != tail.path)):
+                continue
+            try:
+                if (self._prefix_digest(tail.path, tail.observed_size)
+                        != (tail.observed_digest or hashlib.sha256().hexdigest())):
+                    continue
+            except (OSError, ValueError):
+                continue
+            self._recovering.pop(key)
+            if bound:
+                log.info('unproven entry says no more than its bound entry; dropped stream=%s:%s offset=%d observed=%d',
+                         self.config.host, name, tail.offset, tail.observed_size)
+                continue
+            if live is not None:  # a second entry of the same source: read from the lower position
+                live.offset = min(live.offset, tail.offset)
+            else:
+                # The position is already chosen: no first-bind seek past saved history.
+                tail.recovery_gap, tail.source_pane_pid, tail.primed = '', pid, True
+                self._tails[name] = tail
+            log.info('unproven entry resumed as live tail stream=%s:%s offset=%d', self.config.host, name, tail.offset)
+
     def _collect_chat_recovery(self, budget, events, high_water):
         # A save below can retire finished tails over the cap; skip those, never resend them.
         for key, tail in list(self._recovering.items()):
@@ -1206,6 +1257,7 @@ class Satellite:
             )
             for name, pane in discovered.items()
         }
+        self._settle_unproven(discovered)
         for key, tail in list(self._recovering.items()):
             if tail.recovery_range is not None:
                 continue
