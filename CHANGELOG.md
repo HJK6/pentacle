@@ -16,6 +16,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- Home, agent chats, registered threads and saved threads on the web use the same message box, with the same picture button and the microphone chosen in Settings. The words stay in the box until the message is accepted, and one draft sends one message at a time, also after you go back. Before a message goes to a registered thread, the page checks that the thread still has the same agent. If not, nothing is sent and the draft stays.
 - Tapping a thread label in the assistant chat on the web, or Open Threads on a question, opens the thread list again. The same tap closed it at once.
 - A voice message in the assistant chat on the web that is stopped but not sent yet stays, with Retry and discard, when you leave the chat or tap Reply on a line. It was lost before.
 - Send a reply from the assistant chat on the web as a message in that chat, with words, pictures or voice, when the daemon offers `home_direct_reply_v1`. The thread's lead still gets it. A refused reply stays in the assistant chat with Retry. Without a connection nothing is sent and the words stay. Without the capability replies go straight to the thread as before.

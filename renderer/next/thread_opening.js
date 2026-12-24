@@ -1,9 +1,15 @@
 'use strict';
-const { mountComposer } = require('./composer');
+const { mountChat } = require('./chat');
+const { createDraftClaim, ALREADY_SENDING } = require('./draft_claim');
+const { mountDeliveryRow } = require('./delivery_controls');
 const { createThreadOpening, validThreadOpening } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 
+// One blank composer per account, shared by every time it is opened.
+const openingClaims = new Map();
 function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, refresh, onNew, recorderOptions }) {
   const key = JSON.stringify(['public-opening-v2', namespace]);
+  if (!openingClaims.has(namespace)) openingClaims.set(namespace, createDraftClaim());
+  const claim = openingClaims.get(namespace);
   const service = createThreadOpening({
     nextId: () => env.crypto.randomUUID(), online: () => enabled && !disposed && env.navigator?.onLine !== false,
     update: change => store.transact(async tx => {
@@ -24,12 +30,14 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
   const drafts = doc.createElement('div');
   drafts.className = 'thread-recovery';
   const node = doc.createElement('div'), host = doc.createElement('div'), note = doc.createElement('span');
+  const chat = mountChat(host);
   let editor, canMedia = false, box = { value: '' }, savedImages;
   function editFirst() {
     if (editor) return;
-    editor = mountComposer({ host, cc: media, env, recorderOptions, streamId: 'thread:opening',
+    editor = chat.compose({ host, cc: media, env, recorderOptions, streamId: 'thread:opening',
       submitText: text => run(true, text),
-      submitMedia: canMedia ? (text, media, id, consume) => run(true, text, media, consume) : undefined,
+      submitMedia: canMedia ? (text, media, id, consume, claimed) => run(true, text, media, consume, claimed) : undefined,
+      claimSubmission: claim.take, onClaimUnavailable: alreadySending,
       onImagesChanged() { void service.edit(box.value, editor.savedImages()).catch(failed); render(); },
     });
     editor.setText(box.value);
@@ -59,11 +67,8 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
     action.disabled = busy || (pending?.state === 'failed' && !enabled);
     drafts.replaceChildren();
     for (const item of refused) {
-      const body = doc.createElement('p'), resume = doc.createElement('button');
-      body.textContent = 'Draft · ' + (item.input || 'Image');
-      body.style.whiteSpace = 'pre-wrap';
-      resume.type = 'button'; resume.textContent = 'Resume';
-      resume.disabled = busy || !enabled || !!pending || !!box.value || !!source || !!editor?.snapshot().attachmentCount;
+      const { button: resume } = mountDeliveryRow(drafts, { text: 'Draft · ' + (item.input || 'Image'), label: 'Resume',
+        disabled: busy || !enabled || !!pending || !!box.value || !!source || !!editor?.snapshot().attachmentCount });
       resume.onclick = async () => {
         busy = true; box.readOnly = true; render();
         try {
@@ -74,25 +79,31 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
         } catch { failed(); }
         finally { box.readOnly = false; busy = false; render(); box.focus(); }
       };
-      drafts.append(body, resume);
     }
   }
   open.onclick = () => { if (picker) return onNew(); expanded = true; render(); box.focus(); };
   const failed = () => { note.textContent = 'Could not access the saved draft.'; render(); };
-  async function run(explicit = false, input = box.value, media, consume) {
+  async function alreadySending() {
+    note.textContent = ALREADY_SENDING; render();
+    await claim.settled();
+    if (note.textContent === ALREADY_SENDING) { note.textContent = ''; render(); }
+  }
+  async function run(explicit = false, input = box.value, media, consume, claimed) {
     if (busy || disposed || (media && (!canMedia || pending))) return false;
     if (!canMedia && pending?.state === 'failed' && (pending.attachments || pending.voice)) {
       note.textContent = 'Thread media unavailable.';
       return false;
     }
-    env.clearTimeout(timer);
     const original = pending;
+    const release = original ? () => {} : claimed || claim.take();
+    if (!release) { await alreadySending(); return false; }
+    env.clearTimeout(timer);
     let committed = false;
     busy = true; note.textContent = 'Sending'; render();
     try {
       const result = original?.state === 'sending' ? await service.check(original.request_id)
         : await service.submit(original?.input ?? input, original?.request_id, () => {
-          committed = true;
+          committed = true; release();
           consume?.();
           if (!media?.voice && box.value === input) editor.setText('');
         }, source, media);
@@ -105,7 +116,7 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
       }
     } catch { failed(); }
     finally {
-      busy = false; render();
+      release(); busy = false; render();
       if (!disposed && pending?.state === 'sending' && enabled) timer = env.setTimeout(run, 5000);
     }
     return committed;
@@ -121,7 +132,7 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
   unlink.onclick = () => setSource();
   action.onclick = () => run(true);
   return { node, setSource, canLink: () => ready && enabled && !busy && !pending && !box.value && !source && !editor?.snapshot().attachmentCount,
-    dispose() { disposed = true; env.clearTimeout(timer); void editor?.dispose(); },
+    dispose() { disposed = true; env.clearTimeout(timer); chat.destroy(); },
     enable(value, supported, chatSpawn) {
       const nextPicker = !!onNew && chatSpawn === true;
       if (picker === nextPicker && enabled === value && canMedia === supported) return;

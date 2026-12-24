@@ -1,12 +1,12 @@
 'use strict';
 
+const { mountDeliveryRow } = require('./delivery_controls');
 const { threadRecordPresentation } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 
 // Local delivery and remote work are independent. Pending pages include
 // requests made on other devices and can be older than the visible transcript.
 function createThreadRecordRecovery({ host, threadId, records, actions, readable, writable,
   retry, resume, onSends, onWorking, onReply, getShow, confirmationReads = new Map(), latestRead = () => 0 }) {
-  const doc = host.ownerDocument;
   let local = [], revision = 0, reading = false;
   let pending = new Map(), collecting = new Map(), cursor, lookupOffset = 0;
   const resolved = new Set();
@@ -20,11 +20,7 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
       const id = intent.request_id;
       const presentation = threadRecordPresentation(state);
       if (presentation.state === 'draft') {
-        const row = doc.createElement('div'); row.className = 'thread-recovery-card';
-        row.textContent = 'Draft · ' + (intent.input || 'Image');
-        const button = doc.createElement('button'); button.type = 'button'; button.textContent = 'Resume';
-        button.onclick = () => resume(intent);
-        row.append(button); host.append(row);
+        mountDeliveryRow(host, { text: 'Draft · ' + (intent.input || 'Image'), label: 'Resume', action: () => resume(intent) });
         continue;
       }
       if (presentation.working) working.add(id);

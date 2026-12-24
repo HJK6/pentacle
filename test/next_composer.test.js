@@ -434,3 +434,45 @@ test('one registered draft claim survives Back and reopen until admission, witho
   assert.equal(u.input.value, 'newer');
   assert.equal(u.drafts.get('fixture:chat').text, 'newer');
 });
+
+async function heldPhoto(t) {
+  let finish;
+  const u = fixture(t, { upload: () => new Promise(resolve => { finish = () => resolve({ ok: true, blob_sha: 'a'.repeat(64) }); }) });
+  u.env.Image = class { naturalWidth = 12; naturalHeight = 10; set src(_) { queueMicrotask(() => this.onload()); } };
+  const picker = u.document.querySelector('[data-next-file-input]');
+  Object.defineProperty(picker, 'files', { configurable: true, value: [new u.dom.window.File(['test'], 'picture.png', { type: 'image/png' })] });
+  picker.dispatchEvent(new u.dom.window.Event('change'));
+  await waitFor(() => u.document.querySelector('[data-attachment-id]'), 'selected photo');
+  const type = text => { u.input.value = text; u.input.dispatchEvent(new u.dom.window.Event('input')); };
+  type('with a photo'); u.send.click();
+  await waitFor(() => finish, 'held upload');
+  await u.controller.dispose();
+  const reopened = mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread, streamId: 'fixture:chat',
+    drafts: u.drafts, cc: u.cc, chatStore: u.chatStore, env: u.env, recorder: u.recorder });
+  t.after(() => reopened.dispose());
+  assert.equal(u.input.value, 'with a photo', 'the words stay until the message is accepted');
+  return { ...u, get input() { return u.input; }, get send() { return u.send; }, type, finish: () => finish(),
+    sent: () => u.calls.filter(row => row.type === 'sendTurn'), photos: () => u.document.querySelectorAll('.next-composer-attachment').length };
+}
+
+test('an ordinary Chat draft sends once when Send is pressed again after Back and reopen', async t => {
+  const u = await heldPhoto(t);
+  u.send.click(); await flush();
+  const notice = u.document.querySelector('[role="alert"]').textContent;
+  u.finish(); await waitFor(() => u.sent().length, 'admission');
+  await flush(); await flush();
+  assert.equal(u.sent().length, 1);
+  assert.deepEqual(u.sent()[0].args.slice(0, 2), ['fixture:chat', 'with a photo']);
+  assert.equal(u.calls.filter(row => row.type === 'chatUploadBlob').length, 1, 'the second press starts no second upload');
+  assert.equal(notice, 'A message is already sending. Please wait.');
+  assert.equal(u.input.value, ''); assert.equal(u.photos(), 0);
+  assert.equal(u.document.querySelector('[role="alert"]').hidden, true, 'the notice ends with the send');
+});
+
+test('a newer ordinary Chat edit after Back stays while the first message takes only its own photo', async t => {
+  const u = await heldPhoto(t);
+  u.type('newer words'); u.finish();
+  await waitFor(() => u.sent().length, 'admission'); await flush();
+  assert.equal(u.input.value, 'newer words'); assert.equal(u.drafts.get('fixture:chat').text, 'newer words');
+  assert.equal(u.photos(), 0, 'the reopened box no longer shows the sent photo');
+});

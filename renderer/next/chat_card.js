@@ -2,7 +2,7 @@
 
 const { mountChatFrame, setChatFullScreen } = require('./chat_frame');
 const { chatFor, threadMarkSvg } = require('./chat');
-const { mountComposer } = require('./composer');
+const { registeredSendGuard } = require('./thread_chat');
 const { mountNewChatForm } = require('./new_chat');
 const { statusRollup, nextMode } = require('./status_card');
 const { createTerminalView, disposeTerminalView } = require('../terminal_view');
@@ -359,7 +359,9 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     renderMode();
     if (id === NEW_CHAT) void paintNewChat(selection);
     else if (id) {
-      composer = mountComposer({ host: composerMount, transcript: voice, streamId: id, drafts, cc, chatStore: store, env, recorderOptions });
+      const registered = thread?.id ? { verify: registeredSendGuard({ cc, namespace: thread.namespace,
+        threadId: thread.id, streamId: id, generation: thread.chat?.generation }) } : undefined;
+      composer = chatFor(inner).compose({ host: composerMount, transcript: voice, streamId: id, drafts, cc, chatStore: store, env, recorderOptions, registered });
     }
     render();
   }

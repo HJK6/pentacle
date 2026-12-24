@@ -20,7 +20,6 @@ const { initialDesignRoute, replaceDesignAddress } = require('./design_location'
 const { hydrateDesignPreviews, markDashboardLinks, markDesignLinks } = require('./design_links');
 const { createImageAttachments } = require('./image_attachments');
 const { parseDesignRoute } = require('../../lib/design_routes.cjs');
-const { mountComposer } = require('./composer');
 const { setChatFullScreen } = require('./chat_frame');
 const { mountChatCard, NEW_CHAT } = require('./chat_card');
 const { mountStageLayout } = require('./stage_layout');
@@ -439,7 +438,7 @@ function colorThreadMark(control, id, hue) {
 }
 function navigateThread(control, id, picker, browseChoice = false) {
   if (control !== threadsControl && control !== activeThread) return;
-  threadContext = { id, picker, chat: null };
+  threadContext = { id, picker, chat: null, namespace: control.getNamespace() };
   if ((id || picker) && control === threadsControl) {
     activeThread?.destroy();
     activeThread = control;
@@ -519,11 +518,12 @@ const dropSecondTap = event => {
 assistantComposer.addEventListener('click', dropSecondTap, true);
 assistantComposer.addEventListener('keydown', dropSecondTap, true);
 // The label closes once its message is taken over.
-function closeSentAddress(address) {
+function closeSentAddress(address, closeBox) {
   if (addressedThread !== address || (address.refused && !address.messageId)) return;
   const focused = address.root.contains(document.activeElement);
   address.closed = true;
-  if (following(address)) { address.finish = address.dispose; address.dispose = null; }
+  // The pane has one message box: this one goes at once, only the receipt is followed on.
+  if (following(address)) { address.finish = address.dispose; address.dispose = null; void closeBox?.(); }
   removeAddress(); showAddressNotice();
   replySentAt = window.performance.now();
   mountAssistantComposer(assistantSession()?.stream_id);
@@ -540,11 +540,11 @@ function closeLockedAddress() {
   address.sent = null;
   if (assistantComposerControl?.isClear()) closeSentAddress(address);
 }
-function deliverAddressed(address, { id, left, result, clear }) {
+function deliverAddressed(address, { id, left, result, clear, closeBox }) {
   if (left || result?.state === 'not_submitted') {
     dismissReplies();
     sentReplies.set(id, { scope: address.scope, address });
-    if (clear) closeSentAddress(address);
+    if (clear) closeSentAddress(address, closeBox);
   }
   const reply = sentReplies.get(id);
   if (left || !reply) return;
@@ -659,7 +659,7 @@ async function addressAssistantReply(id, messageId) {
   assistantComposerStream = home;
   const root = addressHeading(label);
   const editor = node('div', 'assistant-thread-address-editor', root);
-  const voice = node('div', 'voice-host', assistantThread);
+  const voice = node('div', '', assistantVoice);
   const address = { id, home, root, editor, voice, scope: start, route };
   addressedThread = address;
   voice.addEventListener('click', event => {
@@ -679,7 +679,7 @@ async function addressAssistantReply(id, messageId) {
     if (!addressedDrafts.has(key)) addressedDrafts.set(key, new Map());
     const verify = registeredSendGuard({ cc, namespace: start.namespace, threadId: id,
       streamId: route.binding.stream_id, generation: route.binding.generation });
-    const control = mountComposer({ host: editor, transcript: voice, streamId: route.binding.stream_id,
+    const control = chatFor(assistantInner).compose({ host: editor, transcript: voice, streamId: route.binding.stream_id,
       drafts: addressedDrafts.get(key), cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions,
       registered: { verify }, placeholder: 'Message ' + label.title,
       onSent(sent, clear) {
@@ -692,7 +692,7 @@ async function addressAssistantReply(id, messageId) {
     control.focus();
   } else {
     const control = mountThreadPopover(editor, { env: window, initialThreadId: id,
-      addressedRoute: route, addressedVoice: voice, addressedScope: start, recorderOptions: microphone.recorderOptions,
+      addressedRoute: route, addressedVoice: voice, addressedScope: start, addressedConversation: chatFor(assistantInner), recorderOptions: microphone.recorderOptions,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
       onDelivery: delivery => deliverAddressed(address, delivery), onDeliveryStates: followRecords,
       onScopeLost: () => refuseAddress(address), onRevoke: () => refuseAddress(address) });
@@ -706,7 +706,7 @@ function mountAssistantComposer(id) {
   if (!id || id === assistantComposerStream) return;
   assistantComposerControl?.dispose();
   assistantComposerStream = id;
-  assistantComposerControl = mountComposer({ host: assistantComposer, transcript: assistantVoice, streamId: id,
+  assistantComposerControl = chatFor(assistantInner).compose({ host: assistantComposer, transcript: assistantVoice, streamId: id,
     drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions,
     replyTarget: () => addressedThread?.messageId ? addressedThread : null,
     onSent(sent, clear, reply) { showAddressNotice(); dismissReplies();

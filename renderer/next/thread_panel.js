@@ -12,7 +12,6 @@ const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMar
 const { openThreadIndexedStore } = require('./thread_indexed_store');
 const { createThreadOutbox } = require('./thread_outbox');
 const { createThreadActions } = require('./thread_actions');
-const { mountThreadComposer } = require('./thread_composer');
 const { hydrateDesignPreviews } = require('./design_links');
 const { promiseMarkers } = require('./promise_markers');
 const { createThreadDraftQueue } = require('./thread_draft_queue');
@@ -43,7 +42,7 @@ function exactThreadQuestion(reply, requestId, threadId, candidate) {
 async function mountThreadPanel(host, { cc, boundary, questionController, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
   icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor, browseStateFor,
-  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, addressedRoute, addressedVoice, addressedScope, onDelivery, onDeliveryStates = () => {}, cacheFor, ownsCache, readList, markLinks = () => {} } = {}) {
+  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, addressedRoute, addressedVoice, addressedScope, addressedConversation, onDelivery, onDeliveryStates = () => {}, cacheFor, ownsCache, readList, markLinks = () => {} } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
   if (!namespace || (addressedScope && (namespace !== addressedScope.namespace
@@ -551,7 +550,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       && (!connection || (connection.open && String(connection.epoch) === initial.connectionGeneration))
       && current.connectionGeneration === initial.connectionGeneration;
   } });
-  function mountComposer(hostNode, thread) {
+  function mountComposer(hostNode, thread, _drafts, conversation) {
     let closed = false, composer = null;
     const threadId = thread.id, ready = selectedReady;
     const refreshHistory = () => { void session.refreshLatest(); };
@@ -592,7 +591,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         } });
       const selectedState = session.snapshot();
       const composerThread = selectedState.error && !selectedState.context ? { ...thread, title: 'Thread unavailable' } : thread;
-      const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env, recorderOptions, confirmationReads, latestRead,
+      const mounted = await conversation.composeLedger(hostNode, { thread: composerThread, outbox, draftQueue, actions, env, recorderOptions, confirmationReads, latestRead,
         leadChange: change ? currentChange : null, transcriptHost: addressedVoice,
         recordEnabled: selectionRecord, cc: media, mediaEnabled: selectionRecord && lastShow?.media_protocol === 'thread_media_v1',
         closedRevision: closedRevision(lastShow, threadId), destinations: selectedState.list,
@@ -681,7 +680,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     void selectedReady.then(() => {
       if (!disposed && boundary.current().threadId === initialThreadId) {
         thread.title = session.snapshot().context?.title || 'Thread';
-        mountComposer(host, thread);
+        mountComposer(host, thread, undefined, addressedConversation);
       }
     });
     return { invalidateFiling: id => session.invalidateFiling(id),

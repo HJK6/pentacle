@@ -2251,23 +2251,57 @@ empty before restoring a release that does not accept the `tags` field. A
 dispatch stays open until its final publication. A classified first response cancels any queued no-reply notice for each covered dispatch.
 The old daemon leaves the additive tables and all source records intact.
 
+### Message box on Web
+
+Home, agent chats, registered threads and saved threads use the same message
+box, with the same picture button and the microphone chosen in Settings. Each
+conversation has one box and one place for a pending recording. The Chat pane
+owns both and refuses a second box. The first message of a new thread uses the
+same box. An exact earlier source is read-only and has none.
+
+The words stay in the box until the message is accepted. A saved thread or a
+first message is accepted once this device has stored it. An agent chat or a
+registered thread is accepted once its message row has taken the text. Then the
+box clears, unless it holds a newer edit. One draft gives up one message at a
+time, also after going back and reopening the conversation. Another Send in the
+meantime says "A message is already sending. Please wait." A second browser tab
+shares the stored draft of a saved thread, and only one tab can claim a stored
+revision. Drafts of agent chats and registered threads live in the open page.
+
+Immediately before a message goes to a registered thread, a fresh contextual
+`thread.show` must name the original stream and generation as both chat and
+lead. Otherwise nothing is sent and the draft stays:
+
+| Reading | Message |
+| --- | --- |
+| Another agent, or no longer an open registered thread | The thread’s agent changed. |
+| No valid reading, or another account or connection | Couldn’t verify the thread’s agent. Your draft is saved. |
+
+A saved thread message that never left this device offers Retry and discard.
+Retry keeps its request ID. With an uncertain receipt neither is offered. The
+client looks up the original request, and after repeated matching unknown
+results it may replay that saved frame under the same ID, as described in
+[Start and settle a V2 request](#start-and-settle-a-v2-request).
+
 ### Ordinary thread detail on Web
 
-The registered Chat and ledger transcript detail share Thread, Status and
-Event log tabs. The conversation and its draft stay mounted when reading the
-other tabs. Status reads use `thread_ledger.thread.status` with a correlated
-request and the selected ordinary thread ID. The current objective, checks,
-result and freshness are independent of the descending authored event page.
-The decisions filter and authored event log have independent exclusive
-`before` cursors; the ordinary timeline still uses its own `after_key`.
-Unknown freshness and denied optional reads have explicit display states.
-Neither opening a tab nor reading a source initiates a turn.
+The registered Chat and ledger transcript detail show one conversation. The
+**Status** button in its header opens one panel beside the conversation with
+the objective, checks, result, decisions and event log. The conversation and
+its draft stay mounted while the panel is open. Status reads use
+`thread_ledger.thread.status` with a correlated request and the selected
+ordinary thread ID. The current objective, checks, result and freshness are
+independent of the descending authored event page. The decisions filter and
+authored event log have independent exclusive `before` cursors; the ordinary
+timeline still uses its own `after_key`. Unknown freshness and denied optional
+reads have explicit display states. Neither opening the panel nor reading a
+source initiates a turn.
 
 A source link matches the original rendered occurrence by its verified
 identity. A missing or unpositionable row requests a single full ordinary
 `thread_ledger.timeline` entry with `anchor_key` and `limit: 1`. The response
 must echo the correlation and exact tuple with a visible full body. Back
-returns to the preceding tab, filter and reading position. For registered
+returns to the preceding filter and reading position in the panel. For registered
 Chat, original saved USER request identities and daemon reply sequences bind
 the rendered rows within their verified stream and generation.
 

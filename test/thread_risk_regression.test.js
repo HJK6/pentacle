@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
-const { mountThreadComposer } = require('../renderer/next/thread_composer');
+const { mountThreadComposer } = require('./fixtures/thread_action_composer');
 const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
 const { renderLedgerHistory } = require('../renderer/next/chat');
 const { createThreadRpc } = require('../server/thread_rpc');
@@ -17,7 +17,7 @@ function setup({ reconcile, retry } = {}) {
   const thread = { id: wire.show.thread_id, title: 'Existing' }, original = { thread_id: thread.id,
     request_id: 'original', input: 'first input', expected_lead: { ...wire.show.append_target } };
   const outbox = { async readDraftSnapshot() { return { text: null, version: 0 }; } };
-  const draftQueue = { async load(id, box) { return { ...(await box.readDraftSnapshot(id)), failed: false }; }, async save() { return 1; } };
+  const draftQueue = { async load(id, box) { return { ...(await box.readDraftSnapshot(id)), failed: false }; }, async save() { return 1; }, claim: require('../renderer/next/draft_claim').createDraftClaim };
   const saved = [{ intent: original, state: 'admitted', dispatchId: 'dispatch' }];
   const actions = { async restore() { return saved.slice(); },
     async reconcile(id, requestId) { calls.push(requestId); return reconcile ? reconcile(id, requestId) : {

@@ -35,7 +35,8 @@ test('opens only the selected thread and keeps unsent drafts with that thread', 
   find(root, n => n.getAttribute('aria-label') === 'Open First thread').click();
   draft = find(root, n => n.tagName === 'TEXTAREA'); assert.equal(draft.value, 'private draft');
   assert.ok(text(root, 'Sending is unavailable.'));
-  assert.equal(find(root, n => n.tagName === 'BUTTON' && /send/i.test(n.textContent)), undefined);
+  assert.equal(root.querySelector('[data-next-send]').hidden, true);
+  assert.equal(root.querySelector('[data-next-send]').disabled, true);
 });
 
 test('removing the selected thread removes its visible history', t => {

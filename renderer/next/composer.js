@@ -6,6 +6,7 @@ const {
   uploadVoiceBlob,
   MAX_DURATION_S,
 } = require('../web_voice');
+const { createDraftClaim, ALREADY_SENDING } = require('./draft_claim');
 
 const MAX_TEXTAREA_HEIGHT = 160;
 const VOICE_SAMPLE_MS = 70;
@@ -46,17 +47,13 @@ function makeButton(document, className, label, marker) {
   return button;
 }
 
-// A remount can share the same draft record while its first dispatch is
-// checking registration. Only a new revision can start another send.
+// A remount shares the draft record while its first send still uploads or
+// checks registration.
 const draftClaims = new WeakMap();
 const draftViews = new WeakMap();
-function claimDraft(draft, revision) {
-  let claims = draftClaims.get(draft);
-  if (!claims) { claims = new Set(); draftClaims.set(draft, claims); }
-  if (claims.has(revision)) return null;
-  claims.add(revision);
-  let released = false;
-  return () => { if (!released) { released = true; claims.delete(revision); } };
+function draftClaim(draft) {
+  if (!draftClaims.has(draft)) draftClaims.set(draft, createDraftClaim());
+  return draftClaims.get(draft);
 }
 
 function makeDraftRecord(drafts, key) {
@@ -137,6 +134,8 @@ function mountComposer({
   submitText,
   submitMedia,
   onImagesChanged,
+  claimSubmission,
+  onClaimUnavailable,
   registered,
   replyTarget,
   onSent,
@@ -422,6 +421,8 @@ function mountComposer({
         return;
       }
       const images = draft.attachments.slice(), version = draft.version;
+      const release = claimSubmission();
+      if (!release) { await onClaimUnavailable(); return; }
       sendPending = true;
       setError('');
       try {
@@ -431,11 +432,11 @@ function mountComposer({
           for (const image of images) releaseAttachment(image);
           draft.attachments = draft.attachments.filter(item => !images.includes(item));
           if (!disposed) { renderAttachments(); updateControls(); }
-        });
+        }, release);
         if (!saved) throw new Error('Could not save the images. Check the thread and try again.');
       } catch (reason) {
         setError(reason.message || 'Image upload failed.');
-      } finally { sendPending = false; }
+      } finally { release(); sendPending = false; }
       return;
     }
     const stream = currentStreamId();
@@ -452,8 +453,13 @@ function mountComposer({
     const textAtSend = literal;
     const versionAtSend = draft.version;
     const attachmentIds = new Set(attachments.map(item => item.id));
-    const release = registered ? claimDraft(draft, versionAtSend) : () => {};
-    if (!release) return;
+    const claim = draftClaim(draft), release = claim.take();
+    if (!release) {
+      setError(ALREADY_SENDING);
+      await claim.settled();
+      if (error.textContent === ALREADY_SENDING) setError('');
+      return;
+    }
     let handedOff = false, optimisticId;
     sendPending = true;
     setError('');
@@ -468,16 +474,9 @@ function mountComposer({
       for (const item of attachments) item.sent = true;
       draft.attachments = draft.attachments.filter(item => !attachmentIds.has(item.id));
       if (unchanged) draft.text = '';
-      if (!registered || unchanged || draft.attachments.length !== priorCount) draft.version++;
-
+      if (unchanged || draft.attachments.length !== priorCount) draft.version++;
       draftMap.set(key, draft);
-      if (!disposed) {
-        input.value = draft.text;
-        renderAttachments();
-        updateControls();
-        fitInput();
-      }
-      if (registered) for (const sync of draftViews.get(draft) || []) sync();
+      for (const sync of draftViews.get(draft)) sync();
       finish();
       queueMicrotask(() => onSent?.(optimisticId, isClear(), reply));
     };
@@ -902,6 +901,10 @@ function mountComposer({
     // Update only this mounted editor; no synthetic input event or persistence.
     // A recovered draft persists uploaded references only, never local preview URLs.
     savedImages() { return draft.attachments.flatMap(item => item.saved ? [item.saved] : []); },
+    clearAttachments() {
+      for (const item of draft.attachments) releaseAttachment(item);
+      draft.attachments = []; draft.version++; renderAttachments(); updateControls();
+    },
     setSavedImages(images) {
       if (!scoped || !images?.length || draft.attachments.length) return;
       draft.attachments = images.map((saved, index) => ({ saved, id: 'saved-' + index, name: 'Image ' + (index + 1) }));
