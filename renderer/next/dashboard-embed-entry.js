@@ -5,6 +5,7 @@
 // (server/dashboard_embed.js); the shell's own loader checks every file's hash.
 const catalogLoader = require('../dashboards/catalog_loader.js');
 const { parseDashboardEmbedRoute } = require('../../lib/dashboard_embed_routes.cjs');
+const { startBoardData } = require('./hosted_dashboards.js');
 
 function unavailable(root) {
   root.textContent = 'Dashboard unavailable';
@@ -33,7 +34,8 @@ async function mountEmbeddedDashboard(window) {
   const board = result?.status === 'ready' && loader.merge(result, [], {}).boards.find(entry => entry.id === route.dashboard);
   if (!board || board.kind !== 'web-adapter') { unavailable(root); return null; }
   const refs = board.mount(root, { mode: 'embed', width: window.innerWidth, target: route.target?.path || [] });
-  window.addEventListener('pagehide', event => { if (!event.persisted) board.unmount(refs); });
+  const stop = startBoardData(board, refs, window);
+  window.addEventListener('pagehide', event => { if (!event.persisted) { stop(); board.unmount(refs); } });
   return { board, refs };
 }
 

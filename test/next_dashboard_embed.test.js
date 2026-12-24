@@ -14,7 +14,7 @@ const board = { id: 'fixture-adapter', name: 'Fixture Adapter', kind: 'web-adapt
 function page(t, url, reply) {
   const dom = new JSDOM('<main id="app"></main>', { url: 'https://pentacle.example.ts.net' + url, pretendToBeVisual: true });
   t.after(() => dom.window.close());
-  const fetches = [], mounts = [], loaders = [];
+  const fetches = [], mounts = [], loaders = [], polls = [], updates = [];
   dom.window.fetch = async (...args) => { fetches.push(args); return reply; };
   const real = catalogLoader.createLoader;
   catalogLoader.createLoader = options => {
@@ -28,11 +28,15 @@ function page(t, url, reply) {
       },
       merge: result => ({ errors: [], boards: result.catalog.boards.map(entry => ({ ...entry,
         mount: (container, ctx) => { mounts.push(ctx); container.dataset.boardState = 'ready'; return { id: entry.id }; },
-        unmount: () => {} })) }),
+        unmount: () => {},
+        // As the loader wraps a board with a refresh interval.
+        ...(entry.poll_interval_ms ? { pollInterval: entry.poll_interval_ms,
+          pollFn: async refs => { polls.push(refs); return { reading: polls.length }; },
+          update: (refs, value) => { updates.push(value); } } : {}) })) }),
     };
   };
   t.after(() => { catalogLoader.createLoader = real; });
-  return { window: dom.window, fetches, mounts, loaders };
+  return { window: dom.window, fetches, mounts, loaders, polls, updates };
 }
 
 const catalog = { ...require('./fixtures/dashboard_catalog/catalog_cases.json').valid[0].catalog, boards: [board] };
@@ -56,6 +60,30 @@ for (const [url, target] of [['/next/embed/dashboard/fixture-adapter', []],
     assert.equal(s.window.cc, undefined);
   });
 }
+
+test('the embed page asks a board with a refresh interval for its data at mount and again after each interval', async t => {
+  const polled = { ...board, poll_interval_ms: 30000 };
+  const s = page(t, '/next/embed/dashboard/fixture-adapter', { ok: true, json: async () => ({ catalog: { ...catalog, boards: [polled] } }) });
+  const timers = [], cleared = [];
+  s.window.setInterval = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+  s.window.clearInterval = id => { cleared.push(id); };
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const mounted = await mountEmbeddedDashboard(s.window);
+  await flush();
+  assert.equal(s.polls.length, 1, 'asked for data at mount');
+  assert.equal(s.polls[0], mounted.refs);
+  assert.deepEqual(s.updates, [{ reading: 1 }]);
+  assert.deepEqual(timers.map(timer => timer.ms), [30000]);
+  timers[0].fn();
+  await flush();
+  assert.equal(s.polls.length, 2, 'asked again after the interval');
+  assert.deepEqual(s.updates, [{ reading: 1 }, { reading: 2 }]);
+  s.window.dispatchEvent(new s.window.Event('pagehide'));
+  assert.deepEqual(cleared, [1]);
+  timers[0].fn();
+  await flush();
+  assert.equal(s.polls.length, 2, 'nothing polls after the page is hidden');
+});
 
 for (const [name, url, reply] of [
   ['refused entry', '/next/embed/dashboard/fixture-adapter', { ok: false, json: async () => ({}) }],

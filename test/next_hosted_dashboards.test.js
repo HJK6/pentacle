@@ -112,3 +112,45 @@ test('a failed catalog read adds one explicit Retry row after the entries it sti
   assert.equal(rows.filter(row => row.retry).length, 1);
   assert.equal(rows.at(-1).active, false);
 });
+
+test('a mounted board with a refresh interval asks for its data at mount and every interval, and stops when it is closed or replaced', async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const timers = new Map(), polls = [], updates = [];
+  let next = 0;
+  const board = id => ({ id, name: id, kind: 'web-adapter', pollInterval: 30000,
+    mount: (container, ctx) => ({ id, target: ctx.target }), unmount: () => {},
+    pollFn: async refs => { polls.push(refs.id); return refs.answer ? refs.answer() : { reading: polls.length }; },
+    update: (refs, value) => { updates.push([refs.id, value]); } });
+  const boards = [board('example-poll'), board('example-other')];
+  const hosted = createHostedDashboards({ specId: 'spec',
+    loader: { refresh: async () => ({ status: 'ready', catalog: { boards } }), merge: () => ({ boards }) },
+    timers: { setInterval: (fn, ms) => { timers.set(++next, { fn, ms }); return next; }, clearInterval: id => { timers.delete(id); } } });
+  await hosted.read();
+  const first = hosted.mountAdapter('example-poll', {}, { target: [] });
+  await settle();
+  assert.deepEqual(polls, ['example-poll'], 'asked for data at mount');
+  assert.deepEqual(updates, [['example-poll', { reading: 1 }]]);
+  assert.deepEqual([...timers.values()].map(timer => timer.ms), [30000]);
+  const [[firstId, firstTimer]] = timers;
+  firstTimer.fn();
+  await settle();
+  assert.deepEqual(polls, ['example-poll', 'example-poll'], 'asked again after the interval');
+  assert.deepEqual(updates.at(-1), ['example-poll', { reading: 2 }]);
+  // Replaced: the shell closes the open board before it mounts the next one.
+  let late;
+  first.refs.answer = () => new Promise(resolve => { late = resolve; });
+  firstTimer.fn();
+  hosted.unmountAdapter(first);
+  assert.equal(timers.has(firstId), false, 'closing stops the interval');
+  late({ reading: 'late' });
+  firstTimer.fn();
+  await settle();
+  assert.equal(polls.length, 3, 'nothing polls after the board is closed');
+  assert.equal(updates.length, 2, 'a read still out when it closed does not reach the board');
+  const second = hosted.mountAdapter('example-other', {}, { target: ['project'] });
+  await settle();
+  assert.deepEqual(polls.slice(3), ['example-other']);
+  assert.equal(timers.size, 1);
+  hosted.unmountAdapter(second);
+  assert.equal(timers.size, 0);
+});

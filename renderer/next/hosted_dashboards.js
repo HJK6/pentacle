@@ -27,6 +27,27 @@ function catalogEntries(catalog) {
       : { id: board.id, name: board.name, kind: board.kind });
 }
 
+// A board with a refresh interval reads its data as the classic shell's
+// startDashboardPolling starts it: once at mount, then every interval, skipping a
+// tick while a read is still out, and `update` with each answer that is not an
+// error (the loader draws a failed read's error card). The returned stop ends it,
+// and a read still out when it stops never reaches the board.
+function startBoardData(board, refs, timers = globalThis) {
+  if (typeof board.pollFn !== 'function' || !board.pollInterval) return () => {};
+  let stopped = false, inFlight = false;
+  async function poll() {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    try {
+      const data = await board.pollFn(refs);
+      if (!stopped && data && !data.error) board.update(refs, data);
+    } catch {} finally { inFlight = false; }
+  }
+  void poll();
+  const timer = timers.setInterval(poll, board.pollInterval);
+  return () => { stopped = true; timers.clearInterval(timer); };
+}
+
 function unavailable(container) {
   container.textContent = 'Dashboard unavailable';
   container.dataset.boardState = 'unavailable';
@@ -39,7 +60,7 @@ function unavailable(container) {
 // can offer Retry; a read that throws keeps the current entries.
 // Web-adapter boards mount through this one loader, which checks SRI, serves the
 // versioned `/dashboards/private/<v>/` files and admits only the entry's own id.
-function createHostedDashboards({ specId, loader = catalogLoader.createLoader(), onChange = () => {} }) {
+function createHostedDashboards({ specId, loader = catalogLoader.createLoader(), onChange = () => {}, timers = globalThis }) {
   let entries = [], adapters = new Map(), failed = false, reading = null, again = false;
   function read() {
     if (!specId) return Promise.resolve();
@@ -74,10 +95,11 @@ function createHostedDashboards({ specId, loader = catalogLoader.createLoader(),
     mountAdapter(id, container, ctx = {}) {
       const board = adapters.get(id);
       if (!board) return unavailable(container);
-      return { board, refs: board.mount(container, { ...ctx, apiBase: API_ROOT + id + '/' }) };
+      const refs = board.mount(container, { ...ctx, apiBase: API_ROOT + id + '/' });
+      return { board, refs, stop: startBoardData(board, refs, timers) };
     },
-    unmountAdapter(mounted) { if (mounted) mounted.board.unmount(mounted.refs); },
+    unmountAdapter(mounted) { if (mounted) { mounted.stop(); mounted.board.unmount(mounted.refs); } },
   };
 }
 
-module.exports = { createHostedDashboards, hostedEntries, catalogEntries };
+module.exports = { createHostedDashboards, hostedEntries, catalogEntries, startBoardData };
