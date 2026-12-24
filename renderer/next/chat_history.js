@@ -8,10 +8,10 @@ const PAGE_ROWS = 48;
 // An origin refresh walks every retained row, so a burst of changes shares one.
 const ORIGIN_REFRESH_MS = 5000;
 // After a dropped connection a chat reads a small newest page, and goes further back
-// only until it has met rows it held before the drop. Several of them, not one: a row
-// that was saved but never sent live can lie just below a row the page holds.
+// only until it is down at the 8th newest row it held at the drop. Not at the newest one:
+// a row that was saved but never sent live can lie just below a row the page holds.
 const GAP_FIRST_ROWS = 16;
-const GAP_KNOWN_ROWS = 8;
+const GAP_HELD_ROWS = 8;
 // Such a row can also lie deeper, so a full newest page follows once the chat has been
 // quiet for a moment, at most this often.
 const FULL_PAGE_QUIET_MS = 10000;
@@ -40,21 +40,6 @@ function rowsFrom(items, top) {
   const index = top ? (items || []).findIndex(item => item?.id === top) : -1;
   return index < 0 ? 0 : items.length - index;
 }
-
-// The rows a chat holds, by the sequence the daemon gave them. An own message still
-// shown from the local send carries that sequence as a link and may lack the message id.
-function heldRows(events) {
-  const rows = new Map();
-  for (const event of events) {
-    const seq = event.correlatedDaemonSeq ?? event.daemon_seq;
-    if (Number.isSafeInteger(seq)) rows.set(seq, { kind: event.kind, id: event.message_id ?? null, own: event.client_origin === true });
-  }
-  return rows;
-}
-const holds = (rows, [seq, id, kind]) => {
-  const row = rows.get(seq);
-  return !!row && row.kind === kind && (row.own || row.id === (id ?? null));
-};
 
 // History for the chats on screen, under the current web's rules: the shared
 // store keeps a focused stream's events, a load starts once connected, a failed
@@ -174,29 +159,32 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     }, Math.max(0, fullPageAt(read) - Date.now()));
   }
 
-  // The connection dropped: keep what each open chat holds now. Rows that come later, live
-  // or by a read that did not finish, must not pass for rows from before the drop. A chat
-  // whose last read failed, or that shows nothing or only an own message that was not confirmed,
-  // gets the ordinary newest page, and its older pages go on below that.
+  // How far back a walk goes, or null for a chat that shows no saved row: to the 8th newest row
+  // held, but not past the place where the older pages begin, because from there on all was read,
+  // also rows the store did not take. An own message carries its sequence as a link.
+  function floorOf(id) {
+    const seqs = !held(id) ? [] : retainedEvents(id).map(event => event.correlatedDaemonSeq ?? event.daemon_seq)
+      .filter(Number.isSafeInteger).sort((a, b) => b - a);
+    return seqs.length ? Math.max(seqs[GAP_HELD_ROWS - 1] ?? 0, state.historyPaging[id]?.cursor ?? 0) || seqs.at(-1) : null;
+  }
+  // The connection dropped: set the floor of each open chat now. Rows that come later, live
+  // or by a read that did not finish, must not pass for rows from before the drop.
   function noteDrop() {
     gapRead = null;
     for (const id of focused) {
-      const gap = gaps.get(id), rows = heldRows(retainedEvents(id));
+      const gap = gaps.get(id);
       if (reads.has(id)) reads.get(id).due = false;
       if (gap) {
-        // A second drop: the walk starts over, down to the rows from before the first one.
-        Object.assign(gap, { met: new Set(), before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: gap.lost + 1 });
+        // A second drop: the walk starts over, down to the floor from before the first one.
+        Object.assign(gap, { before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: gap.lost + 1 });
         continue;
       }
-      const read = reads.get(id), session = store.getState?.()?.sessions?.find(item => item.stream_id === id);
-      if (state.historyLoads[id]?.status !== 'loaded' || !read?.generation || session?.session_generation !== read.generation
-        || !rows.size || !held(id)) {
-        if (state.historyLoads[id]?.status !== 'loaded' || !held(id) || (retainedEvents(id).length && !rows.size)) delete state.historyPaging[id];
-        continue;
-      }
-      // A chat that was empty when it opened has no place for its older pages; the walk finds it.
-      gaps.set(id, { generation: read.generation, known: rows, met: new Set(), placeless: (state.historyPaging[id]?.cursor ?? null) === null,
-        before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: 0 });
+      const floor = floorOf(id), read = reads.get(id), session = store.getState?.()?.sessions?.find(item => item.stream_id === id);
+      if (!read?.generation) continue; // A Web server that names no generation: the ordinary read, as before.
+      if (floor !== null && state.historyLoads[id]?.status === 'loaded' && session?.session_generation === read.generation)
+        gaps.set(id, { generation: read.generation, floor, before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: 0 });
+      // The ordinary newest page comes, and the older pages go on below that.
+      else delete state.historyPaging[id];
     }
   }
   function dropGap(id) {
@@ -220,23 +208,19 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     if (!gap.full) oweFullPage(id);
     readOrigins(id);
   }
-  // One answer below `gap.before`. The gap is closed once enough rows from before the drop
-  // came by, or the walk is down where the older pages begin: a chat can hold fewer rows than
-  // it has read. One that was empty when it opened has no such place and ends at what it held.
+  // One answer below `gap.before`. The gap is closed at its floor or at the start of the history.
   function takeGapPage(id, gap, reply) {
     gap.failures = 0;
-    gap.walked += reply.rows.length;
+    gap.walked += reply.received;
     // A walk this long, or to the start of the history, has read a full newest page.
     if (!gap.full && (gap.walked >= lazy.HISTORY_PAGE_EVENTS || reply.exhausted)) {
       gap.full = true;
       fullPageRead(id, reply);
     }
-    for (const row of reply.rows) if (holds(gap.known, row)) gap.met.add(row[0]);
-    const before = reply.nextBeforeDaemonSeq;
-    const paging = state.historyPaging[id] ||= { cursor: null, loading: false, paged: false };
-    if (gap.met.size >= GAP_KNOWN_ROWS || reply.exhausted || before === null
-      || (gap.placeless ? gap.met.size === gap.known.size : before <= paging.cursor)) {
-      if (gap.placeless && before !== null && !(paging.cursor !== null && paging.cursor < before)) Object.assign(paging, { cursor: before, exhausted: reply.exhausted });
+    const before = reply.nextBeforeDaemonSeq, paging = state.historyPaging[id];
+    if (reply.exhausted || before === null || before <= gap.floor) {
+      // A chat that was empty when it opened learns here where its older pages begin.
+      if (paging?.cursor === null) Object.assign(paging, { cursor: before, exhausted: reply.exhausted });
       endGap(id, gap);
       return;
     }
@@ -255,7 +239,6 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
   // Then what it kept has no hole, and older pages go on below its oldest row.
   function olderFromKept(id) {
     Object.assign(state.historyPaging[id] ||= { loading: false }, { cursor: oldest(id), exhausted: false, paged: true });
-    if (gaps.has(id)) gaps.get(id).placeless = false;
   }
   function leaveGap(id, gap) {
     if (gap.before === null || !pushedOut(id, gap.before)) return false;
@@ -290,14 +273,14 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     const limit = gap?.before === null && waits.every(seq => read.reread.has(seq)) ? GAP_FIRST_ROWS : lazy.HISTORY_PAGE_EVENTS;
     const newest = !gap || gap.before === null, job = gapRead = {};
     if (!gap) read.due = false;
-    Promise.resolve().then(() => cc.requestStreamEvents({ streamId: id, limit, ...(!newest && { beforeDaemonSeq: gap.before }), ...(gap && { identify: true }) }))
+    Promise.resolve().then(() => cc.requestStreamEvents({ streamId: id, limit, ...(!newest && { beforeDaemonSeq: gap.before }) }))
       .catch(error => ({ ok: false, error: error?.message || error })).then(reply => {
         // A drop has replaced this read; a chat that left the screen no longer needs it.
         if (gapRead !== job) return;
         gapRead = null;
         if (gap ? gaps.get(id) !== gap : !focused.includes(id)) { readNext(); return; }
         const failed = !reply?.ok ? String(reply?.error || 'History request failed') : reply.historyLimited ? 'history_limited' : '';
-        if (gap && !failed && (!Array.isArray(reply.rows) || reply.complete !== true || reply.sessionGeneration !== gap.generation)) readAfresh(id);
+        if (gap && !failed && (reply.complete !== true || reply.sessionGeneration !== gap.generation)) readAfresh(id);
         else if (gap && failed) gapPageFailed(id, gap, failed);
         else if (failed || reply.complete !== true) {
           Object.assign(read, { failures: read.failures + 1, failedAt: Date.now() });
@@ -373,9 +356,9 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     if (!gap || gap.before === null) return originOptions(id);
     let place = gap.before;
     const { onPage, ...origins } = originOptions(id);
-    return { ...origins, identify: true, beforeDaemonSeq: gap.before, gapPlace: () => gapPlace(id), onPage(stream, reply) {
+    return { ...origins, beforeDaemonSeq: gap.before, gapPlace: () => gapPlace(id), onPage(stream, reply) {
       onPage?.(stream, reply);
-      if (gaps.get(stream) === gap && gap.stopped && gap.before === place && Array.isArray(reply.rows)
+      if (gaps.get(stream) === gap && gap.stopped && gap.before === place && reply.complete === true
         && !reply.historyLimited && reply.sessionGeneration === gap.generation) {
         // A walk that failed goes on by itself again; one at the store's limit stops at once.
         gap.stopped = false;

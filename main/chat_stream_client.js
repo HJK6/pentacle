@@ -1131,8 +1131,7 @@ try {
   }
 
   // `deliver` receives the page for the renderer that asked; without it every renderer gets the page.
-  // `identify` asks for the identity of each row, so that a page can tell which ones it held.
-  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins, originsOnly, identify } = {}, deliver = undefined) {
+  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins, originsOnly } = {}, deliver = undefined) {
     const stream_id = String(streamId || '');
     const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
     const origins = includeThreadOrigins === true && !generation && this._primaryHistoryStream() === stream_id;
@@ -1169,8 +1168,7 @@ try {
       return { ok: true, stream_id, count: merged, received: events.length, complete, exhausted,
         nextBeforeDaemonSeq: events.length ? Math.min(...events.map(event => Number(event?.daemon_seq)).filter(Number.isFinite)) : null,
         ...(originEvents && { originEvents }), ...(limited && { historyLimited: true }),
-        ...(reply?.session_generation && { sessionGeneration: reply.session_generation }),
-        ...(identify === true && { rows: events.map(event => [event.daemon_seq, event.message_id ?? null, event.kind]) }) };
+        ...(reply?.session_generation && { sessionGeneration: reply.session_generation }) };
     } catch (err) {
       return { ok: false, error: err?.error || err?.message || String(err) };
     }

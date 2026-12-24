@@ -723,7 +723,7 @@ test('a history read below zero has no bound, for the daemon and for the check o
   }
 });
 
-test('a history answer names its generation, and its rows without their contents when a page asks', async (t) => {
+test('a history answer names its generation and says when the daemon limited it', async (t) => {
   const { client, ws } = openClient();
   t.after(() => client.destroy());
   sendFrame(ws, { type: 'snapshot', events: [], sessions: [] });
@@ -735,11 +735,9 @@ test('a history answer names its generation, and its rows without their contents
       complete: true, session_generation: 'one', events, ...more });
     return page;
   };
-  const reply = await read({ identify: true });
-  assert.deepEqual([reply.sessionGeneration, reply.rows], ['one', [[1, 'm-1', 'USER'], [2, null, 'ASSIST_TEXT']]]);
+  const reply = await read();
+  assert.deepEqual([reply.sessionGeneration, reply.historyLimited], ['one', undefined]);
   assert.equal(JSON.stringify(reply).includes('private'), false);
-  assert.equal((await read()).rows, undefined);
-  assert.equal(ws.sent.at(-1).identify, undefined, 'the daemon is asked as before');
   const limited = await read({}, { events: [], history_limited: true });
   assert.deepEqual([limited.historyLimited, limited.exhausted], [true, false]);
 });

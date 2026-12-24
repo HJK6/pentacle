@@ -16,8 +16,7 @@ const INITIAL_HISTORY_EVENTS = 64;
 
 function generationOf(options) {
   return { ...(options?.generation && { generation: String(options.generation) }),
-    ...(options?.includeThreadOrigins === true && { includeThreadOrigins: true }),
-    ...(options?.identify === true && { identify: true }) };
+    ...(options?.includeThreadOrigins === true && { includeThreadOrigins: true }) };
 }
 
 function ensureChatEventsLoaded(streamState, streamId, cc, logger = console, options = {}) {
@@ -116,8 +115,9 @@ async function requestOlderHistory(streamState, streamId, cc, logger = console, 
       options.onPage?.(id, reply);
       paging.paged = true;
       const next = Number.isFinite(reply.nextBeforeDaemonSeq) ? reply.nextBeforeDaemonSeq : null;
-      // Preserve the earliest known boundary even at the true start.
-      if (next !== null && (paging.cursor === null || next < paging.cursor)) paging.cursor = next;
+      // Preserve the earliest known boundary even at the true start. A page of an open gap does
+      // not say where the older pages begin when nothing has said it yet.
+      if (next !== null && (paging.cursor === null ? !Number.isFinite(options.beforeDaemonSeq) : next < paging.cursor)) paging.cursor = next;
       if (reply.historyLimited) return options.singlePage ? { ok: false } : undefined;
       if (next === null || reply.exhausted) paging.exhausted = true;
       else if (!Number.isFinite(options.beforeDaemonSeq) || next <= paging.cursor) paging.exhausted = false;

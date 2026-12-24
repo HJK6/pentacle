@@ -198,13 +198,22 @@ test('a live row that comes before the answer does not close the gap', async t =
   assert.deepEqual(s.missing(37), []);
 });
 
-for (const [what, change] of Object.entries({
-  kind: (event: Row) => { event.kind = 'SYSTEM'; }, 'message id': (event: Row) => { event.message_id = `other-${event.daemon_seq}`; } })) {
-  test(`a row with a held sequence but another ${what} is not a known row`, async t => {
-    const s = await open(t, 100);
-    s.saved[CHAT].slice(-16).forEach(change);
-    await s.drop(0);
-    assert.deepEqual(shape(s.reads), [[16, null, 16], [64, 85, 64]]);
+// The answer was made before the live rows and comes after them. Ten of them, more than the walk goes back for.
+for (const primary of [null, CHAT]) for (const [when, page] of [['before the first answer', null], ['between two pages of the walk', 235]] as const) {
+  test(`live rows after a reconnect, ${when}, hide no missed row, ${primary ? 'assistant' : 'ordinary'} chat`, async t => {
+    const s = await open(t, 100, { primary });
+    s.answers.hold = read => read.before === page;
+    await s.drop(150);
+    assert.deepEqual([s.held.length, s.reads.at(-1)!.before], [1, page]);
+    for (let i = 0; i < 10; i++) s.live();
+    s.answers.hold = null;
+    s.held.splice(0).forEach(release => release());
+    await flush();
+    assert.deepEqual(s.reads.map(read => read.before), [null, 235, 171, 107]);
+    assert.deepEqual([s.missing(37), Math.max(...s.seqs())], [[], 260]);
+    assert.equal(new Set(s.seqs()).size, s.seqs().length, 'no row twice');
+    await s.drop(3);
+    assert.deepEqual([shape(s.reads), s.missing(37)], [[[16, null, 16]], []]);
   });
 }
 
@@ -223,9 +232,9 @@ test('after a new session generation the older pages go on below the new page', 
   assert.deepEqual(s.missing(1), []);
 });
 
-test('an answer without row identities, from an older Web server, reads the ordinary newest page', async t => {
+test('an answer without a session generation, from an older Web server, reads the ordinary newest page', async t => {
   const s = await open(t, 100), ask = s.client.requestStreamEvents.bind(s.client);
-  s.client.requestStreamEvents = async (args: any, deliver: any) => { const { rows, ...reply } = await ask(args, deliver); return reply; };
+  s.client.requestStreamEvents = async (args: any, deliver: any) => { const { sessionGeneration, ...reply } = await ask(args, deliver); return reply; };
   await s.drop(0);
   assert.deepEqual(shape(s.reads), [[16, null, 16], [64, null, 64]]);
 });
@@ -541,6 +550,21 @@ test('a chat that was empty when it opened takes the place of its older pages fr
   assert.deepEqual(s.missing(1), []);
 });
 
+test('Earlier messages asks for no page again after it went on with a failed walk in a chat that was empty when it opened', async t => {
+  const s = await open(t, 0);
+  for (let i = 0; i < 10; i++) s.live();
+  s.answers.edit = (frame, asked) => asked.before_daemon_seq === 295 ? { type: 'request_stream_events.error', request_id: frame.request_id, error: 'busy' } : frame;
+  await s.drop(300);
+  await s.wait(MINUTE);
+  s.answers.edit = null;
+  s.reads.length = 0;
+  await s.history.loadOlder(CHAT, () => true);
+  await flush();
+  while (s.history.hasOlder(CHAT)) await s.history.loadOlder(CHAT, () => true);
+  assert.deepEqual(s.reads.map(read => read.before), [295, 231, 167, 103, 39]);
+  assert.deepEqual(s.missing(1), []);
+});
+
 test('a full store that is a row short after a message was taken back still knows what it pushed out', async t => {
   const s = await open(t, 100);
   for (let i = 0; i < 1300; i++) s.live();
@@ -617,6 +641,55 @@ test('a chat that holds fewer rows than it has read walks down to the place of i
   await allOlder(s);
   assert.deepEqual(s.missing(1), []);
 });
+
+test('the walk does not go past the place of the older pages when the chat also holds rows below it', async t => {
+  const s = await open(t, 0);
+  s.answers.hold = () => true;
+  await s.drop(66);                                   // the page with 3..66 is on its way
+  s.lose(); s.save(200, CHAT, EMPTY);
+  s.answers.hold = null;
+  await s.back();                                     // the newest page, 203..266, has nothing the store takes
+  s.held.splice(0).forEach(release => release());
+  await flush();
+  s.history.focus([CHAT]);
+  assert.deepEqual([Math.min(...s.seqs()), Math.max(...s.seqs())], [3, 66]);
+  await s.drop(5);
+  assert.deepEqual(shape(s.reads), [[16, null, 16], [64, 256, 64]]);
+  await allOlder(s);
+  assert.deepEqual(s.reads.map(read => read.before), [null, 256, 203, 139, 75, 11]);
+  assert.deepEqual(s.missing(1), []);
+});
+
+test('older pages that were read to the end do not lengthen the walk', async t => {
+  const s = await open(t, 300);
+  await allOlder(s);
+  assert.deepEqual(s.missing(1), []);
+  await s.drop(0);
+  assert.deepEqual(shape(s.reads), [[16, null, 16]]);
+  await s.drop(30);
+  assert.deepEqual(shape(s.reads), [[16, null, 16], [64, 315, 64]]);
+  assert.deepEqual([s.missing(1), s.history.hasOlder(CHAT)], [[], false]);
+});
+
+// With few rows held the 8th newest is one of the older rows, and the walk needs a second page.
+for (const [what, empty, walk] of [['many', 0, [[16, null, 16]]], ['few', 62, [[16, null, 16], [64, 359, 64]]]] as const) {
+  test(`older pages that are read between two drops are neither lost nor read again, ${what} rows held`, async t => {
+    const s = await open(t, 0);
+    s.lose(); s.save(300); s.save(empty, CHAT, EMPTY); s.save(2); await s.back();
+    assert.equal(s.seqs().length, 64 - empty);
+    const top = 302 + empty, place = top - 63;
+    await s.drop(5);
+    s.reads.length = 0;
+    await s.history.loadOlder(CHAT, () => true);
+    assert.deepEqual(shape(s.reads), [[64, place, 64]]);
+    await s.drop(5);
+    assert.deepEqual(shape(s.reads), walk);
+    s.reads.length = 0;
+    await allOlder(s);
+    assert.equal(s.reads[0].before, place - 64);
+    assert.deepEqual(s.missing(1), []);
+  });
+}
 
 test('the end of a walk leaves a newer place of the older pages alone', async t => {
   const s = await open(t, 0);
@@ -738,7 +811,9 @@ async function randomRun(seed: number, steps: string[]) {
 
 test('random runs: no row is lost, none comes twice and no page is asked for in vain', async t => {
   const from = Number(process.env.RANDOM_SEED || 1), runs = Number(process.env.RANDOM_RUNS || 200), failed: string[] = [];
-  for (let seed = from; seed < from + runs; seed++) {
+  // These two once read pages twice.
+  const seeds = [...(process.env.RANDOM_SEED ? [] : [50449, 53026]), ...Array.from({ length: runs }, (_, i) => from + i)];
+  for (const seed of seeds) {
     const steps: string[] = [];
     try { await randomRun(seed, steps); } catch (error: any) { failed.push(`seed ${seed}: ${error?.message || error}\n  ${steps.join(' | ')}`); }
   }
