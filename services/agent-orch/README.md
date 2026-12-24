@@ -240,7 +240,7 @@ observed identities stays independent of fresh-launch admission.
 
 A non-handoff `agent-orch spawn` (immediate or scheduled) with no `--model` prints one
 stderr line before the RPC naming the tuple it resolved, for example
-`agent-orch spawn: WARNING: no --model given; using the claude default claude-opus-4-8/high. …`.
+`agent-orch spawn: WARNING: no --model given; using the claude default claude-opus-5-6/high. …`.
 Pass `--model` to choose a tier, or give the host a cheaper default, for example
 `{"schema_version": 1, "host_overrides": {"<host>": {"claude": {"model": "claude-haiku-5-5", "effort": "high"}}}}`.
 Stdout and the exit code are unchanged.
@@ -824,7 +824,7 @@ Web chat shows the successor’s initial prompt as a **System handoff** note. Ex
 
 The daemon keeps one record per source seat generation, authenticated by that seat's token when it sends its own handoff. The spawn claim writes it atomically, before any pane exists, and it names the one successor: its stream and the generation it opens under. Keys are kept only as evidence and decide nothing, so handoffs without a key or request id are bound the same way, and seats that share a key keep separate records. Once a generation has a record, every other handoff request for it is refused with `handoff_replacement_unproved`, `earlier_key` and `earlier_successor`, whatever its key or payload. Only an exact replay of the admitted request returns that attempt. A reopened source has a new generation and its own record, and a token of the earlier generation is refused. A request refused before its claim, such as a blocked account pool, made no seat, so a corrected request may follow it. An attempt that reached its claim and then failed is never replaced automatically, even when no pane or process remains: its initial prompt travels at boot, before the handoff finishes, so the seat may already have worked, and a detached child reparented to PID 1 can leave the source's process group and session, so no supported host proves cleanup. Spawn records and pane or process observations can only refuse a replacement, never authorize one. A missed reply is never grounds for a second launch; automatic replacement on timeout would need a successor that starts inert until the daemon admits it, which does not exist. Before moving children, prompts, work lanes, watches, custody or authority, the daemon checks that the successor is the recorded one at the recorded generation. A seat that is not gets no authority, then is closed through the normal session close, and the source keeps working. The source stays open on its current account and the cached request is kept. Escalate to the release owner, who disposes of the earlier attempt; there is no verb for that disposal yet, and records are never pruned. Automatic Daff recovery follows the same rule: it retries only attempts refused before their claim, and on `handoff_replacement_unproved` it stops at once, marks Daff degraded and tells the primary once. Roll out the daemon before this CLI and roll them back together: an older daemon keeps no records and would launch a changed request. A cache written by an older CLI has no intent digest and always replays.
 
-For Claude spawns, `opus-5.5` and `opus-5` select `claude-opus-5-5`. The full ID `claude-opus-5` still selects Opus 5. The bare `opus` alias and omitted-Claude default remain Opus 4.8.
+For Claude spawns, `opus`, `opus-5` and `opus-5.6` select `claude-opus-5-6`, which is also the omitted-Claude default. `sonnet` and `sonnet-5.6` select `claude-sonnet-5-6`. `opus-5.5` and `sonnet-5.5` still select `claude-opus-5-5` and `claude-sonnet-5-5`. The full IDs `claude-opus-5` and `claude-opus-4-8` still select Opus 5 and Opus 4.8.
 
 For legacy handoffs, each omitted tuple flag inherits the retiring row's observed `provider`, `effective_model`, or `effective_effort`. Missing source/effective metadata fails closed. Explicit aliases are canonicalized through the shared spawn catalog. A canonical tuple change proceeds and emits one `WARNING` naming the exact changed fields, prior tuple, and requested tuple. `--confirm-model-change` only suppresses that warning. Handoffs with [model routing](#model-routing) send the declared work and source lineage for daemon resolution.
 
@@ -1081,7 +1081,7 @@ A recurring rule is a durable daemon row, not a launchd job: it survives daemon 
 
 ```bash
 agent-orch schedule recurring add --name "Nightly retro" --every daily --at-time 02:00 \
-  --provider claude --model claude-sonnet-5-5 --effort high --visibility hidden \
+  --provider claude --model claude-sonnet-5-6 --effort high --visibility hidden \
   --spec-id <repo>__<topic> --objective "Nightly retro" \
   --initial-prompt "Run the retro and report with --terminate."
 agent-orch schedule recurring add --name "Weekday brief" --every weekdays --at-time 08:00 --tz America/New_York ...
