@@ -1687,8 +1687,11 @@ class WindowSchedule:
                   _decode(created[0], {}).get("owner_session_generation") if created else None}
         name = self._prompt_preview(str(rule["name"])) if rule else str(recurring_id or schedule_id)
         notice = f"schedule-failed:{schedule_id}"
+        code = schedule["last_error_code"]
+        # A Cursor refusal reads as its sentence; the code stays on the schedule row.
+        reason = REFUSALS[code] if schedule.get("resolved_provider") == "cursor" and code in REFUSALS else f"{code}."
         body = (f'Scheduled job "{name}" did not start for {schedule["fires_at_utc"]}. '
-                f'Reason: {schedule["last_error_code"]}. This run will not be retried.')
+                f'Reason: {reason} This run will not be retried.')
         if rule_id:
             body += f" Inspect it with agent-orch schedule recurring get {rule_id}"
         _insert_outbound_notice_conn(

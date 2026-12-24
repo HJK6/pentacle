@@ -35,6 +35,9 @@ failed turn or a malformed usage vector adds nothing (the latter adds
 enter a percent-of-limit, pricing or rollup calculation (including the
 rollup's `--attempt-manifest` test health); read them
 with `agent-orch inspect <stream> --json` under `session.usage.tokens`.
+A Cursor seat still counts as activity on its host: the calibration's
+retired-host check treats a host with an open Cursor seat, or a Cursor usage
+row from the last 7 days, as live, as it does for every provider.
 
 ## Reading a snapshot
 

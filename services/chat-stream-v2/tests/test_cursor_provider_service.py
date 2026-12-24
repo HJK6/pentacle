@@ -728,3 +728,30 @@ def test_resume_uses_the_stored_model_unless_one_is_given(stub, seats):
     assert option(argv_of(command), '--model') == 'cursor-extra'
     command, _, _ = resolve(ctl, {'_cursor_resume': {**stored, 'model': None}})
     assert option(argv_of(command), '--model') == 'auto'
+
+
+@pytest.mark.parametrize('provider,model,effort,code', [
+    ('cursor', 'auto', 'default', 'cursor_not_authenticated'),
+    ('cursor', 'auto', 'default', 'provider_executable_missing'),
+    ('codex', 'gpt-6.2-sol', 'high', 'provider_executable_missing'),
+])
+def test_alert_for_a_failed_recurring_start(tmp_path, provider, model, effort, code):
+    """A recurring Cursor start that is refused alerts with the sentence; other providers keep the code."""
+    from test_recurring_failed_start import alerts, due_occurrence, harness
+    from test_window_schedule_contract import FakeSpawn
+
+    class Refusing(FakeSpawn):
+        async def spawn(self, msg, _local_host):
+            raise VerbError(code, cursor_admission.cursor_refusal(code))
+
+    store, _sessions, _comms, _spawn, surface = harness(tmp_path)
+    surface.spawnctl = Refusing()
+    try:
+        _, sid = due_occurrence(surface, store, provider=provider, model=model, effort=effort)
+        with pytest.raises(VerbError):
+            asyncio.run(surface._fire_schedule(sid))
+        [alert] = alerts(store)
+        reason = SENTENCES[code] if provider == 'cursor' else f'{code}.'
+        assert f'Reason: {reason} This run will not be retried.' in alert['body']
+    finally:
+        store.stop()
