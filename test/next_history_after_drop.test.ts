@@ -614,7 +614,9 @@ for (const again of [false, true]) test(`Earlier messages sets no place before t
   const s = await open(t, 0);
   s.answers.edit = frame => ({ type: 'request_stream_events.error', request_id: frame.request_id, error: 'busy' });
   await s.drop(10);
-  for (let i = 0; i < 1350; i++) s.live();
+  // Short rows: while the read keeps failing, the page looks through all rows held after each new one.
+  for (let i = 0; i < 1350; i++) s.live(CHAT, { text: 'Row' });
+  assert.deepEqual([s.seqs().length, Math.min(...s.seqs()), Math.max(...s.seqs())], [1200, 161, 1360], 'the store is full and let go of 11..160');
   if (!again) await s.drop(100);
   assert.equal(s.history.hasOlder(CHAT), false);
   await s.history.loadOlder(CHAT, () => true);
