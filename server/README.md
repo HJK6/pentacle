@@ -302,9 +302,10 @@ profile-switching UX.
 ## Build
 
 `npm run build:web` writes the app, Design embed and their assets to
-`renderer/dist/web/`. The host freezes the public files at startup and hashes
-the served HTML, JavaScript and CSS for the build ID. Rebuild and restart the
-host to activate a change. Classic entry points and bundles are no longer served.
+`renderer/dist/web/`, minified. For readable names in the browser's console,
+build with `node scripts/build-web.js` instead. The host freezes the public
+files at startup and hashes the served HTML, JavaScript and CSS for the build
+ID. Rebuild and restart the host to activate a change. Classic entry points and bundles are no longer served.
 
 ## Composer drafts
 

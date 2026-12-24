@@ -7,6 +7,7 @@ const { mountNewChatForm } = require('./new_chat');
 const { statusRollup, nextMode } = require('./status_card');
 const { createTerminalView, disposeTerminalView } = require('../terminal_view');
 const { createTerminalPaste } = require('../terminal_paste');
+const { holdTyping } = require('./terminal_library');
 const { mountWorkingRow, modelAndEffort } = require('./chat_status');
 const { mountThreadStatus } = require('./thread_summary_view');
 const { setLaneHue } = require('./thread_filing');
@@ -20,7 +21,7 @@ const TICK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke
 // store remains the source for transcript/status, and drafts stay per stream.
 function mountChatCard(stage, { key, slot, icons, node, button, sessions, store, cc, config,
   drafts, history, paintTranscript, attachTranscript, transcriptPlace, catalogLoader,
-  hostPresentation, terminalDeps, onClose, onFullScreen, onStarted, onUse, onSwitch, nameFor, recorderOptions, onMode,
+  hostPresentation, loadTerminal, onClose, onFullScreen, onStarted, onUse, onSwitch, nameFor, recorderOptions, onMode,
   onRename, onDelete, canEdit, isPending, knownHosts = () => [] }) {
   const env = stage.ownerDocument.defaultView;
   const card = node('section', 'card chat-card', stage);
@@ -75,12 +76,15 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   summaryView.setEnabled(false);
   let thread = null, newChatControl = null, selection = 0, restoredScroll = null;
   let terminal = null, terminalGeneration = 0, terminalQueue = Promise.resolve();
+  let held = null; // what is typed until the terminal is attached
   const session = () => sessions().find(s => s.stream_id === selected) ??
     (admitted?.stream_id === selected ? admitted : null);
   const getSessionName = s => nameFor(s);
 
   function disposeTerminal() {
     terminalGeneration++;
+    held?.remove();
+    held = null;
     if (!terminal) return;
     const previous = terminal;
     terminal = null;
@@ -90,14 +94,16 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   }
 
   async function openTerminal(s) {
-    if (terminal || card.hidden || !s) return;
+    // A layout pass, such as a window resize, leaves an opening terminal alone.
+    if (terminal || held || card.hidden || !s) return;
     const generation = ++terminalGeneration;
-    await terminalQueue;
-    if (generation !== terminalGeneration || card.hidden || mode !== 'terminal') return;
     terminalMount.replaceChildren();
+    held = holdTyping(terminalMount);
+    const [library] = await Promise.all([loadTerminal(), terminalQueue]);
+    if (generation !== terminalGeneration || card.hidden || mode !== 'terminal') return;
     const style = env.getComputedStyle(stage.ownerDocument.documentElement);
     const css = name => style.getPropertyValue(name).trim();
-    const view = createTerminalView(terminalMount, { background: css('--term-bg'), foreground: css('--term-text'), cursor: css('--accent') }, terminalDeps);
+    const view = createTerminalView(terminalMount, { background: css('--term-bg'), foreground: css('--term-text'), cursor: css('--accent') }, library);
     terminal = view;
     await new Promise(resolve => env.requestAnimationFrame(resolve));
     if (generation !== terminalGeneration) return;
@@ -112,6 +118,8 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     const paneId = await terminalQueue;
     if (generation !== terminalGeneration) return;
     view.paneId = paneId;
+    held.release(text => { cc.exitCopyMode(slot); cc.writePty(slot, text); }, () => view.term.focus());
+    held = null;
     view.observer = new env.ResizeObserver(() => {
       if (!isCurrent()) return;
       const {cols, rows} = view.term;

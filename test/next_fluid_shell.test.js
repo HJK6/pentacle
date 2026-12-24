@@ -59,6 +59,7 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
     attachCustomKeyEventHandler() {}
     onData(fn) { this.type = fn; }
     write(content) { this.element.textContent += content; }
+    focus() { calls.push(['focus']); }
     dispose() { this.element.remove(); }
   }
   class Addon { fit() {} onContextLoss() {} }
@@ -100,7 +101,10 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
   onData = (slot, data) => ptyData?.(slot, data);
   window.Function('require', fs.readFileSync(entry,'utf8'))(id => {
     if (id === '../web_cc') return { installWebCc() {} };
-    if (id.startsWith('@xterm/')) return { Terminal: Term, FitAddon: Addon, Unicode11Addon: Addon, WebglAddon: Addon };
+    if (id === './terminal_library') return { createTerminalLibrary(env, { onFailure }) {
+      const library = { Terminal: Term, FitAddon: Addon, Unicode11Addon: Addon, WebglAddon: Addon };
+      return { load: async () => { try { await window.terminalLoad?.(); } catch (error) { onFailure(); throw error; } return library; } };
+    } };
     return entryRequire(id);
   });
   const $ = css => window.document.querySelector(css);
@@ -301,6 +305,96 @@ test('a card closed or turned back to its thread during the drop opens no termin
   s.drop(); s.press('chat', 'Terminal'); await turns();
   s.restore(); await turns();
   assert.deepEqual([s.opened, s.host()], [['a', 'b', 'a'], [[0, 'a']]]);
+});
+
+// A shell whose terminal library loads only when the test says so.
+async function slowTerminal(t) {
+  const loads = [];
+  const s = openShell(t, 1440, null, false, window => {
+    window.terminalLoad = () => new Promise((resolve, reject) => loads.push({ resolve, reject }));
+    window.__PENTACLE_CONFIG__ = { buildId: 'one' };
+  });
+  const settle = async () => { for (let i = 0; i < 6; i++) await flush(); };
+  await settle(); s.choose('a');
+  s.$('[data-pane=chat] [aria-label=Terminal]').click();
+  await settle();
+  const called = name => s.calls.filter(call => call[0] === name);
+  return { s, loads, settle, called, pane: s.$('[data-pane=chat] .terminal') };
+}
+
+test('typing and a resize while the terminal code loads are kept, and the terminal opens once', async t => {
+  const { s, loads, settle, called, pane } = await slowTerminal(t);
+  assert.equal(pane.hidden, false);
+  assert.equal(pane.textContent, '', 'the pane is the empty terminal it already is while a session attaches');
+  assert.deepEqual(called('create'), []);
+  const field = pane.querySelector('textarea');
+  field.focus(); field.value = 'ls\n';
+  s.window.innerWidth = 1300; s.window.dispatchEvent(new s.window.Event('resize'));
+  await settle();
+  assert.equal(loads.length, 1, 'a layout pass does not start over');
+  assert.equal(pane.querySelector('textarea').value, 'ls\n');
+  loads[0].resolve(); await settle();
+  assert.deepEqual(called('create'), [['create', 0, 'a', 'local', 72, 24]]);
+  assert.deepEqual(called('write'), [['write', 0, 'ls\r']]);
+  assert.equal(called('focus').length, 1, 'typing goes on in the terminal');
+  assert.equal(pane.querySelector('textarea'), null);
+});
+
+test('a terminal whose code cannot load says so, offers a newer build and opens on the next try', async t => {
+  const { s, loads, settle, called, pane } = await slowTerminal(t);
+  s.window.servedBuild = { buildId: 'two' };
+  loads[0].reject(new Error('Unable to open terminal')); await settle();
+  assert.equal(pane.textContent, 'Unable to open terminal');
+  assert.ok(s.$('.rail .update-button'));
+  assert.deepEqual(called('create'), []);
+  const toggle = s.$('[data-pane=chat] [aria-label=Terminal]');
+  toggle.click(); toggle.click(); await settle();
+  assert.equal(loads.length, 2);
+  loads[1].resolve(); await settle();
+  assert.equal(called('create').length, 1);
+  assert.equal(pane.textContent, '');
+});
+
+test('a card put away while its terminal code loads opens nothing until it shows its terminal again', async t => {
+  const { s, loads, settle, called, pane } = await slowTerminal(t);
+  s.choose('b');
+  const full = s.$('[data-pane=chat2] .fullscreen');
+  full.click(); await settle();
+  assert.equal(pane.closest('.chat-card').hidden, true);
+  loads[0].resolve(); await settle();
+  assert.deepEqual(called('create'), []);
+  full.click(); await settle();
+  assert.equal(pane.closest('.chat-card').hidden, false);
+  loads[1].resolve(); await settle();
+  assert.equal(called('create').length, 1, 'a card that comes back in terminal view loads it by itself');
+});
+
+for (const order of ['before', 'after']) test(`a drop while the terminal code loads leaves one live terminal when the code arrives ${order} the connection`, async t => {
+  const s = terminalLink(t), loads = [];
+  s.window.terminalLoad = () => new Promise(resolve => loads.push(resolve));
+  await flush(); s.choose('a'); s.press('chat', 'Terminal'); await turns();
+  assert.equal(loads.length, 1);
+  s.drop(); await turns();
+  assert.match(s.terminal('chat').textContent, /^Connection lost\./);
+  if (order === 'before') { loads.forEach(done => done()); await turns(); }
+  assert.match(s.terminal('chat').textContent, /^Connection lost\./, 'the code that arrives meanwhile opens nothing');
+  s.restore(); await turns();
+  loads.forEach(done => done()); await turns();
+  assert.deepEqual([s.opened, s.host()], [['a'], [[0, 'a']]]);
+  s.onData(0, 'alive');
+  assert.equal(s.terminal('chat').textContent, 'alive');
+});
+
+test('a terminal asked for during a drop whose code arrives after it opens once, and a card closed meanwhile opens none', async t => {
+  const s = terminalLink(t), loads = [];
+  s.window.terminalLoad = () => new Promise(resolve => loads.push(resolve));
+  await flush(); s.choose('a'); s.choose('b'); await turns();
+  s.drop();
+  s.press('chat', 'Terminal'); s.press('chat2', 'Terminal'); await turns();
+  s.press('chat2', 'Close');
+  s.restore(); await turns();
+  loads.forEach(done => done()); await turns();
+  assert.deepEqual([s.opened, s.host()], [['a'], [[0, 'a']]]);
 });
 
 test('fluid shell sidebar reads storage and mark preserves the hidden chat beneath its overlay', async t => {

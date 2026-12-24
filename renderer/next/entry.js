@@ -6,10 +6,7 @@ require('../web_cc').installWebCc();
 const { filterSidebarSessions } = require('../sidebar_filter');
 const { uniqueAssistantComposite } = require('../workspace_layout');
 const { createSpawnCatalogLoader } = require('../spawn_catalog_loader');
-const { Terminal } = require('@xterm/xterm');
-const { FitAddon } = require('@xterm/addon-fit');
-const { Unicode11Addon } = require('@xterm/addon-unicode11');
-const { WebglAddon } = require('@xterm/addon-webgl');
+const { createTerminalLibrary } = require('./terminal_library');
 const layout = require('./layout');
 const pictures = require('./picture');
 const { createDesignViewer } = require('./design_viewer');
@@ -228,10 +225,12 @@ const chatWindow = createChatWindow({
     },
   },
 });
+// A build that no longer has this page's terminal files is a newer one: offer it at once.
+const terminalLibrary = createTerminalLibrary(window, { onFailure: () => checkForUpdate() });
 const cards = Object.fromEntries(['chat', 'chat2'].map((key, slot) => [key, mountChatCard(stage, {
   key, slot, icons, node, button, sessions, store, cc, config, drafts, history: chatHistory,
   paintTranscript, attachTranscript, transcriptPlace, catalogLoader, hostPresentation,
-  terminalDeps: { Terminal, FitAddon, Unicode11Addon, WebglAddon },
+  loadTerminal: terminalLibrary.load,
   onClose: closeCard, onFullScreen: toggleChatFullScreen, onStarted: admitChat, onUse: usePane,
   // The header offers only what renameChat and deleteChat will act on.
   onRename: renameChat, onDelete: deleteChat, canEdit: s => !isProtected(s) && visibleChats().some(row => row.stream_id === s.stream_id),
