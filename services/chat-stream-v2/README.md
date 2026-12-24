@@ -313,6 +313,17 @@ legacy queue rows receive no inferred identity or backfill.
 `agent-orch ledger get <tell_id>` remains read-only. Do not resend or manually
 terminalize a pending notice to obtain fresh debt delivery.
 
+## Where a wait for proof reads
+
+A send or tell that waits for its USER event polls the history reader, not the
+writer, so a wait does not hold up other writes. A prompt found there counts:
+the reader only sees committed rows. A missing one never does: the reader may be
+behind a write that is still queued. The question that ends a wait as unproved
+therefore goes to the writer, behind every write queued before it. Where a limit
+cuts reads off, the last 0.5 s (`PROOF_WRITER_RESERVE_S`) is kept for it. A poll
+the reader has not answered after 0.1 s (`PROOF_READER_WAIT_S`), and any read
+that fails there, goes to the writer at once. Single lookups stay on the writer.
+
 ## Proof-pending settlement
 
 A committed delivery whose arrival is never proved settles once, 30 minutes

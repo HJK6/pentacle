@@ -26,6 +26,11 @@ PROOF_TERMINAL_BOUND_S = 20.0
 # notice classification do not inherit the spawn-only tail allowance.
 SPAWN_SUBMISSION_PROOF_BOUND_S = 120.0
 PROOF_POLL_S = 0.25
+#: A poll waits this long for the history reader, then asks the writer.
+PROOF_READER_WAIT_S = 0.1
+#: The end of a wait for proof kept for questions to the writer, which alone may
+#: leave a prompt unproved.
+PROOF_WRITER_RESERVE_S = 0.5
 
 # The single non-fatal wire status for a durably-committed action (paste left
 # the composer, no active draft) whose async USER-event proof has not yet
@@ -88,6 +93,26 @@ def system_submission_matches(event: dict[str, Any], expected_text: str) -> bool
     )
 
 
+async def proof_tail(store: Any, stream_id: str, *, final: bool, **args: Any) -> list[dict[str, Any]]:
+    """Post-watermark rows. A found prompt counts from any committed snapshot. A
+    missing one is only worth another poll until a `final` read, on the writer,
+    has seen every write queued before it."""
+    read = None if final else getattr(store, "read_session_event_tail_for_proof", None)
+    if read is not None:
+        rows = await read(stream_id, wait_s=PROOF_READER_WAIT_S, **args)
+        if rows is not None:
+            return rows
+    return await store.fetch_session_event_tail_for_proof(stream_id, **args)
+
+
+def _poll_step(deadline: float) -> float:
+    """Sleep to the next poll, never past the start of the writer's reserve."""
+    remaining = deadline - time.monotonic()
+    if remaining > PROOF_WRITER_RESERVE_S:
+        remaining -= PROOF_WRITER_RESERVE_S
+    return min(PROOF_POLL_S, max(0.0, remaining))
+
+
 @dataclass(frozen=True)
 class EventWatermark:
     stream_id: str
@@ -135,7 +160,7 @@ class DurableUserEventProof:
             return 0
 
     async def _read(
-        self, stream_id: str, *, after: int | None, timeout_s: float | None = None,
+        self, stream_id: str, *, after: int | None, timeout_s: float | None = None, final: bool = True,
     ) -> tuple[str, Any, str]:
         if timeout_s is not None and float(timeout_s) <= 0:
             return "unreachable", [], "event_store_deadline_expired"
@@ -149,8 +174,8 @@ class DurableUserEventProof:
         try:
             read = (
                 self.store.fetch_session_event_watermark(stream_id)
-                if after is None else self.store.fetch_session_event_tail_for_proof(
-                    stream_id, limit=500, after_daemon_seq=after,
+                if after is None else proof_tail(
+                    self.store, stream_id, final=final, limit=500, after_daemon_seq=after,
                 )
             )
             result = await (
@@ -166,9 +191,9 @@ class DurableUserEventProof:
         return "reachable", result, ""
 
     async def _events(
-        self, stream_id: str, *, after: int, timeout_s: float | None = None,
+        self, stream_id: str, *, after: int, timeout_s: float | None = None, final: bool = True,
     ) -> tuple[str, list[dict], str]:
-        state, events, reason = await self._read(stream_id, after=after, timeout_s=timeout_s)
+        state, events, reason = await self._read(stream_id, after=after, timeout_s=timeout_s, final=final)
         if state != "reachable":
             return state, [], reason
         # UI projection can expose an unproven native TELL as literal USER.
@@ -237,6 +262,7 @@ class DurableUserEventProof:
         expected_text: str,
         watermark: EventWatermark,
         timeout_s: float | None = None,
+        final: bool = True,
     ) -> EventProof:
         if watermark.stream_id != stream_id:
             return EventProof("unreachable", stream_id, watermark.daemon_seq, reason="watermark_stream_mismatch")
@@ -246,7 +272,7 @@ class DurableUserEventProof:
                 reason=watermark.reason or "event_watermark_unreachable",
             )
         state, events, reason = await self._events(
-            stream_id, after=watermark.daemon_seq, timeout_s=timeout_s,
+            stream_id, after=watermark.daemon_seq, timeout_s=timeout_s, final=final,
         )
         if state != "reachable":
             return EventProof("unreachable", stream_id, watermark.daemon_seq, reason=reason)
@@ -313,12 +339,13 @@ class DurableUserEventProof:
                     expected_text=expected_text,
                     watermark=watermark,
                     timeout_s=remaining,
+                    final=remaining <= PROOF_WRITER_RESERVE_S,
                 )
                 if observed.state not in {"pending", "unreachable"}:
                     return observed
                 if time.monotonic() >= deadline:
                     return observed
-                step = min(PROOF_POLL_S, max(0.0, deadline - time.monotonic()))
+                step = _poll_step(deadline)
                 if seen is None:
                     await asyncio.sleep(step)
                 else:
@@ -348,7 +375,7 @@ class DurableUserEventProof:
             if remaining <= 0:
                 return observed
             state, events, reason = await self._events(
-                stream_id, after=0, timeout_s=remaining,
+                stream_id, after=0, timeout_s=remaining, final=remaining <= PROOF_WRITER_RESERVE_S,
             )
             if state != "reachable":
                 observed = EventProof("unreachable", stream_id, 0, reason=reason)
@@ -391,4 +418,4 @@ class DurableUserEventProof:
                         )
                 else:
                     observed = EventProof("pending", stream_id, 0)
-            await asyncio.sleep(min(PROOF_POLL_S, max(0.0, deadline - time.monotonic())))
+            await asyncio.sleep(_poll_step(deadline))

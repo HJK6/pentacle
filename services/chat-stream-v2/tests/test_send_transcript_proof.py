@@ -819,7 +819,7 @@ def test_a_plain_transcript_send_makes_the_counted_round_trips_and_no_capture(tm
     assert finish["outcome"] == "landed" and finish["proof_polls"] == 1
 
 
-def test_an_operator_transcript_send_adds_the_one_tail_read(tmp_path):
+def test_an_operator_transcript_send_adds_one_tail_read_off_the_writer(tmp_path):
     import store_call_diag
     from test_account_pool_control import OPERATOR
     from test_send_round_trips import OPERATOR_COMMS
@@ -835,6 +835,12 @@ def test_an_operator_transcript_send_adds_the_one_tail_read(tmp_path):
                     names.append(store_call_diag.call_name(fn))
                 return await original(fn, **options)
             store.submit = submit
+            tails, read_tail = [], store.read_session_event_tail_for_proof
+
+            async def tail(*args, **options):
+                tails.append(await read_tail(*args, **options))
+                return tails[-1]
+            store.read_session_event_tail_for_proof = tail
 
             async def send():
                 owner.append(asyncio.current_task())
@@ -843,8 +849,9 @@ def test_an_operator_transcript_send_adds_the_one_tail_read(tmp_path):
             reply = await asyncio.ensure_future(send())
             store.submit = original
             assert reply["submission_confirmed"] is True, reply
-            assert len(names) == OPERATOR_COMMS + 1, "\n".join(names)
-            assert names.count("Store.fetch_session_event_tail_for_proof.locals.snapshot") == 1
+            assert len(names) == OPERATOR_COMMS, "\n".join(names)
+            assert not [name for name in names if "fetch_session_event_tail_for_proof" in name]
+            assert len(tails) == 1 and tails[0] is not None
             assert tmux.captures == 0
         finally:
             store.stop()

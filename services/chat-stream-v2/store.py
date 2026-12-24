@@ -3437,6 +3437,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self.read_diag, self.history_read_diag = self._advisory.diag, self._history.diag
         self.feature_read_diag, self.slow_read_diag = self._feature.diag, self._slow.diag
         self._history_binding = None
+        self._proof_reader_failed = False  # logged once
         self._start_error: BaseException | None = None
         self._columns: set[str] = set()
         # Written and read on the store thread after the composite projection
@@ -10425,8 +10426,17 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         ).fetchone() is not None)
 
     def _history_deliveries(self, conn, shared):
-        """Called only on the Store thread, inside the reader's savepoint."""
-        deliveries = conn.delivery_lookup.get(conn, shared=shared)
+        """Called on the connection's own thread, inside the reader's savepoint."""
+        if conn.history_reader:
+            from tell_proof import ProjectionDeliveries, ProjectionReuse
+            version = _history_delivery_key(conn)
+            if getattr(conn, "projection_version", None) != version:
+                conn.projection_deliveries = ProjectionDeliveries()
+                conn.projection_version = version
+            deliveries = conn.projection_deliveries
+            deliveries.reuse = deliveries.reuse or ProjectionReuse()
+        else:
+            deliveries = conn.delivery_lookup.get(conn, shared=shared)
         deliveries.reuse.enable_dispatch()
         deliveries.reuse.enable_exact_anchors()
         return deliveries
@@ -10472,18 +10482,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if newest_first is None:
                     return SessionEventPage(session_created_at=created_at,
                                             session_generation=session_generation)
-                if conn.history_reader:
-                    from tell_proof import ProjectionDeliveries, ProjectionReuse
-                    version = _history_delivery_key(conn)
-                    if getattr(conn, "projection_version", None) != version:
-                        conn.projection_deliveries = ProjectionDeliveries()
-                        conn.projection_version = version
-                    deliveries = conn.projection_deliveries
-                    deliveries.reuse = deliveries.reuse or ProjectionReuse()
-                    deliveries.reuse.enable_dispatch()
-                    deliveries.reuse.enable_exact_anchors()
-                else:
-                    deliveries = self._history_deliveries(conn, shared)
+                deliveries = self._history_deliveries(conn, shared)
                 try:
                     return SessionEventPage(reversed(_project_session_events_conn(
                         conn, newest_first, deliveries=deliveries, source_scope=(created_at, session_generation))),
@@ -10567,7 +10566,42 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self, stream_id: str, *, after_daemon_seq: int, limit: int, generation: str | None = None,
         physical_send: tuple[str, str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Read bounded proof rows in the current or requested lifecycle."""
+        """Read bounded proof rows in the current or requested lifecycle.
+
+        On the writer, so behind every write queued before it: only here may a
+        missing row end a wait for proof."""
+        snapshot = self._proof_tail_snapshot(
+            stream_id, after_daemon_seq=after_daemon_seq, limit=limit, generation=generation,
+            physical_send=physical_send)
+        return [] if snapshot is None else await self.submit(snapshot)
+
+    async def read_session_event_tail_for_proof(
+        self, stream_id: str, *, wait_s: float, after_daemon_seq: int, limit: int,
+        generation: str | None = None, physical_send: tuple[str, str, str] | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """The same rows from the history reader's committed snapshot, off the writer.
+
+        None when that reader has no answer within `wait_s`: there is none, it is
+        busy or it failed. The caller then asks the writer."""
+        if not self._shareable or self._history_binding is None:
+            return None
+        snapshot = self._proof_tail_snapshot(
+            stream_id, after_daemon_seq=after_daemon_seq, limit=limit, generation=generation,
+            physical_send=physical_send)
+        if snapshot is None:
+            return []
+        try:
+            async with asyncio.timeout(wait_s):
+                return await self.read_history(snapshot, deadline=time.monotonic() + wait_s)
+        except TimeoutError:
+            return None
+        except Exception:
+            if not self._proof_reader_failed:
+                self._proof_reader_failed = True
+                log.warning("proof read failed on the history reader; the writer answers", exc_info=True)
+            return None
+
+    def _proof_tail_snapshot(self, stream_id, *, after_daemon_seq, limit, generation, physical_send):
         from tell_proof import delivery_wire, input_origin
 
         read = self._session_event_page_reader(
@@ -10575,7 +10609,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             after_daemon_seq=after_daemon_seq,
         )
         if read is None:
-            return []
+            return None
 
         def snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             shared = not conn.in_transaction
@@ -10615,7 +10649,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     deliveries.reuse = None
                 conn.execute("RELEASE session_history_snapshot")
 
-        return await self.submit(snapshot)
+        snapshot.__qualname__ = "Store.fetch_session_event_tail_for_proof.<locals>.snapshot"
+        return snapshot
 
     async def fetch_session_event_watermark(self, stream_id: str) -> int:
         """Newest durable row in the current session, without decode/projection.

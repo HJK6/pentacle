@@ -76,6 +76,7 @@ from submission_events import (
     EventProof,
     EventWatermark,
     PROOF_FAST_WAIT_S,
+    proof_tail,
     RULING_NOT_PENDING,
     submission_text_matches,
     system_submission_matches,
@@ -1997,11 +1998,12 @@ class Comms:
             # codex's native-queue proof — a genuinely-queued message becomes a
             # confirmed landing rather than an inferred committed_pending_proof.
             if provider in ("codex", "claude") and await self._submission_event_proven(
-                stream_id, body, watermark,
+                stream_id, body, watermark, final=False,
             ):
                 return True
             if time.monotonic() >= deadline:
-                return False
+                return provider in ("codex", "claude") and await self._submission_event_proven(
+                    stream_id, body, watermark)
             await asyncio.sleep(SUBMISSION_EVIDENCE_POLL_S)
 
     def _ingest_reads(self, stream_id: str) -> bool:
@@ -2064,9 +2066,12 @@ class Comms:
                         and queue_map.claim(stream_id, body, proof.snapshot)):
                     proof.queued = True
                     return True
-                if await self._submission_event_proven(stream_id, body, watermark):
+                final = time.monotonic() >= proof.deadline
+                if await self._submission_event_proven(stream_id, body, watermark, final=final):
                     return True
                 remaining = proof.deadline - time.monotonic()
+                if remaining <= 0 and not final:
+                    continue
                 if remaining <= 0:
                     # A last map check, released with no await in between.
                     if (queue_map is not None and proof.snapshot is not None
@@ -2150,7 +2155,9 @@ class Comms:
             return False
         return all(token in text for token in _NOTICE_TOKEN_RE.findall(body))
 
-    async def _submission_event_proven(self, stream_id: str, body: str, watermark: int) -> bool:
+    async def _submission_event_proven(
+        self, stream_id: str, body: str, watermark: int, *, final: bool = True,
+    ) -> bool:
         """Preserved non-item4 general send/tell event receipt seam."""
         if not stream_id:
             return False
@@ -2160,8 +2167,8 @@ class Comms:
             source = getattr(timing, "physical_send", None)
             if source is not None:
                 send_proof["physical_send"] = (*source, body)
-        tail = await self.store.fetch_session_event_tail_for_proof(
-            stream_id, limit=500, after_daemon_seq=watermark, **send_proof,
+        tail = await proof_tail(
+            self.store, stream_id, final=final, limit=500, after_daemon_seq=watermark, **send_proof,
         )
         matches = [event for event in tail
             if self._daemon_seq(event) > watermark
