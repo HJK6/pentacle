@@ -3898,6 +3898,7 @@ test('the bound Chat draws a saved decision after its source message and opens t
   assert.equal(line.querySelector('.thread-event-number').textContent, 'P4');
   assert.match(line.previousElementSibling.textContent, /Use one shared tempo for the whole set/);
   assert.equal(line.querySelector('.thread-event-words').textContent, said.text);
+  assert.equal(line.getAttribute('data-hue'), 'cyan', "the thread's lane colour reaches the line in the bound Chat");
 });
 
 for (const bound of [true, false]) {

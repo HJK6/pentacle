@@ -252,3 +252,26 @@ test('the objective line and its log row draw one target mark, and the Status bu
   t.after(() => status.destroy?.());
   assert.ok(panel.querySelector('.thread-status-chip .thread-status-ring-track'), 'the Status button keeps its ring');
 });
+
+test('the thread\'s lane colour reaches the target mark on the line and on the log row, and follows a change', t => {
+  const view = mounted(t);
+  const aim = objective(2, 1), summary = held({ aim, events: [aim] });
+  view.chat.ledger({ history: history(message(1)), summary, hue: 'violet' });
+  const root = view.env.document.createElement('div');
+  renderThreadStatusContent(root, { hue: 'violet', summary: { ...summary, eventsLoaded: true } });
+  const colour = element => [element.getAttribute('data-hue'), element.style.getPropertyValue('--thread-lane-color')];
+  const [line] = view.lines();
+  assert.equal(colour(line)[0], 'violet');
+  assert.ok(colour(line)[1], 'the line carries the lane colour');
+  assert.deepEqual(colour(root), colour(line));
+  assert.equal(root.querySelector('.thread-status-dot.is-objective svg').getAttribute('stroke'), 'currentColor');
+  assert.equal(line.querySelector('.thread-event-mark svg').getAttribute('stroke'), 'currentColor');
+  // Both marks draw in currentColor, which the stylesheet takes from the lane colour of their carrier.
+  const css = require('node:fs').readFileSync('renderer/next/style.css', 'utf8');
+  for (const rule of ['.thread-event-line[data-hue],.thread-status-content[data-hue]{--thread-hue:var(--thread-lane-color,var(--thread-neutral))}',
+    '.thread-event-line.is-objective .thread-event-mark{color:var(--thread-hue,var(--dim))}',
+    '.thread-status-dot.is-objective{color:var(--thread-hue,var(--dim))}']) assert.ok(css.includes(rule), rule);
+  view.chat.updateSummary(summary, 'pink');
+  assert.equal(colour(view.lines()[0])[0], 'pink');
+  assert.notEqual(colour(view.lines()[0])[1], colour(root)[1]);
+});
