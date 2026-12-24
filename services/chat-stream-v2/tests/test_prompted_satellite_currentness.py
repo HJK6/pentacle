@@ -44,7 +44,7 @@ def exercise_prompted_qualification(tmp_path, monkeypatch, window):
             await runtime.run(lambda ledger: ledger.register(account))
             await seed_pin(runtime)
             await artifact_executor(runtime)
-            hosts = SimpleNamespace(ensure_reachable=AsyncMock(), tmux_for=lambda _: tmux, peers={})
+            hosts = SimpleNamespace(ensure_reachable=AsyncMock(), tmux_for=lambda _: tmux, peers={}, known=lambda name: name == host)
             ctl = SpawnCtl(store, sessions, tmux=tmux, hosts=hosts,
                            machine=launch.local_machine(host, cwd=str(tmp_path)))
             ctl.account_runtime = runtime
