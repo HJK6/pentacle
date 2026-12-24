@@ -1922,7 +1922,8 @@ To refresh labels without reading those windows again, use
 `rows` takes 1 to 500 different daemon sequences, and `request_id` at most 200
 printable characters. The rights and the proof of each row are those of the
 history page, and neither quoted text nor the scalar `thread_id` of an input is
-repeated. A row that is missing has no label for this reader: no thread, not
+repeated. The answer never carries a thread's `duty`, so keep the one you hold.
+A row that is missing has no label for this reader: no thread, not
 filed, merged away, not in this history or not accessible. An answer with
 labels is never longer than 65,536 bytes as sent. `next_row` then names the
 first row that did not fit, and a missing row says something only before it.

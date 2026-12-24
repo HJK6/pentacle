@@ -27,7 +27,7 @@ def _bytes(value):
 
 
 def _origin(conn, stream, sequence):
-    """The history page's own proof for one row. Its quoted text stays on that page."""
+    """The history page's own proof for one row. Its quoted text and any other fact stay on that page."""
     row = tags.bound_event(conn, sequence)
     if row is None or row["stream_id"] != stream:
         return None
@@ -39,10 +39,15 @@ def _origin(conn, stream, sequence):
     if origin is None:
         return None
     if origin["direction"] == "for":
-        origin = {"direction": "for", "thread_ids": origin.get("thread_ids") or [origin["thread_id"]]}
-    elif "parent" in origin:
-        origin["parent"].pop("preview")
-    return {"message_id": message, "thread_origin": origin}
+        label = {"direction": "for", "thread_ids": origin.get("thread_ids") or [origin["thread_id"]]}
+    elif origin["direction"] == "from":
+        label = {"direction": "from", "thread_id": origin["thread_id"]}
+        if "parent" in origin:
+            parent = origin["parent"]
+            label["parent"] = {key: parent[key] for key in ("stream_id", "message_id", "daemon_seq") if key in parent}
+    else:
+        return None
+    return {"message_id": message, "thread_origin": label}
 
 
 def _thread(conn, ledger, stream, identity, auth):
