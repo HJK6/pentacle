@@ -1,9 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import { ChatStoreController } from '../renderer/src/chat_store_controller';
 
-const require = createRequire(import.meta.url);
 const { createChatHistory, rowsFrom } = require('../renderer/next/chat_history');
 const shared = require('../main/chat_stream_client');
 
