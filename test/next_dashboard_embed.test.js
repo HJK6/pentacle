@@ -210,6 +210,32 @@ test('through the real loader a failed read keeps the card, the next read mounts
   assert.equal(timers.active.size, 0);
 });
 
+test('on the embed page a tick while a read is out reads nothing, and the first one after the answer reads again', async t => {
+  const dom = new JSDOM('<main id="app"></main>', { url: 'https://pentacle.example.ts.net/next/embed/dashboard/example-board', pretendToBeVisual: true });
+  t.after(() => dom.window.close());
+  const { window } = dom, root = window.document.getElementById('app'), timers = handTimers();
+  let release;
+  const adapter = fixtureAdapter(window, [new Promise(resolve => { release = resolve; }), { reading: 'second reading' }]);
+  Object.assign(window, { setInterval: timers.setInterval, clearInterval: timers.clearInterval,
+    fetch: async () => ({ ok: true, json: async () => ({ catalog: adapterCatalog }) }) });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await mountEmbeddedDashboard(window);
+  await flush();
+  assert.equal(adapter.reads, 1);
+  timers.tick();
+  timers.tick();
+  await flush();
+  assert.equal(adapter.reads, 1, 'a slow read stays the only one');
+  release({ reading: 'first reading' });
+  await flush();
+  assert.equal(root.querySelector('output').textContent, 'first reading');
+  timers.tick();
+  await flush();
+  assert.equal(adapter.reads, 2);
+  assert.equal(root.querySelector('output').textContent, 'second reading');
+  assert.equal(timers.active.size, 1);
+});
+
 test('on the embed page a board mounted again after a failed read meets an empty container, even when its adapter appends', async t => {
   const dom = new JSDOM('<main id="app"></main>', { url: 'https://pentacle.example.ts.net/next/embed/dashboard/example-board', pretendToBeVisual: true });
   t.after(() => dom.window.close());
