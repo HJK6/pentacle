@@ -157,6 +157,12 @@ DEFAULT_HISTORY_BYTES = 1024 * 1024
 #: WS frame ceiling — matches the server's WS_MAX_SIZE (4 MiB) so a large batch
 #: is bounded the same both ways.
 WS_MAX_SIZE = 4 * 1024 * 1024
+#: Chat events one push may carry, in encoded bytes. A frame over WS_MAX_SIZE closes
+#: the connection and would be sent again forever, so a pass starts no further record
+#: past the first bound and takes none past the second. A chat that found no room goes
+#: first in the next pass. The rest of the frame is for sources, usage and proofs.
+PUSH_EVENT_BYTES = 2 * 1024 * 1024
+PUSH_EVENT_BYTES_MAX = 7 * 1024 * 1024 // 2
 DEFAULT_PANE_SCROLLBACK = 80
 MAX_PANE_CAPTURE_BYTES = 128 * 1024
 #: Floor on seconds between self-update ATTEMPTS, so a checkout that keeps
@@ -528,6 +534,8 @@ class Satellite:
         self._usage_fences: dict[str, dict[str, str]] = {}
         self._pending_usage: dict[str, dict[str, object]] = {}
         self._pass_usage: dict[str, dict[str, object]] = {}
+        self._pass_event_bytes = 0
+        self._push_first = ''             # a chat that found no room in the last pass
         self._usage_path_streams: dict[str, set[str]] = {}
         self._child_reader = ChildReader()
         self._child_job = None
@@ -1225,6 +1233,7 @@ class Satellite:
         self._pass_recovery = []
         self._pass_sources = []
         self._pass_chat_gaps = []
+        self._pass_event_bytes = 0
         budget = self._collect_chat_recovery(budget, events, high_water)
         recovering_names = {
             tail.session_name for tail in self._recovering.values()
@@ -1233,11 +1242,12 @@ class Satellite:
                  (self._usage_fences.get(f'{self.config.host}:{tail.session_name}') or {}).get(
                      'session_generation', tail.binding.get('generation')) == tail.binding.get('generation')))
         }
+        push_first, self._push_first = self._push_first, ''
         # Newest-active session first: its current turns reach mobile ahead of a
         # quieter session's, and ahead of any session's older backlog.
         for name, pane in sorted(
             discovered.items(),
-            key=lambda kv: _mtime(kv[1].transcript_path),
+            key=lambda kv: (kv[0] == push_first, _mtime(kv[1].transcript_path)),
             reverse=True,
         ):
             if budget <= 0:
@@ -1629,6 +1639,20 @@ class Satellite:
                 payload['transcript_offset'] = end_offset
                 if st.recovery_range is not None:
                     payload['recovery_id'] = st.binding['checkpoint_id']
+            size = sum(len(json.dumps(payload)) + 2 for payload in group)
+            if size > PUSH_EVENT_BYTES_MAX:
+                # No frame can carry it; like an over-long line, it must not stop every chat.
+                log.error("satellite_line_dropped stream=%s:%s offset=%d end=%d bytes=%d "
+                          "reason=over_send_cap", host, name, consumed_to, end_offset, size)
+                consumed_to = end_offset
+                continue
+            if group and (self._pass_event_bytes >= PUSH_EVENT_BYTES
+                          or self._pass_event_bytes + size > PUSH_EVENT_BYTES_MAX):
+                if len(out) == start:
+                    self._push_first = self._push_first or name
+                capped = True
+                break
+            self._pass_event_bytes += size
             out.extend(group)
             consumed_to = end_offset
         if not capped:
@@ -1968,7 +1992,11 @@ class Satellite:
                 sources.append((source, tail, tail.binding.get('checkpoint_id'),
                                 self._replay_offset(tail)))
         self._inflight_chat_sources = (rid, sources)
-        await ws.send(json.dumps(frame))
+        wire = json.dumps(frame)
+        if len(wire) > WS_MAX_SIZE:
+            log.error("push frame of %d bytes is over the limit of %d: %s", len(wire), WS_MAX_SIZE,
+                      {key: size for key, value in frame.items() if (size := len(json.dumps(value))) > 65536})
+        await ws.send(wire)
         # Read frames until our reply arrives; the daemon fans broadcasts (incl.
         # our own chat.event echoes) to every client — those are ignored here.
         deadline = asyncio.get_running_loop().time() + self.config.ack_timeout_s

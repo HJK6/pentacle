@@ -189,6 +189,12 @@ stays where it is. The daemon is not told. A range that contains a skipped
 record reports drained with that record missing from history, and no usage is
 counted for it. The satellite's ERROR line is the only record of the skip.
 
+One push carries at most 3.5 MiB of chat events, because the daemon closes a
+connection whose frame is over 4 MiB. The rest follows in the next pushes, and a
+chat that found no room goes first in the next one. A single record whose event
+is larger than that is skipped and logged as `satellite_line_dropped ...
+reason=over_send_cap`.
+
 ## Knobs / kill switches (env, `PENTACLE_SATELLITE_*`)
 
 - `PENTACLE_SATELLITE_HOST` — fleet name; MUST match the registry host (`linux-workstation`/`workstation`).
