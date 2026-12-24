@@ -3,6 +3,8 @@ import asyncio
 import json
 import logging
 import os
+import pathlib
+import tempfile
 
 import pytest
 
@@ -72,8 +74,7 @@ def _drive(sat, seats, passes=80):
 
 def _event_size(root, line):
     """The encoded size of the one event of a line."""
-    root = root / f'measure-{len(line)}'
-    root.mkdir()
+    root = pathlib.Path(tempfile.mkdtemp(dir=root))
     sat = producer(root)
     sat.config.history_bytes = -1
     sat._load_chat_checkpoint()
@@ -125,12 +126,25 @@ def test_usage_of_a_push_that_was_not_sent_does_not_cost_a_large_record(tmp_path
     assert _flat(sent) == ['large']
 
 
+def _edge(root, name):
+    """A line whose event fits the limit by itself, but not with the frame around it."""
+    around = _event_size(root, _line(name, pad=300)) - 900
+    line = _line(name, pad=(LIMIT - around - 100) // 3)
+    assert LIMIT - 200 < _event_size(root, line) <= LIMIT
+    return line
+
+
+def _bind(sat, name, path):
+    """A chat whose source is saved already."""
+    tail = sat._tails[name] = satellite._StreamTail(session_name=name, path=str(path), provider='claude', provider_session_id=NATIVE,
+                                                    primed=True, source_pane_pid='7001')
+    sat._capture_chat_source(tail)
+    tail.binding = {'checkpoint_id': 'c' * 32, 'generation': 'g', 'file_digest': sat._source_file_identity_digest(str(path))}
+
+
 def test_a_record_no_push_can_carry_is_skipped_with_its_own_range(tmp_path, sat, caplog):
     r0, noise, r2 = _line('r0'), b'not json\n\n', _line('r2')
-    # One is too large by itself, the other only with the frame around it.
-    around = _event_size(tmp_path, _line('big', pad=300)) - 900
-    edge = _line('big', pad=(LIMIT - around - 100) // 3)
-    assert LIMIT - 200 < _event_size(tmp_path, edge) <= LIMIT
+    edge = _edge(tmp_path, 'big')
     for name, big in (('huge', _line('big', pad=LIMIT)), ('edge', edge)):
         caplog.clear()
         seat = _seat(tmp_path, name, r0, noise, big, r2)
@@ -140,6 +154,18 @@ def test_a_record_no_push_can_carry_is_skipped_with_its_own_range(tmp_path, sat,
         begin = len(r0 + noise)
         assert f'offset={begin} end={begin + len(big)}' in dropped and 'reason=over_send_cap' in dropped
         assert 'xxxx' not in dropped
+
+
+@pytest.mark.parametrize('saved', [False, True])
+def test_several_such_records_in_a_row_are_all_skipped(tmp_path, sat, caplog, saved):
+    """Also in a new chat, which goes before a chat whose source is saved."""
+    edges = [_edge(tmp_path, f'edge{index}') for index in range(3)]
+    other = _seat(tmp_path, 'other', *_many('o', 5))
+    if saved:
+        _bind(sat, *other)
+    sent, _ = _drive(sat, [_seat(tmp_path, 'seat', _line('r0'), *edges, _line('r4'), age=9), other])
+    assert sorted(_flat(sent)) == ['o000', 'o001', 'o002', 'o003', 'o004', 'r0', 'r4']
+    assert sum('satellite_line_dropped' in r.getMessage() for r in caplog.records) >= 3
 
 
 @pytest.mark.parametrize('count', [500, 8])
@@ -158,10 +184,7 @@ def test_every_waiting_chat_gets_its_turn(tmp_path, sat, count):
 def test_a_new_chat_goes_before_the_busy_ones(tmp_path, sat):
     """Until its first push is answered nothing remembers where it is, so it must not close unread."""
     busy = _seat(tmp_path, 'busy', *_many('b', 60))
-    sat._tails['busy'] = satellite._StreamTail(session_name='busy', path=str(busy[1]), provider='claude', provider_session_id=NATIVE,
-                                               primed=True, source_pane_pid='7001')
-    sat._capture_chat_source(sat._tails['busy'])
-    sat._tails['busy'].binding = {'checkpoint_id': 'c' * 32, 'generation': 'g', 'file_digest': sat._source_file_identity_digest(str(busy[1]))}
+    _bind(sat, *busy)
     panes = {name: satellite._DiscoveredPane(session_name=name, provider='claude', transcript_path=str(path), pane_pid=7001)
              for name, path in (busy, _seat(tmp_path, 'new', _line('n'), age=9))}
     events, _, _ = sat._collect(discovered=panes)

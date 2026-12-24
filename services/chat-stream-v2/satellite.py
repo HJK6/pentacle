@@ -537,7 +537,7 @@ class Satellite:
         self._pass_bytes = 0
         self._pass_only = None            # the one record of this pass, if it is only one
         self._push_bytes = PUSH_EVENT_BYTES
-        self._too_large = None            # (path, end) of a record that no frame can carry
+        self._too_large: set[tuple[str, int]] = set()  # (path, end) of records that no frame can carry
         self._waiting: dict[str, int] = {}  # chats that found no room, and since which pass
         self._pass_no = 0
         self._usage_path_streams: dict[str, set[str]] = {}
@@ -1654,7 +1654,7 @@ class Satellite:
                 if st.recovery_range is not None:
                     payload['recovery_id'] = st.binding['checkpoint_id']
             size = sum(len(json.dumps(payload)) + 2 for payload in group) or PUSH_USAGE_RECORD_BYTES
-            if group and (size > WS_MAX_SIZE or self._too_large == (st.path, end_offset)):
+            if group and (size > WS_MAX_SIZE or (st.path, end_offset) in self._too_large):
                 log.error("satellite_line_dropped stream=%s:%s offset=%d end=%d bytes=%d "
                           "reason=over_send_cap", host, name, begin, end_offset, size)
                 consumed_to = end_offset
@@ -2008,7 +2008,8 @@ class Satellite:
             # Like a push without an answer: no offset moves, and the next pass packs less.
             log.error("push not sent: %d bytes, limit %d, parts %s", len(wire), WS_MAX_SIZE,
                       {key: size for key, value in frame.items() if (size := len(json.dumps(value))) > WS_MAX_SIZE // 64})
-            self._too_large = self._pass_only or self._too_large
+            if self._pass_only:
+                self._too_large.add(self._pass_only)
             for stream_id, usage in self._pass_usage.items():
                 # Read again with its records; until then it must not fill the next frame.
                 if self._pending_usage.get(stream_id) is usage:
