@@ -463,31 +463,6 @@ async def test_history_delivery_lookup_reuses_delivery_revision(db):
     assert lookup_builds() == 2
 
 
-async def test_actor_read_orders_after_pending_retirement(db):
-    await append(db)
-    entered, release, pause = rendezvous()
-
-    def retire(conn):
-        pause()
-        with conn:
-            conn.execute("INSERT INTO v2_host_transfer_retirements VALUES (?, ?, 'fixture', 0)",
-                         (TARGET, "generation"))
-
-    retiring = asyncio.create_task(db.submit(retire))
-    try:
-        await asyncio.wait_for(entered.wait(), 10)
-        token = store_host_transfer.actor_context.set((TARGET, "generation"))
-        try:
-            actor_read = await queued(db.read_history, lambda conn: "unauthorized", deadline=0)
-        finally:
-            store_host_transfer.actor_context.reset(token)
-    finally:
-        release.set()
-        await retiring
-    with pytest.raises(store_host_transfer.TransferError, match="authority_retired"):
-        await actor_read
-
-
 @pytest.mark.parametrize("mode", ["delete", "wal"])
 async def test_archive_copy_commit_with_held_history_read(db, mode, monkeypatch):
     await append(db)

@@ -109,7 +109,8 @@ def _reviewed(conn, ledger, manifest):
                 or not _transcript(source) or _transcript(source) != _transcript(target)
                 or native.body_hash(source) != user["body_sha256"] or native.body_hash(target) != final["body_sha256"]
                 or not tags.direct_reply_entry(target) or not any(r["receipt_rowid"] == item["receipt_row"]
-                    and r["receipt_id"] == item["receipt_id"] and tags.direct_receipt(r) for r in receipts)):
+                    and r["receipt_id"] == item["receipt_id"] and (tags.direct_receipt(r) or tags.proven_receipt(r))
+                    for r in receipts)):
             raise ValueError("thread_reply_manifest_mismatch")
         revision = native._revision(conn, assignment, key, source, receipts, historical=True)
         if not revision or revision[0] != item["receipt_id"]:
@@ -221,8 +222,11 @@ def request(conn, ledger, args, desk):
                 raise ValueError("thread_reply_manifest_invalid") from exc
         else:
             rows = _pending(conn, ledger.composite_stream, cursor, limit)
+            covered = set()
             for row in rows:
                 stream, key = row["subject_stream"], row["subject_id"]
+                if (stream, key) in covered:
+                    continue
                 receipts = tags.receipt_rows(conn, key, stream).fetchall()
                 chat = native.registration(conn, stream, receipts)
                 if not chat or chat["parent"] != ledger.composite_stream:
@@ -242,9 +246,11 @@ def request(conn, ledger, args, desk):
                         changed.append(_save(conn, desk, mode, dict(stream=stream, states={key: "waiting"})))
                     continue
                 decision = native.decision(conn, row, tags.archived_event_table(conn))
-                if decision and decision[1][2] == "singleton":
+                if decision and decision[1][2] in ("singleton", native.TURN):
+                    members = sorted(decision[1][3])
                     if journal := _apply(conn, desk, *decision[1]):
-                        changed.append(dict(journal_id=journal, event_id=decision[1][1]["event_id"], members=[key]))
+                        changed.append(dict(journal_id=journal, event_id=decision[1][1]["event_id"], members=members))
+                        covered.update((stream, member) for member in members)
                 else:
                     skipped.append(dict(stream=stream, request_id=key))
             if len(rows) == limit:

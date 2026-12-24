@@ -56,8 +56,8 @@ export { readableLaneRowStatus } from './services/webLaneStatus';
 export * from './services/lanesMap';
 export type { LaneViewDefaultGoal, LaneViewExternal, LaneViewGoal, LaneViewGoalState, LaneViewInventory, LaneViewLane, LaneViewLaneRef, LaneViewMember, LaneViewProject, LaneViewProjectRef, LaneViewSeat } from './types/laneViewTypes';
 
-export { buildDesignPath, parseDashboardLinkEvent } from './services/dashboardLinks';
-export type { DashboardLink, DesignPresentation, DesignTarget } from './services/dashboardLinks';
+export { buildDashboardEmbedPath, buildDesignPath, isCatalogDashboardId, isDesignLink, parseDashboardEmbedPath, parseDashboardLinkEvent } from './services/dashboardLinks';
+export type { CatalogDashboardLink, CatalogDashboardTarget, DashboardLink, DesignLink, DesignPresentation, DesignTarget } from './services/dashboardLinks';
 
 export { buildDirectStart, hostProfile, buildSpawnRequest, createSpawnIntentKeeper, classifySpawnFailure } from './services/spawnIntent.cjs';
 export type { SpawnCatalog, SpawnRequest } from './services/spawnIntent.cjs';

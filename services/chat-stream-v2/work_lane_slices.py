@@ -48,8 +48,9 @@ def reconcile(conn, state):
 
 
 def detail(conn, lane_id):
+    # Creation order, which the apps draw as is: a rename keeps the row, a new slice gets the next rowid.
     records = [dict(row) for row in conn.execute(
-        "SELECT lane_id,slice_id,name FROM v2_work_slices WHERE lane_id=? ORDER BY folded,slice_id", (lane_id,))]
+        "SELECT lane_id,slice_id,name FROM v2_work_slices WHERE lane_id=? ORDER BY rowid", (lane_id,))]
     links = dict(conn.execute("SELECT goal_id,slice_id FROM v2_work_slice_links WHERE lane_id=? AND verified=1",
                               (lane_id,)))
     return {"slices": records, "slice_links": links}

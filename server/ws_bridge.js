@@ -22,23 +22,31 @@
 
 const { isCurrentCommandTimeout } = require('../main/command_timeout');
 const { WEB_LOCAL, WEB_UNSUPPORTED } = require('../main/cc_handlers');
+const { createSessionListEncoder } = require('../main/session_list_changes');
 
 function errorPayload(id, code, message) {
   return { id, ok: false, error: { code, message } };
 }
 
-function publicSessionUsageFrame(frame) {
+// The page shows a chat's newest status update and reads neither its older ones,
+// its usage nor who granted its specs. Together they are over half of the list.
+function browserSessionFrame(frame) {
   if (!frame || typeof frame !== 'object' || !Array.isArray(frame.sessions)) return frame;
   return { ...frame, sessions: frame.sessions.map((row) => {
-    if (!row || typeof row !== 'object' || !row.usage || typeof row.usage !== 'object' || Array.isArray(row.usage)) return row;
-    const { account_binding: _binding, ...usage } = row.usage;
-    return { ...row, usage };
+    if (!row || typeof row !== 'object') return row;
+    const { usage: _usage, spec_binding_provenance: _grants, ...shown } = row;
+    if (row.status_card && typeof row.status_card === 'object') {
+      const { updates: _updates, ...card } = row.status_card;
+      shown.status_card = card;
+    }
+    return shown;
   }) };
 }
 
 function createWsBridge({ table, logger = console, authorizeScopedResponse, authorizeThreadOrigins } = {}) {
   const connections = new Map();
   const authorizedSenders = new WeakSet();
+  const encodeSessionList = createSessionListEncoder();
   let nextSenderId = 1;
 
   function rawSend(socket, payload) {
@@ -47,6 +55,17 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
     } catch (e) {
       logger.warn(`[web] send failed: ${e.message}`);
     }
+  }
+
+  // A tab that missed a list would stay wrong until the next change. Dropping its
+  // socket makes the page reconnect and start with a complete list.
+  function sendList(socket, payload) {
+    const drop = (error) => {
+      if (!error) return;
+      logger.warn(`[web] session list send failed: ${error.message}`);
+      try { if (typeof socket.terminate === 'function') socket.terminate(); else socket.close(); } catch { /* already gone */ }
+    };
+    try { socket.send(JSON.stringify(payload), drop); } catch (error) { drop(error); }
   }
 
   /** Per-connection sender interface used by the shared handlers. */
@@ -76,10 +95,10 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
   const bridge = {
     connections,
 
-    addSocket(socket, { micStartAllowed = false } = {}) {
+    addSocket(socket, { micStartAllowed = false, sessionListChanges = false } = {}) {
       const sender = createSender(socket);
       authorizedSenders.add(sender);
-      connections.set(socket, { sender, event: { sender }, micStartAllowed });
+      connections.set(socket, { sender, event: { sender }, micStartAllowed, sessionListChanges, listVersion: null });
       return sender;
     },
 
@@ -161,7 +180,7 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
             return rawSend(socket, errorPayload(id, 'thread_unavailable', 'Thread scope unavailable'));
           }
         }
-        const outward = method === 'chat-stream:get-state' ? publicSessionUsageFrame(result) : result;
+        const outward = method === 'chat-stream:get-state' ? browserSessionFrame(result) : result;
         return rawSend(socket, { id, ok: true, result: outward === undefined ? null : outward });
       } catch (e) {
         if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
@@ -180,8 +199,16 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
     /** Push an event to every connected socket. */
     broadcast(event, ...args) {
       const outward = event === 'chat-stream:frame' && ['snapshot', 'session.inventory'].includes(args[0]?.type)
-        ? [publicSessionUsageFrame(args[0]), ...args.slice(1)] : args;
+        ? [browserSessionFrame(args[0]), ...args.slice(1)] : args;
+      const list = event === 'chat-stream:frame' && args[0]?.type === 'session.inventory'
+        && [...connections.values()].some(connection => connection.sessionListChanges) ? encodeSessionList(outward[0]) : null;
       for (const [socket, connection] of connections) {
+        if (list && connection.sessionListChanges) {
+          const known = list.base !== null && connection.listVersion === list.base;
+          connection.listVersion = list.version;
+          sendList(socket, { event, args: [known ? list.changes : list.full] });
+          continue;
+        }
         if (event === 'chat-stream:frame' && ['assistant.thread_origins.changed', 'message.duty'].includes(args[0]?.type)) {
           const current = authorizeThreadOrigins?.(connection.event);
           if (typeof current !== 'function' || current() !== true) continue;

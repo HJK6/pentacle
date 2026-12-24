@@ -86,7 +86,7 @@ async function installedClientSeam(ctx) {
       window.__seamSockets = [];
       window.WebSocket = function(...args) {
         const socket = new Native(...args);
-        if (String(args[0]).endsWith('/cc')) window.__seamSockets.push(socket);
+        if (String(args[0]).split('?')[0].endsWith('/cc')) window.__seamSockets.push(socket);
         return socket;
       };
       window.WebSocket.prototype = Native.prototype;
@@ -191,6 +191,8 @@ async function installedClientSeam(ctx) {
     if (process.env.PENTACLE_WEB_GATE_CONSUMER_ROOT) {
       const { checkPromiseHistory } = require('./thread_promises_scenario');
       await checkPromiseHistory(ctx, action, wait, identity);
+      const { checkPlusJourney } = require('./plus_journey_scenario');
+      await checkPlusJourney(ctx, action, wait, identity);
     }
   } finally {
     fs.writeFileSync(capturePath, JSON.stringify(identity, null, 2));

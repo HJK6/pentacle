@@ -152,8 +152,8 @@ the standard `unsupported_in_v2` response.
 | `agent-orch triage apply-answer --memory-root PATH --spec-id SPEC (--action keep\|defer\|deprecate \| --merge-target SPEC \| --answer-json JSON) [--decided-by NAME] [--reason TEXT]` | Apply an operator triage disposition idempotently. `keep` removes the `triage` tag and writes a triage note; `deprecate` moves the item to `work/deprecated`; `merge` appends a pointer to the target and deprecates the source. |
 | `agent-orch asset [publish] --title TEXT --type report --content-file PATH [--tag TAG ...] [--session STREAM_ID] [--asset-id ID] [--spec-id ID] [--timeout N]` | Publish a structured JSON review asset into a chat session. Without `--session`, the CLI uses `discover_leader_stream_id_short()` to bind the asset to the caller's own stream. `--asset-id` republishes the same tab in place; omitting it creates a new asset. `--spec-id` makes the asset discoverable from future chats carrying that spec id. |
 | `agent-orch asset list [--session STREAM_ID] [--spec-id ID] [--timeout N]` | List assets for a session, or spec-anchored assets for a spec id. |
-| `agent-orch asset comments <asset_id> [--session STREAM_ID] [--spec-id ID] [--unresolved] [--timeout N]` / `agent-orch asset comments resolve <asset_id> <comment_id> [--note TEXT]` | Fetch report comments for review iteration, and mark addressed comments resolved with an optional resolution note. |
-| `agent-orch title "<text>" [--timeout N]` | Self-rename the calling chat. The CLI resolves its own stream id, splits `host:session_name` on the first colon, and sends the daemon `rename` RPC with `source:"agent"`. There is no target argument; this verb cannot rename another session. |
+| `agent-orch asset comments <asset_id> [--session STREAM_ID] [--spec-id ID] [--unresolved] [--timeout N]` / `agent-orch asset comments resolve <asset_id> <comment_id> [--note TEXT] [--expected-revision N]` | Fetch report comments for review iteration, and mark addressed comments resolved with an optional resolution note. The front desk passes `--expected-revision` to reply to or resolve a comment on another seat's report. |
+| `agent-orch title "<text>" [--timeout N]` | Self-rename the calling chat by its goal: two or three words, five at most (more is refused with `title_too_long`). The CLI resolves its own stream id, splits `host:session_name` on the first colon, and sends the daemon `rename` RPC with `source:"agent"`. There is no target argument; this verb cannot rename another session. |
 | `agent-orch status [--goal TEXT] [--plan STEP ...] [--step-done N[,N] ...] [--update TEXT] [--eta ISO-8601\|Nm\|Nh\|Nd\|none] [--handoff-planned\|--no-handoff-planned] [--timeout N]` | Set/update the calling session's status card (self-write only; the CLI resolves its own stream id and sends the daemon `status_card` RPC with its stream token). Partial updates: only provided flags change. `--plan` is repeatable (one step per flag) and **replaces** the whole plan, activating step 1; repeat `--step-done` or pass a comma-list to mark several 1-based steps in order. `--eta` records a future timezone-aware timestamp or positive whole duration with its own baseline; `none` clears it. Caps: goal ≤500 chars, update ≤300, step ≤200, plan ≤20 steps. The daemon stamps `updated_at`, persists the card on the sessions row, and rebroadcasts `session.inventory`. At least one field flag is required (exit 2 otherwise). |
 | `agent-orch visibility set <stream_id> <default\|nested\|hidden>` | Issue `set_visibility` RPC. Updates the session's persisted visibility and triggers a `session.inventory` rebroadcast so subscribed clients (Pentacle Web, Pentacle Mobile, direct agent-orch CLIs) re-filter within one tick. The success frame carries the updated session summary. |
 | `agent-orch await [--include-details] [--include-extras] [--timeout N] --from <stream_id> [--msg-id N]` | Open a direct websocket and block until `chat_streamd` resolves `await_report`. `--msg-id` is optional. **msg_id mode** (`--from <stream> --msg-id N`) waits for the exact `(stream_id, msg_id)`. **Stream mode** (`--from <stream>` with no `--msg-id`) waits for the stream's terminal report for **any** `msg_id` or for the session to close, returning the terminal report else a `closed_without_report` result (see "Stream-mode await"). `progress` reports are observed but do not complete the await. Default `--timeout` is 30s in msg_id mode and 900s in stream mode; an explicit `--timeout` always wins. `--include-details` and `--include-extras` request those fields from the daemon response. |
@@ -161,7 +161,7 @@ the standard `unsupported_in_v2` response.
 | `agent-orch ledger get <tell_id>` | Read one durable peer-message ledger row through `chat_streamd`, including its exact stored text, route, delivery state, timestamps, and attempt metadata. This works from any configured peer; callers never read the daemon host's SQLite file directly. |
 | `agent-orch audit inbound [STREAM_ID] [--limit N]` | Read a bounded list of already-delivered tell frames addressed to a stream. The view is derived from completed delivery records and cannot defer, hold, queue, or redeliver anything. |
 | `agent-orch report [--msg-id N] --status done [--result JSON \| --result-file FILE] [--reason R] [--report-id UUID] [--qa-verdict accept\|reject] [--target-sha FULL_SHA] [--qa-reviewed-scope TEXT --qa-gate-evidence-digest SHA256] [--qa-commission-msg-id N] [--qa-attestation-stream-id STREAM --qa-attestation-report-id REPORT] [--from-stream-id STREAM_ID] [--timeout N] [--terminate]` | Direct completion RPC for sub-agents. v2 accepts inline `ReportPayloadV1` through `--result` and persists it in `v2_reports`; `--qa-verdict` and `--target-sha` add typed top-level fields. Paired QA review flags require an explicit full `--target-sha` and compose `extras.qa_review` with candidate identity copied exactly from that SHA; partial or conflicting inputs fail locally. `--result-file` with QA flags is validated and submitted inline. With `--terminate`, closes the reporting session after `report.ok`. `--msg-id` is the inbox message this report answers and is required for QA, even with `--terminate`. Other reports may omit it only with `--terminate`, which defaults to `0`; proactive non-terminating reports must explicitly use `--msg-id 0`. `--qa-commission-msg-id` binds the exact QA commission (spawn `0` or numeric re-read send id) and requires all QA review evidence flags. A payload that fails validation prints the offending fields, a template to edit, and last a `REJECTED: <field>: <detail>` line (also after a daemon-side rejection), so piped output still ends with the reason. |
-| `agent-orch close [--reason R] [--operator-confirm] [--force\|--defer-if-working] [--from-stream-id STREAM_ID] [--caller-stream-id STREAM_ID] [--progeny STREAM_ID] [--timeout N] <stream_id>` | Direct `close` RPC. Like `report`, this opens its own websocket directly to chat_streamd (`close_once`), so it works from any context with a valid config. `agent-orch close --operator-confirm $AGENT_ORCH_STREAM_ID` is therefore the **universal self-close** (see "Universal self-close" below). `--reason` default `"manual"`. `--operator-confirm` sets `operator_confirm=true` on the wire so the daemon will accept the close for operator-shape session names; the daemon-side identity check also requires the caller stream to be the close target itself, the target's `parent_stream_id`, or the desktop-UI surface (see chat-stream README "Operator-kill safeguards"). `--defer-if-working` persists a generation-fenced close intent and returns `close.ok` with `deferred:true`; bare close retains the `session_working` refusal. `--force` closes immediately; later process cleanup is reconciler-owned. Exit codes: `0` on `close.ok` or idempotent `close.already_closed`; `1` on `close.error`; `2` on malformed input; `64` unreachable; `66` auth failure; `67` timeout. |
+| `agent-orch close [--reason R] [--operator-confirm] [--force\|--defer-if-working] [--from-stream-id STREAM_ID] [--caller-stream-id STREAM_ID] [--progeny STREAM_ID] [--timeout N] <stream_id>` | Direct `close` RPC. Like `report`, this opens its own websocket directly to chat_streamd (`close_once`), so it works from any context with a valid config. `agent-orch close --operator-confirm $AGENT_ORCH_STREAM_ID` is therefore the **universal self-close** (see "Universal self-close" below). `--reason` default `"manual"`. `--operator-confirm` sets `operator_confirm=true` on the wire so the daemon will accept the close for operator-shape session names; the daemon-side identity check also requires the caller stream to be the close target itself, the target's `parent_stream_id`, or the desktop-UI surface (see chat-stream README "Operator-kill safeguards"). `--defer-if-working` persists a generation-fenced close intent and returns `close.ok` with `deferred:true`; a bare parent or front desk close is refused with `session_working` while the target is working or cannot be proved idle, and with `operator_waiting` while an operator message has no final answer. `--force` closes immediately; later process cleanup is reconciler-owned. Exit codes: `0` on `close.ok` or idempotent `close.already_closed`; `1` on `close.error`; `2` on malformed input; `64` unreachable; `66` auth failure; `67` timeout. |
 | `agent-orch drain-sessions --operator-confirm <host>:<session_name> [<host>:<session_name> ...] [--timeout N]` | Issue the compatibility `drain_sessions` RPC with explicit intent. The generic agent-orch transport is not an operator credential and the daemon returns `drain_sessions.error error_code="operator_trust_required"`; the CLI prints that typed refusal without fallback or retry. Operands remain exact `host:session_name` keys and wildcards are rejected locally. A future credentialed admin CLI is separate scope. |
 | `agent-orch reconcile status [--host HOST] [--json] [--timeout N]` | Read-only daemon reconciliation audit. Returns counts and row details for open rows whose session is dead, open rows whose host is unreachable, closed rows with unreaped survivor state, and unmanaged trees. Live sessions with no durable row are folded into `unmanaged_tree`. |
 | `agent-orch reparent <stream_id> --to <new-parent> --expected-generation G [--reason R] [--from-stream-id OWN_ID]` | Move an open seat to an open parent within the same daemon, including across hosts. The verified current parent or its live handoff successor may move its child. The verified lifecycle principal (the current front desk under a primary direct binding, otherwise the designated grant holder) may move any open non-protected seat, including one whose old parent is closed or absent; this manager path uses an explicit ruling waiver and requires a non-default reason. Run it from the principal's own seat with its own stream token and `--from-stream-id` set to that seat, never to the old parent. Read `session_generation` with `agent-orch inspect` and pass it as `--expected-generation` to fence stale moves. Manager admitted/applied/refused audit rows bind holder identity and generation, grant revision, target and destination, reason, and request ID. Cycles, protected workers, closed workers and closed new parents refuse. |
@@ -240,7 +240,7 @@ observed identities stays independent of fresh-launch admission.
 
 A non-handoff `agent-orch spawn` (immediate or scheduled) with no `--model` prints one
 stderr line before the RPC naming the tuple it resolved, for example
-`agent-orch spawn: WARNING: no --model given; using the claude default claude-opus-4-8/high. …`.
+`agent-orch spawn: WARNING: no --model given; using the claude default claude-opus-5-6/high. …`.
 Pass `--model` to choose a tier, or give the host a cheaper default, for example
 `{"schema_version": 1, "host_overrides": {"<host>": {"claude": {"model": "claude-haiku-5-5", "effort": "high"}}}}`.
 Stdout and the exit code are unchanged.
@@ -396,7 +396,7 @@ agent-orch send-file --upload-id <id> --to home:assistant --proactive
 ## Thread ledger
 
 Use repeatable `--tag` options with `assistant publish`, `send-file`,
-`send-image` and `send-design-link` when they publish into the assistant
+`send-image`, `send-design-link` and `send-dashboard-link` when they publish into the assistant
 chat. Choose an enabled target such as `goal:<epic-id>`, `lane:<lane-id>`
 or `thread:<thread-id>`. For `--tag none`, supply `--none-reason`.
 Ledger calls use the seat credential or, in an operator shell without a
@@ -671,7 +671,7 @@ path. Transfer does not publish a package or reopen the former owner.
 
 ## Self-titling
 
-Agents self-title with `agent-orch title "<succinct durable goal>"` once they understand the session goal. The shared AGENTS.md rule is the primary mechanism; the daemon only backstops web-opened interactive chats with a low-frequency naming nudge through the same peer-delivery path when they remain unnamed.
+Agents self-title with `agent-orch title "<succinct durable goal>"` once they understand the session goal. Use two or three words, five at most: the daemon refuses a longer title from an agent with `title_too_long` and keeps the old one. The operator can choose any title. The shared AGENTS.md rule is the primary mechanism; the daemon only backstops web-opened interactive chats with a low-frequency naming nudge through the same peer-delivery path when they remain unnamed.
 
 ## Model routing
 
@@ -824,7 +824,7 @@ Web chat shows the successor’s initial prompt as a **System handoff** note. Ex
 
 The daemon keeps one record per source seat generation, authenticated by that seat's token when it sends its own handoff. The spawn claim writes it atomically, before any pane exists, and it names the one successor: its stream and the generation it opens under. Keys are kept only as evidence and decide nothing, so handoffs without a key or request id are bound the same way, and seats that share a key keep separate records. Once a generation has a record, every other handoff request for it is refused with `handoff_replacement_unproved`, `earlier_key` and `earlier_successor`, whatever its key or payload. Only an exact replay of the admitted request returns that attempt. A reopened source has a new generation and its own record, and a token of the earlier generation is refused. A request refused before its claim, such as a blocked account pool, made no seat, so a corrected request may follow it. An attempt that reached its claim and then failed is never replaced automatically, even when no pane or process remains: its initial prompt travels at boot, before the handoff finishes, so the seat may already have worked, and a detached child reparented to PID 1 can leave the source's process group and session, so no supported host proves cleanup. Spawn records and pane or process observations can only refuse a replacement, never authorize one. A missed reply is never grounds for a second launch; automatic replacement on timeout would need a successor that starts inert until the daemon admits it, which does not exist. Before moving children, prompts, work lanes, watches, custody or authority, the daemon checks that the successor is the recorded one at the recorded generation. A seat that is not gets no authority, then is closed through the normal session close, and the source keeps working. The source stays open on its current account and the cached request is kept. Escalate to the release owner, who disposes of the earlier attempt; there is no verb for that disposal yet, and records are never pruned. Automatic Daff recovery follows the same rule: it retries only attempts refused before their claim, and on `handoff_replacement_unproved` it stops at once, marks Daff degraded and tells the primary once. Roll out the daemon before this CLI and roll them back together: an older daemon keeps no records and would launch a changed request. A cache written by an older CLI has no intent digest and always replays.
 
-For Claude spawns, `opus-5.5` and `opus-5` select `claude-opus-5-5`. The full ID `claude-opus-5` still selects Opus 5. The bare `opus` alias and omitted-Claude default remain Opus 4.8.
+For Claude spawns, `opus`, `opus-5` and `opus-5.6` select `claude-opus-5-6`, which is also the omitted-Claude default. `sonnet` and `sonnet-5.6` select `claude-sonnet-5-6`. `opus-5.5` and `sonnet-5.5` still select `claude-opus-5-5` and `claude-sonnet-5-5`. The full IDs `claude-opus-5` and `claude-opus-4-8` still select Opus 5 and Opus 4.8.
 
 For legacy handoffs, each omitted tuple flag inherits the retiring row's observed `provider`, `effective_model`, or `effective_effort`. Missing source/effective metadata fails closed. Explicit aliases are canonicalized through the shared spawn catalog. A canonical tuple change proceeds and emits one `WARNING` naming the exact changed fields, prior tuple, and requested tuple. `--confirm-model-change` only suppresses that warning. Handoffs with [model routing](#model-routing) send the declared work and source lineage for daemon resolution.
 
@@ -1081,7 +1081,7 @@ A recurring rule is a durable daemon row, not a launchd job: it survives daemon 
 
 ```bash
 agent-orch schedule recurring add --name "Nightly retro" --every daily --at-time 02:00 \
-  --provider claude --model claude-sonnet-5-5 --effort high --visibility hidden \
+  --provider claude --model claude-sonnet-5-6 --effort high --visibility hidden \
   --spec-id <repo>__<topic> --objective "Nightly retro" \
   --initial-prompt "Run the retro and report with --terminate."
 agent-orch schedule recurring add --name "Weekday brief" --every weekdays --at-time 08:00 --tz America/New_York ...
@@ -1091,7 +1091,7 @@ agent-orch schedule recurring add --name "Mon/Wed sweep" --every weekly --days m
 | Command | Behavior |
 |---|---|
 | `recurring add` | Creates the rule and prints its `recurring_id`, `tz` and `next_fire_at_utc`. `--every` is `daily`, `weekdays` or `weekly` (weekly requires `--days`); `--at-time` is 24-hour `HH:MM` in `--tz`. An unknown zone is refused (`invalid_timezone`). Creation checks spawn admission and the work binding. Routed rules also resolve current policy at each fire. `--parent` is `assistant` (default, resolved to the bound assistant seat at fire time), `none`, or a stream id that must exist now; a parented rule requires `--objective`. |
-| `recurring list [--json]` | Name, recurrence in the rule's zone, `active`/`paused`, next fire (rule zone and UTC), last result and missed count. A seat sees only the rules it created; the operator and the bound primary front desk see all. |
+| `recurring list [--json]` | Name, recurrence in the rule's zone, `active`/`paused`, next fire (rule zone and UTC), last result and missed count. A start that was refused or ended in failure shows `failed:<reason>`. A seat sees only the rules it created; the operator and the bound primary front desk see all. |
 | `recurring get <id>` | The rule plus its decoded prompt. When the bound primary front desk reads a rule created by someone else, it gets only the prompt preview. |
 | `recurring set <id> [--name --every --at-time --days --tz ...]` | Edits the schedule fields (re-armed from now) or the spawn template (`--complexity/--provider/--model/--effort/--host/--role/--phase/--visibility/--parent/--spec-id/--objective/--initial-prompt[-file]`, which re-runs admission as the creator). |
 | `recurring pause <id>` / `resume <id>` | A paused rule accrues no misses; `resume` re-arms from now without recording a miss. |
@@ -1245,11 +1245,31 @@ agent-orch close --operator-confirm <worker_stream>
 
 `--operator-confirm` sets `operator_confirm=true` on the `close` RPC so the daemon accepts the close for the worker's operator-shape session name. The daemon-side identity check additionally requires the caller's stream id to equal the close target's `parent_stream_id` (see chat-stream README "Close-handler identity check"); the CLI derives the caller from the local leader's discovered stream by default, or from `--from-stream-id <stream>` when set explicitly. A caller that does not match the target's parent (and is not the target itself or the desktop-UI surface) is refused with `operator_session_refused` and the daemon logs `operator_confirm_unauthorized: caller=<x> target=<y> path=close` — `operator_confirm=true` cannot be forged to close someone else's worker.
 
-If the target is online and working, the daemon refuses a leader-owned close
-with `session_working` unless the request also carries `force:true`. Use
-`agent-orch close --operator-confirm --force <worker_stream>` only when the
-leader is deliberately overriding that evidence. Universal self-close and the
-close leg of `agent-orch report --terminate` bypass the working guard.
+A parent or front desk close that carries neither `force:true` nor
+`defer_if_working` gets the daemon's busy check. If the target is working, or
+the daemon cannot prove it idle (its host is unreachable, its screen cannot be
+read, or a running subagent hides whether it is still replying), the close is
+refused with `session_working`, the seat stays open and `fence_cause` names
+why. A pane proven gone on a reachable host closes without the check. Wait and
+retry, or use `agent-orch close --operator-confirm --force <worker_stream>` only
+when the leader is deliberately overriding that evidence. A worker that has
+filed its report gets no exception: a later message can have given it new work.
+`defer_if_working` or `reap` wins over `force`, and a parent's
+`operator_override` no longer skips the check. A desk ruling released against a
+busy seat stays pending and retries. The busy check does not change universal
+self-close, the close leg of `agent-orch report --terminate` or the operator's
+own close.
+
+A chat whose newest operator message has no final answer yet also stays open.
+An unforced parent or front desk close is refused with `operator_waiting`, and
+the reply names the message and says what to do. A seat's own close is deferred
+and completes after the answer. `report --terminate` keeps the report and
+leaves the seat open. A turn that ended in an error is not an answer, so that
+seat needs `--force`. The operator's own close and a forced close skip this
+check, and so does the close of a pane proven gone.
+
+The close audit `reason` ends with `[busy_check=ran]`, `[busy_check=forced]` or
+`[busy_check=skipped]`.
 
 ### Grace window env
 
@@ -2129,3 +2149,28 @@ thread's own conversation when it has no registered Chat. Reusing the request
 ID in the same thread keeps one post. The daemon verifies the lead generation
 and the managed PNG receipt on publication. The exact screen opens through the
 same Design viewer as an ordinary chat preview.
+
+### Send a dashboard link
+
+`send-dashboard-link` posts a link to any board in the live dashboard catalog
+that Web can open, shown as the card a Design link shows
+([docs/chat_protocol.md § Typed links to catalog boards](../../docs/chat_protocol.md)).
+
+```sh
+agent-orch send-dashboard-link sample-board shelf item \
+  --title "Item" --subtitle "Shelf" --image item.png --request-id share-item
+```
+
+- Up to three segments after the board id are the target the board opens. A
+  hosted view takes none.
+- The message text is `--caption`, else `--title`, else `Dashboard: <board>`,
+  so an older reader always has a line to show.
+- `--image` is optional and must be a PNG within the `send-image` limit.
+- Destinations are those of `send-design-link`: your own chat, the bound
+  front desk with `--note-type` and `--ref`, or `--thread <id>` as the current
+  lead or desk. Reusing the request ID keeps one post. The thread post key is
+  derived from the board and request ID (74 characters).
+- `send-dashboard-link design <project> <design> [view]` is exactly
+  `send-design-link`, request ID and thread post key included.
+- A refusal prints the daemon's reason, including an older daemon's
+  `dashboard_link_invalid`.

@@ -133,6 +133,15 @@ def test_real_begin_wait_is_measured_on_the_actual_callback(tmp_path, monkeypatc
     assert line['episode_phase_ms']['begin_wait'] <= line['execution_ms'] + 1
 
 
+async def _seed_unnamed(env, count=100):
+    """Items outside every lane: the tracking scan decodes only what the lane rows did not."""
+    from test_work_lane_episodes import member
+    await env.store.submit(lambda c: (c.executemany(
+        'INSERT INTO v2_work_item_observations VALUES (?,?)',
+        [(spec, json.dumps({'member': {**member(), 'spec_id': spec}}))
+         for spec in (f'spec_demo__unnamed{i:03}' for i in range(count))]), c.commit()))
+
+
 def test_phase_clock_count_stays_constant_as_observations_grow(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from test_lane_read_execution_cost import _seed_lanes
@@ -151,6 +160,7 @@ def test_phase_clock_count_stays_constant_as_observations_grow(tmp_path, monkeyp
 
     async def exercise(env):
         await _seed_lanes(env, tmp_path / 'synthetic', target_members=100)
+        await _seed_unnamed(env)
         measured.clear()
         await env.store.reconcile_work_lane_episodes(None, now_iso='2030-01-01T00:00:00Z')
         assert len(measured) <= 264
@@ -169,6 +179,7 @@ def test_nonempty_active_tracking_separates_fetch_and_decode(tmp_path, monkeypat
     caplog.set_level(logging.INFO, logger='chat_streamd_v2.store')
     async def exercise(env):
         await _seed_lanes(env, tmp_path / 'synthetic-data', target_members=100)
+        await _seed_unnamed(env)
         caplog.clear()
         await env.store.reconcile_work_lane_episodes(None, now_iso='2030-01-01T00:00:00Z')
     run(exercise, path=str(tmp_path / 'nonempty.db'))

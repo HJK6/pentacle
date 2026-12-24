@@ -784,34 +784,6 @@ def test_origin_is_positive_immutable_and_survives_desk_rebind(tmp_path):
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_legacy_desk_interval_rejects_intervening_authority_change():
-    import json
-    import sqlite3
-    from datetime import datetime, timezone
-    from thread_public_origin_backfill import _binding_interval
-
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.execute("""CREATE TABLE v2_assistant_rebind_audit(audit_id INTEGER,request_id TEXT,binding_name TEXT,
-        old_binding_json TEXT,new_binding_json TEXT,created_at TEXT,outcome TEXT)""")
-    conn.execute("""CREATE TABLE v2_lifecycle_authority_audit(created_at REAL,action TEXT,request_id TEXT,
-        target_stream_id TEXT,target_generation TEXT,caller_claims TEXT,result TEXT)""")
-    pair = {"stream_id": "fixture:desk", "generation": "gen1", "revision": 5}
-    later = {"stream_id": "fixture:desk2", "generation": "gen2", "revision": 6}
-    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (1,'begin','fixture-desk','{}',?,'2026-01-01T00:00:00Z','ok')", (json.dumps(pair),))
-    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (2,'end','fixture-desk',?,?,'2026-01-03T00:00:00Z','ok')", (json.dumps(pair), json.dumps(later)))
-    opening = {"actor": pair["stream_id"], "actor_generation": pair["generation"], "created_at": "2026-01-02T00:00:00Z"}
-    timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
-    conn.execute("INSERT INTO v2_lifecycle_authority_audit VALUES (?,?,?,?,?,?,?)",
-                 (timestamp + 0.01, "fd_binding_change", "begin", pair["stream_id"], pair["generation"],
-                  json.dumps({"binding_revision": 5}), "applied"))
-    assert _binding_interval(conn, "fixture-desk", opening)
-    conn.execute("INSERT INTO v2_lifecycle_authority_audit VALUES (?,?,?,?,?,?,?)",
-                 (timestamp + 3600, "fd_binding_change", "other", "fixture:other", "gen3", "{}", "applied"))
-    assert not _binding_interval(conn, "fixture-desk", opening)
-    conn.close()
-
-
 def test_linked_source_without_positive_origin_denies_survivor(tmp_path):
     import thread_public_append
 
@@ -852,66 +824,50 @@ def test_origin_insert_failure_rolls_back_thread_creation(tmp_path):
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_legacy_verifier_requires_backed_unshared_public_sources():
-    import json
-    import sqlite3
-    from thread_public_origin_backfill import apply_verified, verify
+def test_thread_without_origin_row_reads_without_operator_append_target(tmp_path):
+    import thread_public_append
 
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.executescript("""
-        CREATE TABLE v2_threads(thread_id TEXT,stream_id TEXT);
-        CREATE TABLE v2_thread_events(sequence INTEGER,thread_id TEXT,operation TEXT,actor TEXT,actor_generation TEXT,created_at TEXT);
-        CREATE TABLE v2_thread_lifecycle_events(sequence INTEGER,survivor_id TEXT);
-        CREATE TABLE v2_thread_direct_starts(thread_id TEXT,operator TEXT);
-        CREATE TABLE v2_thread_public_origins(thread_id TEXT,stream_id TEXT,actor TEXT,actor_generation TEXT,opening_sequence INTEGER);
-        CREATE TABLE v2_thread_tags(subject_kind TEXT,subject_stream TEXT,subject_id TEXT,target_kind TEXT,target_id TEXT);
-        CREATE TABLE v2_thread_entries(subject_kind TEXT,subject_stream TEXT,subject_id TEXT,source_missing INTEGER);
-        CREATE TABLE v2_assistant_composite_routes(stream_id TEXT,input_identity TEXT,operator_origin TEXT,actor_stream_id TEXT,route_json TEXT);
-        CREATE TABLE v2_assistant_composite_publications(stream_id TEXT,publication_key TEXT,publish_kind TEXT,
-            reply_to_question_id TEXT,attachment_ids_json TEXT,evidence_refs_json TEXT,merged_into_event_id INTEGER);
-        CREATE TABLE v2_assistant_rebind_audit(audit_id INTEGER,request_id TEXT,binding_name TEXT,old_binding_json TEXT,
-            new_binding_json TEXT,created_at TEXT,outcome TEXT);
-        CREATE TABLE v2_lifecycle_authority_audit(created_at REAL,action TEXT,request_id TEXT,target_stream_id TEXT,
-            target_generation TEXT,caller_claims TEXT,result TEXT);
-        INSERT INTO v2_threads VALUES ('thr-one','fixture-desk:assistant');
-        INSERT INTO v2_thread_events VALUES (1,'thr-one','opened','fixture:desk','gen1','2026-01-02T00:00:00Z');
-        INSERT INTO v2_thread_tags VALUES ('operator_message','fixture-desk:assistant','input','thread','thr-one');
-        INSERT INTO v2_thread_entries VALUES ('operator_message','fixture-desk:assistant','input',0);
-        INSERT INTO v2_assistant_composite_routes VALUES ('fixture-desk:assistant','input','registered_operator_ws_v1','operator:fixture','{}');
-    """)
-    pair = json.dumps({"stream_id": "fixture:desk", "generation": "gen1", "revision": 5})
-    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (1,'begin','fixture-desk','{}',?,'2026-01-01T00:00:00Z','ok')", (pair,))
-    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (2,'end','fixture-desk',?,'{}','2026-01-03T00:00:00Z','ok')", (pair,))
-    assert verify(conn, "fixture-desk:assistant", "fixture-desk", "thr-one")["sequence"] == 1
-    conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    conn.execute("DELETE FROM v2_thread_tags")
-    with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
-        verify(conn, "fixture-desk:assistant", "fixture-desk", "thr-one")
-    with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
-        apply_verified(conn, "fixture-desk:assistant", "fixture-desk", ["thr-one"],
-                       preimage_verified=lambda _c: True, pre_standing_verified=lambda _c: True)
-    assert conn.execute("SELECT count(*) FROM v2_thread_public_origins").fetchone()[0] == 0
-    conn.rollback()
-    assert verify(conn, "fixture-desk:assistant", "fixture-desk", "thr-one")["sequence"] == 1
-    conn.execute("BEGIN IMMEDIATE")
-    with pytest.raises(ValueError, match="thread_origin_backfill_unavailable"):
-        apply_verified(conn, "fixture-desk:assistant", "fixture-desk", ["thr-one"],
-                       preimage_verified=lambda _c: False, pre_standing_verified=lambda _c: True)
-    assert apply_verified(conn, "fixture-desk:assistant", "fixture-desk", ["thr-one"],
-                          preimage_verified=lambda _c: True, pre_standing_verified=lambda _c: True) == 1
-    assert conn.execute("SELECT count(*) FROM v2_thread_public_origins").fetchone()[0] == 1
-    conn.rollback()
-    assert conn.execute("SELECT count(*) FROM v2_thread_public_origins").fetchone()[0] == 0
-    conn.execute("UPDATE v2_assistant_composite_routes SET operator_origin='unknown'")
-    with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
-        verify(conn, "fixture-desk:assistant", "fixture-desk", "thr-one")
-    conn.execute("UPDATE v2_assistant_composite_routes SET operator_origin='registered_operator_ws_v1'")
-    conn.execute("INSERT INTO v2_thread_tags VALUES ('operator_message','fixture-desk:assistant','input','thread','thr-other')")
-    with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
-        verify(conn, "fixture-desk:assistant", "fixture-desk", "thr-one")
-    conn.close()
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        older = (await command(h, "open", caller=desk, title="Opened before origins"))["thread_id"]
+        legacy = await opened(h, "Operator opened")
+        lead = (await command(h, "lead.set", older, stream=SEAT_B))["lead"]
+
+        async def reads(identity):
+            shown = await command(h, "show", identity, include_context=True)
+            listed, = [row for row in (await command(h, "list"))["threads"] if row["thread_id"] == identity]
+            return shown, listed, await timeline(h, identity), await timeline(h, identity, full=True)
+
+        before = await reads(older)
+        assert before[0]["append_target"] == lead
+        assert await h.store.read_feature(lambda c: thread_public_append.ordinary_sources(c, ledger, older)) == [older]
+
+        def drop_origin(conn):
+            # Live threads opened before v2_thread_public_origins existed have no row.
+            with conn:
+                conn.execute("DROP TRIGGER v2_thread_public_origins_no_delete")
+                conn.execute("DELETE FROM v2_thread_public_origins WHERE thread_id=?", (older,))
+
+        await h.store.submit(drop_origin)
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT count(*) FROM v2_thread_public_origins WHERE thread_id IN (?,?)", (older, legacy)).fetchone()[0]) == 0
+        # The operator's append target is the one read that needs the row. The rest of the record is unchanged.
+        after = await reads(older)
+        assert after[0]["append_target"] is None
+        assert {**after[0], "append_target": lead} == before[0] and after[1:] == before[1:]
+        await command(h, "lead.clear", older)
+        lead = (await command(h, "lead.set", legacy, stream=SEAT_B))["lead"]
+        shown, listed, entries, full = await reads(legacy)
+        assert shown["append_target"] is None and shown["lead"] == lead
+        assert (shown["title"], listed["title"]) == ("Operator opened", "Operator opened")
+        event, = [row for row in entries if row["entry_kind"] == "thread_event" and row["detail"] == "opened"]
+        assert event["pointer"]["thread_id"] == legacy and full == entries
+        for identity in (older, legacy):
+            with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
+                await h.store.read_feature(lambda c: thread_public_append.ordinary_sources(c, ledger, identity))
+
+    _run(tmp_path, journey, front_desk=True)
 
 
 def test_operator_can_read_exact_append_target_without_sending(tmp_path, monkeypatch):

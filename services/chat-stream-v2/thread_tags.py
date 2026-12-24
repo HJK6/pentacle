@@ -20,6 +20,7 @@ from _shared.specs_parser import load_frontmatter
 from _shared.work_goals import EPIC_ID, LANE_ID
 
 LEGACY_CUTOFF = "thread.legacy.cutoff"
+HOME_DISCUSSIONS = "assistant.home.discussions"
 PROTECTED_HOME = "assistant.home.protection"
 SHARED_HOME_HISTORY = "assistant.home.shared_history"
 APPEND_V2 = "thread.append.v2.enabled"
@@ -58,6 +59,7 @@ CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for
 DEFAULTS = {
     LEGACY_CUTOFF: "off",
     PROTECTED_HOME: "off",
+    HOME_DISCUSSIONS: "off",
     SHARED_HOME_HISTORY: "off",
     APPEND_V2: "off",
     ASSET_WRITES: "off",
@@ -218,6 +220,10 @@ def instant(value):
 def setting_value(name, value):
     if not isinstance(name, str) or name not in DEFAULTS or not isinstance(value, str):
         raise ValueError("thread_setting_invalid")
+    if name == HOME_DISCUSSIONS:
+        if value in {"off", "enforce"}:
+            return value
+        raise ValueError("thread_setting_invalid")
     if name == PLANNER:
         parts = value.split("/")
         if len(parts) in (3, 4) and all(part.strip() for part in parts):
@@ -287,6 +293,14 @@ def tag_argument(conn):
 
 def set_setting(conn, name, value, *, host=None):
     value = setting_value(name, value)
+    if name == HOME_DISCUSSIONS and value != "off":
+        if (any(setting(conn, k) != "on" for k in (ENFORCE, PROTECTED_HOME, APPEND_V2, FILING))
+                or not {"idea", "thread"} <= set(routing_kinds(conn))):
+            raise ValueError("home_discussion_policy_required")
+    if setting(conn, HOME_DISCUSSIONS) != "off" and (
+            name in {ENFORCE, PROTECTED_HOME, APPEND_V2, FILING} and value != "on"
+            or name == KINDS and not {"thread", "idea"} <= set(value.split(","))):
+        raise ValueError("home_discussion_disable_first")
     if name == LANE_OWNERSHIP and value == "on":
         from store_work_lanes import require_accountable_lane_census
         require_accountable_lane_census(conn)
@@ -297,10 +311,6 @@ def set_setting(conn, name, value, *, host=None):
             resolve_fresh_spawn(provider=provider, model=model, effort=effort, host=host)
         except SpawnProfileError as exc:
             raise ValueError("thread_setting_invalid") from exc
-    if name in CHECK_SETTINGS and CHECK_SETTINGS[name][0] == "guidance":
-        from learning_migration import producer
-        if producer(conn):
-            raise ValueError("learning_use_learning_settings")
     if name in RETIRED and value != DEFAULTS[name]:
         raise ValueError("thread_setting_retired")
     if name == HEARTBEAT_MODE and value == "passive":
@@ -346,10 +356,6 @@ def remove_check(conn, key):
     """Clear a check's override so it reads as the default off; its state and evidence stay."""
     if not isinstance(key, str) or key not in CHECK_KEYS:
         raise ValueError("heartbeat_check_unknown")
-    if key == "guidance":
-        from learning_migration import producer
-        if producer(conn):
-            raise ValueError("learning_use_learning_settings")
     removed = conn.execute("DELETE FROM kv WHERE k IN (?,?)", (f"check.{key}.mode", f"check.{key}.interval_s")).rowcount
     check_changed(conn, key, stop=True)
     return bool(removed)
@@ -789,6 +795,14 @@ def publication_entry(conn, row, *, event=None):
 
 def direct_receipt(row):
     return (row["state"] == "landed" and row["delivery"] == "landed" and row["actor_trusted"] == 1
+            and str(row["actor_stream_id"] or "").startswith("operator:"))
+
+
+def proven_receipt(row):
+    """A direct input its receiver proved, also when the proof came after the deadline."""
+    from store import _send_late_proof
+    return (direct_receipt(row) and row["submission_confirmed"]
+            or _send_late_proof(row) and row["actor_trusted"] == 1
             and str(row["actor_stream_id"] or "").startswith("operator:"))
 
 

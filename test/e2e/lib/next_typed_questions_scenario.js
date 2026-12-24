@@ -151,7 +151,7 @@ async function typedQuestions(ctx) {
     if (await session.eval("!!document.querySelector('.nq-back')")) await session.click('.nq-back');
     await wait("document.querySelector('.nq-card-title')?.textContent === 'Questions'", 'back to the list');
     // The Lanes face in the same seat (lane); the typed card inside a lane is proven in jsdom.
-    await session.click('.rail-button[aria-label^="Lanes"]');
+    await session.click('.rail-button[aria-label^="Atlas"]');
     await wait("!!document.querySelector('.lanes-card:not([hidden])') && document.querySelector('.questions-face').hidden", 'Lanes replaces Questions in the seat');
     await shot('next-typed-lane.png');
     await session.click('.rail-button[aria-label^="Questions"]');

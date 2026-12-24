@@ -1,4 +1,7 @@
 """End-to-end coverage through the daemon's normal authenticated thread operations."""
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
 import pytest
 
 from sessions import VerbError
@@ -58,6 +61,38 @@ def test_delegated_ack_and_final_share_one_event_per_phase(tmp_path):
             if state == "acknowledged":
                 assert (await h.ledger.request(PENDING, {"thread_id": h.thread}, h.lead))["reply_sets"] == [group]
         assert not (await h.ledger.request(PENDING, {"thread_id": h.thread}, h.lead))["reply_sets"]
+
+    delegated.run(tmp_path, body)
+
+
+def test_combined_final_cannot_replace_member_answer(tmp_path, monkeypatch):
+    import store_routing
+
+    async def body(h):
+        await delegated.prepare(h, commit=False)
+        other = await h.route("b")
+        await delegated.classify(h, inputs={key: {"tags": ["thread:" + h.thread]} for key in ("a", "b")})
+        group, = (await h.ledger.request(PENDING, {"thread_id": h.thread}, h.lead))["reply_sets"]
+        args = dict(message_id="a", state="final", message="Both", reply_set=group["digest"])
+        for invalid in (1, "true"):
+            with pytest.raises(ValueError, match="thread_reply_invalid: next_final"):
+                await h.ledger.request("thread.reply", dict(args, next_final=invalid), h.lead)
+        record = store_routing.record_member_receipts
+
+        def already_answered(conn, stream, event, closing, **kwargs):
+            # Exercise the writer's own guard after the earlier selector checks passed.
+            assert conn.execute("""UPDATE v2_assistant_composite_routes SET answered_by_event_id=?
+                WHERE stream_id=? AND dispatch_id=?""", (event - 1, stream, other["dispatch_id"])).rowcount == 1
+            return record(conn, stream, event, closing, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store_routing, "record_member_receipts", already_answered)
+            with pytest.raises(ValueError, match="assistant_publish_reply_unverified"):
+                await h.ledger.request("thread.reply", args, h.lead)
+        assert not await h.publications(h.dispatch)
+        assert not await h.publications(other["dispatch_id"])
+        assert (await h.ledger.request(PENDING, {"thread_id": h.thread}, h.lead))["reply_sets"] == [group]
+        assert not (await h.ledger.request("thread.reply", args, h.lead))["duplicate"]
 
     delegated.run(tmp_path, body)
 
@@ -175,7 +210,7 @@ def test_native_coverage(tmp_path, monkeypatch, case, provider):
                 return
             assert set(states) == ({"a"} if singleton else {"a", "b", "c"} if case == "late" else {"a", "b"})
             expected = {"single": ["a"], "legacy-link": ["a"], "delayed-filing": ["a"], "declared": ["a", "b"], "subset": ["a"],
-                        "restart": ["a", "b"], "archive": ["a", "b"]}.get(case, [])
+                        "undeclared": ["a", "b"], "restart": ["a", "b"], "archive": ["a", "b"]}.get(case, [])
             assert sorted(k for k in states if states[k] == "filed") == expected
             if expected:
                 if case == "legacy-link":
@@ -263,6 +298,8 @@ def test_reviewed_reconciliation_and_downgrade(tmp_path, monkeypatch, preserve):
             if preserve:
                 await send("prior")
             await send("two")
+            # An input nobody claims leaves this turn to the desk's review.
+            await spawn.native_event(h, sid, "An unbound input", "user", "unbound")
             await send("three")
             b = await final("b")
             if preserve:
@@ -467,8 +504,11 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
                 for paired in (False, True):
                     assert await h.store.read_feature(lambda c: identity in thread_organization.unanswered(
                         c, ledger.composite_stream, "operator:fixture"), slow=paired)
+                unrelated = await opened(h, "Unrelated")
+                assert (await decide(h, unrelated, "finish", "other", evidence="Done"))["state"] == "finished"
                 view = await rpc(h, "thread.list", view="open_attention", overview=True, include_context=True)
                 assert identity in {row["thread_id"] for row in view["threads"]}
+                assert unrelated not in {row["thread_id"] for row in view["threads"]}
                 assert not (await rpc(h, "thread.review"))["settled"]
                 with pytest.raises(VerbError, match="thread_pending_reply"):
                     await decide(h, identity, "finish", "close", evidence="receipt")
@@ -630,3 +670,876 @@ def test_grouped_delegated_final_preserves_dated_promise_until_explicit_close(tm
         assert closed["closed_owed_ids"] == [promised["owed_id"]] and not await pending(h)
 
     delegated.run(tmp_path, journey)
+
+
+@asynccontextmanager
+async def plus_chat(h, tmp_path, monkeypatch):
+    """An operator's Chat with its seat's native transcript. Every step can restart the daemon."""
+    import test_thread_spawn as spawn
+    from claude_jsonl_norm import normalize_claude_jsonl_record
+    from sessions import VerbError
+    from test_assistant_composite_addressing import SEAT_A
+    from test_thread_overlap import restart
+    from test_thread_plus_manual import Pane
+    import thread_organization
+    import thread_tags as tags
+
+    ledger, filing = await spawn.prepare(h)
+    pane = Pane()
+    monkeypatch.setattr(h.server, "spawnctl", spawn.SpawnCtl(h.store, h.sessions, tmux=pane,
+                                                             machine=spawn._native_machine(tmp_path)))
+    async with spawn.clients(h, tmp_path) as ((_, desktop), (_, phone)), spawn.operator(h, phone) as client, \
+            spawn.operator(h, desktop) as other:
+        await spawn.enable(h)
+        opened_chat = await client.rpc(spawn.SPAWN, request_id="plus", **spawn.choice())
+        tid, chat = opened_chat["thread_id"], opened_chat["chat"]
+        sid = chat["stream_id"]
+        host, name = sid.split(":", 1)
+        c = SimpleNamespace(h=h, tid=tid, chat=chat, sid=sid, ledger=ledger, filing=filing, pane=pane, client=client,
+                            other=other, desk=seat(h, SEAT_A), queued=False, lost=False, copy_mode=False)
+        paste = h.tmux.paste
+
+        async def ingest(text, key):
+            if not c.queued:
+                return await spawn.native_event(h, sid, text, "user", key)
+            event, = normalize_claude_jsonl_record({
+                "type": "attachment", "sessionId": "native-" + name, "uuid": key, "timestamp": tags.timestamp(),
+                "attachment": {"type": "queued_command", "origin": {"kind": "human"}, "prompt": text}},
+                host=host, session_name=name)
+            assert event["kind"] == "USER" and event["raw"]["subtype"] == "queued-command"
+            return await h.store.append_session_event(
+                sid, await h.store.stamp_event_with_send_receipt(event), identity=key, limit=100)
+
+        async def native_paste(destination, text, **options):
+            if c.copy_mode:
+                return "pane_in_mode"
+            await paste(destination, text, **options)
+            if c.lost:
+                raise VerbError("paste_failed", "transport lost", phase="body_maybe_pasted")
+            if destination == name:
+                await ingest(text, "input-" + str(len(h.tmux.inputs)))
+        monkeypatch.setattr(h.tmux, "paste", native_paste)
+
+        async def send(key, device=client):
+            return await device.rpc("send", to_stream_id=sid, request_id=key, optimistic_id=key, text="Question " + key)
+
+        async def final(key="final"):
+            return await spawn.native_event(h, sid, "Answer " + key, "assistant", key)
+
+        async def restarted():
+            c.ledger, c.filing = await restart(h, c.ledger)
+            h.composite.thread_ledger = c.ledger
+            h.server.handlers.update(c.ledger.wire_handlers())
+
+        async def states():
+            return await h.store.read_feature(lambda conn: dict(conn.execute("""SELECT subject_id,reply_state
+                FROM v2_thread_filing_state WHERE source='reply' AND subject_stream=?""", (sid,))))
+
+        async def links():
+            return await h.store.read_feature(lambda conn: dict(conn.execute(
+                "SELECT request_id,event_id FROM v2_thread_native_members WHERE stream=?", (sid,))))
+
+        async def blocked():
+            """Closing and cleanup read this on the writer, the overview on a reader."""
+            def read(conn):
+                return tid in thread_organization.unanswered(conn, c.ledger.composite_stream, "operator:fixture")
+            result = await c.ledger.write(read)
+            assert await h.store.read_feature(read) == result
+            return result
+        c.__dict__.update(ingest=ingest, send=send, final=final, restart=restarted, states=states, links=links,
+                          blocked=blocked)
+        yield c
+
+
+def file_store(tmp_path, monkeypatch):
+    import test_send_semantics
+    from store import Store
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "turn.db")))
+
+
+@pytest.mark.parametrize("case", ["two", "three", "tell", "queued-tell", "queued-send",
+                                  "single-tell", "single-queued-tell"])
+def test_one_final_answers_every_message_of_its_turn(tmp_path, monkeypatch, case):
+    from test_assistant_composite_addressing import SENDER
+    from test_thread_wake import decide
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            keys = ["a", "b", "c"] if case == "three" else ["a"] if case.startswith("single") else ["a", "b"]
+            for key in keys:
+                assert (await c.send(key))["submission_confirmed"]
+                await c.filing.tick()
+                await c.restart()
+                if key == "a" and case not in {"two", "three"}:
+                    c.queued = "queued" in case
+                    peer = dict(to_stream_id=c.sid, from_stream_id=SENDER, _auth_context=h.peer())
+                    if case == "queued-send":
+                        await h.server._on_send(dict(peer, text="Peer input", request_id="peer"))
+                    else:
+                        await h.server._on_tell(dict(peer, text="Peer input", tell_id="peer"))
+                    c.queued = False
+                    row = (await h.store.fetch_session_event_tail(c.sid, limit=1))[0]
+                    assert row["kind"] == ("USER" if "queued" in case else "TELL") and "Peer input" in row["text"]
+            assert await c.blocked()
+            event = await c.final()
+            await c.restart()
+            for _ in range(2):
+                await c.filing.tick()
+            assert await c.states() == dict.fromkeys(keys, "filed")
+            assert await c.links() == dict.fromkeys(keys, event)
+            assert await h.store.read_feature(lambda conn: [r[0] for r in conn.execute(
+                "SELECT selector FROM v2_thread_native_finals")]) == ["singleton" if len(keys) == 1 else "turn"]
+            assert (await decide(h, c.tid, "finish", "done", evidence="Answered"))["state"] == "finished"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("case", ["after-final", "unverified", "queued-unverified", "forgotten-tell",
+                                  "other-lead", "other-sender"])
+def test_a_turn_without_exact_proof_stays_waiting(tmp_path, monkeypatch, case):
+    from test_assistant_composite_addressing import SENDER
+    from test_thread_registry import command
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            assert (await c.send("a"))["submission_confirmed"]
+            await c.filing.tick()
+            if case == "after-final":
+                first = await c.final("first")
+            elif case.endswith("unverified"):
+                # Nothing proves who wrote this. It may be the operator's, without its stamp.
+                c.queued = case.startswith("queued")
+                await c.ingest("An input nobody claims", "unclaimed")
+                c.queued = False
+            elif case == "forgotten-tell":
+                # Its text still carries the tell ID, but a person can paste that.
+                await h.server._on_tell(dict(to_stream_id=c.sid, from_stream_id=SENDER, _auth_context=h.peer(),
+                                             text="Peer input", tell_id="peer"))
+
+                def forget(conn):
+                    with conn:
+                        assert conn.execute("DELETE FROM v2_tell_deliveries WHERE tell_id='peer'").rowcount == 1
+                await h.store.submit(forget)
+            elif case == "other-lead":
+                await command(h, "lead.clear", c.tid)
+                await command(h, "lead.set", c.tid, stream=c.sid, caller=c.desk)
+            assert (await c.send("b", c.other if case == "other-sender" else c.client))["submission_confirmed"]
+            for _ in range(2):
+                await c.filing.tick()
+            if case == "after-final":
+                assert await c.states() == {"a": "filed", "b": "waiting"} and await c.blocked()
+                second = await c.final("second")
+                await c.filing.tick()
+                assert await c.links() == {"a": first, "b": second} and not await c.blocked()
+                return
+            await c.final()
+            for _ in range(2):
+                await c.filing.tick()
+            assert await c.states() == {"a": "waiting", "b": "waiting"}
+            assert not await c.links() and await c.blocked()
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_reconcile_settles_an_older_turn_without_a_manifest(tmp_path, monkeypatch):
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            for key in ("a", "b"):
+                assert (await c.send(key))["submission_confirmed"]
+                await c.filing.tick()
+            event = await c.final()
+
+            def expire(conn):
+                with conn:
+                    conn.execute("UPDATE v2_thread_filing_state SET reply_state='no_reply' WHERE source='reply'")
+            await h.store.submit(expire)
+
+            async def reconcile(mode, **extra):
+                return await c.ledger.request("thread.reconcile-replies", dict(mode=mode, **extra), c.desk)
+            preview = await reconcile("preview")
+            assert preview["changed"] == [dict(event_id=event, members=["a", "b"])] and not preview["unresolved"]
+            assert not await c.links()
+            applied = await reconcile("apply")
+            assert not applied["unresolved"] and await c.links() == {"a": event, "b": event}
+            assert not await c.blocked()
+            again = await reconcile("apply")
+            assert not again["changed"] and not again["unresolved"]
+            receipt, = applied["changed"]
+            assert (await reconcile("reverse", journal_id=receipt["journal_id"]))["changed"]
+            assert await c.states() == {"a": "no_reply", "b": "no_reply"} and not await c.links()
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_reconcile_applies_a_turn_once_over_several_pages(tmp_path, monkeypatch):
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            for key in ("a", "b"):
+                assert (await c.send(key))["submission_confirmed"]
+                await c.filing.tick()
+            event = await c.final()
+
+            async def pages(mode):
+                items, cursor = [], 0
+                while cursor is not None:
+                    page = await c.ledger.request("thread.reconcile-replies",
+                                                  dict(mode=mode, limit=1, cursor=cursor), c.desk)
+                    assert not page["unresolved"]
+                    items.extend(page["changed"])
+                    cursor = page["next_cursor"]
+                return items
+            # Each page of a preview stands alone, so the turn shows on both.
+            assert await pages("preview") == [dict(event_id=event, members=["a", "b"])] * 2
+            assert not await c.links()
+            receipt, = await pages("apply")
+            assert await c.links() == {"a": event, "b": event}
+            assert (await c.ledger.request("thread.reconcile-replies", dict(
+                mode="reverse", journal_id=receipt["journal_id"]), c.desk))["changed"]
+            assert not await c.links() and await c.states() == {"a": "waiting", "b": "waiting"}
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("arrivals", [1, 2])
+def test_retry_after_an_attempt_that_never_arrived(tmp_path, monkeypatch, arrivals):
+    import json
+    import thread_filing
+    import thread_native
+    import thread_tags as tags
+    from store import physical_send_user_occurrence
+    from test_thread_wake import decide
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            c.copy_mode = True
+            first = await c.send("a")
+            assert (first["delivery"], first["reason"]) == ("not_landed", "pane_in_mode"), first
+            c.copy_mode = False
+            await c.filing.tick()
+            assert await c.blocked()
+            second = await c.send("a")
+            assert second["submission_confirmed"] and second["receipt_id"] != first["receipt_id"], second
+            if arrivals == 2:
+                await c.ingest("Question a", "first-after-all")
+            event = await c.final()
+            for _ in range(2):
+                await c.filing.tick()
+                await c.restart()
+            if arrivals == 2:
+                assert not await c.links() and await c.blocked()
+                return
+            assert await c.links() == {"a": event} and not await c.blocked()
+
+            def other_callers(conn):
+                """Only a registered Chat's own proof rules out the first attempt."""
+                rows, source = thread_native._proof(conn, c.sid, "a")
+                receipt = next(r for r in rows if r["receipt_id"] == second["receipt_id"] and tags.proven_receipt(r))
+                wire = json.loads(receipt["meta_json"])["_input_proof"]["wire_text"]
+                pair = "a", second["receipt_id"]
+                assert source and physical_send_user_occurrence(
+                    conn, c.sid, pair, wire, superseded={first["receipt_id"]}).anchor == source["event_id"]
+                assert physical_send_user_occurrence(conn, c.sid, pair, wire) is None
+                assert thread_filing._proven_input(conn, rows, c.sid, tags.archived_event_table(conn)) is None
+            await h.store.read_history(other_callers)
+            assert (await decide(h, c.tid, "finish", "done", evidence="Answered"))["state"] == "finished"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("lead", ["same", "replaced-inside", "replaced-after", "closed"])
+def test_unproven_send_blocks_until_its_deadline_and_again_after_late_proof(tmp_path, monkeypatch, lead):
+    """Shown as not confirmed, it owes no answer. Proof that arrives later does."""
+    import time
+    import thread_native
+    import thread_tags as tags
+    from outbound_notices import PROOF_SETTLE_S, _iso_from_epoch
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_plus_manual import die
+    from test_thread_registry import command
+    from test_thread_wake import decide
+    from v2_runtime import iso_now
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            async def replace():
+                if lead == "closed":
+                    # A witnessed death ends the attempt itself: no proof can follow.
+                    await h.store.mark_closed(*c.sid.split(":"), closed_at=iso_now(), pane_status="pane_dead",
+                                              expected_generation=c.chat["generation"], close_kind="session_close",
+                                              death_evidence="terminated")
+                    await h.sessions.refresh()
+                else:
+                    await die(h, c.pane, c.chat)
+                await command(h, "lead.set", c.tid, stream=SEAT_B, caller=c.desk)
+
+            async def settled():
+                for _ in range(2):
+                    await c.filing.tick()
+                    await c.restart()
+                return not await c.blocked()
+
+            c.lost = True
+            sent = await c.send("lost")
+            assert not sent["submission_confirmed"] and sent["delivery"] == "committed_pending_proof", sent
+            c.lost = False
+            assert not await settled()
+            if lead in {"replaced-inside", "closed"}:
+                await replace()
+                assert not await settled()
+            with pytest.raises(VerbError, match="thread_pending_reply"):
+                await decide(h, c.tid, "finish", "early", evidence="None")
+            if lead == "closed":
+                receipt = await h.store.get_send_receipt(c.sid, "lost")
+                assert (receipt["state"], receipt["reason"]) == ("not_landed", "seat_closed_unproven")
+
+                def age(conn):
+                    with conn:
+                        conn.execute("UPDATE v2_send_receipts SET created_at=? WHERE request_id='lost'",
+                                     (_iso_from_epoch(time.time() - PROOF_SETTLE_S - 60),))
+                await h.store.submit(age)
+            else:
+                receipt = await h.store.reconcile_send_receipt(c.sid, "lost", settle_unproved_before=time.time() + 1)
+                assert receipt["delivery"] == "unproved_after_deadline"
+            if lead == "replaced-after":
+                await replace()
+            assert await settled()
+            if lead == "closed":
+                assert (await decide(h, c.tid, "finish", "done", evidence="None"))["state"] == "finished"
+                return
+            if lead == "same":
+                # The same request is never sent twice, so a Retry changes nothing.
+                again = await c.send("lost")
+                assert again["coalesced"] and h.inputs_at(c.sid) == 1
+                assert await settled()
+            await c.ingest("Question lost", "late-user")
+            assert (await h.store.get_send_receipt(c.sid, "lost"))["late_proof"] is True
+            assert await c.blocked()
+            assert not await settled()
+            with pytest.raises(VerbError, match="thread_pending_reply"):
+                await decide(h, c.tid, "finish", "late", evidence="None")
+            assert await c.states() == {"lost": "waiting"}
+            event = await c.final()
+            if lead != "same":
+                # The registered lead is gone, so only the desk's review can link the answer.
+                assert not await settled()
+
+                def manifest(conn):
+                    receipts, user = thread_native._proof(conn, c.sid, "lost")
+                    receipt = next(r for r in receipts if tags.proven_receipt(r))
+                    target = tags.bound_event(conn, event)
+                    return dict(stream=c.sid, thread=c.tid, generation=c.chat["generation"],
+                        birth=user["session_created_at"], members=[dict(
+                            receipt_row=receipt["receipt_rowid"], receipt_id=receipt["receipt_id"], request_id="lost",
+                            user=dict(id=user["event_id"], body_sha256=thread_native.body_hash(user)),
+                            final=dict(id=event, body_sha256=thread_native.body_hash(target)))])
+                await c.ledger.request("thread.reconcile-replies", dict(
+                    mode="apply", manifest=await h.store.read_history(manifest)), c.desk)
+                assert await settled() and await c.links() == {"lost": event}
+                return
+            assert await settled()
+            assert await c.links() == {"lost": event}
+            await die(h, c.pane, c.chat)
+            await command(h, "lead.set", c.tid, stream=SEAT_B, caller=c.desk)
+            page = await c.client.rpc("thread_ledger.timeline", thread=c.tid, full=True)
+            assert {r["full_text"] and r["text"] for r in page["entries"] if r["subject_kind"].startswith("direct_")} == {
+                "Question lost", "Answer final"}
+            assert (await decide(h, c.tid, "finish", "done", evidence="Answered"))["state"] == "finished"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+async def settle_lost(c, key="lost"):
+    """A send whose receiver proved nothing before the deadline."""
+    import time
+
+    c.lost = True
+    sent = await c.send(key)
+    assert sent["delivery"] == "committed_pending_proof", sent
+    c.lost = False
+    receipt = await c.h.store.reconcile_send_receipt(c.sid, key, settle_unproved_before=time.time() + 1)
+    assert receipt["delivery"] == "unproved_after_deadline"
+    await c.filing.tick()
+    assert not await c.blocked() and not await c.states()
+    return sent
+
+
+async def late_rows(c, key="lost"):
+    return await c.h.store.submit(lambda conn: [row[0] for row in conn.execute(
+        "SELECT reason FROM v2_send_receipts WHERE request_id=? AND reason LIKE 'late_proof:%'", (key,))])
+
+
+@pytest.mark.parametrize("case", ["queued", "queued-restart", "finished", "queued-finished"])
+def test_an_input_after_the_deadline_waits_for_its_answer(tmp_path, monkeypatch, case):
+    from test_thread_wake import decide, show
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            sent = await settle_lost(c)
+            state = "finished" if "finished" in case else "open"
+            if state == "finished":
+                assert (await decide(h, c.tid, "finish", "first", evidence="None"))["state"] == "finished"
+            if case != "queued":
+                await c.restart()
+            c.queued = case.startswith("queued")
+            anchor = await c.ingest("Question lost", "late-user")
+            event = (await h.store.fetch_session_event_tail(c.sid, limit=1))[0]
+            assert (event["request_id"], event["receipt_id"]) == ("lost", sent["receipt_id"])
+            assert (event["raw"].get("subtype") == "queued-command") is c.queued
+            assert await late_rows(c) == ["late_proof:native_user_proof"]
+            receipt = await h.store.get_send_receipt(c.sid, "lost")
+            assert receipt["late_proof"] is True and receipt["state"] == "accepted" and not receipt["submission_confirmed"]
+            # A second reading of the same transcript records nothing new.
+            assert await c.ingest("Question lost", "late-user") is None
+            assert len(await late_rows(c)) == 1
+            assert await c.blocked()
+            await c.filing.tick()
+            assert (await show(h, c.tid))["state"] == state
+            assert await c.states() == {"lost": "waiting"} and await c.blocked()
+            if state == "open":
+                with pytest.raises(VerbError, match="thread_pending_reply"):
+                    await decide(h, c.tid, "finish", "late", evidence="None")
+            answer = await c.final()
+            for _ in range(2):
+                await c.filing.tick()
+                await c.restart()
+            if state == "finished":
+                # Finishing released the lead, so this final proves nothing about the message.
+                assert not await c.links() and await c.states() == {"lost": "waiting"} and await c.blocked()
+                assert (await show(h, c.tid))["state"] == "finished"
+            else:
+                assert await c.links() == {"lost": answer} and not await c.blocked()
+
+            def bound(conn):
+                import thread_native
+                return thread_native._proof(conn, c.sid, "lost")[1]["event_id"]
+            assert await h.store.read_history(bound) == anchor
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("case", ["wrong-receipt", "wrong-request", "unstamped", "earlier-generation", "twice", "peer"])
+def test_a_queued_input_without_exact_proof_stays_unproved(tmp_path, monkeypatch, case):
+    from store import iso_now
+    from test_assistant_composite_addressing import SENDER
+    import time
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            if case == "peer":
+                c.lost = True
+                await h.server._on_send(dict(to_stream_id=c.sid, from_stream_id=SENDER, _auth_context=h.peer(),
+                                             text="Peer input", request_id="lost"))
+                c.lost = False
+                wire = h.tmux.inputs[-1][1]
+                assert (await h.store.reconcile_send_receipt(
+                    c.sid, "lost", settle_unproved_before=time.time() + 1))["delivery"] == "unproved_after_deadline"
+            else:
+                await settle_lost(c)
+                wire = "Question lost"
+            stamp = h.store.stamp_event_with_send_receipt
+
+            async def changed(event):
+                event = await stamp(event)
+                if case == "wrong-receipt":
+                    event["receipt_id"] = "another-receipt"
+                elif case == "wrong-request":
+                    event["request_id"] = "another-request"
+                elif case == "unstamped":
+                    event = {k: v for k, v in event.items() if k not in {"request_id", "receipt_id"}}
+                return event
+            monkeypatch.setattr(h.store, "stamp_event_with_send_receipt", changed)
+            if case == "earlier-generation":
+                # The same words in a later life of the seat prove nothing about the earlier one.
+                await h.store.mark_closed(*c.sid.split(":"), closed_at=iso_now(), pane_status="pane_dead",
+                                          expected_generation=c.chat["generation"])
+                await h.store.open_session(*c.sid.split(":"), provider="claude", pane_status="pane_alive")
+            c.queued = True
+            await c.ingest(wire, "late-user")
+            if case == "twice":
+                # The first arrival is proof. The second makes it ambiguous, so it answers nothing by itself.
+                await c.ingest(wire, "late-user-again")
+                assert len(await late_rows(c)) == 1
+                await c.filing.tick()
+                await c.final()
+                await c.filing.tick()
+                assert not await c.links() and await c.blocked()
+                return
+            await c.filing.tick()
+            assert await late_rows(c) == [] == list(await c.states())
+            assert (await h.store.get_send_receipt(c.sid, "lost"))["delivery"] == "unproved_after_deadline"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_a_late_proof_behind_the_cursor_is_filed_once(tmp_path, monkeypatch):
+    """An earlier version moved its receipts cursor past late proofs without filing them."""
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            assert (await c.send("answered"))["submission_confirmed"]
+            await c.filing.tick()
+            first = await c.final("first")
+            await c.filing.tick()
+            assert await c.links() == {"answered": first}
+
+            c.lost = True
+            await c.send("lost")
+            compact = await h.server._on_send(dict(to_stream_id=c.sid, from_stream_id=c.sid, text="/compact",
+                                                   request_id="agent", _auth_context=await own(c)))
+            c.lost = False
+            assert compact["delivery"] == "committed_pending_proof", compact
+            import time
+            for key in ("lost", "agent"):
+                assert (await h.store.reconcile_send_receipt(
+                    c.sid, key, settle_unproved_before=time.time() + 1))["delivery"] == "unproved_after_deadline"
+            await c.ingest("Question lost", "late-lost")
+            assert await late_rows(c)
+
+            def passed(conn):
+                with conn:
+                    # The agent's own command was proved late as well. No operator waits for an answer to it.
+                    assert conn.execute("UPDATE v2_send_receipts SET reason='late_proof:native_user_proof' "
+                        "WHERE request_id='agent' AND delivery='unproved_after_deadline'").rowcount == 1
+                    conn.execute("""UPDATE v2_thread_filing_state SET position=(SELECT max(rowid) FROM v2_send_receipts)
+                        WHERE source='receipts'""")
+            await h.store.submit(passed)
+            assert await c.states() == {"answered": "filed"} and await c.blocked()
+            for _ in range(2):
+                await c.restart()
+                await c.filing.tick()
+                assert await c.states() == {"answered": "filed", "lost": "waiting"} and await c.blocked()
+            event = await c.final()
+            for _ in range(2):
+                await c.filing.tick()
+                await c.restart()
+            assert await c.links() == {"answered": first, "lost": event} and not await c.blocked()
+            assert await c.states() == {"answered": "filed", "lost": "filed"}
+
+    async def own(c):
+        return {"token_verified": True, "stream_id": c.sid, "session_generation": c.chat["generation"]}
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+
+
+def desk_map(tmp_path, monkeypatch):
+    import desk_stamp
+    path = tmp_path / "desks.json"
+    path.write_text("{}")
+    path.chmod(0o600)
+    monkeypatch.setenv(desk_stamp.CONFIG_ENV, str(path))
+    return path
+
+
+def filed(conn):
+    """The receipts cursor, how many messages have an entry, and the filed messages with their state."""
+    return (conn.execute("SELECT position FROM v2_thread_filing_state WHERE source='receipts'").fetchone()[0],
+            conn.execute("SELECT count(*) FROM v2_thread_entries WHERE subject_kind='direct_message'").fetchone()[0],
+            {tuple(row[:2]): row[2] for row in conn.execute("""SELECT subject_stream,subject_id,reply_state
+                FROM v2_thread_filing_state WHERE source='reply'""")})
+
+
+@pytest.mark.parametrize("other_chat", [False, True])
+def test_a_late_proof_waits_with_its_page_for_a_readable_desk_map(tmp_path, monkeypatch, other_chat):
+    import test_thread_spawn as spawn
+    path = desk_map(tmp_path, monkeypatch)
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            second = (await c.client.rpc(spawn.SPAWN, request_id="second", **spawn.choice()))["chat"]["stream_id"]
+            await settle_lost(c)
+            await c.ingest("Question lost", "late-user")
+            assert await late_rows(c)
+            messages = {(c.sid, "lost"): "waiting"}
+            if other_chat:
+                # Its message is behind the late proof in the same page.
+                await c.client.rpc("send", to_stream_id=second, request_id="other", optimistic_id="other", text="Other")
+                await spawn.native_event(h, second, "Other", "user", "other-user")
+                assert (await h.store.get_send_receipt(second, "other"))["submission_confirmed"]
+                messages[second, "other"] = "waiting"
+            before = await c.ledger.write(filed)
+            assert before[1:] == (0, {})
+            path.write_text("{")
+            for _ in range(2):
+                await c.filing.tick()
+                assert await c.ledger.write(filed) == before and await c.blocked()
+            path.write_text("{}")
+            for _ in range(2):
+                await c.filing.tick()
+                after = await c.ledger.write(filed)
+                assert after[0] > before[0] and after[1:] == (len(messages), messages)
+            answer = await c.final()
+            await c.filing.tick()
+            assert await c.links() == {"lost": answer} and not await c.blocked()
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_late_proofs_behind_the_cursor_wait_for_a_readable_desk_map(tmp_path, monkeypatch):
+    """The pass after a start files all of them or none. The rest of the tick goes on."""
+    import time
+    import test_thread_spawn as spawn
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_brief import LANE
+    from test_thread_record import opened, rpc
+    path = desk_map(tmp_path, monkeypatch)
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
+
+            def place_lane(conn):
+                with conn:
+                    conn.execute("UPDATE v2_assistant_composite_lanes SET stream_id=? WHERE lane_id=?",
+                                 (c.ledger.composite_stream, LANE))
+            await h.store.submit(place_lane)
+            thread = await opened(h)
+            await rpc(h, "thread.lead.set", c.desk, thread_id=thread, stream=SEAT_B)
+            await rpc(h, "thread.file", c.desk, thread_id=thread, home_lane=LANE, expected_filing=0,
+                      register_chat=dict(stream_id=SEAT_B, generation=h.gen[SEAT_B]))
+            await settle_lost(c)
+
+            async def send_desk_chat(key):
+                c.lost = True
+                sent = await c.client.rpc("send", to_stream_id=SEAT_B, request_id=key, optimistic_id=key,
+                                          text="Question " + key)
+                c.lost = False
+                assert sent["delivery"] == "committed_pending_proof", sent
+            await send_desk_chat("asked")
+            await spawn.native_event(h, SEAT_B, "Question asked", "user", "asked-user")
+            await c.filing.tick()
+            answer = await spawn.native_event(h, SEAT_B, "Answer asked", "assistant", "asked-final")
+            await send_desk_chat("late")
+            assert (await h.store.reconcile_send_receipt(
+                SEAT_B, "late", settle_unproved_before=time.time() + 1))["delivery"] == "unproved_after_deadline"
+            await spawn.native_event(h, SEAT_B, "Question late", "user", "late-desk-user")
+            await c.ingest("Question lost", "late-user")
+            assert await late_rows(c) and await late_rows(c, "late")
+
+            def passed(conn):
+                with conn:
+                    conn.execute("""UPDATE v2_thread_filing_state SET position=(SELECT max(rowid) FROM v2_send_receipts)
+                        WHERE source='receipts'""")
+            await h.store.submit(passed)
+            await c.restart()
+            before = await c.ledger.write(filed)
+            assert before[1:] == (1, {(SEAT_B, "asked"): "waiting"})
+            path.write_text("{")
+            for _ in range(2):
+                await c.filing.tick()
+                # Neither late proof is filed. The step after this pass has linked the earlier answer.
+                assert await c.ledger.write(filed) == (*before[:2], {(SEAT_B, "asked"): "filed"})
+                assert await h.store.read_feature(lambda conn: [tuple(row) for row in conn.execute(
+                    "SELECT request_id,event_id FROM v2_thread_native_members")]) == [("asked", answer)]
+            path.write_text("{}")
+            for _ in range(2):
+                await c.filing.tick()
+                assert await c.ledger.write(filed) == (before[0], 3, {
+                    (SEAT_B, "asked"): "filed", (SEAT_B, "late"): "waiting", (c.sid, "lost"): "waiting"})
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_qa_released_other_thread_cannot_donate_its_final(tmp_path, monkeypatch):
+    from test_thread_record import opened
+    from test_thread_registry import command
+    from test_thread_wake import decide
+    from test_assistant_composite_addressing import SENDER
+    import thread_leads
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            await settle_lost(c)
+            assert (await decide(h,c.tid,"finish","first",evidence="None"))["state"] == "finished"
+            await c.ingest("Question lost","late-user")
+            await c.filing.tick()
+            other = await opened(h, "Other work")
+            await command(h,"lead.set",other,stream=c.sid,caller=c.desk)
+            assert await h.store.read_feature(lambda conn: thread_leads.lead_thread_of(conn,c.sid)) == other
+            await h.server._on_tell(dict(to_stream_id=c.sid, from_stream_id=SENDER, _auth_context=h.peer(),
+                                         text="Report on the new thread", tell_id="newwork"))
+            event = await c.final("for-new-thread")
+            await c.filing.tick()
+            assert not await c.links() and await c.states()=={"lost":"waiting"}
+            await command(h,"lead.clear",other,caller=c.desk)
+            assert await h.store.read_feature(lambda conn: thread_leads.lead_thread_of(conn,c.sid)) is None
+            await c.filing.tick()
+            print("QA other final", event, await c.links(),await c.states())
+            assert not await c.links(), "final written while the seat led another thread"
+    _run(tmp_path,journey,front_desk=True)
+
+
+async def retried(c, key="lost"):
+    """The first attempt fails in copy mode. Its Retry is pasted, but nothing proves it."""
+    c.copy_mode = True
+    first = await c.send(key)
+    assert (first["delivery"], first["reason"]) == ("not_landed", "pane_in_mode")
+    c.copy_mode, c.lost = False, True
+    second = await c.send(key)
+    assert second["delivery"] == "committed_pending_proof" and second["receipt_id"] != first["receipt_id"]
+    c.lost = False
+    return first, second
+
+
+async def expire(c, key="lost"):
+    """Move every attempt behind the deadline and settle the last one."""
+    import time
+    from outbound_notices import PROOF_SETTLE_S, _iso_from_epoch
+
+    def age(conn):
+        with conn:
+            conn.execute("UPDATE v2_send_receipts SET created_at=? WHERE request_id=?",
+                         (_iso_from_epoch(time.time() - PROOF_SETTLE_S - 60), key))
+    await c.h.store.submit(age)
+    return await c.h.store.reconcile_send_receipt(c.sid, key, settle_unproved_before=time.time() - PROOF_SETTLE_S)
+
+
+async def held(c, key="lost"):
+    """The receiver has the message, so the thread cannot close. Its stamp alone proves nothing else."""
+    from test_thread_wake import decide
+
+    for _ in range(2):
+        await c.filing.tick()
+        assert await c.blocked()
+        with pytest.raises(VerbError, match="thread_pending_reply"):
+            await decide(c.h, c.tid, "finish", "late", evidence="None")
+        assert not await c.links() and not await late_rows(c, key)
+        await c.restart()
+
+
+@pytest.mark.parametrize("queued", [True, False])
+@pytest.mark.parametrize("prepared", [True, False])
+@pytest.mark.parametrize("late", [True, False])
+def test_the_input_of_a_retry_keeps_its_thread_open(tmp_path, monkeypatch, queued, prepared, late):
+    """The failed first attempt makes the Retry's input ambiguous. It is not proof, but it was received."""
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            _, second = await retried(c)
+            if late:
+                assert (await expire(c))["delivery"] == "unproved_after_deadline"
+                await c.filing.tick()
+                assert not await c.blocked()
+            stamp = h.store.stamp_event_with_send_receipt
+
+            async def ingest_step(event):
+                event, = await h.store.prepare_native_input_events([event])
+                assert event["kind"] != "USER" or event["raw"]["bug_ref"] == "ambiguous_delivery_span"
+                return await stamp(event)
+            if prepared:
+                monkeypatch.setattr(h.store, "stamp_event_with_send_receipt", ingest_step)
+            c.queued = queued
+            await c.ingest("Question lost", "retry-input")
+            event = (await h.store.fetch_session_event_tail(c.sid, limit=1))[0]
+            assert (event["request_id"], event["receipt_id"]) == ("lost", second["receipt_id"])
+            if not late:
+                assert await c.blocked()
+                assert (await expire(c))["delivery"] == "unproved_after_deadline"
+            await held(c)
+            await c.final()
+            await held(c)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("case", ["two-inputs", "replaced", "replaced-without-input", "other-send", "without-input"])
+def test_only_an_input_with_the_sends_own_stamp_holds_an_expired_send(tmp_path, monkeypatch, case):
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_plus_manual import die
+    from test_thread_registry import command
+    from test_thread_wake import decide
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            if case.startswith("replaced"):
+                receipt = (await retried(c))[0]["receipt_id"]
+            else:
+                c.lost = True
+                receipt = (await c.send("lost"))["receipt_id"]
+                c.lost = False
+            stamp = h.store.stamp_event_with_send_receipt
+
+            async def stamped(event):
+                event = {**await stamp(event), "request_id": "lost", "receipt_id": receipt}
+                if case == "two-inputs":
+                    event["raw"] = {**event["raw"], "bug_ref": "ambiguous_delivery_span"}
+                return event
+            count = {"two-inputs": 2, "replaced": 1}.get(case, 0)
+            with monkeypatch.context() as patch:
+                patch.setattr(h.store, "stamp_event_with_send_receipt", stamped)
+                for number in range(count):
+                    await c.ingest("Question lost", f"input-{number}-of-lost")
+            if case == "other-send":
+                # The same words, sent again as a message of their own and answered.
+                again = await c.client.rpc("send", to_stream_id=c.sid, request_id="again", optimistic_id="again",
+                                           text="Question lost and " + receipt)
+                assert again["submission_confirmed"]
+                await c.filing.tick()
+                await c.final()
+                await c.filing.tick()
+                assert (await c.links()).keys() == {"again"}
+            if case.startswith("replaced"):
+                await die(h, c.pane, c.chat)
+                await command(h, "lead.set", c.tid, stream=SEAT_B, caller=c.desk)
+                await c.filing.tick()
+                assert await c.states() == {"lost": "waiting"}
+            await expire(c)
+            if count:
+                await held(c)
+            else:
+                await c.filing.tick()
+                assert not await c.blocked()
+                assert (await decide(h, c.tid, "finish", "done", evidence="None"))["state"] == "finished"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_an_operator_question_that_quotes_an_agent_header_is_proof(tmp_path, monkeypatch, late):
+    import time
+    from test_thread_wake import decide
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            wire = "Please explain the following trace\n[from example:peer] [tell:example-42]\nend of quote"
+            c.lost = True
+            sent = await c.client.rpc("send", to_stream_id=c.sid, request_id="quote", optimistic_id="quote", text=wire)
+            assert sent["delivery"] == "committed_pending_proof"
+            c.lost = False
+            if late:
+                assert (await h.store.reconcile_send_receipt(c.sid, "quote", settle_unproved_before=time.time() + 1)
+                        )["delivery"] == "unproved_after_deadline"
+            c.queued = True
+            await c.ingest(wire, "queued-quote")
+            event = (await h.store.fetch_session_event_tail(c.sid, limit=1))[0]
+            assert (event["kind"], event["request_id"], event["receipt_id"]) == ("USER", "quote", sent["receipt_id"])
+            assert len(await late_rows(c, "quote")) == int(late)
+            await c.filing.tick()
+            with pytest.raises(VerbError, match="thread_pending_reply"):
+                await decide(h, c.tid, "finish", "late", evidence="None")
+            answer = await c.final()
+            for _ in range(2):
+                await c.filing.tick()
+                await c.restart()
+            assert await c.links() == {"quote": answer} and not await c.blocked()
+
+    _run(tmp_path, journey, front_desk=True)

@@ -22,7 +22,10 @@ test('E9 moved preview excludes the member and current placement ignores stale A
   assert.equal(target.goal_id, movedLane.goals[0].goal_id);
 
   const calls = [];
+  // A slices read is not a detail read: it goes to its own list, answered as a lane without slices.
+  const sliceCalls = [];
   const reads = createLaneReads({show: (laneId, options) => {
+    if (options?.withSlices) { sliceCalls.push({laneId, options}); return Promise.resolve({type:'work_lanes.show.ok', lane:{lane_id:laneId}, slices:[], slice_links:{}}); }
     const item = deferred(); calls.push({laneId, options, ...item}); return item.promise;
   }});
   const stateA = normalize([l11A]);

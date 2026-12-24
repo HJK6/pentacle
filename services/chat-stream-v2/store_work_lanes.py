@@ -889,6 +889,9 @@ def _event_out(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
 
 
 TRAIL_EVENT_BOUND = 500
+# An item change never moves the lane's state or publishes an update. Lookups for either
+# leave these rows out through the trail index; ``+created_at`` keeps the planner on it.
+_NOT_ITEM_CHANGE = "(operation<'item_change' OR operation>'item_change')"
 
 
 def trail_events_conn(conn, lane_id: str) -> list[dict[str, Any]]:
@@ -914,17 +917,18 @@ def unblocks_conn(conn) -> dict[str, list[dict[str, Any]]]:
     return result
 
 
-def lane_events_conn(conn, lane_id: str, after: str | None = None) -> list[dict[str, Any]]:
+def lane_events_conn(conn, lane_id: str, after: str | None = None, tail: bool = False) -> list[dict[str, Any]]:
     """The lane's events in order. With ``after`` (a ``.delta`` read) only the newest
-    ones from that event on, never fewer than the show tail; an unknown ``after`` reads all."""
+    ones from that event on, never fewer than the show tail. Without a known ``after``,
+    all of them, or only the show tail with ``tail``."""
     anchor = after and conn.execute("SELECT created_at,rowid FROM v2_work_lane_events WHERE lane_id=? AND event_id=?",
                                     (lane_id, after)).fetchone()
-    if not anchor:
+    if not anchor and not tail:
         return [_event_out(r) for r in conn.execute(
             "SELECT * FROM v2_work_lane_events WHERE lane_id=? ORDER BY created_at, rowid", (lane_id,))]
     from work_lanes_projection import SHOW_EVENT_BOUND
     newer = conn.execute("SELECT COUNT(*) FROM v2_work_lane_events WHERE lane_id=? AND (created_at,rowid)>=(?,?)",
-                         (lane_id, *anchor)).fetchone()[0]
+                         (lane_id, *anchor)).fetchone()[0] if anchor else 0
     return [_event_out(r) for r in reversed(conn.execute(
         "SELECT * FROM v2_work_lane_events WHERE lane_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
         (lane_id, max(newer, SHOW_EVENT_BOUND))).fetchall())]
@@ -932,7 +936,8 @@ def lane_events_conn(conn, lane_id: str, after: str | None = None) -> list[dict[
 
 def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None = None, external_config=None,
                         ids_snapshot: dict | None = None, activity_inputs: bool = False,
-                        attendance_inputs: bool = False, episode_phases=None) -> list[dict[str, Any]]:
+                        attendance_inputs: bool = False, episode_phases=None,
+                        decoded: dict | None = None) -> list[dict[str, Any]]:
     states = WORK_STATES if include_done else OPEN_WORK_STATES
     # The coherent reader shares one identity resolution across its lane reads,
     # the filtered projection and the packet snapshot; other callers resolve here.
@@ -949,10 +954,8 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
     # This runs on the caller's connection and transaction (BEGIN IMMEDIATE in the
     # reconcile pass), so the rows it reads are the ones that transaction sees.
     named = [identity for lane in lanes for identity in effective_member_ids(conn, lane, ids_snapshot)]
-    snapshot = (effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot)
-                if episode_phases is None else
-                effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot,
-                                          episode_phases=episode_phases))
+    snapshot = effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot,
+                                         episode_phases=episode_phases, decoded=decoded)
     route_dispatch_map = resolved_route_dispatch_map(conn, [lane["lane_id"] for lane in lanes])
     if activity_inputs:
         external, external_known = _activity_packets_conn(conn, external_config)
@@ -990,8 +993,8 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
         lane["_fd_updated_at"] = fd_stamp or lane.get("first_admitted_at")
         # Entry into the current state; renames and membership edits keep their state.
         state_at = conn.execute(
-            "SELECT created_at FROM v2_work_lane_events WHERE lane_id=? AND next_state IS NOT NULL "
-            "AND prior_state IS NOT next_state ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            f"SELECT created_at FROM v2_work_lane_events WHERE lane_id=? AND {_NOT_ITEM_CHANGE} AND next_state IS NOT NULL "
+            "AND prior_state IS NOT next_state ORDER BY +created_at DESC, rowid DESC LIMIT 1",
             (lane["lane_id"],)).fetchone()
         lane["_state_at"] = state_at[0][:19] + "Z" if state_at else None
         lead = _session_conn(conn, lane["bound_stream_id"]) if lane.get("bound_stream_id") else None
@@ -1007,7 +1010,7 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
         lane["_chat_kind"], lane["_chat_available"] = _chat_available(conn, lane)
         last = conn.execute(
             "SELECT update_id,update_kind,publication_event_id,created_at FROM v2_work_lane_events "
-            "WHERE lane_id=? AND update_id IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            f"WHERE lane_id=? AND {_NOT_ITEM_CHANGE} AND update_id IS NOT NULL ORDER BY +created_at DESC, rowid DESC LIMIT 1",
             (lane["lane_id"],)).fetchone()
         lane["_last_update"] = ({"update_id": last[0], "kind": last[1], "event_id": last[2], "ts": last[3]}
                                 if last else None)
@@ -1124,7 +1127,7 @@ class _WorkLanesStoreMixin:
         return await self.read_feature(lambda conn: item_seats_conn(conn, spec_id))
 
     async def get_work_lane(self, lane_id: str, *, read: bool = False,
-                            events_after: str | None = None, with_updates: bool = False,
+                            events_after: str | None = None, events_tail: bool = False, with_updates: bool = False,
                             with_slices: bool = False) -> dict[str, Any] | None:
         def _op(conn):
             # Match the base early-out: an absent lane returns before any global
@@ -1139,11 +1142,11 @@ class _WorkLanesStoreMixin:
             lane = lane_row_conn(conn, lane_id, snapshot)
             if lane is None or lane.get("work_state") is None:
                 return None
-            events = lane_events_conn(conn, lane_id, events_after)
+            events = lane_events_conn(conn, lane_id, events_after, events_tail)
             updates = [{"update_id": r[0], "kind": r[1], "event_id": r[2], "ts": r[3], "source_id": r[4]}
                        for r in conn.execute(
                 "SELECT update_id,update_kind,publication_event_id,created_at,source_id FROM v2_work_lane_events "
-                "WHERE lane_id=? AND update_kind IS NOT NULL ORDER BY created_at, rowid", (lane_id,))]
+                f"WHERE lane_id=? AND {_NOT_ITEM_CHANGE} AND update_kind IS NOT NULL ORDER BY +created_at, rowid", (lane_id,))]
             row = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id,
                        external_config=getattr(self, "external_work_config", None), ids_snapshot=snapshot,
                        attendance_inputs=True)), None)
@@ -2169,14 +2172,15 @@ def repair_duplicate_lane_leads(conn):
 
 
 def _lifecycle_lane_rows_conn(conn, external_config=None) -> list[dict[str, Any]]:
-    """Every product lane with just the inputs the lifecycle rule needs.
+    """Every product lane that is not done, with just the inputs the lifecycle rule needs.
 
     Lighter than ``work_lane_rows_conn``: only membership, goals and index
-    availability, never the lead, chat, hue, episode or trail projection."""
+    availability, never the lead, chat, hue, episode or trail projection. The
+    rule never changes a done lane, so its items are not read."""
     ids_snapshot = effective_membership_ids_conn(conn)
     index_available = bool(ids_snapshot["state"]["available"])
     lanes = [dict(row) for row in conn.execute(
-        "SELECT * FROM v2_assistant_composite_lanes WHERE work_state IS NOT NULL")]
+        "SELECT * FROM v2_assistant_composite_lanes WHERE work_state!='done'")]
     named = [identity for lane in lanes for identity in effective_member_ids(conn, lane, ids_snapshot)]
     snapshot = effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot)
     external, external_known = _activity_packets_conn(conn, external_config)

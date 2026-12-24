@@ -9,6 +9,11 @@ with no user-visible change carries the single bullet `Internal changes only.`
 This file starts at the release that introduced it; earlier history is not
 backfilled. Changes that land between releases accumulate under `Unreleased`.
 
+Stable versions, newest first, and the dated section each one cut (the manifest
+stays authoritative; see [releasing](docs/releasing.md)):
+
+- None yet.
+
 ## Unreleased
 
 - Show the scope a thread's lead saved as a Scope set line after its message and in the Status event log. It appears once a scope is saved. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
@@ -20,6 +25,12 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 - Show the answering agent's summary on a long or spoken message once one is saved, with the exact sent text one click away. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
 
+- Remove the progress ring from the thread Status button and Status view. An event row shows its kind and time on one line, an objective has a target mark, and an unknown message count is no longer printed.
+
+- Install a stable release: the README quick start now selects the latest stable commit from the release list and stops with a message when none is published, and `UPGRADE.md` block 1 stops the same way without touching an earlier helper. `pentacle doctor` reports a web host with sign-in on as a warning that web health and version are unverified, accepts a launchd or systemd daemon unit that names this checkout's daemon by absolute path without a working directory, checks daemon requirements in an interpreter without pip, and gives the Node package listing two minutes before it reports packages unmet. Report install problems with the new issue template and `bin/pentacle doctor --json`. See [releasing](docs/releasing.md).
+
+- Start, use, stop, close and resume Cursor chats: New chat on Web lists Cursor (the model chip reads Cursor Auto), a refused start reads a plain sentence and a changed retry is a fresh attempt, Stop interrupts a running Cursor turn, `agent-orch spawn --provider cursor --resume <session id> --top-level` reopens a closed Cursor chat on its original stream, `agent-orch inspect --json` shows the Cursor token counts, and each start shows the Cursor plan. The phone lists Cursor when it asks with `accept_providers`. New thread does not offer Cursor. See [Cursor](docs/cursor_provider.md), including setting up another machine.
+
 - Retire classic web and its popout windows. Open Pentacle at `/`. Catalog boards that require additional host actions are unavailable on web. Their adapters and data are preserved. See [Web](docs/WEB_NEXT.md).
 
 - Open a design review in Design as its own screens: a Design address may carry `?set=` with up to twelve screens, the Questions card opens its review that way, and the review is approved or sent back from a bar under its screens. Design's Home starts with the reviews that are waiting, and on a phone a board of more than 24 screens in sections opens as its list of sections. See [Design in the new web](docs/WEB_NEXT.md).
@@ -28,7 +39,9 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 - Draw the new web Lanes card as the phone draws lanes: a line of counts, a map of projects and lanes, lane cards grouped under their project, and a lane's page as one road of goals, with the phone's motion between levels. The card is 480 px wide and opens by itself on a window of 1108 px (1048 px with the rail on top). See [the lanes card](docs/web_work_lanes.md#the-lanes-card-in-the-new-web).
 - Show the latest observed tool category and its time on session rows as `last_tool_activity` (`read`, `search`, `edit`, `command` or `tool`). Mobile summary rows omit it. [Protocol changes within version 2](docs/chat_protocol.md#protocol-versions)
+- Tell phones which messages to the assistant failed or have an unconfirmed delivery. A mobile summary client that offers `assistant_input_results_v1` gets them as `assistant_input_results` until a final answer is visible; other clients see no change. [Protocol changes within version 2](docs/chat_protocol.md#protocol-versions)
 - Restore a lost ruling authority even when its lead role's item is outside `in_progress` and the repo is at its work-in-progress cap; the replacement no longer fails `wip_cap_exceeded`, and one with no recorded spec starts unassigned instead of taking the front desk's specs. Every other lead spawn is still capped. See [automatic restore of the ruling authority](docs/assistant.md#automatic-restore-of-the-ruling-authority).
+- A guarded start for another machine (`spawn --question-id --host`, or a guarded `schedule.insert`) that its question already refuses is answered `question_pending`, `question_denied` or the question's error without contacting that machine, so an offline machine no longer hides the answer behind `host_offline`. The first request still checks the machine before it binds, a work lane refusal still comes first, and a resume keeps the old order. With several errors, a local one is now reported before `host_offline`. See [starts on another machine](services/chat-stream-v2/docs/question-guard.md#starts-on-another-machine).
 - A start held on a question (`spawn --question-id`) is permitted for exactly the request that was bound: a retry that changes any spawn option such as `--cwd`, `--account`, `--visibility`, `--resume` or `--lane-id`, the permit option or token, or that comes from another seat is refused `question_guard_conflict`, and an empty question or guard term is refused instead of starting unguarded. A direct start bound before this change must be asked again. See [guarded starts](services/agent-orch/README.md#chat-answers-and-guarded-starts).
 - End committed deliveries that never prove arrival: after 30 minutes an outbox notice, managed desk copy, standalone `tell` or standalone `send` (shown by `agent-orch ledger get` and `agent-orch send-receipt`) settles as `unproved_after_deadline` without resending, and proof that arrives later is recorded as `late_proof`, and the sender (or parent, for a report) gets one outcome notice for each failed notice. List them with `agent-orch thread-ledger audit --outbox`. See the [daemon README](services/chat-stream-v2/README.md#proof-pending-settlement).
 - Change another seat's title, visibility, status card or `lead` role, or name it as a spawn parent, only as that seat, its parent, the front desk or the operator; anyone else gets `seat_mutation_unauthorized`. A report is accepted only from its own verified seat (or the operator) and otherwise refused `report_unauthorized`. See [seat mutation authority](services/agent-orch/README.md#seat-mutation-authority).

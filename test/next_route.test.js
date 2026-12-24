@@ -20,6 +20,31 @@ test('next entry uses the frozen page and receives the injected configuration', 
   assert.match(response.body, /window\.__PENTACLE_CONFIG__=.*"marker":"next"/);
 });
 
+test('scripts are compressed when offered and cost nothing again while unchanged', async () => {
+  const zlib = require('node:zlib');
+  const source = 'const row = "fixture";\n'.repeat(500);
+  const frozen = { files: new Map([['next/bundle.js', Buffer.from(source)]]) };
+  const get = async (headers, files = frozen) => {
+    const response = { writeHead(status, out) { this.status = status; this.headers = out; return this; }, end(body) { this.body = body; return this; } };
+    await serveStatic(response, '/next/bundle.js', {}, files, headers);
+    return response;
+  };
+  const plain = await get({});
+  assert.equal(plain.headers['content-encoding'], undefined);
+  assert.equal(String(plain.body), source);
+  for (const [coding, unpack] of [['br', zlib.brotliDecompressSync], ['gzip', zlib.gunzipSync]]) {
+    const packed = await get({ 'accept-encoding': coding });
+    assert.equal(packed.headers['content-encoding'], coding);
+    assert.ok(packed.body.length < source.length / 10);
+    assert.equal(String(unpack(packed.body)), source);
+    assert.equal(packed.headers.etag, plain.headers.etag);
+  }
+  const again = await get({ 'accept-encoding': 'br', 'if-none-match': plain.headers.etag });
+  assert.deepEqual([again.status, again.body], [304, undefined]);
+  const changed = await get({ 'if-none-match': plain.headers.etag }, { files: new Map([['next/bundle.js', Buffer.from(source + '//')]]) });
+  assert.equal(changed.status, 200);
+});
+
 const identity = {
   'tailscale-user-login': 'tester@example.test',
   'x-forwarded-proto': 'https',
@@ -117,4 +142,81 @@ test('production dist contains no old shell or test fixture', () => {
   const extras = fs.readdirSync(OUT).filter(name =>
     !['assets', 'manifest.webmanifest', 'next', 'build-commit.json'].includes(name));
   assert.deepEqual(extras, []);
+});
+
+// The app's page for one catalog board. Boards are made up; the daemon's catalog read is stubbed.
+test('the dashboard embed page and its entry route answer only the operator, for a visible adapter with no actions', async t => {
+  const { operator, general, origin, tailnetArgs, proxy, temp, writeProfile, request, withProfileHost } = require('./fixtures/identity_host.cjs');
+  const cases = require('./fixtures/dashboard_catalog/catalog_cases.json');
+  const client = require('../main/chat_stream_client');
+  const web = { script: 'web/fixture-adapter.js', sha256: 'a'.repeat(64), css: 'web/fixture-adapter.css', css_sha256: 'b'.repeat(64) };
+  const boards = [
+    { id: 'fixture-adapter', name: 'Fixture Adapter', kind: 'web-adapter', web },
+    { id: 'fixture-assets', name: 'Fixture Assets', kind: 'web-adapter', web, actions: ['assetGet'] },
+    { id: 'fixture-hidden', name: 'Fixture Hidden', kind: 'web-adapter', web, visible: false },
+    { id: 'fixture-hosted', name: 'Fixture Hosted', kind: 'hosted-view', hosted: { url: 'https://hosted.example.ts.net/' } },
+  ];
+  const catalog = { ...cases.valid[0].catalog, boards };
+  const reads = [];
+  const saved = { assetList: client.assetList, assetGet: client.assetGet };
+  client.assetList = async args => { reads.push(['list', args]); return { type: 'asset.list.ok', assets: [{ content_type: 'dashboard-catalog', asset_id: 'dashboard-catalog', stream_id: 'fixture:catalog' }] }; };
+  client.assetGet = async args => { reads.push(['get', args]); return { type: 'asset.get.ok', asset: { body: JSON.stringify(catalog) } }; };
+  t.after(() => Object.assign(client, saved));
+  const profile = writeProfile(temp(t), { dashboards: { catalogSpecId: 'fixture__dashboard_catalog' } });
+
+  const pages = ['/next/embed/dashboard/fixture-adapter', '/next/embed/dashboard/fixture-adapter/a',
+    '/next/embed/dashboard/fixture-adapter/a/b', '/next/embed/dashboard/fixture-adapter/a/b/c'];
+  const refused = ['/next/embed/dashboard', '/next/embed/dashboard/', '/next/embed/dashboard/fixture-missing',
+    '/next/embed/dashboard/fixture-hidden', '/next/embed/dashboard/fixture-hosted', '/next/embed/dashboard/fixture-assets',
+    '/next/embed/dashboard/fixture-adapter/a/b/c/d', '/next/embed/dashboard/fixture-adapter/%61',
+    '/next/embed/dashboard/fixture-adapter/a%2fb', '/next/embed/dashboard/fixture-adapter/', '/next/embed/dashboard/fixture-adapter?x=1',
+    '/next/embed/dashboard/design', '/next//embed/dashboard/fixture-adapter', '/next/embed/dashboard/fixture-adapter/../fixture-adapter',
+    '/next/dashboard-embed.html', '/next/./dashboard-embed.html', '/next/forge', '/next/embed/forge',
+    '/api/dashboard-embed/fixture-missing', '/api/dashboard-embed/fixture-hidden', '/api/dashboard-embed/fixture-hosted',
+    '/api/dashboard-embed/fixture-assets', '/api/dashboard-embed/fixture-adapter/a', '/api/dashboard-embed/', '/api/dashboard-embed'];
+
+  await withProfileHost(profile, tailnetArgs(operator, true), async host => {
+    const get = (url, options = {}) => request(host.port, url, { headers: proxy(operator), ...options });
+    for (const url of pages) {
+      const page = await get(url);
+      assert.equal(page.status, 200, url);
+      assert.match(page.body.toString(), /\/next\/dashboard-embed\.bundle\.js/, url);
+      assert.equal(page.headers['content-type'].split(';')[0], 'text/html', url);
+    }
+    const entry = await get('/api/dashboard-embed/fixture-adapter');
+    assert.equal(entry.status, 200);
+    assert.equal(entry.headers['cache-control'], 'no-store');
+    const body = JSON.parse(entry.body.toString());
+    assert.deepEqual(body.catalog.boards, [boards[0]], 'only the named board, with its script, style and hashes');
+    assert.equal(body.catalog.catalog_version, catalog.catalog_version);
+    assert.deepEqual(body.catalog.libs, catalog.libs);
+    assert.deepEqual(reads.at(-2), ['list', { spec_id: 'fixture__dashboard_catalog' }]);
+    for (const url of refused) assert.equal((await get(url)).status, 404, url);
+    for (const method of ['POST', 'PUT', 'DELETE', 'HEAD']) {
+      for (const url of [pages[0], '/api/dashboard-embed/fixture-adapter']) assert.equal((await get(url, { method })).status, 404, method + ' ' + url);
+    }
+    // A board that leaves the live catalog answers 404 at once.
+    boards.shift();
+    assert.equal((await get(pages[0])).status, 404);
+    assert.equal((await get('/api/dashboard-embed/fixture-adapter')).status, 404);
+    boards.unshift({ id: 'fixture-adapter', name: 'Fixture Adapter', kind: 'web-adapter', web });
+    // No signed-in viewer: the host's sign-in answer comes first on every path, as for private files.
+    for (const url of [pages[0], '/api/dashboard-embed/fixture-adapter']) {
+      const denied = await request(host.port, url, { headers: { 'x-forwarded-proto': 'https', origin } });
+      assert.equal(denied.status, 401, 'anonymous ' + url);
+      assert.doesNotMatch(denied.body.toString(), /fixture|dashboard-embed/, 'and it says nothing about the route');
+    }
+  });
+  // A signed-in viewer who is not the operator.
+  await withProfileHost(profile, tailnetArgs(general), async host => {
+    for (const url of [pages[0], '/api/dashboard-embed/fixture-adapter']) {
+      assert.equal((await request(host.port, url, { headers: proxy(general) })).status, 404, url);
+    }
+  });
+  // A token host never serves the page.
+  const dir = temp(t), token = require('node:path').join(dir, 'token');
+  fs.writeFileSync(token, 'fixture-token');
+  await withProfileHost(profile, ['--token-file', token], async host => {
+    for (const url of [pages[0], '/api/dashboard-embed/fixture-adapter']) assert.equal((await request(host.port, url)).status, 404, url);
+  });
 });

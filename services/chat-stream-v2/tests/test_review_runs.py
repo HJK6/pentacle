@@ -84,12 +84,18 @@ def test_manual_refusal_replays_without_launch_and_conflicts_on_changed_input(tm
 
 
 @pytest.mark.parametrize("pause", [True, False])
-def test_capacity_retry_then_notice_and_desk_handoff(tmp_path, pause):
+def test_capacity_retry_then_notice_and_desk_handoff(tmp_path, monkeypatch, pause):
     from test_recurring_retirement import C
+    # Away from the rule's 11:30 daily time, so no extra occurrence falls inside the polls.
+    moment = datetime(2026, 12, 21, 15, 0, tzinfo=timezone.utc)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.astimezone(tz)
+    monkeypatch.setattr("window_schedule.datetime", Clock)
     async def go():
         async with fd_harness(tmp_path) as h:
             rid = await enrolled(h)
-            moment = datetime.now(timezone.utc)
             run = await fire(h, rid, moment)
             # Keep the daily occurrence outside the retry and desk handoff window.
             next_due = moment + timedelta(minutes=90)
@@ -145,6 +151,28 @@ def test_capacity_retry_then_notice_and_desk_handoff(tmp_path, pause):
             assert missed["run"] != run["run"] and missed["due"] == _iso(next_due)
             assert missed["state"] == "failed" and missed["reason"] == "late"
             assert await recipients() == [B, C, C, C]
+    asyncio.run(go())
+
+
+def test_an_admitted_capacity_failure_is_not_retried_and_the_review_owns_its_alert(tmp_path):
+    from sessions import VerbError
+    from test_recurring_failed_start import StoredOutcome
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            rid = await enrolled(h)
+            moment = datetime.now(timezone.utc)
+            run = await fire(h, rid, moment)
+            await set_next_due(h, rid, moment + timedelta(minutes=90))
+            h.surface.spawnctl = StoredOutcome(h.store, reason="commissioner_live_seat_limit: after admission",
+                                               type="spawn.error", error_code="commissioner_live_seat_limit")
+            with pytest.raises(VerbError, match="dispatch indeterminate"):
+                await h.surface._fire_schedule(run["schedule"])
+            for seconds in (0, 65, 70):
+                await h.surface.reconcile_reviews(moment + timedelta(seconds=seconds))
+            failed, = (await history(h, rid))["runs"]
+            assert (failed["schedule"], failed["state"]) == (run["schedule"], "failed")
+            kinds = await h.store.submit(lambda c: [r[0] for r in c.execute("SELECT kind FROM v2_outbound_notices")])
+            assert kinds == ["review_due"]
     asyncio.run(go())
 
 

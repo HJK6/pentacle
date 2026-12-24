@@ -152,45 +152,79 @@ def _desk_name(conn):
     return spec["name"] if spec else None
 
 
-def _historical_lead(conn, stream, generation, at):
-    """Use an actual binding transition when the current lane moved on."""
-    if not generation:
-        return False
-    rows = conn.execute("""SELECT lane_id,operation,payload_json,created_at FROM v2_work_lane_events
-        WHERE operation IN ('adopt','set_lead','lead_handoff','lead_lost')
-          AND json_valid(payload_json)
-          AND ? IN (json_extract(payload_json,'$.lead.stream_id'),
-                    json_extract(payload_json,'$.prior_lead.stream_id'),
-                    json_extract(payload_json,'$.from.stream_id'),
-                    json_extract(payload_json,'$.to.stream_id'))""", (stream,))
-    candidates = set()
-    for row in rows:
-        payload = _object(row["payload_json"])
-        incoming = payload.get("to") if row["operation"] == "lead_handoff" else payload.get("lead")
-        outgoing = payload.get("from") if row["operation"] == "lead_handoff" else payload.get("prior_lead")
-        binding = _object(incoming if _when(row["created_at"]) <= at else outgoing)
-        if (binding.get("stream_id"), binding.get("generation")) == (stream, generation):
-            candidates.add(row["lane_id"])
-    for lane in candidates:
-        before = conn.execute("""SELECT operation,payload_json,next_state FROM v2_work_lane_events
+class LeadHistory:
+    """Who led which lane when, read once for all expected recipients.
+
+    One instance serves one transaction that writes no lane event. `recipients` names the
+    seats it will be asked about; another seat costs one more read."""
+
+    def __init__(self, conn, recipients=tuple):
+        self.conn = conn
+        self.recipients = recipients
+        self.events = {}
+        self.changes = {}
+
+    def _read(self, streams):
+        self.events.update((stream, []) for stream in streams)
+        if len(streams) == 1:
+            [sought], match = streams, "?1 IN (lead,prior,source,target)"
+        else:
+            sought, named = json.dumps(list(streams)), "(SELECT value FROM json_each(?1))"
+            match = f"lead IN {named} OR prior IN {named} OR source IN {named} OR target IN {named}"
+        rows = self.conn.execute(f"""SELECT lane_id,operation,payload_json,created_at,
+                   json_extract(payload_json,'$.lead.stream_id') AS lead,
+                   json_extract(payload_json,'$.prior_lead.stream_id') AS prior,
+                   json_extract(payload_json,'$.from.stream_id') AS source,
+                   json_extract(payload_json,'$.to.stream_id') AS target
+            FROM v2_work_lane_events
+            WHERE operation IN ('adopt','set_lead','lead_handoff','lead_lost') AND json_valid(payload_json)
+              AND ({match})""", (sought,))
+        for row in rows:
+            for stream in {row["lead"], row["prior"], row["source"], row["target"]} & streams:
+                self.events[stream].append(row)
+
+    def _changes(self, stream):
+        if stream not in self.changes:
+            if stream not in self.events:
+                self._read({stream} if self.events else {stream, *self.recipients()})
+            changes = self.changes[stream] = []
+            for row in self.events[stream]:
+                payload = _object(row["payload_json"])
+                handoff = row["operation"] == "lead_handoff"
+                incoming = _object(payload.get("to" if handoff else "lead"))
+                outgoing = _object(payload.get("from" if handoff else "prior_lead"))
+                changes.append((row["lane_id"], _when(row["created_at"]), incoming, outgoing))
+        return self.changes[stream]
+
+    def bound(self, stream, generation, at):
+        """Use an actual binding transition when the current lane moved on."""
+        if not generation:
+            return False
+        candidates = set()
+        for lane, changed_at, incoming, outgoing in self._changes(stream):
+            binding = incoming if changed_at <= at else outgoing
+            if (binding.get("stream_id"), binding.get("generation")) == (stream, generation):
+                candidates.add(lane)
+        return any(self._led_open(lane, stream, generation, tags.timestamp(at)) for lane in candidates)
+
+    def _led_open(self, lane, stream, generation, stamp):
+        before = self.conn.execute("""SELECT operation,payload_json,next_state FROM v2_work_lane_events
             WHERE lane_id=? AND operation IN ('adopt','set_lead','lead_handoff','lead_lost')
               AND julianday(created_at)<=julianday(?) ORDER BY created_at DESC,rowid DESC LIMIT 1""",
-                              (lane, tags.timestamp(at))).fetchone()
+                                   (lane, stamp)).fetchone()
         if before is None:
-            continue
+            return False
         payload = _object(before["payload_json"])
         binding = _object(payload.get("to") if before["operation"] == "lead_handoff" else payload.get("lead"))
         if (binding.get("stream_id"), binding.get("generation")) != (stream, generation):
-            continue
-        state = conn.execute("""SELECT next_state FROM v2_work_lane_events WHERE lane_id=?
+            return False
+        state = self.conn.execute("""SELECT next_state FROM v2_work_lane_events WHERE lane_id=?
             AND next_state IS NOT NULL AND julianday(created_at)<=julianday(?)
-            ORDER BY created_at DESC,rowid DESC LIMIT 1""", (lane, tags.timestamp(at))).fetchone()
-        if state and state[0] in OPEN_WORK_STATES:
-            return True
-    return False
+            ORDER BY created_at DESC,rowid DESC LIMIT 1""", (lane, stamp)).fetchone()
+        return bool(state and state[0] in OPEN_WORK_STATES)
 
 
-def _cohort(conn, stream, generation, at, *, desk=False, lead=False, current_lead=True):
+def _cohort(conn, stream, generation, at, *, desk=False, lead=False, current_lead=True, leads=None):
     if desk:
         return "front_desk"
     if lead:
@@ -222,7 +256,7 @@ def _cohort(conn, stream, generation, at, *, desk=False, lead=False, current_lea
             binding = dict(current) if current else store_lifecycle_authority.configured(conn)["env_binding"]
         if binding.get("stream_id") == stream and (not generation or binding.get("generation") == generation):
             return "front_desk"
-    if _historical_lead(conn, stream, generation, at):
+    if (leads or LeadHistory(conn)).bound(stream, generation, at):
         return "bound_lead"
     if not current_lead:
         return None
@@ -291,7 +325,7 @@ def _tell_sources(conn, row, fact, target, joins, *, direct_operator=None):
     return (), "tell_source_unavailable"
 
 
-def tell_decision(conn, row, start, joins, *, notice_key_checked=False):
+def tell_decision(conn, row, start, joins, *, notice_key_checked=False, leads=None):
     if row is None:
         return None
     fact, reply = _tell_payload(row)
@@ -332,7 +366,7 @@ def tell_decision(conn, row, start, joins, *, notice_key_checked=False):
                      or bool(origin.get("logical_recipient")),
                      lead=bool(generation and lead_binding.get("generation") == generation
                                and lead_binding.get("lane_id")),
-                     current_lead=fact.get("sender_kind") != "peer")
+                     current_lead=fact.get("sender_kind") != "peer", leads=leads)
     witness = {"tell_id": row["tell_id"], "proof": _proof_fields(fact)}
     if "filing_rowid" in row.keys():
         witness["tell_rowid"] = row["filing_rowid"]
@@ -620,7 +654,7 @@ def _folded_carrier(conn, row, meta):
     return None
 
 
-def notice_decision(conn, row, start, joins, *, confirmed_at=None):
+def notice_decision(conn, row, start, joins, *, confirmed_at=None, leads=None):
     from thread_direct import reserved_name
     if row is None or reserved_name(row["recipient_stream_id"]) or reserved_name(row["source_stream_id"]):
         return None
@@ -678,7 +712,7 @@ def notice_decision(conn, row, start, joins, *, confirmed_at=None):
                   or evidence.get("recipient_generation"))
     # Thread leads need not hold a work lane, including at settlement.
     cohort = ("thread_lead" if evidence.get("delivery_path") == "thread_lead"
-              else _cohort(conn, target, generation, settled or at))
+              else _cohort(conn, target, generation, settled or at, leads=leads))
     if cohort is None:
         return None
     link = _state(conn, HOLD_LINK, row["notice_id"])
@@ -754,14 +788,14 @@ def _capture_held(conn, decision):
     }, sort_keys=True))
 
 
-def file_tell(conn, row, start, joins):
-    decision = tell_decision(conn, row, start, joins)
+def file_tell(conn, row, start, joins, leads):
+    decision = tell_decision(conn, row, start, joins, leads=leads)
     if decision is None:
         return
     if decision.outcome == "held":
         _capture_held(conn, decision)
         held = _notice(conn, decision.identity)
-        if projected := notice_decision(conn, held, start, joins):
+        if projected := notice_decision(conn, held, start, joins, leads=leads):
             _write_decision(conn, projected)
     else:
         _write_decision(conn, decision)
@@ -920,7 +954,13 @@ def _next_waiting(page):
     return page[-1]["waiting_id"] if len(page) == PAGE else ""
 
 
-def _record_only_send(conn, row, start):
+def _recipients(tells, notices, events):
+    named = [_tell_payload(row)[0].get("to_stream_id") for row in tells]
+    named += [row["recipient_stream_id"] for row in notices] + [row["stream_id"] for row in events]
+    return {stream for stream in named if isinstance(stream, str)}
+
+
+def _record_only_send(conn, row, start, leads=None):
     event = _object(row["event_json"])
     raw = _object(event.get("raw"))
     at = _when(row["event_ts"]) or _when(row["recorded_at"])
@@ -932,7 +972,7 @@ def _record_only_send(conn, row, start):
     generation = seat["session_generation"] if (
         seat and seat["created_at"] == row["session_created_at"]
     ) else None
-    cohort = _cohort(conn, stream, generation, at)
+    cohort = _cohort(conn, stream, generation, at, leads=leads)
     if cohort is None:
         return None
     scope = (stream, row["session_created_at"], row["identity"])
@@ -1013,20 +1053,22 @@ class DeliveryFiling:
             waiting_tells = _waiting_rows(conn, TELLS, "tell_id", TELL_WAIT, self.after_tell)
             waiting_notices = _waiting_rows(conn, OUTBOX, "notice_id", OUTBOX_WAIT, self.after_notice)
             after = _next_waiting(waiting_notices), _next_waiting(waiting_tells)
+            leads = LeadHistory(conn, lambda: _recipients(
+                (*tells, *waiting_tells) if write else (), (*notices, *waiting_notices), events))
             if not write:
                 changed = bool(archive_page or replay_pending or initial_backfill is not None
                                or tells or notices or events or any(
                     not _tell_pending(row) for row in waiting_tells
                 ) or any(
                     not _outbox_rollout_eligible(row) or _settled_notice(conn, row)
-                    or _changed(conn, notice_decision(conn, row, start, joins))
+                    or _changed(conn, notice_decision(conn, row, start, joins, leads=leads))
                     for row in waiting_notices
                 ))
                 return changed, after, initial_backfill, archive_page
 
             for row in (*tells, *waiting_tells):
                 if row["tell_id"] is not None:
-                    file_tell(conn, row, start, joins)
+                    file_tell(conn, row, start, joins, leads)
                 if _tell_pending(row):
                     _put_state(conn, TELL_WAIT, row["tell_id"])
                 elif "waiting_id" in row.keys():
@@ -1034,7 +1076,7 @@ class DeliveryFiling:
             for row in (*notices, *waiting_notices):
                 # An outcome notice reports on a filed delivery; it is not filed itself.
                 if row["kind"] not in outcome_custody.KINDS and _outbox_rollout_eligible(row):
-                    if decision := notice_decision(conn, row, start, joins):
+                    if decision := notice_decision(conn, row, start, joins, leads=leads):
                         _write_decision(conn, decision)
                     if not _settled_notice(conn, row):
                         _put_state(conn, OUTBOX_WAIT, row["notice_id"])
@@ -1042,7 +1084,7 @@ class DeliveryFiling:
                 if "waiting_id" in row.keys():
                     _forget_wait(conn, OUTBOX_WAIT, row["waiting_id"])
             for row in events:
-                if decision := _record_only_send(conn, row, start):
+                if decision := _record_only_send(conn, row, start, leads):
                     _write_decision(conn, decision)
 
             for cursor, page, key in ((TELL_CURSOR, tells, "filing_rowid"),

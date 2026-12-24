@@ -171,6 +171,9 @@ class RouteProbeHosts:
     async def run_command(self, host: str, *args: str, **kwargs) -> tuple[int, str]:
         return 0, ""
 
+    def known(self, host: str) -> bool:
+        return host in self.peers
+
     async def ensure_reachable(self, host: str, operation: str) -> None:
         self.reachability.append((host, operation))
 

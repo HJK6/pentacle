@@ -231,10 +231,20 @@ else:
                             from thread_promises_fixture import PromiseJourney
                             if promises is None:
                                 promises = PromiseJourney(server.assistant_composite)
-                            state = await promises.advance(action.removeprefix('promise-'))
+                            # Home promises require a visible desk. Keep the voice producer
+                            # hidden outside this installed-client fixture action.
+                            producer = server.sessions.split(voice_fixture['producer_stream_id'])
+                            try:
+                                await server.sessions.set_visibility(*producer, 'default')
+                                state = await promises.advance(action.removeprefix('promise-'))
+                            finally:
+                                await server.sessions.set_visibility(*producer, 'hidden')
                             from thread_promises_fixture import denied_clients
                             state["denied"] = await denied_clients(server, registry_path, promises.stream, promises.thread, promises.home)
                             scratch.joinpath('promise-state.json').write_text(json.dumps(state))
+                        elif action == 'plus-journey':
+                            from plus_journey_fixture import PlusJourney, write_state
+                            write_state(scratch, await PlusJourney(server, server.thread_ledger, scratch).run())
                         else:
                             raise ValueError('unknown client seam action')
                         await emitter.emit_if_changed(immediate=True)

@@ -947,6 +947,29 @@ test('only the title chat list opts into the narrow scrollbar', async t => {
   finally { limits.click(); }
 });
 
+test('the rail reads the assistant, Threads, Atlas, Dashboards and Questions, and Atlas draws the phone star map', async t => {
+  const s = openShell(t);
+  await flush();
+  const controls = [...s.window.document.querySelectorAll('.rail button')];
+  assert.deepEqual(controls.map(button => button.getAttribute('aria-label')),
+    [s.rows[0].assistant_display_name, 'Threads', 'Atlas', 'Dashboards', 'Questions', 'Limits and machines', 'Settings']);
+  assert.ok(controls.every(button => !button.hasAttribute('tabindex')), 'Tab follows the DOM order');
+  assert.ok(controls.every(button => !/lanes/i.test(button.getAttribute('aria-label')) && !/lanes/i.test(button.title)), 'no rail control is named Lanes');
+  const atlas = s.$('.rail [aria-label="Atlas"]');
+  assert.equal(atlas.title, 'Atlas');
+  const svg = atlas.querySelector('svg');
+  assert.deepEqual(Object.fromEntries([...svg.attributes].map(a => [a.name, a.value])), {
+    width: '22', height: '22', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+  });
+  assert.deepEqual([...svg.children].map(child => child.tagName.toLowerCase()), ['path', 'circle', 'circle', 'circle', 'circle', 'circle']);
+  assert.deepEqual([...svg.querySelectorAll('path')].map(path => path.getAttribute('d')), ['M4 16l5-9 6 6 5-9M15 13l4 7']);
+  assert.deepEqual([...svg.querySelectorAll('circle')].map(c => ['cx', 'cy', 'r', 'fill'].map(name => c.getAttribute(name))), [
+    ['4', '16', '1.5', 'currentColor'], ['9', '7', '1.5', 'currentColor'], ['15', '13', '1.5', 'currentColor'],
+    ['20', '4', '1', 'currentColor'], ['19', '20', '1', 'currentColor'],
+  ]);
+});
+
 test('a newer build on the host adds one rail control that reloads, and only while it is newer', async t => {
   const s = openShell(t, 1440, null, false, window => {
     window.__PENTACLE_CONFIG__ = { buildId: 'one' };
@@ -954,7 +977,7 @@ test('a newer build on the host adds one rail control that reloads, and only whi
   });
   const look = async () => { s.window.document.dispatchEvent(new s.window.Event('visibilitychange')); await flush(); await flush(); };
   const names = () => [...s.window.document.querySelectorAll('.rail-button')].map(button => button.getAttribute('aria-label'));
-  const normal = [s.rows[0].assistant_display_name, 'Lanes', 'Dashboards', 'Threads', 'Questions', 'Limits and machines', 'Settings'];
+  const normal = [s.rows[0].assistant_display_name, 'Threads', 'Atlas', 'Dashboards', 'Questions', 'Limits and machines', 'Settings'];
   await look();
   assert.equal(s.$('.update-button'), null, 'a page on the served build shows nothing');
   assert.deepEqual(names(), normal);
@@ -1439,10 +1462,10 @@ async function openSeatShell(t, questionCount = 2, width = 1440) {
   return { s, transport, shown, all, label: name => s.$(`button[aria-label^="${name}"]`) };
 }
 
-test('the question mark and the Lanes button open, swap and close one seat; no question popover exists', async t => {
+test('the question mark and the Atlas button open, swap and close one seat; no question popover exists', async t => {
   const { s, shown, label, all } = await openSeatShell(t);
   assert.equal(s.$('.questions-popover'), null);
-  if (shown('.lanes-card')) label('Lanes').click();
+  if (shown('.lanes-card')) label('Atlas').click();
   assert.equal(shown('.lanes-card'), false);
   label('Questions').click();
   assert.equal(shown('.lanes-card'), true);
@@ -1450,13 +1473,13 @@ test('the question mark and the Lanes button open, swap and close one seat; no q
   assert.equal(shown('.lanes-face'), false);
   assert.equal(label('Questions').classList.contains('on'), true);
   assert.equal(s.$('.popover')?.hidden !== false, true, 'no popover opens');
-  label('Lanes').click();
+  label('Atlas').click();
   assert.equal(shown('.lanes-card'), true);
   assert.equal(shown('.lanes-face'), true);
   assert.equal(shown('.questions-face'), false);
-  assert.equal(label('Lanes').classList.contains('on'), true);
+  assert.equal(label('Atlas').classList.contains('on'), true);
   assert.equal(label('Questions').classList.contains('on'), false);
-  label('Lanes').click();
+  label('Atlas').click();
   assert.equal(shown('.lanes-card'), false, 'pressing the showing face closes the seat');
   label('Questions').click();
   assert.equal(shown('.questions-face'), true);
@@ -1470,7 +1493,7 @@ test('each face keeps its place while the other shows or the seat is closed', as
   label('Questions').click();
   all('.nq-row')[1].click();
   assert.equal(s.$('.nq-title').textContent, 'Seat question 2');
-  label('Lanes').click();
+  label('Atlas').click();
   label('Questions').click();
   assert.equal(s.$('.nq-title').textContent, 'Seat question 2');
   label('Questions').click();
@@ -2731,7 +2754,8 @@ test('registered thread Status chip opens the single side panel without replacin
   assert.equal(card.querySelector('[data-next-message]'), input);
   assert.equal(card.querySelector('.thread-status-ask'), null);
   assert.equal(card.querySelector('nav[aria-label="Thread views"]'), null);
-  assert.equal(chip.querySelector('.thread-status-ring-progress').style.display, '');
+  assert.equal(chip.querySelector('svg, [class*=ring]'), null);
+  assert.equal(chip.querySelector('.thread-status-chip-close').hidden, false);
   chip.click(); assert.equal(card.querySelector('.thread-status-panel').hidden, true);
   assert.equal(input.value, 'Draft stays');
 });
@@ -2989,5 +3013,466 @@ for (const bound of [true, false]) {
     await eventually(() => shown);
     await flush();
     assert.equal(summaries, before);
+  });
+}
+
+// ---- F3: a lanes line counts as shown only while the seat is open with Lanes as its face (ReadableLanes.tsx `active`)
+async function openFeedShell(t) {
+  const REV = 'a'.repeat(64);
+  const line = id => ({ seq: Number(id.replace(/\D/g, '')), update_id: id, lane_id: 'wl-shell', lane_title: 'Shell lane', goal_id: null, goal_title: null,
+    spec_id: null, until: null, kind: 'item_done', text: `Line ${id}`, ts: '2026-12-15T05:50:00Z', seen_mark: null });
+  const work_lanes = { type: 'work_lanes.inventory', counts: { open: 1 }, latest_update: line('u-1'), updates_new: 2,
+    lanes: [{ lane_id: 'wl-shell', title: 'Shell lane', state: 'active', activity: 'working', progress_at: '2026-12-15T05:50:00Z', detail_revision: REV,
+      goal_road: '', goal_classes: '', goal_counts: [0, 0, 0, 0], goals_total: 0, members: [], members_total: 0, latest_update: line('u-2'), updates_new: 1, goals: [] }] };
+  const marks = [];
+  const s = openShell(t, 1440, null, false, window => {
+    // Reduced motion: a pushed screen is in place at once, so the card shows one screen at a time.
+    window.matchMedia = query => ({ matches: /reduce/.test(query), media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+    Object.assign(window.cc, {
+      getChatStreamState: async () => ({ connected: true, state_version: 1, capabilities: { work_lane_updates_v1: true },
+        sessions: window.PentacleChatStore.getState().sessions, work_lanes }),
+      workLanesUpdates: async () => ({ type: 'work_lanes.updates.ok', rows: [], next: null, new_total: 0, head: 2 }),
+      workLanesUpdatesSeen: async request => { marks.push(request); return { type: 'work_lanes.updates.seen.ok', mark: 1 }; },
+      workLanesShow: async () => ({ type: 'work_lanes.show.ok', lane: { lane_id: 'wl-shell' }, members: [], members_total: 0, members_next: null,
+        detail_revision: REV, projection: { lane_id: 'wl-shell', goals: [], goals_total: 0, members: [], members_total: 0, members_next: null } }),
+    });
+  });
+  await flush(); await flush();
+  const shown = selector => { const node = s.$(selector); return !!node && !node.hidden && !node.closest('[hidden]'); };
+  const label = name => s.$(`button[aria-label^="${name}"]`);
+  const lineMarks = () => marks.filter(mark => mark.update_ids).map(mark => mark.update_ids);
+  const laneLink = () => {
+    const link = s.window.document.createElement('a');
+    link.className = 'next-lane-name-link'; link.dataset.laneId = 'wl-shell'; link.textContent = 'Shell lane';
+    s.$('.pane .thread-inner').append(link);
+    link.click();
+  };
+  if (shown('.lanes-card')) label('Atlas').click();
+  await flush();
+  return { s, shown, label, marks, lineMarks, laneLink };
+}
+
+test('F3: a hidden or covered Lanes face marks nothing; hiding it by the rail or by Questions leaves its top screen once', async t => {
+  const { s, shown, label, lineMarks } = await openFeedShell(t);
+  const before = lineMarks().length;
+  label('Atlas').click();
+  await flush();
+  assert.equal(shown('.lanes-face'), true);
+  assert.ok(s.$('.lanes-face [data-testid="updates-tile-all"]'), 'home shows its tile line');
+  label('Questions').click();
+  await flush();
+  assert.deepEqual(lineMarks().slice(before), [['u-1']], 'Questions taking the seat leaves home once');
+  s.window.dispatchEvent(new s.window.Event('resize'));
+  label('Atlas').click();
+  await flush();
+  assert.deepEqual(lineMarks().slice(before), [['u-1']], 'coming back marks nothing');
+  label('Atlas').click();
+  await flush();
+  assert.equal(shown('.lanes-card'), false);
+  assert.deepEqual(lineMarks().slice(before), [['u-1'], ['u-1']], 'the rail hiding the seat leaves home once more, for the home it showed again');
+  label('Questions').click();
+  label('Questions').click();
+  await flush();
+  assert.equal(lineMarks().length - before, 2, 'opening and closing the seat on Questions marks no lanes line');
+});
+
+test('F3: a transcript lane link that opens the hidden card marks no home line it never showed', async t => {
+  const { s, shown, label, lineMarks, laneLink } = await openFeedShell(t);
+  const before = lineMarks().length;
+  laneLink();
+  await flush(); await flush();
+  assert.equal(shown('.lanes-face'), true);
+  assert.ok(s.$('.lanes-face [data-lanes-action="back"]'), 'the card opened on the lane, above home');
+  assert.deepEqual(lineMarks().slice(before), [], 'home was never on screen');
+  for (let i = 0; i < 40 && !s.$('.lanes-face [data-testid="updates-tile-wl-shell"]'); i++) await flush();
+  assert.ok(s.$('.lanes-face [data-testid="updates-tile-wl-shell"]'), 'the lane page is drawn with its own tile line');
+  label('Atlas').click();
+  await flush();
+  assert.equal(shown('.lanes-card'), false);
+  assert.deepEqual(lineMarks().slice(before), [['u-2']], 'hiding the card sends the lane line it showed, never the home line');
+});
+
+// ---- Lane slices: the shell tells the lane reads when the connection drops, so the reconnect snapshot reads slices again.
+test('slices: after a disconnect and the reconnect snapshot the lane page reads its slices again and keeps its layout meanwhile', async t => {
+  const REV = 'a'.repeat(64), shows = [], held = [];
+  const goal = { goal_id: 'g-fern', title: 'Fern goal', rank: 1, pos: 0, state: 'in_progress', done: 0, total: 2, moving: 1, blocked: 0, working: false };
+  const work_lanes = { type: 'work_lanes.inventory', counts: { open: 1 }, lanes: [{ lane_id: 'wl-shell', title: 'Shell lane', state: 'active', activity: 'working',
+    progress_at: '2026-12-15T05:50:00Z', detail_revision: REV, version: 1, goal_road: 'm', goal_classes: 'm-', goal_counts: [1, 0, 0, 0], goals_total: 1, goals: [goal], members: [], members_total: 0 }] };
+  const detail = { type: 'work_lanes.show.ok', lane: { lane_id: 'wl-shell', version: 1, members: [] }, members: [], members_total: 0, members_next: null,
+    detail_revision: REV, projection: { lane_id: 'wl-shell', goals: [goal], goals_total: 1, members: [], members_total: 0, members_next: null } };
+  const sliced = name => ({ ...detail, slices: [{ lane_id: 'wl-shell', slice_id: 'sl-ferns', name }], slice_links: { 'g-fern': 'sl-ferns' } });
+  let hold = false;
+  const s = openShell(t, 1440, null, false, window => {
+    window.matchMedia = query => ({ matches: /reduce/.test(query), media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+    Object.assign(window.cc, {
+      getChatStreamState: async () => ({ connected: true, state_version: 1, sessions: window.PentacleChatStore.getState().sessions, work_lanes }),
+      workLanesShow: async (_laneId, options = {}) => {
+        shows.push(options);
+        if (!options.withSlices) return detail;
+        return hold ? new Promise(resolve => held.push(resolve)) : sliced('Ferns');
+      },
+    });
+  });
+  await flush(); await flush();
+  const link = s.window.document.createElement('a');
+  link.className = 'next-lane-name-link'; link.dataset.laneId = 'wl-shell'; link.textContent = 'Shell lane';
+  s.$('.pane .thread-inner').append(link);
+  link.click();
+  for (let i = 0; i < 6; i++) await flush();
+  const heading = () => s.$('[data-testid="next-lanes-slice-head-sl-ferns"]');
+  const sliceReads = () => shows.filter(options => options.withSlices).length;
+  assert.ok(heading(), 'the lane page draws its slice heading');
+  assert.equal(sliceReads(), 1);
+  hold = true;
+  s.frame({ connected: false, state_version: 2 });
+  await flush();
+  assert.equal(sliceReads(), 1, 'nothing is read while disconnected');
+  s.frame({ type: 'snapshot', connected: true, state_version: 3, work_lanes });
+  for (let i = 0; i < 6; i++) await flush();
+  assert.equal(sliceReads(), 2, 'the reconnect snapshot reads the slices again at the same pair');
+  assert.ok(heading(), 'the page keeps its layout while the read is out');
+  held[0](sliced('Ferns and moss'));
+  for (let i = 0; i < 6; i++) await flush();
+  assert.equal(heading()?.getAttribute('aria-label'), 'Ferns and moss, 1 goal, 1 in progress', 'the new answer replaces it');
+});
+
+// R0: the browser's own socket to the host can drop with no connected:false frame; the slices must still be read again.
+async function slicesTransportShell(t) {
+  const REV = 'a'.repeat(64), shows = [], held = [];
+  const goal = { goal_id: 'g-fern', title: 'Fern goal', rank: 1, pos: 0, state: 'in_progress', done: 0, total: 2, moving: 1, blocked: 0, working: false };
+  const work_lanes = { type: 'work_lanes.inventory', counts: { open: 1 }, lanes: [{ lane_id: 'wl-shell', title: 'Shell lane', state: 'active', activity: 'working',
+    progress_at: '2026-12-15T05:50:00Z', detail_revision: REV, version: 1, goal_road: 'm', goal_classes: 'm-', goal_counts: [1, 0, 0, 0], goals_total: 1, goals: [goal], members: [], members_total: 0 }] };
+  const detail = { type: 'work_lanes.show.ok', lane: { lane_id: 'wl-shell', version: 1, members: [] }, members: [], members_total: 0, members_next: null,
+    detail_revision: REV, projection: { lane_id: 'wl-shell', goals: [goal], goals_total: 1, members: [], members_total: 0, members_next: null } };
+  const world = { links: { 'g-fern': 'sl-ferns' }, hold: false, open: true, epoch: 1, disconnect: null, reconnect: null };
+  const answer = () => ({ ...detail, slices: [{ lane_id: 'wl-shell', slice_id: 'sl-ferns', name: 'Ferns' }], slice_links: { ...world.links } });
+  const s = openShell(t, 1440, null, false, window => {
+    window.matchMedia = query => ({ matches: /reduce/.test(query), media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+    Object.assign(window.cc, {
+      webConnectionState: () => ({ open: world.open, epoch: world.epoch }),
+      onDisconnect(fn) { world.disconnect = fn; },
+      onReconnect(fn) { world.reconnect = fn; },
+      getChatStreamState: async () => ({ connected: true, state_version: 1, sessions: window.PentacleChatStore.getState().sessions, work_lanes }),
+      workLanesShow: async (_laneId, options = {}) => {
+        shows.push(options);
+        if (!options.withSlices) return detail;
+        return world.hold ? new Promise((resolve, reject) => held.push({ resolve, reject })) : answer();
+      },
+    });
+  });
+  await flush(); await flush();
+  const link = s.window.document.createElement('a');
+  link.className = 'next-lane-name-link'; link.dataset.laneId = 'wl-shell'; link.textContent = 'Shell lane';
+  s.$('.pane .thread-inner').append(link);
+  return {
+    s, world, held, answer,
+    open: async () => { link.click(); for (let i = 0; i < 6; i++) await flush(); },
+    heading: () => s.$('[data-testid="next-lanes-slice-head-sl-ferns"]'),
+    loose: () => s.$('[data-testid="next-lanes-lane-group-moving"] [data-goal-id="g-fern"]'),
+    sliceReads: () => shows.filter(options => options.withSlices).length,
+    lose: async () => { world.open = false; world.disconnect({ epoch: world.epoch }); await flush(); },
+    regain: async () => { world.epoch += 1; world.open = true; world.reconnect({ epoch: world.epoch }); for (let i = 0; i < 8; i++) await flush(); },
+  };
+}
+
+test('R0 slices: after the browser socket drops and comes back at the same pair, a link removed meanwhile is read again', async t => {
+  const shell = await slicesTransportShell(t);
+  await shell.open();
+  assert.ok(shell.heading(), 'the goal is under its slice');
+  assert.equal(shell.sliceReads(), 1);
+  await shell.lose();
+  shell.world.links = {}; // the goal left the lane and came back while the browser was away: its link is gone, the pair is the same
+  await shell.regain();
+  assert.equal(shell.sliceReads(), 2, 'the slices are read again after the socket comes back');
+  assert.equal(shell.heading(), null, 'the removed link is not drawn');
+  assert.ok(shell.loose(), 'the goal is drawn in no slice');
+});
+
+test('R0 slices: a slices read in flight when the browser socket drops is read again after it comes back', async t => {
+  const shell = await slicesTransportShell(t);
+  shell.world.hold = true;
+  await shell.open();
+  assert.equal(shell.sliceReads(), 1);
+  await shell.lose();
+  shell.held[0].reject(new Error('pentacle web host connection lost'));
+  for (let i = 0; i < 4; i++) await flush();
+  shell.world.hold = false;
+  await shell.regain();
+  assert.equal(shell.sliceReads(), 2, 'the read lost with the socket does not stay failed');
+  assert.ok(shell.heading(), 'the reconnect answer draws the heading');
+});
+
+// Typed links to catalog boards. The catalog loader is replaced so no script loads; boards are made up.
+function catalogLinkShell(t, { items = [], thread = null } = {}) {
+  // Every shell in this file shares the page modules; each starts with no catalog boards.
+  entryRequire('./chat').setDashboardBoards([]);
+  const loaderModule = entryRequire('../dashboards/catalog_loader.js');
+  const real = loaderModule.createLoader;
+  const mounts = [], unmounts = [];
+  let answer = null, catalog = null;
+  // A removed catalog answers as the loader does when the host has no catalog asset.
+  const ready = () => catalog ? { status: 'ready', catalog } : { status: 'unavailable', catalog: null };
+  loaderModule.createLoader = () => ({
+    refresh: () => answer ? answer.promise : Promise.resolve(ready()),
+    merge: result => ({ errors: [], boards: (result.catalog?.boards || []).filter(board => board.kind === 'web-adapter').map(board => ({
+      ...board,
+      mount: (container, ctx) => { mounts.push([board.id, ctx]); container.textContent = board.id; container.dataset.boardState = 'ready'; return { id: board.id }; },
+      unmount: refs => unmounts.push(refs.id),
+    })) }),
+  });
+  t.after(() => { loaderModule.createLoader = real; });
+  const web = { script: 'web/fixture.js', sha256: 'c'.repeat(64) };
+  const boards = {
+    adapter: { id: 'fixture-adapter', name: 'Fixture Adapter', kind: 'web-adapter', web },
+    other: { id: 'fixture-other', name: 'Fixture Other', kind: 'web-adapter', web, actions: ['assetList'] },
+    household: { id: 'fixture-household', name: 'Fixture Household', kind: 'web-adapter', web, actions: ['household'] },
+  };
+  const hold = () => { let resolve; answer = { promise: new Promise(r => { resolve = r; }) }; answer.resolve = () => { const a = answer; answer = null; resolve(ready()); return a.promise; }; };
+  hold();
+  const s = openShell(t, 1440, null, false, window => {
+    useRealChatView(window);
+    Object.assign(window.PentacleChatCore, require('../pentacle-chat-core/src/services/dashboardLinks.ts'));
+    window.__PENTACLE_CONFIG__ = { dashboards: { catalogSpecId: 'fixture__dashboard_catalog' } };
+    const detail = window.PentacleChatStore.selectSessionDetail;
+    window.PentacleChatStore.selectSessionDetail = id => id === 'fixture:assistant' ? { transcriptItems: items } : detail(id);
+    thread?.(window);
+  });
+  return { ...s, mounts, unmounts, boards,
+    // The first answer is the page's own load read; later changes arrive only as the catalog asset's frames,
+    // never through the Dashboards menu. `null` removes the catalog.
+    async publish(next) {
+      catalog = next && { boards: next };
+      if (answer) await answer.resolve();
+      else s.frame({ type: next ? 'asset.update' : 'asset.removed', asset_id: 'dashboard-catalog', spec_id: 'fixture__dashboard_catalog' });
+      for (let i = 0; i < 5; i++) await flush();
+      assert.equal(s.window.document.querySelector('.dashboard-choice'), null, 'the Dashboards menu was never opened');
+    },
+    // A change the page hears no frame for, as while the Web host is away.
+    away(next) { catalog = next && { boards: next }; },
+    links: () => [...s.window.document.querySelectorAll('[data-pane=assistant] [data-next-dashboard-link]')],
+    pressed: () => [...s.window.document.querySelectorAll('[data-pane=assistant] [data-next-dashboard-link][aria-pressed=true]')].map(link => link.dataset.nextDashboardLink) };
+}
+
+const linkItem = (id, text, dashboardLink) => ({ id, messageId: id, kind: 'ASSIST', tone: 'assistant', label: '', text,
+  displayRule: 'bubble:assistant', eventCase: '', provider: '', source: '', timestamp: '2026-12-20T00:00:00Z', timestampLabel: '',
+  isUser: false, attachments: [], dashboardLink });
+
+test('catalog board links in the chat draw once the catalog arrives and follow, outline, close, replace and retarget', async t => {
+  const items = [
+    linkItem('l1', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' }),
+    linkItem('l2', 'Shelf a', { dashboard: 'fixture-adapter', target: { path: ['a'] }, title: 'Shelf a' }),
+    linkItem('l3', 'Shelf b', { dashboard: 'fixture-adapter', target: { path: ['b', 'c'] } }),
+    linkItem('l4', 'Dashboard: fixture-other', { dashboard: 'fixture-other' }),
+    linkItem('l5', 'Not openable here', { dashboard: 'fixture-household' }),
+  ];
+  const s = catalogLinkShell(t, { items });
+  await flush();
+  assert.equal(s.links().length, 0, 'no card before the catalog arrives');
+  assert.match(s.$('[data-pane=assistant]').textContent, /Dashboard: fixture-adapter/);
+  await s.publish([s.boards.adapter, s.boards.other, s.boards.household]);
+  assert.deepEqual(s.links().map(link => link.dataset.nextDashboardLink),
+    ['adapter:fixture-adapter', 'adapter:fixture-adapter/a', 'adapter:fixture-adapter/b/c', 'adapter:fixture-other']);
+  const [home, shelfA, shelfB, other] = s.links();
+  shelfA.click();
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  assert.equal(JSON.stringify(s.mounts.map(([id, ctx]) => [id, ctx.target, ctx.mode])), JSON.stringify([['fixture-adapter', ['a'], 'interactive']]));
+  assert.deepEqual(s.pressed(), ['adapter:fixture-adapter/a']);
+  s.links()[2].click();
+  assert.equal(JSON.stringify([s.mounts.at(-1)[0], s.mounts.at(-1)[1].target]), JSON.stringify(['fixture-adapter', ['b', 'c']]));
+  assert.deepEqual(s.unmounts, ['fixture-adapter']);
+  assert.deepEqual(s.pressed(), ['adapter:fixture-adapter/b/c']);
+  s.links()[0].click();
+  assert.equal(JSON.stringify(s.mounts.at(-1)[1].target), '[]', 'a link with no target opens the board at home');
+  assert.deepEqual(s.pressed(), ['adapter:fixture-adapter']);
+  s.links()[3].click();
+  assert.equal(s.mounts.at(-1)[0], 'fixture-other', 'another dashboard replaces what the card shows');
+  assert.deepEqual(s.pressed(), ['adapter:fixture-other']);
+  s.links()[3].click();
+  assert.equal(s.$('.hosted-dashboard').hidden, true, 'a second click closes it');
+  assert.deepEqual(s.pressed(), []);
+  assert.equal(s.mounts.length, 4);
+  assert.ok(home && shelfB && other);
+  s.links()[1].click();
+  await s.publish([s.boards.other]);
+  assert.deepEqual(s.links().map(link => link.dataset.nextDashboardLink), ['adapter:fixture-other'],
+    'a board that leaves the catalog turns back into ordinary messages');
+  assert.equal(s.$('.hosted-dashboard').hidden, true, 'and its open card closes');
+  assert.match(s.$('[data-pane=assistant]').textContent, /Shelf a/);
+  await s.publish([{ ...s.boards.adapter, name: 'Fixture Renamed' }, s.boards.other]);
+  assert.equal(s.links().length, 4, 'a board that comes back draws its cards again');
+  assert.match(s.links()[0].textContent, /Fixture Renamed/, 'with the name the catalog now gives it');
+  await s.publish(null);
+  assert.equal(s.links().length, 0, 'a removed catalog turns every link back into an ordinary message');
+  assert.match(s.$('[data-pane=assistant]').textContent, /Dashboard: fixture-other/);
+});
+
+test('a Web host reconnect reads the catalog again, though no frame comes with it', async t => {
+  let reconnect;
+  const s = catalogLinkShell(t, { items: [linkItem('l1', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' })],
+    thread: window => { window.cc.onReconnect = fn => { reconnect = fn; }; } });
+  await s.publish([s.boards.adapter]);
+  assert.equal(s.links().length, 1);
+  s.away([]);
+  reconnect({ epoch: 2 });
+  for (let i = 0; i < 5; i++) await flush();
+  assert.equal(s.links().length, 0, 'a board that left the catalog while the host was away is an ordinary message');
+  s.away([{ ...s.boards.adapter, name: 'Fixture Renamed' }]);
+  reconnect({ epoch: 3 });
+  for (let i = 0; i < 5; i++) await flush();
+  assert.match(s.links()[0]?.textContent || '', /Fixture Renamed/, 'and one that came back draws with its new name');
+  assert.equal(s.window.document.querySelector('.dashboard-choice'), null, 'the Dashboards menu was never opened');
+});
+
+test('at phone width a catalog link opens its board full screen and closing returns to the chat', async t => {
+  const s = catalogLinkShell(t, { items: [linkItem('l1', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' })] });
+  s.window.innerWidth = 390;
+  s.window.dispatchEvent(new s.window.Event('resize'));
+  await s.publish([s.boards.adapter]);
+  s.links()[0].click();
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  assert.equal(s.$('[data-pane=assistant]').closest('[hidden]') !== null || s.$('.assistant')?.hidden !== false, true);
+  s.$('.hosted-dashboard [aria-label="Close dashboard"]').click();
+  assert.equal(s.$('.hosted-dashboard').hidden, true);
+  assert.equal(s.links().length, 1);
+});
+
+test('a catalog board link in a thread card draws once the catalog arrives and opens the board with its target', async t => {
+  const wire = threadWire, id = wire.show.thread_id;
+  const row = { ...wire.timeline.entries[0], text: 'Shelf a', opening_words: 'Shelf a',
+    dashboard_link: { dashboard: 'fixture-adapter', target: { path: ['a'] }, title: 'Shelf a' } };
+  const s = catalogLinkShell(t, { thread: window => {
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    window.history.replaceState(null, '', '/next/?thread=' + id);
+    window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true };
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadHomeResolve() { throw new Error('thread_not_found'); },
+      async threadList(scope, view) { return { ...wire.list, view, threads: [] }; },
+      async threadShow() { return { ...wire.show, state: 'finished' }; },
+      async threadTimeline(_scope, _id, after) {
+        const rows = after ? [] : [row], last = rows.at(-1);
+        return { ...wire.timeline, entries: rows, next_key: last ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
+      },
+    });
+  } });
+  await eventually(() => s.$('.thread-card .slot-chat-assistant-card'));
+  assert.equal(s.$('.thread-card [data-next-dashboard-link]'), null, 'an ordinary message before the catalog arrives');
+  assert.match(s.$('.thread-card').textContent, /Shelf a/);
+  await s.publish([s.boards.adapter]);
+  const link = await eventually(() => s.$('.thread-card [data-next-dashboard-link]'));
+  assert.equal(link.dataset.nextDashboardLink, 'adapter:fixture-adapter/a');
+  link.click();
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  assert.equal(JSON.stringify(s.mounts.map(([board, ctx]) => [board, ctx.target])), JSON.stringify([['fixture-adapter', ['a']]]));
+  assert.equal(s.$('.thread-card [data-next-dashboard-link]').getAttribute('aria-pressed'), 'true');
+  await s.publish([{ ...s.boards.adapter, name: 'Fixture Renamed' }]);
+  const renamed = await eventually(() => /Fixture Renamed/.test(s.$('.thread-card [data-next-dashboard-link]')?.textContent || '')
+    && s.$('.thread-card [data-next-dashboard-link]'));
+  assert.equal(renamed.getAttribute('aria-pressed'), 'true', 'the repainted card keeps the open link pressed');
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  await s.publish(null);
+  await eventually(() => !s.$('.thread-card [data-next-dashboard-link]'));
+  assert.match(s.$('.thread-card').textContent, /Shelf a/, 'a removed catalog leaves the ordinary message');
+  assert.equal(s.$('.hosted-dashboard').hidden, true);
+});
+
+// The earlier-history dialog over these rows, opened the way a reader opens it: a thread link to a message
+// whose home is earlier than the loaded chat. `ready` runs after the shell starts and before the dialog opens.
+const earlierRow = (message, text, dashboardLink, attachments) => ({ subject_kind: 'publication', entry_kind: 'publication',
+  subject_stream: 'fixture:assistant', subject_id: message, author: 'fixture:desk', happened_at: '2026-12-21T08:00:00Z',
+  written_at: '2026-12-21T08:00:00Z', opening_words: text, pointer: { publication_key: message }, detail: '', source_missing: false,
+  full_text: true, text, dashboard_link: dashboardLink, ...(attachments && { attachments }) });
+async function earlierHistoryDialog(t, rows, ready = async () => {}, items = []) {
+  const stream = 'fixture:assistant', source = 'thr-earlier', message = rows[0].subject_id;
+  const key = row => [row.happened_at, row.subject_id, row.subject_kind, row.subject_stream];
+  // The page opens at the linked row, and its next key is its last row's, as the core decoder requires.
+  const anchor = key(rows[0]), nextKey = key(rows.at(-1));
+  const resolutions = [], fetches = [];
+  let finish;
+  const resolution = new Promise(resolve => { finish = resolve; });
+  const s = catalogLinkShell(t, { items, thread: window => {
+    window.history.replaceState(null, '', `/next/?thread=${source}&message=${message}`);
+    window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true, shared_home_history_v1: true };
+    window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event('close')); };
+    window.HTMLImageElement.prototype.decode = async () => {};
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: 1 }; },
+      threadHomeResolve: (...args) => { resolutions.push(args); return resolution; },
+      async threadHomeHistory() {
+        return { type: 'thread_ledger.assistant.home.history.ok', stream_id: stream, source_thread_id: source, entries: rows, next_key: nextKey };
+      },
+      async chatFetchBlob(key) { fetches.push(key); return { ok: true, content_b64: 'YWJj' }; },
+    });
+  } });
+  await ready(s);
+  for (let turn = 0; turn < 20 && resolutions.length === 0; turn++) await flush();
+  const scroll = reader(s, s.$('[data-pane=assistant] .thread'));
+  scroll(1600);
+  scroll(240);
+  finish({ type: 'thread_ledger.assistant.home.resolve.ok', stream_id: stream, source_thread_id: source,
+    message_id: message, earlier_history: true, ledger_anchor: anchor });
+  await eventually(() => s.$('.assistant-earlier-history [data-transcript-key]'));
+  for (let i = 0; i < 5; i++) await flush();
+  return { s, fetches, dialog: () => s.$('.assistant-earlier-history') };
+}
+
+test('a catalog board link in the earlier-history dialog opens the board and closes the dialog', async t => {
+  const { s, dialog } = await earlierHistoryDialog(t,
+    [earlierRow('earlier-link', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter', target: { path: ['b'] } })],
+    s => s.publish([s.boards.adapter]));
+  const link = await eventually(() => s.$('.assistant-earlier-history [data-next-dashboard-link]'));
+  assert.equal(link.dataset.nextDashboardLink, 'adapter:fixture-adapter/b');
+  link.click();
+  await eventually(() => s.mounts.length === 1);
+  assert.equal(JSON.stringify(s.mounts[0][1].target), JSON.stringify(['b']));
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  assert.equal(dialog(), null, 'the dialog closes');
+});
+
+test('earlier-history links draw, change and leave with the catalog, and the open one is pressed', async t => {
+  const { s, dialog } = await earlierHistoryDialog(t, [
+    earlierRow('earlier-home', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' }),
+    earlierRow('earlier-shelf', 'Shelf b', { dashboard: 'fixture-adapter', target: { path: ['b'] } }),
+  ], async s => {
+    await s.publish([s.boards.adapter]);
+    // The board is already open, at home, before the dialog paints: a link in the chat opened it.
+    s.links()[0].click();
+    await eventually(() => s.mounts.length === 1);
+  }, [linkItem('chat-home', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' })]);
+  // The dialog paints oldest first, so the linked row (the page's newest) is last.
+  const marks = () => [...dialog().querySelectorAll('[data-next-dashboard-link]')]
+    .map(link => [link.dataset.nextDashboardLink, link.getAttribute('aria-pressed')]);
+  assert.equal(JSON.stringify(marks()), JSON.stringify([['adapter:fixture-adapter/b', 'false'], ['adapter:fixture-adapter', 'true']]),
+    'a newly painted link to the open target starts pressed; another target does not');
+  await s.publish([{ ...s.boards.adapter, name: 'Fixture Renamed' }]);
+  await eventually(() => /Fixture Renamed/.test(dialog().textContent));
+  assert.equal(JSON.stringify(marks()), JSON.stringify([['adapter:fixture-adapter/b', 'false'], ['adapter:fixture-adapter', 'true']]),
+    'a repaint after a catalog change keeps the marks');
+  s.$('.hosted-dashboard [aria-label="Close dashboard"]').click();
+  assert.equal(JSON.stringify(marks().map(([, pressed]) => pressed)), '["false","false"]', 'closing the board unpresses the open dialog');
+  await s.publish(null);
+  await eventually(() => !dialog().querySelector('[data-next-dashboard-link]'));
+  assert.match(dialog().textContent, /Shelf b/, 'a removed catalog leaves ordinary messages');
+});
+
+for (const when of ['before the catalog arrives', 'after the board leaves the catalog']) {
+  test('a pictured earlier-history link is an ordinary picture that loads and opens ' + when, async t => {
+    const png = { key: 'e'.repeat(64), mime: 'image/png', bytes: 67 };
+    const { s, fetches, dialog } = await earlierHistoryDialog(t,
+      [earlierRow('earlier-picture', 'With picture', { dashboard: 'fixture-adapter', target: { path: ['a'] } }, [png])],
+      async s => { if (when.startsWith('after')) await s.publish([s.boards.adapter]); });
+    if (when.startsWith('after')) {
+      assert.ok(dialog().querySelector('[data-next-dashboard-link] img'), 'the card while the board is in the catalog');
+      await s.publish([]);
+      await eventually(() => !dialog().querySelector('[data-next-dashboard-link]'));
+    }
+    const thumbnail = await eventually(() => dialog().querySelector('.slot-chat-media-button[data-viewer-src]'));
+    assert.equal(thumbnail.querySelector('img').getAttribute('src'), 'data:image/png;base64,YWJj');
+    assert.ok(fetches.includes(png.key));
+    assert.equal(thumbnail.querySelector('.slot-chat-media-loading'), null, 'no lasting Loading image');
+    thumbnail.click();
+    await eventually(() => s.$('.picture-card:not([hidden]) .picture-image[src]'));
+    assert.equal(dialog(), null, 'the dialog closes and the picture opens beside the chat');
   });
 }

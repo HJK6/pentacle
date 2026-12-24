@@ -59,6 +59,12 @@ test('only an exact primary history request returns private origin evidence and 
   assert.equal(result.originEvents[0].text, undefined);
   for (const event of [...client._events, ...forwarded.flatMap(value => value.events || [])])
     assert.equal(event.raw?.thread_origin, undefined);
+  assert.equal(forwarded.length, 1);
+  const refresh = await client.requestStreamEvents({ streamId: frame.stream_id, includeThreadOrigins: true, originsOnly: true });
+  assert.deepEqual(refresh.originEvents, result.originEvents);
+  assert.equal(refresh.nextBeforeDaemonSeq, result.nextBeforeDaemonSeq);
+  assert.equal(forwarded.length, 1, 'an origin refresh does not send the page again');
+  sent.pop();
   const plain = await client.requestStreamEvents({ streamId: frame.stream_id });
   assert.equal(sent[1].include_thread_origins, undefined);
   assert.equal(plain.originEvents, undefined);

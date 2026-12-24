@@ -1091,6 +1091,89 @@ def test_question_store_unavailable_retries_without_dropping_waiters(tmp_path, m
     run_with_questions(tmp_path, body)
 
 
+@pytest.mark.parametrize("archived", [False, True])
+def test_a_waiting_send_is_proved_again_only_when_something_changed(tmp_path, monkeypatch, archived):
+    def archive_events(conn):
+        import sqlite3
+        from retention import EventSchema, ensure_archive_table, initialize_history_pair
+        initialize_history_pair(conn)
+        conn.commit()
+        schema = EventSchema(conn)
+        ensure_archive_table(conn.history_archive_path, schema.create_sql, schema.table)
+        rows = conn.execute("SELECT * FROM main.session_event_tail").fetchall()
+        with sqlite3.connect(conn.history_archive_path) as retained:
+            retained.executemany(f"INSERT INTO session_event_tail ({','.join(rows[0].keys())}) "
+                                 f"VALUES ({','.join('?' for _ in rows[0].keys())})", [tuple(row) for row in rows])
+        with conn:
+            conn.execute("DELETE FROM main.session_event_tail")
+
+    async def body(h):
+        from datetime import datetime, timedelta
+        import thread_filing
+
+        def seed(conn):
+            with conn:
+                initialize_start(conn)
+                anchor = add_event(conn, "USER", "2026-01-02T00:10:00Z")
+                proof = {"_input_proof": {"proof_event_id": anchor, "proof_session_created_at": "session-birth"}}
+                insert_receipt(conn, 1, request="answered-later", meta=proof)
+                insert_receipt(conn, 2, request="never-proved")
+
+        await h.store.submit(seed)
+        proved, decide = [], thread_filing._reply_decision
+        monkeypatch.setattr(thread_filing, "_reply_decision",
+                            lambda conn, row, *args: proved.append(row["subject_id"]) or decide(conn, row, *args))
+        elapsed = [0]
+        filing = thread_filing.ThreadLedgerFiling(h.ledger, clock=lambda: elapsed[0])
+        now = datetime.fromisoformat("2026-01-02T01:00:00Z")
+
+        async def tick(seconds, wall=None):
+            proved.clear()
+            elapsed[0] = seconds
+            await filing.tick(now=now + timedelta(seconds=seconds if wall is None else wall))
+            states = await h.store.submit(lambda conn: dict(conn.execute(
+                "SELECT subject_id,reply_state FROM v2_thread_filing_state WHERE source='reply'")))
+            return sorted(set(proved)), states
+
+        def event(kind, *, stream=ROOT, **raw):
+            def write(conn):
+                with conn:
+                    add_event(conn, kind, "2026-01-02T01:00:00Z", stream=stream, **raw)
+            return h.store.submit(write)
+
+        final = dict(transport="codex-rollout", phase="final_answer")
+        both, waiting = ["answered-later", "never-proved"], {"answered-later": "waiting", "never-proved": "waiting"}
+        assert await tick(0) == (both, waiting)
+        # Nothing new, ordinary work and another stream's final leave both at rest.
+        assert await tick(6) == ([], waiting)
+        await event("TOOL_USE")
+        await event("ASSIST_TEXT", transport="codex-rollout", phase="commentary")
+        await event("ASSIST_TEXT", stream="host:other", **final)
+        assert await tick(12) == ([], waiting)
+        # A new receipt concerns only its own send.
+        def receipt(conn):
+            with conn:
+                insert_receipt(conn, 3, request="never-proved", state="accepted")
+        await h.store.submit(receipt)
+        assert await tick(18) == (["never-proved"], waiting)
+        # Without any news each is proved again after a minute, also when the wall clock was set back.
+        assert await tick(59) == ([], waiting)
+        assert (await tick(61, wall=20))[0] == ["answered-later"]
+        # Its final settles a send at the next pass, not a minute later, also when it is already archived.
+        await event("ASSIST_TEXT", **final)
+        if archived:
+            await h.store.submit(archive_events)
+        assert (await tick(67))[1] == {"answered-later": "filed", "never-proved": "waiting"}
+        # The deadline ends a rest too.
+        day = 24 * 60 * 60
+        landed = datetime.fromisoformat(LANDING.replace("Z", "+00:00"))
+        before = (landed - now).total_seconds() + day
+        assert (await tick(before - 3))[1]["never-proved"] == "waiting"
+        assert (await tick(before + 3))[1]["never-proved"] == "no_reply"
+
+    run(tmp_path, body)
+
+
 @pytest.mark.parametrize("shape", ["exact", "different", "absent", "ambiguous"])
 def test_queued_native_send_needs_a_matching_user_before_filing(tmp_path, shape):
     import thread_filing

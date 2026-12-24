@@ -481,6 +481,10 @@ def test_materialized_public_rpc_and_inventory(ledger, media, monkeypatch):
             assert frames[0]["attachments"] == attachments
         if prepared_media in {"voice", "combined"}:
             assert frames[0]["meta"] == normalize_send_meta(FIXTURE)
+        # The server sends tool text once; everything else is the stored public view.
+        assert frames[1]["raw"]["tool_content"] == frames[1]["text"]
+        sent = [{**frame, "raw": {key: value for key, value in frame["raw"].items() if key != "tool_content"}}
+                for frame in frames]
 
         def make_server():
             fixture = assemble_server(store=ledger.store, sessions=ledger.sessions, comms=ledger.comms)
@@ -489,7 +493,7 @@ def test_materialized_public_rpc_and_inventory(ledger, media, monkeypatch):
 
         async def check_reads(fixture):
             inspect = json.loads(json.dumps(await fixture._on_inspect_stream({"stream_id": STREAM})))
-            assert inspect["recent_events"] == frames
+            assert inspect["recent_events"] == sent
             inventory = json.loads(json.dumps(await fixture._on_list_sessions({})))
             current, = [row for row in inventory["active"] if row["stream_id"] == STREAM]
             if caption:
@@ -509,7 +513,7 @@ def test_materialized_public_rpc_and_inventory(ledger, media, monkeypatch):
         fixture = make_server()
         before = await check_reads(fixture)
         direct, = await _history_reply(fixture)
-        assert direct["type"] == "request_stream_events.ok" and direct["events"] == frames
+        assert direct["type"] == "request_stream_events.ok" and direct["events"] == sent
         point = await ledger.store.fetch_projected_session_event(STREAM, ids[1])
         assert point == frames[1]
         with monkeypatch.context() as patch:
@@ -521,7 +525,7 @@ def test_materialized_public_rpc_and_inventory(ledger, media, monkeypatch):
         returned = sorted((event for chunk in chunks for event in chunk["events"]),
                           key=lambda event: event["daemon_seq"])
         assert [event["daemon_seq"] for event in returned] == ids
-        assert returned[0] == frames[0]
+        assert returned[0] == sent[0]
         assert returned[1]["text"].startswith(TOOL_TEXT) and "[Event truncated" in returned[1]["text"]
         _assert_safe_event(chunks, fragments)
 

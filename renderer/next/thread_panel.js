@@ -43,7 +43,7 @@ function exactThreadQuestion(reply, requestId, threadId, candidate) {
 async function mountThreadPanel(host, { cc, boundary, questionController, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
   icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor, browseStateFor,
-  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, addressedRoute, addressedVoice, addressedScope, cacheFor, ownsCache, readList } = {}) {
+  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, addressedRoute, addressedVoice, addressedScope, cacheFor, ownsCache, readList, markLinks = () => {} } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
   if (!namespace || (addressedScope && (namespace !== addressedScope.namespace
@@ -695,6 +695,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       extras: { paintMedia(node, entries) {
         hydrateDesignPreviews(node, fetchBlob);
         images.hydrate(node);
+        markLinks(node);
         markers.showHistory(node, 'thread', boundary.current().threadId, entries);
       } },
     },

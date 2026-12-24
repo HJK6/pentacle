@@ -86,20 +86,30 @@ async function questionEvidenceAll(session, questionIds) {
   return rows;
 }
 
+/** Home holds quiet and parked lanes in folds, as on the phone: open the fold a lane sits in, then press the lane. */
+async function openLaneFromHome(session, laneId, timeoutMs = 10000) {
+  await session.eval(`(() => {
+    const id = ${JSON.stringify(laneId)};
+    if (document.querySelector('.next-lanes-scroll [data-lanes-action="open-lane"][data-lane-id="' + id + '"]')) return;
+    for (const key of ['quiet', 'parked']) document.querySelector('[data-testid="next-lanes-fold-' + key + '"][aria-expanded="false"]')?.click();
+  })()`);
+  // A fold opened during a screen change is drawn when the change ends.
+  const row = `.next-lanes-scroll [data-lanes-action="open-lane"][data-lane-id=${JSON.stringify(laneId)}]`;
+  await session.waitFor(`!!document.querySelector(${JSON.stringify(row)})`, { timeoutMs });
+  await session.click(row);
+}
+
+const SPEC_ROWS = '.next-lanes-scroll [data-lanes-action="open-spec"][data-spec-id]';
 async function visibleGoalMemberRows(session) {
-  return session.eval(`([...document.querySelectorAll('.next-lanes-scroll .next-lanes-member-title[data-spec-id]')]
+  return session.eval(`([...document.querySelectorAll(${JSON.stringify(SPEC_ROWS)})]
     .map(row => ({ specId: row.dataset.specId, goalId: row.dataset.goalId || null })))`);
 }
 
 async function revealGoalMemberRows(session) {
   for (let attempt = 0; attempt < 32; attempt += 1) {
     const changed = await session.eval(`(() => {
-      const root=document.querySelector('.next-lanes-scroll');
-      const collapsedDone=[...(root?.querySelectorAll('.next-lanes-section-done')||[])]
-        .find(section => !section.querySelector('.next-lanes-member-list'));
-      const doneToggle=collapsedDone?.querySelector('.next-lanes-section-toggle');
-      if (doneToggle) { doneToggle.click(); return true; }
-      const more=root?.querySelector('.next-lanes-show-more');
+      // A goal's item groups show their first rows and then "Show N more"; Done is an open list of three, as on the phone.
+      const more=document.querySelector('.next-lanes-scroll .next-lanes-item-group [data-lanes-action="toggle-fold"][data-fold-key$="-more"]');
       if (more) { more.click(); return true; }
       return false;
     })()`);
@@ -112,7 +122,7 @@ async function laneCallEvidence(session, laneId) {
   return session.eval(`window.__nextLanes.calls
     .filter(call => call.laneId === ${JSON.stringify(laneId)})
     .map(call => ({ laneId: call.laneId, revision: call.revision, membersLimit: Number(call.options.membersLimit),
-      goalId: call.options.goalId || null, membersAfter: call.options.membersAfter || null }))`);
+      goalId: call.options.goalId || null, membersAfter: call.options.membersAfter || null, withSlices: call.options.withSlices === true }))`);
 }
 
 function flushReceipt(receipt) {
@@ -215,21 +225,34 @@ function truncatedInventoryFrame(includedLanes, omittedLane) {
   return inventoryFrame([...includedLanes, ...fillers, omittedLane], { open: 65, truncated: true });
 }
 
+/**
+ * The goals a lane page lists, as the phone draws them: open goals in groups by state, then the Parked and Finished folds,
+ * which this opens first. `loading` is the page waiting for its members read (it draws no goal until then).
+ */
 async function laneDetailStops(session) {
   return session.eval(`(() => {
     const body = document.querySelector('.next-lanes-scroll');
+    for (const id of ['next-lanes-fold-parked-goals', 'next-lanes-fold-finished-goals']) {
+      const fold = body?.querySelector('[data-testid="' + id + '"][aria-expanded="false"]');
+      if (fold) fold.click();
+    }
+    const scroll = document.querySelector('.next-lanes-scroll');
     return {
-      level: body?.dataset.level || null,
-      stops: [...(body?.querySelectorAll('.next-lanes-stop-open') || [])].map(button => ({
+      level: scroll?.dataset.level || null,
+      loading: !!scroll?.querySelector('[data-testid="next-lanes-lane-loading"]'),
+      stops: [...(scroll?.querySelectorAll('[data-lanes-action="open-goal"]') || [])].map(button => ({
         goalId: button.dataset.goalId || null,
-        title: button.querySelector('.gt')?.textContent || '',
-        number: button.querySelector('.next-lanes-nr b')?.textContent || null,
+        title: button.dataset.goalTitle || '',
         defaultGoal: button.dataset.defaultGoal === 'true',
       })),
-      more: body?.querySelector('.next-lanes-more-stops')?.textContent || null,
     };
   })()`);
 }
+const sameIds = (a, b) => [...a].sort().join('|') === [...b].sort().join('|');
+const GOAL_ROW = id => `.next-lanes-scroll [data-lanes-action="open-goal"][data-goal-id=${JSON.stringify(id)}]`;
+const GOAL_PAGE_READY = title => `document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal'
+      && document.querySelector('[data-testid="next-lanes-header-title"]')?.textContent.trim() === ${JSON.stringify(title)}
+      && !!document.querySelector('.next-lanes-scroll [data-testid^="next-lanes-goal-group-"]')`;
 
 async function currentFrameEvidence(session) {
   return session.eval(`(() => {
@@ -263,18 +286,19 @@ function rawLane(frame, laneId) {
 
 async function laneRootEvidence(session, laneId) {
   return session.eval(`(() => {
-    const open = document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(laneId)}]');
-    const row = open?.closest('.next-lanes-card-wrap');
+    const id = ${JSON.stringify(laneId)};
+    const find = () => document.querySelector('.next-lanes-scroll [data-lanes-action="open-lane"][data-lane-id="' + id + '"]');
+    // A quiet or parked lane is a row of its fold, as on the phone.
+    if (!find()) for (const key of ['quiet', 'parked']) document.querySelector('[data-testid="next-lanes-fold-' + key + '"][aria-expanded="false"]')?.click();
+    const open = find();
+    const row = open?.closest('.next-lanes-card-wrap') || open;
     if (!row) return null;
+    // The phone's card: its line and meter come from the inventory alone (D23); lead goals show only with the updates feed (D24).
     return {
-      title: row.querySelector('.next-lanes-row-title')?.textContent || null, text: row.textContent,
-      retryKinds: [...row.querySelectorAll('.next-lanes-retry')].map(button => button.dataset.readKind),
-      attention: [...row.querySelectorAll('.next-lanes-gline')].map(line => ({
-        title: line.querySelector('.gl')?.textContent || '',
-        reason: line.querySelector('.gm')?.textContent || '',
-      })),
-      more: row.querySelector('.next-lanes-gmore')?.textContent || null,
-      questionMark: !!row.querySelector('.next-lanes-question-mark'),
+      title: row.querySelector('.next-lanes-row-title, .next-lanes-fold-title')?.textContent || null, text: row.textContent,
+      line: row.querySelector('[data-testid^="next-lanes-line-"]')?.textContent || null,
+      attention: [...row.querySelectorAll('[data-testid^="next-lanes-goal-line-"]')].map(line => ({ title: line.textContent, reason: '' })),
+      questionMark: !!row.querySelector('.next-lanes-qm'),
     };
   })()`);
 }
@@ -547,18 +571,19 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
     ],
   });
 
-  await session.waitFor(`window.__nextLanes.calls.some(call => call.laneId === ${JSON.stringify(L11_ID)}
-    && call.revision === ${JSON.stringify(REVISION_A)} && Number(call.options.membersLimit) === 1)`, { timeoutMs: ctx.timeoutMs });
   await session.waitFor(`!!document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')`, { timeoutMs: ctx.timeoutMs });
-  await session.waitFor(`!!document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-card-wrap').querySelector('.next-lanes-retry[data-read-kind="goals"]')`, { timeoutMs: ctx.timeoutMs });
 
   const rootFailed = await laneRootEvidence(session, L11_ID);
   const failedL11Calls = await laneCallEvidence(session, L11_ID);
-  check(report, 'E8: the failed L11 goals read and root Retry are observed before question-driven membership reads',
-    rootFailed?.retryKinds.includes('goals') && rootFailed.attention.length === 0 && rootFailed.more === null
-      && failedL11Calls.some(call => call.revision === REVISION_A && call.membersLimit === 1)
+  // D23: the home card reads the inventory alone, so it has no goals read to fail and no Retry; questions read the lane below.
+  // D24: the gate's daemon serves the updates feed, so the card leads with its first two previews, both blocked, as on the
+  // phone; with the feed off it has none (test/next_lanes.test.js, "the L11 card from home draws no lead goal rows without the
+  // updates feed…").
+  const leadRows = l11.inventory.goals.slice(0, 2).map(goal => `${goal.title}blocked`);
+  check(report, 'E8: the L11 card is drawn from the inventory with its two blocked lead goals, no Retry and no members read before question-driven reads',
+    !!rootFailed && !/Retry/.test(rootFailed.text) && JSON.stringify(rootFailed.attention.map(row => row.title)) === JSON.stringify(leadRows)
       && !failedL11Calls.some(call => call.revision === REVISION_A && call.membersLimit === 32),
-    { failedL11Calls });
+    { rootFailed, failedL11Calls, leadRows });
 
   const previewQuestion = await seedQuestion(ctx, ownedIds, {
     key: 'e8-preview', specId: l11.questionSpecIds.preview, title: 'Synthetic preview question',
@@ -620,46 +645,21 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
       && !noRoadPreview.retry && noRoadPreview.hasForm && noRoadPreview.hasSend
       && noRoadPreview.optionCount > 0 && noRoadPreview.sendDisabled,
     noRoadPreview);
-  check(report, 'E8: off-preview questions trigger the full L11 membership read only after the root failure was observed',
+  check(report, 'E8: off-preview questions trigger the full L11 membership read',
     failedL11AfterQuestions.some(call => call.revision === REVISION_A && call.membersLimit === 32),
     { failedL11AfterQuestions });
   check(report, 'E8: all five questions remain counted while lane detail is unavailable',
     await hasOpenQuestionsControl(session, 5), { ids });
 
-  await session.waitFor(`window.__nextLanes.pending.some(item => item.laneId === ${JSON.stringify(L65_ID)}
-    && item.revision === ${JSON.stringify(noRoad.detailRevision)} && Number(item.options.membersLimit) === 1 && item.options.goalId == null)`, { timeoutMs: ctx.timeoutMs });
-  const rootNoRoadBeforeGoals = await laneRootEvidence(session, L65_ID);
-  check(report, 'E8: the capped L65 root has no goal lines before its held goals-only read',
-    rootNoRoadBeforeGoals?.attention.length === 0 && rootNoRoadBeforeGoals.more === null,
-    rootNoRoadBeforeGoals);
-  const noRoadGoalsRelease = await session.eval(`window.__nextLanesReleaseMatchingAndFlush({
-    laneId: ${JSON.stringify(L65_ID)}, goalId: null, membersLimit: 1, revision: ${JSON.stringify(noRoad.detailRevision)}
-  })`);
-  check(report, 'E8: the L65 goals-only page is released at the current revision',
-    noRoadGoalsRelease?.released === true && noRoadGoalsRelease.status === 'resolved'
-      && noRoadGoalsRelease.requestedRevision === noRoad.detailRevision
-      && noRoadGoalsRelease.answeredRevision === noRoad.detailRevision && noRoadGoalsRelease.frameProcessed === true,
-    flushReceipt(noRoadGoalsRelease));
-  const noRoadQuestionGoal = noRoad.goals.find(goal => goal.goal_id
-    === noRoad.members.find(member => member.spec_id === noRoad.questionSpecId)?.goal_id);
-  const noRoadFirstBlockedGoal = noRoad.goals.find(goal => noRoad.members.some(member => member.goal_id === goal.goal_id && member.status === 'blocked'));
-  await session.waitFor(`(() => {
-    const row=document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L65_ID)}]')?.closest('.next-lanes-card-wrap');
-    const lines=[...(row?.querySelectorAll('.next-lanes-gline')||[])].map(line=>({
-      title:line.querySelector('.gl')?.textContent||'',
-      reason:line.querySelector('.gm')?.textContent||'',
-    }));
-    return lines.length >= 0;
-  })()`, { timeoutMs: ctx.timeoutMs });
-  await session.eval('new Promise(resolve => setTimeout(resolve, 2000))');
-  const rootNoRoadAfterGoals = await laneRootEvidence(session, L65_ID);
-  const noRoadBlockedGoals = noRoad.goals.filter(goal => noRoad.members.some(member => member.goal_id === goal.goal_id && member.status === 'blocked')).slice(0, 2);
-  check(report, 'E8: after its goals page L65 shows the question mark on its card and, as the phone does, its first two started goals as goal lines',
-    rootNoRoadAfterGoals?.questionMark === true && rootNoRoadAfterGoals.text.includes('Waiting on you')
-      && rootNoRoadAfterGoals.attention.length === 2 && noRoadBlockedGoals.length === 2
-      && rootNoRoadAfterGoals.attention.every((line, index) => line.title === noRoadBlockedGoals[index].title && line.reason === 'blocked · 0/1')
-      && rootNoRoadAfterGoals.more === null && !!noRoadQuestionGoal && !!noRoadFirstBlockedGoal,
-    { rootNoRoadAfterGoals, noRoadQuestionGoal, noRoadFirstBlockedGoal, noRoadBlockedGoals });
+  const rootNoRoad = await laneRootEvidence(session, L65_ID);
+  const noRoadRootCalls = await laneCallEvidence(session, L65_ID);
+  // D23, D24: the capped L65 lane reads no goals page from home; its question mark comes from the inventory preview, and
+  // its preview has no lead goal to show, so the card shows none (the gate serves the updates feed).
+  // A slices read beside the questions' L65 members read is one member too, but no goals page, so it is not counted.
+  check(report, 'E8: the capped L65 lane shows its question mark from the inventory and reads no goals page from home',
+    rootNoRoad?.questionMark === true && rootNoRoad.attention.length === 0
+      && !noRoadRootCalls.some(call => call.membersLimit === 1 && !call.withSlices),
+    { rootNoRoad, noRoadRootCalls });
 
   // Lane reads have no timer; the only next-screen timer is the 2.6 s answer receipt in questions.js.
   const callsBeforeFlush = await session.eval('window.__nextLanes.calls.length');
@@ -687,35 +687,9 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
     { questionId: ids[2], state: storedNoLaneAnswer?.question?.state, answer: storedNoLaneAnswer?.question?.answer });
 
   await closeQuestionList(session);
-  const callsBeforeRootRetry = await laneCallEvidence(session, L11_ID);
   await session.eval(`window.__nextLanes.failures.delete(${JSON.stringify(L11_ID)}); true`);
-  const clickedRootRetry = await session.eval(`(() => {
-    const open = document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]');
-    const row = open?.closest('.next-lanes-card-wrap');
-    const retry = row?.querySelector('.next-lanes-retry[data-read-kind="goals"]');
-    if (retry) retry.click();
-    return !!retry;
-  })()`);
-  if (!clickedRootRetry) throw new Error('the L11 root goals Retry button was not available');
-  await session.waitFor(`window.__nextLanes.calls.filter(call => call.laneId === ${JSON.stringify(L11_ID)}
-    && call.revision === ${JSON.stringify(REVISION_A)} && Number(call.options.membersLimit) === 1).length
-    > ${callsBeforeRootRetry.filter(call => call.membersLimit === 1).length}`, { timeoutMs: ctx.timeoutMs });
-  await session.waitFor(`(() => {
-    const row=document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-card-wrap');
-    const lines=[...(row?.querySelectorAll('.next-lanes-gline')||[])].map(line=>({
-      title:line.querySelector('.gl')?.textContent||'',
-      reason:line.querySelector('.gm')?.textContent||'',
-    }));
-    return lines.length === 2 && lines[0]?.title === 'Fixture goal 1' && lines[1]?.title === 'Fixture goal 2'
-      && !!row?.querySelector('.next-lanes-question-mark') && row?.querySelector('.next-lanes-gmore')?.textContent === '+6 more in progress';
-  })()`, { timeoutMs: ctx.timeoutMs });
-  const rootAfterRetry = await laneRootEvidence(session, L11_ID);
+  // D23: the home card has no goals read to retry; the lane recovers through its question's own Retry below.
   const callsAfterRootRetry = await laneCallEvidence(session, L11_ID);
-  check(report, 'E8: retrying the root card reveals its goal lines and the exact remaining count, with the question mark on the card',
-    rootAfterRetry?.attention.length === 2 && rootAfterRetry.more === '+6 more in progress' && rootAfterRetry.questionMark === true
-      && rootAfterRetry.attention.map(line => line.title).join('|') === 'Fixture goal 1|Fixture goal 2'
-      && rootAfterRetry.attention.every(line => line.reason === 'blocked · 0/4'),
-    rootAfterRetry);
 
   await showQuestion(session, ids[1]);
   const offPreviewRetry = `${questionSelector(ids[1])} ${IDENTITY_RETRY}`;
@@ -729,7 +703,7 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
   }
   await session.waitFor(`(() => {
     const row=document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-card-wrap');
-    return !!row?.querySelector('.next-lanes-question-mark') && row?.querySelector('.next-lanes-gmore')?.textContent === '+6 more in progress';
+    return !!row?.querySelector('.next-lanes-qm');
   })()`, { timeoutMs: ctx.timeoutMs });
   const previewPlaced = await questionEvidence(session, ids[0]);
   const offPreviewPlaced = await questionEvidence(session, ids[1]);
@@ -743,9 +717,10 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
     { previewPlaced, offPreviewPlaced });
 
   const rootWithQuestions = await laneRootEvidence(session, L11_ID);
-  check(report, 'E8: the recovered L11 card keeps its question mark, its two goal lines and its remaining count',
-    rootWithQuestions?.questionMark === true && rootWithQuestions.attention.length === 2 && rootWithQuestions.more === '+6 more in progress',
-    rootWithQuestions);
+  // D24: with the feed on, the recovered card still leads with the same two blocked previews (leadRows, above).
+  check(report, 'E8: the recovered L11 card keeps its question mark and its two blocked lead goals',
+    rootWithQuestions?.questionMark === true && JSON.stringify(rootWithQuestions.attention.map(row => row.title)) === JSON.stringify(leadRows),
+    { rootWithQuestions, leadRows });
 
   await showQuestion(session, ids[1]);
   await session.click(`${questionSelector(ids[1])} .next-question-heading-link`);
@@ -764,26 +739,68 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
   check(report, 'E8: the recovered question card appears at lane level',
     await session.eval(`document.querySelector('.next-lanes-scroll .next-question-card')?.dataset.questionId === ${JSON.stringify(ids[1])}`));
 
+  // The lane changes while its drawn page shows the off-preview question's card: its members read at the new revision is
+  // held for 2.5 s, and at every animation frame of the hold the page and the card are drawn and Loading lane is not.
+  const l11B = makeL11({ revision: REVISION_B, previewQuestionIds: [previewId], offPreviewQuestionIds: [offPreviewId] });
+  await session.eval(`(() => {
+    const control = window.__nextLanes;
+    control.versions[${JSON.stringify(L11_ID)}] = { ...control.versions[${JSON.stringify(L11_ID)}], ${JSON.stringify(REVISION_B)}: ${JSON.stringify(l11B)} };
+    control.holdRules.push({ laneId: ${JSON.stringify(L11_ID)}, goalId: null, membersLimit: 32, revision: ${JSON.stringify(REVISION_B)}, remaining: 1 });
+    const watch = window.__nextLanesPageStays = { run: true, frames: 0, missing: [] };
+    const step = () => {
+      if (!watch.run) return;
+      watch.frames += 1;
+      const scroll = document.querySelector('.next-lanes-scroll');
+      const page = !!scroll?.querySelector('[data-testid="next-lanes-lane"]');
+      const loading = !!scroll?.querySelector('[data-testid="next-lanes-lane-loading"]');
+      const card = !!scroll?.querySelector('.next-question-card[data-question-id=${JSON.stringify(ids[1])}]');
+      if (!page || loading || !card || scroll.dataset.level !== 'lane') watch.missing.push({ frame: watch.frames, page, loading, card });
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+    return true;
+  })()`);
+  const callsBeforeReread = (await laneCallEvidence(session, L11_ID)).length;
+  const rereadReceipt = await emitInventory(session, inventoryFrame([l11B, ordinary, noRoad]));
+  await session.waitFor(`window.__nextLanes.pending.some(item => item.laneId === ${JSON.stringify(L11_ID)} && item.revision === ${JSON.stringify(REVISION_B)} && Number(item.options.membersLimit) === 32 && item.options.goalId == null)`, { timeoutMs: ctx.timeoutMs });
+  await session.eval('new Promise(resolve => setTimeout(resolve, 2500))');
+  const heldWatch = await session.eval('({ frames: window.__nextLanesPageStays.frames, missing: window.__nextLanesPageStays.missing.slice(0, 5), missed: window.__nextLanesPageStays.missing.length })');
+  const rereadRelease = await session.eval(`window.__nextLanesReleaseMatchingAndFlush({ laneId: ${JSON.stringify(L11_ID)}, goalId: null, membersLimit: 32, revision: ${JSON.stringify(REVISION_B)} })`);
+  const releasedWatch = await session.eval('(() => { const watch = window.__nextLanesPageStays; watch.run = false; return { frames: watch.frames, missed: watch.missing.length }; })()');
+  const rereadCalls = (await laneCallEvidence(session, L11_ID)).slice(callsBeforeReread);
+  // L11 has 40 members, so the members read at B is one first page of 32 and one continuation after its last member.
+  const bMemberReads = rereadCalls.filter(call => call.membersLimit === 32 && call.goalId == null && !call.withSlices && call.revision === REVISION_B);
+  const bFirstPageLast = await session.eval(`(() => {
+    const first = window.__nextLanes.calls.filter(call => call.laneId === ${JSON.stringify(L11_ID)}).slice(${callsBeforeReread})
+      .find(call => Number(call.options.membersLimit) === 32 && call.options.goalId == null && !call.options.withSlices
+        && !call.options.membersAfter && call.revision === ${JSON.stringify(REVISION_B)});
+    return first?.reply?.members?.at(-1)?.spec_id || null;
+  })()`);
+  const cardAfterReread = await session.eval(`document.querySelector('.next-lanes-scroll .next-question-card')?.dataset.questionId || null`);
+  check(report, 'E8: a lane change keeps the drawn L11 page and its open question card at every frame of a held members read, then draws its answer',
+    rereadReceipt?.accepted === true && heldWatch.frames >= 10 && heldWatch.missed === 0 && releasedWatch.missed === 0
+      && rereadRelease?.released === true && rereadRelease.status === 'resolved' && rereadRelease.answeredRevision === REVISION_B
+      && bMemberReads.filter(call => !call.membersAfter).length === 1
+      && bMemberReads.filter(call => call.membersAfter).length === 1
+      && !!bFirstPageLast && bMemberReads.find(call => call.membersAfter)?.membersAfter === bFirstPageLast
+      && cardAfterReread === ids[1],
+    { rereadReceipt, heldWatch, releasedWatch, rereadRelease: flushReceipt(rereadRelease), rereadCalls, bFirstPageLast, cardAfterReread });
+
   await session.click('.next-lanes-back');
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'all'", { timeoutMs: ctx.timeoutMs });
   await closeQuestionList(session);
-  await session.click(`.next-lanes-card[data-lane-id=${JSON.stringify(noRoad.inventory.lane_id)}]`);
+  await openLaneFromHome(session, noRoad.inventory.lane_id, ctx.timeoutMs);
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'", { timeoutMs: ctx.timeoutMs });
   await session.waitFor(`window.__nextLanes.pending.some(item => item.laneId === ${JSON.stringify(noRoad.inventory.lane_id)} && Number(item.options.membersLimit) === 32 && item.options.goalId == null && item.revision === ${JSON.stringify(noRoad.detailRevision)})`, { timeoutMs: ctx.timeoutMs });
   const noRoadBeforeRead = await laneDetailStops(session);
-  const noRoadSentIds = noRoad.inventory.goals.slice(0, 8).map(goal => goal.goal_id);
-  check(report, 'E8: L65 omits raw road and position keys, and its eight sent stops retain daemon order before detail loads',
+  // D38: the lane page waits for its members read, as on the phone; it no longer lists eight sent stops and "+57 more".
+  check(report, 'E8: L65 omits raw road and position keys, and its page waits with Loading lane before detail loads',
     !Object.hasOwn(noRoad.inventory, 'goal_road')
       && !Object.hasOwn(noRoad.projection, 'goal_road')
       && noRoad.inventory.goals.every(goal => !Object.hasOwn(goal, 'pos'))
       && noRoad.goals.every(goal => !Object.hasOwn(goal, 'pos'))
-      && noRoadBeforeRead.level === 'lane'
-      && noRoadBeforeRead.stops.filter(stop => stop.goalId).length === 8
-      && noRoadBeforeRead.stops.filter(stop => stop.goalId).map(stop => stop.goalId).join('|') === noRoadSentIds.join('|')
-      && noRoadBeforeRead.stops.filter(stop => stop.goalId).every(stop => stop.number === null)
-      && noRoadBeforeRead.stops[8]?.defaultGoal === true
-      && noRoadBeforeRead.more === '+57 more',
-    { laneId: noRoad.inventory.lane_id, noRoadBeforeRead, noRoadSentIds });
+      && noRoadBeforeRead.level === 'lane' && noRoadBeforeRead.loading === true && noRoadBeforeRead.stops.length === 0,
+    { laneId: noRoad.inventory.lane_id, noRoadBeforeRead });
 
   const noRoadRelease = await session.eval(`window.__nextLanesReleaseMatchingAndFlush({ laneId: ${JSON.stringify(noRoad.inventory.lane_id)}, goalId: null, membersLimit: 32, revision: ${JSON.stringify(noRoad.detailRevision)} })`);
   check(report, 'E8: the L65 full-members reply is released and processed at its requested revision',
@@ -792,19 +809,17 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
       && noRoadRelease.requestedRevision === noRoad.detailRevision
       && noRoadRelease.answeredRevision === noRoad.detailRevision && noRoadRelease.frameProcessed === true,
     flushReceipt(noRoadRelease));
-  await session.waitFor(`document.querySelectorAll('.next-lanes-scroll .next-lanes-stop-open[data-goal-id]').length === 65`, { timeoutMs: ctx.timeoutMs });
+  await session.waitFor("!!document.querySelector('.next-lanes-scroll [data-testid=next-lanes-lane]')", { timeoutMs: ctx.timeoutMs });
   const noRoadAfterRead = await laneDetailStops(session);
   const allNoRoadIds = noRoad.goals.map(goal => goal.goal_id);
   const zuluIndex = noRoadAfterRead.stops.findIndex(stop => stop.title.includes('Zulu'));
   const alphaIndex = noRoadAfterRead.stops.findIndex(stop => stop.title.includes('Alpha'));
-  check(report, 'E8: the full L65 reply preserves all 65 unnumbered stops, equal-rank daemon order, and the no-goal stop',
-    noRoadAfterRead.stops.filter(stop => stop.goalId).map(stop => stop.goalId).join('|') === allNoRoadIds.join('|')
+  // The phone groups goals by state and folds finished ones; within a group the daemon's order stands.
+  check(report, 'E8: the full L65 reply lists all 65 goals, keeps equal-rank daemon order, and draws the no-goal row',
+    sameIds(noRoadAfterRead.stops.filter(stop => stop.goalId).map(stop => stop.goalId), allNoRoadIds)
       && noRoadAfterRead.stops.length === 66
-      && noRoadAfterRead.stops.every(stop => stop.number === null)
       && zuluIndex >= 0 && alphaIndex > zuluIndex
-      && noRoadAfterRead.stops[65]?.defaultGoal === true
-      && noRoadAfterRead.stops[65]?.title === noRoad.inventory.title
-      && noRoadAfterRead.more === null,
+      && noRoadAfterRead.stops.some(stop => stop.defaultGoal && stop.title === noRoad.inventory.title),
     { noRoadAfterRead, zuluIndex, alphaIndex, allNoRoadIds });
 }
 
@@ -999,13 +1014,17 @@ async function runDataEvidence(ctx, { ownedIds, hooks }) {
   const firstFrameEvidence = await currentFrameEvidence(session);
   const firstBridgeEvidence = await laneBridgeEvidence(session);
   const normalizedParked = normalizedLane(firstBridgeEvidence, PARKED_ID);
-  const truncatedAffordance = await session.eval("document.querySelector('.next-lanes-truncated')?.textContent || null");
-  check(report, 'E9(b): production-sorted truncation sends all 63 active lanes, then the included paused lane, omitting the later paused lane',
+  // D25: as on the phone, nothing on home notes the truncation (Web's "+N more lanes" line is gone).
+  const truncatedAffordance = await session.eval(`(() => {
+    const home = document.querySelector('[data-testid="next-lanes-home"]');
+    return { home: !!home, note: !!document.querySelector('.next-lanes-truncated'), moreLanes: /more lanes/i.test(home?.textContent || '') };
+  })()`);
+  check(report, 'E9(b): production-sorted truncation sends all 63 active lanes, then the included paused lane, omitting the later paused lane, and nothing notes the truncation',
     firstFrameEvidence.truncated === true && firstFrameEvidence.laneCount === 64
       && firstFrameEvidence.counts?.open === 65 && firstFrameEvidence.counts?.active === 63
       && firstFrameEvidence.counts?.paused === 2 && firstFrameEvidence.states.slice(0, 63).every(state => state === 'active')
       && firstFrameEvidence.laneIds[63] === PARKED_ID && !firstFrameEvidence.laneIds.includes(hidden.inventory.lane_id)
-      && truncatedAffordance === '+1 more lanes',
+      && truncatedAffordance.home === true && truncatedAffordance.note === false && truncatedAffordance.moreLanes === false,
     { firstFrameEvidence, truncatedAffordance, omittedLaneId: hidden.inventory.lane_id });
   const acceptedFirstFrame = (firstBridgeEvidence.acceptedFrames || [])
     .find(item => item.frameSequence === firstFrameReceipt.frameSequence);
@@ -1197,10 +1216,16 @@ async function verifyE9Placement(ctx, fixture) {
   await session.waitFor(`window.__nextLanes.calls.some(call => call.laneId === ${JSON.stringify(L11_ID)} && Number(call.options.membersLimit) === 32 && call.options.goalId == null && call.revision === ${JSON.stringify(REVISION_B)})`, { timeoutMs: ctx.timeoutMs });
   await session.waitFor(`window.__nextLanes.pending.some(item => item.laneId === ${JSON.stringify(L11_ID)} && item.revision === ${JSON.stringify(REVISION_B)} && Number(item.options.membersLimit) === 32 && item.options.goalId == null)`, { timeoutMs: ctx.timeoutMs });
   await session.waitFor(`window.__nextLanes.pending.some(item => item.laneId === ${JSON.stringify(movedLaneId)} && item.revision === ${JSON.stringify(REVISION_B)} && Number(item.options.membersLimit) === 32 && item.options.goalId == null)`, { timeoutMs: ctx.timeoutMs });
+  // D24: with the updates feed on, the home card leads with the current frame's first two previews, both blocked, read from
+  // the inventory alone; with it off, it has no lead rows. Which one holds comes from the page's connection state (its
+  // confirmed work_lane_updates_v1), never from the card under test. B swaps A's first two goals, so with the feed on a card
+  // drawn from A or from a members read shows a wrong order. The served gate has the feed; the offline dry-run has none.
+  const feedOn = await session.eval(`window.cc.getChatStreamState().then(state => state?.capabilities?.work_lane_updates_v1 === true)`);
+  const leadRowsB = feedOn ? l11B.inventory.goals.slice(0, 2).map(goal => `${goal.title}blocked`) : [];
+  const leadRowsAre = rows => JSON.stringify((rows || []).map(row => row.title)) === JSON.stringify(leadRowsB);
   await session.waitFor(`(() => {
     const row=document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-card-wrap');
-    return !!row && row.querySelectorAll('.gl').length === 0
-      && !row.querySelector('.next-lanes-gmore');
+    return !!row && JSON.stringify([...row.querySelectorAll('[data-testid^="next-lanes-goal-line-"]')].map(line => line.textContent)) === ${JSON.stringify(JSON.stringify(leadRowsB))};
   })()`, { timeoutMs: ctx.timeoutMs });
 
   const rootAtB = await laneRootEvidence(session, L11_ID);
@@ -1218,8 +1243,8 @@ async function verifyE9Placement(ctx, fixture) {
     && bGoalsById.get(secondAGoal.goal_id)?.pos === firstAGoal.pos
     && bGoalsById.get(firstAGoal.goal_id)?.rank === secondAGoal.rank
     && bGoalsById.get(secondAGoal.goal_id)?.rank === firstAGoal.rank;
-  check(report, 'E9(d): revision B swaps goal positions, starts its members read, and has no root lines while that read is held',
-    positionsSwapped && rootAtB?.attention.length === 0 && rootAtB.more === null
+  check(report, 'E9(d): revision B swaps goal positions, starts its members read, and its card leads with B\'s first two previews while that read is held',
+    positionsSwapped && leadRowsAre(rootAtB?.attention)
       && movedBeforeStaleRelease?.ownTitle === 'Synthetic revision-moved question'
       && !movedBeforeStaleRelease.isChatLink && !movedBeforeStaleRelease.retry
       && callsAtB.includes(REVISION_A) && callsAtB.includes(REVISION_B)
@@ -1228,7 +1253,7 @@ async function verifyE9Placement(ctx, fixture) {
       && normalizedB?.detail_revision === REVISION_B
       && (evidenceAtB.acceptedFrames || []).some(item => item.frameSequence === frameBReceipt.frameSequence
         && normalizedLane(item, L11_ID)?.detail_revision === REVISION_B),
-    { rootAtB, callsAtB, goalCallsAtB, movedBeforeStaleRelease, positionsSwapped, frameBReceipt,
+    { rootAtB, leadRowsB, callsAtB, goalCallsAtB, movedBeforeStaleRelease, positionsSwapped, frameBReceipt,
       frameSequence: evidenceAtB.frameSequence, flushSequence: evidenceAtB.renderFrame,
       A: [firstAGoal.goal_id, firstAGoal.pos, firstAGoal.rank, secondAGoal.goal_id, secondAGoal.pos, secondAGoal.rank],
       B: [bGoalsById.get(firstAGoal.goal_id), bGoalsById.get(secondAGoal.goal_id)] });
@@ -1245,15 +1270,14 @@ async function verifyE9Placement(ctx, fixture) {
       membersTotal: movedLane.inventory.members_total, detailMember: movedLaneQuestionMember });
 
   await closeQuestionList(session);
-  await session.click(`.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]`);
+  await openLaneFromHome(session, L11_ID, ctx.timeoutMs);
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'", { timeoutMs: ctx.timeoutMs });
-  await session.waitFor("document.querySelectorAll('.next-lanes-scroll .next-lanes-stop-open[data-goal-id]').length === 8", { timeoutMs: ctx.timeoutMs });
+  await session.waitFor("!!document.querySelector('.next-lanes-scroll [data-testid=next-lanes-lane-loading]')", { timeoutMs: ctx.timeoutMs });
   const lanePreviewAtB = await laneDetailStops(session);
-  const visibleBIds = l11B.inventory.goals.map(goal => goal.goal_id);
-  check(report, 'E9(d): while B membership is held, lane detail shows its exact sent goals and +3',
-    lanePreviewAtB.stops.map(stop => stop.goalId).join('|') === visibleBIds.join('|')
-      && lanePreviewAtB.more === '+3 more',
-    { lanePreviewAtB, visibleBIds });
+  // D38: as on the phone, a lane page waits for its members read; it no longer lists the sent previews and a "+N more".
+  check(report, 'E9(d): while B membership is held, the lane page waits with Loading lane and draws no goal',
+    lanePreviewAtB.loading === true && lanePreviewAtB.stops.length === 0,
+    { lanePreviewAtB });
   await session.click('.next-lanes-back');
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'all'", { timeoutMs: ctx.timeoutMs });
 
@@ -1337,27 +1361,24 @@ async function verifyE9Placement(ctx, fixture) {
   check(report, 'E9(d): the stale A read leaves B pending without adding a member request or showing old root lines',
     frameAfterStaleRelease.revisions?.[L11_ID] === REVISION_B && bStillPending && destinationStillPendingAfterStaleRelease
       && memberCallsAfterStaleRelease.length === callsBeforeStaleRelease
-      && rootAfterStaleRelease?.attention.length === 0 && rootAfterStaleRelease.more === null,
+      && leadRowsAre(rootAfterStaleRelease?.attention),
     { frameAfterStaleRelease, callsBeforeStaleRelease, memberCallsAfterStaleRelease, bStillPending,
-      destinationStillPendingAfterStaleRelease, rootAfterStaleRelease });
+      destinationStillPendingAfterStaleRelease, rootAfterStaleRelease, leadRowsB });
 
-  await session.click(`.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]`);
+  await openLaneFromHome(session, L11_ID, ctx.timeoutMs);
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'", { timeoutMs: ctx.timeoutMs });
-  await session.waitFor("document.querySelectorAll('.next-lanes-scroll .next-lanes-stop-open[data-goal-id]').length === 8", { timeoutMs: ctx.timeoutMs });
+  await session.waitFor("!!document.querySelector('.next-lanes-scroll [data-testid=next-lanes-lane-loading]')", { timeoutMs: ctx.timeoutMs });
   const laneAfterStaleRelease = await laneDetailStops(session);
   const questionCardAfterStaleRelease = await session.eval("document.querySelector('.next-lanes-scroll .next-question-card')?.dataset.questionId || null");
-  const expectedBPreviewIds = l11B.inventory.goals.map(goal => goal.goal_id);
-  check(report, 'E9(d): stale A draws no stops or question card after the B frame is accepted',
-    laneAfterStaleRelease.stops.map(stop => stop.goalId).join('|') === expectedBPreviewIds.join('|')
-      && laneAfterStaleRelease.more === '+3 more'
+  check(report, 'E9(d): stale A draws no goal or question card after the B frame is accepted; the page still waits for B',
+    laneAfterStaleRelease.loading === true && laneAfterStaleRelease.stops.length === 0
       && questionCardAfterStaleRelease === null
       && destinationStillPendingAfterStaleRelease,
-    { laneAfterStaleRelease, expectedBPreviewIds, questionCardAfterStaleRelease,
+    { laneAfterStaleRelease, questionCardAfterStaleRelease,
       destinationStillPendingAfterStaleRelease });
   await session.click('.next-lanes-back');
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'all'", { timeoutMs: ctx.timeoutMs });
 
-  const expectedBRootIds = ['Fixture goal 2', 'Fixture goal 1'].map(title => l11B.goals.find(goal => goal.title === title)?.goal_id);
 
   const bRelease = await releaseObservedPage('the B members release', L11_ID, REVISION_B);
   check(report, 'E9(d): the B members reply is separately released and flushed at revision B without injecting another frame',
@@ -1369,50 +1390,34 @@ async function verifyE9Placement(ctx, fixture) {
       && bRelease.frameSequenceAfter === frameBReceipt.frameSequence
       && bRelease.renderFrame > staleRelease.renderFrame,
     flushReceipt(bRelease));
-  const expectedBRootAttention = ['Fixture goal 2', 'Fixture goal 1'].map(title => {
-    return { title, reason: 'blocked · 0/4' };
-  });
-  await session.waitFor(`(() => {
-    const row=document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-card-wrap');
-    const lines=[...(row?.querySelectorAll('.next-lanes-gline')||[])].map(line=>({
-      title:line.querySelector('.gl')?.textContent||'',
-      reason:line.querySelector('.gm')?.textContent||'',
-    }));
-    const expected = ${JSON.stringify(expectedBRootAttention)};
-    return lines.length === expected.length && lines.every((line, index) =>
-      line.title === expected[index].title && line.reason === expected[index].reason)
-      && row?.querySelector('.next-lanes-gmore')?.textContent === '+6 more in progress';
-  })()`, { timeoutMs: ctx.timeoutMs });
+  await session.waitFor(`!!document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')`, { timeoutMs: ctx.timeoutMs });
   const rootAfterBRead = await laneRootEvidence(session, L11_ID);
-  const actualBRootIds = rootAfterBRead?.attention.map(line => l11B.goals.find(goal => goal.title === line.title)?.goal_id) || [];
   const evidenceAfterBRead = await laneBridgeEvidence(session);
   const bContinuation = evidenceAfterBRead.calls.find(call => call.laneId === L11_ID
     && call.revision === REVISION_B && call.options.goalId == null && Number(call.options.membersLimit) === 32
     && call.options.membersAfter && call.status === 'resolved' && call.answeredRevision === REVISION_B);
-  check(report, 'E9(d): the held B members read supplies the exact B root goal IDs after release',
-    actualBRootIds.join('|') === expectedBRootIds.join('|')
-      && JSON.stringify(rootAfterBRead.attention.map(line => ({ title: line.title, reason: line.reason })))
-        === JSON.stringify(expectedBRootAttention)
-      && rootAfterBRead.more === '+6 more in progress' && bContinuation
+  // D23: the home card reads the inventory alone, so the released B members read pages on and leaves the card as it was.
+  check(report, 'E9(d): the held B members read pages on after release and leaves the home card to the inventory',
+    !!rootAfterBRead && leadRowsAre(rootAfterBRead.attention) && bContinuation
       && evidenceAfterBRead.frameSequence === frameBReceipt.frameSequence
       && normalizedLane(evidenceAfterBRead, L11_ID)?.detail_revision === REVISION_B,
-    { rootAfterBRead, expectedBRootIds, expectedBRootAttention, actualBRootIds, frameSequence: evidenceAfterBRead.frameSequence,
+    { rootAfterBRead, leadRowsB, frameSequence: evidenceAfterBRead.frameSequence,
       flushSequence: evidenceAfterBRead.renderFrame, bRelease, continuationCursor: bContinuation?.options.membersAfter });
 
-  await session.click(`.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]`);
+  await openLaneFromHome(session, L11_ID, ctx.timeoutMs);
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'", { timeoutMs: ctx.timeoutMs });
-  await session.waitFor("document.querySelectorAll('.next-lanes-scroll .next-lanes-stop-open[data-goal-id]').length === 11", { timeoutMs: ctx.timeoutMs });
+  await session.waitFor("!!document.querySelector('.next-lanes-scroll [data-testid=next-lanes-lane]')", { timeoutMs: ctx.timeoutMs });
   const laneStopsAtB = await laneDetailStops(session);
   const expectedBIds = l11B.goals.map(goal => goal.goal_id);
-  check(report, 'E9(d): after stale A is discarded and B answers, every L11 stop follows B detail order',
-    laneStopsAtB.stops.map(stop => stop.goalId).join('|') === expectedBIds.join('|')
-      && laneStopsAtB.more === null,
+  // The phone groups goals by state and folds finished and parked ones, so the check is on the set of goals drawn.
+  check(report, 'E9(d): after stale A is discarded and B answers, the L11 page lists exactly the B detail goals',
+    sameIds(laneStopsAtB.stops.filter(stop => stop.goalId).map(stop => stop.goalId), expectedBIds),
     { laneStopsAtB, expectedBIds });
 
   const formerGoalB = l11B.goals.find(goal => goal.goal_id === formerGoalId);
   const expectedFormerGoalSpecIds = l11B.members.filter(member => member.goal_id === formerGoalId)
     .map(member => member.spec_id);
-  await session.click(`.next-lanes-stop-open[data-goal-id=${JSON.stringify(formerGoalId)}]`);
+  await session.click(GOAL_ROW(formerGoalId));
   await session.waitFor(`window.__nextLanes.pending.some(call => call.laneId === ${JSON.stringify(L11_ID)}
     && call.options.goalId === ${JSON.stringify(formerGoalId)} && call.revision === ${JSON.stringify(REVISION_B)})`,
   { timeoutMs: ctx.timeoutMs });
@@ -1424,9 +1429,7 @@ async function verifyE9Placement(ctx, fixture) {
       && formerGoalRelease.frameSequenceBefore === frameBReceipt.frameSequence
       && formerGoalRelease.frameSequenceAfter === frameBReceipt.frameSequence, flushReceipt(formerGoalRelease));
   await session.waitFor(`(() => {
-    return document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal'
-      && document.querySelector('.next-lanes-goal-title')?.textContent.trim() === ${JSON.stringify(formerGoalB?.title)}
-      && !!document.querySelector('.next-lanes-scroll .next-lanes-section')
+    return ${GOAL_PAGE_READY(formerGoalB?.title)}
       && window.__nextLanes.calls.some(call => call.laneId === ${JSON.stringify(L11_ID)}
         && call.revision === ${JSON.stringify(REVISION_B)}
         && call.options.goalId === ${JSON.stringify(formerGoalId)}
@@ -1434,7 +1437,7 @@ async function verifyE9Placement(ctx, fixture) {
   })()`, { timeoutMs: ctx.timeoutMs });
   await revealGoalMemberRows(session);
   await session.waitFor(`(() => {
-    const ids=[...document.querySelectorAll('.next-lanes-scroll .next-lanes-member-title[data-spec-id]')]
+    const ids=[...document.querySelectorAll(${JSON.stringify(SPEC_ROWS)})]
       .map(row => row.dataset.specId);
     return ${JSON.stringify(expectedFormerGoalSpecIds)}.every(id => ids.includes(id));
   })()`, { timeoutMs: ctx.timeoutMs });
@@ -1477,22 +1480,21 @@ async function verifyE9Placement(ctx, fixture) {
 
   await closeQuestionList(session);
   const destinationGoalId = movedLane.goals[0].goal_id;
-  await session.click(`.next-lanes-card[data-lane-id=${JSON.stringify(movedLaneId)}]`);
+  await openLaneFromHome(session, movedLaneId, ctx.timeoutMs);
   await session.waitFor(`document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'
     && document.querySelector('.next-lanes-hero-title')?.textContent.trim() === ${JSON.stringify(movedLane.inventory.title)}`,
   { timeoutMs: ctx.timeoutMs });
-  await session.click(`.next-lanes-stop-open[data-goal-id=${JSON.stringify(destinationGoalId)}]`);
+  await laneDetailStops(session);
+  await session.click(GOAL_ROW(destinationGoalId));
   await session.waitFor(`(() => {
-    return document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal'
-      && document.querySelector('.next-lanes-goal-title')?.textContent.trim() === ${JSON.stringify(movedLane.goals[0].title)}
-      && !!document.querySelector('.next-lanes-scroll .next-lanes-section')
+    return ${GOAL_PAGE_READY(movedLane.goals[0].title)}
       && window.__nextLanes.calls.some(call => call.laneId === ${JSON.stringify(movedLaneId)}
         && call.revision === ${JSON.stringify(REVISION_B)}
         && call.options.goalId === ${JSON.stringify(destinationGoalId)}
         && call.status === 'resolved' && call.answeredRevision === ${JSON.stringify(REVISION_B)});
   })()`, { timeoutMs: ctx.timeoutMs });
   await revealGoalMemberRows(session);
-  const movedMemberSelector = `.next-lanes-scroll .next-lanes-member-title[data-spec-id=${JSON.stringify(movedSpecId)}]`;
+  const movedMemberSelector = `.next-lanes-scroll [data-lanes-action="open-spec"][data-spec-id=${JSON.stringify(movedSpecId)}]`;
   await session.waitFor(`!!document.querySelector(${JSON.stringify(movedMemberSelector)})`,
     { timeoutMs: ctx.timeoutMs });
   const destinationGoalMemberRows = await visibleGoalMemberRows(session);
@@ -1567,6 +1569,6 @@ const nextLaneDataRecovery = isolated(runDataRecovery);
 const nextLaneDataEvidence = isolated(runDataEvidence);
 
 module.exports = {
-  nextLaneDataRecovery, nextLaneDataEvidence,
+  nextLaneDataRecovery, nextLaneDataEvidence, openLaneFromHome,
   createE9Fixture, startQuestionHeadingObserver, verifyE9Placement, cleanupEvidence,
 };

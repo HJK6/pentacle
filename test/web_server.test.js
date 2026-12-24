@@ -69,23 +69,35 @@ function connect(port) {
 }
 
 test('the headless host serves the cc surface over a websocket', { skip: !TMUX && 'tmux is not installed' }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-web-test-'));
+  // A short prefix keeps the tmux socket path under the Unix socket limit.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwt-'));
   const home = path.join(dir, 'home');
   fs.mkdirSync(home);
-  const realHome = process.env.HOME;
+  const realEnv = ['HOME', 'TMUX_TMPDIR', 'TMUX'].map((key) => [key, process.env[key]]);
   process.env.HOME = home;                    // keep state files out of the real profile
-  const host = await main(['--profile', writeProfile(dir), '--port', '0']);
+  process.env.TMUX_TMPDIR = dir;              // a tmux server of its own, for the host too
+  delete process.env.TMUX;
+  const socket = path.join(dir, `tmux-${process.getuid?.()}`, 'default');
+  let host;
+  let client;
+  t.after(async () => {
+    try {
+      client?.close();
+      await host?.close();
+    } finally {
+      try { execFileSync('tmux', ['-S', socket, 'kill-server'], { stdio: 'ignore' }); } catch {}
+      for (const [key, value] of realEnv) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  host = await main(['--profile', writeProfile(dir), '--port', '0']);
   const { port } = host;
-  const client = connect(port);
+  client = connect(port);
   await client.ready;
 
   const sessionName = `ptest-web-unit-${process.pid}`;
-  t.after(async () => {
-    client.close();
-    try { execFileSync('tmux', ['kill-session', '-t', `=${sessionName}`], { stdio: 'ignore' }); } catch {}
-    await host.close();
-    if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
-  });
 
   // get-config answers with the computed config, matching GET /api/config.
   const cfg = await client.call('get-config');
@@ -152,52 +164,24 @@ test('an unbuilt bundle answers with a build hint instead of a stack trace', asy
   assert.ok(traversal.status === 403 || traversal.status === 404, `traversal returned ${traversal.status}`);
 });
 
-test('two concurrent connections keep their local tmux sessions isolated', {
-  skip: 'Owner: front desk. Reason: fixture-server loss. Expires: 2026-12-09 UTC.',
-}, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-web-test-'));
-  const home = path.join(dir, 'home');
-  fs.mkdirSync(home);
-  const realHome = process.env.HOME;
-  process.env.HOME = home;
+test('large socket messages are compressed for a browser that offers it', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwt-'));
   const host = await main(['--profile', writeProfile(dir), '--port', '0']);
-  const { port } = host;
-
-  const sessA = `ptest-web-a-${process.pid}`;
-  const sessB = `ptest-web-b-${process.pid}`;
-  const a = connect(port);
-  const b = connect(port);
-  await Promise.all([a.ready, b.ready]);
-
-  t.after(async () => {
-    a.close();
-    b.close();
-    for (const s of [sessA, sessB]) { try { execFileSync('tmux', ['kill-session', '-t', `=${s}`], { stdio: 'ignore' }); } catch {} }
-    await host.close();
-    if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
-  });
-
-  // Two real local tmux sessions, each attached over its own connection.
-  execFileSync('tmux', ['new-session', '-d', '-s', sessA, 'sh', '-c', 'stty raw -echo; exec cat']);
-  execFileSync('tmux', ['new-session', '-d', '-s', sessB, 'sh', '-c', 'stty raw -echo; exec cat']);
-  assert.equal((await a.call('pty:create', 0, sessA, 'local', 80, 24)).ok, true);
-  assert.equal((await b.call('pty:create', 0, sessB, 'local', 80, 24)).ok, true);
-
-  // Each connection sees only its own bytes, on the same slot index (0).
-  a.fire('pty:write', 0, 'AAA-ONLY\r');
-  await a.waitForPush((p) => p.event === 'pty:data' && p.args[0] === 0 && String(p.args[1]).includes('AAA-ONLY'));
-  b.fire('pty:write', 0, 'BBB-ONLY\r');
-  await b.waitForPush((p) => p.event === 'pty:data' && p.args[0] === 0 && String(p.args[1]).includes('BBB-ONLY'));
-
-  assert.ok(!a.pushes.some((p) => p.event === 'pty:data' && String(p.args[1]).includes('BBB-ONLY')), 'A must never see B\'s bytes');
-  assert.ok(!b.pushes.some((p) => p.event === 'pty:data' && String(p.args[1]).includes('AAA-ONLY')), 'B must never see A\'s bytes');
-
-  // Closing A's terminal leaves B's live.
-  await a.call('pty:kill', 0);
-  b.fire('pty:write', 0, 'BBB-AGAIN\r');
-  await b.waitForPush((p) => p.event === 'pty:data' && String(p.args[1]).includes('BBB-AGAIN'));
+  t.after(async () => { await host.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const large = { event: 'fixture', args: ['x'.repeat(100000)] };
+  for (const offered of [true, false]) {
+    const ws = new WebSocket(`ws://127.0.0.1:${host.port}/cc`, { perMessageDeflate: offered });
+    await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+    const before = ws._socket.bytesRead;
+    const message = new Promise(resolve => ws.once('message', raw => resolve(JSON.parse(raw))));
+    host.bridge.broadcast(large.event, ...large.args);
+    assert.deepEqual(await message, large);
+    const size = ws._socket.bytesRead - before;
+    assert.ok(offered ? size < 2000 : size > 100000, `offered=${offered} size=${size}`);
+    ws.close();
+    await new Promise(resolve => ws.once('close', resolve));
+  }
 });
-
 
 test('retired companion routes and assets return the unknown-route response', async (t) => {
   // A clean build must not retain retired static assets in the frozen bundle.

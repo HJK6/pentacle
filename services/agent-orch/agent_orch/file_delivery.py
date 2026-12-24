@@ -187,7 +187,9 @@ def _print(value):
 def run(args, *, load_config, upload_blob_once, assistant_once):
     try:
         sources = [getattr(args, k, None) for k in ('path', 'upload_id', 'from_receipt')]
-        if sum(v is not None for v in sources) != 1:
+        # A link to a catalog dashboard may be published with no file.
+        bare_link = getattr(args, 'dashboard_link', None) is not None and not any(v is not None for v in sources)
+        if sum(v is not None for v in sources) != 1 and not bare_link:
             raise AttachmentError('file_source_required')
         target = getattr(args, 'to', None)
         proactive = getattr(args, 'proactive', False)
@@ -241,6 +243,8 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             expected_sha = getattr(args, 'expected_image_sha', None)
             if expected_sha is not None and (mime != 'image/png' or hashlib.sha256(data).hexdigest() != expected_sha):
                 raise AttachmentError('dashboard_link_png_required')
+        elif bare_link:
+            upload_id = None
         else:
             upload_id = receipt_upload_id(args.from_receipt) if args.from_receipt else _upload_id(args.upload_id)
         config = load_config()
@@ -260,7 +264,7 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             correlation['request_id'] = 'send-file:' + upload_id
         payload = dict(type='assistant.publish', composite_stream_id=target,
             **correlation, message=getattr(args, 'caption', '') or '',
-            attachment_ids=[upload_id])
+            attachment_ids=[upload_id] if upload_id else [])
         dashboard_link = getattr(args, 'dashboard_link', None)
         if dashboard_link is not None:
             payload['dashboard_link'] = dashboard_link
@@ -343,7 +347,13 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             'assistant_publish_reply_incomplete', 'assistant_publish_reply_uncovered', 'assistant_publish_reply_tags_conflict',
             'assistant_publish_reply_set_unknown', 'assistant_publish_classification_required',
             'assistant_owed_publication_invalid', 'assistant_publish_owes_required') else 'publish_failed'
+        if code in ('dashboard_link_invalid', 'dashboard_link_png_required'):
+            # The daemon's own plain refusal for a link, including an older daemon's.
+            safe = code
         result = {'type': 'assistant.publish.error', 'error_code': safe, 'upload_id': upload_id}
+        if safe == code and code in ('dashboard_link_invalid', 'dashboard_link_png_required') \
+                and isinstance(response.get('error'), str):
+            result['error'] = response['error'][:200]
         if safe == 'assistant_publish_tags_required':
             result['error'] = ('Use an enabled --tag goal:<id>, lane:<id>, thread:<id>, management, idea, issue, '
                                'general_question or --tag none --none-reason <reason>.')

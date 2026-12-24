@@ -27,7 +27,7 @@ expired; backoff on failure; kill switch `--disable-notification-expiry`.
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 
 import qa_dispatch
@@ -76,6 +76,7 @@ from submission_events import (
     EventProof,
     EventWatermark,
     PROOF_FAST_WAIT_S,
+    proof_tail,
     RULING_NOT_PENDING,
     submission_text_matches,
     system_submission_matches,
@@ -87,7 +88,7 @@ log = logging.getLogger("chat_streamd_v2.comms")
 ROUTE_MAX_DEPTH = 8
 
 from chat_attachment_types import ATTACHMENT_MAX_BYTES
-from design_links import PNG_SIGNATURE, require_design_png
+from design_links import is_design, require_catalog_link_shape, require_link_content, require_link_png_bytes
 ATTACHMENT_ROOT = Path.home() / ".local/share/pentacle-stream/attachments"
 SUPPORTED_ATTACHMENT_MIME = {"image/jpeg": "jpg", "image/png": "png"}
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -267,12 +268,13 @@ def validate_send_attachments(value: object, *, max_bytes: int = ATTACHMENT_MAX_
     return normalized
 
 
-def build_attachment_inject_text(paths: list[str], caption: str) -> str:
+def build_attachment_inject_text(paths: list[str], caption: str, *, exact=False) -> str:
     if not paths:
         raise AttachmentValidationError("at least one attachment path is required")
     # Native echoes can compose Unicode; keep their receipt wire identical.
     # The original operator caption remains in SendPlan.display_text.
-    caption = unicodedata.normalize("NFC", (caption or "").strip())
+    if not exact:
+        caption = unicodedata.normalize("NFC", (caption or "").strip())
     noun = "file" if len(paths) == 1 else "files"
     joined = ", ".join(paths)
     if caption:
@@ -386,6 +388,7 @@ class SendPlan:
     queued_proof: bool = False
     qa_commission: dict[str, Any] | None = None
     receiver: PublicReceiver | None = None
+    opening_fences: AsyncExitStack | None = None
     chat_paste_possible: bool = False
 
 
@@ -1994,12 +1997,14 @@ class Comms:
             # (claude_jsonl_norm subtype queued-command), the direct analogue of
             # codex's native-queue proof — a genuinely-queued message becomes a
             # confirmed landing rather than an inferred committed_pending_proof.
+            final = time.monotonic() >= deadline
             if provider in ("codex", "claude") and await self._submission_event_proven(
-                stream_id, body, watermark,
+                stream_id, body, watermark, final=final,
             ):
                 return True
             if time.monotonic() >= deadline:
-                return False
+                return not final and provider in ("codex", "claude") and await self._submission_event_proven(
+                    stream_id, body, watermark)
             await asyncio.sleep(SUBMISSION_EVIDENCE_POLL_S)
 
     def _ingest_reads(self, stream_id: str) -> bool:
@@ -2062,9 +2067,12 @@ class Comms:
                         and queue_map.claim(stream_id, body, proof.snapshot)):
                     proof.queued = True
                     return True
-                if await self._submission_event_proven(stream_id, body, watermark):
+                final = time.monotonic() >= proof.deadline
+                if await self._submission_event_proven(stream_id, body, watermark, final=final):
                     return True
                 remaining = proof.deadline - time.monotonic()
+                if remaining <= 0 and not final:
+                    continue
                 if remaining <= 0:
                     # A last map check, released with no await in between.
                     if (queue_map is not None and proof.snapshot is not None
@@ -2148,7 +2156,9 @@ class Comms:
             return False
         return all(token in text for token in _NOTICE_TOKEN_RE.findall(body))
 
-    async def _submission_event_proven(self, stream_id: str, body: str, watermark: int) -> bool:
+    async def _submission_event_proven(
+        self, stream_id: str, body: str, watermark: int, *, final: bool = True,
+    ) -> bool:
         """Preserved non-item4 general send/tell event receipt seam."""
         if not stream_id:
             return False
@@ -2158,12 +2168,15 @@ class Comms:
             source = getattr(timing, "physical_send", None)
             if source is not None:
                 send_proof["physical_send"] = (*source, body)
-        tail = await self.store.fetch_session_event_tail_for_proof(
-            stream_id, limit=500, after_daemon_seq=watermark, **send_proof,
-        )
-        matches = [event for event in tail
-            if self._daemon_seq(event) > watermark
-            and self._tail_event_matches_submission(event, stream_id, body)]
+
+        def matching(tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [event for event in tail
+                if self._daemon_seq(event) > watermark
+                and self._tail_event_matches_submission(event, stream_id, body)]
+        matches = matching(await proof_tail(
+            self.store, stream_id, final=final, ends=lambda tail: bool(matching(tail)),
+            limit=500, after_daemon_seq=watermark, **send_proof,
+        ))
         system_matches = [event for event in matches if event.get("kind") == "SYSTEM"]
         if system_matches:
             return len(system_matches) == 1
@@ -2250,6 +2263,9 @@ class Comms:
                      len(context["visits"]), context.get("truncated", False))
         wire_body = body + voice_context_dispatch_block(context)
         assert_injectable(wire_body)
+        if auth.get("service_authenticated") and auth.get("home_opening"):
+            meta["_home_opening"] = auth["home_opening"][1]
+            display_text = body
         ingress = self._operator_ingress(auth)
         if ingress is not None:
             # Server-derived proof that the operator sent this input; a relayed chat
@@ -2285,7 +2301,7 @@ class Comms:
             raise VerbError("attachment_stage_failed", str(exc)) from exc
         except AttachmentFetchError as exc:
             raise VerbError("attachment_fetch_failed", str(exc)) from exc
-        wire_text = build_attachment_inject_text(paths, plan.display_text)
+        wire_text = build_attachment_inject_text(paths, plan.display_text, exact="_home_opening" in plan.meta)
         wire_text += voice_context_dispatch_block(plan.meta.get("voice", {}).get("context_v1"))
         send_anchor = str(plan.message.get("request_id") or plan.message.get("msg_id") or "send")
         wire_text = self._peer_delivery_wire(plan.message, "send", send_anchor, wire_text)
@@ -2440,10 +2456,21 @@ class Comms:
                 await plan.receiver.arm()
             if chat := plan.meta.get("_registered_chat"):
                 self.store.registered_chat.check_operator(self, plan.message["_auth_context"], chat)
+            if opening := (plan.message.get("_auth_context") or {}).get("home_opening"):
+                # The Home opening rechecks its claim, generation and first position at the pane.
+                try:
+                    await self.store.read_history(lambda c: opening[0](c, target, plan.message["request_id"]))
+                except ValueError as exc:
+                    # Only the Home guard's own refusal. It runs before paste-buffer, so nothing reached the pane.
+                    if not str(exc).startswith("home_discussion_"):
+                        raise
+                    raise VerbError(str(exc), str(exc), phase="not_started") from None
+            if chat:
                 plan.chat_paste_possible = True
 
         # load-buffer can yield after the account guard. Recheck just before paste-buffer.
-        staged = {"before_body": before_body} if plan.receiver is not None or plan.meta.get("_registered_chat") else {}
+        staged = ({"before_body": before_body}
+                  if plan.receiver is not None or plan.meta.get("_registered_chat") or "_home_opening" in plan.meta else {})
         observation: list[str] = []
         if provider not in SUBMIT_PREDICATES:
             async with input_guard(claim=True, recovery_verb="send"):
@@ -2474,6 +2501,9 @@ class Comms:
             result = await measure("paste_ms", tmux.paste, name, plan.wire_text, **staged, **options)
             if plan.receiver is not None:
                 await plan.receiver.release()
+            if plan.opening_fences is not None:
+                # Proof can lag Enter. Do not block subsequent ordinary input.
+                await plan.opening_fences.aclose()
             return result
 
         if plan.use_transcript_proof:
@@ -2690,7 +2720,7 @@ class Comms:
             lifecycle = (
                 self.sessions._lifecycle_lock(host, name)
                 if qa_generation is not None or assistant_generation is not None or voice_generation is not None
-                or direct is not None or public is not None or chat or queued_binding
+                or direct is not None or public is not None or chat or queued_binding or "_home_opening" in plan.meta
                 or (row or {}).get("provider") == "claude" else nullcontext()
             )
             # An alias send holds the FD gate through physical input, so a
@@ -2703,8 +2733,12 @@ class Comms:
             if chat:
                 input_fence = self.store.registered_chat.input_guard(
                     self, target, request_id, self._send_provenance(plan.message)[1], chat)
-            async with binding_gate, lifecycle, self._pane_input_lock(target), input_fence as receiver:
-                plan.receiver = receiver
+            async with binding_gate, AsyncExitStack() as fences:
+                await fences.enter_async_context(lifecycle)
+                await fences.enter_async_context(self._pane_input_lock(target))
+                plan.receiver = await fences.enter_async_context(input_fence)
+                if "_home_opening" in plan.meta:
+                    plan.opening_fences = fences
                 if public is not None:
                     await delivery.check(public, locked=True)
                 if direct is not None:
@@ -2765,6 +2799,8 @@ class Comms:
                 lifecycle = (current.get("created_at"), current.get("session_generation") or "")
                 if plan.lifecycle is not None and plan.lifecycle != lifecycle:
                     raise VerbError("stale_session_generation", "target changed before input", phase="not_started")
+                if current and current.get("status") != "open":
+                    raise VerbError("stale_session_generation", "target closed before input", phase="not_started")
                 if self.capacity_retry is not None:
                     await self.capacity_retry.cancel_input(target)
                 # Persist the actual winning attempt's final-wire anchors before native input.
@@ -2876,9 +2912,9 @@ class Comms:
                 reason="provider_queued" if provider_queued else None,
                 provider_queued=provider_queued,
             )
-        # Preserve late submission proof unless pane mode blocked input or the
-        # provider lacks a submission predicate.
-        if pane_mode_reason is not None or provider not in SUBMIT_PREDICATES:
+        # A failed copy-mode cancel can still be followed by paste-buffer.
+        # Keep that Chat receipt pending so a reconnect cannot paste again.
+        if not plan.chat_paste_possible and (pane_mode_reason is not None or provider not in SUBMIT_PREDICATES):
             return await self._send_result(
                 plan, request_id=request_id, receipt_id=receipt_id,
                 state="not_landed", delivery="not_landed", submission_confirmed=False,
@@ -3116,6 +3152,7 @@ class Comms:
             actor_trusted=actor_trusted,
             meta_json=json.dumps(plan.meta, separators=(",", ":"), sort_keys=True),
             thread_public_claim=public_claim,
+            **({"home_guard": msg["_auth_context"]["home_opening"][0]} if "_home_opening" in plan.meta else {}),
         )
         if claim.get("coalesced"):
             return await self._coalesced_send_result(
@@ -3232,18 +3269,24 @@ class Comms:
         The caller (server handler) resolves ``stream_id`` from the verified seat
         token, so a seat can only ever attach to its own conversation.
         """
+        # A link to a catalog board may be text alone: no attachments value, or an empty list. Any
+        # other value, malformed ones included, keeps the ordinary checks.
+        bare_link = (dashboard_link is not None and not is_design(dashboard_link)
+                     and (raw_attachments is None or raw_attachments == []))
+        if dashboard_link is not None:
+            require_catalog_link_shape(dashboard_link, caption or "", len(raw_attachments) if isinstance(raw_attachments, list) else 0)
         try:
-            attachments = validate_send_attachments(raw_attachments)
+            attachments = [] if bare_link else validate_send_attachments(raw_attachments)
         except AttachmentValidationError as exc:
             raise VerbError("attachment_invalid", str(exc)) from exc
 
         if dashboard_link is not None:
-            require_design_png(attachments)
+            require_link_content(dashboard_link, caption or "", attachments)
 
         # Prove every referenced blob is actually present and within the limit;
         # a path or a dangling ref is never treated as a delivered image.
         blob_store = self.blob_store
-        if blob_store is None or not callable(getattr(blob_store, "read_verified", None)):
+        if attachments and (blob_store is None or not callable(getattr(blob_store, "read_verified", None))):
             raise VerbError("attachment_fetch_failed", "blob store unavailable")
         for attachment in attachments:
             sha = str(attachment["key"])
@@ -3255,13 +3298,13 @@ class Comms:
                 raise VerbError("attachment_invalid", str(exc)) from exc
             except Exception as exc:  # noqa: BLE001 - stable public error surface
                 raise VerbError("attachment_fetch_failed", str(exc)) from exc
-            if dashboard_link is not None and not data.startswith(PNG_SIGNATURE):
-                raise VerbError("dashboard_link_png_required", "A Design link requires one recorded PNG")
+            if dashboard_link is not None:
+                require_link_png_bytes(dashboard_link, data)
 
         host, name = self.sessions.split(stream_id)
         row = self.sessions.get(stream_id) or await self.store.fetch_session(host, name) or {}
         caption = (caption or "").strip()
-        content_kind = "image_and_text" if caption else "attachment_only"
+        content_kind = ("image_and_text" if caption else "attachment_only") if attachments else "text"
         event = {
             "stream_id": stream_id,
             "host": host,

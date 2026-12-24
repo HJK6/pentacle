@@ -9,4 +9,6 @@ test('revision B re-asks members and coalesces goals while the members read is l
   assert.equal(revisionRequestsCoalesce([a, b, unrelated], 'lane', 'A', 'B'), true);
   assert.equal(revisionRequestsCoalesce([a, unrelated], 'lane', 'A', 'B'), false);
   assert.equal(revisionRequestsCoalesce([a, b, {laneId:'lane', membersLimit:1, revision:'B'}], 'lane', 'A', 'B'), false);
+  assert.equal(revisionRequestsCoalesce([a, b, {laneId:'lane', membersLimit:1, revision:'B', withSlices:true}], 'lane', 'A', 'B'), true,
+    'a slices read at B is not the goals read this guards against');
 });

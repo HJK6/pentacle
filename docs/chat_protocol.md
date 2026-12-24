@@ -35,6 +35,11 @@ clients may ignore them:
   for ordered pages and `work_lanes.updates.seen` for operator-only marks.
   [Lane update fields, examples and visit rules](../services/chat-stream-v2/docs/work-lanes.md#lane-updates-and-shared-seen-marks)
   apply to opted-in connections.
+- A mobile summary client that can expand a chat's update log offers
+  `status_log_v1` in hello. Its session rows then carry the five newest
+  `status_card.updates`, oldest first. `status_card.updates_total` is present
+  only when there are more. Read the whole log with `inspect_stream` and
+  `event_tail: 0`. Other clients keep the complete log.
 - `session_generation` on `request_stream_events` success frames
   ([Event backfill](#event-backfill)), advertised by the snapshot capability
   `history_session_generation: true`.
@@ -45,6 +50,15 @@ clients may ignore them:
   `timestamp` for the latest committed tool observation
   ([daemon README](../services/chat-stream-v2/README.md#tests-and-supported-integrations)).
   Mobile summary rows omit it.
+- Offer `assistant_input_results_v1` in hello. Mobile summary clients get
+  `working.state` and the snapshot's `working_states` without
+  `assistant_activity`; one that offers this capability gets
+  `assistant_input_results` in its place, a map from message ID to `failed` or
+  `uncertain` (delivery unconfirmed). It covers the newest 100 inputs, leaves
+  out an input once its final answer is visible, and is sent empty too, so a
+  client replaces the map with each frame. A mobile summary client that does
+  not offer it still gets neither; all other clients keep `assistant_activity`
+  and get no map.
 
 ## Frame sizes and client allowance
 
@@ -696,3 +710,61 @@ target at `/next/design` and `/next/embed/design` respectively, followed by
 preview field leaves the link actionable. New web tries the recorded
 revision's authenticated media first and then the PNG attachment. Older
 clients show the caption and attachment.
+
+### Typed links to catalog boards
+
+The same `raw.dashboard_link` field links to a board in the host's live
+dashboard catalog. A Design link keeps the shape and rules above.
+
+```json
+{ "dashboard": "sample-board", "target": { "path": ["shelf", "item"] }, "title": "Item", "subtitle": "Shelf" }
+```
+
+- `dashboard` is a catalog board id, `[a-z0-9][a-z0-9-]{1,63}`, never `design`.
+- `target` is optional: `{"path": [...]}` with one to three segments, each
+  `[a-z0-9][a-z0-9-]{0,79}`, and no other key. The board reads the path as its
+  own target.
+- `title` and `subtitle` are optional non-empty strings. `revision_id` and any
+  other key are refused.
+- The message text is never empty. The message carries no attachment or
+  exactly one PNG.
+
+The daemon checks every link at the own-chat, front desk and thread
+publication paths against the live catalog under its configured catalog spec
+id, with `dashboard_link_invalid` for any refusal. Without a catalog only
+Design is accepted. Thread history returns the saved link and its PNG, when it
+has one, for every board. Which boards can be sent, drawn, opened and
+embedded:
+
+| Catalog board | Send accepted | Web card and open | Embed page for the app |
+|---|---|---|---|
+| Design (bundled, not in the catalog) | yes, the Design rules | yes | `/next/embed/design` |
+| visible `hosted-view` | yes, no target | yes | 404 (the app loads its catalog address) |
+| visible `web-adapter`, no actions | yes | yes | `/next/embed/dashboard/<id>` |
+| visible `web-adapter`, only `assetList` or `assetGet` | yes | yes | 404 |
+| visible `web-adapter`, any other action | refused | ordinary message | 404 |
+| `report`, `built-in`, hidden, or not in the catalog | refused | ordinary message | 404 |
+
+The actions Web runs are `NEXT_WEB_HOST_ACTIONS` in
+`services/_shared/asset_schema.py`, pinned to Web's `NEXT_ACTIONS` by a daemon
+test. The shared core parses a well-formed link to any board id; each client
+draws the card only when its own catalog holds the id as a board it can open,
+and otherwise shows the ordinary message. Web draws the Design card form with
+the catalog name in place of "Design": the chip for a link with no PNG and no
+title, else the preview. A click opens the board beside its chat by the Design
+follow rules; an adapter link's target rides in its dashboard slot
+(`adapter:<id>/<segment>...`), so another target remounts the adapter and only
+the link showing is pressed. Web reads the catalog when the page loads, again
+on the catalog asset's `asset.update` and `asset.removed` frames and on
+reconnect, and redraws chats, thread cards and the earlier-history dialog when
+it arrives, changes or loses an entry. A Web or phone build from before this change, and
+an older daemon's thread history, show the message text, and the picture where
+they kept it. An older daemon refuses the send with `dashboard_link_invalid`.
+`agent-orch send-dashboard-link` sends these links
+([services/agent-orch/README.md](../services/agent-orch/README.md)).
+
+The hosted-dashboard policy the daemon sends on the connection carries
+`dashboardEmbed: true` when this release's Web serves the app embed page; a
+host with no policy sends `null`, and older readers ignore the key. The app
+offers adapter boards only while it is exactly `true`. The policy's other
+fields and rules are in [Dashboards view](dashboards_view.md#hosted-url-and-web-admission).

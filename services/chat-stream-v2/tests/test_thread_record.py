@@ -315,18 +315,20 @@ def test_cross_client_recovery(tmp_path, monkeypatch):
 
 def test_public_v1_history_audience(tmp_path, monkeypatch):
     from _shared import operator_auth
+    from test_advisor_rule_forward import operator
     from test_thread_wiring import _socket
 
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
-        await prepare(h)
+        _ledger, filing = await prepare(h)
         identity = await opened(h)
         lead = (await rpc(h, "thread.lead.set", thread_id=identity, stream=SEAT_B))["lead"]
         server = h.server
         server.host, server.binds, server.port = "127.0.0.1", ["127.0.0.1"], 0
         registry = server.operator_credential_registry = operator_auth.OperatorCredentialRegistry(tmp_path / "ops.json")
         desktop, mobile = registry.issue("pentacle")[1], registry.issue("pentacle-mobile")[1]
+        scoped = registry.issue("pentacle", scope={"stream": "other:assistant"})[1]
         url = "ws://127.0.0.1:" + str(await server.bind())
         try:
             async with _socket(url, credential=desktop) as web, _socket(url, credential=mobile) as phone:
@@ -340,6 +342,18 @@ def test_public_v1_history_audience(tmp_path, monkeypatch):
                 lookup = await phone("thread_ledger.thread.append.status", "status", thread_id=identity,
                                      original_request_id="v1")
                 assert lookup["error_code"] == "thread_public_append_unauthorized", lookup
+                assert "delivery" not in row
+
+                # Refused before input, the message is marked on every client of the operator.
+                await rpc(h, "thread.lead.clear", thread_id=identity)
+                await filing.tick()
+                for client in (web, phone):
+                    page = await client("thread_ledger.timeline", "refused", thread=identity, full=True)
+                    row, = [row for row in page["entries"] if row["subject_kind"] == "operator_message"]
+                    assert row["request_id"] == "v1" and row["delivery"] == "not_delivered"
+            async with operator(h, scoped) as client:
+                denied = await client.rpc("thread_ledger.timeline", thread=identity, full=True)
+                assert not any("delivery" in row for row in denied.get("entries", []))
         finally:
             await server.close()
 

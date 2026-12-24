@@ -15,11 +15,29 @@ stream once; its additional spec associations are not additional usage.
 | Claude | `cache_read` | Input read from cache |
 | Claude | `cache_write` | Input written to cache |
 | Claude | `output` | Response output |
+| Cursor | `input` | `inputTokens` of a successful turn's `result` record |
+| Cursor | `output` | `outputTokens` |
+| Cursor | `cache_read` | `cacheReadTokens` |
+| Cursor | `cache_write` | `cacheWriteTokens` |
 
 Do not add Codex cached input to input, or reasoning to output. Codex
 `last_token_usage` is used for context telemetry elsewhere and is never summed
 by this ledger. Claude's nested cache-creation breakdown is already represented
 by `cache_write`.
+
+Cursor fields are taken as Cursor reports them, with no arithmetic between
+them. Each successful `result` record (`subtype: success`, `is_error: false`)
+in the seat's Pentacle transcript is one observation, keyed by the transcript's
+session id and the record's line number. A replay counts nothing again; a
+resumed seat writes a new transcript, so its line numbers count separately. A
+failed turn or a malformed usage vector adds nothing (the latter adds
+`invalid_usage`). Cursor reports no remaining allowance, so Cursor rows never
+enter a percent-of-limit, pricing or rollup calculation (including the
+rollup's `--attempt-manifest` test health); read them
+with `agent-orch inspect <stream> --json` under `session.usage.tokens`.
+A Cursor seat still counts as activity on its host: the calibration's
+retired-host check treats a host with an open Cursor seat, or a Cursor usage
+row from the last 7 days, as live, as it does for every provider.
 
 ## Reading a snapshot
 

@@ -900,6 +900,17 @@
     "not_applicable": null
   },
   {
+    "command": "send-dashboard-link",
+    "argv": [
+      "send-dashboard-link",
+      "fixture-board",
+      "fixture-item"
+    ],
+    "handler": "agent_orch.cli.send_dashboard_link",
+    "network_entry": "assistant_once / upload_blob_once / send_image_once",
+    "not_applicable": null
+  },
+  {
     "command": "send-file",
     "argv": [
       "send-file",
@@ -984,6 +995,20 @@
       "{\"input\":{\"tags\":[\"issue\"]}}"
     ],
     "handler": "agent_orch.cli.assistant_classify",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant open-discussion",
+    "argv": [
+      "assistant",
+      "open-discussion",
+      "--dispatch-id",
+      "fixture-dispatch",
+      "--expected-revision",
+      "1"
+    ],
+    "handler": "agent_orch.cli.assistant_open_discussion",
     "network_entry": "assistant_once",
     "not_applicable": null
   },
@@ -1387,17 +1412,6 @@
       "__JSON__"
     ],
     "handler": "agent_orch.cli.assistant_owed",
-    "network_entry": "assistant_once",
-    "not_applicable": null
-  },
-  {
-    "command": "assistant learning",
-    "argv": [
-      "assistant",
-      "learning",
-      "list"
-    ],
-    "handler": "agent_orch.cli.assistant_learning",
     "network_entry": "assistant_once",
     "not_applicable": null
   },

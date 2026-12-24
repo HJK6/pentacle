@@ -491,6 +491,29 @@ def test_asset_cli_lists_comments_compactly(monkeypatch, tmp_path, capsys):
     ]
 
 
+@pytest.mark.parametrize("words, extra", [
+    (["reply", "report-1", "c-1", "--text", "Fixed"], {"type": "asset.comment.add", "parent_comment_id": "c-1"}),
+    (["resolve", "report-1", "c-1"], {"type": "asset.comment.resolve", "comment_id": "c-1"}),
+])
+def test_asset_cli_sends_the_revision_only_when_named(monkeypatch, tmp_path, capsys, words, extra):
+    calls = []
+
+    async def answer(_config, payload, timeout):
+        calls.append(payload)
+        return {"type": payload["type"] + ".ok"}
+
+    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "tok", "hostb", tmp_path))
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "hostb:codex-caller")
+    monkeypatch.setattr(cli, "asset_review_once", answer)
+    monkeypatch.setattr(cli, "asset_comment_resolve_once", answer)
+    argv = ["asset", "comments", *words, "--session", "hostb:codex-a"]
+    for flags in ([], ["--expected-revision", "3"]):
+        assert cli.asset(cli.build_parser().parse_args([*argv, *flags])) == 0
+    assert "expected_revision" not in calls[0] and calls[1]["expected_revision"] == 3
+    assert all(calls[1][key] == value for key, value in extra.items())
+    capsys.readouterr()
+
+
 def test_asset_cli_resolves_comment(monkeypatch, tmp_path, capsys):
     calls = []
 

@@ -115,9 +115,9 @@ The default metadata file is `~/.local/state/pentacle/satellite_chat.json` (mode
 600, atomic replace plus fsync). Preserve it and the original transcript files
 through updates and rollback. A replacement inode/path, truncated or changed
 retained bytes, corrupt checkpoint, missing file, or missing original binding
-reports a recovery gap. Unrelated live streams continue. Corrupt metadata is
-preserved and prevents an unproved cold-tail seek; it is never overwritten to
-manufacture a successful recovery.
+(unless settled as below) reports a recovery gap. Unrelated live streams
+continue. Corrupt metadata is preserved and prevents an unproved cold-tail seek;
+it is never overwritten to manufacture a successful recovery.
 
 Before interruption, a host-authenticated push must acquire a daemon-issued
 checkpoint against the open pane/provider/native session/file identity and
@@ -125,6 +125,34 @@ original generation. Bootstrap and verify these live bindings before enabling
 autoupdate. Never infer a closed source from a name, timestamp or reused PID.
 An installed-old satellite without retained checkpoints cannot retrospectively
 prove that history; report the gap explicitly.
+
+A new pane is saved before its first binding, so a restart in those seconds
+leaves an entry without one. A pass settles such an entry only on known facts,
+and only while the pane runs the same process and the retained bytes are
+unchanged:
+
+- It is dropped, with one log line, only for a bound entry of the same source
+  that belongs to the lifecycle the daemon reports for this very process and has
+  passed the entry's observed size. While that bound entry is behind, it waits.
+- Without such a bound entry, and if the pane shows the same transcript, it is
+  the live tail again at its saved position. The next push asks for the binding.
+  Beside a live tail that has a binding or reads another file, it stays the gap.
+
+In every other case it stays the gap `original_identity_unproven`, and the next
+pass looks again: the pane list failed, or the pane or its transcript was not
+found. After the pane closed or got another process it stays for good, also
+beside a bound entry: it does not record its lifecycle, so nothing shows that
+the bound entry covers it. Such a gap needs a manual repair.
+
+Two limits remain. After an entry became the live tail again and before it has
+its binding, a pass that does not return its pane gives up the saved position
+without a gap, as for every live tail without a binding. And while the pane or
+its transcript is not found, the gap blocks the self-update. A satellite whose
+version the daemon refuses gets no lifecycle data, and a pane with an account
+folder is then not matched to its transcript: it waits for a manual update or
+repair.
+The bound entry's own first-bind horizon is not recorded, so dropping a leftover
+of an older release does not prove that every byte before the horizon was sent.
 
 On reconstruction, retain already-discovered sources even when their panes
 have closed. Persist a fixed complete-record EOF/digest before sending, then
@@ -189,6 +217,14 @@ stays where it is. The daemon is not told. A range that contains a skipped
 record reports drained with that record missing from history, and no usage is
 counted for it. The satellite's ERROR line is the only record of the skip.
 
+**Size of a push.** The daemon closes a connection whose frame is over 4 MiB. A
+push carries about 2 MiB of chat events. A larger single record goes alone. New
+sessions go first, then those that found no room, longest first. A frame that is
+still over the limit is not sent: `push not sent` names its parts and their
+sizes, no offset moves, and the next pass takes half as much. A record that is
+too large even alone is skipped and logged as `satellite_line_dropped ...
+reason=over_send_cap`.
+
 ## Knobs / kill switches (env, `PENTACLE_SATELLITE_*`)
 
 - `PENTACLE_SATELLITE_HOST` — fleet name; MUST match the registry host (`linux-workstation`/`workstation`).
@@ -239,8 +275,9 @@ Participants come from the configuration and each host's live
 `event_push.runtime.<host>` row, read just before the pin moves. A host that is not
 `smoke_optional` is required and must have pushed in the last 60 seconds, or the
 command refuses before the pin changes. Its current incarnation is recorded as the
-one the update must replace. An offline optional host stays pending (PARTIAL,
-exit 2) and catches up from the pin when it returns. The satellite's own updater
+one the update must replace; a host already admitted on the target has nothing to
+replace and is not expected to restart. An offline optional host stays pending
+(PARTIAL, exit 2) and catches up from the pin when it returns. The satellite's own updater
 checks its dedicated clone, origin, venv and candidate imports, and restores the
 previous checkout if they fail (section 1).
 

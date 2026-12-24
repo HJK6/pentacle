@@ -17,7 +17,7 @@ const { dashboardChoices } = require('./dashboard_choices');
 const { createHostedDashboards } = require('./hosted_dashboards');
 const hostedPanel = require('../dashboards/modeler-3d');
 const { initialDesignRoute, replaceDesignAddress } = require('./design_location');
-const { hydrateDesignPreviews, markDesignLinks } = require('./design_links');
+const { hydrateDesignPreviews, markDashboardLinks, markDesignLinks } = require('./design_links');
 const { createImageAttachments } = require('./image_attachments');
 const { parseDesignRoute } = require('../../lib/design_routes.cjs');
 const { mountComposer } = require('./composer');
@@ -31,6 +31,7 @@ const { createLaneReads } = require('./lane_reads');
 const { createQuestions } = require('./questions');
 const { createQuestionNotifications } = require('./question_notifications');
 const { mountLanesCard, renderLaneIcon } = require('./lanes');
+const { createLaneFeed } = require('./lanes_updates');
 const { applyVersionedConnectionState } = require('../chat_stream_connection_state');
 const { mountChatList, PENCIL, TRASH } = require('./chat_list');
 const { isProtectedAssistant } = require('../chat_presentation');
@@ -44,7 +45,7 @@ const { createShellBridge } = require('./shell_bridge');
 const { promiseMarkers } = require('./promise_markers');
 const { createThreadPopover } = require('./thread_popover');
 const { decodeThreadTimelineKey, readAssistantHistoryPage } = require('./threads_read_model');
-const { createChatWindow, chatFor, renderLedgerHistory, paneFor, selecting, atLatest, moveTo, transcriptPlace, restoreTranscriptPlace } = require('./chat');
+const { createChatWindow, chatFor, renderLedgerHistory, setDashboardBoards, paneFor, selecting, atLatest, moveTo, transcriptPlace, restoreTranscriptPlace } = require('./chat');
 const { createChatHistory } = require('./chat_history');
 const { createAssistantThreadLabels, replyRoute, sameScope } = require('./assistant_thread_labels');
 const { registeredSendGuard } = require('./thread_chat');
@@ -66,6 +67,8 @@ let pendingLaneLink = new URLSearchParams(location.search).get('lane');
 let ordinaryThreadLink = null;
 let pendingThreadLink = new URLSearchParams(location.search).get('thread');
 const laneReads = createLaneReads({ show: (laneId, options) => cc.workLanesShow(laneId, options) });
+// The lane updates feed lives as long as a connection that confirmed it; seen marks are shared with the phone.
+const laneFeed = createLaneFeed({ read: request => cc.workLanesUpdates(request), mark: request => cc.workLanesUpdatesSeen(request) });
 const laneConnection = { stateVersion: null, connected: false, error: null };
 const laneListeners = new Set();
 function invalidateLaneInventory() {
@@ -78,9 +81,12 @@ let questionsControl = null;
 const questionNotifications = createQuestionNotifications(() => questionsControl?.update({ notifications: questionNotifications.values() }), { promptList: args => cc.promptList(args) });
 function applyLaneFrame(frame) {
   if (!frame) return;
+  laneFeed.frame(frame);
   if (frame.connected === false) {
     if (!applyVersionedConnectionState(laneConnection, frame, () => {})) return;
     renderVersionNotice();
+    // Slices are read again once the reconnect snapshot arrives; each page keeps its layout until then.
+    laneReads.disconnected();
     invalidateLaneInventory();
     lanesControl?.render();
     return;
@@ -131,7 +137,7 @@ let inventorySeen = false;
 const railKey = 'pentacle.next.rail';
 const state = { layout: layout.createLayoutState(innerWidth, readSetting(railKey)), popover: null, hosts: {}, connected: false };
 const icons = {
-  lanes: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 12m-2.2 0a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0-4.4 0M5 6m-1.8 0a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0M19 6m-1.8 0a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0M12 20m-1.8 0a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0M6.4 7.2l3.9 3.3M17.6 7.2l-3.9 3.3M12 14.2v4"/></svg>',
+  lanes: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16l5-9 6 6 5-9M15 13l4 7"/><circle cx="4" cy="16" r="1.5" fill="currentColor"/><circle cx="9" cy="7" r="1.5" fill="currentColor"/><circle cx="15" cy="13" r="1.5" fill="currentColor"/><circle cx="20" cy="4" r="1" fill="currentColor"/><circle cx="19" cy="20" r="1" fill="currentColor"/></svg>',
   questions: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9.6a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.2 1-1.2 1.8M12 16.8h.01"/></svg>',
   dashboards: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/></svg>',
   threads: '<svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="8.1"/><path d="M3.5 6.5Q12 7 14.6 17.4M6.5 3.6Q15.4 5.5 17.7 14M9.6 8.9Q5 10.2 3.7 14.6M12.1 12Q8.7 12.8 7.1 17.5M10.5 18.6c2.6 0 3.7 3 6.6 3 2.7 0 3.6-3.1 5-3.1"/></svg>',
@@ -183,9 +189,12 @@ const assistantLabels = createAssistantThreadLabels({ cc,
   getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
   primary: () => assistantSession()?.stream_id, items: assistantItems, onChange: paintAssistantLabels,
   nativeAvailable: binding => visibleChats().some(row => row.stream_id === binding.stream_id && row.session_generation === binding.generation),
+  seats: () => visibleChats().map(row => `${row.stream_id} ${row.session_generation} ${row.display_name || row.title}`).sort().join('\n'),
+  onScopeLost: () => clearAssistantQuote(),
 });
 let refreshAssistantBrowse = false;
 const historyReads = createChatHistory({ cc, store, primary: assistantSession,
+  inUse: () => state.layout.last === 'assistant' ? assistantSession()?.stream_id : state.layout[state.layout.last],
   onOriginsChanged: (id, evidence) => {
     if (evidence === null) { assistantLabels.clear(); clearAssistantQuote(); refreshAssistantBrowse = true; }
     else { paintAssistantLabels(); const refresh = refreshAssistantBrowse; refreshAssistantBrowse = false; void assistantLabels.request(refresh); }
@@ -212,7 +221,7 @@ const chatWindow = createChatWindow({
     laneTargets: laneNameTargets,
     assistantLabels: assistantLabels.labels,
     paintMedia(element) {
-      markDesignLinks(element, designCard.hidden ? null : currentDesignPath);
+      markLinks(element);
       pictures.markPictures(element, pictureCard.hidden ? null : currentPicture?.id);
       hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
       imageAttachments.hydrate(element);
@@ -273,15 +282,22 @@ const hostedDashboards = createHostedDashboards({
     if (state.popover === 'dashboards') renderPopover();
     // A board no longer in the catalog closes; an outage keeps the cached entries.
     const open = catalogSlotId(state.layout.dash);
-    if (open && catalogSlot(hostedDashboards.find(open)) !== state.layout.dash) closeDashboard();
+    if (open && catalogSlot(hostedDashboards.find(open), catalogSlotTarget(state.layout.dash)) !== state.layout.dash) closeDashboard();
+    // Typed links to catalog boards become cards, or ordinary messages again, everywhere they are drawn.
+    if (setDashboardBoards(hostedDashboards.state?.entries)) render();
   },
 });
-const catalogSlot = entry => entry ? (entry.kind === 'web-adapter' ? 'adapter:' : 'hosted:') + entry.id : null;
-const catalogSlotId = slot => /^(?:hosted|adapter):/.test(slot || '') ? slot.slice(slot.indexOf(':') + 1) : null;
-function mountCatalogEntry(entry) {
+// A catalog slot is `hosted:<id>` or `adapter:<id>[/<segment>...]`: an adapter link's target rides in its slot,
+// so another target replaces what the card shows and only the link showing is pressed.
+const catalogSlot = (entry, target = []) => !entry || (target.length && entry.kind !== 'web-adapter') ? null
+  : (entry.kind === 'web-adapter' ? 'adapter:' : 'hosted:') + [entry.id, ...target].join('/');
+const catalogSlotId = slot => /^(?:hosted|adapter):/.test(slot || '') ? slot.slice(slot.indexOf(':') + 1).split('/')[0] : null;
+const catalogSlotTarget = slot => catalogSlotId(slot) ? slot.split('/').slice(1) : [];
+void hostedDashboards.read();
+function mountCatalogEntry(entry, target) {
   if (entry.kind === 'web-adapter') {
     const mounted = hostedDashboards.mountAdapter(entry.id, hostedBody,
-      { mode: 'interactive', width: hostedBody.clientWidth, onClose: closeDashboard, onFullScreen: toggleDashboardFullScreen });
+      { mode: 'interactive', width: hostedBody.clientWidth, target, onClose: closeDashboard, onFullScreen: toggleDashboardFullScreen });
     return () => { hostedDashboards.unmountAdapter(mounted); hostedBody.replaceChildren(); delete hostedBody.dataset.boardState; };
   }
   const refs = hostedPanel.mount(hostedBody, { hostedUrl: entry.url, name: entry.name });
@@ -333,7 +349,7 @@ const lanesCard = node('section', 'card lanes-card', stage); lanesCard.hidden = 
 const lanesFace = node('div', 'seat-face lanes-face', lanesCard);
 const questionsFace = node('div', 'seat-face questions-face', lanesCard); questionsFace.hidden = true;
 let seatFace = 'lanes';
-const brand = button('Assistant', '<span class="logo"></span>', 'rail-button brand on'); const group = node('div', 'rail-group', rail); const lanesButton = button('Lanes', icons.lanes, 'rail-button'); const dashboardsButton = button('Dashboards', icons.dashboards, 'rail-button'); const threadsButton = button('Threads', icons.threads, 'rail-button'); const questionsButton = button('Questions', icons.questions, 'rail-button'); group.append(lanesButton, dashboardsButton, threadsButton, questionsButton); rail.prepend(brand); node('div', 'rail-spacer', rail); const limitsButton = button('Limits and machines', icons.limits, 'rail-button'); const settingsButton = button('Settings', icons.settings, 'rail-button'); rail.append(limitsButton, settingsButton);
+const brand = button('Assistant', '<span class="logo"></span>', 'rail-button brand on'); const group = node('div', 'rail-group', rail); const lanesButton = button('Atlas', icons.lanes, 'rail-button'); const dashboardsButton = button('Dashboards', icons.dashboards, 'rail-button'); const threadsButton = button('Threads', icons.threads, 'rail-button'); const questionsButton = button('Questions', icons.questions, 'rail-button'); group.append(threadsButton, lanesButton, dashboardsButton, questionsButton); rail.prepend(brand); node('div', 'rail-spacer', rail); const limitsButton = button('Limits and machines', icons.limits, 'rail-button'); const settingsButton = button('Settings', icons.settings, 'rail-button'); rail.append(limitsButton, settingsButton);
 const popover = node('div', 'popover', root.querySelector('.next-app')); popover.hidden = true; popover.id = 'next-workspace-popover';
 let assistantComposerControl = null; let assistantComposerStream = null; let limitsControl = null;
 let threadsProtection = false;
@@ -360,8 +376,8 @@ function threadStream() {
 const seatElement = key => state.layout[key] === THREAD_PANE && !cards[key].id ? threadCard : cards[key].element;
 for (const event of ['focusin', 'pointerdown']) threadCard.addEventListener(event, () => usePane(threadSeat()));
 threadCard.addEventListener('click', event => {
-  const designLink = event.target.closest('[data-next-design-link]');
-  if (designLink && threadSeat()) { followDesignLink(threadSeat(), designLink.dataset.nextDesignLink); return; }
+  const dashboardLink = event.target.closest('[data-next-dashboard-link]');
+  if (dashboardLink && threadSeat()) { followDashboardLink(threadSeat(), dashboardLink.dataset.nextDashboardLink); return; }
   const button = event.target.closest(pictures.selector);
   if (button?.dataset.viewerSrc && threadSeat()) openPicture(threadCard, button, threadSeat());
 });
@@ -824,9 +840,9 @@ function attachTranscript(transcript, source) {
   if (historyButton && selecting(transcript)) document.getSelection().removeAllRanges();
   if (historyButton?.matches('.next-history-retry')) { historyReads.retry(transcript.dataset.streamId); render(); return; }
   if (historyButton) { void showEarlier(transcript); return; }
-  const designLink = event.target.closest('[data-next-design-link]');
-  if (designLink) {
-    followDesignLink(source, designLink.dataset.nextDesignLink);
+  const dashboardLink = event.target.closest('[data-next-dashboard-link]');
+  if (dashboardLink) {
+    followDashboardLink(source, dashboardLink.dataset.nextDashboardLink);
     return;
   }
   const thumbnail = event.target.closest(pictures.selector);
@@ -855,7 +871,7 @@ function renderPopover() {
     popover.classList.toggle('next-chat-list-popover', !!threadSwitch);
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
       initialThreadId: ordinaryThreadLink,  env: window, recorderOptions: microphone.recorderOptions, onClose: closeThread, onReady: anchorPopover,
-      onNavigate: navigateThread, onBinding: bindThread, onSummary: updateThreadSummary, jumpNativeSource,
+      onNavigate: navigateThread, onBinding: bindThread, onSummary: updateThreadSummary, jumpNativeSource, markLinks,
       questionController: () => questionsControl,
       onQuestion: async (id, control, valid) => {
         const context = threadContext, seat = threadSeat(), stream = threadStream();
@@ -1050,14 +1066,15 @@ function syncLayout(admitted = null) {
   designCard.hidden = !visible.cards.includes('dash') || !state.layout.dash.startsWith('design:');
   const catalogId = visible.cards.includes('dash') ? catalogSlotId(state.layout.dash) : null;
   const catalogEntry = catalogId ? hostedDashboards.find(catalogId) : null;
-  const openSlot = catalogSlot(catalogEntry) === state.layout.dash ? state.layout.dash : null;
+  const catalogTarget = catalogSlotTarget(state.layout.dash);
+  const openSlot = catalogSlot(catalogEntry, catalogTarget) === state.layout.dash ? state.layout.dash : null;
   if ((hostedMounted?.slot ?? null) !== openSlot) {
     hostedMounted?.unmount();
     hostedMounted = null;
     if (openSlot) {
       hostedTitle.textContent = catalogEntry.name;
       hostedCard.hidden = false;
-      hostedMounted = { slot: openSlot, unmount: mountCatalogEntry(catalogEntry) };
+      hostedMounted = { slot: openSlot, unmount: mountCatalogEntry(catalogEntry, catalogTarget) };
     }
   }
   hostedCard.hidden = !hostedMounted;
@@ -1084,10 +1101,10 @@ function syncLayout(admitted = null) {
   pictureFull.setAttribute('aria-label', fullLabel);
   pictureFull.title = fullLabel;
   pictureFull.setAttribute('aria-pressed', String(state.layout.solo === 'dash'));
-  const lanesWereHidden = lanesCard.hidden;
   lanesCard.hidden = !visible.cards.includes('lanes');
   lanesCard.classList.toggle('alone', !lanesCard.hidden && visible.cards.length === 1 && assistant.hidden);
-  if (lanesWereHidden && !lanesCard.hidden) lanesControl?.render();
+  // Lanes draws again when its card comes back on screen, and leaves once when it goes.
+  lanesControl?.visibilityChanged();
   stageLayout.paint();
   layingOut = false;
   focusOnScreen();
@@ -1115,11 +1132,17 @@ function syncLayout(admitted = null) {
   syncDesignLinkMarks();
 }
 
+// Every typed link is pressed while its Design path or catalog slot is on screen.
+function markLinks(transcript) {
+  markDesignLinks(transcript, designCard.hidden ? null : currentDesignPath);
+  markDashboardLinks(transcript, hostedMounted?.slot ?? null);
+}
+
 function syncDesignLinkMarks() {
-  const path = designCard.hidden ? null : currentDesignPath;
-  markDesignLinks(assistantInner, path);
-  markDesignLinks(threadCard, path);
-  for (const card of Object.values(cards)) markDesignLinks(card.transcript, path);
+  const open = earlierAssistantReader?.transcript;
+  for (const transcript of [assistantInner, threadCard, ...Object.values(cards).map(card => card.transcript), ...(open ? [open] : [])]) {
+    markLinks(transcript);
+  }
 }
 
 // The viewer's target carries the review that owns what it shows; the address is the rest.
@@ -1142,6 +1165,15 @@ function openDesign(target = null, context = null) {
   closePopover();
   state.layout = layout.show(state.layout, 'dash', 'design:' + path, innerWidth);
   openDesignViewer(target, context);
+}
+
+// Every typed link's click: a Design path, or a catalog slot this page's catalog still opens.
+function followDashboardLink(source, slot) {
+  if (slot?.startsWith('design:')) { followDesignLink(source, slot.slice('design:'.length)); return; }
+  if (!slot || catalogSlot(hostedDashboards.find(catalogSlotId(slot)), catalogSlotTarget(slot)) !== slot) return;
+  closePopover();
+  state.layout = layout.follow(state.layout, source, slot, innerWidth);
+  syncLayout();
 }
 
 function followDesignLink(source, path) {
@@ -1267,6 +1299,12 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
   function matchesScope(current) {
     return current?.namespace === scope.namespace && current.connectionGeneration === scope.connectionGeneration;
   }
+  async function fetchBlob(key) {
+    if (!dialog.open || !matchesScope(await cc.threadScopeGet())) return null;
+    const result = await cc.chatFetchBlob(key);
+    return dialog.open && matchesScope(await cc.threadScopeGet()) ? result : null;
+  }
+  const images = createImageAttachments(fetchBlob);
   async function checkScope() {
     if (!dialog.open || earlierAssistantReader !== reader || checkingScope) return;
     checkingScope = true;
@@ -1283,19 +1321,18 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
       const message = entry.subjectKind === 'publication' ? `publication:${entry.subjectId}` : entry.subjectId;
       return entry.subjectStream !== streamId || !visible.has(message);
     });
-    const stamp = JSON.stringify(rows.map(row => row.identity));
+    const stamp = JSON.stringify([rows.map(row => row.identity), hostedDashboards.state?.entries]);
     if (stamp === rendered) return;
     rendered = stamp;
     renderLedgerHistory(transcript, rows.reverse());
-    hydrateDesignPreviews(transcript, async key => {
-      if (!dialog.open || !matchesScope(await cc.threadScopeGet())) return null;
-      const result = await cc.chatFetchBlob(key);
-      return dialog.open && matchesScope(await cc.threadScopeGet()) ? result : null;
-    });
+    hydrateDesignPreviews(transcript, fetchBlob);
+    // A pictured link whose board is not in the catalog is an ordinary picture.
+    images.hydrate(transcript);
+    markLinks(transcript);
     markers.showHistory(transcript, 'home', streamId, rows);
     if (!rows.length && cursor === null) chatFor(transcript).clear('Earlier history unavailable');
   }
-  const reader = { streamId, refresh, checkScope, close: () => { entries.clear(); if (dialog.open) dialog.close(); } };
+  const reader = { streamId, transcript, refresh, checkScope, close: () => { entries.clear(); if (dialog.open) dialog.close(); } };
   earlierAssistantReader = reader;
   dialog.addEventListener('close', () => {
     markers.clear();
@@ -1307,12 +1344,14 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
   }, { once: true });
   closeButton.onclick = reader.close;
   transcript.addEventListener('click', async event => {
-    const link = event.target.closest('[data-next-design-link]');
-    if (!link) return;
+    const link = event.target.closest('[data-next-dashboard-link]');
+    const thumbnail = !link && event.target.closest(pictures.selector);
+    if (!link && !thumbnail?.dataset.viewerSrc) return;
     try {
       if (!dialog.open || !matchesScope(await cc.threadScopeGet())) return;
       reader.close();
-      followDesignLink('assistant', link.dataset.nextDesignLink);
+      if (link) followDashboardLink('assistant', link.dataset.nextDashboardLink);
+      else openPicture(assistantInner, thumbnail, 'assistant');
     } catch { reader.close(); }
   });
   async function load() {
@@ -1418,6 +1457,7 @@ function paintSeatFace() {
   questionsButton.classList.toggle('on', open && seatFace === 'questions');
   lanesButton.setAttribute('aria-pressed', String(open && seatFace === 'lanes'));
   questionsButton.setAttribute('aria-pressed', String(open && seatFace === 'questions'));
+  lanesControl?.visibilityChanged();
 }
 // The face shown in the seat. Questions keeps its place when Lanes takes the seat; leaving it lets go of a design opened for it.
 function setSeatFace(face) {
@@ -1596,6 +1636,7 @@ questionsControl = createQuestions({ document, cc, buildId: config.buildId, lane
 let laneRenderPending = false;
 questionsControl.subscribe(snapshot => { shellBridge?.publish({ questions: snapshot.openCount }); questionsButton.dataset.count = String(snapshot.openCount); questionsButton.setAttribute('aria-label', snapshot.openCount ? `Questions (${snapshot.openCount})` : 'Questions'); if (lanesControl && !laneRenderPending) { laneRenderPending = true; queueMicrotask(() => { laneRenderPending = false; lanesControl?.render(); }); } });
 lanesControl = mountLanesCard(lanesFace, { getState: () => ({ inventory: laneInventory, current: laneInventoryCurrent }), reads: laneReads, questions: questionsControl,
+  updates: { getFeed: laneFeed.getFeed, subscribe: laneFeed.subscribe }, visible: () => !lanesCard.hidden && seatFace === 'lanes',
   navigation: { onClose: () => { state.layout = layout.shut(state.layout, 'lanes', innerWidth); syncLayout(); } } });
 questionsControl.mountCard(questionsFace, { onClose: () => setLanesVisible(false) });
 store.subscribe(() => { questionsControl.update({ sessions: sessions() }); render(); });
@@ -1616,9 +1657,7 @@ cc.onChatStreamFrame(frame => {
   historyReads.setConnected(laneConnection.connected);
   if (reconnected) historyReads.reconnected();
   if (frame?.type === 'assistant.thread_origins.changed') historyReads.invalidateOrigins(frame.stream_id);
-  if (frame?.type === 'session.inventory' && assistantLabels.labels().size) {
-    assistantLabels.clear(); void assistantLabels.request(true);
-  }
+  if (frame?.type === 'session.inventory') void assistantLabels.sessionsChanged();
   if (frame?.type === 'pong' && assistantLabels.labels().size) {
     const scope = assistantLabels.scope();
     void cc.threadScopeGet?.().then(current => {
@@ -1628,6 +1667,7 @@ cc.onChatStreamFrame(frame => {
 
   questionNotifications.frame(frame);
   questionsControl?.assetFrame(frame);
+  hostedDashboards.frame(frame);
   if (frame?.type === 'hosts.stats' && frame.hosts) { state.hosts = frame.hosts; render(); }
   if (state.popover === 'limits') renderPopover();
   if (frame?.connected === true || reconnected) {
@@ -1682,13 +1722,16 @@ cc.onDisconnect?.(({ epoch }) => {
   recoveryEpoch = null;
   inventoryIds = null;
   invalidateLaneInventory();
+  laneFeed.disconnect();
+  // The host socket dropped with no connected:false frame: slices are read again once the reconnect snapshot arrives.
+  laneReads.disconnected();
   laneConnection.connected = false;
   laneConnection.stateVersion = null;
   historyReads.setConnected(false);
   lanesControl?.render();
   store.webHostDisconnected?.(epoch);
 });
-cc.onReconnect?.(({ epoch }) => { questionsControl?.assetFrame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; void loadSnapshot().catch(() => {}); checkForUpdate(); });
+cc.onReconnect?.(({ epoch }) => { questionsControl?.assetFrame({ type: '__reconnect' }); hostedDashboards.frame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; void loadSnapshot().catch(() => {}); checkForUpdate(); });
 const designRoute = initialDesignRoute(window, 'workspace');
 if (designRoute) openDesign(designRoute.target);
 else syncLayout();

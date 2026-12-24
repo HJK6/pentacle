@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import time
 
 import store_lifecycle_authority
 import thread_delivery_events as delivery
@@ -37,6 +38,8 @@ SOURCES = {
 }
 POSITION_COLUMNS = {"routes": "event_id", "rulings": "id", "reports": "ledger_row_id"}
 REPLY_WINDOW = timedelta(hours=24)
+# A waiting send without news is proved again once this many seconds are over and its page comes up.
+REPLY_REST = 60
 
 
 def spec_change_cursor(conn):
@@ -214,19 +217,40 @@ def file_interrupted(conn, chat, old):
         if (not claim or claim["receipt_rowid"] != row["receipt_rowid"]
                 or floor and history[0]["receipt_rowid"] <= floor[0]):
             continue
-        entry = tags.Entry(subject, "direct_message", row["created_at"], "operator", row["display_text"],
-                           {"request_id": key, "receipt_rowid": row["receipt_rowid"]}, "unanswered")
-        tags.add_tags(conn, entry, [("thread", tid)], origin="default")
-        conn.execute("""INSERT INTO v2_thread_filing_state
-            (source,subject_stream,subject_id,happened_at,reply_state) VALUES ('reply',?,?,?,'waiting')""",
-            (sid, key, row["created_at"]))
+        _file_claim(conn, row, tid)
+
+
+def _file_claim(conn, claim, thread):
+    """File the operator's claim itself. It has no landed receipt to point to."""
+    stream, key = claim["to_stream_id"], claim["request_id"]
+    entry = tags.Entry(("direct_message", stream, key), "direct_message", claim["created_at"], "operator",
+                       claim["display_text"], {"request_id": key, "receipt_rowid": claim["receipt_rowid"]}, "unanswered")
+    if not tags.live_tags(conn, entry.subject):
+        tags.add_tags(conn, entry, [("thread", thread)], origin="default")
+    conn.execute("""INSERT INTO v2_thread_filing_state
+        (source,subject_stream,subject_id,happened_at,reply_state) VALUES ('reply',?,?,?,'waiting')""",
+        (stream, key, claim["created_at"]))
+
+
+def _file_late_proof(conn, stream, request):
+    """A registered Chat's send that was proved after its deadline waits for its answer."""
+    import thread_native
+
+    rows = tags.receipt_rows(conn, request, stream).fetchall()
+    original = thread_native.admission(conn, stream, rows, for_filing=True)
+    if original:
+        _file_claim(conn, thread_native.winning_claim(conn, rows), original["thread_id"])
 
 
 def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
-    from store import _send_is_alias
+    from store import _send_is_alias, _send_late_proof
     if _send_is_alias(row):
         return
     stream, identity = row["to_stream_id"], row["request_id"]
+    # The opening writer projects its receipt atomically with registration.
+    if identity.startswith("home-input-") and conn.execute(
+            "SELECT 1 FROM v2_home_discussions WHERE send_key=? AND target=?", (identity, stream)).fetchone():
+        return
     composite = thread_composite.route(conn, identity)
     if composite and stream == composite["stream_id"]:
         return
@@ -237,6 +261,10 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
             (stream, identity)).fetchone():
         if public:
             conn.execute("DELETE FROM v2_thread_public_filing_wait WHERE request_id=?", (identity,))
+        return
+    if _send_late_proof(row):
+        if not public:
+            _file_late_proof(conn, stream, identity)
         return
     if composite and public:
         # Do not construct a direct-message projection from the physical receipt.
@@ -283,7 +311,7 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
             import thread_native
             rows = tags.receipt_rows(conn, identity, stream).fetchall()
             if thread_native.registration(conn, stream, rows):
-                original = thread_native.admission(conn, stream, rows)
+                original = thread_native.admission(conn, stream, rows, for_filing=True)
                 if not original:
                     return
                 direct = original["thread_id"]
@@ -294,14 +322,15 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
                  (stream, identity, tags.timestamp(tags.instant(entry.happened_at))))
 
 
-def _proven_input(conn, rows, stream, archived, *, allow_queued=True, strict=True):
-    """Resolve exactly one physical input. Old private and V1 rows can predate wire proofs."""
+def _proven_input(conn, rows, stream, archived, *, allow_queued=True, strict=True, winner=None):
+    """Resolve exactly one physical input. Old private and V1 rows can predate wire proofs.
+
+    `winner` is the receipt of a registered Chat's winning claim. It rules out the attempts before it."""
     if strict:
         from store import physical_send_user_occurrence
         proofs = {}
         for row in rows:
-            if not (row["submission_confirmed"] and tags.direct_receipt(row) and row["to_stream_id"] == stream
-                    and row["actor_trusted"] and str(row["actor_stream_id"]).startswith("operator:")):
+            if not (tags.proven_receipt(row) and row["to_stream_id"] == stream):
                 continue
             proof = json.loads(row["meta_json"]).get("_input_proof") or {}
             scope = proof.get("proof_session_created_at"), proof.get("proof_generation")
@@ -312,8 +341,9 @@ def _proven_input(conn, rows, stream, archived, *, allow_queued=True, strict=Tru
         if len(proofs) != 1:
             return None
         request, receipt, birth, generation, wire = next(iter(proofs))
-        occurrence = physical_send_user_occurrence(conn, stream, (request, receipt), wire,
-                                                  scope=(birth, generation), allow_queued=allow_queued)
+        superseded = {r["receipt_id"] for r in rows} - {receipt} if receipt == winner else ()
+        occurrence = physical_send_user_occurrence(conn, stream, (request, receipt), wire, scope=(birth, generation),
+                                                  allow_queued=allow_queued, superseded=superseded)
         if not occurrence or tuple(occurrence.member_ids) != (occurrence.anchor,):
             return None
         source = tags.bound_event(conn, occurrence.anchor)
@@ -385,6 +415,39 @@ def first_native_final(conn, source, archived):
     hot = _first_final(conn, "main.session_event_tail", source, transcript)
     cold = _first_final(conn, archived, source, transcript) if archived else None
     return min((r for r in (hot, cold) if r is not None), key=lambda r: r["event_id"], default=None)
+
+
+def _newest_event(conn, archived):
+    tables = ("main.session_event_tail", archived) if archived else ("main.session_event_tail",)
+    return max(conn.execute(f"SELECT max(event_id) FROM {table}").fetchone()[0] or 0 for table in tables)
+
+
+def _finals_after(conn, position, archived):
+    """The newest final of every stream after this position. One can be archived before the next pass."""
+    finals = {}
+    for table in ("main.session_event_tail", archived) if archived else ("main.session_event_tail",):
+        for stream, event in conn.execute(f"""SELECT stream_id,max(event_id) FROM {table}
+                WHERE event_id>? AND CASE WHEN json_valid(event_json) THEN
+                    json_extract(event_json,'$.kind')='ASSIST_TEXT'
+                    AND (json_extract(event_json,'$.raw.stop_reason')='end_turn'
+                      OR json_extract(event_json,'$.raw.phase')='final_answer') END
+                GROUP BY stream_id""", (position,)):
+            finals[stream] = max(event, finals.get(stream, 0))
+    return finals
+
+
+def _ordinary_receipts(conn, row):
+    """The receipts of a send that only a final, a receipt or its deadline can settle, else None.
+
+    A thread's own send, a private turn and a registered Chat also depend on other records.
+    """
+    stream, identity = row["subject_stream"], row["subject_id"]
+    if (conn.execute("SELECT 1 FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
+                     (identity, stream)).fetchone() or thread_direct.membership(conn, stream) is not None):
+        return None
+    import thread_native
+    rows = tags.receipt_rows(conn, identity, stream).fetchall()
+    return None if thread_native.registration(conn, stream, rows) else [tuple(receipt) for receipt in rows]
 
 
 def _reply_decision(conn, row, now, archived, ledger):
@@ -475,17 +538,50 @@ def _file_reply(conn, row, decision, ledger=None):
 
 
 class ThreadLedgerFiling:
-    def __init__(self, ledger, *, delivery_sources=None):
+    def __init__(self, ledger, *, delivery_sources=None, clock=time.monotonic):
         self.ledger = ledger
+        self.clock = clock
         self.delivery_sources = delivery_sources or delivery.SourceJoins()
         self.delivery_filing = delivery.DeliveryFiling(ledger)
         self.lock = asyncio.Lock()
         self.reply_start = None
         self.reply_end = None
+        self.reply_rest = {}  # (stream, request): newest event, receipts and time of the last full proof
         self.question_start = 0
         self.question_end = None
         self.tell_wait_after = self.tell_wait_end = None
         self.public_wait_after = ""
+        self.late_proofs_checked = False
+
+    async def _ask_late_proofs(self):
+        """Once per start: an earlier version moved the receipts cursor past late proofs without filing them."""
+        from store import _send_late_proof
+        import thread_native
+
+        def missed(conn):
+            if tags.setting(conn, tags.FILING) != "on":
+                return None
+            return [(stream, request) for _, stream, request, history in thread_native.unfiled_sends(conn)
+                    if any(_send_late_proof(row) for row in history)]
+
+        def write(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                found = missed(conn)
+                for stream, request in found or ():
+                    _file_late_proof(conn, stream, request)
+                return found
+
+        if self.late_proofs_checked:
+            return
+        try:
+            found = await self.ledger.store.read_feature(missed, slow=True)
+        except Exception:
+            # An unknown coverage or a timed-out read is decided again on the writer.
+            found = True
+        if found:
+            found = await self.ledger.write(write)
+        self.late_proofs_checked = found is not None
 
     async def _ask_public_receipts(self):
         after = self.public_wait_after
@@ -574,7 +670,7 @@ class ThreadLedgerFiling:
             if source == "receipts":
                 if start := peer.activation(conn):
                     peer_messages = [message for row in rows if (message := peer.send_message(conn, row, start))]
-                ready = [row for row in ready if tags.direct_receipt(row)]
+                ready = [row for row in ready if tags.direct_receipt(row) or tags.proven_receipt(row)]
             elif source == "rulings":
                 ready = [row for row in ready if row["event"] == "ruling"]
             if ready and source in {"receipts", "questions", "rulings"}:
@@ -641,7 +737,8 @@ class ThreadLedgerFiling:
             ORDER BY subject_stream,subject_id LIMIT ?""", (*(start or ("", "")), *end, PAGE_SIZE)).fetchall()
         return rows, end
 
-    def _replies_decision(self, conn, start, end, now, *, probe=False):
+    def _replies_decision(self, conn, start, end, now, *, probe=False, rest=None):
+        """Decide a page of waiting sends. `rest` holds the undecided ones; those without news are passed over."""
         if tags.setting(conn, tags.FILING) != "on":
             return [], [], end
         rows, end = self._waiting_page(conn, start, end)
@@ -649,9 +746,20 @@ class ThreadLedgerFiling:
         if rows:
             archived = tags.archived_event_table(conn)
             covered = set()
+            asked = self.clock()
+            newest = _newest_event(conn, archived) if rest is not None else 0
+            finals = _finals_after(conn, min(seen[0] for seen in rest.values()), archived) if rest else {}
             for row in rows:
-                if (row["subject_stream"], row["subject_id"]) in covered:
+                key = row["subject_stream"], row["subject_id"]
+                if key in covered:
                     continue
+                receipts = _ordinary_receipts(conn, row) if rest is not None else None
+                if receipts is not None and key in rest:
+                    position, known, proved = rest[key]
+                    if (known == receipts and finals.get(key[0], 0) <= position
+                            and asked - proved < REPLY_REST
+                            and now < tags.instant(row["happened_at"]) + REPLY_WINDOW):
+                        continue
                 decision = _reply_decision(conn, row, now, archived, self.ledger)
                 if decision is not None:
                     changes.append((row, decision))
@@ -659,6 +767,8 @@ class ThreadLedgerFiling:
                         covered.update((row["subject_stream"], member) for member in decision[1][-1])
                     if probe:
                         break
+                elif receipts is not None:
+                    rest[key] = newest, receipts, asked
         return rows, changes, end
 
     def _replies(self, conn, start, end, now):
@@ -730,13 +840,16 @@ class ThreadLedgerFiling:
 
     async def _ask_replies(self, now):
         start, end = self.reply_start, self.reply_end
+        # The question works on a copy: a read that timed out may still be running.
+        rest = {key: seen for key, seen in self.reply_rest.items() if self.clock() - seen[2] < REPLY_REST}
 
         def question(conn):
-            page, changes, last = self._replies_decision(conn, start, end, now, probe=True)
+            page, changes, last = self._replies_decision(conn, start, end, now, probe=True, rest=rest)
             return bool(changes), self._page_result(page, last), last
 
         try:
             change, result, end = await self.ledger.store.read_feature(question, slow=True)
+            self.reply_rest = rest
         except Exception:
             change = True
         if change:
@@ -906,6 +1019,10 @@ class ThreadLedgerFiling:
                     checked[source] = await self._ask_source(source)
                 except Exception:
                     log.exception("subsystem=thread_filing source=%s action=page_failed", source)
+            try:
+                await self._ask_late_proofs()
+            except Exception:
+                log.exception("subsystem=thread_filing source=late_proofs action=page_failed")
             try:
                 checked["public_receipts"] = await self._ask_public_receipts()
             except Exception:

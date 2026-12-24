@@ -1,4 +1,5 @@
 // Frozen exhaustive search before optimization; test-only reference.
+// `closedMapPlan` at the end gives its closed plan alone, for a map whose open projects follow a later rule.
 export type MapPoint = { x: number; y: number };
 export type MapLink = { from: MapPoint; to: MapPoint };
 /** Left, top, right, bottom. */
@@ -406,4 +407,8 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
     plans[key] = {cx,cy,height,radius:plan.radius,outerRadius:widest,size:plan.size,hub:plan.size,inner,outer,innerBoxes:plan.inner.map(p => shift(p.box)),links:links(cx,cy,inner,plan.size,plan.size)};
   }
   return {plans, at:result.at, dots, names};
+}
+/** The closed plan of a map with projects, measured from the hub, searched from `minRadius`. */
+export function closedMapPlan(entries: ReadableLaneEntry[], width: number, minRadius: number) {
+  return projectPlan(entries.map(entry => ({id: entry.id, title: entry.title, entry})), width, {minRadius});
 }

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const library = require('../lib/design_library.cjs');
+const compaction = require('./design-compact.cjs');
 const { reviewSnapshot } = require('../lib/design_retention.cjs');
 
 function parse(argv) {
@@ -29,6 +30,9 @@ async function thumbnails(dir, retained, hooks) {
 }
 async function run(argv, hooks = {}) {
   const { command, options: o } = parse(argv);
+  if (o.storage !== undefined && (command !== 'publish' || o.storage !== compaction.storage)) {
+    throw new Error('only publish supports --storage ' + compaction.storage);
+  }
   if (o['ignore-reviews'] !== undefined && (command !== 'prune' || o['all-projects'] || o['ignore-reviews'] !== 'yes')) {
     throw new Error('--ignore-reviews yes requires prune with a single project');
   }
@@ -61,7 +65,20 @@ async function run(argv, hooks = {}) {
       const output = need('out'); fs.mkdirSync(output, { recursive: true });
       dir = fs.mkdtempSync(path.join(output, 'record-'));
       fs.cpSync(revision.dir, dir, { recursive: true });
-      const manifest = revision.manifest; delete manifest.revision_id; delete manifest.files;
+      const manifest = library.verifyRevision(dir, o.revision);
+      if (manifest.documents) {
+        const { readDocument } = require('../lib/design_documents.cjs');
+        for (const rel of Object.keys(manifest.documents)) {
+          const html = readDocument(manifest, rel, file => fs.readFileSync(library.contained(dir, file)));
+          fs.writeFileSync(library.contained(dir, rel), html);
+        }
+        fs.rmSync(library.contained(dir, 'prepared/shared'), { recursive: true });
+        delete manifest.documents;
+        manifest.schema = 'design-library.v1';
+      }
+      // A retained recording is always a plain, independent derivative.
+      delete manifest.profile.storage;
+      delete manifest.revision_id; delete manifest.files;
       manifest.state = 'prepared'; library.atomicJson(path.join(dir, 'manifest.json'), manifest);
     }
     const settings = hooks.thumbnailProfile ? hooks.thumbnailProfile() : require('../lib/design_thumbnail.cjs').thumbnailProfile();
@@ -127,6 +144,7 @@ async function run(argv, hooks = {}) {
     const phase = name => { const now = Date.now(); timings[name] = now - lap; lap = now; };
     const imported = library.importDrop({ drop: need('drop'), staging: need('staging'), dependencies: o.dependencies ? library.readJson(need('dependencies')) : {}, library: root });
     const project = imported.manifest.project_id;
+    if (o.storage) imported.manifest.profile.storage = o.storage;
     imported.manifest.profile.capture = await (hooks.captureProfile || recorder.captureProfile)();
     const settings = hooks.thumbnailProfile ? hooks.thumbnailProfile() : thumbnailer.thumbnailProfile();
     if (settings) imported.manifest.profile.thumbnail = settings;
@@ -137,10 +155,11 @@ async function run(argv, hooks = {}) {
     const reader = library.createLibraryReader(root), catalog = reader.catalog(), retained = [], selected = reader.selected(project);
     for (const r of catalog.projects.find(p => p.id === project)?.revisions || []) {
       const existing = reader.revision(project, r.revision_id);
-      if (existing.manifest.input_id === imported.input_id) {
+      if (existing.manifest.input_id === imported.input_id && compaction.canReuse(existing, o.storage)) {
         if (!existing.manifest.complete) return { revision_id: r.revision_id, current: false, incomplete: true, reused: true };
+        library.refuseIncomplete(existing.manifest);
         if (selected.manifest?.revision_id !== r.revision_id) {
-          await parity.checkRevision(existing.dir, selected, hooks.checkParity);
+          await parity.checkRevision(existing, selected, hooks.checkParity);
           library.rollback({ library: root, project, revision: r.revision_id });
         }
         return { revision_id: r.revision_id, current: true, reused: true };
@@ -157,6 +176,10 @@ async function run(argv, hooks = {}) {
     phase('parity');
     const thumbnailCounts = await thumbnails(imported.dir, retained, hooks);
     phase('thumbnail');
+    if (o.storage) {
+      compaction.compact(imported.dir);
+      phase('compact');
+    }
     library.finalize(imported.dir, { selected: reader.selected(project), library: root });
     phase('finalize');
     const result = library.publishRevision({ dir: imported.dir, library: root });

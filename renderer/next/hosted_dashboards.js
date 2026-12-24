@@ -27,6 +27,37 @@ function catalogEntries(catalog) {
       : { id: board.id, name: board.name, kind: board.kind });
 }
 
+// A board with a refresh interval reads its data as the classic shell's
+// startDashboardPolling starts it: once at mount, then every interval, skipping a
+// tick while a read is still out, and `update` with each answer that is not an
+// error. The returned stop ends it, and a read still out when it stops never
+// reaches the board. `mounted` holds the board's current `refs` and `mount()` mounts
+// it afresh: a failed read (an error answer or a throw) leaves the loader's error
+// card in place of the board, so the next read first empties the board's container
+// (the loader's refs carry it), as a first mount finds it, then mounts the board
+// again, and `mounted.refs` follows. A read that fails after a stop still counts, since the
+// card is drawn all the same.
+function startBoardData(board, mounted, mount, timers = globalThis) {
+  if (typeof board.pollFn !== 'function' || !board.pollInterval) return () => {};
+  let stopped = false, inFlight = false;
+  async function poll() {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    let refs = mounted.refs;
+    try {
+      if (mounted.failed) {
+        mounted.failed = false; board.unmount(refs); refs.container?.replaceChildren(); refs = mounted.refs = mount();
+      }
+      const data = await board.pollFn(refs);
+      if (data?.error) { if (mounted.refs === refs) mounted.failed = true; }
+      else if (!stopped && data) board.update(refs, data);
+    } catch { if (mounted.refs === refs) mounted.failed = true; } finally { inFlight = false; }
+  }
+  void poll();
+  const timer = timers.setInterval(poll, board.pollInterval);
+  return () => { stopped = true; timers.clearInterval(timer); };
+}
+
 function unavailable(container) {
   container.textContent = 'Dashboard unavailable';
   container.dataset.boardState = 'unavailable';
@@ -39,8 +70,8 @@ function unavailable(container) {
 // can offer Retry; a read that throws keeps the current entries.
 // Web-adapter boards mount through this one loader, which checks SRI, serves the
 // versioned `/dashboards/private/<v>/` files and admits only the entry's own id.
-function createHostedDashboards({ specId, loader = catalogLoader.createLoader(), onChange = () => {} }) {
-  let entries = [], adapters = new Map(), failed = false, reading = null;
+function createHostedDashboards({ specId, loader = catalogLoader.createLoader(), onChange = () => {}, timers = globalThis }) {
+  let entries = [], adapters = new Map(), failed = false, reading = null, again = false;
   function read() {
     if (!specId) return Promise.resolve();
     if (reading) return reading;
@@ -53,21 +84,34 @@ function createHostedDashboards({ specId, loader = catalogLoader.createLoader(),
           .filter(board => board.kind === 'web-adapter' && runsHere(board)).map(board => [board.id, board]));
         failed = result?.status !== 'ready';
       }, () => { failed = true; })
-      .finally(() => { reading = null; onChange(); });
+      .finally(() => { reading = null; onChange(); if (again) { again = false; void read(); } });
     return reading;
   }
+  // A change that arrives during a read may not be in its answer: it queues one more read after it.
+  function changed() { if (reading) again = true; else void read(); }
   return {
     read,
+    // The catalog asset's update and removal frames, and a reconnect, read the catalog again,
+    // so links become cards or ordinary messages without opening the menu.
+    frame(frame) {
+      if (!specId) return;
+      if (frame?.type === '__reconnect' || frame?.connected === true) { changed(); return; }
+      if ((frame?.type === 'asset.update' || frame?.type === 'asset.removed')
+        && frame.asset_id === 'dashboard-catalog' && frame.spec_id === specId) changed();
+    },
     get state() { return specId ? { entries, failed } : null; },
     find: id => entries.find(entry => entry.id === id) || null,
-    // `ctx` is { mode, width, onClose, onFullScreen }; the board also gets its private API base.
+    // `ctx` is { mode, width, target, onClose, onFullScreen }; the board also gets its private API base.
     mountAdapter(id, container, ctx = {}) {
       const board = adapters.get(id);
       if (!board) return unavailable(container);
-      return { board, refs: board.mount(container, { ...ctx, apiBase: API_ROOT + id + '/' }) };
+      const mount = () => board.mount(container, { ...ctx, apiBase: API_ROOT + id + '/' });
+      const mounted = { board, refs: mount() };
+      mounted.stop = startBoardData(board, mounted, mount, timers);
+      return mounted;
     },
-    unmountAdapter(mounted) { if (mounted) mounted.board.unmount(mounted.refs); },
+    unmountAdapter(mounted) { if (mounted) { mounted.stop(); mounted.board.unmount(mounted.refs); } },
   };
 }
 
-module.exports = { createHostedDashboards, hostedEntries, catalogEntries };
+module.exports = { createHostedDashboards, hostedEntries, catalogEntries, startBoardData };

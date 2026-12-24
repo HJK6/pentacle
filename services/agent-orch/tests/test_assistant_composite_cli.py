@@ -264,3 +264,32 @@ def test_assistant_about_message_id_point_read(monkeypatch):
     alias = parser.parse_args(["assistant", "pending-replies", "--composite-stream-id", "fixture:assistant",
                                "--about-id", "publication:fixture"])
     assert alias.func(alias) == 0 and captured["about_id"] == "publication:fixture"
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ([], {}),
+    (["--withdraw", "message:later", "--reason", "The operator cancelled it."],
+     {"withdraw": "message:later", "reason": "The operator cancelled it."}),
+])
+def test_open_discussion_sends_only_the_saved_scope(monkeypatch, extra, expected):
+    captured = {}
+    monkeypatch.setattr(cli, "_assistant_call", lambda _, payload: captured.update(payload) or 0)
+    args = cli.build_parser().parse_args(["assistant", "open-discussion", "--dispatch-id", "d1",
+                                          "--expected-revision", "2", *extra])
+    assert args.func(args) == 0
+    assert captured == {"type": "assistant.open-discussion", "dispatch_id": "d1",
+                        "composite_stream_id": None, "expected_revision": 2, **expected}
+
+
+@pytest.mark.parametrize("extra", [["--withdraw", "message:later"], ["--reason", "Cancelled."]])
+def test_open_discussion_withdrawal_needs_reference_and_reason(monkeypatch, capsys, extra):
+    monkeypatch.setattr(cli, "_assistant_call", lambda *_: pytest.fail("no request expected"))
+    args = cli.build_parser().parse_args(["assistant", "open-discussion", "--dispatch-id", "d1",
+                                          "--expected-revision", "2", *extra])
+    assert args.func(args) == 2
+    assert "--withdraw with --reason" in capsys.readouterr().err
+
+
+def test_open_discussion_requires_expected_revision():
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["assistant", "open-discussion", "--dispatch-id", "d1"])

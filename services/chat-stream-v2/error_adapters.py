@@ -133,6 +133,17 @@ def _map_operator_notification(fields: Mapping[str, object]) -> ErrorFact | None
                        ("producer", "key"), stage=stage or None)
 
 
+#: Fixed causes a fenced close can name (`Sessions._fence_detail`); any other
+#: value is dropped rather than carried into the alert as free text.
+FENCE_CAUSES = frozenset({"working", "capture_unproven", "pane_unconfirmed", "subagent_running",
+                          "host_unreachable", "operator_waiting"})
+
+
+def _fence_cause(fields: Mapping[str, object]) -> str | None:
+    cause = fields.get("fence_cause")
+    return cause if isinstance(cause, str) and cause in FENCE_CAUSES else None
+
+
 def _map_pin_drift(fields: Mapping[str, object]) -> ErrorFact | None:
     fact = (ErrorFact("integrity", "pin_drift", fields["episode_id"]) if "episode_id" in fields else
             _map_fields("integrity", "pin_drift", fields, ("host", "pinned_sha", "daemon_sha")))
@@ -147,7 +158,8 @@ ADAPTERS: dict[str, Callable[[Mapping[str, object]], ErrorFact | None]] = {
     "close_failed": lambda fields: _map_fields("session_lifecycle", "close_failed", fields, ("stream_id", "generation", "reason")),
     "close_carcass": lambda fields: _map_fields("session_lifecycle", "close_carcass", fields, ("stream_id", "generation")),
     "deferred_reap_exhausted": lambda fields: _map_fields("session_lifecycle", "reap_exhausted", fields, ("stream_id", "generation")),
-    "reap_fenced": lambda fields: _map_fields("session_lifecycle", "reap_fenced", fields, ("stream_id", "generation")),
+    "reap_fenced": lambda fields: _map_fields("session_lifecycle", "reap_fenced", fields, ("stream_id", "generation"),
+                                              stage=_fence_cause(fields)),
     "pin_drift": _map_pin_drift,
     "close_claim_mismatch": lambda fields: _map_fields("integrity", "close_claim_mismatch", fields, ("report_id",)),
     "system_deploy_failed": _map_system_deploy,

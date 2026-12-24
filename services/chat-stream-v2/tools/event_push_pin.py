@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -36,6 +37,9 @@ OPTIONAL_SATELLITE_HOSTS = tuple(machine.name for machine in load_machines() if 
 SATELLITE_READBACK_INTERVAL_SECONDS = 2
 SATELLITE_READBACK_DEADLINE_SECONDS = 420
 SATELLITE_ONLINE_SECONDS = 60
+# A daemon that has just started can hold the database's write lock well beyond SQLite's own 5 s wait.
+STORE_BUSY_RETRY_SECONDS = 2
+STORE_BUSY_DEADLINE_SECONDS = 180
 
 
 class DeployError(RuntimeError):
@@ -149,7 +153,14 @@ def _smoke_quota_note(smoke: subprocess.CompletedProcess[str]) -> list[dict]:
     raise RuntimeError(f"post-deploy spawn smoke failed: {detail}")
 
 
-async def _participants(store) -> list[dict]:
+def _incarnation_to_replace(row: dict, target: str):
+    """A peer already admitted on the target has no reason to restart, so no new process is demanded."""
+    if row.get('admitted') is True and row.get('sha') == target:
+        return None
+    return row.get('incarnation')
+
+
+async def _participants(store, target: str) -> list[dict]:
     """Every configured satellite from its live runtime row, read just before the pin moves.
 
     A required host must be pushing now. An optional (smoke_optional) host is never
@@ -175,7 +186,7 @@ async def _participants(store) -> list[dict]:
             # A gapped satellite refuses to self-update, and a moved pin refuses its pushes: it would go deaf.
             raise ValueError(f'satellite {host} reports recovery gaps; clear them before moving the pin')
         rows.append({'host': host, 'required': required, 'online': online,
-                     'previous_incarnation': row.get('incarnation') if online else None})
+                     'previous_incarnation': _incarnation_to_replace(row, target) if online else None})
     return rows
 
 
@@ -286,6 +297,24 @@ async def _observe(store, participants, target, since, deadline, *, useful):
         await asyncio.sleep(min(SATELLITE_READBACK_INTERVAL_SECONDS, remaining))
 
 
+async def _open(store) -> None:
+    """Start the store, waiting for a daemon that still holds the database. Nothing about the
+    peers has been read yet, so the checks before the pin move stay fresh."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + STORE_BUSY_DEADLINE_SECONDS
+    while True:
+        try:
+            return await asyncio.to_thread(store.start)
+        except (TimeoutError, sqlite3.OperationalError) as exc:
+            # TimeoutError: its worker is still opening, and the next start waits for that same one.
+            busy = isinstance(exc, TimeoutError) or (getattr(exc, "sqlite_errorcode", None) or 0) & 255 in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            if not busy or deadline - loop.time() <= STORE_BUSY_RETRY_SECONDS:
+                raise
+            print(f"store busy ({exc}); trying again in {STORE_BUSY_RETRY_SECONDS} s", file=sys.stderr)
+            await asyncio.sleep(STORE_BUSY_RETRY_SECONDS)
+
+
 async def _run(
     db: str, *, stage: str | None, rollback: bool, gate_evidence: Path | None = None,
     url: str = 'ws://127.0.0.1:7791', accounts: list[str] | None = None, settings_dir: Path | None = None,
@@ -295,17 +324,17 @@ async def _run(
     profile_directory = tempfile.TemporaryDirectory(prefix="pentacle-satellite-test-profile-")
     profile_path = Path(profile_directory.name) / "test-profile.json"
     store = Store(db)
-    store.start()
     try:
+        await _open(store)
         target = await store.get('event_push.target_sha.previous') if rollback else stage
         if target:
             gate = _require_gate_evidence(gate_evidence, target)
-            participants = await _participants(store)
+            participants = await _participants(store, target)
             optional = [host for host in SATELLITE_HOSTS if host in OPTIONAL_SATELLITE_HOSTS]
             prior = {}
             for host in optional:
                 row = _parsed(await store.get(f'event_push.runtime.{host}'))
-                prior[host] = row.get('incarnation') if isinstance(row, dict) else None
+                prior[host] = _incarnation_to_replace(row, target) if isinstance(row, dict) else None
             profile = resolve_test_profile(settings_dir)
             profile_path.write_text(json.dumps(profile))
             profile_path.chmod(0o600)

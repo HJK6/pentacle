@@ -441,6 +441,92 @@ test('distinct saved subjects with the same request ID keep both messages and ke
   assert.deepEqual([...page.doc.querySelectorAll('.thread-inner .slot-chat-row.is-user')], rows);
 });
 
+const failedLabels = page => [...page.doc.querySelectorAll('.threads-history .slot-chat-send-status')];
+const writes = page => page.frames.filter(frame => !/thread\.(list|show|status|pending\.v2)$|\.timeline$|owed\.checkins$/.test(frame.type));
+
+test('a fresh browser labels only the undelivered message through paging, reconnect, reopening and a switch of thread', async t => {
+  const other = 'thr-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+  const input = (id, at, extra) => ({ ...wire.timeline.entries[1], subject_id: id, request_id: id, happened_at: at,
+    text: 'Same words', opening_words: 'Same words', ...extra });
+  const delivered = input('delivered', '2026-12-20T03:00:05Z');
+  const failed = input('undelivered', '2026-12-20T03:00:01Z', { delivery: 'not_delivered' });
+  let dropped = false;
+  const unknown = input('unknown', '2026-12-20T03:00:02Z', { delivery: 'later-state' });
+  const options = { show: ({ thread_id: id }) => id === other ? { ...noLead, thread_id: other, canonical_thread_id: other, title: 'Prior' } : noLead,
+    list: { ...wire.list, threads: wire.list.threads.map(row => ({ ...row, state: 'open', merged_into: null, canonical_thread_id: row.thread_id })) },
+    timeline({ thread, after_key: after }) {
+      if (dropped) throw Object.assign(new Error('fixture timeout'), { code: 'thread_read_timeout' });
+      if (thread === other) return timelinePage([{ ...delivered, subject_stream: 'thread:' + other }]);
+      if (after) return timelinePage(after[1] === 'undelivered' ? [] : [unknown, failed]);
+      return timelinePage([delivered]);
+    } };
+  const exact = page => {
+    const [label, ...rest] = failedLabels(page);
+    assert.equal(rest.length, 0);
+    assert.equal(label.textContent.replace(/^!/, '').trim(), 'Not delivered');
+    assert.equal(label.closest('[data-transcript-key]').querySelector('[data-thread-request-id]')?.dataset.threadRequestId
+      ?? label.closest('[data-thread-request-id]').dataset.threadRequestId, 'undelivered');
+    assert.equal(label.querySelector('button'), null);
+    assert.deepEqual(writes(page), []);
+  };
+  const store = storeFixture();
+  let page = await recordPanel(t, { ...options, store });
+  assert.equal(failedLabels(page).length, 0);
+  page.button('Show earlier messages').click(); await flush();
+  exact(page);
+  await page.refresh();
+  exact(page);
+  dropped = true; await page.refresh();
+  dropped = false; await page.refresh();
+  exact(page);
+  page.doc.querySelector('.threads-back').click();
+  page.doc.querySelector('[aria-label="Open Prior"]').click(); await flush();
+  assert.equal(failedLabels(page).length, 0);
+  await page.close();
+  page = await recordPanel(t, { ...options, store });
+  page.button('Show earlier messages').click(); await flush();
+  exact(page);
+  assert.deepEqual(await page.box.records.list(threadId), []);
+});
+
+test('a late undelivered page cannot label another thread', async t => {
+  const other = 'thr-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+  const row = { ...wire.timeline.entries[1], delivery: 'not_delivered' };
+  let release;
+  const page = await recordPanel(t, {
+    show: ({ thread_id: id }) => ({ ...noLead, thread_id: id, canonical_thread_id: id }),
+    list: { ...wire.list, threads: wire.list.threads.map(item => ({ ...item, state: 'open', merged_into: null, canonical_thread_id: item.thread_id })) },
+    timeline: ({ thread }) => thread === other ? timelinePage([{ ...row, delivery: undefined, subject_stream: 'thread:' + other }])
+      : new Promise(resolve => { release = () => resolve(timelinePage([row])); }),
+  });
+  page.doc.querySelector('.threads-back').click();
+  page.doc.querySelector('[aria-label="Open Prior"]').click(); await flush();
+  release(); await flush();
+  assert.equal(page.doc.querySelectorAll('.threads-history .slot-chat-row.is-user').length, 1);
+  assert.equal(failedLabels(page).length, 0);
+});
+
+test('a browser that holds the undelivered request keeps its Retry card beside the labelled row', async t => {
+  const appendV1 = 'thread_ledger.thread.append.v1', statusV1 = 'thread_ledger.thread.append.status';
+  const first = await recordPanel(t, { show: () => wire.show, reply: () => ({ state: 'admitted', dispatch_id: 'held' }) });
+  await first.send('Held here');
+  const [sent] = first.calls(appendV1);
+  await first.close();
+  const row = { ...wire.timeline.entries[1], subject_id: sent.request_id, request_id: sent.request_id, text: sent.input,
+    opening_words: sent.input, delivery: 'not_delivered' };
+  const page = await recordPanel(t, { store: first.store, show: () => wire.show, timeline: () => timelinePage([row]),
+    reply: frame => frame.type === statusV1 ? { original_request_id: sent.request_id, state: 'not_delivered', dispatch_id: 'held' } : {} });
+  await flush();
+  const card = page.doc.querySelector('.thread-recovery-card');
+  assert.match(card.textContent, /Not delivered/);
+  assert.ok([...card.querySelectorAll('button')].some(button => button.textContent === 'Retry' && !button.hidden));
+  const [label, ...rest] = failedLabels(page);
+  assert.equal(rest.length, 0);
+  assert.match(label.textContent, /Not delivered/);
+  assert.equal(label.querySelector('button'), null);
+  assert.equal(page.calls(appendV1).length, 0);
+});
+
 for (const route of ['show', 'timeline']) {
   test('authenticated ' + route + ' denial clears verified history and composer', async t => {
     const revoked = [];

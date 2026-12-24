@@ -24,12 +24,15 @@ def _epoch(stamp):
         return None
 
 
-def unattended_work_conn(conn, *, now: float | None = None, spec_id: str | None = None) -> dict:
+def unattended_work_conn(conn, *, now: float | None = None, spec_id: str | None = None,
+                         snapshot: dict | None = None, decoded: dict | None = None) -> dict:
+    """``snapshot`` and ``decoded`` are the membership and all observation records already
+    read in this transaction; without them both are read here."""
     from work_owed import disposition_spec_ids_conn
-    state = _state_conn(conn)
+    state = snapshot["state"] if snapshot is not None else _state_conn(conn)
     attendance = attendance_conn(conn)
     referenced = set(attendance.owners) | set(attendance.uncertain) | disposition_spec_ids_conn(conn)
-    membership = effective_membership_ids_conn(conn)["membership"]
+    membership = (snapshot if snapshot is not None else effective_membership_ids_conn(conn))["membership"]
     for lane in conn.execute("SELECT lane_id FROM v2_assistant_composite_lanes "
                              "WHERE work_state IS NOT NULL AND work_state!='done'"):
         referenced.update(membership.get(lane[0], []))
@@ -38,9 +41,12 @@ def unattended_work_conn(conn, *, now: float | None = None, spec_id: str | None 
     receiving = {effective_assignment(row) for row in attendance_rows_conn(conn) if item_lead_live(row)}
     items, omitted, analysis_orphans, analysis_stale = [], [], [], []
     selected = " WHERE spec_id=?" if spec_id is not None else ""
-    for raw in conn.execute("SELECT spec_id,record_json FROM v2_work_item_observations" + selected + " ORDER BY spec_id",
-                            (spec_id,) if spec_id is not None else ()):
-        record = _observed_record(json.loads(raw[1]), state)
+    records = sorted(decoded.items()) if decoded is not None else (
+        (row[0], _observed_record(json.loads(row[1]), state)) for row in conn.execute(
+            "SELECT spec_id,record_json FROM v2_work_item_observations" + selected + " ORDER BY spec_id",
+            (spec_id,) if spec_id is not None else ()))
+    for raw in records:
+        record = raw[1]
         member = record["member"]
         observation = member.get("observation") or {}
         if not state["available"] or observation.get("quality") != "fresh":

@@ -169,15 +169,16 @@ const itemStageWords = new Map([
 
 export function readableItemStage(member: WorkLaneMember): string | null {
   if (member.status === 'waiting') return waitStage(member);
-  if (member.lead_seat) return 'In progress';
   if (readableWaiting(member)) return 'Waiting';
+  if (member.lead_seat) return 'In progress';
   return itemStageWords.get(member.status ?? '') ?? null;
 }
 
 /** Item kind, first match wins. It decides the mark, the goal-screen section and the row order. */
 export function readableItemKind(member: WorkLaneMember): ItemKind {
   if ((member.open_questions?.count ?? 0) > 0) return 'needs';
-  if (member.status === 'waiting') return readableWaiting(member) ? 'waiting' : 'needs';
+  if (readableWaiting(member)) return 'waiting';
+  if (member.status === 'waiting') return 'needs';
   if (member.lead_seat) {
     if (member.external?.some(entry => entry.state === 'working') || member.seats?.some(s => s.activity === 'working')) return 'working';
     return 'in_progress';
@@ -185,7 +186,6 @@ export function readableItemKind(member: WorkLaneMember): ItemKind {
   if (member.status === 'completed') return 'done';
   if (member.external?.some(entry => entry.state === 'working')) return 'working';
   if (member.seats?.some(s => s.activity === 'working')) return 'working';
-  if (readableWaiting(member)) return 'waiting';
   if (member.status === 'blocked') return 'blocked';
   if (['ready_for_dev', 'analysis', 'in_progress', 'needs_qa'].includes(member.status ?? '')) return 'next';
   return 'later';
@@ -197,6 +197,18 @@ function waitStage(member: WorkLaneMember) {
 export function readableWaiting(member: WorkLaneMember) {
   return (member.status === 'waiting' || member.status === 'blocked') && member.expected_wait?.state === 'waiting';
 }
+/** Detail keeps the exact review time and, for observations, the check omitted from a compact line. */
+export function readableWaitDetails(member?: WorkLaneMember | null) {
+  const wait = member?.expected_wait;
+  const fullCheck = wait || member?.status === 'waiting' ? member?.next_action_text : null;
+  const next = member?.next_line || fullCheck || null;
+  if (!member || !wait) return { waiting: null, waitReturned: null, next };
+  const detail = `${wait.until} · ${wait.reason}`;
+  if (readableWaiting(member)) return { waiting: `Until ${detail}`, waitReturned: null, next };
+  const stage = member.status === 'waiting' ? waitStage(member) : `Wait ${wait.state}`;
+  return { waiting: null, waitReturned: `${stage} · was until ${detail}`, next };
+}
+
 export const ITEM_KIND_ORDER: readonly ItemKind[] = ['needs', 'working', 'in_progress', 'blocked', 'next', 'later', 'waiting', 'done'];
 export function readableItemOrder<M extends WorkLaneMember>(members: M[]) {
   return members.filter(m => !readableDeprecated(m)).map((member, i) => ({ member, kind: readableItemKind(member), i }))

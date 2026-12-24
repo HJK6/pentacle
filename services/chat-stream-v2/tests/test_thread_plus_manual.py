@@ -605,7 +605,7 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
                 for n in range(20):
                     await send(f"z{n:02}")
             await filing.tick()
-            unlinked = case in {"other-input", "two-questions"} and not prior
+            unlinked = case == "other-input" and not prior
             if prior:
                 await h.store.submit(lambda c: file_before_links(c, sid, tid, answer, keys, case,
                                                            floor=prior == "floor"))
@@ -659,13 +659,20 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
             page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
             for key in keys:
                 full_native(page, sid, key, FIRST)
-            row = next((r for r in page["entries"] if r["subject_id"] == str(answer)), None)
+            # A thread rename can have the same sequence number as the native answer.
+            replies = [r for r in page["entries"] if r["subject_kind"] == "direct_reply"
+                       and r["subject_stream"] == sid and r["subject_id"] == str(answer)]
             if unlinked:
-                assert row is None and "END-ANSWER" not in json.dumps(page)
-            elif blocked:
+                assert not replies and "END-ANSWER" not in json.dumps(page)
+                return
+            row, = replies
+            assert row["entry_kind"] == "direct_reply"
+            if blocked:
                 assert not row.get("full_text") and "END-ANSWER" not in json.dumps(page)
             else:
                 full_native(page, sid, str(answer), REPLY)
+            if case == "two-questions" and not prior:
+                assert row["reply_to_message_ids"] == keys
             if prior and case in {"other-input", "two-questions"}:
                 # The text is shown, and nothing claims which question it answered.
                 assert "reply_to_message_ids" not in row
@@ -683,7 +690,25 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
 @pytest.mark.parametrize("legacy", [False, True])
 def test_plus_other_device_sends_and_files(tmp_path, monkeypatch, from_phone, legacy):
     """Opening a Chat and sending into it can use distinct operator credentials."""
+    _device_filing(tmp_path, monkeypatch, from_phone, legacy, map_fault=False)
+
+
+@pytest.mark.parametrize("from_phone", [True, False])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_plus_filing_retries_after_unknown_authority(tmp_path, monkeypatch, from_phone, legacy):
+    _device_filing(tmp_path, monkeypatch, from_phone, legacy, map_fault=True)
+
+
+def _device_filing(tmp_path, monkeypatch, from_phone, legacy, *, map_fault):
+    import desk_stamp
+    import thread_native
     from test_thread_wake import decide
+
+    if map_fault:
+        path = tmp_path / "desks.json"
+        path.write_text("{}")
+        path.chmod(0o600)
+        monkeypatch.setenv(desk_stamp.CONFIG_ENV, str(path))
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "devices.db")))
@@ -724,6 +749,20 @@ def test_plus_other_device_sends_and_files(tmp_path, monkeypatch, from_phone, le
             assert claim["actor_trusted"] and claim["actor_stream_id"] == "operator:" + sender_id
             assert ("_registered_chat" in json.loads(claim["meta_json"])) is not legacy
             final = await native_event(h, sid, REPLY, "assistant", "response")
+            if map_fault:
+                def progress(conn):
+                    cursor = conn.execute("""SELECT position FROM v2_thread_filing_state
+                        WHERE source='receipts'""").fetchone()
+                    return (cursor[0] if cursor else 0, tid in thread_native.unfiled(conn))
+
+                before = await ledger.write(progress)
+                assert before[1]
+                path.write_text("{")
+                await filing.tick()
+                assert await ledger.write(progress) == before
+                if legacy:
+                    ledger, filing = await restart(h, ledger)
+                path.write_text("{}")
             for _ in range(2):
                 await filing.tick()
             member = await h.store.read_feature(lambda c: c.execute(

@@ -209,6 +209,10 @@ test('expected waits: x letters read as waiting, keep their road place and never
   const member = { spec_id: 'w', status: 'blocked', blocked_line: 'Comparison runs to January.', next_line: 'Compare wake counts.', expected_wait: wait };
   assert.equal(readableItemKind(member), 'waiting');
   assert.equal(readableItemStage(member), 'Waiting');
+  const attended = { ...member, lead_seat: {}, seats: [{ activity: 'idle' as const }] };
+  assert.equal(readableItemKind(attended), 'waiting');
+  assert.equal(readableItemStage(attended), 'Waiting');
+  assert.equal(readableItemKind({ ...attended, open_questions: { count: 1 } }), 'needs');
   assert.equal(readableItemStage({ spec_id: 'b', status: 'blocked', blocked_line: 'Supplier outage.' }), 'Blocked');
   assert.equal(readableSentence(member), `Waiting until ${label}. Thirty-day comparison. Next check: Compare wake counts.`);
   assert.equal(readableQueuedLine(member), `Waiting until ${label}`);
@@ -218,6 +222,13 @@ test('expected waits: x letters read as waiting, keep their road place and never
   }
   assert.deepEqual(readableItemOrder([member, { spec_id: 'b', status: 'blocked' }, { spec_id: 'l', status: 'backlog' },
     { spec_id: 'd', status: 'completed' }]).map(row => row.member.spec_id), ['b', 'l', 'w', 'd']);
+});
+
+test('only observation details fall back to the full check, and a compact check still wins', () => {
+  const row = { spec_id: 'sample', status: 'waiting', next_line: null, next_action_text: 'Compare all results.' };
+  assert.equal(readable.readableWaitDetails(row).next, row.next_action_text);
+  assert.equal(readable.readableWaitDetails({ ...row, next_line: 'Compare.' }).next, 'Compare.');
+  assert.equal(readable.readableWaitDetails({ ...row, status: 'blocked' }).next, null);
 });
 
 test('stored waits keep their review and never absorb another blocker', async () => {

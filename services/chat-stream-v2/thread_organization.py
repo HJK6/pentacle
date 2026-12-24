@@ -21,7 +21,12 @@ VISIBLE_SOURCE = """NOT EXISTS (
 
 
 def unanswered(conn, stream, actor):
-    """Physical threads with work awaiting a reply, before canonical folding."""
+    """Return candidate physical thread IDs before canonical folding.
+
+    Saved routes and unfiled Chat receipts span all streams. Callers must
+    intersect with their authorized thread sources or visible registry rows.
+    The stream and actor arguments filter tagged inputs below.
+    """
     from thread_record import OUTSTANDING
 
     # V2 ownership follows the work tag on merge undo. A failed V1 launch
@@ -37,12 +42,13 @@ def unanswered(conn, stream, actor):
           AND answered_by_event_id IS NULL
           AND (error_code IS NULL OR error_code NOT IN ('not_delivered','failed_after_delivery'))
     """)}
-    from thread_native import unfiled
+    from thread_native import interrupted_unproven, unfiled
     result.update(unfiled(conn))
-    # Acknowledgement is not a final. Keep the original audience predicates
-    # on tagged assistant inputs and registered native Chat receipts.
-    result.update(row[0] for row in conn.execute(f"""
-        SELECT DISTINCT t.target_id FROM v2_thread_tags t
+    # Acknowledged inputs still await a final. Apply the audience checks to live tags.
+    for thread, source, request, interrupted in conn.execute(f"""
+        SELECT DISTINCT t.target_id,e.subject_stream,e.subject_id,
+            e.subject_kind='direct_message' AND e.detail='unanswered'
+        FROM v2_thread_tags t
         JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
         WHERE t.target_kind='thread' AND t.retired_at IS NULL
           AND {VISIBLE_SOURCE} AND {thread_home.VISIBLE_SUBJECT}
@@ -50,7 +56,9 @@ def unanswered(conn, stream, actor):
           OR (e.subject_kind='direct_message' AND EXISTS (
             SELECT 1 FROM v2_thread_filing_state f WHERE f.source='reply'
               AND f.subject_stream=e.subject_stream AND f.subject_id=e.subject_id AND {DIRECT_PENDING})))
-    """, (actor, stream)))
+    """, (actor, stream)):
+        if thread not in result and not (interrupted and interrupted_unproven(conn, source, request)):
+            result.add(thread)
     return result
 
 
@@ -250,6 +258,94 @@ def require_home_filing_scope(conn, ledger, identity, actor, generation, *, role
     return _home_filing_sources(conn, ledger, identity)
 
 
+LANE_NOTICE = "thread_lane"
+PROMPT_STALE = "thread_prompt_stale"
+# Producers whose exact unfiled lead may read lane_choices on its own contextual show.
+LANE_CHOICE_SOURCES = ("plus",)
+
+
+def _lane_source(source):
+    """Each lane prompt producer's filing-scope options and exact owner check. Unknown sources fail closed."""
+    if source == "plus":
+        import thread_chat
+        return {}, thread_chat.plus_lead
+    return None
+
+
+def lane_choices(conn, ledger):
+    """Only the ids and names of open lanes a lead can file into."""
+    return [dict(lane_id=row[0], title=row[1]) for row in conn.execute("""SELECT lane_id,title
+        FROM v2_assistant_composite_lanes WHERE stream_id=? AND work_state IN ('active','paused','blocked')
+        ORDER BY lane_id""", (ledger.composite_stream,))]
+
+
+def unfiled_lead(conn, ledger, identity, **scope):
+    """The exact current lead of a never-filed thread, with the same authority as its file command."""
+    import thread_leads
+
+    lead = thread_leads.current_lead(conn, identity)
+    if not lead:
+        return None
+    try:
+        require_home_filing_scope(conn, ledger, identity, lead["stream_id"], lead["generation"], role="seat", **scope)
+    except (KeyError, ValueError):
+        return None
+    # Any earlier filing, including an explicit clear or operator placement, is a choice.
+    if filing(conn, identity)["sequence"] or _declined(conn, identity):
+        return None
+    return lead
+
+
+def _declined(conn, identity):
+    return conn.execute("""SELECT 1 FROM v2_thread_filing_state
+        WHERE source='lane_declined' AND subject_id=?""", (identity,)).fetchone() is not None
+
+
+def _lane_lead(conn, ledger, identity, source):
+    entry = _lane_source(source)
+    if entry is None:
+        return None
+    scope, owner = entry
+    lead = unfiled_lead(conn, ledger, identity, **scope)
+    return lead if lead and owner(conn, ledger, identity) == lead else None
+
+
+def queue_lane_notice(conn, ledger, identity, notice_id, message, *, source, **metadata):
+    """One durable private lane prompt for the unfiled lead. Returns that lead when it was queued."""
+    from message_envelopes import build_notice_body
+    from store_routing import _insert_outbound_notice_conn
+
+    lead = _lane_lead(conn, ledger, identity, source)
+    if not lead or conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone():
+        return None
+    _insert_outbound_notice_conn(
+        conn, notice_id=notice_id, tell_id=notice_id, dedupe_key=notice_id, kind=LANE_NOTICE,
+        recipient_stream_id=lead["stream_id"], body=build_notice_body(notice_id, message),
+        metadata={**metadata, "source": source, "recipient_generation": lead["generation"], "thread_id": identity})
+    return lead
+
+
+def lane_notice_current(conn, ledger, notice):
+    """Delivery fence: the addressed generation still owns, leads and may file the still unfiled thread."""
+    meta = notice["metadata"]
+    meta = json.loads(meta) if isinstance(meta, str) else meta
+    lead = dict(stream_id=notice["recipient_stream_id"], generation=meta.get("recipient_generation"))
+    return _lane_lead(conn, ledger, meta.get("thread_id"), meta.get("source")) == lead
+
+
+def check_lane_input(ledger, owner, conn, tell_id, delivery):
+    """Pre-input fence: a filing or lead change committed after the claim makes the prompt stale."""
+    from sessions import VerbError
+
+    notice = conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id=?", (tell_id,)).fetchone()
+    meta = json.loads(notice["metadata"]) if notice else {}
+    if (not notice or notice["lease_owner"] != owner or notice["delivered_at"] or notice["terminal_at"]
+            or (delivery["to_stream_id"], delivery["notification_answer_generation"])
+            != (notice["recipient_stream_id"], meta.get("recipient_generation"))
+            or not lane_notice_current(conn, ledger, notice)):
+        raise VerbError(PROMPT_STALE, PROMPT_STALE, phase="not_started")
+
+
 def file_home_lane(conn, ledger, args, actor, generation, *, role):
     """The marked route authorizes only a strict, current home-lane edit."""
     registry.require_enabled(conn)
@@ -273,6 +369,11 @@ def file_home_lane(conn, ledger, args, actor, generation, *, role):
         raise ValueError("thread_filing_stale")
     result = prior if prior["home_lane"] == home else _record_filing(
         conn, identity, actor, generation, [home] if home is not None else [], None)
+    if home is None and not prior["sequence"] and any(_lane_lead(conn, ledger, identity, source) == dict(
+            stream_id=actor, generation=generation) for source in LANE_CHOICE_SOURCES):
+        # Clearing a never-filed lane records no filing, but the prompted lead has answered.
+        conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,subject_id)
+            VALUES ('lane_declined',?)""", (identity,))
     return {**result, "text": f"{identity} filed at sequence {result['sequence']}: {home or 'unassigned'}"}
 
 

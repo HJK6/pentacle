@@ -22,7 +22,7 @@ Wakes accept one positive duration or a future RFC3339 timestamp. Only an explic
 
 Without repeat, a selected trigger consumes once. A single immutable outbox notice may satisfy subscriptions to the same fact. Closing a child cancels pending inactivity work; a final report may still reach the original parent generation. Reparenting retires the old nonterminal work and starts a fresh baseline.
 
-Timers are evaluated after the ordinary reconciliation pass. A slow pass may delay enqueue; restart should enqueue an overdue active wake once for its live generation. Compare trigger, creation, and delivery timestamps to distinguish evaluation latency from delivery latency.
+Due wakes and the missed-wake alarm run every 60 seconds on their own loop, so a slow reconciliation pass does not delay them. Watches and fleet notices are evaluated after a pass, because they need its observations, and a slow pass may delay them. Restart should enqueue an overdue active wake once for its live generation. Compare trigger, creation, and delivery timestamps to distinguish evaluation latency from delivery latency.
 
 Tests should use synthetic ids, fixed clocks, and a disposable store. They should not depend on a private stream id, remote host, or deployment rollback command.
 

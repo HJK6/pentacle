@@ -494,6 +494,7 @@ def assemble_sessions(store, **kwargs) -> Sessions:
     """The one construction path for Sessions, shared by `run()` and tests.
     A bare `Sessions(...)` has no assistant policy."""
     from assistant_policy import AssistantPolicy
+    from close_waiting import CloseWaiting
     from notify import offline_close_notification
     from routing_integrity import overlay_inventory_episode
     from thread_ledger import ThreadLedger
@@ -511,6 +512,7 @@ def assemble_sessions(store, **kwargs) -> Sessions:
     sessions.hooks = SessionsHooks(
         # Local close is reachable before server assembly or ledger startup.
         close_blocked=ThreadLedger(store=store).close_blocked,
+        operator_waiting=CloseWaiting(store).ask,
         on_condition=condition, on_durable_condition=durable_condition,
         on_row_rebuilt=lambda sid, row: overlay_inventory_episode(sessions.store, sid, row),
         on_offline_close=lambda notify, deferred: offline_close_notification(notify, sessions.store, deferred),
@@ -645,6 +647,7 @@ def assemble_server(**kwargs) -> Server:
     server.lock_free_reads.add(CAPACITY_VERB)
     if isinstance(server.spawnctl, SpawnCtl):
         server.spawnctl.commissioner_claim = capacity.prepare_claim
+        server.spawnctl.home_launch = capacity.home_launch
         server.spawnctl.commissioner_refusal = capacity.pane_collision_before_refusal
     _attach_server_reactions(server)
     return server
@@ -969,6 +972,7 @@ async def run(args: argparse.Namespace) -> int:
             home_question_state=server._assistant_home_question_state,
             home_question_recover=server._recover_assistant_home_question,
             publication_attachments=server._assistant_publication_attachments,
+            dashboard_boards=server._dashboard_catalog_boards,
             voice_answers_validate=_validate_voice_answers,
             sessions=sessions,
         )
@@ -1198,6 +1202,7 @@ async def run(args: argparse.Namespace) -> int:
                     assistant_binding=assistant_composite.binding if assistant_composite.enabled else None,
                     chat_roots=_asset_chat_roots)
     server.handlers.update(assets.wire_handlers())
+    server.dashboard_catalog = assets.dashboard_boards
     # Report review cards: questions read report rows, and a report's publish and delete consult its card.
     notify.report_assets = assets
     assets.notify = notify
@@ -1305,9 +1310,8 @@ async def run(args: argparse.Namespace) -> int:
     server.handlers.update(screen_lease.wire_handlers())
 
     async def reconcile_callbacks():
-        # The alarm runs before tick so a late wake fired in this pass still alerts.
-        callbacks = [event_push.check_pin_drift, watch_wake.missed_wake_alarm,
-                     watch_wake.tick, capacity_retry.tick, account_runtime.tick, queued_send_now.tick]
+        callbacks = [event_push.check_pin_drift, watch_wake.tick,
+                     capacity_retry.tick, account_runtime.tick, queued_send_now.tick]
         if server.assistant_restore is not None:
             callbacks.append(server.assistant_restore.tick)
         await run_reconcile_callbacks(*callbacks)
@@ -1665,6 +1669,7 @@ async def run(args: argparse.Namespace) -> int:
         tasks.append(asyncio.create_task(reconciler.run_forever(), name="reconciler"))
         log.info("reconciler: every %.0fs, cap %d rows/pass, threshold %d checks",
                  rcfg.interval_s, rcfg.max_rows_per_pass, rcfg.threshold_checks)
+        tasks.append(asyncio.create_task(watch_wake.run_forever(), name="watch-wake"))
         # Fast working-state refresh: the reconcile sweep is the sole working
         # owner but runs only every ~60s, so a short turn never surfaces. This
         # loop drives that same owner for hot streams (an in-flight turn) on a

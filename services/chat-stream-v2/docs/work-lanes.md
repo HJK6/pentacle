@@ -378,6 +378,14 @@ that lane. The six publication kinds are `lane_started`, `lane_completed`,
 `lane_blocked`, `lane_unblocked`, `major_decision` and `milestone`. Their chat
 cards keep the existing text limit of 280 characters and the existing format.
 
+For whoever produces updates: the ten row kinds are a closed set for released
+clients. One row of an unknown kind makes the phone reject the whole page,
+because `parseWorkLaneUpdatesReply` requires every row to pass
+`parseWorkLaneFeedRow`, so a new kind needs the daemon to hold it back per
+client capability, or the clients to ship first. A new fact about an existing
+event goes out as an added field on a row, which clients pass through, or as
+an existing kind, for example as `milestone`.
+
 The additive table `v2_work_lane_updates` starts empty. The same transaction
 as the source change assigns an increasing integer `seq` and a unique
 `update_id` from the event or wait registration. It stores the fields shown
@@ -1235,7 +1243,7 @@ detail request takes no delta, event or member cursor or goal filter. It adds
 ID to slice ID) to the ordinary response. Member paging and the eight-goal
 inventory preview do not limit this read. Grouped CLI JSON has `lane_id`,
 `version`, `direct` and `slices`. Each slice includes its `goals`, possibly empty.
-Groups sort by folded name. Goals retain full detail order and fields including
+Slices come in the order they were created; a renamed slice keeps its place. Goals retain full detail order and fields including
 parking and waits. Older daemons lack the extension. Use `work-lane show` for
 ordinary detail until both components are upgraded.
 

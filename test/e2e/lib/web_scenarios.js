@@ -372,7 +372,7 @@ async function slotSurvivesCcReconnect(ctx) {
     await session.send('Page.addScriptToEvaluateOnNewDocument', { source: `
       (() => { const N = window.WebSocket;
         window.WebSocket = function(u, p){ const w = p===undefined ? new N(u) : new N(u, p);
-          try { if (String(u).endsWith('/cc')) window.__ccSocket = w; } catch(e){} return w; };
+          try { if (String(u).split('?')[0].endsWith('/cc')) window.__ccSocket = w; } catch(e){} return w; };
         window.WebSocket.prototype = N.prototype;
         window.WebSocket.CONNECTING=N.CONNECTING; window.WebSocket.OPEN=N.OPEN; window.WebSocket.CLOSING=N.CLOSING; window.WebSocket.CLOSED=N.CLOSED;
       })();` });
@@ -668,6 +668,7 @@ const SCENARIOS = [
   ...require('./next_picture_scenarios.cjs'),
   ['next-hosted-dashboards', require('./next_hosted_dashboards_scenario.cjs').nextHostedDashboards],
   ['next-dashboards-design-only', require('./next_dashboards_design_only_scenario.cjs').nextDashboardsDesignOnly],
+  ['next-dashboard-links', require('./next_dashboard_links_scenario.cjs').nextDashboardLinks],
   ['next-settings-width', require('./next_settings_scenarios').width],
   ['next-settings-mic', require('./next_settings_scenarios').mic],
   ['next-settings-scrollbars', require('./next_settings_scenarios').scrollbars],
@@ -715,6 +716,8 @@ const SCENARIOS = [
   ['next-typed-questions-daemon', require('./next_lanes_scenarios').nextTypedQuestionsDaemon],
   ['next-lanes-root', require('./next_lanes_scenarios').nextLanesRoot],
   ['next-lanes-projects', require('./next_lanes_scenarios').nextLanesProjects],
+  ['next-lanes-slices', require('./next_lanes_scenarios').nextLanesSlices],
+  ['next-lanes-side-by-side', require('./next_lanes_scenarios').nextLanesSideBySide],
   ['next-lanes-drill', require('./next_lanes_scenarios').nextLanesDrill],
   ['next-lanes-waiting', require('./next_lanes_scenarios').nextLanesWaiting],
   ['next-lanes-stop-layout', require('./next_lanes_scenarios').nextLanesStopLayout],
@@ -724,6 +727,8 @@ const SCENARIOS = [
   ['next-question-note', require('./next_lanes_scenarios').nextQuestionNote],
   ['next-question-focus', require('./next_lanes_scenarios').nextQuestionFocus],
   ['next-question-uncertain', require('./next_lanes_scenarios').nextQuestionUncertain],
+  // The feed scenario starts with no earlier lane updates. The lane-links fixture publishes a real update.
+  ['next-lanes-updates', require('./next_lanes_updates_scenario').nextLanesUpdates],
   ['next-lane-links', require('./next_lanes_e6_scenario').nextLaneLinks],
   ['next-lanes-phone', require('./next_lanes_phone_scenario').nextLanesPhone],
   ['next-lane-data-recovery', require('./next_lanes_late_scenarios').nextLaneDataRecovery],

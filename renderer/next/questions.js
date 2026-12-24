@@ -498,9 +498,30 @@ function createQuestions(options = {}) {
     });
   }
 
+  // A question placed on a lane keeps that place while the lane is read again: when the only reason it is unplaced is that
+  // the lane, still listed, has a members read that is not idle and holds no answer. Its first place needs a current read.
+  // A failed read's Retry goes with the kept place.
+  const keptPlacements = new Map();
+  function keepPlacements(lanes) {
+    const listed = new Set();
+    for (const item of [...projection.questions, ...projection.snoozed]) {
+      listed.add(item.id);
+      const kept = keptPlacements.get(item.id);
+      const lane = kept && lanes.find((candidate) => text(candidate?.lane_id) === kept.laneId);
+      const read = lane && safeRead(laneReads, kept.laneId, 'members');
+      if (item.placement.kind === 'lane' || item.placement.kind === 'lane_goal') keptPlacements.set(item.id, item.placement);
+      else if (read && item.placement.kind === 'unplaced' && kept.specId === item.specId && read.status !== 'idle' && !read.reply && !currentHeldRead(read, lane)) {
+        item.placement = { ...kept, retryReads: item.placement.retryReads, retryLaneIds: item.placement.retryLaneIds };
+      }
+      else keptPlacements.delete(item.id);
+    }
+    for (const id of [...keptPlacements.keys()]) if (!listed.has(id)) keptPlacements.delete(id);
+  }
+
   function computeProjection() {
     const data = currentData();
     projection = buildQuestionPlacement({ ...data, notifications: withLocalSnoozes(asArray(data.notifications)), laneReads });
+    keepPlacements(asArray(data.inventory?.lanes));
     let changed = false;
     for (const item of projection.snoozed) {
       if (snoozedIds.has(item.id)) continue;

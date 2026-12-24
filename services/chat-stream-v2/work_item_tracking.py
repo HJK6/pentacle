@@ -16,7 +16,7 @@ import work_expected_waits as expected_waits
 from outbound_notices import ensure_notice_marker
 from store_lifecycle_authority import configured, front_desk_principal
 from store_routing import _insert_outbound_notice_conn
-from store_work_index import _observed_record, _state_conn
+from store_work_index import _SPEC_ID_CHUNK, _observed_record, _state_conn
 from work_attendance import WORKING_STATUSES, attendance_desk_conn, attendance_ids, attendance_rows_conn, item_seat
 from work_lane_progress import member_status_behind, stale_interval_h
 from work_owed import owed_dispositions_conn
@@ -144,8 +144,22 @@ def timing(name, default):
     return value
 
 
-def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, question_specs, episode_phases=None):
-    state = _state_conn(conn)
+def decode_remaining(conn, state, decoded, episode_phases=None):
+    """Add the observations the lane rows did not decode, so ``decoded`` holds every stored item."""
+    remaining = [row[0] for row in conn.execute("SELECT spec_id FROM v2_work_item_observations")
+                 if row[0] not in decoded]
+    for start in range(0, len(remaining), _SPEC_ID_CHUNK):
+        chunk = remaining[start:start + _SPEC_ID_CHUNK]
+        with store_call_diag.episode_phase(episode_phases if start == 0 else None, "tracking_observation_query"):
+            rows = conn.execute("SELECT spec_id,record_json FROM v2_work_item_observations "
+                                f"WHERE spec_id IN ({','.join('?' for _ in chunk)})", chunk)
+        for row, record in store_call_diag.sampled_observation_rows(rows, episode_phases, "tracking", json.loads):
+            decoded[row[0]] = _observed_record(record, state)
+
+
+def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, question_specs, episode_phases=None,
+                         state=None, decoded=None):
+    state = state if state is not None else _state_conn(conn)
     seats = defaultdict(list)
     try:
         desk = attendance_desk_conn(conn)
@@ -171,14 +185,20 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, questio
     now = epoch(stamp)
     stale_before = now - stale_h * 3600
     select = " WHERE o.spec_id=?" if spec_id else ""
-    with store_call_diag.episode_phase(episode_phases, "tracking_observation_query"):
-        rows = conn.execute("""SELECT o.spec_id,o.record_json,d.until_at,d.deferred_by,d.reason,d.wait_kind,
-                            d.ended_at,d.ended_reason
-                            FROM v2_work_item_observations o LEFT JOIN v2_work_item_deferrals d USING (spec_id)""" + select,
-                            (spec_id,) if spec_id else ())
-    for row, decoded in store_call_diag.sampled_observation_rows(rows, episode_phases, "tracking", json.loads):
+    if decoded is None:
+        with store_call_diag.episode_phase(episode_phases, "tracking_observation_query"):
+            rows = conn.execute("""SELECT o.spec_id,o.record_json,d.until_at,d.deferred_by,d.reason,d.wait_kind,
+                                d.ended_at,d.ended_reason
+                                FROM v2_work_item_observations o LEFT JOIN v2_work_item_deferrals d USING (spec_id)""" + select,
+                                (spec_id,) if spec_id else ())
+        observed = ((row, _observed_record(record, state)) for row, record in
+                    store_call_diag.sampled_observation_rows(rows, episode_phases, "tracking", json.loads))
+    else:
+        deferrals = {row[0]: row for row in conn.execute(
+            "SELECT spec_id,NULL,until_at,deferred_by,reason,wait_kind,ended_at,ended_reason FROM v2_work_item_deferrals")}
+        observed = ((deferrals.get(identity, (identity, *(None,) * 7)), record) for identity, record in decoded.items())
+    for row, record in observed:
         identity, _, until_at, deferred_by, reason, wait_kind, ended_at, ended_reason = row
-        record = _observed_record(decoded, state)
         member = record["member"]
         conditions = uncertain[identity]
         deferral = dict(until_at=until_at, deferred_by=deferred_by, reason=reason, wait_kind=wait_kind,
@@ -258,7 +278,12 @@ def cause(condition, kind, ident, *, at=None, actor=None, generation=None, role=
                 gate_outcome=outcome or "legacy/unknown", gate_reason=reason, action=action)
 
 
-def collect(conn, lanes, stamp, *, spec_id=None, question_specs=None, episode_phases=None):
+def collect(conn, lanes, stamp, *, spec_id=None, question_specs=None, episode_phases=None,
+            snapshot=None, decoded=None):
+    """``snapshot`` and ``decoded`` come from the lane rows of the same transaction (the full pass only)."""
+    state = snapshot["state"] if snapshot is not None else None
+    if decoded is not None:
+        decode_remaining(conn, state, decoded, episode_phases)
     causes = defaultdict(dict)
     uncertain = defaultdict(set)
     for lane in sorted(lanes, key=lambda lane: lane["lane_id"]):
@@ -283,7 +308,7 @@ def collect(conn, lanes, stamp, *, spec_id=None, question_specs=None, episode_ph
                 role=proof.get("seat_role"), reason=proof.get("cause"),
                 gate="report_status_freshness" if proof else None, outcome=proof.get("outcome"),
                 action=f"Read agent-orch work-lane show {lane['lane_id']} --members and update this item's Status.")
-    unattended = unattended_work_conn(conn, spec_id=spec_id)
+    unattended = unattended_work_conn(conn, spec_id=spec_id, snapshot=snapshot, decoded=decoded)
     for item in unattended["omitted"]:
         uncertain[item["spec_id"]].add("unattended")
     for item in unattended["items"]:
@@ -301,7 +326,8 @@ def collect(conn, lanes, stamp, *, spec_id=None, question_specs=None, episode_ph
             role=evidence.get("seat_role"), generation=evidence.get("generation"),
             gate=evidence.get("gate"), outcome=evidence.get("cause"),
             action="Put a lead on the item or move it out of in progress.")
-    item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, question_specs, episode_phases)
+    item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, question_specs, episode_phases,
+                         state, decoded)
     debts = defaultdict(list)
     owed = owed_dispositions_conn(conn, now=epoch(stamp), spec_id=spec_id)
     for debt in owed["items"]:
@@ -568,9 +594,11 @@ def _copy_to_desk(conn, last, meta, lead, desk, stamp, *, lane):
     return True
 
 
-def reconcile(conn, lanes, stamp, repeat_seconds=None, *, question_specs=None, episode_phases=None):
+def reconcile(conn, lanes, stamp, repeat_seconds=None, *, question_specs=None, episode_phases=None,
+              snapshot=None, decoded=None):
     expected_waits.end_invalid_conn(conn, stamp, question_specs)
-    observed, uncertain, available = collect(conn, lanes, stamp, question_specs=question_specs, episode_phases=episode_phases)
+    observed, uncertain, available = collect(conn, lanes, stamp, question_specs=question_specs,
+                                             episode_phases=episode_phases, snapshot=snapshot, decoded=decoded)
     apply_grace(conn, observed, uncertain, available, stamp, persist=True)
     if repeat_seconds is None:
         repeat_seconds = timing("WORK_ALERT_REPEAT_S", REPEAT_SECONDS)

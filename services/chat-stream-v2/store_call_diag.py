@@ -143,7 +143,8 @@ FEATURE_GROUPS = (
     ("retro_guidance", ("RetroGuidance.",)),
     ("mirror_lookup", ("Store.assistant_mirror_event",)),
     ("lane_lifecycle", ("_WorkLanesStoreMixin.reconcile_lane_lifecycle",)),
-    ("watch_wake", ("_WatchWakeStoreMixin.evaluate_watch_wake", "_WatchWakeStoreMixin.missed_wake_alarm")),
+    ("watch_wake", ("_WatchWakeStoreMixin.evaluate_watch_wake", "_WatchWakeStoreMixin.missed_wake_alarm",
+                    "_WatchWakeStoreMixin.wakes_due.")),
     ("window_schedule", ("WindowSchedule.run_forever.locals.due", "WindowSchedule.materialise_due_recurring.locals.due")),
     ("owed_items", ("OwedItems.tick",)),
     ("thread_promise_notices", ("thread_promise_notices.",)),
@@ -166,6 +167,7 @@ FEATURE_GROUPS = (
     ("work_projects", ("WorkProjects.",)),
     ("commissioner_capacity", ("CommissionerCapacity.",)),
     ("question_guard", ("QuestionGuard.",)),
+    ("close_waiting", ("CloseWaiting.",)),
 )
 _GROUPED = tuple(prefix for _, prefixes in GROUPS + FEATURE_GROUPS for prefix in prefixes)
 #: The chat core (see FEATURE-RULES.md). A call from any other module that matches

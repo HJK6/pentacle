@@ -1,13 +1,14 @@
 'use strict';
 
 const { lanesMapStates, mapSwing, projectConnector, projectDotAt } = require('../../pentacle-chat-core/src/services/lanesMap.ts');
-const { readableAge } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
+const { readableAge, readableLastActivity } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
 
 // The lanes map of the lanes card: the phone's map (`lanesMapStates` and its two-circle plan, drawn here as DOM over one
 // inline SVG), 440 wide whatever the card's width. A project opens in place; only the map is redrawn, for 460 ms.
 
 const MAP_WIDTH = 440;
 const MOVE_MS = 460;
+const FINISH_MARGIN_MS = 120;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const OUTER_SIZE = 40;
 const LAMP_PATH = 'M4 26 C9 29 13 30 18 30.5 C28 31 40 31 46 30.5 C50.5 31.5 51.5 35.5 48 38.5 C44 42.5 36 44.5 30 44.5 C22 44.5 14 41.5 11 37.5 C8 33.5 6 30 4 26 Z M25.5 30.5 C25.5 23 38.5 23 38.5 30.5 M29.5 23.4 C29.5 21.4 34.5 21.4 34.5 23.4 M47 31 C57 29 59.5 39.5 51 41.5 C48.3 42.1 47.7 39.8 49.6 38.8 M30 44.5 L29.2 49 M34 44.5 L34.8 49 M26 51.5 C27 49 37 49 38 51.5';
@@ -53,25 +54,31 @@ function mapFrame(states, from, to, t, { reduced = false } = {}) {
     const ids = states.dots[place.node.id], index = ids ? ids.indexOf(laneId) : -1;
     return index >= 0 ? projectDotAt(place, place.ring === 'in' ? plan.size : OUTER_SIZE, index, ids.length) : place;
   };
+  // An outer place an opened inner project's names would cover steps back: it fades where it stands, at its own size, and a
+  // place that returns fades in at its place in the new state. A place absent at one end counts as it is at the other, so one
+  // stepped back and then folded stays hidden. While it is stepped back it cannot be pressed or focused.
+  const backA = new Set((states.back && states.back[from]) || []), backB = new Set((states.back && states.back[to]) || []);
+  const hiddenA = id => backA.has(id) || (!A[id] && backB.has(id)), hiddenB = id => backB.has(id) || (!B[id] && backA.has(id));
   const positions = new Map();
   const nodes = [];
   const links = [];
   for (const id of new Set([...Object.keys(A), ...Object.keys(B)])) {
     const a = A[id], b = B[id];
     const source = a || (b && b.node.group ? A[b.node.group] : b), target = b || (a && a.node.group ? B[a.node.group] : a);
-    if (!source || !target) continue;
-    const start = !a && b ? atDot(source, id) : source, end = !b && a ? atDot(target, id) : target;
+    if (!source || !target || (hiddenA(id) && hiddenB(id))) continue;
+    const back = hiddenB(id), still = hiddenA(id) !== back ? (back ? source : target) : null;
+    const start = still || (!a && b ? atDot(source, id) : source), end = still || (!b && a ? atDot(target, id) : target);
     const current = b || a, entry = current.node.entry, isProject = !!entry.project && !current.node.group;
-    if (reduced && !b) continue;
+    if (reduced && (!b || back)) continue;
     const point = mapSwing(start, end, t), size = current.ring === 'in' ? plan.size : OUTER_SIZE;
-    const small = 9 / size;
-    const opacity = isProject ? (!a ? clamp((t - 0.45) / 0.55) : !b ? clamp(1 - t / 0.45) : 1) : !b ? clamp((1 - t) / 0.12) : 1;
-    const scale = !a ? mix(isProject ? 0.55 : small, 1, t) : !b ? mix(1, isProject ? 0.55 : small, isProject ? clamp(t / 0.45) : t) : 1;
-    const label = !a ? clamp((t - (isProject ? 0.7 : 0.5)) / (isProject ? 0.3 : 0.5)) : !b ? clamp(1 - t / 0.3) : 1;
+    const small = 9 / size, shown = still ? (back ? 1 - t : t) : null;
+    const opacity = still ? shown : isProject ? (!a ? clamp((t - 0.45) / 0.55) : !b ? clamp(1 - t / 0.45) : 1) : !b ? clamp((1 - t) / 0.12) : 1;
+    const scale = still ? 1 : !a ? mix(isProject ? 0.55 : small, 1, t) : !b ? mix(1, isProject ? 0.55 : small, isProject ? clamp(t / 0.45) : t) : 1;
+    const label = still ? 1 : !a ? clamp((t - (isProject ? 0.7 : 0.5)) / (isProject ? 0.3 : 0.5)) : !b ? clamp(1 - t / 0.3) : 1;
     if (opacity <= 0) continue;
     positions.set(id, point);
     nodes.push({
-      id, x: plan.cx + point.x, y: plan.cy + point.y, size, scale, opacity, label, ring: current.ring, entry, isProject,
+      id, x: plan.cx + point.x, y: plan.cy + point.y, size, scale, opacity, label, ring: current.ring, entry, isProject, back, going: !b,
       group: current.node.group || null, dots: isProject ? states.dots[id] || [] : null, place: current,
       hideDots: isProject && ((!!a && !b) || (!a && !!b && t < 1)),
     });
@@ -82,46 +89,66 @@ function mapFrame(states, from, to, t, { reduced = false } = {}) {
     const ux = point.x / distance, uy = point.y / distance, half = plan.size / 2, outer = current.ring === 'out';
     const edge = OUTER_SIZE / 2 + (entry.project ? 11 : 2);
     links.push({
-      id, kind: entry.cls === 'working' ? 'working' : entry.cls === 'moving' ? 'moving' : 'quiet', outer, opacity: !a ? t : !b ? 1 - t : 1,
+      id, kind: entry.cls === 'working' ? 'working' : entry.cls === 'moving' ? 'moving' : 'quiet', outer, opacity: still ? shown : !a ? t : !b ? 1 - t : 1,
       from: outer ? { x: plan.cx + point.x - ux * (edge + 14), y: plan.cy + point.y - uy * (edge + 14) } : { x: plan.cx + ux * half, y: plan.cy + uy * half },
       to: outer ? { x: plan.cx + point.x - ux * edge, y: plan.cy + point.y - uy * edge } : { x: plan.cx + point.x - ux * half, y: plan.cy + point.y - uy * half },
     });
   }
-  const arcs = [...new Set([from, to])].filter(Boolean).flatMap(id => {
+  // An open project's line and its name are drawn apart, as on the phone: a project with no line still has its name (F1).
+  const opened = [...new Set([from, to])].filter(Boolean);
+  const arcs = opened.flatMap(id => {
     const d = projectConnector(states.dots[id] || [], positions, plan.cx, plan.cy);
-    if (!d) return [];
     const entering = id === to;
-    const name = states.names[id];
-    return [{
-      id,
-      d,
-      opacity: 0.7 * (entering ? clamp((t - 0.2) / 0.6) : clamp(1 - (t - 0.2) / 0.6)),
-      name: name ? { title: name.title, x: plan.cx + name.x, y: plan.cy + name.y, opacity: entering ? clamp((t - 0.6) / 0.4) : clamp(1 - t / 0.4) } : null,
-    }];
+    return d ? [{ id, d, opacity: 0.7 * (entering ? clamp((t - 0.2) / 0.6) : clamp(1 - (t - 0.2) / 0.6)) }] : [];
   });
-  return { plan, nodes, links, arcs };
+  const names = opened.flatMap(id => {
+    const name = states.names[id];
+    const entering = id === to;
+    return name ? [{ id, title: name.title, x: plan.cx + name.x, y: plan.cy + name.y, opacity: entering ? clamp((t - 0.6) / 0.4) : clamp(1 - t / 0.4) }] : [];
+  });
+  // +N is a place like any other, named in back as +busy or +quiet. Shown in both states it stands at its place in the new
+  // state; shown in one only (stepped back, or not in that state's plan) it fades in or out at that state's place. While it goes
+  // it cannot be pressed or focused.
+  const chipsOf = key => new Map(((states.plans[key] || states.plans['']).outer || []).filter(place => place.kind === 'more').map(place => [`+${place.tone}`, place]));
+  const chipsA = chipsOf(from), chipsB = chipsOf(to);
+  const chips = [...new Set([...chipsB.keys(), ...chipsA.keys()])].flatMap(id => {
+    const a = chipsA.get(id), b = chipsB.get(id);
+    const shownA = !!a && !backA.has(id), shownB = !!b && !backB.has(id);
+    // As the phone: one that goes stays where it was and keeps its count; otherwise the end's place (F0).
+    const place = shownB ? b : a || b;
+    if ((!shownA && !shownB) || (reduced && !shownB)) return [];
+    const opacity = shownA && shownB ? 1 : shownB ? t : 1 - t;
+    return opacity > 0 ? [{ tone: place.tone, ids: place.ids, x: place.x, y: place.y, opacity, back: !shownB }] : [];
+  });
+  return { plan, nodes, links, arcs, names, chips };
 }
 
-/** The line under a node's name: a busy node's time, a quiet inner project's or opened lane's class word, nothing else. */
+/**
+ * The line under a node's name: a busy node's time, a quiet inner project's or opened lane's class word, nothing else. A
+ * lane of an opened project shows its own time, not its project's.
+ */
 function nodeWord(node, now) {
   const { entry } = node;
   if (node.ring === 'out') return '';
   if (isBusy(entry.cls)) {
-    const age = readableAge(entry.stamp, now);
+    const member = node.group && entry.lanes[0];
+    // As the shared plan reads a lane's stamp: the one it was given, else its last activity.
+    const age = readableAge(member ? (member.stamp === undefined ? readableLastActivity(member.lane, member.cls) : member.stamp) : entry.stamp, now);
     return age ? `${age} ago` : '';
   }
   if (node.isProject || node.group) return entry.cls;
   return '';
 }
 
-function createLanesMap({ doc = globalThis.document, mark, reduced = () => false, now = () => Date.now(), onLane, onMore, schedule = fn => globalThis.requestAnimationFrame(fn), stamp = () => globalThis.performance.now() } = {}) {
+function createLanesMap({ doc = globalThis.document, mark, reduced = () => false, now = () => Date.now(), onLane, onMore, schedule = fn => globalThis.requestAnimationFrame(fn), stamp = () => globalThis.performance.now(), timers = globalThis } = {}) {
   const root = el(doc, 'div', 'next-lanes-map');
   root.dataset.testid = 'next-lanes-map';
   root.dataset.open = '';
-  let entries = [], states = null, width = MAP_WIDTH, open = '', from = '', to = '', t = 1, token = 0;
+  let entries = [], states = null, width = MAP_WIDTH, open = '', from = '', to = '', t = 1, token = 0, finish = null;
 
-  const projectMark = (entry, size, on) => mark({ project: entry.project, entry, size, on });
-  const laneMark = (entry, size, on) => mark({ lane: entry.lanes[0] && entry.lanes[0].source, entry, size, on });
+  // A mark on the map is the phone's map mark: `ring` says which circle, and a quiet one is a hairline round its icon.
+  const projectMark = (entry, size, on, ring) => mark({ project: entry.project, entry, size, on, ring, quiet: !on });
+  const laneMark = (entry, size, on, ring) => mark({ lane: entry.lanes[0] && entry.lanes[0].source, entry, size, on, ring, quiet: !on });
 
   function draw() {
     if (!states) return;
@@ -133,18 +160,20 @@ function createLanesMap({ doc = globalThis.document, mark, reduced = () => false
     const svg = svgEl(doc, 'svg', { class: 'next-lanes-links', 'aria-hidden': 'true', width, height: plan.height, viewBox: `0 0 ${width} ${plan.height}` }, root);
     svgEl(doc, 'circle', { class: 'orb', cx: plan.cx, cy: plan.cy, r: plan.radius }, svg);
     if (plan.outerRadius) svgEl(doc, 'circle', { class: 'orb outer', cx: plan.cx, cy: plan.cy, r: plan.outerRadius, 'data-testid': 'next-lanes-map-outer' }, svg);
+    // The single ring of a fleet with no projects has a faint ellipse round it, as on the phone.
+    else if (!entries.some(entry => entry.project)) svgEl(doc, 'ellipse', { class: 'orb ellipse', cx: plan.cx, cy: plan.cy, rx: 158, ry: 164, 'data-testid': 'next-lanes-map-ellipse' }, svg);
     for (const arc of frame.arcs) svgEl(doc, 'path', { class: 'arc', d: arc.d, opacity: arc.opacity }, svg);
     for (const link of frame.links) {
       svgEl(doc, 'line', {
+        // The dashes belong to a working link; only their drift stops under reduced motion.
         class: `link ${link.kind}${link.kind === 'working' && !reduced() ? ' march' : ''}`, x1: link.from.x, y1: link.from.y, x2: link.to.x, y2: link.to.y,
         opacity: (link.kind === 'working' ? 1 : link.kind === 'moving' ? 0.5 : 0.22) * link.opacity,
       }, svg);
     }
-    for (const arc of frame.arcs) {
-      if (!arc.name) continue;
+    for (const item of frame.names) {
       const name = el(doc, 'span', 'next-lanes-arc', root);
-      name.textContent = arc.name.title;
-      name.style.cssText = `left:${arc.name.x}px;top:${arc.name.y}px;opacity:${arc.name.opacity}`;
+      name.textContent = item.title;
+      name.style.cssText = `left:${item.x}px;top:${item.y}px;opacity:${item.opacity}`;
     }
     const hub = el(doc, 'button', 'next-lanes-hub', root);
     hub.type = 'button';
@@ -152,42 +181,59 @@ function createLanesMap({ doc = globalThis.document, mark, reduced = () => false
     hub.setAttribute('aria-label', 'Close project');
     hub.tabIndex = open ? 0 : -1;
     hub.style.cssText = `left:${plan.cx}px;top:${plan.cy}px;width:${plan.hub}px;height:${plan.hub}px`;
-    hub.appendChild(lamp(doc, Math.round(plan.hub * 0.62)));
+    hub.appendChild(lamp(doc, Math.round(plan.hub * 0.6)));
     for (const node of frame.nodes) drawNode(node, plan);
-    for (const place of plan.outer || []) {
-      if (place.kind !== 'more') continue;
+    for (const place of frame.chips) {
       const chip = el(doc, 'button', `next-lanes-node rim next-lanes-more ${place.tone}`, root);
       chip.type = 'button';
       chip.dataset.more = place.ids.join(' ');
       chip.dataset.testid = `next-lanes-map-more-${place.tone}`;
-      chip.setAttribute('aria-label', `${place.ids.length} more ${place.tone === 'busy' ? 'in progress' : 'quiet'}`);
+      chip.setAttribute('aria-label', `${place.ids.length} more lanes`);
       chip.textContent = `+${place.ids.length}`;
-      chip.style.cssText = `left:${place.x}px;top:${place.y}px;width:${OUTER_SIZE}px;height:${OUTER_SIZE}px;opacity:${t}`;
+      chip.style.cssText = `left:${place.x}px;top:${place.y}px;width:${OUTER_SIZE}px;height:${OUTER_SIZE}px;opacity:${place.opacity}`;
+      if (place.back) stepBack(chip);
     }
     root.dataset.open = t === 1 ? open : 'moving';
   }
 
+  /** A place that steps back or leaves is still drawn while it fades, but cannot be pressed, focused or read out. */
+  function stepBack(button) {
+    button.disabled = true;
+    button.tabIndex = -1;
+    button.dataset.back = '';
+    button.setAttribute('aria-hidden', 'true');
+  }
+
   function drawNode(node, plan) {
     const { entry } = node, on = isBusy(entry.cls), inner = node.ring === 'in';
-    const button = el(doc, 'button', `next-lanes-node${inner ? '' : ' rim'}${on ? ' on' : ''}${node.isProject ? ' proj' : ''}`, root);
+    const button = el(doc, 'button', `next-lanes-node${inner ? '' : ' rim'}${on ? ' on' : ''}${node.isProject ? ' proj' : ''}${node.size === 52 ? ' big' : ''}`, root);
+    const word = nodeWord(node, now());
+    // The needs-you mark is spoken in the place's name, which replaces its children's (F8).
+    const asks = entry.question && on ? ', Needs you' : '';
     button.type = 'button';
     if (node.isProject) {
       button.dataset.proj = node.id;
       button.dataset.testid = `next-lanes-map-project-${node.id}`;
-      button.setAttribute('aria-label', `${entry.title}, project, ${entry.lanes.length} ${entry.lanes.length === 1 ? 'lane' : 'lanes'}`);
+      button.setAttribute('aria-label', `${entry.title}, project, ${entry.lanes.length} ${entry.lanes.length === 1 ? 'lane' : 'lanes'}${asks}`);
     } else {
       button.dataset.lane = node.id;
       button.dataset.testid = `next-lanes-map-lane-${node.id}`;
       if (open && node.group !== open) button.dataset.mapout = '';
-      button.setAttribute('aria-label', entry.title);
+      // An inner lane is spoken with the word under its name, an outer one by its name alone.
+      button.setAttribute('aria-label', `${inner && word ? `${entry.title}, ${word}` : entry.title}${asks}`);
     }
     button.style.cssText = `left:${node.x}px;top:${node.y}px;opacity:${node.opacity};transform:translate(-50%,-50%) scale(${node.scale})`;
+    if (node.back || node.going) stepBack(button);
     const ring = el(doc, 'span', 'next-lanes-ring', button);
     ring.style.cssText = `width:${node.size}px;height:${node.size}px`;
-    ring.appendChild(node.isProject ? projectMark(entry, node.size, on) : laneMark(entry, node.size, on));
+    ring.appendChild(node.isProject ? projectMark(entry, node.size, on, inner ? 'inner' : 'outer') : laneMark(entry, node.size, on, inner ? 'inner' : 'outer'));
+    // A project's dotted round stays while it opens or closes; only its dots are hidden then.
+    if (node.isProject) {
+      const box = node.size + 18;
+      const halo = svgEl(doc, 'svg', { class: 'halo', 'aria-hidden': 'true', width: box, height: box, viewBox: `0 0 ${box} ${box}` }, ring);
+      svgEl(doc, 'circle', { cx: box / 2, cy: box / 2, r: node.size / 2 + 7, fill: 'none', stroke: 'currentColor', 'stroke-dasharray': '1.5 3.5' }, halo);
+    }
     if (node.isProject && !node.hideDots) {
-      const halo = svgEl(doc, 'svg', { class: 'halo', 'aria-hidden': 'true', width: node.size + 14, height: node.size + 14, viewBox: `0 0 ${node.size + 14} ${node.size + 14}` }, ring);
-      svgEl(doc, 'circle', { cx: (node.size + 14) / 2, cy: (node.size + 14) / 2, r: (node.size + 14) / 2 - 0.5, fill: 'none', stroke: 'currentColor', 'stroke-dasharray': '1.5 3.5' }, halo);
       const hubPoint = { x: node.x - plan.cx, y: node.y - plan.cy };
       node.dots.forEach((id, index) => {
         const member = entry.lanes.find(item => item.lane.lane_id === id);
@@ -201,26 +247,28 @@ function createLanesMap({ doc = globalThis.document, mark, reduced = () => false
     }
     if (entry.question && on) {
       const q = el(doc, 'i', 'next-lanes-q', ring);
-      q.setAttribute('aria-label', 'Needs you');
+      q.setAttribute('aria-hidden', 'true');
       q.dataset.testid = `next-lanes-map-needs-you-${node.id}`;
       q.textContent = '?';
     }
     const label = el(doc, 'span', 'next-lanes-lbl', button);
     label.style.opacity = String(node.label);
-    el(doc, 'strong', '', label).textContent = entry.title;
-    const word = nodeWord(node, now());
-    if (word) el(doc, 'span', 'age', label).textContent = word;
+    // The name's ground is on the inner span, so it is drawn line by line.
+    el(doc, 'span', '', el(doc, 'strong', '', label)).textContent = entry.title;
+    if (word) el(doc, 'span', `age${entry.cls === 'working' ? ' working' : ''}`, label).textContent = word;
   }
 
   function settle() {
     token += 1;
     from = to;
     t = 1;
+    if (finish !== null) { timers.clearTimeout(finish); finish = null; }
   }
 
   /** Move to project `next` ('' closes), as the phone does: the project being left is where the move starts from. */
   function move(next) {
     if (!states || next === open || (next && !states.plans[next])) return;
+    if (finish !== null) { timers.clearTimeout(finish); finish = null; }
     token += 1;
     const mine = token;
     from = to; to = next; open = next; t = 0;
@@ -236,11 +284,14 @@ function createLanesMap({ doc = globalThis.document, mark, reduced = () => false
     };
     draw();
     schedule(step);
+    // The move ends on its own clock too, so a frame that never comes cannot leave it half done (F5).
+    finish = timers.setTimeout(() => { if (mine !== token) return; finish = null; settle(); draw(); }, MOVE_MS + FINISH_MARGIN_MS);
+    if (finish && typeof finish.unref === 'function') finish.unref();
   }
 
   root.addEventListener('click', event => {
     const target = event.target && event.target.closest ? event.target : null;
-    if (!target) return;
+    if (!target || target.closest('[data-back]')) return;
     const more = target.closest('[data-more]');
     if (more) { if (onMore) onMore(more.dataset.more.split(' ')); return; }
     const project = target.closest('[data-proj]');
@@ -273,7 +324,7 @@ function createLanesMap({ doc = globalThis.document, mark, reduced = () => false
     close() { move(''); },
     reset() { open = ''; from = ''; to = ''; settle(); draw(); },
     entries() { return entries; },
-    destroy() { token += 1; root.replaceChildren(); },
+    destroy() { settle(); root.replaceChildren(); },
   };
 }
 

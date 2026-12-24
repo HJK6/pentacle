@@ -91,6 +91,7 @@ from submission_events import (
 from v2_runtime import iso_now
 
 import launch
+from cursor_admission import cursor_refusal
 
 
 from _shared.spawn_profiles import (  # noqa: E402
@@ -104,7 +105,7 @@ from _shared.spawn_profiles import (  # noqa: E402
 )
 from store_specs import EXPLICIT_GRANTS  # noqa: E402
 from work_attendance import CARRIED_KEYS, grant_class, settle_spawn_grants_conn, successor_grants_conn  # noqa: E402
-from store import STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
+from store import FeatureReadTimeout, StoreReadBusy, STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.spawnctl")
 
@@ -336,6 +337,15 @@ def _launch_payload(msg: dict[str, Any]) -> dict[str, Any]:
     return msg
 
 
+def _replay_eligible(recorded: dict[str, Any] | None) -> bool:
+    """A key's record that an exact retry replays: the store's live/retained rule."""
+    if recorded is None:
+        return False
+    prior = recorded["row"]
+    return (recorded["kind"] == "terminal" or float(prior.get("expires_at") or 0) >= time.time()
+            or bool(prior.get("tmux_created")) or prior.get("payload") is not None)
+
+
 def authority_restore_request(msg: dict[str, Any]) -> bool:
     """The daemon's own authority restore (assistant_authority_restore.AuthorityRestore.step).
 
@@ -464,6 +474,7 @@ class SpawnCtl:
         self.token_telemetry = token_telemetry or SeatTokenTelemetry()
         self.hooks = SpawnCtlHooks()
         self.commissioner_claim = None
+        self.home_launch = None
         self.commissioner_refusal = None
         # Per-reserved-stream submit-key count used to make failure evidence
         # truthful. Stream reservations prevent two live confirmations from
@@ -961,15 +972,18 @@ class SpawnCtl:
         """``_lane_admission`` decides provisioning only for an assigned binding."""
         return bool(effective_assignment(binding)) and self._provisioning_form(msg, role)
 
-    async def _lane_admission(self, msg, binding, role, *, scheduling=False):
-        """The same guard covers new work, supporting work, resume and scheduled fire."""
+    async def _lane_admission(self, msg, binding, role, *, scheduling=False, question_refusal=None):
+        """The same guard covers new work, supporting work, resume and scheduled fire.
+
+        Given the question's refusal already, it never admits: it raises that refusal,
+        after the lane's own when both refuse."""
         # A guarded start waits on its question whatever its lane binding, so this
         # runs before the unassigned return (spec_pentacle__chat_answer_dependency_2026_12).
-        try:
-            await self._question_admission(msg)
-            question_refusal = None
-        except VerbError as exc:
-            question_refusal = exc
+        if question_refusal is None:
+            try:
+                await self._question_admission(msg)
+            except VerbError as exc:
+                question_refusal = exc
         spec = effective_assignment(binding)
         if not spec:
             if question_refusal:
@@ -1006,6 +1020,46 @@ class SpawnCtl:
         elif any(msg.get(field) is not None for field in
                  ("question_id", "question_permit_value", "question_confirm_token")):
             raise VerbError("question_guard_unsupported", "this daemon cannot hold a start on a question")
+
+    async def _refuse_before_contact(self, msg, host, local_host, name) -> None:
+        """Refuse a start to another machine that local records already refuse, before
+        that machine is contacted: lane reason first, question second, as admission
+        reports them (spec_pentacle__question_guard_before_reachability_probe_2026_12).
+
+        This check is an extra: a key with a record that can be replayed, or a busy
+        or late reader, leaves the start to today's path."""
+        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+        if key and _replay_eligible(await self.store.spawn_record_for_key(host, key)):
+            return
+        guard = getattr(self, "question_guard", None)
+        if guard is not None:
+            try:
+                refusal = await guard.early_refusal(msg)
+            except (FeatureReadTimeout, StoreReadBusy):
+                return
+        else:
+            try:
+                await self._question_admission(msg)
+                return
+            except VerbError as exc:
+                refusal = exc
+        if refusal is None:
+            return
+        # The guard refuses here only before a permit, so nothing was admitted for
+        # this key; a record that appeared meanwhile still takes the full path.
+        if key and _replay_eligible(await self.store.spawn_record_for_key(host, key)):
+            return
+        binding = await self._resolve_spec_binding(msg, host, name)
+        await self._lane_admission(msg, binding, msg.get("role"), question_refusal=refusal)
+
+    def require_known_host(self, host: str, local_host: str, what: str) -> None:
+        """Today's refusal of a target outside the host pool, before any probe."""
+        if host == local_host:
+            return
+        if self.hosts is None:
+            raise VerbError("unsupported_host", "v2 spawn is localhost-only")
+        if not self.hosts.known(host):
+            raise VerbError("unsupported_host", f"{host} is not a configured peer for v2 {what}")
 
     async def work_checkpoint_warning(self, msg: dict[str, Any], stream_id: str) -> dict[str, Any] | None:
         """A5: report the assignment's display deficiencies; never a refusal."""
@@ -1231,13 +1285,58 @@ class SpawnCtl:
                 raise VerbError("resume_foreign_target", "Codex rollout conflicts with retained identity")
         raise VerbError("resume_target_probe_failed", "target-host Codex rollout could not be verified")
 
+    async def _cursor_resume_target(
+        self, msg: dict[str, Any], host: str, tmux: "tmux_transport.Tmux", session_id: str,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        """Reopen the one closed stream whose current Cursor session id is ``session_id``.
+
+        The stored launch binding supplies the chat and folder. A stream's older
+        session ids are not accepted, so only the owning stream can run the chat.
+        """
+        def refuse(code: str) -> VerbError:
+            return VerbError(code, cursor_refusal(code))
+
+        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+        if key:
+            recorded = await self.store.spawn_record_for_key(host, key)
+            row = (recorded or {}).get("row") or {}
+            opened = (await self.store.fetch_session(host, str(row.get("session_name") or ""))
+                      if row.get("request_payload_hash") == self._spawn_payload_hash(msg) else None)
+            if opened and opened.get("status") == "open":
+                # A retry of the same resume returns the seat it opened while
+                # that seat is open; once closed again, this id is an older one.
+                raise _DeliveredCodexResume(await self._reply_from_replay(
+                    host, str(row.get("request_id") or key), recorded["kind"], row, key))
+        if host != self.sessions.local_host:
+            raise refuse("cursor_remote_unsupported")
+        matches = [row for row in await self.store.list_sessions(status=None)
+                   if row.get("provider") == "cursor" and row.get("claude_session_id") == session_id]
+        if len(matches) != 1 or matches[0].get("host") != host:
+            raise refuse("cursor_resume_not_found")
+        prior = matches[0]
+        stored = prior.get("observer_binding")
+        binding = stored.get("cursor") if isinstance(stored, dict) else None
+        try:
+            if (not isinstance(binding, dict) or binding.get("session_id") != session_id
+                    or str(uuid.UUID(str(binding.get("chat_id")))) != binding.get("chat_id")
+                    or not os.path.isabs(str(binding.get("cwd") or ""))):
+                raise ValueError()
+        except ValueError:
+            raise refuse("cursor_resume_not_found") from None
+        name = str(prior["session_name"])
+        if prior.get("status") != "closed" or await tmux.session_state(name) != "gone":
+            raise refuse("cursor_resume_still_open")
+        if msg.get("cwd") is not None and os.path.realpath(str(msg["cwd"])) != binding["cwd"]:
+            raise refuse("cursor_resume_cwd_mismatch")
+        return name, "", binding["cwd"], prior
+
     async def _resolve_resume_target(
         self, msg: dict[str, Any], host: str, tmux: "tmux_transport.Tmux",
     ) -> tuple[str, str, str, dict[str, Any] | None]:
         session_id = self._canonical_resume_id(msg.get("resume_session_id"))
         provider = str(msg.get("provider") or "").strip()
-        if provider not in {"claude", "codex"}:
-            raise VerbError("resume_unsupported_provider", "only Claude and Codex sessions can resume")
+        if provider not in {"claude", "codex", "cursor"}:
+            raise VerbError("resume_unsupported_provider", "only Claude, Codex and Cursor sessions can resume")
         if str(msg.get("command") or "").strip():
             raise VerbError(
                 "resume_requires_native_launch",
@@ -1259,6 +1358,8 @@ class SpawnCtl:
 
         if provider == "codex":
             return await self._codex_resume_target(msg, host, tmux, session_id)
+        if provider == "cursor":
+            return await self._cursor_resume_target(msg, host, tmux, session_id)
 
         matches = await self.store.sessions_for_claude_session_id(session_id)
         local_matches = [row for row in matches if str(row.get("host") or "") == host]
@@ -1470,7 +1571,7 @@ class SpawnCtl:
             except ValueError as exc:
                 code = str(exc).split(":", 1)[0]
                 if provider == "cursor" and (code.startswith("cursor_") or code in {"provider_executable_missing", "resume_unsupported_provider"}):
-                    raise VerbError(code, code) from exc
+                    raise VerbError(code, cursor_refusal(code)) from exc
                 raise VerbError("spawn_launch_unavailable", str(exc)) from exc
         return machine
 
@@ -2227,6 +2328,11 @@ class SpawnCtl:
         host = str(msg.get("host") or local_host).strip()
         lock = self._resume_locks.setdefault(f"{host}:{session_id}", asyncio.Lock())
         async with lock:
+            if str(msg.get("provider") or "").strip() == "cursor":
+                try:
+                    return await self._spawn_impl(msg, local_host, admission=admission)
+                except _DeliveredCodexResume as delivered:
+                    return delivered.reply
             if str(msg.get("provider") or "").strip() != "codex":
                 return await self._spawn_impl(msg, local_host, admission=admission)
             generation = assistant_restore.service_session_generation(msg) or uuid.uuid4().hex
@@ -2257,10 +2363,12 @@ class SpawnCtl:
         stage a token, create a pane, or otherwise begin dispatch.
         """
         host = str(msg.get("host") or local_host).strip()
-        if host != local_host:
-            if self.hosts is None:
-                raise VerbError("unsupported_host", "v2 spawn is localhost-only")
-            await self.hosts.ensure_reachable(host, "schedule.insert")
+        if host != local_host and str(msg.get("provider") or "").strip() == "cursor":
+            # Refused first, as an immediate start does, so no host answer can hide the sentence.
+            raise VerbError("cursor_remote_unsupported", cursor_refusal("cursor_remote_unsupported"))
+        # Everything up to the lane check is local, so a refused insert never
+        # contacts the target; an unknown target is still refused first.
+        self.require_known_host(host, local_host, "schedule.insert")
         brief = await self._brief_from_message(msg)
         if brief:
             tmux_transport.assert_injectable(brief, "brief")
@@ -2275,6 +2383,8 @@ class SpawnCtl:
             binding["spec_binding_provenance"] = await self.store.read_feature(
                 lambda conn: settle_spawn_grants_conn(conn, binding["spec_binding_provenance"], binding.grant_reads))
         await self._lane_admission(msg, binding, msg.get("role"), scheduling=True)
+        if host != local_host:
+            await self.hosts.ensure_reachable(host, "schedule.insert")
         provider = str(msg.get("provider") or "").strip()
         requested_model = msg.get("model")
         requested_effort = msg.get("effort")
@@ -2299,6 +2409,13 @@ class SpawnCtl:
         resolved_provider = str(resolved["provider"])
         account_msg = await self._retain_handoff_account(msg)
         runtime = getattr(self, "account_runtime", None)
+        if resolved_provider == "cursor":
+            # The same refusals, in the same order, as an immediate start.
+            if host != local_host:
+                raise VerbError("cursor_remote_unsupported", cursor_refusal("cursor_remote_unsupported"))
+            if "account" in account_msg:
+                raise VerbError("cursor_named_accounts_unsupported",
+                                cursor_refusal("cursor_named_accounts_unsupported"))
         if "account" in account_msg:
             if runtime is None:
                 raise VerbError("account_feature_off", "named accounts are unavailable")
@@ -2544,8 +2661,15 @@ class SpawnCtl:
         # a dead host costs nothing and never stalls (spec item 2). Without a
         # `hosts` pool v2 stays localhost-only.
         if host != local_host:
+            if str(msg.get("provider") or "").strip() == "cursor":
+                # Refused before the peer probe, so an offline peer cannot hide the sentence.
+                raise VerbError("cursor_remote_unsupported", cursor_refusal("cursor_remote_unsupported"))
             if self.hosts is None:
                 raise VerbError("unsupported_host", "v2 spawn is localhost-only in this increment")
+            if raw_resume_session_id is None:
+                # A resume's lane needs its old seat, confirmed on the target: today's order.
+                self.require_known_host(host, local_host, "spawn")
+                await self._refuse_before_contact(msg, host, local_host, name)
             await self.hosts.ensure_reachable(host, "spawn")
         tmux = self._tmux_for(host)
         resume_session_id = (
@@ -2687,14 +2811,9 @@ class SpawnCtl:
             if not idempotency_key:
                 return None
             recorded = await self.store.spawn_record_for_key(host, idempotency_key)
-            if recorded is None:
+            if not _replay_eligible(recorded):
                 return None
             prior = recorded["row"]
-            eligible = (recorded["kind"] == "terminal"
-                        or float(prior.get("expires_at") or 0) >= time.time()
-                        or bool(prior.get("tmux_created")) or prior.get("payload") is not None)
-            if not eligible:
-                return None
             old_hash = str(prior.get("request_payload_hash") or "")
             if require_hash and not (old_hash and payload_hash):
                 return None
@@ -2732,6 +2851,8 @@ class SpawnCtl:
             "_defer_launch_token_stage": True,
             **({"_account_resume_binding": resume_prior_row.get("account_binding")} if resume_prior_row else {}),
             **({"_account_resume_source": resume_source} if resume_source else {}),
+            **({"_cursor_resume": (resume_prior_row.get("observer_binding") or {}).get("cursor")}
+               if resume_prior_row and resume_prior_row.get("provider") == "cursor" else {}),
         }
         # Cap decisions do not relaunch or invalidate a known admitted receipt.
         # A pending intent with no account admission still runs current checks.
@@ -3822,6 +3943,12 @@ class SpawnCtl:
         model_routing = self.store.model_routing.launch
         routing_row = {**open_flds, "stream_id": f"{host}:{name}"}
         await model_routing.effect(self, msg, routing_row)
+        auth = msg.get("_auth_context") or {}
+        if auth.get("service_authenticated") and auth.get("service_actor") == "daemon:home-discussion":
+            # The boot permit can be queued long after the initial capacity claim.
+            if self.home_launch is None:
+                raise VerbError("home_discussion_unavailable", "Home admission is unavailable")
+            await self.home_launch(msg)
         creation_succeeded = False
         try:
             # Inject the creation nonce into the pane's environment (spec §D1) so
@@ -4266,9 +4393,9 @@ class SpawnCtl:
         msg = await self._retain_handoff_account(msg)
         if provider == "cursor":
             if host != self.sessions.local_host:
-                raise VerbError("cursor_remote_unsupported", "Cursor seats are local only")
+                raise VerbError("cursor_remote_unsupported", cursor_refusal("cursor_remote_unsupported"))
             if "account" in msg or msg.get("_account_resume_binding"):
-                raise VerbError("cursor_named_accounts_unsupported", "Cursor uses the local sign-in")
+                raise VerbError("cursor_named_accounts_unsupported", cursor_refusal("cursor_named_accounts_unsupported"))
         if provider == "gemini" and ("account" in msg or msg.get("_account_resume_binding")):
             raise VerbError("gemini_named_accounts_unsupported", "Gemini uses the local sign-in")
         if account_runtime is None and ("account" in msg or (provider == "codex" and msg.get("_account_resume_binding"))):
@@ -4294,6 +4421,16 @@ class SpawnCtl:
         launch_effort = effort if (requested_effort is not None or handoff) else None
         if account_binding is not None:
             launch_model, launch_effort = model, effort
+        cursor_resume = msg.get("_cursor_resume") if provider == "cursor" else None
+        if provider == "cursor":
+            # The REPL always names its model: an explicit request, else the
+            # resolved host or profile default, else on resume the stored one.
+            # The CLI always fills in a model, so it also sends requested_model
+            # (null when --model was omitted) to say whether one was chosen.
+            chosen = msg.get("requested_model", requested_model) is not None
+            if cursor_resume and not chosen:
+                model = str(cursor_resume.get("model") or "auto")
+            launch_model = model or "auto"
 
         session_id = jsonl_path = token_hash = ""
         deferred_launch_plan: launch.LaunchPlan | None = None
@@ -4333,12 +4470,13 @@ class SpawnCtl:
                         str(msg.get("cwd") or "") or None
                     ),
                     account_binding=account_binding,
+                    **({"cursor_resume": cursor_resume} if cursor_resume else {}),
                 )
                 plan = await asyncio.to_thread(build_plan) if provider == "cursor" else build_plan()
             except ValueError as exc:
                 code = str(exc).split(":", 1)[0]
                 if provider == "cursor" and (code.startswith("cursor_") or code in {"provider_executable_missing", "resume_unsupported_provider"}):
-                    raise VerbError(code, code) from exc
+                    raise VerbError(code, cursor_refusal(code)) from exc
                 raise VerbError("spawn_launch_unavailable", str(exc)) from exc
             if msg.get("_defer_launch_token_stage"):
                 deferred_launch_plan = plan

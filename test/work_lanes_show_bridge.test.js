@@ -417,3 +417,47 @@ test('a timed-out lane show is dropped and a later call reissues', async t => {
   const retried=show(event,lane,{}).catch(()=>{});assert.equal(sent.length,2,'timeout evicts the held entry');
   client._rejectPending('test cleanup');await Promise.all([first,joined,retried]);
 });
+
+test('a read with slices and one without are never shared, and a slices answer is never served again once complete', async () => {
+  const lane='lane_fixture', requests=[]; let revision='a'.repeat(64);
+  const client={snapshot:()=>({work_lanes:{lanes:[{lane_id:lane,detail_revision:revision,version:1}]}}),
+    workLanesShow:(_lane,options)=>new Promise(resolve=>requests.push({options,resolve}))};
+  const table={};createCcHandlers({authorizeLaneShow:()=>true,CONFIG:{},chatStreamClient:client}).register(createCollector(table));
+  const show=table['chat-stream:work-lanes-show'].handler;
+  const answer=(rev,links)=>({type:'work_lanes.show.ok',detail_revision:rev,lane:{lane_id:lane,version:1},projection:{lane_id:lane},
+    slices:[{lane_id:lane,slice_id:'sl-roots',name:'Roots'}],slice_links:links});
+  const plain=show({sender:{}},lane,{membersLimit:1}), sliced=show({sender:{}},lane,{membersLimit:1,withSlices:true});
+  assert.equal(requests.length,2,'a pending read without slices is not joined by one with slices');
+  assert.deepEqual(requests.map(r=>r.options.withSlices),[undefined,true]);
+  const joined=show({sender:{}},lane,{membersLimit:1,withSlices:true});
+  assert.equal(requests.length,2,'an identical slices read joins the pending one');
+  requests[0].resolve({type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lane,version:1},projection:{lane_id:lane}});
+  requests[1].resolve(answer(revision,{g1:'sl-roots'}));
+  await plain; assert.deepEqual((await sliced).slice_links,{g1:'sl-roots'}); assert.deepEqual((await joined).slice_links,{g1:'sl-roots'});
+  await show({sender:{}},lane,{membersLimit:1});
+  assert.equal(requests.length,2,'a completed read without slices is still reused');
+  // The goal leaves the lane and comes back at the same version: the pair returns to A with nobody reading at B.
+  revision='b'.repeat(64); revision='a'.repeat(64);
+  const again=show({sender:{}},lane,{membersLimit:1,withSlices:true});
+  assert.equal(requests.length,3,'a completed slices answer is not served again for a pair that went away and came back');
+  requests[2].resolve(answer(revision,{})); assert.deepEqual((await again).slice_links,{});
+});
+
+test('R5: completed slices reads leave the shared cache, so they never evict reusable detail pages', async () => {
+  const revision='a'.repeat(64), lanes=Array.from({length:80},(_,i)=>`lane_${String(i).padStart(2,'0')}`); let calls=0;
+  const client={snapshot:()=>({work_lanes:{lanes:lanes.map(lane_id=>({lane_id,detail_revision:revision,version:1}))}}),
+    workLanesShow:async(laneId,options)=>{calls++;return {type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:laneId,version:1},projection:{lane_id:laneId},
+      ...(options.withSlices?{slices:[],slice_links:{}}:{})};}};
+  const table={};createCcHandlers({authorizeLaneShow:()=>true,CONFIG:{},chatStreamClient:client}).register(createCollector(table));
+  const show=table['chat-stream:work-lanes-show'].handler;
+  await show({sender:{}},lanes[0],{membersLimit:32});
+  for (const lane of lanes) await show({sender:{}},lane,{membersLimit:1,withSlices:true});
+  const before=calls;
+  await show({sender:{}},lanes[0],{membersLimit:32});
+  assert.equal(calls,before,'the detail page read before 80 slices reads is still reused');
+  let finish; client.workLanesShow=()=>{calls++;return new Promise(resolve=>{finish=resolve;});};
+  const pending=show({sender:{}},lanes[1],{membersLimit:1,withSlices:true}), joined=show({sender:{}},lanes[1],{membersLimit:1,withSlices:true});
+  assert.equal(calls,before+1,'a pending slices read can still be joined');
+  finish({type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lanes[1],version:1},projection:{lane_id:lanes[1]},slices:[],slice_links:{}});
+  await Promise.all([pending,joined]);
+});

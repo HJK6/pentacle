@@ -92,9 +92,10 @@ function householdErrorCode(error) {
   return 'unknown_outcome';
 }
 
-async function command(action) {
+async function command(action, passThrough = []) {
   try { return { ok: true, ...await action() }; }
   catch (error) {
+    const kept = Object.fromEntries(passThrough.filter(key => error?.[key] !== undefined).map(key => [key, error[key]]));
     const code = error?.code || error?.error_code;
     if (code === 'server_overloaded') {
       console.warn('[chat-stream.command-rejected]', {
@@ -103,7 +104,7 @@ async function command(action) {
         code: 'server_overloaded',
       });
     }
-    return { ...resultError(error), code, remediation: error?.remediation };
+    return { ...resultError(error), code, remediation: error?.remediation, ...kept };
   }
 }
 
@@ -271,7 +272,7 @@ function createCcHandlers({
         return { ...response, session, streamId: response.stream_id || session?.stream_id,
           requested: session?.requested_launch_tuple, resolved: session?.resolved_launch_tuple,
           actualLaunch: session?.actual_launch_tuple };
-      });
+      }, ['action_committed']); // a committed start keeps its key, whatever the code
     }
     target.handle('chat-stream:send', (_event, host, sessionName, text, requestId, optimisticId, attachments, reply = {}) =>
       command(async () => {
@@ -288,7 +289,9 @@ function createCcHandlers({
       }));
     target.handle('chat-stream:send-receipt', (_event, streamId, requestId, originalRequest) =>
       command(() => chatStreamClient.getSendReceipt({ streamId, requestId, originalRequest })));
-    target.handle('chat-stream:request-stream-events', (_event, args) => command(() => chatStreamClient.requestStreamEvents(args)));
+    // A history page can be large: it goes to the renderer that asked, not to every open one.
+    target.handle('chat-stream:request-stream-events', (event, args) => command(() => chatStreamClient.requestStreamEvents(
+      args, event?.sender ? frame => { if (!event.sender.isDestroyed?.()) event.sender.send('chat-stream:frame', frame); } : undefined)));
     target.handle('chat-stream:work-lanes-show', (event, laneId, options = {}) => {
       const page = options || {};
       const sender = event?.sender;
@@ -310,11 +313,14 @@ function createCcHandlers({
       const entries = laneShows;
       const conditional = page.changedAfter !== undefined && page.changedAfter !== null;
       const conditionalRefresh = conditional && !(page.changedAfter === '' && page.eventsAfter == null && page.membersAfter == null);
+      // A slices answer may join a read in flight but is never served again once complete: a slice link can go and the
+      // lane's revision and version come back to the same pair, which the cache cannot see.
+      const slices = page.withSlices === true;
       const key = JSON.stringify([laneId, page.goalId ?? null, page.membersAfter ?? null, page.membersLimit ?? 32,
-        page.changedAfter ?? null, page.eventsAfter ?? null]);
+        page.changedAfter ?? null, page.eventsAfter ?? null, slices]);
       const previous = entries.get(key);
       if (previous?.revision === revision && previous.version === version && (previous.pending
-        || (!conditionalRefresh && revision !== null && monotonicNow() - previous.completedAt < 1800000))) {
+        || (!conditionalRefresh && !slices && revision !== null && monotonicNow() - previous.completedAt < 1800000))) {
         laneShowSummary[previous.pending ? 'joins' : 'reuse']++;
         if (previous.senderRef?.deref() !== sender) laneShowSummary.shared_hits++;
         entries.delete(key); entries.set(key, previous);
@@ -343,7 +349,8 @@ function createCcHandlers({
         // reply only when its own identity is that same pair.
         const sameIdentity = validDetail && reply.detail_revision === revision && (reply.lane.version ?? null) === version;
         if (entries.get(key) === entry) {
-          if (conditionalRefresh || revision === null || !sameIdentity) entries.delete(key);
+          // A completed slices read is never served again, so it leaves the cache and evicts no reusable page.
+          if (conditionalRefresh || slices || revision === null || !sameIdentity) entries.delete(key);
           else { entries.delete(key); entries.set(key, entry); trimLaneShows(entries); }
         }
         return reply;
@@ -355,6 +362,16 @@ function createCcHandlers({
       entries.set(key, entry);
       return entry.promise;
     });
+    // The lane updates feed: a daemon refusal is the caller's reply, so only a transport failure rejects.
+    const laneFeed = (method, channel) => target.handle(channel, (event, request = {}) => {
+      if (!authorizeLaneShow(event?.sender)) return Promise.reject(new Error('Lane updates unauthorized'));
+      return Promise.resolve(chatStreamClient[method](request || {})).catch(error => {
+        if (typeof error?.type === 'string' && error.type.startsWith('work_lanes.updates')) return error;
+        throw error;
+      });
+    });
+    laneFeed('workLanesUpdates', 'chat-stream:work-lanes-updates');
+    laneFeed('workLanesUpdatesSeen', 'chat-stream:work-lanes-updates-seen');
     target.handle('chat-stream:queued-send-now', (_event, host, sessionName, originalRequestId, optimisticId, expectedSessionGeneration) =>
       command(() => chatStreamClient.queuedSendNow({ host, sessionName, originalRequestId, optimisticId, expectedSessionGeneration })));
     target.handle('chat-stream:interrupt', (_event, host, sessionName, expectedSessionGeneration) =>

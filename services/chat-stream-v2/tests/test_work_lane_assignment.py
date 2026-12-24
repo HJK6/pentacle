@@ -548,14 +548,42 @@ async def test_fd_unavailable_index_skips_only_membership(env, caplog):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("closed", [False, True])
 async def test_small_item_counts_open_and_closed_seats(env, closed):
+    # Retain the historical test ID; only an open seat counts now.
     ctl, _, tmux, caller, _, target, _ = await front_desk(env, small=True)
     await seat(env.store, "prior", target, assigned=target)
     if closed:
-        await env.store.submit(lambda conn: conn.execute(
-            "UPDATE sessions SET status='closed' WHERE session_name='prior'"))
+        await env.store.submit(lambda conn: (conn.execute(
+            "UPDATE sessions SET status='closed' WHERE session_name='prior'"), conn.commit()))
+        # A finished seat no longer blocks the next one.
+        assert (await ctl.spawn(agent(caller, spec=target), HOST))["type"] == "spawn.ok"
+        assert tmux.created == 1
+        return
     error = await refused(ctl, agent(caller, spec=target))
     assert error.code == "work_small_item_limit"
     assert tmux.created == 0
+
+
+async def _advisor_record(store, stream_id, generation):
+    await store.submit(lambda conn: (conn.execute(
+        "INSERT INTO v2_advisor_sessions (ruling_request_id, attempt, stream_id, generation, "
+        "guidelines_identity, started_at, payload) VALUES ('ruling-fixture', 1, ?, ?, 'fixture', 0, '{}')",
+        (stream_id, generation)), conn.commit()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("advisor", ["current", "former"])
+async def test_small_item_leaves_out_only_the_current_advisor_generation(env, advisor):
+    """An advisor seat bound to the item does not hold its one seat; a name
+    that was once an advisor and is now an ordinary worker still does."""
+    ctl, _, tmux, caller, _, target, _ = await front_desk(env, small=True)
+    stream_id, generation = await seat(env.store, "advisor", target, assigned=target)
+    await _advisor_record(env.store, stream_id, generation if advisor == "current" else "earlier-generation")
+    if advisor == "current":
+        assert (await ctl.spawn(agent(caller, spec=target), HOST))["type"] == "spawn.ok"
+        assert tmux.created == 1
+    else:
+        assert (await refused(ctl, agent(caller, spec=target))).code == "work_small_item_limit"
+        assert tmux.created == 0
 
 
 @pytest.mark.asyncio

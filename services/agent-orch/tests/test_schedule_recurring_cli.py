@@ -84,6 +84,17 @@ def test_list_renders_zone_text_and_last_result(calls, capsys):
     assert "missed:late" in out
 
 
+@pytest.mark.parametrize("result, expected, absent", [
+    ({"last_result": "fired", "last_result_reason": None}, "failed:spawn_parent_closed", "fired"),
+    ({}, "missed:late", "failed"),
+])
+def test_list_shows_a_failed_start_unless_a_newer_run_was_missed(capsys, result, expected, absent):
+    cli._print_recurring_table([{**RULE, "last_schedule_state": "failed",
+                                 "last_schedule_reason": "spawn_parent_closed", **result}])
+    out = capsys.readouterr().out
+    assert expected in out and absent not in out
+
+
 def test_get_prints_json_then_the_prompt(calls, capsys):
     assert run(["get", RULE["recurring_id"]]) == 0
     out = capsys.readouterr().out

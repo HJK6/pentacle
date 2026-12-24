@@ -81,6 +81,18 @@ test('only a full current input exposes its media in the thread conversation', (
   assert.equal(readAssistantHistoryPage(earlier, earlier.source_thread_id, earlier.stream_id).entries[0].attachments, undefined);
 });
 
+test('only the exact undelivered value on a full current input reaches its row', () => {
+  const input = { ...wire.timeline.entries[1], delivery: 'not_delivered' };
+  const page = patch => ({ ...wire.timeline, entries: [{ ...input, ...patch }, ...wire.timeline.entries.slice(2)] });
+  const first = patch => readTimelinePage(page(patch)).entries[0];
+  assert.equal(first({}).delivery, 'not_delivered');
+  for (const delivery of [undefined, null, true, '', 'failed', 'delivered', 'failed_after_delivery', 'Not_delivered', ['not_delivered']])
+    assert.equal(Object.hasOwn(first({ delivery }), 'delivery'), false, String(delivery));
+  for (const patch of [{ source_missing: true }, { full_text: false }, { subject_kind: 'direct_message' },
+    { subject_kind: 'publication', entry_kind: 'publication' }, { subject_kind: 'thread_event', entry_kind: 'thread_event' }])
+    assert.equal(Object.hasOwn(first(patch), 'delivery'), false, JSON.stringify(patch));
+});
+
 test('lane groups preserve identity through equal titles, missing and unresolved inventory', () => {
   const row = (id, lane) => ({ ...wire.list.threads[0], thread_id: id, canonical_thread_id: id,
     filing: lane === undefined ? undefined : { home_lane: lane, color_key: 'gray', linked_lanes: ['elsewhere'] } });
@@ -105,6 +117,20 @@ test('only a bounded valid progress line and strict waiting facts reach the list
   assert.equal(rows[3].updatedAt, null);
   assert.equal(rows[3].lane, 'No lane');
   assert.equal(rows[4].lane, 'Lane unavailable');
+});
+
+test('a preview shows a full UTC time in the device zone and leaves a bare clock or an undated row as written', () => {
+  const preview = (status_preview, last_visible_at = '2026-12-23T23:45:00Z') =>
+    readThreadList({ ...wire.list, threads: [{ ...wire.list.threads[0], status_preview, last_visible_at }] })[0].preview;
+  const full = "Tonight's build lands at 2026-12-24T04:00Z", saved = process.env.TZ;
+  try {
+    process.env.TZ = 'America/Chicago';
+    assert.equal(preview(full), "Tonight's build lands at Wed, Dec 23, 10:00 PM CST");
+    assert.equal(preview('Build lands at 04:00 UTC'), 'Build lands at 04:00 UTC');
+    assert.equal(preview(full, null), full);
+    process.env.TZ = 'Asia/Kolkata';
+    assert.equal(preview(full), "Tonight's build lands at Thu, Dec 24, 9:30 AM GMT+5:30");
+  } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
 });
 
 test('authorized list marks are distinct and independent of activity order, lane names and labels', () => {

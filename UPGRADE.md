@@ -8,7 +8,8 @@ the upgrade is verified. `pentacle update` alone changes nothing.
 Use `bin/pentacle version` for installed and running identities and
 `bin/pentacle update --check` for release notes, required actions and whether
 your starting commit has been tested directly. An empty release manifest means
-there is no stable release yet. Cached information is labelled and never proves
+there is no stable release yet; block 1 then stops with that message and
+changes nothing. Cached information is labelled and never proves
 that an install is up to date. A custom release remote is labelled custom.
 
 For non-default settings, export `PENTACLE_CONFIG`, `PENTACLE_DAEMON_URL` and
@@ -27,16 +28,20 @@ open SQLite stores; backup verifies copies only after both processes stop.
    test -f services/chat-stream-v2/main.py
    remote="${PENTACLE_RELEASE_REMOTE:-https://github.com/HJK6/pentacle.git}"
    git fetch "$remote" main
+   stable=$(git show FETCH_HEAD:releases/manifest.json | python3 -c 'import json,sys; r=json.load(sys.stdin)["releases"]; print(r[-1]["commit"] if r else "")')
+   if [ -z "$stable" ]; then
+     echo "No stable Pentacle release is published yet; nothing was changed." >&2
+     exit 1
+   fi
    rm -rf .pentacle-deploy/upgrade-helper
    mkdir -p .pentacle-deploy/upgrade-helper
    git show FETCH_HEAD:releases/manifest.json > .pentacle-deploy/upgrade-helper/manifest.json
-   stable=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["releases"][-1]["commit"])' .pentacle-deploy/upgrade-helper/manifest.json)
    git archive --format=tar -o .pentacle-deploy/upgrade-helper/helper.tar "$stable" bin tools/pentacle
    tar -xf .pentacle-deploy/upgrade-helper/helper.tar -C .pentacle-deploy/upgrade-helper
    printf '%s\n' "$stable" > .pentacle-deploy/upgrade-helper/COMMIT
    ```
 
-2. Prepare, with both processes still running. Exit status 2 means it refused and nothing was changed; when it lists required actions, do them and run the second form:
+2. Prepare, with both processes still running. Exit status 2 means it refused and nothing was changed; when it lists required actions, do them and run the second form. Preparation needs a readable web health answer: a web host with sign-in on cannot be prepared until its health is readable on loopback, for example by restarting it once without sign-in, listening on 127.0.0.1 only, for the upgrade, and turning sign-in back on after block 9:
 
    ```bash
    set -eu
@@ -132,7 +137,11 @@ Run `bin/pentacle doctor` for read-only checks. Add `--live` to create one short
 provider conversation and close it afterwards. The groups check prerequisites,
 source identity, dependencies, daemon, web build, private configuration,
 provider executables and workspace paths. A failed prerequisite skips dependent
-checks and names it in `blocked_by`. A hand-started daemon needs no service unit.
+checks and names it in `blocked_by`. A hand-started daemon needs no service unit; a service unit
+passes when it runs this checkout's daemon script by absolute path or from this
+checkout as its working directory. A web host with sign-in on answers health
+with a sign-in challenge, so `web.reachable` warns that web health and version
+are unverified and `web.commit` is skipped.
 
 Exit codes: 0 means no failed check, 1 means a check failed, 2 means the command
 could not run or a checklist helper refused. Unexpected internal errors exit

@@ -81,6 +81,27 @@ def test_initialization_error_is_distinct_and_retry_is_usable(monkeypatch):
         assert store.stop()
 
 
+def test_start_waits_for_another_connections_write(tmp_path):
+    path = tmp_path / "sessions.db"
+    first = Store(str(path))
+    first.start()
+    assert first.stop()
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    store = Store(str(path))
+    release = threading.Timer(0.3, other.execute, ("COMMIT",))
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        other.execute("INSERT INTO kv VALUES('other', 'written')")
+        release.start()
+        # The opening reads before it writes, so a deferred transaction is refused at once.
+        store.start()
+        assert asyncio.run(store.get("other")) == "written"
+    finally:
+        release.join()
+        other.close()
+        assert store.stop()
+
+
 @pytest.mark.parametrize("timeout", [float("nan"), float("inf"), -float("inf"), -1])
 def test_invalid_start_timeout_never_creates_worker(timeout):
     store = Store()

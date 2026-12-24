@@ -364,7 +364,7 @@ def test_reassignment_cannot_overtake_authorized_comment_write(tmp_path, monkeyp
             await partial(assets)
             await command(h, "lead.set", identity, stream=SEAT_B)
             started, release = asyncio.Event(), asyncio.Event()
-            invoke = assets._call
+            invoke = assets._fenced_call
 
             async def pause(method, **kwargs):
                 if method == "review_write":
@@ -372,7 +372,7 @@ def test_reassignment_cannot_overtake_authorized_comment_write(tmp_path, monkeyp
                     await release.wait()
                 return await invoke(method, **kwargs)
 
-            monkeypatch.setattr(assets, "_call", pause)
+            monkeypatch.setattr(assets, "_fenced_call", pause)
             change = asyncio.create_task(call(assets, "comment.resolve", actor(h), comment_id="note"))
             await asyncio.wait_for(started.wait(), 3)
             move = asyncio.create_task(command(h, "lead.set", identity, stream=SENDER))

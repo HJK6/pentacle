@@ -800,3 +800,106 @@ def test_composite_cap_after_watermark(tmp_path, monkeypatch, case):
         assert await status(second) == ("delivered" if case == "guard" else "admitted")
 
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_timeline_marks_only_an_operators_undelivered_message(tmp_path, monkeypatch):
+    from test_assistant_composite_addressing import SENDER
+    from test_thread_evolution import decide
+    from test_thread_record import enable
+    from test_thread_registry import command
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "pair.db")))
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        first = await turn(h, SEAT_B, "first")
+        tid = first["thread_id"]
+
+        async def timeline(auth=OPERATOR, **args):
+            return await ledger.request("timeline", {"thread": tid, "full": True, **args}, auth)
+
+        async def marked(auth=OPERATOR, **args):
+            page = await timeline(auth, **args)
+            assert all(row.get("delivery", "not_delivered") == "not_delivered" for row in page["entries"])
+            return [row["subject_id"] for row in page["entries"] if "delivery" in row]
+
+        async def send(key, **args):
+            return (await ledger.request("thread.append.v1", dict(first, request_id=key, **args), OPERATOR))["state"]
+
+        async def change(value, key):
+            def update(conn):
+                with conn:
+                    conn.execute(f"UPDATE v2_assistant_composite_routes SET {value} WHERE input_identity=?", (key,))
+            await ledger.write(update)
+
+        assert await send("first") == "admitted"
+        assert await marked() == []
+        await command(h, "lead.clear", tid)
+        await filing.tick()
+        assert await send("first") == "not_delivered"
+        await command(h, "lead.set", tid, stream=SEAT_B)
+        changes = await h.store.submit(lambda conn: conn.total_changes)
+        assert await marked() == ["first"]
+        assert await h.store.submit(lambda conn: conn.total_changes) == changes
+
+        # The same words under another ID carry only their own state.
+        assert await send("second") == "admitted"
+        assert await marked() == ["first"]
+        await filing.tick()
+        assert await send("second") == "delivered"
+        assert await marked() == ["first"]
+        await native_event(h, SEAT_B, "Final", "assistant", "answer-second")
+        await filing.tick()
+        assert await send("second") == "answered"
+        assert await marked() == ["first"]
+        assert await send("third") == "admitted"
+        await filing.tick()
+
+        await change("error_code='failed_after_delivery'", "third")
+        assert await send("third") == "failed_after_delivery"
+        assert await marked() == ["first"]
+
+        # Every page of the walk marks the same single row.
+        seen, key = [], None
+        while True:
+            page = await timeline(limit=1, **({"after_key": key} if key else {}))
+            seen += [row["subject_id"] for row in page["entries"] if "delivery" in row]
+            if not (key := page["next_key"]):
+                break
+        assert seen == ["first"]
+
+        assert await marked(dict(OPERATOR, operator_principal="operator:other")) == ["first"]
+        assert await marked(dict(OPERATOR, scope={"stream": "other:assistant"})) == []
+        await change("actor_stream_id='scoped:other'", "first")
+        assert await marked() == []
+        await change("actor_stream_id='operator:fixture'", "first")
+        assert await marked(full=False) == []
+        reader = {"token_verified": True, "stream_id": SEAT_B, "session_generation": h.gen[SEAT_B]}
+        assert await marked(reader) == []
+
+        # A merged thread's message keeps its mark in the surviving thread.
+        other = await turn(h, SENDER, "other")
+        assert (await ledger.request("thread.append.v1", other, OPERATOR))["state"] == "admitted"
+        await command(h, "lead.clear", other["thread_id"])
+        await filing.tick()
+        target = await command(h, "show", tid)
+        await decide(h, "merge", other["thread_id"], "combine", survivor_id=tid,
+                     expected_survivor_revision=target["revision"])
+        assert await marked() == ["other", "first"]
+        ledger.public_append_standing_checker = lambda conn, source: source == other["thread_id"]
+        assert "other" in [row["subject_id"] for row in (await timeline())["entries"]]
+        assert "other" not in await marked()
+        ledger.public_append_standing_checker = lambda conn, source: False
+
+        # A message the thread itself owns has no undelivered state.
+        await enable(h)
+        saved = await ledger.request("thread.append.v2", {"thread_id": tid, "request_id": "owned", "input": "Kept"},
+                                     OPERATOR)
+        assert saved["state"] == "saved"
+        assert await marked() == ["other", "first"]
+        await change("delivery_state='failed'", "owned")
+        assert await marked() == ["other", "first"]
+
+    _run(tmp_path, journey, front_desk=True)

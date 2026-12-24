@@ -57,6 +57,46 @@ test('concurrent reads share one request', async () => {
 
 const { dashboardChoices } = require('../renderer/next/dashboard_choices');
 
+test('catalog frames and a reconnect read again, and a change during a read queues one more read', async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const pending = [];
+  const hosted = createHostedDashboards({ specId: 'spec', loader: { refresh: () => new Promise(resolve => pending.push(resolve)) } });
+  const frame = (type, extra = {}) => hosted.frame({ type, asset_id: 'dashboard-catalog', spec_id: 'spec', ...extra });
+  for (const other of [{ asset_id: 'other-asset' }, { spec_id: 'other-spec' }]) frame('asset.update', other);
+  hosted.frame({ type: 'asset.created', asset_id: 'dashboard-catalog', spec_id: 'spec' });
+  hosted.frame({ connected: false });
+  await settle();
+  assert.equal(pending.length, 0, 'other assets, other specs and other frames do not read');
+  frame('asset.update');
+  await settle();
+  assert.equal(pending.length, 1);
+  frame('asset.update'); frame('asset.removed');
+  await settle();
+  assert.equal(pending.length, 1, 'changes during a read wait for it');
+  pending.shift()({ status: 'ready', catalog: { boards: [] } });
+  await settle();
+  assert.equal(pending.length, 1, 'then exactly one more read');
+  pending.shift()({ status: 'ready', catalog });
+  await settle();
+  assert.deepEqual(hosted.state.entries.map(entry => entry.id), ['example-a', 'example-b'], 'the later answer wins');
+  assert.equal(pending.length, 0);
+  frame('asset.removed');
+  await settle();
+  pending.shift()({ status: 'unavailable', catalog: null });
+  await settle();
+  assert.deepEqual(hosted.state.entries, [], 'a removed catalog empties the entries');
+  hosted.frame({ type: '__reconnect' });
+  await settle();
+  assert.equal(pending.length, 1, 'a reconnect reads again');
+  pending.shift()({ status: 'ready', catalog });
+  await settle();
+  hosted.frame({ type: 'snapshot', connected: true });
+  await settle();
+  assert.equal(pending.length, 1, 'and so does a fresh connection');
+  createHostedDashboards({ specId: null, loader: { refresh: () => assert.fail('no catalog configured') } })
+    .frame({ type: 'asset.update', asset_id: 'dashboard-catalog', spec_id: null });
+});
+
 test('the menu lists Design and appends hosted entries in catalog order', () => {
   const hosted = { entries: hostedEntries(catalog), failed: false };
   const rows = dashboardChoices(1440, 'hosted:example-b', { hosted });
@@ -71,4 +111,128 @@ test('a failed catalog read adds one explicit Retry row after the entries it sti
   assert.deepEqual(rows.map(row => row.name), ['Design', 'Example A', 'Hosted dashboards unavailable. Retry']);
   assert.equal(rows.filter(row => row.retry).length, 1);
   assert.equal(rows.at(-1).active, false);
+});
+
+test('a mounted board with a refresh interval asks for its data at mount and every interval, and stops when it is closed or replaced', async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const timers = new Map(), polls = [], updates = [];
+  let next = 0;
+  const board = id => ({ id, name: id, kind: 'web-adapter', pollInterval: 30000,
+    mount: (container, ctx) => ({ id, target: ctx.target }), unmount: () => {},
+    pollFn: async refs => { polls.push(refs.id); return refs.answer ? refs.answer() : { reading: polls.length }; },
+    update: (refs, value) => { updates.push([refs.id, value]); } });
+  const boards = [board('example-poll'), board('example-other')];
+  const hosted = createHostedDashboards({ specId: 'spec',
+    loader: { refresh: async () => ({ status: 'ready', catalog: { boards } }), merge: () => ({ boards }) },
+    timers: { setInterval: (fn, ms) => { timers.set(++next, { fn, ms }); return next; }, clearInterval: id => { timers.delete(id); } } });
+  await hosted.read();
+  const first = hosted.mountAdapter('example-poll', {}, { target: [] });
+  await settle();
+  assert.deepEqual(polls, ['example-poll'], 'asked for data at mount');
+  assert.deepEqual(updates, [['example-poll', { reading: 1 }]]);
+  assert.deepEqual([...timers.values()].map(timer => timer.ms), [30000]);
+  const [[firstId, firstTimer]] = timers;
+  firstTimer.fn();
+  await settle();
+  assert.deepEqual(polls, ['example-poll', 'example-poll'], 'asked again after the interval');
+  assert.deepEqual(updates.at(-1), ['example-poll', { reading: 2 }]);
+  // Replaced: the shell closes the open board before it mounts the next one.
+  let late;
+  first.refs.answer = () => new Promise(resolve => { late = resolve; });
+  firstTimer.fn();
+  hosted.unmountAdapter(first);
+  assert.equal(timers.has(firstId), false, 'closing stops the interval');
+  late({ reading: 'late' });
+  firstTimer.fn();
+  await settle();
+  assert.equal(polls.length, 3, 'nothing polls after the board is closed');
+  assert.equal(updates.length, 2, 'a read still out when it closed does not reach the board');
+  const second = hosted.mountAdapter('example-other', {}, { target: ['project'] });
+  await settle();
+  assert.deepEqual(polls.slice(3), ['example-other']);
+  assert.equal(timers.size, 1);
+  hosted.unmountAdapter(second);
+  assert.equal(timers.size, 0);
+});
+
+const { JSDOM } = require('jsdom');
+const catalogLoader = require('../renderer/dashboards/catalog_loader.js');
+const { adapterCatalog, fixtureAdapter, handTimers } = require('./fixtures/web_adapter_support');
+
+test('a tick while a read is out reads nothing, and an error answer or a throwing read never reaches update while the next tick reads again', async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const timers = handTimers(), reads = [], updates = [];
+  let mounts = 0, release;
+  const answers = [() => new Promise(resolve => { release = resolve; }), () => ({ error: 'synthetic outage' }),
+    () => { throw new Error('synthetic throw'); }, () => ({ reading: 'after' })];
+  const boards = [{ id: 'example-poll', name: 'Example', kind: 'web-adapter', pollInterval: 30000,
+    mount: () => ({ mount: ++mounts }), unmount: () => {},
+    pollFn: async refs => { reads.push(refs.mount); return answers.shift()(); }, update: (refs, value) => { updates.push(value); } }];
+  const hosted = createHostedDashboards({ specId: 'spec', timers,
+    loader: { refresh: async () => ({ status: 'ready', catalog: { boards } }), merge: () => ({ boards }) } });
+  await hosted.read();
+  hosted.mountAdapter('example-poll', {}, {});
+  timers.tick();
+  await settle();
+  assert.deepEqual(reads, [1], 'the tick while the first read is out reads nothing');
+  release({ reading: 'first' });
+  await settle();
+  for (let tick = 0; tick < 3; tick++) { timers.tick(); await settle(); }
+  assert.deepEqual(reads, [1, 1, 2, 3], 'each tick after an error answer or a throw reads again');
+  assert.deepEqual(updates, [{ reading: 'first' }, { reading: 'after' }]);
+  assert.equal(timers.active.size, 1);
+});
+
+test('through the real loader a failed read keeps the card, the next read mounts the board again and draws, and closing unmounts the board mounted then', async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const { window } = new JSDOM('<main></main>', { url: 'https://example.test' });
+  const adapter = fixtureAdapter(window, [{ error: 'synthetic outage' }, new Error('synthetic throw'), { reading: 'fixture reading' }]);
+  const cc = { assetList: async () => ({ assets: [{ asset_id: 'dashboard-catalog', content_type: 'dashboard-catalog', stream_id: 'example' }] }),
+    assetGet: async () => ({ asset: { body: adapterCatalog } }) };
+  const timers = handTimers();
+  const hosted = createHostedDashboards({ specId: 'spec', timers, loader: catalogLoader.createLoader({ root: window, cc, storage: null }) });
+  await hosted.read();
+  const container = window.document.querySelector('main');
+  const alert = () => container.querySelector('[role="alert"]')?.textContent ?? null;
+  const mounted = hosted.mountAdapter('example-board', container, { target: [] });
+  await settle();
+  assert.equal(alert(), 'Board failed to load: synthetic outage');
+  timers.tick();
+  await settle();
+  assert.equal(alert(), 'Board failed to load: synthetic throw', 'reads that keep failing keep the card');
+  assert.equal(adapter.mounts.length, 2, 'one new try per interval');
+  timers.tick();
+  await settle();
+  assert.equal(alert(), null);
+  assert.equal(container.querySelector('output').textContent, 'fixture reading', 'the next good answer is drawn');
+  assert.equal(container.dataset.boardState, 'ready');
+  assert.deepEqual(adapter.updates, [{ reading: 'fixture reading' }]);
+  assert.equal(adapter.mounts.length, 3);
+  assert.equal(timers.active.size, 1, 'never a second interval');
+  hosted.unmountAdapter(mounted);
+  assert.equal(adapter.unmounts.at(-1), adapter.mounts[2], 'closing unmounts the board mounted then');
+  assert.equal(adapter.unmounts.length, 3);
+  assert.equal(timers.active.size, 0);
+  window.close();
+});
+
+test('a board mounted again after a failed read meets an empty container, as at its first mount, even when its adapter appends', async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const { window } = new JSDOM('<main></main>', { url: 'https://example.test' });
+  const adapter = fixtureAdapter(window, [{ error: 'synthetic outage' }, { reading: 'fixture reading' }], { append: true });
+  const cc = { assetList: async () => ({ assets: [{ asset_id: 'dashboard-catalog', content_type: 'dashboard-catalog', stream_id: 'example' }] }),
+    assetGet: async () => ({ asset: { body: adapterCatalog } }) };
+  const timers = handTimers();
+  const hosted = createHostedDashboards({ specId: 'spec', timers, loader: catalogLoader.createLoader({ root: window, cc, storage: null }) });
+  await hosted.read();
+  const container = window.document.querySelector('main');
+  const mounted = hosted.mountAdapter('example-board', container, { target: [] });
+  await settle();
+  assert.equal(container.querySelectorAll('[role="alert"]').length, 1);
+  timers.tick();
+  await settle();
+  assert.equal(container.querySelectorAll('[role="alert"]').length, 0, 'the card is gone');
+  assert.deepEqual([...container.children].map(node => [node.tagName, node.textContent]), [['OUTPUT', 'fixture reading']], 'the value is on the page exactly once');
+  hosted.unmountAdapter(mounted);
+  window.close();
 });

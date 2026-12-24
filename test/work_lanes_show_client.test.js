@@ -51,3 +51,27 @@ test('workLanesShow maps options to one daemon request and preserves success and
   assert.deepEqual(requests[1], [{ type: 'work_lanes.show', lane_id: 'missing_lane' },
     'work_lanes.show', { rawResponse: true, timeoutMs: 120000 }]);
 });
+
+test('workLanesShow sends the slices option as asked and no cursor or filter key with it', async () => {
+  const client=new clientSingleton.constructor(), sent=[];
+  client.sendCommand=async payload=>{sent.push(payload);return {type:'work_lanes.show.ok'};};
+  await client.workLanesShow('lane_fixture',{withSlices:true,membersLimit:1,goalId:null,membersAfter:null,changedAfter:null,eventsAfter:null});
+  assert.deepEqual(sent[0],{type:'work_lanes.show',lane_id:'lane_fixture',members_limit:1,with_slices:true});
+  await client.workLanesShow('lane_fixture',{withSlices:false,membersLimit:32});
+  await client.workLanesShow('lane_fixture',{membersLimit:32});
+  assert.deepEqual(sent.slice(1),[{type:'work_lanes.show',lane_id:'lane_fixture',members_limit:32},{type:'work_lanes.show',lane_id:'lane_fixture',members_limit:32}],
+    'a read without slices never names the option');
+});
+
+test('R4: workLanesShow refuses slices with any cursor or goal key before sending, the empty change cursor included', async () => {
+  const client=new clientSingleton.constructor(), sent=[];
+  client.sendCommand=async payload=>{sent.push(payload);return {type:'work_lanes.show.ok'};};
+  for (const [key,value] of [['goalId','goal_fixture'],['membersAfter','spec_fixture__a'],['changedAfter',''],['changedAfter','cursor_a'],['eventsAfter','event_a']]) {
+    let refused=null;
+    try { await client.workLanesShow('lane_fixture',{withSlices:true,membersLimit:1,[key]:value}); } catch (error) { refused=error; }
+    assert.ok(refused instanceof TypeError, `${key}=${JSON.stringify(value)} is refused locally`);
+  }
+  assert.equal(sent.length,0,'nothing was sent');
+  await client.workLanesShow('lane_fixture',{withSlices:true,membersLimit:1,goalId:undefined,changedAfter:null});
+  assert.deepEqual(sent,[{type:'work_lanes.show',lane_id:'lane_fixture',members_limit:1,with_slices:true}],'undefined and null keys are not conflicts');
+});

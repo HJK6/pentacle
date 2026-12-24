@@ -16,7 +16,7 @@ import store_host_transfer
 from store_routing import (
     _assistant_actor_conn, _classify_conn, _correct_classification_conn, _filing_status_conn,
     _reconcile_deferred_tag_filing_conn, _routing_iso_now, sync_pending_correction_conn,
-    initialize_about_links, correct_about, about_readback,
+    initialize_about_links, correct_about, about_readback, thread_route_id,
 )
 from store_work_index import effective_membership_ids_conn
 from thread_filing import (
@@ -382,12 +382,45 @@ def _read_full_text(conn, row, identity, public_operator):
     row["text"] = text if row["full_text"] else row["opening_words"]
 
 
+def _undelivered(conn, ledger, rows, auth):
+    """Operator messages for a lead that were refused before input. A refused reader or source has no marks."""
+    shown = {(row["subject_stream"], row["subject_id"]) for row in rows
+             if row["subject_kind"] == "operator_message" and row["subject_stream"].startswith("thread:")}
+    routes = {thread_route_id(key) for _, key in shown}
+    if not routes:
+        return set()
+    try:
+        thread_record.operator(ledger, auth)
+    except SOURCE_READ_ERRORS:
+        return set()
+    found, sources = set(), {}
+    for sent in conn.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE route_id IN ({','.join('?' * len(routes))})",
+                             tuple(routes)):
+        stream, subject = sent["stream_id"], (sent["stream_id"], sent["input_identity"])
+        if (subject not in shown or not (sent["actor_stream_id"] or "").startswith("operator:")
+                or json.loads(sent["route_json"] or "{}").get("admission_mode") != "thread_v1"
+                or thread_composite._response(sent)["state"] != "not_delivered"):
+            continue
+        if stream not in sources:
+            try:
+                thread_composite._sources(conn, ledger, stream.removeprefix("thread:"), history=True)
+                sources[stream] = True
+            except SOURCE_READ_ERRORS:
+                sources[stream] = False
+        if sources[stream]:
+            found.add(subject)
+    return found
+
+
 def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_operator=None, *, byte_budget=None):
     checked = set()
+    undelivered = _undelivered(conn, ledger, rows, auth) if full and role == "operator" else ()
     for index, row in enumerate(rows):
         if row["subject_stream"].startswith("thread:"):
             if row["subject_kind"] == "operator_message":
                 row["request_id"] = row["subject_id"]
+                if (row["subject_stream"], row["subject_id"]) in undelivered:
+                    row["delivery"] = "not_delivered"
             elif row["subject_kind"] == "publication":
                 ref = conn.execute("""SELECT reply_to_message_id,event_id FROM v2_assistant_composite_publications
                     WHERE stream_id=? AND publication_key=?""", (row["subject_stream"], row["subject_id"])).fetchone()
@@ -408,7 +441,7 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
             _read_full_text(conn, row, identity, public_operator)
             if row["subject_kind"] == "publication" and row.get("full_text") and not row["source_missing"]:
                 # The authorized timeline membership above also owns the saved
-                # publication's Design metadata and preview attachment.
+                # publication's dashboard link metadata and preview attachment, when it has one.
                 publication = conn.execute(f"""SELECT json_extract(p.canonical_payload_json,'$.dashboard_link') AS link,
                     u.blob_sha,u.size_bytes FROM {tags.PUBLICATION_TABLE} p
                     LEFT JOIN v2_attachment_refs r ON r.owner_kind='publication'
@@ -416,7 +449,7 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                     LEFT JOIN v2_attachment_uploads u ON u.upload_id=r.upload_id AND u.blob_sha=r.blob_sha
                         AND u.state='ready' AND u.media_type='image/png'
                     WHERE p.stream_id=? AND p.publication_key=? AND p.merged_into_event_id IS NULL
-                      AND json_extract(p.canonical_payload_json,'$.dashboard_link.dashboard')='design'""",
+                      AND json_extract(p.canonical_payload_json,'$.dashboard_link.dashboard') IS NOT NULL""",
                     (row["subject_stream"], row["subject_id"])).fetchone()
                 if publication:
                     row["dashboard_link"] = json.loads(publication["link"])
@@ -1362,6 +1395,13 @@ class ThreadLedger:
                         if thread_direct.audience(conn, item["thread_id"]) not in (None, actor):
                             continue
                         item["filing"] = organization.filing(conn, item["thread_id"])
+                        if role == "seat" and action == "thread.show" and any(organization._lane_lead(
+                                conn, self, item["thread_id"], source) == {"stream_id": actor, "generation": generation}
+                                for source in organization.LANE_CHOICE_SOURCES):
+                            # Only a proved producer's lead that may make the first filing sees lane names, nothing more.
+                            item["lane_choices"] = organization.lane_choices(conn, self)
+                            item["text"] = item.get("text", "") + "".join(f"\nlane {lane['lane_id']} {lane['title'] or ''}".rstrip()
+                                                    for lane in item["lane_choices"])
                         if role == "operator" and action == "thread.show":
                             thread_chat.advertise(conn, item)
                             if item.get("chat") and read_promises:
@@ -1443,7 +1483,7 @@ class ThreadLedger:
                 name = args.get("name")
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
                                      tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
-                                     tags.STATUS_ENFORCEMENT)
+                                     tags.STATUS_ENFORCEMENT, tags.HOME_DISCUSSIONS)
                 value = args.get("value")
                 if name == tags.STATUS_ENFORCEMENT and role == "desk":
                     if not thread_status_enforcement.authorize_desk_setting(conn, self, args, actor, generation):
@@ -1466,6 +1506,10 @@ class ThreadLedger:
                     thread_status_enforcement.activate(conn)
                 elif name == tags.STATUS_ENFORCEMENT and value == "off":
                     thread_status_reminders.retire_unsent(conn)
+                elif name == tags.HOME_DISCUSSIONS and value == "off":
+                    # Stop new effects. Retained rows remain evidence.
+                    import home_discussion
+                    home_discussion.switched_off(conn, self.composite_stream)
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
                     text += (" — classify pending inputs before first reply" if value == "on" else
@@ -1631,7 +1675,7 @@ class ThreadLedger:
                     from thread_promise_notices import writer
                     async with writer(self.store):
                         result = await self.store.commit_attachment_publication(
-                            args["attachment_ids"], self.composite_stream, design[1],
+                            args.get("attachment_ids", []), self.composite_stream, design[1],
                             thread_lead_publish.writer(auth), mutate)
                 elif splitting:
                     async with lock, AsyncExitStack() as stack:
@@ -1657,7 +1701,7 @@ class ThreadLedger:
                         result = await self.write(mutate, settle_on_cancel=True)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
-            if action == "thread.reply" and args.get("next_final"):
+            if action == "thread.reply" and args.get("next_final") is True:
                 return result
             if action in {"thread.post", "thread.reply"}:
                 if result["stream_id"] == self.composite_stream:

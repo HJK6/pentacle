@@ -6,6 +6,13 @@ function markDesignLinks(transcript, path) {
   }
 }
 
+// Catalog board links are pressed while the dashboard card shows their slot, target included.
+function markDashboardLinks(transcript, slot) {
+  for (const link of transcript.querySelectorAll('[data-next-dashboard-link]:not([data-next-design-link])')) {
+    link.setAttribute('aria-pressed', String(slot === link.dataset.nextDashboardLink));
+  }
+}
+
 const hydrated = new WeakSet();
 function hydrateDesignPreviews(transcript, fetchBlob) {
   for (const img of transcript.querySelectorAll('.next-design-preview-image img')) {
@@ -37,4 +44,4 @@ function hydrateDesignPreviews(transcript, fetchBlob) {
   }
 }
 
-module.exports = { markDesignLinks, hydrateDesignPreviews };
+module.exports = { markDesignLinks, markDashboardLinks, hydrateDesignPreviews };

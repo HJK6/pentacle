@@ -261,7 +261,7 @@ test('markup in a title or in the source words is shown as text', t => {
   assert.equal(line.querySelector('img'), null);
 });
 
-test('the objective line and its log row draw one target mark, and the Status button and sheet keep the ring', t => {
+test('the objective line and its log row draw one target mark, and the Status button and sheet draw no ring', t => {
   const view = mounted(t);
   const aim = objective(2, 1), facts = [decision(9, 1), aim];
   view.chat.ledger({ history: history(message(1)), summary: held({ events: facts }) });
@@ -280,12 +280,12 @@ test('the objective line and its log row draw one target mark, and the Status bu
   assert.equal(view.host.querySelector('.thread-event-mark [class*=ring]'), null);
   assert.equal(lineOf('Decision').querySelector('.thread-event-mark svg'), null);
   assert.equal(rowOf('Decision').querySelector('.thread-status-dot svg'), null);
-  assert.ok(root.querySelector('.thread-status-seal .thread-status-ring .thread-status-ring-track'), 'the sheet keeps its ring');
+  assert.equal(root.querySelector('.thread-status-seal, .thread-status-ring'), null, 'the sheet draws no ring');
 
   const panel = view.env.document.createElement('div');
   const status = mountThreadStatus(panel, { body: view.env.document.createElement('div') });
   t.after(() => status.destroy?.());
-  assert.ok(panel.querySelector('.thread-status-chip .thread-status-ring-track'), 'the Status button keeps its ring');
+  assert.equal(panel.querySelector('.thread-status-chip [class*=ring]'), null, 'the Status button draws no ring');
 });
 
 test('the thread\'s lane colour reaches the target mark on the line and on the log row, and follows a change', t => {

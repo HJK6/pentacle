@@ -83,9 +83,37 @@ def _atomic_stage_local(path: Path, data: bytes) -> None:
 
 
 INPUT_GUARD_FDS: ContextVar[tuple[int, ...]] = ContextVar("thread_public_transport_fds", default=())
-# The local child (including ssh) keeps a registered Chat's dispatch lock.
-# Public append locks still prohibit remote commands, even in a nested guard.
-CHAT_GUARD_FDS: ContextVar[tuple[int, ...]] = ContextVar("thread_chat_transport_fds", default=())
+
+
+class ChatGuard:
+    """A copied task context must not grant another send the dispatch lock."""
+
+    def __init__(self, fd, tmux, name):
+        self.fd = fd
+        self.owner = asyncio.current_task()
+        # Hosts creates a fresh Tmux for each lookup. Bind the actual route.
+        self.route = self._route(tmux)
+        self.target = _target(name)
+
+    @staticmethod
+    def _route(tmux):
+        return tuple(getattr(tmux, key, None) for key in ("ssh_target", "ssh_bin", "bin"))
+
+    def check(self, tmux, args=()):
+        if self.owner is not asyncio.current_task() or self.route != self._route(tmux):
+            raise VerbError("thread_chat_transport_mismatch", "Chat transport owner or route changed")
+        # Staging and buffer management have no pane. Every pane command
+        # must carry exactly the bound session target.
+        if not args:
+            return
+        targets = [value for flag, value in zip(args, args[1:]) if flag == "-t"]
+        if args[0] in ("load-buffer", "delete-buffer") and not targets:
+            return
+        if args[0] not in ("capture-pane", "display-message", "paste-buffer", "send-keys") or targets != [self.target]:
+            raise VerbError("thread_chat_transport_mismatch", "Chat pane changed")
+
+
+CHAT_GUARDS: ContextVar[tuple[ChatGuard, ...]] = ContextVar("thread_chat_guards", default=())
 _ACTIVE_LAUNCH_TMUX: ContextVar[Any] = ContextVar(
     "active_launch_tmux", default=None
 )
@@ -248,7 +276,10 @@ class Tmux:
             options = spawn_options(argv)
             if public_fds and self.ssh_target is not None:
                 raise VerbError("thread_public_append_remote_deferred", "Public thread input is local only")
-            guard_fds = public_fds + CHAT_GUARD_FDS.get()
+            chats = CHAT_GUARDS.get()
+            for chat in chats:
+                chat.check(self, args)
+            guard_fds = public_fds + tuple(chat.fd for chat in chats)
             if guard_fds:
                 guard = str(Path(__file__).with_name("thread_public_send_guard.py"))
                 argv = [sys.executable, guard, ",".join(map(str, guard_fds)), str(max(0.1, timeout - 1.0)), *argv]
@@ -657,6 +688,8 @@ class Tmux:
         rename sequence in the recipient host's shell. The provider therefore
         never observes a partially written brief.
         """
+        for chat in CHAT_GUARDS.get():
+            chat.check(self)
         if self.ssh_target is None:
             await asyncio.to_thread(_atomic_stage_local, Path(path), data)
             return
