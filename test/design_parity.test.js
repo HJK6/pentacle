@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
 const recorder = require('../lib/design_record.cjs');
-const { checkScreens } = require('../lib/design_parity.cjs');
+const { checkScreens, checkRevision } = require('../lib/design_parity.cjs');
 
 const html = gutter => `<!doctype html><html><head><style>
 html,body { margin:0; height:100% } ::-webkit-scrollbar { display:none; } .shell { display:flex; width:100%; height:100% }
@@ -74,4 +74,84 @@ test('horizontal parity ignores a small vertical viewport cutoff but catches a m
     await checkScreens(screen(source("transform='translateY(2px)'")), { launch });
     await assert.rejects(checkScreens(screen(source("display='none'")), { launch }), /bottom.*(?:edge|correspondence)/i);
   } finally { if (browser) await browser.close(); }
+});
+
+test('the publication check stops at the first unmeasurable or differing screen', async () => {
+  const screens = ['a', 'b', 'c'].map(id => ({ id, html: '', size: { width: 800, height: 600 }, selector: 'body' }));
+  const edges = x => [['0', 0, 800], ['0.0', x, 300]], chrome = async () => edges(10);
+  const same = { a: edges(10), b: edges(12), c: edges(10) };
+  await checkScreens(screens, { chrome, wk: async () => same });
+  const differ = async () => ({ ...same, b: edges(13), c: edges(40) });
+  await assert.rejects(checkScreens(screens, { chrome, wk: differ }), { message: 'b: content edges differ between Chrome and WKWebView at 0.0 (10,300 vs 13,300)' });
+  await assert.rejects(checkScreens(screens, { chrome, wk: async () => ({ ...same, a: [['0', 0, 800]] }) }), { message: 'a: content edge correspondence differs between Chrome and WKWebView' });
+  let opened = 0, runs = 0;
+  await assert.rejects(checkScreens(screens, { chrome: async () => { opened++; throw new Error('a: launch failed'); }, wk: differ }), { message: 'a: launch failed' });
+  await assert.rejects(checkScreens(screens, { chrome, wk: async () => { runs++; throw new Error('WKWebView parity check failed: WKWebView timed out: b'); } }), { message: 'WKWebView parity check failed: WKWebView timed out: b' });
+  assert.deepEqual([opened, runs], [1, 1]);
+});
+
+// A staged folder that repeats the selected revision; the capture keys differ unless a test sets them.
+async function restaged(t) {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const fixture = require('./fixtures/design_library.cjs');
+  const L = require('../lib/design_library.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'design-restaged-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return async ({ compact = false, change = () => {} } = {}) => {
+    const { dir, manifest, raw } = compact
+      ? await fixture.compactRevision(fs.mkdtempSync(path.join(root, 'compact-')), { flow: false })
+      : await fixture.revision(fs.mkdtempSync(path.join(root, 'plain-')));
+    const selected = { dir, manifest: structuredClone(manifest) }, staged = structuredClone(manifest);
+    for (const key of ['revision_id', 'files', 'documents']) delete staged[key];
+    const page = path.join(fs.mkdtempSync(path.join(root, 'staged-')), staged.views[0].prepared), stage = path.dirname(path.dirname(page));
+    fs.mkdirSync(path.dirname(page));
+    fs.writeFileSync(page, raw ?? fs.readFileSync(path.join(dir, staged.views[0].prepared)));
+    selected.manifest.views[0].generated = { capture_key: '1'.repeat(64) };
+    staged.views[0].generated = { capture_key: '2'.repeat(64) };
+    change({ old: selected.manifest, view: staged.views[0], page });
+    L.atomicJson(path.join(stage, 'manifest.json'), staged);
+    const seen = [];
+    const counts = await checkRevision(stage, selected, async screens => { seen.push(...screens.map(s => s.id)); });
+    return { counts, seen };
+  };
+}
+
+test('an unchanged page is not compared again when only its capture key changed', async t => {
+  const check = await restaged(t);
+  for (const compact of [false, true]) {
+    assert.deepEqual(await check({ compact }), { counts: { checked: 0, reused: 1 }, seen: [] }, compact ? 'compact selection' : 'plain selection');
+  }
+});
+
+test('a verified compact revision is compared with the selection by its complete page', async t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const fixture = require('./fixtures/design_library.cjs');
+  const L = require('../lib/design_library.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'design-compact-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { dir, manifest, raw } = await fixture.compactRevision(root, { flow: false });
+  const rel = manifest.views[0].prepared, stored = manifest.files.find(f => f.path === rel).sha256;
+  const plain = sha256 => ({ manifest: { views: structuredClone(manifest.views), files: [{ path: rel, sha256 }] } });
+  assert.deepEqual(await checkRevision(dir, plain(L.sha256(raw)), async () => {}), { checked: 0, reused: 1 });
+  assert.deepEqual(await checkRevision(dir, plain(stored), async () => {}), { checked: 1, reused: 0 });
+});
+
+test('a view is compared when its page, viewport, ready selector or ID differs, whatever its capture key says', async t => {
+  const fs = require('node:fs'), check = await restaged(t);
+  const cases = {
+    'changed page': ({ page }) => fs.appendFileSync(page, '<!-- edited -->'),
+    'changed viewport': ({ view }) => { view.viewport.width = 810; },
+    'changed ready selector': ({ view }) => { view.ready_selector = '#state'; },
+    'new ID': ({ view }) => { view.id = 'renamed'; },
+    'no earlier page': ({ old }) => { delete old.views[0].prepared; },
+    'no earlier digest': ({ old }) => { old.files = []; },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const id = name === 'new ID' ? 'renamed' : 'home';
+    // Equal keys: a decision that trusts them would leave the view out.
+    const result = await check({ change: x => { x.view.generated.capture_key = x.old.views[0].generated.capture_key; change(x); } });
+    assert.deepEqual(result, { counts: { checked: 1, reused: 0 }, seen: [id] }, name);
+  }
+  const named = await check({ change: ({ view }) => { view.ready_selector = 'body'; } });
+  assert.deepEqual(named.counts, { checked: 0, reused: 1 }, 'body is the default ready selector');
 });
