@@ -377,7 +377,7 @@ def test_reviewed_reconciliation_and_downgrade(tmp_path, monkeypatch, preserve):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("case", ["alias", "voice", "send-now", "hidden", "revoked", "handoff", "fenced", "stage", "prefile", "retry", "old-floor", "lead-gap", "retained"])
+@pytest.mark.parametrize("case", ["alias", "voice", "send-now", "hidden", "revoked", "handoff", "fenced", "stage", "prefile", "replaced", "retry", "old-floor", "lead-gap", "retained"])
 def test_same_generation_delivery(tmp_path, monkeypatch, case):
     from types import SimpleNamespace
     from test_assistant_composite_addressing import SEAT_A, SEAT_B
@@ -496,6 +496,48 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
                     assert await h.store.read_feature(lambda c: c.execute(
                         "SELECT reply_state FROM v2_thread_filing_state WHERE source='reply' AND subject_id='new'"
                         ).fetchone()[0]) == "filed"
+                return
+            if case == "replaced":
+                # The desk replaces a lead that has not answered. Its Chat keeps what it already received.
+                from test_thread_leads import NEXT, seat as open_seat
+                from test_thread_wake import decide
+                import thread_native
+                import thread_organization
+                import thread_tags as tags
+
+                assert (await send("past"))["submission_confirmed"]
+                successor = await open_seat(h, NEXT)
+                await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=NEXT)
+                # A message from between the two assignments is no input of the thread.
+                between = await client.rpc("send", to_stream_id=SEAT_B, request_id="between", optimistic_id="between", text="Aside")
+                assert between["submission_confirmed"]
+                # The first lead returns and is replaced again before anything is filed.
+                await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+                assert (await client.rpc("send", to_stream_id=SEAT_B, request_id="again", optimistic_id="again",
+                                         text="Another"))["submission_confirmed"]
+                await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=NEXT)
+                shown = await rpc(h, "thread.show", thread_id=identity, include_context=True)
+                assert shown["chat"] == dict(stream_id=NEXT, generation=successor["session_generation"])
+                assert not (await h.store.read_feature(lambda c: thread_native.registration(
+                    c, SEAT_B, [dict(tags.receipt_rows(c, "past", SEAT_B).fetchone(), receipt_rowid=10 ** 9)])))
+
+                def tagged(conn):
+                    return [tags.live_tags(conn, ("direct_message", SEAT_B, key)) for key in ("past", "again", "between")]
+                for filed in (False, True):
+                    if filed:
+                        await filing.tick()
+                    assert await h.store.read_feature(lambda c: identity in thread_organization.unanswered(
+                        c, ledger.composite_stream, "operator:fixture"), slow=True)
+                    with pytest.raises(VerbError, match="thread_pending_reply"):
+                        await decide(h, identity, "finish", f"close-{filed}", evidence="receipt")
+                past, again, between = await h.store.read_feature(tagged)
+                assert past == again == [("thread", identity)] and ("thread", identity) not in between
+                # Filed, each still proves the assignment it was admitted under.
+                def admitted(conn):
+                    return [thread_native.admission(conn, SEAT_B, tags.receipt_rows(conn, key, SEAT_B).fetchall())
+                            for key in ("past", "again", "between")]
+                first, second, outside = await h.store.submit(admitted)
+                assert first["assignment_sequence"] < second["assignment_sequence"] and outside is None
                 return
             if case == "prefile":
                 assert (await send("prefile"))["submission_confirmed"]

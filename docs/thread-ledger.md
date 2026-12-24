@@ -766,9 +766,17 @@ older daemon ignores `v2_thread_title_origins` and the `lane_declined` and
 `plus_provisional` markers. After an upgrade, the retired notice ids keep
 each reminder from being sent again.
 
-To open an existing visible Chat from an ordinary thread on request, the
-current desk opens the thread and assigns the existing seat with
-`thread.lead.set`. Check the exact stream and generation against the
+With V2 append enabled, the desk's `thread lead set` also registers the
+lead's visible Chat on the thread, whether or not the thread is filed. A
+hidden or private lead leads without a Chat. Repeat the command once the seat
+is visible. When the desk replaces a lead, the new lead's Chat takes over in
+the same step. The former Chat keeps the messages it received before that:
+they are filed on the thread, stay in its history and hold it open until they
+are answered. An operator's Plus Chat keeps its registration.
+
+An assignment by the operator registers nothing. In that case, to open an
+existing visible Chat from an ordinary thread on request, the current desk
+opens the thread and assigns the existing seat with `thread.lead.set`. Check the exact stream and generation against the
 qualifying lead in `thread.show`. Include that pair as
 `register_chat: {stream_id, generation}` in `thread_ledger.thread.file` with
 the home lane and `expected_filing: 0`. The same request works on an exact
@@ -1082,6 +1090,144 @@ disabled, check `show` after reenabling and assign the successor explicitly.
 | `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park` and `finish` on that thread, because the daemon cannot identify the seat it named. No thread command repairs it. Turn off the `thread` kind to let handoffs and transfers run again, and report the damaged thread. |
 | `thread_target_invalid` | Select just one timeline target and use `--full` only with `--thread`. |
 
+### Hand a Home message to its thread's lead
+
+`thread.home.route.mode` decides what a mark on a protected Home message
+does. It defaults to `off`. A write of `observe` or `on` by the desk or the
+operator names the operator's ruling message. The daemon checks that source.
+
+```sh
+agent-orch thread-ledger setting set thread.home.route.mode observe --ruling-message-id MESSAGE_ID
+agent-orch thread-ledger setting set thread.home.route.mode on --ruling-message-id MESSAGE_ID
+agent-orch thread-ledger setting set thread.home.route.mode off
+```
+
+| Mode | Marks | Who answers | Lead's copy |
+| --- | --- | --- | --- |
+| `off` | Optional labels | The desk | None |
+| `observe` | Required and stored | The desk. The lead for a [direct reply](#reply-to-a-line-in-home) | For information, or with the duty for a direct reply |
+| `on` | Required and stored | The lead when a duty is admitted, otherwise the desk | With the duty, or for information |
+
+A mark is two fields on a Home member of the desk's `assistant classify` map.
+`about_thread_ids` lists the threads the message is about and may be empty.
+`answer` is `leads`, or `desk` with an `answer_reason` of `operations`,
+`cross_lane_ruling` or `lead_unreachable`. The Home tag stays the only thread
+tag.
+
+```json
+{"MESSAGE": {"tags": ["thread:HOME"], "about_thread_ids": ["THREAD"], "answer": "leads"}}
+```
+
+Without both fields a classification in `observe` or `on` fails with
+`assistant_mark_required`. After a desk change the former seat marks the
+messages it still owns. A voice message is marked like any other unless it
+answers questions. During a ledger outage leave marks out. The desk
+answers those messages.
+
+In `on` the lead gets the duty when the mark names one thread with `leads`,
+the thread is open with a qualifying lead, lead delivery is `on` and none of
+`mode`, `not_enforced` or `already_handled` applies. There is no landing age
+limit. The receipt lists the message under `delegated`. The desk's attempt to
+answer it fails with `thread_lead_holds_reply`, also after the lead's final.
+In every other case the desk answers and the ledger stores one reason: `none`,
+`several`, `thread_not_open`, `no_lead`, the desk's own reason or one of the
+three above. `observe` stores the same decision and admits nothing for a mark
+the desk set.
+
+The first mark decides who answers, also the one the service sets for a direct
+reply. A later correction on a message no lead holds changes only the stored
+mark.
+
+The copy carries the message's files, staged on the lead's host and listed as
+`Files:`, and a voice message's context. The thread's timeline shows the
+message while the lead holds it and after the answer, with its files or voice
+length. A returned message leaves the timeline.
+
+The duty ends only as follows. Silence alone never returns it.
+
+| Event | Result |
+| --- | --- |
+| Lead's `thread reply MESSAGE --final` | Answered |
+| Lead's `thread reply MESSAGE --return --reason TEXT` | Returned to the desk (`handed_back`) |
+| Desk's `thread take-back MESSAGE --reason wrong_mark\|lead_unreachable\|cross_lane_ruling` | Returned |
+| Desk's `assistant classify --correct-about` before an acknowledgement | Moves to the new thread's lead with a new copy, or returned (`wrong_mark`) |
+| The same after an acknowledgement | Refused with `thread_duty_acknowledged` |
+| Another lead is set, or a handoff or host transfer | Moves with a new copy and keeps its acknowledgement |
+| The periodic check finds the kind, strict publication or `reply` mode off, the thread not open or no qualifying lead | Returned |
+| The route mode changes to `observe` | A direct reply's duty stays. Every other one is returned (`route_off`) |
+| The route mode changes to `off` | Returned (`route_off`) |
+
+Finishing and parking the thread fail with `thread_pending_reply` until then.
+Closing the desk's seat does not end the duty. A returned message goes to the
+desk seat bound now, never to a former one. While that seat is not live, the
+lead's `--return` fails with `thread_desk_unavailable` and the periodic check
+waits.
+A return is permanent and uses the notice described under
+[Return a message](#return-a-message-to-the-assistant). The desk can leave
+the mark out when it classifies a returned message. A Home message keeps its
+Home tag and can be answered even while the thread kind is off.
+
+A case opens for an open duty at the first of these causes and wakes the desk
+once. Without a live desk the wake waits for the next one. Later causes are
+only recorded, also after the duty moved. Closing the
+duty closes the case. Until then `pending-replies` lists it under
+`open_cases`, and the desk's digest carries it when one is due anyway.
+
+| Cause | Opens when |
+| --- | --- |
+| `not_landed` | The current copy has not landed five minutes after it was sent |
+| `idle` | Five minutes after landing nobody acknowledged and the holder is not working |
+| `stopped` | A turn of the holder that began after the copy landed ended without an answer, also when the next turn began at once |
+| `limit` | 30 minutes have passed since the duty was first admitted |
+
+The chat writes no late-reply marker for a message a lead holds.
+
+`agent-orch thread-ledger home-routes --since UTC_TIME [--until UTC_TIME]`
+lists every operator message in the period with its mark and who set it, who
+answered, the time to the first reply, the stored reason, each copy with its
+holder, host and landing receipt, and its case. `--json` returns the records.
+Before switching from `observe` to `on`, check that every copy on every host
+in use shows a landing receipt.
+
+An authorized operator sees the state on the message. History with
+`include_thread_origins` adds `duty: {state, revision}` to the input's
+`thread_origin` next to its thread. A change sends one frame.
+
+```json
+{"type": "message.duty", "stream_id": "example-host:chat", "message_id": "example-message",
+ "duty": {"thread_id": "thr-0123456789abcdef0123456789abcdef", "state": "working", "revision": 2}}
+```
+
+`state` is `waiting`, `working`, `acknowledged` or `answered`. It is null once
+the message returned to the desk. Ignore a lower `revision`. No client reloads
+its history for this frame.
+
+Before starting an older daemon, set the mode to `off`. That returns every
+open duty. The older daemon ignores the `v2_home_route_*` tables.
+
+#### Reply to a line in Home
+
+A reply to a Home line that shows exactly one thread gets its mark from the
+daemon as it lands, whether the lead or the desk wrote the line. In `observe`
+and `on` the lead then gets the duty under the same conditions as above.
+`pending-replies` shows the message under `delegated`. When a condition fails,
+for example without a qualifying lead, it stays under `marks` with its label
+and the desk answers. Leave the mark out to keep it. In `observe` a mark the
+desk corrects before the lead acknowledges returns the message to the desk.
+A reply to any other line is an ordinary message for the desk to mark.
+Reminders and retro reports keep their own reply paths.
+
+The chat's session row has the capability `home_direct_reply_v1` only while
+such a reply can reach a lead: the route mode is `observe` or `on`, protected
+Home, V2 append, the `thread` kind, lead delivery, enforcement and strict publication are
+on, and the lead publish mode is `reply`. A change of a ledger setting updates
+it at once, any other change with the next periodic check. With it, send the
+reply as a Home message with `reply_to_message_id`. For a voice operation use
+`reply_to_message_id` in its `send_mandate`. Do not combine it with
+`reply_to_question_id`. In `off` replies keep their previous path, and a reply
+to a line without an input of its own fails with
+`assistant_explicit_reply_unresolved`.
+
 ### Deliver messages to a thread lead
 
 Enable the `thread` kind in `thread.tags.kinds` first. Start in observation
@@ -1265,6 +1411,9 @@ calls the reply push hook when one is configured.
 
 On each periodic check with the ledger available, unfinished landed
 messages return for the first applicable reason in this order.
+
+A [marked duty](#hand-a-home-message-to-its-threads-lead) skips the last
+reason, and its mark takes the place of the tag.
 
 1. The thread kind is disabled (`kind_off`).
 2. The publication mode has left `reply` (`mode_off`).
@@ -1571,7 +1720,10 @@ Only the exact live front desk can supply `about_thread_ids` on an existing
 `assistant publish` Home publication. Inputs accept an ordered distinct array,
 publications accept one ordinary ID. Home's existing sole thread tag, delivery,
 classification pass and reply obligations continue to use their existing
-contracts. Association values participate in request idempotency. Pre-launch
+contracts. Association values participate in request idempotency. With
+[Home routing](#hand-a-home-message-to-its-threads-lead) on or observing, the
+label is also the message's mark, and `--correct-about` accepts `answer` and
+`answer_reason` beside it. Pre-launch
 Home history stays plain and an omitted association never implies a label.
 
 The desk can read the exact saved input or `publication:KEY` including after

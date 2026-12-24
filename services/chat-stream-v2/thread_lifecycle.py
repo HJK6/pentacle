@@ -130,12 +130,15 @@ def require_authority(conn, stream, action, args, actor, generation, questions_p
         raise denied
 
 
-def check_pending(conn, stream, thread_id, *, preserve_owed=False):
+def check_pending(conn, stream, thread_id, *, preserve_owed=False, replacing=False):
+    from thread_home_route import marked
     from thread_reply_duty import show
 
     replies, _ = show(conn, stream, thread_id)
+    # A marked duty moves to the new lead, so it never keeps an unresponsive one in place.
+    held = [item for item in replies["held"] if not (replacing and marked(conn, stream, item["message_id"]))]
     from thread_direct import pending
-    if replies["held"] or pending(conn, thread_id):
+    if held or pending(conn, thread_id):
         raise ValueError("thread_pending_reply")
     from thread_registry import thread_source_ids
     sources = json.dumps(thread_source_ids(conn, thread_id))
@@ -187,7 +190,7 @@ def transition_guard(conn, stream, thread_id, action, args, actor, generation, q
         raise ValueError("thread_revision_conflict")
     if action in {"thread.park", "thread.defer", "thread.finish", "thread.retire", "thread.merge",
                   "thread.lead.clear", "thread.lead.set"}:
-        check_pending(conn, stream, thread_id)
+        check_pending(conn, stream, thread_id, replacing=action == "thread.lead.set")
     if action in {"thread.finish", "thread.retire"}:
         from thread_promises import guard_close
         guard_close(conn, stream, thread_id)

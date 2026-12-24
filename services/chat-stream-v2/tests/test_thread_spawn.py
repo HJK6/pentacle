@@ -150,7 +150,7 @@ def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(
         await native_event(h, SEAT_B, "Prior response", "assistant", "prior-final")
         prior = await h.store.fetch_session_event_tail(SEAT_B, limit=10)
         assert len(prior) == 1
-        await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+        await rpc(h, "thread.lead.set", thread_id=identity, stream=SEAT_B)
 
         async def register():
             await rpc(h, "thread.file", desk, thread_id=identity, home_lane=LANE,

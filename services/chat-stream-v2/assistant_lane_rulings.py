@@ -2082,12 +2082,13 @@ class AssistantLaneRulings:
                 if session is None:
                     return []
                 from store_routing import pending_input
+                from thread_home_route import exclude_open
                 rows = conn.execute(
                     "SELECT r.* FROM v2_assistant_composite_routes r WHERE r.stream_id=? "
                     "AND r.routing_state='resolved' AND r.delivery_state='landed' "
                     "AND json_extract(r.route_json,'$.admission_mode')='direct_primary' "
                     "AND COALESCE(json_extract(r.route_json,'$.desk_dispatch'),0)=0 "
-                    f"AND {pending_input(first=True)} "
+                    f"AND {pending_input(first=True)} {exclude_open(conn)}"
                     "AND json_extract(r.route_json,'$.unanswered_marker_recorded') IS NULL",
                     (stream_id,)).fetchall()
                 inserted = []

@@ -211,6 +211,32 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread take-back",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "take-back",
+      "message-id",
+      "--reason",
+      "wrong_mark"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger home-routes",
+    "argv": [
+      "thread-ledger",
+      "home-routes",
+      "--since",
+      "2026-12-01T00:00:00Z"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread post",
     "argv": [
       "thread-ledger",

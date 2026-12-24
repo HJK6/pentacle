@@ -6,6 +6,7 @@ import pytest
 
 import thread_home
 import thread_tags
+from error_alerts import MANDATE_VALIDATOR
 from thread_ledger import ThreadLedger
 from test_outbound_finisher import (
     Gate, TRANSCRIPT, commit, composite_generation, message_intent, message_mandate,
@@ -96,6 +97,42 @@ async def test_home_finish_with_sender_gone(voice_harness, kind):
     assert await h.store.submit(lambda conn: thread_home.original_receipt(conn, stream, key)) == result["receipt_id"]
     await h.composite._run_worker()
     assert calls == [("fixture:v2-test", key)]
+
+
+@pytest.mark.asyncio
+async def test_a_voice_reply_keeps_its_line(voice_harness, monkeypatch):
+    """The mandate's own reply link reaches the Home route, where a direct reply finds its thread."""
+    h = voice_harness
+    await activate(h)
+    stream, asked = h.composite.config.stream_id, []
+
+    async def deliver(route):
+        return {"delivery": "landed"}
+
+    def set_mode(conn):
+        with conn:
+            conn.execute("INSERT INTO kv(k,v) VALUES (?,'observe')", (thread_tags.HOME_ROUTE,))
+    await h.store.submit(set_mode)
+    h.composite.dispatch = deliver
+    monkeypatch.setattr("thread_home_route.line_thread", lambda conn, stream, message: asked.append(message))
+    intent = await message_intent(h)
+    first = message_mandate(intent["operation_id"], "First", [])
+    async with h.client() as c:
+        await commit(h, c, intent, first)
+    await settle(h, intent["operation_id"])
+    await h.composite._run_worker()
+    # A lead chooses its post's key, so a line's id can be this long.
+    line = f"publication:thread-post:thr-{'0' * 32}:{'k' * 128}"
+    MANDATE_VALIDATOR.validate(message_mandate(intent["operation_id"], "x", []) | {"reply_to_message_id": line})
+    m = voice_meta(h, target=stream, generation=await composite_generation(h))
+    mandate = {**voice_mandate(m["voice_operation"]), "reply_to_message_id": first["msg_id"]}
+    await upload_voice(h, m, mandate)
+    data = (await settle(h, m["voice_operation"]["operation_id"]))["data"]
+    assert data["state"] in ("committed", "proved"), data.get("server_finish_failed_code")
+    await h.composite._run_worker()
+    route = await h.store.get_assistant_composite_route(stream_id=stream, input_identity=mandate["msg_id"])
+    assert (route["body"], route["delivery_state"]) == (TRANSCRIPT, "landed")
+    assert route["reply_to_message_id"] == first["msg_id"] and asked == [first["msg_id"]]
 
 
 @pytest.mark.asyncio

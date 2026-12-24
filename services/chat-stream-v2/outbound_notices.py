@@ -641,6 +641,11 @@ class OutboundNoticeQueue:
         try:
             if self.comms is None:
                 raise RuntimeError("outbound transport unavailable")
+            if files := metadata.get("attachments"):
+                from thread_home_route import place_files
+                async with self._lease_renewed(row):
+                    paths = await self.comms.stage_attachments(str(row["recipient_stream_id"]), files)
+                row = await self.thread_ledger.write(partial(place_files, row=row, owner=self.owner, paths=paths))
             message = {
                 # The old desk-only input fence still owns managed copies.
                 "_outbound_notice_kind": "spec_completion_subscription" if desk_copy else kind,

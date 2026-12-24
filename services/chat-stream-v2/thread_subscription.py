@@ -125,13 +125,16 @@ def delete_lane_row(conn, lane, kind, detail):
     return identity if conn.execute(f"DELETE FROM {TABLE} WHERE id=?", (identity,)).rowcount else None
 
 
-def notify(conn, notice_id, subject, recipient, body, *, kind, event, timing="immediate", lane=None, path=None):
+def notify(conn, notice_id, subject, recipient, body, *, kind, event, timing="immediate", lane=None, path=None,
+           attachments=()):
     """Queue or stage a generation-fenced decision without altering its source."""
     stream, generation = recipient
     metadata = {"thread_subject": list(subject), "root_generation": generation,
                 "logical_delivery_id": notice_id, "thread_event_kind": event[0], "thread_event_detail": event[1]}
     if path:
         metadata["delivery_path"] = path
+    if attachments:
+        metadata["attachments"] = list(attachments)
     if timing != "immediate":
         metadata["delivery_disposition"] = timing
     if timing == "next_wake":

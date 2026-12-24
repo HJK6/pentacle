@@ -156,7 +156,7 @@ def test_waiting_chat_messages_use_the_receipt_indexes(tmp_path, monkeypatch):
             found.extend(unfiled(conn))
         finally:
             conn.set_trace_callback(None)
-        query = next(sql for sql in statements if "v2_thread_chats c JOIN" in sql)
+        query = next(sql for sql in statements if "r.actor_trusted=1 AND" in sql)
         plans.append([row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)])
         return found
 
@@ -195,7 +195,9 @@ def test_waiting_chat_messages_use_the_receipt_indexes(tmp_path, monkeypatch):
         assert tid in await rows(h, **BROWSE)
         assert found == [tid] * 3  # every message once, not once for each receipt
         [plan] = plans
-        assert not [step for step in plan if "AUTOMATIC" in step or step.startswith("SCAN")], plan
+        # Only the list of served Chats is read whole.
+        assert {step for step in plan if "AUTOMATIC" in step or step.startswith("SCAN")} <= {
+            "SCAN c", "SCAN v2_thread_former_chats"}, plan
         for index in ("idx_history_receipt_", "idx_archive_receipt_"):
             assert [step for step in plan if index in step and "(to_stream_id=?" in step], plan
 

@@ -2132,8 +2132,12 @@ def thread_ledger(args):
             print("A reviewed JSON manifest is required", file=sys.stderr)
             return 2
     if args.ledger_action == "thread.reply":
+        returning = args.state == "returned"
+        if returning != (args.reason is not None) or returning and (args.message or args.reply_set or args.reply_subset):
+            print("Use --return with only --reason", file=sys.stderr)
+            return 2
         if (args.next_final and (not args.reply_set or args.message is not None)
-                or not args.next_final and (not args.message or args.reply_subset)):
+                or not args.next_final and not returning and (not args.message or args.reply_subset)):
             print("Use --next-final with --reply-set or supply a reply message", file=sys.stderr)
             return 2
     if args.ledger_action == "thread.file":
@@ -7285,8 +7289,8 @@ def build_parser() -> argparse.ArgumentParser:
     classify_parser.add_argument(
         "--inputs-json",
         help='JSON map input_id -> {"tags": ["goal:<id>"|"lane:<id>"|"thread:<id>"|"management"|"idea"|"issue"|"general_question"|"none"], '
-             '"none_reason": "...", "about_thread_ids": ["thr-..."], "home_decision": {"kind": "new_discussion|continue|direct_action|no_action"}}; '
-             'with --correct-about use only about_thread_ids; omit or pass - to read stdin')
+             '"none_reason": "...", "about_thread_ids": ["thr-..."], "answer": "leads" or "desk", "answer_reason": "operations", "cross_lane_ruling" or "lead_unreachable", "home_decision": {"kind": "new_discussion|continue|direct_action|no_action"}}; '
+             'with --correct-about use only about_thread_ids and the answer; omit or pass - to read stdin')
     correction_modes = classify_parser.add_mutually_exclusive_group()
     correction_modes.add_argument(
         "--correct", action="store_true",
