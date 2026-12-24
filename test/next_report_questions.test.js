@@ -895,6 +895,26 @@ test('a recording ends when an older comment of the same part is opened for edit
   assert.equal(commentBox.field(s).value, 'Already posted\nand more');
 });
 
+for (const meanwhile of ['nothing', 'another edit', 'a new comment']) test(`Save while speaking in an edit box changes exactly that comment (meanwhile opened: ${meanwhile})`, async t => {
+  const voice = fakeDictation(), s = setup(t, { voice, comments: [comment('first', 'b2', 'First'), comment('second', 'b2', 'Second')] });
+  voice.watch(s.document);
+  const edit = at => s.report.host.querySelectorAll('.slot-asset-report-comment-card [aria-label="Edit"]')[at].click();
+  const edits = () => s.backend.log.filter(([name]) => name === 'assetCommentEdit').map(([, args]) => [args.comment_id, args.body]);
+  await commentBox.open(s); await flush();
+  edit(0); await flush();
+  commentBox.mic(s).click(); await flush();
+  commentBox.send(s).click(); await flush();
+  assert.equal(voice.transcribing(), 1);
+  if (meanwhile === 'another edit') edit(1);
+  if (meanwhile === 'a new comment') { block(s, 'b1').querySelector('.slot-asset-report-comment-pin').click(); s.type(commentBox.field(s), 'typed'); }
+  await flush();
+  voice.say('and more'); await flush();
+  assert.deepEqual([edits(), commentBox.sent(s)], [[['first', 'First\nand more']], []]);
+  if (meanwhile === 'nothing') { assert.equal(commentBox.field(s), null, 'its box closes'); return; }
+  commentBox.send(s).click(); await flush();
+  assert.deepEqual([edits().slice(1), commentBox.sent(s)], meanwhile === 'another edit' ? [[['second', 'Second']], []] : [[], ['typed']]);
+});
+
 // The save of a typed comment is held; `gate` ends it.
 function heldSave(s, gate) {
   const put = s.backend.cc.assetCommentAdd;

@@ -455,9 +455,9 @@ function renderCommentCard(doc, comment, context, opts) {
       block_id: safeText(comment.block_id),
       run_index: Number.isInteger(comment.run_index) ? comment.run_index : null,
       excerpt: safeText(comment.excerpt),
+      editing: comment.comment_id,
     };
     state.activePreview = state.activeBlock.excerpt;
-    state.editCommentId = comment.comment_id;
     state.draft = safeText(comment.body);
     context.render();
   }));
@@ -622,7 +622,6 @@ function renderPanel(doc, context) {
     state.panelOpen = false;
     state.activeBlock = null;
     state.activeKey = null;
-    state.editCommentId = null;
     state.draft = '';
     context.render();
   });
@@ -644,15 +643,13 @@ function renderPanel(doc, context) {
     compose.className = `${prefix}-report-compose`;
     const field = doc.createElement('textarea');
     field.className = `${prefix}-report-comment-input`;
-    field.placeholder = state.editCommentId ? 'Edit comment…' : 'Add a comment…';
+    field.placeholder = state.activeBlock.editing ? 'Edit comment…' : 'Add a comment…';
     field.value = state.draft || '';
     field.addEventListener('input', () => { state.draft = field.value; });
-    const submitLabel = state.editCommentId ? 'Save comment' : 'Add comment';
-    const submit = iconButton(doc, prefix, state.editCommentId ? 'check' : 'send', submitLabel, () => {
+    const submitLabel = state.activeBlock.editing ? 'Save comment' : 'Add comment';
+    const submit = iconButton(doc, prefix, state.activeBlock.editing ? 'check' : 'send', submitLabel, () => {
       const value = safeText(state.draft).trim();
-      if (!value) return;
-      if (state.editCommentId) context.actions.editComment(state.editCommentId, value);
-      else context.actions.addComment(state.activeBlock, value);
+      if (value) context.actions.saveBox(state.activeBlock, value);
     }, `${prefix}-report-comment-submit`);
     submit.disabled = !!state.sending;
     compose.appendChild(field);
@@ -702,32 +699,30 @@ function renderCardPanel(doc, context, panel) {
     list.appendChild(renderCommentCard(doc, comment, context));
   }
   if (list.childNodes.length) body.appendChild(list);
+  const anchor = state.activeBlock;
   const compose = doc.createElement('div');
   compose.className = `${prefix}-report-compose`;
   const field = doc.createElement('textarea');
   field.className = `${prefix}-report-comment-input`;
-  field.placeholder = state.editCommentId ? 'Edit comment…' : 'Add a comment…';
+  field.placeholder = anchor.editing ? 'Edit comment…' : 'Add a comment…';
   field.value = state.draft || '';
   field.addEventListener('input', () => { state.draft = field.value; });
-  const submitLabel = state.editCommentId ? 'Save comment' : 'Add comment';
+  const submitLabel = anchor.editing ? 'Save comment' : 'Add comment';
   let dressed = null;
-  const submit = iconButton(doc, prefix, state.editCommentId ? 'check' : 'send', submitLabel, () => {
+  const submit = iconButton(doc, prefix, anchor.editing ? 'check' : 'send', submitLabel, () => {
     if (dressed?.submit?.()) return;
     const value = safeText(state.draft).trim();
-    if (!value) return;
-    if (state.editCommentId) context.actions.editComment(state.editCommentId, value);
-    else context.actions.addComment(state.activeBlock, value);
+    if (value) context.actions.saveBox(anchor, value);
   }, `${prefix}-report-comment-submit`);
   submit.disabled = !!state.sending;
   compose.appendChild(field);
   compose.appendChild(submit);
   body.appendChild(compose);
   panel.appendChild(body);
-  const anchor = state.activeBlock;
   // The hook may return { submit(), close() }: submit is true when it took the press (a recording being
   // sent); close(replaced) ends its work when the box shuts or gives way to another one. `box` is the same
   // object in every redraw of this box.
-  dressed = context.composer?.(compose, { box: anchor, field, submit, send: (text) => context.actions.addComment(anchor, text) }) || null;
+  dressed = context.composer?.(compose, { box: anchor, field, submit, send: (text) => context.actions.saveBox(anchor, text) }) || null;
   state.dressed = dressed ? { hook: dressed, box: anchor } : null;
   return panel;
 }
@@ -773,7 +768,6 @@ function renderReport(doc, payload, options = {}) {
     activeBlock: null,
     activePreview: '',
     draft: '',
-    editCommentId: null,
     error: '',
     notice: '',
     sending: false,
@@ -802,7 +796,6 @@ function renderReport(doc, payload, options = {}) {
       excerpt: blockExcerpt(block),
     };
     state.activePreview = state.activeBlock.excerpt;
-    state.editCommentId = null;
     state.draft = '';
     state.pickedKey = null;
     draw();
@@ -821,11 +814,14 @@ function renderReport(doc, payload, options = {}) {
     state.panelOpen = false;
     state.activeBlock = null;
     state.activeKey = null;
-    state.editCommentId = null;
     state.draft = '';
   };
-  // A save that ends late leaves the box alone that was opened meanwhile.
-  const shutBox = (box) => { if (state.activeBlock === box) shutPanel(); };
+  // A box opened meanwhile stays as it is. Outside a card the saved one stays open, for a new comment.
+  const saveDone = (box) => {
+    if (state.activeBlock !== box) return;
+    if (cardMode) shutPanel();
+    else Object.assign(state, { activeBlock: { ...box, editing: undefined }, draft: '' });
+  };
 
   const actions = options.actions || {};
   function runAction(fn, onSuccess) {
@@ -850,17 +846,11 @@ function renderReport(doc, payload, options = {}) {
       });
   }
   const safeActions = {
-    addComment(anchor, body) {
+    // Typed or spoken: `box.editing` names the comment it was opened to edit, a new comment has none.
+    saveBox(box, body) {
       return runAction(
-        () => actions.addComment?.({ ...anchor, body }),
-        () => { if (cardMode) shutBox(anchor); else { state.draft = ''; flashNotice('Comment added.'); } },
-      );
-    },
-    editComment(commentId, body) {
-      const box = state.activeBlock;
-      return runAction(
-        () => actions.editComment?.(commentId, body),
-        () => { if (cardMode) shutBox(box); else { state.editCommentId = null; state.draft = ''; } },
+        () => (box.editing ? actions.editComment?.(box.editing, body) : actions.addComment?.({ ...box, body })),
+        () => { if (!cardMode && !box.editing) flashNotice('Comment added.'); saveDone(box); },
       );
     },
     deleteComment(commentId) { return runAction(() => actions.deleteComment?.(commentId)); },
