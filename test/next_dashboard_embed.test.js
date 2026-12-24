@@ -85,6 +85,52 @@ test('the embed page asks a board with a refresh interval for its data at mount 
   assert.equal(s.polls.length, 2, 'nothing polls after the page is hidden');
 });
 
+test('a page the app hides and shows again stops its data while hidden and reads at once on return, with one interval', async t => {
+  const polled = { ...board, poll_interval_ms: 30000 };
+  const s = page(t, '/next/embed/dashboard/fixture-adapter', { ok: true, json: async () => ({ catalog: { ...catalog, boards: [polled] } }) });
+  const active = new Map();
+  let next = 0, visibility = 'visible', unmounts = 0;
+  s.window.setInterval = (fn, ms) => { active.set(++next, { fn, ms }); return next; };
+  s.window.clearInterval = id => { active.delete(id); };
+  Object.defineProperty(s.window.document, 'visibilityState', { configurable: true, get: () => visibility });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const send = (type, persisted) => s.window.dispatchEvent(Object.assign(new s.window.Event(type), { persisted }));
+  const visible = state => { visibility = state; s.window.document.dispatchEvent(new s.window.Event('visibilitychange')); };
+  const mounted = await mountEmbeddedDashboard(s.window);
+  const unmount = mounted.board.unmount;
+  mounted.board.unmount = refs => { unmounts++; unmount(refs); };
+  await flush();
+  assert.equal(s.polls.length, 1);
+  // Kept by the web view: hidden, then shown again.
+  send('pagehide', true);
+  assert.equal(active.size, 0, 'a kept page stops its interval');
+  send('pageshow', true);
+  await flush();
+  assert.equal(s.polls.length, 2, 'shown again: one read at once');
+  assert.deepEqual([...active.values()].map(timer => timer.ms), [30000], 'then one interval');
+  // The document hidden and visible again, as a web view reports a paused app.
+  visible('hidden');
+  assert.equal(active.size, 0, 'hidden stops the interval');
+  visible('visible');
+  send('pageshow', true);
+  await flush();
+  assert.equal(s.polls.length, 3, 'visible again: one read at once, even when pageshow comes too');
+  assert.equal(active.size, 1, 'and one interval');
+  [...active.values()][0].fn();
+  await flush();
+  assert.equal(s.polls.length, 4);
+  assert.deepEqual(s.updates.map(value => value.reading), [1, 2, 3, 4]);
+  assert.equal(unmounts, 0, 'a kept page keeps its board');
+  // Unloaded: the board goes, and nothing starts again.
+  send('pagehide', false);
+  send('pageshow', true);
+  visible('visible');
+  await flush();
+  assert.equal(unmounts, 1);
+  assert.equal(active.size, 0);
+  assert.equal(s.polls.length, 4);
+});
+
 for (const [name, url, reply] of [
   ['refused entry', '/next/embed/dashboard/fixture-adapter', { ok: false, json: async () => ({}) }],
   ['unreadable address', '/next/embed/dashboard/fixture-adapter/a/b/c/d', ok],

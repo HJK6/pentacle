@@ -34,8 +34,18 @@ async function mountEmbeddedDashboard(window) {
   const board = result?.status === 'ready' && loader.merge(result, [], {}).boards.find(entry => entry.id === route.dashboard);
   if (!board || board.kind !== 'web-adapter') { unavailable(root); return null; }
   const refs = board.mount(root, { mode: 'embed', width: window.innerWidth, target: route.target?.path || [] });
-  const stop = startBoardData(board, refs, window);
-  window.addEventListener('pagehide', event => { if (!event.persisted) { stop(); board.unmount(refs); } });
+  // The data stops while the app's web view hides the page and starts again, with a
+  // read at once, when it shows the kept page or makes it visible again. An unloaded
+  // page (pagehide not persisted) never returns: a later visit loads this entry again.
+  let stop = startBoardData(board, refs, window), running = true, unloaded = false;
+  const hide = () => { if (running) { running = false; stop(); } };
+  const show = () => { if (!running && !unloaded) { running = true; stop = startBoardData(board, refs, window); } };
+  window.addEventListener('pagehide', event => {
+    hide();
+    if (!event.persisted) { unloaded = true; board.unmount(refs); }
+  });
+  window.addEventListener('pageshow', event => { if (event.persisted) show(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') show(); else hide(); });
   return { board, refs };
 }
 
