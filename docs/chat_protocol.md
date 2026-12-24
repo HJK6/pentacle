@@ -35,6 +35,11 @@ clients may ignore them:
   for ordered pages and `work_lanes.updates.seen` for operator-only marks.
   [Lane update fields, examples and visit rules](../services/chat-stream-v2/docs/work-lanes.md#lane-updates-and-shared-seen-marks)
   apply to opted-in connections.
+- A mobile summary client that can expand a chat's update log offers
+  `status_log_v1` in hello. Its session rows then carry the five newest
+  `status_card.updates`, oldest first. `status_card.updates_total` is present
+  only when there are more. Read the whole log with `inspect_stream` and
+  `event_tail: 0`. Other clients keep the complete log.
 - `session_generation` on `request_stream_events` success frames
   ([Event backfill](#event-backfill)), advertised by the snapshot capability
   `history_session_generation: true`.
@@ -45,6 +50,15 @@ clients may ignore them:
   `timestamp` for the latest committed tool observation
   ([daemon README](../services/chat-stream-v2/README.md#tests-and-supported-integrations)).
   Mobile summary rows omit it.
+- Offer `assistant_input_results_v1` in hello. Mobile summary clients get
+  `working.state` and the snapshot's `working_states` without
+  `assistant_activity`; one that offers this capability gets
+  `assistant_input_results` in its place, a map from message ID to `failed` or
+  `uncertain` (delivery unconfirmed). It covers the newest 100 inputs, leaves
+  out an input once its final answer is visible, and is sent empty too, so a
+  client replaces the map with each frame. A mobile summary client that does
+  not offer it still gets neither; all other clients keep `assistant_activity`
+  and get no map.
 
 ## Frame sizes and client allowance
 

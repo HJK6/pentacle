@@ -544,11 +544,16 @@ def test_late_queued_dispatch_is_classifiable_after_reconciliation(tmp_path, cou
 
 @pytest.mark.parametrize("count,held", [(1, False), (1, True), (0, True)], ids=["picture", "held-picture", "held-text"])
 @pytest.mark.parametrize("stamp", ["own", "none", "other"])
-def test_late_input_longer_than_its_envelope_needs_its_own_stamp(tmp_path, monkeypatch, count, held, stamp):
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_late_input_longer_than_its_envelope_needs_its_own_stamp(tmp_path, monkeypatch, count, held, stamp, provider):
     monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
 
     async def body(world):
         await world.queue_behind_a_turn()
+        if provider == "codex":  # Codex has no queued form: its late input is an ordinary record.
+            await world.store.update_session(HOST, "v2-test", provider="codex")
+            await world.h["sessions"].refresh()
+            world.busy = False
         comms, desk = world.h["comms"], world.h["composite"]
         if held:
             await comms.tell({"stream_id": DESK, "message": "receipt: candidate ready", "tell_id": "held-member"})
@@ -564,7 +569,8 @@ def test_late_input_longer_than_its_envelope_needs_its_own_stamp(tmp_path, monke
         assert route["delivery_state"] == "committed_pending"
         typed, = world.provider.pastes
         assert ("receipt: candidate ready" in typed) is held
-        comms.queue_map.add(DESK, typed)
+        if provider == "claude":
+            comms.queue_map.add(DESK, typed)
         await world.typed(typed)
         event, = await world.users()
 

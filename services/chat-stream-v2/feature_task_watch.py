@@ -25,7 +25,7 @@ WATCHED = frozenset({
     "stall-handoff", HEARTBEAT, "consent-expiry", "machine-stats", "gate-peer-reconcile",
     "window-schedule", "outbound-notices", "awaiter-resolution", "retention", "ingest",
     "mirror", "hosts", "reconciler", "working-refresh", "notification-expiry", "nudges",
-    "usage-state-publisher",
+    "usage-state-publisher", "watch-wake",
 })
 
 

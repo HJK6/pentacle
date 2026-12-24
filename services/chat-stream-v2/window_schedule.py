@@ -28,6 +28,7 @@ import outcome_custody
 import question_guard
 import recurrence
 import review_runs as reviews
+from cursor_admission import REFUSALS
 from message_envelopes import build_notice_body
 from sessions import VerbError
 from store_routing import _insert_outbound_notice_conn
@@ -1458,6 +1459,9 @@ class WindowSchedule:
                 response = await self.spawnctl.spawn(spawn_msg, self.local_host)
             except VerbError as exc:
                 response = {"type": "spawn.error", "error_code": exc.code, **getattr(exc, "extra", {})}
+                if spawn_msg.get("provider") == "cursor" and exc.code in REFUSALS:
+                    # A Cursor refusal keeps its sentence on the fired receipt.
+                    response["error"] = str(exc)
             except Exception as exc:  # after claim: absence is unproved
                 response = {"type": "spawn.error", "error_code": type(exc).__name__}
         transmitted_at = _now()
@@ -1609,7 +1613,8 @@ class WindowSchedule:
         elif failed_rule_id:
             await self._broadcast_recurring("recurring_updated", failed_rule_id)
         if not delivered and not routing_pause:
-            raise VerbError(final_state, f"schedule dispatch {final_state}", schedule=result["schedule"], spawn=result["spawn"],
+            sentence = response.get("error") if spawn_msg.get("provider") == "cursor" else None
+            raise VerbError(final_state, sentence or f"schedule dispatch {final_state}", schedule=result["schedule"], spawn=result["spawn"],
                             receipt_command=self._receipt_command("schedule", op_id, "terminal"))
         return result
 
@@ -1682,8 +1687,11 @@ class WindowSchedule:
                   _decode(created[0], {}).get("owner_session_generation") if created else None}
         name = self._prompt_preview(str(rule["name"])) if rule else str(recurring_id or schedule_id)
         notice = f"schedule-failed:{schedule_id}"
+        code = schedule["last_error_code"]
+        # A Cursor refusal reads as its sentence; the code stays on the schedule row.
+        reason = REFUSALS[code] if schedule.get("resolved_provider") == "cursor" and code in REFUSALS else f"{code}."
         body = (f'Scheduled job "{name}" did not start for {schedule["fires_at_utc"]}. '
-                f'Reason: {schedule["last_error_code"]}. This run will not be retried.')
+                f'Reason: {reason} This run will not be retried.')
         if rule_id:
             body += f" Inspect it with agent-orch schedule recurring get {rule_id}"
         _insert_outbound_notice_conn(

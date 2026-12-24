@@ -1394,6 +1394,17 @@ class Ingest:
         # Legacy rows can lack an authoritative provider while the existing
         # chat reader infers one from the session name. Keep that chat path;
         # accounting stays unknown until the durable provider is classified.
+        if row.get("provider") == "cursor" and provider == "cursor":
+            # Usage keys are the transcript's session id and each result's line.
+            usage = await self.store.record_usage(
+                row, [{**record, "_pentacle_line": line} for line, record in cursor_records
+                      if record.get("type") == "result"],
+                native_session_id=str(row.get("claude_session_id") or ""),
+                collection_host=self.local_host, malformed=malformed_usage_span,
+            )
+            if usage is None:
+                return 0
+            self.sessions.apply_durable(sid, usage=usage)
         if row.get("provider") in {"codex", "claude"}:
             if self.provenance is not None and records:
                 st.provenance_pass = (checkpoint.snapshot_provenance(st.provenance_state),

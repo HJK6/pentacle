@@ -328,7 +328,7 @@ def test_spawn_payload_includes_claude_model(monkeypatch, tmp_path: Path, capsys
 
     assert cli.spawn(args) == 0
     _printed_json(capsys)
-    assert captured["payload"]["model"] == "claude-opus-4-8"
+    assert captured["payload"]["model"] == "claude-opus-5-6"
     assert captured["payload"]["effort"] == "high"
     assert captured["payload"]["resolution_source"] == "explicit_override"
 

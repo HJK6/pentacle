@@ -124,10 +124,10 @@ def test_spawn_resume_without_top_level_still_infers_parent_inside_session(monke
 def test_spawn_resume_requires_supported_provider(monkeypatch, tmp_path, capsys) -> None:
     _install_capture(monkeypatch, tmp_path)
 
-    result = cli.spawn(_resume_args(tmp_path, provider="cursor"))
+    result = cli.spawn(_resume_args(tmp_path, provider="gemini"))
 
     assert result == 2
-    assert "requires --provider claude or codex" in capsys.readouterr().err
+    assert "requires --provider claude, codex or cursor" in capsys.readouterr().err
 
 
 def test_spawn_resume_rejects_parent(monkeypatch, tmp_path, capsys) -> None:
@@ -187,3 +187,30 @@ def test_spawn_help_lists_resume_flag(capsys) -> None:
     out = capsys.readouterr().out
     assert "--resume" in out
     assert "--top-level" in out
+
+
+@pytest.mark.parametrize("model,effort,sent", [(None, None, "auto"), (None, "default", "auto"),
+                                               ("auto", None, "auto"), ("auto", "default", "auto")])
+def test_cursor_resume_says_whether_model_was_given(monkeypatch, tmp_path, capsys, model, effort, sent) -> None:
+    captured = _install_capture(monkeypatch, tmp_path)
+    args = _resume_args(tmp_path, provider="cursor", top_level=True)
+    args.model, args.effort = model, effort
+    assert cli.spawn(args) == 0
+    payload = captured["payload"]
+    assert payload["resume_session_id"] == RESUME_ID
+    assert payload.get("model") == sent
+    # Null when --model was omitted, even with --effort: the daemon keeps the stored model.
+    assert payload["requested_model"] == model
+    assert "no --model given" not in capsys.readouterr().err
+
+
+def test_cursor_resume_with_and_without_model_use_different_keys(monkeypatch, tmp_path, capsys) -> None:
+    keys = []
+    for model in (None, "auto"):
+        captured = _install_capture(monkeypatch, tmp_path)
+        args = _resume_args(tmp_path, provider="cursor", top_level=True)
+        args.model, args.effort = model, None
+        assert cli.spawn(args) == 0
+        keys.append(captured["payload"]["idempotency_key"])
+    capsys.readouterr()
+    assert keys[0] != keys[1]

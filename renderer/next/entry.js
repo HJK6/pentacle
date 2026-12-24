@@ -194,6 +194,7 @@ const assistantLabels = createAssistantThreadLabels({ cc,
 });
 let refreshAssistantBrowse = false;
 const historyReads = createChatHistory({ cc, store, primary: assistantSession,
+  inUse: () => state.layout.last === 'assistant' ? assistantSession()?.stream_id : state.layout[state.layout.last],
   onOriginsChanged: (id, evidence) => {
     if (evidence === null) { assistantLabels.clear(); clearAssistantQuote(); refreshAssistantBrowse = true; }
     else { paintAssistantLabels(); const refresh = refreshAssistantBrowse; refreshAssistantBrowse = false; void assistantLabels.request(refresh); }

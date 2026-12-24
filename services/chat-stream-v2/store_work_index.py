@@ -101,11 +101,14 @@ def effective_membership_ids_conn(conn) -> dict:
             goal = scoped.get(epic)
             if goal is not None:
                 assigned[identity] = goal["facts"]["lane_id"]
+    derived_ids: dict[str, list[str]] = {}
+    for spec, target in assigned.items():
+        derived_ids.setdefault(target, []).append(spec)
     membership = {}
     for lane in lanes:
         identity = lane["lane_id"]
         legacy_order = [spec for spec in member_ids(lane) if spec not in assigned or assigned[spec] == identity]
-        derived = sorted(spec for spec, target in assigned.items() if target == identity)
+        derived = sorted(derived_ids.get(identity, ()))
         membership[identity] = list(dict.fromkeys([*legacy_order, *derived]))
     return {"state": state, "goals": scoped, "assigned": assigned, "membership": membership}
 
@@ -145,14 +148,16 @@ def _decode_observations(conn, spec_ids, state: dict, episode_phases=None) -> di
     return records
 
 
-def effective_membership_conn(conn, *, spec_ids=None, snapshot: dict | None = None, episode_phases=None) -> dict:
+def effective_membership_conn(conn, *, spec_ids=None, snapshot: dict | None = None, episode_phases=None,
+                              decoded: dict | None = None) -> dict:
     """Enrich the canonical identity resolver for member/goal projection; no I/O.
 
     `spec_ids` names the identities whose observations are decoded (the union of
     `effective_member_ids` over the lanes a caller renders); the maps then hold
     exactly those that have a row. `None` decodes every row -- the decode-all
     mode kept for the test oracle. `snapshot` is an ids-level snapshot already
-    read in the same transaction.
+    read in the same transaction. `decoded` collects the decoded records for later
+    readers of the same transaction.
     """
     snapshot = snapshot if snapshot is not None else effective_membership_ids_conn(conn)
     state, scoped = snapshot["state"], snapshot["goals"]
@@ -161,6 +166,8 @@ def effective_membership_conn(conn, *, spec_ids=None, snapshot: dict | None = No
     else:
         with store_call_diag.episode_phase(episode_phases, "observation_fetch_decode"):
             records = _decode_observations(conn, spec_ids, state, episode_phases)
+    if decoded is not None:
+        decoded.update(records)
     members = {}
     for identity, record in records.items():
         member = dict(record["member"])
@@ -213,12 +220,15 @@ def enrich_goals_conn(conn, lane: dict, snapshot: dict | None = None) -> None:
     goals = {identity: record for identity, record in snapshot["goals"].items()
              if record["facts"]["lane_id"] == lane_id}
     ids = effective_member_ids(conn, lane, snapshot)
+    enriched_by_id = {}
+    for member in lane.get("_members", []):
+        enriched_by_id.setdefault(member["spec_id"], member)
     members = []
     for identity in ids:
         record = snapshot["records"].get(identity) or {}
         member = snapshot["members"].get(identity) or unresolved_member(identity)
         observation = member.get("observation") or {}
-        enriched = next((m for m in lane.get("_members", []) if m["spec_id"] == identity), {})
+        enriched = enriched_by_id.get(identity, {})
         wait = enriched.get("_wait")
         members.append((identity, (record.get("last_good") or {}).get("_epic"), member.get("goal_id"),
                         record.get("source_hash"), observation.get("quality"), observation.get("error"),

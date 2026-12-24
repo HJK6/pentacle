@@ -372,7 +372,7 @@ async function slotSurvivesCcReconnect(ctx) {
     await session.send('Page.addScriptToEvaluateOnNewDocument', { source: `
       (() => { const N = window.WebSocket;
         window.WebSocket = function(u, p){ const w = p===undefined ? new N(u) : new N(u, p);
-          try { if (String(u).endsWith('/cc')) window.__ccSocket = w; } catch(e){} return w; };
+          try { if (String(u).split('?')[0].endsWith('/cc')) window.__ccSocket = w; } catch(e){} return w; };
         window.WebSocket.prototype = N.prototype;
         window.WebSocket.CONNECTING=N.CONNECTING; window.WebSocket.OPEN=N.OPEN; window.WebSocket.CLOSING=N.CLOSING; window.WebSocket.CLOSED=N.CLOSED;
       })();` });

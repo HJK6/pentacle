@@ -602,10 +602,20 @@ class _WatchWakeStoreMixin:
             return all(_notice_valid_conn(conn, f) and _fact_names_recipient(notice, f) for f in facts)
         return await self.submit(op)
 
-    async def evaluate_watch_wake(self, observations, *, now=None, root_binding=None):
+    async def wakes_due(self, *, now=None):
+        """Whether `evaluate_watch_wake(wakes_only=True)` would fire a wake now."""
+        stamp = time.time() if now is None else now
+        def due(conn):
+            return bool(_due_wakes_conn(conn, stamp))
+        return await self.read_feature(due)
+
+    async def evaluate_watch_wake(self, observations, *, now=None, root_binding=None, wakes_only=False):
+        """`wakes_only` fires due wakes and leaves watches, fleet notices and retirement to the full pass."""
         stamp = time.time() if now is None else now
         def op(conn):
             with conn:
+                if wakes_only:
+                    return sum(_evaluate_conn(conn, row, {}, stamp) for row in _due_wakes_conn(conn, stamp))
                 lifecycle_watch_conn(conn, stamp)
                 for row in conn.execute("SELECT host, session_name FROM sessions WHERE status='open'").fetchall():
                     install_default_conn(conn, f"{row['host']}:{row['session_name']}", stamp)
@@ -664,6 +674,13 @@ class _WatchWakeStoreMixin:
                     (_stamp(time.time() if now is None else now),)).rowcount
                 return {"cancelled_work": work, "terminal_notices": notices}
         return await self.submit(op)
+
+
+def _due_wakes_conn(conn, now):
+    """Active wakes that are due and whose owner generation is still live."""
+    rows = conn.execute("SELECT * FROM v2_watch_wake WHERE kind='wake' AND state='active'").fetchall()
+    return [row for row in rows if json.loads(row["data"])["due_at"] <= now
+            and _live(conn, row["owner"], row["owner_generation"])]
 
 
 def _evaluate_conn(conn, row, observation, now):

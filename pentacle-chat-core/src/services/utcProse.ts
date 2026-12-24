@@ -39,9 +39,13 @@ const DATE_PHRASE_UTC = new RegExp([
   // A range whose far end has no marker is not converted at all.
   `(?!(?:${RANGE_JOIN})\\d)`,
 ].join(''), 'gi');
-// A relative day or weekday in the line before a dated phrase (`tomorrow, Dec 15 …`,
-// `Tue: 2026-12-15T…`) would sit beside a shifted date, so the phrase is left as written.
+// A relative day or weekday attached to a dated phrase (`tomorrow, Dec 15 …`, `Tue: 2026-12-15T…`),
+// with only spaces, punctuation or `at` between them, would sit beside a shifted date, so the phrase
+// is left as written. One elsewhere in the line before it (`We ship Thursday, window opens 2026-12-…`)
+// does not name the phrase's day: the phrase converts and always shows its own weekday and date.
 const DAY_WORD_IN = new RegExp(`\\b(?:today|tonight|tomorrow|yesterday|${WEEKDAY})\\b`, 'i');
+const DAY_WORD_ATTACHED = new RegExp(`${DAY_WORD_IN.source}(?:[\\W_]|\\bat\\b)*$`, 'i');
+const RANGE_JOIN_ONLY = new RegExp(`^(?:${RANGE_JOIN})$`, 'i');
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 // How far back on the same line the check looks.
@@ -77,6 +81,9 @@ function unsafeBefore(text: string, at: number): boolean {
 
 // `dated` always prints the date; `weekday` and `year` add those to a printed date.
 type DateParts = { dated?: boolean; weekday?: boolean; year?: boolean };
+// `dayWordBlocks` leaves a full date and time as written near any day word, attached or not: the user's
+// own messages. `datedOnly` leaves bare clocks as written: a context that is not the text's own time.
+export type UtcProseRules = { dayWordBlocks?: boolean; datedOnly?: boolean };
 type ZoneFormatter = (instant: number, contextInstant: number, show?: DateParts) => string;
 
 function validZone(timeZone?: string): string | undefined {
@@ -153,11 +160,20 @@ function weekdayMatches(written: string | undefined, instant: number): boolean {
   return !written || WEEKDAYS.indexOf(written.slice(0, 3).toLowerCase()) === new Date(instant).getUTCDay();
 }
 
-// True when a relative day or weekday sits in the line just before `at`: a rewritten date would
-// sit beside it and could name another day.
-function dayWordBefore(text: string, at: number): boolean {
-  const lineStart = text.lastIndexOf('\n', at - 1) + 1;
-  return DAY_WORD_IN.test(text.slice(Math.max(lineStart, at - LOOKBACK), at));
+// Reads the day words before each dated phrase of one text, in order: `keep` when a relative day or
+// weekday in the line just before `at` leaves the phrase as written, `near` when it only asks for the
+// phrase's own weekday and date. The end of a range stays as written with its start.
+function dayWordReader(dayWordBlocks?: boolean) {
+  let keptEnd = -1;
+  return (text: string, at: number, match: string): 'keep' | 'near' | null => {
+    const lineStart = text.lastIndexOf('\n', at - 1) + 1;
+    const before = text.slice(Math.max(lineStart, at - LOOKBACK), at);
+    if (!DAY_WORD_IN.test(before)) return null;
+    const rangeEnd = keptEnd >= 0 && RANGE_JOIN_ONLY.test(text.slice(keptEnd, at));
+    if (!dayWordBlocks && !rangeEnd && !DAY_WORD_ATTACHED.test(before)) return 'near';
+    keptEnd = at + match.length;
+    return 'keep';
+  };
 }
 
 // `before` is text that sits before `text` on the same line but was split off by the
@@ -165,13 +181,15 @@ function dayWordBefore(text: string, at: number): boolean {
 // rewritten: matches that start inside it are left as they are.
 // `held` is true when a written-date phrase already appeared earlier on this line, before the
 // truncated `before` (for example ahead of a code span or URL): later marked clocks stay as written.
-function convertSegment(text: string, before: string, contextInstant: number, format: () => ZoneFormatter, held = false): string {
+function convertSegment(text: string, before: string, contextInstant: number, format: () => ZoneFormatter, held = false, rules: UtcProseRules = {}): string {
   const boundary = before.length;
+  const isoDayWord = dayWordReader(rules.dayWordBlocks);
   const iso = (before + text).replace(ISO_UTC, (match, wk, y, mo, d, h, mi, s, offset: number, whole: string) => {
-    if (offset < boundary || dayWordBefore(whole, offset)) return match;
+    const dayWord = isoDayWord(whole, offset, match);
+    if (offset < boundary || dayWord === 'keep') return match;
     const instant = utcInstant(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s || 0));
     if (!Number.isFinite(instant) || !weekdayMatches(wk, instant)) return match;
-    return format()(instant, contextInstant, wk ? { dated: true, weekday: true } : {});
+    return format()(instant, contextInstant, wk || dayWord ? { dated: true, weekday: true } : {});
   });
   // A marked clock later on the line than a written-date phrase belongs to that date (or is its
   // range end), however long the phrase, so it is never converted against the message date.
@@ -183,7 +201,7 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
   const convertClock = (match: string, h: string, mi: string, join: string | undefined, h2: string, mi2: string, offset: number, whole: string) => {
     const hour = Number(h);
     const minute = Number(mi);
-    if (!inRange(hour, minute) || unsafeBefore(whole, offset) || afterPhrase(offset)) return match;
+    if (rules.datedOnly || !inRange(hour, minute) || unsafeBefore(whole, offset) || afterPhrase(offset)) return match;
     const context = new Date(contextInstant);
     const onContextDay = (hh: number, mm: number) => Date.UTC(context.getUTCFullYear(), context.getUTCMonth(), context.getUTCDate(), hh, mm);
     const instant = onContextDay(hour, minute);
@@ -207,11 +225,13 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
     copied = found.index + match.length;
   }
   clocks += iso.slice(copied);
+  const phraseDayWord = dayWordReader(rules.dayWordBlocks);
   return clocks.replace(DATE_PHRASE_UTC, (match, ...groups) => {
     const [wk, monthA, dayA, dayB, monthB, year, h, mi, s, marker, join, h2, mi2, s2] = groups as Array<string | undefined>;
     const offset = groups[groups.length - 2] as number;
     const whole = groups[groups.length - 1] as string;
-    if (offset < boundary || (!marker && !join) || dayWordBefore(whole, offset)) return match;
+    const dayWord = phraseDayWord(whole, offset, match);
+    if (offset < boundary || (!marker && !join) || dayWord === 'keep') return match;
     const month = MONTHS.indexOf(String(monthA || monthB).slice(0, 3).toLowerCase());
     const day = Number(dayA || dayB);
     const at = (y: number) => utcInstant(y, month, day, Number(h), Number(mi), Number(s || 0));
@@ -220,7 +240,7 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
     const start = year ? at(Number(year)) : [contextYear - 1, contextYear, contextYear + 1].map(at)
       .filter(Number.isFinite).sort((a, b) => Math.abs(a - contextInstant) - Math.abs(b - contextInstant))[0];
     if (start === undefined || !Number.isFinite(start) || !weekdayMatches(wk, start)) return match;
-    const show = { dated: true, weekday: Boolean(wk), year: Boolean(year) };
+    const show = { dated: true, weekday: Boolean(wk || dayWord), year: Boolean(year) };
     const first = format()(start, contextInstant, show);
     if (!join) return first;
     const startDate = new Date(start);
@@ -238,14 +258,15 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
  * the text is returned unchanged. Code spans, fenced code and URLs are kept.
  * `before` is the text that precedes `text` on the same line when a caller
  * splits a line into pieces; it informs the date and range checks only.
+ * `rules` narrows what converts; without it the rules for agent text apply.
  */
-export function localizeUtcInText(text: string, contextTimestamp?: string, timeZone?: string, before = ''): string {
-  return utcLocalizer(contextTimestamp, timeZone)(text, before);
+export function localizeUtcInText(text: string, contextTimestamp?: string, timeZone?: string, before = '', rules?: UtcProseRules): string {
+  return utcLocalizer(contextTimestamp, timeZone, rules)(text, before);
 }
 
 // `localizeUtcInText` for many texts with one context, such as the texts of one question card:
 // the zone's formatters are built once, when a text first needs them, and serve the rest.
-export function utcLocalizer(contextTimestamp?: string, timeZone?: string): (text: string, before?: string) => string {
+export function utcLocalizer(contextTimestamp?: string, timeZone?: string, rules?: UtcProseRules): (text: string, before?: string) => string {
   const contextInstant = Date.parse(String(contextTimestamp || ''));
   let formatter: ZoneFormatter | null = null;
   const format = () => (formatter ||= makeFormatter(timeZone));
@@ -262,9 +283,9 @@ export function utcLocalizer(contextTimestamp?: string, timeZone?: string): (tex
     };
     for (const match of text.matchAll(PROTECTED)) {
       const at = match.index ?? 0;
-      out += convertSegment(text.slice(last, at), pieceBefore(last), contextInstant, format, heldBefore(last)) + match[0];
+      out += convertSegment(text.slice(last, at), pieceBefore(last), contextInstant, format, heldBefore(last), rules) + match[0];
       last = at + match[0].length;
     }
-    return out + convertSegment(text.slice(last), pieceBefore(last), contextInstant, format, heldBefore(last));
+    return out + convertSegment(text.slice(last), pieceBefore(last), contextInstant, format, heldBefore(last), rules);
   };
 }

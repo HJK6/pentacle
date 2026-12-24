@@ -535,6 +535,11 @@ _MOBILE_LIST_HELD_FIELDS = frozenset({
     "model", "effort", "eta_at", "eta_set_at", "draft", "spec_issues", "objective", "objective_source",
 })
 MOBILE_LIST_HOLD_S = 5.0
+# A mobile client that announces `status_log_v1` gets this many of a chat's newest
+# status updates in each row, and reads the whole log with `inspect_stream`.
+MOBILE_STATUS_LOG_ENTRIES = 5
+# An agent's chat title. The operator names a chat freely.
+TITLE_WORDS_MAX = 5
 INSPECT_DEFAULT_EVENT_TAIL = 50
 INSPECT_TERMINAL_STATUSES = tuple(sorted(TERMINAL_REPORT_STATUSES))
 # v2's send path deliberately has no durable send-frame source. Returning a
@@ -570,6 +575,19 @@ def _strip_thread_origin_facts(event):
                              if key != "thread_origin" and not (legacy and key == "thread")}}
 
 
+def _strip_unread_raw_copies(event):
+    """Sent events drop the service's own copies of the record; the stored row keeps them."""
+    raw = event.get("raw")
+    if not isinstance(raw, dict):
+        return event
+    unread = {"source_record", "legacy_input_events"}
+    if "tool_content" in raw and raw["tool_content"] == event.get("text"):
+        unread.add("tool_content")
+    if unread.isdisjoint(raw):
+        return event
+    return {**event, "raw": {key: value for key, value in raw.items() if key not in unread}}
+
+
 def _check_frame_origins(frame: _EncodedFrame) -> _EncodedFrame:
     if frame.origin_guard is None or frame.origin_guard():
         return frame
@@ -582,6 +600,15 @@ def _check_frame_origins(frame: _EncodedFrame) -> _EncodedFrame:
             raw.pop("thread_origin", None)
     payload = _json_bytes(value)
     return _EncodedFrame(frame.frame_type, payload.decode("utf-8"), frame.event_count, len(payload))
+
+
+def _short_status_log(row: dict[str, Any]) -> dict[str, Any]:
+    card = row.get("status_card")
+    updates = card.get("updates") if isinstance(card, dict) else None
+    if not isinstance(updates, list) or len(updates) <= MOBILE_STATUS_LOG_ENTRIES:
+        return row
+    return {**row, "status_card": {**card, "updates": updates[-MOBILE_STATUS_LOG_ENTRIES:],
+                                   "updates_total": len(updates)}}
 
 
 def _encode_frame(payload: Any) -> str:
@@ -991,6 +1018,8 @@ class Server:
         self._client_snapshot_requested: dict[Any, bool] = {}
         self._client_assistant_composite_v1: dict[Any, bool] = {}
         self._client_work_lanes_v1: dict[Any, bool] = {}
+        self._client_status_log_v1: set[Any] = set()
+        self._client_assistant_input_results_v1: dict[Any, bool] = {}
         #: Per-client last-sent digest, keyed by coalescing key, of the most
         #: recent COALESCIBLE broadcast frame handed to that client. A frame
         #: byte-identical to the last one is suppressed (zero new visible state):
@@ -2218,11 +2247,14 @@ class Server:
         recipients = self._host_stats_clients if frame_type == "hosts.stats" else self._clients
         if not recipients:
             return
+        if frame_type == "chat.event" and isinstance(frame.get("event"), dict):
+            # Once per event; the commit observers above still see the whole event.
+            frame = {**frame, "event": _strip_unread_raw_copies(frame["event"])}
         # All connected clients with the same subscription receive the same
         # projected frame. Render it once per subscription group instead of
         # rebuilding and JSON-encoding a fleet inventory for every socket.
         groups: dict[
-            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool], list[Any],
+            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool], list[Any],
         ] = {}
         origin_credentials = None
         if frame_type == "assistant.thread_origins.changed":
@@ -2257,6 +2289,8 @@ class Server:
                 # Never reuse an unsupported client's projection for a capable one.
                 bool(self._client_assistant_composite_v1.get(websocket, False)),
                 bool(self._client_work_lanes_v1.get(websocket, False)),
+                websocket in self._client_status_log_v1,
+                bool(self._client_assistant_input_results_v1.get(websocket, False)),
                 frame_type in {"session.inventory", "working.state"} and self._uses_mobile_summary(websocket),
             )
             groups.setdefault(key, []).append(websocket)
@@ -2380,6 +2414,8 @@ class Server:
         self._client_snapshot_requested.pop(websocket, None)
         self._client_assistant_composite_v1.pop(websocket, None)
         self._client_work_lanes_v1.pop(websocket, None)
+        self._client_status_log_v1.discard(websocket)
+        self._client_assistant_input_results_v1.pop(websocket, None)
         if self.work_lanes is not None:
             self.work_lanes.update_clients.discard(websocket)
         self._client_last_sent_digest.pop(websocket, None)
@@ -3853,6 +3889,13 @@ class Server:
         subscribed = subscribe.get("capabilities") if isinstance(subscribe.get("capabilities"), dict) else {}
         return bool(capabilities.get("work_lanes_v1") or subscribed.get("work_lanes_v1"))
 
+    @staticmethod
+    def _client_wants_assistant_input_results(msg: dict[str, Any]) -> bool:
+        capabilities = msg.get("capabilities") if isinstance(msg.get("capabilities"), dict) else {}
+        subscribe = msg.get("subscribe") if isinstance(msg.get("subscribe"), dict) else {}
+        subscribed = subscribe.get("capabilities") if isinstance(subscribe.get("capabilities"), dict) else {}
+        return bool(capabilities.get("assistant_input_results_v1") or subscribed.get("assistant_input_results_v1"))
+
     def _lane_updates_enabled(self, msg):
         return self.work_lanes is not None and msg.get("_client_websocket") in self.work_lanes.update_clients
 
@@ -3881,6 +3924,17 @@ class Server:
             and state.client_kind == "mobile"
             and self._client_events_mode.get(websocket) == "summary"
         )
+
+    def _mobile_working_state(self, websocket: Any, state: dict[str, Any]) -> dict[str, Any]:
+        """A mobile summary client gets the failed and unconfirmed inputs, not the whole activity."""
+        projected = {key: value for key, value in state.items() if key != "assistant_activity"}
+        if "assistant_activity" in state and self._client_assistant_input_results_v1.get(websocket, False):
+            # A recorded failure or uncertainty keeps its state after a late answer, so
+            # the answer time decides whether the input still needs attention.
+            projected["assistant_input_results"] = {
+                message_id: item["response_state"] for message_id, item in state["assistant_activity"]["inputs"].items()
+                if item["response_state"] in {"failed", "uncertain"} and not item["final_visible_at"]}
+        return projected
 
     @staticmethod
     def _summary_snapshot_sessions(
@@ -4038,6 +4092,8 @@ class Server:
                 projected = self._summary_snapshot_sessions(projected, mobile=mobile)
                 if mobile:
                     projected = [public_session_usage(row) for row in projected]
+                    if websocket in self._client_status_log_v1:
+                        projected = [_short_status_log(row) for row in projected]
             return {**payload, "sessions": projected}
         if frame_type == "chat.event":
             event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
@@ -4059,7 +4115,7 @@ class Server:
         if frame_type == "work_lanes.inventory" and not self._client_work_lanes_v1.get(websocket, False):
             return None
         if frame_type == "working.state" and self._uses_mobile_summary(websocket):
-            return {key: value for key, value in payload.items() if key != "assistant_activity"}
+            return self._mobile_working_state(websocket, payload)
         return dict(payload)
 
     def _scoped_credential_revoked(self, credential_id: str, client_kind: str) -> bool:
@@ -4329,8 +4385,13 @@ class Server:
             self._client_snapshot_requested[websocket] = snapshot_requested
             self._client_assistant_composite_v1[websocket] = self._client_wants_assistant_composite(msg)
             self._client_work_lanes_v1[websocket] = self._client_wants_work_lanes(msg)
+            caps = msg.get("capabilities")
+            if isinstance(caps, dict) and caps.get("status_log_v1") is True:
+                self._client_status_log_v1.add(websocket)
+            else:
+                self._client_status_log_v1.discard(websocket)
+            self._client_assistant_input_results_v1[websocket] = self._client_wants_assistant_input_results(msg)
             if self.work_lanes is not None:
-                caps = msg.get("capabilities")
                 if (self._work_lanes_capable_for_message(msg) and isinstance(caps, dict)
                         and caps.get("work_lane_updates_v1") is True):
                     self.work_lanes.update_clients.add(websocket)
@@ -4421,6 +4482,8 @@ class Server:
             )
             if mobile_summary:
                 snapshot_sessions = [public_session_usage(row) for row in snapshot_sessions]
+                if websocket in self._client_status_log_v1:
+                    snapshot_sessions = [_short_status_log(row) for row in snapshot_sessions]
         snapshot: dict[str, Any] = {
             "type": "snapshot",
             "events_mode": events_mode,
@@ -4461,10 +4524,7 @@ class Server:
             "updates": [],
             "hosts": hosts,
             "working_states": {
-                stream_id: (
-                    {key: value for key, value in state.items() if key != "assistant_activity"}
-                    if mobile_summary else state
-                )
+                stream_id: self._mobile_working_state(websocket, state) if mobile_summary else state
                 for stream_id, state in working_states.items()
                 if "working.state" not in exclude_event_types
                 and self._stream_is_visible_to_client(
@@ -4624,7 +4684,7 @@ class Server:
         _inspect_composite = self._composite_for(stream_id)
         if _inspect_composite is not None:
             recent_events = await _inspect_composite.enrich_events(recent_events)
-        recent_events = [_strip_thread_origin_facts(event) for event in recent_events]
+        recent_events = [_strip_unread_raw_copies(_strip_thread_origin_facts(event)) for event in recent_events]
         bootstrap_event = bool(recent_events) or bool(session.get("_bootstrap_event_seen"))
         if not bootstrap_event:
             bootstrap_event = bool(
@@ -4694,11 +4754,14 @@ class Server:
 
     async def _on_rename(self, msg: dict[str, Any]) -> dict[str, Any]:
         host, name = await self._authorize_seat_mutation(msg)
-        session = await self.sessions.rename(
-            host, name,
-            str(msg.get("display_name") or ""),
-            str(msg.get("source") or "agent").strip() or "agent",
-        )
+        title = str(msg.get("display_name") or "")
+        source = str(msg.get("source") or "agent").strip() or "agent"
+        words = sum(any(map(str.isalnum, word)) for word in title.split())
+        # The phone sends no source and an agent can claim any, so only the signed-in caller proves the operator.
+        if words > TITLE_WORDS_MAX and (msg.get("_auth_context") or {}).get("operator_authenticated") is not True:
+            raise VerbError("title_too_long", f"This title has {words} words. Use two or three, at most {TITLE_WORDS_MAX}. "
+                                              "The old title stays.")
+        session = await self.sessions.rename(host, name, title, source)
         stream_id = f"{host}:{name}"
         # The follow is bound to the generation and title this rename committed.
         await self._follow_thread_title(stream_id, explicit=True, session=session)
@@ -5957,7 +6020,7 @@ class Server:
             composite.ruling_hook = self.lane_rulings.request_composite
         try:
             if msg.get("operation") == "work_lane.set_members":
-                try: shown = await self.store.get_work_lane(str(msg.get("lane_id") or ""), read=True)
+                try: shown = await self.store.get_work_lane(str(msg.get("lane_id") or ""), read=True, events_tail=True)
                 except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
                 # Let the store handle stale CAS and replay before catalog checks.
                 if (shown and shown["lane"]["version"] == msg.get("expected_lane_version")
@@ -6170,11 +6233,12 @@ class Server:
         if type(slices) is not bool or (slices and any(k in msg for k in (
                 "changed_after", "events_after", "members_after", "goal_id"))):
             raise VerbError("work_lane_slice_read_invalid", "slices require a full lane detail read")
-        # A known cursor answers as a .delta, which reads only the events from events_after on.
+        # A full reply shows the newest events; a .delta also needs every event from events_after on.
+        # The cursor can become known during the read, so the event is read without checking it here.
         after, event_after = msg.get("changed_after"), msg.get("events_after")
-        known = (isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
-                 and after in self._lane_detail_history.get(lane_id, {}))
-        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if known else None,
+        delta = isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
+        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if delta else None,
+                                                   events_tail=True,
                                                    with_updates=self._lane_updates_enabled(msg),
                                                    with_slices=slices) if lane_id else None
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
@@ -6750,7 +6814,7 @@ class Server:
                 _page_composite = self._composite_for(stream_id)
                 if _page_composite is not None:
                     page = await _page_composite.enrich_events(page)
-                page = [_strip_thread_origin_facts(event) for event in page]
+                page = [_strip_unread_raw_copies(_strip_thread_origin_facts(event)) for event in page]
                 ledger = getattr(self, "thread_ledger", None)
                 read_origins = getattr(ledger, "read_assistant_thread_origins", None)
                 check_origins = getattr(ledger, "assistant_thread_origins_authorized", None)
@@ -7092,6 +7156,7 @@ class Server:
             attribution=attribution,
             front_desk_override=fd_instruction,
             guarded=guarded,
+            operator_guard=guarded or direct_self,
             admission_guard=(
                 (lambda row: self._seat_close_admission(auth, caller_stream_id, target_stream_id, row))
                 if manager_generation is None and auth.get('token_verified')
@@ -7134,7 +7199,7 @@ class Server:
         # local (no deliverable signal) and remote (`ssh_unreachable`) alike.
         if busy_guard and result.get("fenced"):
             raise VerbError(
-                "session_working",
+                "operator_waiting" if result.get("fence_cause") == "operator_waiting" else "session_working",
                 f"{result.get('reason')} To close it anyway, repeat the close with --force.",
                 host=host, session_name=name,
                 **{k: result[k] for k in (

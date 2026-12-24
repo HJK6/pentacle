@@ -965,7 +965,8 @@ class Ledger:
         host, name = self.sessions.split(row["from_stream_id"])
         try:
             result = await self.sessions.close(host, name, "report_terminate",
-                                               expected_generation=row.get("session_generation"))
+                                               expected_generation=row.get("session_generation"),
+                                               operator_guard=True)
         except VerbError as exc:
             return {"closed": False, "close_error": str(exc), "close_error_code": exc.code, **exc.extra}
         except Exception as exc:  # noqa: BLE001 - a failed close never voids the report
@@ -1543,7 +1544,7 @@ CONTEXT_COMPACT_COMMAND = (
     "with evidence pointers; current next action. Drop tool output and resolved threads."
 )
 
-NUDGE_TITLE_TEXT = 'Please run: agent-orch title "<succinct durable goal>" (2-7 words).'
+NUDGE_TITLE_TEXT = 'Please run: agent-orch title "<succinct durable goal>" (two or three words, five at most).'
 NUDGE_CARD_TEXT = (
     'Please update your status card: agent-orch status --update "<one-line progress note>"'
     " [--step-done <N>]. Set --goal/--plan if unset; revise them if they have changed."

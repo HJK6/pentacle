@@ -62,6 +62,16 @@ Needs you, Working now, Blocked, Waiting, In progress, Not started and Done, sho
 `Loading lane` and the goal page's `Loading more specs` are still words, where the phone shows an indicator. On a
 blocked item, once the person's stored answer loads, its `You said` line takes the place of the Reason fact.
 
+**While a lane is read again.** A lane, goal or item page drawn in this visit keeps what it showed while its lane is read
+again, whatever starts the read: while the read holds no answer, its screen draws the answers it was drawn from, with
+its slices, until the new answer replaces them in one draw, and it forgets them when the page is left; `Loading lane`
+shows only before a visit's first draw. For the length of such a read a kept page shows the older answer's goals beside
+the newer head. The lane's question cards are drawn in every state of these pages, and a question placed on a lane keeps
+that place while the lane's members read holds no answer, so an open card keeps its typed and spoken words; its first
+place still needs a current read. On the lane and item pages the cards stand above `Loading lane`, `Waiting for
+connection` or the retry line (an item page that fails to read again keeps its item below the retry line); on the goal
+page they stand where they stood.
+
 **Slices.** A lane with slices shows, where its goal sections start, one heading per slice that has goals, in the order
 the daemon sends them; the card never orders or names a slice itself. A heading is one button
 (`next-lanes-slice-head-<slice id>`): the slice's name (two lines at most), under it the state line ("2 working · 2 in

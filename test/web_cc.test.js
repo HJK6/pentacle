@@ -561,3 +561,26 @@ test('loss carries local epoch ownership and stale sockets cannot reject success
   first.close(); assert.equal(transport.connectionState.epoch,2); assert.equal(transport.connectionState.open,true);
   second.deliver({id:second.sent[0].id,ok:true,result:{ready:true}}); assert.deepEqual(await next,{ready:true});
 });
+
+test('the page always sees the complete session list, and a change without its base opens a new socket', () => {
+  const fake = installFakeWebSocket();
+  const transport = createTransport({ url: 'ws://host/cc', logger: { warn() {} } });
+  const seen = [];
+  try {
+    transport.on('chat-stream:frame', frame => seen.push(frame));
+    const [socket] = fake.instances, push = frame => socket.deliver({ event: 'chat-stream:frame', args: [frame] });
+    socket.open();
+    const type = 'session.inventory', a = { stream_id: 'a', title: 'A' };
+    push({ type, sessions: [a] }); // an older host
+    push({ type, sessions: [a], list_version: 4 });
+    push({ type, list_version: 5, list_base: 4, changed: [['a', { working: true }]] });
+    push({ type: 'pong' });
+    assert.deepEqual(seen, [{ type, sessions: [a] }, { type, sessions: [a] }, { type, sessions: [{ ...a, working: true }] }, { type: 'pong' }]);
+    push({ type, list_version: 8, list_base: 7, changed: [['a', { title: 'wrong' }]] });
+    assert.equal(seen.length, 4);
+    assert.equal(socket.readyState, WebSocket.CLOSED);
+  } finally {
+    transport.close();
+    fake.restore();
+  }
+});

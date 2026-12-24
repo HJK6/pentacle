@@ -32,6 +32,10 @@ function providerDisplayName(provider) {
   return provider ? String(provider).trim() : 'Agent';
 }
 
+function modelDisplayName(provider, model) {
+  return provider === 'cursor' && model === 'auto' ? 'Cursor Auto' : String(model ?? '');
+}
+
 function profileFor(catalog, provider) {
   const profile = catalog.profiles?.[SPAWN_PROFILE]?.[provider];
   return Array.isArray(profile) ? profile : null;
@@ -133,6 +137,8 @@ function createNewChatForm(options = {}) {
       const providerModels = models[provider] || {};
       const modelCount = Object.keys(providerModels).length;
       if (!Array.isArray(profile) || !modelCount) return [];
+      // Threads need a provable final answer, which Cursor transcripts lack.
+      if (options.thread && provider === 'cursor') return [];
       return [{ id: provider, label: providerDisplayName(provider), modelCount }];
     });
   }
@@ -495,7 +501,7 @@ function mountNewChatForm(root, options = {}) {
     });
     if (view.provider) {
       appendChoiceRow(document, column, {
-        field: 'model', label: 'Model', options: view.choices.models.map(id => ({ id, label: id })),
+        field: 'model', label: 'Model', options: view.choices.models.map(id => ({ id, label: modelDisplayName(view.provider, id) })),
         selected: view.model, disabled,
       });
       if (view.choices.accounts.length) {
@@ -589,5 +595,6 @@ function mountNewChatForm(root, options = {}) {
 module.exports = {
   DEFAULT_FAILURE,
   createNewChatForm,
+  modelDisplayName,
   mountNewChatForm,
 };

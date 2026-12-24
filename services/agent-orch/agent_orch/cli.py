@@ -1256,6 +1256,10 @@ def _derive_default_idempotency_key(
     if payload.get("provider") == "codex" and payload.get("resume_session_id"):
         canonical["resume_session_id"] = payload["resume_session_id"]
         canonical["account"] = payload.get("account")
+    if payload.get("provider") == "cursor" and payload.get("resume_session_id"):
+        # Two different resumes never share a key; a retry of one does.
+        canonical["resume_session_id"] = payload["resume_session_id"]
+        canonical["requested_model"] = payload.get("requested_model")
     digest = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()
@@ -1358,8 +1362,8 @@ def spawn(args: argparse.Namespace) -> int:
         # Resume reopens the original session's identity from the daemon's
         # fetched row; it cannot also re-lineage the stream, so --parent /
         # --handoff are rejected client-side.
-        if args.provider not in {"claude", "codex"}:
-            print("agent-orch spawn: validation failed: --resume requires --provider claude or codex", file=sys.stderr)
+        if args.provider not in {"claude", "codex", "cursor"}:
+            print("agent-orch spawn: validation failed: --resume requires --provider claude, codex or cursor", file=sys.stderr)
             return 2
         if handoff or args.parent is not None:
             print("agent-orch spawn: validation failed: --resume is incompatible with --handoff/--parent", file=sys.stderr)
@@ -1478,7 +1482,8 @@ def spawn(args: argparse.Namespace) -> int:
                     )
         else:
             resolved_spawn = resolve_fresh_spawn(provider=provider, model=model, effort=effort, host=host)
-            if model is None:
+            if model is None and not (provider == "cursor" and resume_session_id is not None):
+                # A Cursor resume without --model keeps the chat's stored model.
                 print(
                     "agent-orch spawn: WARNING: no --model given; using the "
                     f"{resolved_spawn['provider']} default "
@@ -1634,6 +1639,9 @@ def spawn(args: argparse.Namespace) -> int:
             payload["spec_ids"] = spec_ids
     if resume_session_id is not None:
         payload["resume_session_id"] = resume_session_id
+        if provider == "cursor":
+            # Null when --model was omitted: the daemon then keeps the chat's stored model.
+            payload["requested_model"] = model
     if handoff:
         payload["handoff"] = True
         if handoff_from_stream_id is not None:
@@ -7954,7 +7962,8 @@ def build_parser() -> argparse.ArgumentParser:
     asset_parser.add_argument("--timeout", type=float, default=30.0)
     asset_parser.set_defaults(func=asset)
 
-    title_parser = subparsers.add_parser("title")
+    title_parser = subparsers.add_parser(
+        "title", description="name this chat by its goal: two or three words, five at most")
     title_parser.add_argument("text", nargs="+")
     title_parser.add_argument("--timeout", type=float, default=30.0)
     title_parser.set_defaults(func=title)

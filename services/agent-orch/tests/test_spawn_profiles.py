@@ -14,6 +14,7 @@ def test_sonnet5_and_opus_generations_are_spawnable_across_all_efforts() -> None
         ("opus-5", "claude-opus-5-6"), ("opus-5.6", "claude-opus-5-6"),
         ("claude-opus-5-6", "claude-opus-5-6"), ("opus-5.5", "claude-opus-5-5"),
         ("claude-opus-5-5", "claude-opus-5-5"), ("claude-opus-5", "claude-opus-5"),
+        ("opus", "claude-opus-5-6"), ("claude-opus-4-8", "claude-opus-4-8"),
     ):
         for effort in ("low", "medium", "high", "xhigh", "max"):
             resolved = resolve_spawn(provider="claude", model=alias, effort=effort)
@@ -25,9 +26,10 @@ def test_sonnet5_and_opus_generations_are_spawnable_across_all_efforts() -> None
                 resolution_source="explicit_override",
             )
             assert revalidated["model"] == canonical
-    # the profile default is unchanged: bare "opus" and no-model both stay opus-4-8
-    assert resolve_spawn(provider="claude", model="opus")["model"] == "claude-opus-4-8"
-    assert resolve_spawn(provider="claude")["model"] == "claude-opus-4-8"
+    # bare "opus" and no-model both select the Claude default
+    for model in ("opus", None):
+        resolved = resolve_spawn(provider="claude", model=model)
+        assert (resolved["model"], resolved["effort"]) == ("claude-opus-5-6", "high")
 
 
 @pytest.mark.parametrize(
@@ -166,7 +168,7 @@ def test_profiles_derive_same_provider_default_and_legacy_fallback() -> None:
     )
     for profile in ("agent_orch", "desktop_manual"):
         request = resolve_spawn(provider="claude", spawn_profile=profile)
-        assert (request["model"], request["effort"]) == ("claude-opus-4-8", "high")
+        assert (request["model"], request["effort"]) == ("claude-opus-5-6", "high")
 
 
 def test_codex_partial_explicit_overrides_are_pinned_for_both_profiles() -> None:
@@ -314,7 +316,7 @@ def test_fable_5_2_is_the_fable_default_and_5_1_stays_by_full_id() -> None:
             )
             assert revalidated["model"] == canonical
     # the Claude profile default and the intentionally-unspawnable set are untouched
-    assert resolve_spawn(provider="claude")["model"] == "claude-opus-4-8"
+    assert resolve_spawn(provider="claude")["model"] == "claude-opus-5-6"
     assert "claude-fable-5" in spawn_profiles.INTENTIONALLY_UNSPAWNABLE["claude"]
     assert "claude-fable-5-2" not in spawn_profiles.INTENTIONALLY_UNSPAWNABLE["claude"]
 

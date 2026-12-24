@@ -27,6 +27,37 @@ function catalogEntries(catalog) {
       : { id: board.id, name: board.name, kind: board.kind });
 }
 
+// A board with a refresh interval reads its data as the classic shell's
+// startDashboardPolling starts it: once at mount, then every interval, skipping a
+// tick while a read is still out, and `update` with each answer that is not an
+// error. The returned stop ends it, and a read still out when it stops never
+// reaches the board. `mounted` holds the board's current `refs` and `mount()` mounts
+// it afresh: a failed read (an error answer or a throw) leaves the loader's error
+// card in place of the board, so the next read first empties the board's container
+// (the loader's refs carry it), as a first mount finds it, then mounts the board
+// again, and `mounted.refs` follows. A read that fails after a stop still counts, since the
+// card is drawn all the same.
+function startBoardData(board, mounted, mount, timers = globalThis) {
+  if (typeof board.pollFn !== 'function' || !board.pollInterval) return () => {};
+  let stopped = false, inFlight = false;
+  async function poll() {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    let refs = mounted.refs;
+    try {
+      if (mounted.failed) {
+        mounted.failed = false; board.unmount(refs); refs.container?.replaceChildren(); refs = mounted.refs = mount();
+      }
+      const data = await board.pollFn(refs);
+      if (data?.error) { if (mounted.refs === refs) mounted.failed = true; }
+      else if (!stopped && data) board.update(refs, data);
+    } catch { if (mounted.refs === refs) mounted.failed = true; } finally { inFlight = false; }
+  }
+  void poll();
+  const timer = timers.setInterval(poll, board.pollInterval);
+  return () => { stopped = true; timers.clearInterval(timer); };
+}
+
 function unavailable(container) {
   container.textContent = 'Dashboard unavailable';
   container.dataset.boardState = 'unavailable';
@@ -39,7 +70,7 @@ function unavailable(container) {
 // can offer Retry; a read that throws keeps the current entries.
 // Web-adapter boards mount through this one loader, which checks SRI, serves the
 // versioned `/dashboards/private/<v>/` files and admits only the entry's own id.
-function createHostedDashboards({ specId, loader = catalogLoader.createLoader(), onChange = () => {} }) {
+function createHostedDashboards({ specId, loader = catalogLoader.createLoader(), onChange = () => {}, timers = globalThis }) {
   let entries = [], adapters = new Map(), failed = false, reading = null, again = false;
   function read() {
     if (!specId) return Promise.resolve();
@@ -74,10 +105,13 @@ function createHostedDashboards({ specId, loader = catalogLoader.createLoader(),
     mountAdapter(id, container, ctx = {}) {
       const board = adapters.get(id);
       if (!board) return unavailable(container);
-      return { board, refs: board.mount(container, { ...ctx, apiBase: API_ROOT + id + '/' }) };
+      const mount = () => board.mount(container, { ...ctx, apiBase: API_ROOT + id + '/' });
+      const mounted = { board, refs: mount() };
+      mounted.stop = startBoardData(board, mounted, mount, timers);
+      return mounted;
     },
-    unmountAdapter(mounted) { if (mounted) mounted.board.unmount(mounted.refs); },
+    unmountAdapter(mounted) { if (mounted) { mounted.stop(); mounted.board.unmount(mounted.refs); } },
   };
 }
 
-module.exports = { createHostedDashboards, hostedEntries, catalogEntries };
+module.exports = { createHostedDashboards, hostedEntries, catalogEntries, startBoardData };

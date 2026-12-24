@@ -1,5 +1,6 @@
 """Registered Chat evidence. The filing row remains the only pending state."""
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 
@@ -10,6 +11,8 @@ import thread_chat
 import thread_filing as filing
 import thread_tags as tags
 import thread_turn_boundary as boundary
+
+TURN = "turn"
 
 
 def initialize(conn):
@@ -80,8 +83,28 @@ def _unsubmitted(rows):
                  or _attachment_failure_identity(rows) is not None))
 
 
+def _never_arrived(rows):
+    """An attempt that ended as not landed, with no input of the receiver bound to it."""
+    last = rows[-1]
+    return (last["state"] == last["delivery"] == "not_landed" and not any(
+        r["submission_confirmed"] or (json.loads(r["meta_json"]).get("_input_proof") or {}).get(
+            "proof_event_id") is not None for r in rows))
+
+
+def _unproven(rows):
+    """A send past its deadline without proof owes no answer. Late proof makes it wait for one."""
+    from outbound_notices import PROOF_SETTLE_S
+    from store import SEND_UNPROVED_DELIVERY, _send_late_proof
+
+    if rows[-1]["delivery"] == SEND_UNPROVED_DELIVERY:
+        return not any(_send_late_proof(r) for r in rows)
+    # An attempt that ended earlier, as with the death of its seat, is never settled. It keeps the same deadline.
+    return (_never_arrived(rows) and
+            tags.instant(rows[0]["created_at"]) + timedelta(seconds=PROOF_SETTLE_S) <= datetime.now(timezone.utc))
+
+
 def winning_claim(conn, rows, *, interrupted=False):
-    """Use only a unique winning physical claim after witnessed pre-input failures."""
+    """Use only a unique winning physical claim after attempts that never arrived."""
     from store import _send_is_alias, _send_logical_identity, _send_attempt_lifecycle
 
     attempts = {}
@@ -102,7 +125,7 @@ def winning_claim(conn, rows, *, interrupted=False):
     scope = _send_attempt_lifecycle(conn, winner)
     for earlier in prior:
         first = earlier[0]
-        if (not _unsubmitted(earlier) or earlier[-1]["receipt_rowid"] >= claim["receipt_rowid"]
+        if (not (_unsubmitted(earlier) or _never_arrived(earlier)) or earlier[-1]["receipt_rowid"] >= claim["receipt_rowid"]
                 or first["state"] != "accepted" or _send_attempt_lifecycle(conn, earlier) != scope
                 or _send_logical_identity(first) != _send_logical_identity(claim)
                 or first["wire_digest"] != claim["wire_digest"]
@@ -190,17 +213,57 @@ def admission(conn, stream, rows, *, claim=None, read_only=False, for_filing=Fal
     return original
 
 
-def unfiled(conn):
-    """Close the gap between receipt commit and filing, without another pending bit."""
-    # Use only claims in this generation above its registration watermark.
-    # An uncertain attempt remains work until the receiver outcome is known.
-    if not conn.execute("SELECT 1 FROM v2_thread_chats LIMIT 1").fetchone():
-        return
+def _live_only(conn):
     # The ordinary feature reader has no archive binding. It can inspect
     # live claims while filing catches up. Writers and history snapshots
     # must prove the full receipt chain, even after a generation is retired.
-    live_only = not getattr(conn, "history_reader", False) and conn.execute("PRAGMA query_only").fetchone()[0]
-    sql = f"""SELECT DISTINCT c.thread_id, r.to_stream_id, r.request_id
+    return not getattr(conn, "history_reader", False) and conn.execute("PRAGMA query_only").fetchone()[0]
+
+
+def _history(conn, request, stream):
+    if _live_only(conn):
+        return conn.execute(f"""SELECT rowid AS receipt_rowid,* FROM {tags.RECEIPT_TABLE}
+            WHERE request_id=? AND to_stream_id=? ORDER BY rowid""", (request, stream)).fetchall()
+    return tags.receipt_rows(conn, request, stream).fetchall()
+
+
+def _received(conn, stream, rows):
+    """The receiver's transcript holds an input stamped by one of these attempts, whatever kept it from being proof.
+
+    No index carries the stamp. This reads the events of one lifecycle after the claim, for an expired send only."""
+    from store import _send_attempt_lifecycle
+
+    first = [r for r in rows if r["receipt_id"] == rows[0]["receipt_id"]]
+    scope = _send_attempt_lifecycle(conn, first)
+    marks = [mark for r in first if type(mark := (json.loads(r["meta_json"]).get("_input_proof") or {}).get(
+        "proof_watermark")) is int]
+    archived = None if _live_only(conn) else tags.archived_event_table(conn)
+    return any(conn.execute(f"""SELECT 1 FROM {table} WHERE stream_id=? AND session_created_at=? AND event_id>?
+            AND instr(event_json,?) AND CASE WHEN json_valid(event_json) THEN json_extract(event_json,'$.kind')='USER'
+                AND json_extract(event_json,'$.request_id')=? AND json_extract(event_json,'$.receipt_id')=? END LIMIT 1""",
+            (stream, scope and scope[0], min(marks, default=0), receipt, rows[0]["request_id"], receipt)).fetchone()
+        for table in ("main.session_event_tail", archived) if table for receipt in {r["receipt_id"] for r in rows})
+
+
+def interrupted_unproven(conn, stream, request):
+    """A claim filed when its lead was replaced still follows its own receipt."""
+    rows = _history(conn, request, stream)
+    return (bool(rows) and _unproven([r for r in rows if r["receipt_id"] == rows[-1]["receipt_id"]])
+            and not _received(conn, stream, rows))
+
+
+def unfiled(conn):
+    """Close the gap between receipt commit and filing, without another pending bit."""
+    return (thread for thread, *_ in unfiled_sends(conn))
+
+
+def unfiled_sends(conn):
+    # Use only claims in this generation above its registration watermark.
+    # An uncertain attempt remains work until its outcome is known or its deadline has passed
+    # with no input of it at the receiver.
+    if not conn.execute("SELECT 1 FROM v2_thread_chats LIMIT 1").fetchone():
+        return
+    sql = f"""SELECT c.thread_id, r.to_stream_id, r.request_id
         FROM v2_thread_chats c JOIN v2_thread_filing_state f
         ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
         AND f.source IN ('desk_chat_started','plus_started')
@@ -214,13 +277,10 @@ def unfiled(conn):
             AND p.subject_stream=c.stream_id AND p.subject_id=r.request_id)
         AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends a
             WHERE a.lead_stream_id=c.stream_id AND a.request_id=r.request_id)"""
-    rows = conn.execute(sql) if live_only else tags.history_query(conn, sql)
-    for thread, stream, request in rows:
-        if live_only:
-            history = conn.execute(f"""SELECT rowid AS receipt_rowid,* FROM {tags.RECEIPT_TABLE}
-                WHERE request_id=? AND to_stream_id=? ORDER BY rowid""", (request, stream)).fetchall()
-        else:
-            history = tags.receipt_rows(conn, request, stream).fetchall()
+    rows = conn.execute(sql) if _live_only(conn) else tags.history_query(conn, sql)
+    # DISTINCT in the query would copy the live and archived receipts to a temporary index.
+    for thread, stream, request in dict.fromkeys(rows):
+        history = _history(conn, request, stream)
         chat = registration(conn, stream, history)
         if not chat or chat["thread_id"] != thread or not _at_admission(conn, chat, history[0]):
             continue
@@ -234,8 +294,9 @@ def unfiled(conn):
         attempts = {}
         for row in history:
             attempts.setdefault(row["receipt_id"], []).append(row)
-        if any(not _unsubmitted(attempt) for attempt in attempts.values()):
-            yield thread
+        possible = [attempt for attempt in attempts.values() if not _unsubmitted(attempt)]
+        if possible and (not all(map(_unproven, possible)) or _received(conn, stream, history)):
+            yield thread, stream, request, history
 
 
 def _binding(conn, stream, generation=None):
@@ -248,7 +309,7 @@ def _binding(conn, stream, generation=None):
 def _revision(conn, assignment, request, source, receipts, *, historical=False, read_only=False):
     stream, thread = assignment["stream_id"], assignment["thread_id"]
     event = json.loads(source["event_json"])
-    receipt = next((r for r in receipts if tags.direct_receipt(r) and r["submission_confirmed"]), None)
+    receipt = next((r for r in receipts if tags.proven_receipt(r)), None)
     claim = winning_claim(conn, receipts)
     original = admission(conn, stream, receipts, claim=claim, read_only=read_only)
     if not claim or not original or not receipt or receipt["receipt_id"] != claim["receipt_id"]:
@@ -281,7 +342,10 @@ def _proof(conn, stream, request, *, scope=None):
     if scope:
         rows = [r for r in rows if not (proof := json.loads(r["meta_json"]).get("_input_proof"))
                 or (proof.get("proof_session_created_at"), proof.get("proof_generation")) == scope]
-    source = filing._proven_input(conn, rows, stream, tags.archived_event_table(conn), strict=True)
+    # A Retry carries the same text as the attempt before it.
+    claim = winning_claim(conn, rows)
+    source = filing._proven_input(conn, rows, stream, tags.archived_event_table(conn), strict=True,
+                                  winner=claim and claim["receipt_id"])
     return rows, source
 
 
@@ -320,6 +384,14 @@ def _complete(conn, assignment, birth, previous, final, revisions):
     return True
 
 
+def _machine_input(conn, event, event_id):
+    """Only its own verified delivery makes an input a machine's. An unknown one may be the operator's."""
+    from tell_proof import input_origin
+
+    origin = input_origin(conn, event, event_id)
+    return origin["verified"] and origin["kind"] in ("peer", "service")
+
+
 def window(conn, assignment, *, final=None, legacy=False, interval=None, read_only=False):
     stream = assignment["stream_id"]
     if legacy:
@@ -340,10 +412,13 @@ def window(conn, assignment, *, final=None, legacy=False, interval=None, read_on
     for user in inputs:
         event = json.loads(user["event_json"])
         request = event.get("request_id")
-        if event["kind"] != "USER" or not request or request in revisions:
-            return None
-        if not conn.execute(f"""SELECT 1 FROM v2_thread_filing_state f WHERE source='reply'
+        if event["kind"] != "USER" or not request or not conn.execute(
+                f"""SELECT 1 FROM v2_thread_filing_state f WHERE source='reply'
                 AND subject_stream=? AND subject_id=? AND {state}""", (stream, request)).fetchone():
+            if _machine_input(conn, event, user["event_id"]):
+                continue
+            return None
+        if request in revisions:
             return None
         rows, source = _proof(conn, stream, request, scope=(birth, assignment["generation"]) if read_only else None)
         if source is None or source["event_id"] != user["event_id"]:
@@ -413,10 +488,9 @@ def decision(conn, row, archived):
         if frozen["assignment"] != assignment or frozen["revisions"] != revisions or request not in members:
             return None
         selector = declaration["selector"]
-    elif len(revisions) == 1:
-        members, selector = [request], "singleton"
     else:
-        return None
+        # One final answers every message of its turn, unless the lead named a set.
+        members, selector = list(revisions), "singleton" if len(revisions) == 1 else TURN
     if has_projection(conn, stream, final["event_id"]):
         return None
     return "native", (assignment, final, selector, {k: revisions[k] for k in members})

@@ -72,8 +72,8 @@ def _operator() -> dict:
             "connection_client": "mobile", "transport": "v2"}
 
 
-async def _build(tmux: _BaseTmux, name: str) -> tuple[Store, Sessions, Server]:
-    store = Store(":memory:")
+async def _build(tmux: _BaseTmux, name: str, path: str = ":memory:") -> tuple[Store, Sessions, Server]:
+    store = Store(path)
     store.start()
     sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     server = assemble_server(store=store, sessions=sessions, local_host=HOST)
@@ -376,21 +376,22 @@ class _PeerHosts:
     """Minimal peer pool: 'hostb' is the one known peer host."""
 
     local_host = HOST
+    peer_host = "hostb"
 
     def __init__(self, tmux: _BaseTmux) -> None:
         self.tmux = tmux
 
     def known(self, host: str) -> bool:
-        return host == "hostb"
+        return host == self.peer_host
 
     def is_local(self, host: str) -> bool:
         return host == self.local_host
 
     async def probe_once(self, host: str) -> bool:
-        return host == "hostb"
+        return host == self.peer_host
 
     def tmux_for(self, host: str) -> object:
-        assert host == "hostb"
+        assert host == self.peer_host
         return self.tmux
 
 

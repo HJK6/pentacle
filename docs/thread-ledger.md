@@ -255,10 +255,27 @@ Existing single-message commands still work without a digest.
 
 The last command reserves the next native Chat final without posting.
 To answer a subset, repeat `--reply-subset INPUT` for each selected input,
-including the anchor. Then answer in the Chat. An uninterrupted singleton
-can settle automatically. Multiple inputs require a declaration. A queue
+including the anchor. Then answer in the Chat. Inputs left out stay open.
+Without a declaration, one final settles every proven operator input since
+the previous final of the same transcript. Inputs whose own delivery record
+names a verified peer or service neither join nor prevent this. A queue
 receipt needs the corresponding stamped USER in the same generation.
-An intervening input or uncertain turn leaves the work for desk review.
+An input without such a record, a changed assignment, another sender or an
+uncertain turn leaves all of them open for desk review. A tell ID in the
+text is not a record.
+A Chat send without proof keeps its thread open until its proof deadline of
+30 minutes, also after the lead was replaced or its seat closed. It then owes
+no answer. If the transcript holds an input with the send's own stamp that
+could not be proved, the thread stays open and nothing is filed or linked.
+Proof that arrives later makes the message wait again until a
+final answers it. A finished thread stays finished, also with such a message.
+Finishing released its lead, so the desk settles that message with a manifest.
+A Retry after an attempt that ended as not landed and has no USER
+of its own is answered automatically only with unique proof: exactly one
+input in the transcript carries its stamp. Otherwise it stays open for the desk.
+Known limit: a private service reminder for one exact lead generation, such as
+the title or lane reminder, that arrives inside a turn leaves that turn's
+message open for the desk.
 A retry alias carries the original send's assignment. The daemon can only
 verify the binding from authenticated ingress onward.
 
@@ -272,12 +289,13 @@ due dates, handoff and closure.
 
 Only the bound desk can run `agent-orch thread-ledger thread reconcile-replies --json`.
 Preview is the default. Inspect the proposed events and unresolved IDs.
-Use `--mode apply` to revalidate and record proven singletons without
-sending anything. An already filed Plus singleton with an exact original
+Use `--mode apply` to revalidate and record proven singletons and whole
+turns without sending anything. An already filed Plus singleton with an exact original
 assignment, claim and uninterrupted turn may gain its missing member link.
 Its old projection and receipt stay intact. The `preserved` field lists
 these links. For each mode, start at zero and pass each returned
-`next_cursor` as `--cursor` until null. Keep the applied journal IDs.
+`next_cursor` as `--cursor` until null. A preview over several pages can show
+one turn twice. Apply records it once. Keep the applied journal IDs.
 Use `--mode reverse --journal-id N` to undo an unchanged repair.
 
 To resolve ambiguous history, pass the same reviewed JSON file with

@@ -86,7 +86,7 @@ async function installedClientSeam(ctx) {
       window.__seamSockets = [];
       window.WebSocket = function(...args) {
         const socket = new Native(...args);
-        if (String(args[0]).endsWith('/cc')) window.__seamSockets.push(socket);
+        if (String(args[0]).split('?')[0].endsWith('/cc')) window.__seamSockets.push(socket);
         return socket;
       };
       window.WebSocket.prototype = Native.prototype;

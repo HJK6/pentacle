@@ -1244,6 +1244,16 @@ def _send_late_proof(row):
     return row["delivery"] == SEND_UNPROVED_DELIVERY and (row["reason"] or "").startswith("late_proof:")
 
 
+def _operator_send(row):
+    return bool(row["actor_trusted"]) and str(row["actor_stream_id"] or "").startswith("operator:")
+
+
+def _own_operator_input(claim, event):
+    """The operator's send and the receiver's USER that carries exactly its request and receipt."""
+    return (_operator_send(claim) and event.get("kind") == "USER"
+            and (event.get("request_id"), event.get("receipt_id")) == _send_pair(claim))
+
+
 def expired_send_candidates(conn, cutoff, limit, after_rowid=0):
     """Read-only: (rowid, target, request) whose newest hot row is a pending
     send older than ``cutoff`` (ISO), after ``after_rowid``. The writer
@@ -1514,11 +1524,13 @@ def _bound_send_user_is_valid(conn, claim, binding):
     ))
 
 
-def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, allow_queued=True, queue_echo=False):
+def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, allow_queued=True, queue_echo=False,
+                                  superseded=()):
     """Resolve the physical owner's USER in the supplied or current lifecycle.
 
     `queue_echo` asks only for this send's queue echo. The caller already holds the
-    send's own attempt, so how or when its receipt landed does not matter."""
+    send's own attempt, so how or when its receipt landed does not matter.
+    `superseded` names earlier attempts of the same request that the caller proved never arrived."""
     from tell_proof import send_proofs
 
     physical = _physical_send_rows(conn, target, source)
@@ -1528,7 +1540,8 @@ def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, all
         scope = _history_lifecycle_conn(conn, target, None)
     if _send_attempt_lifecycle(conn, physical) != scope:
         return None
-    candidates = [payload for payload, _ in send_proofs(conn, target, wire, scope=scope)]
+    candidates = [payload for payload, _ in send_proofs(conn, target, wire, scope=scope)
+                  if payload["delivery"]["_send_receipt_id"] not in superseded]
     for payload in candidates:
         delivery = payload["delivery"]
         if (delivery["_send_request_id"], delivery["_send_receipt_id"]) != source:
@@ -1538,12 +1551,15 @@ def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, all
             return _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)
         scan = {}
         occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, scan=scan)
-        if occurrence or not allow_queued or delivery.get("proof_event_id") is not None:
+        latest = physical[-1]
+        bound = delivery.get("proof_event_id") is not None
+        late = bound and _send_late_proof(latest) and _operator_send(latest)
+        if occurrence or not allow_queued or bound and not late:
             return occurrence
         # Queue admission is not consumption. Only the exact, trusted physical
         # receipt and its later stamped native USER qualify for this readback.
-        latest = physical[-1]
-        if (latest["reason"] != "provider_queued" or latest["state"] != "landed"
+        # Late proof is already bound to that USER.
+        if not late and (latest["reason"] != "provider_queued" or latest["state"] != "landed"
                 or latest["delivery"] != "landed" or not latest["submission_confirmed"]
                 or not latest["actor_trusted"]):
             return None
@@ -3338,7 +3354,7 @@ from store_voice_operations import VoiceOperationsStoreMixin, DDL as VOICE_OPERA
 
 
 class StoreReadBusy(RuntimeError):
-    """The reader already has four waiting calls."""
+    """The reader has four waiting calls, or any other work when the caller wants it idle."""
 
 
 class _StoreReadExpired(TimeoutError):
@@ -3437,6 +3453,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self.read_diag, self.history_read_diag = self._advisory.diag, self._history.diag
         self.feature_read_diag, self.slow_read_diag = self._feature.diag, self._slow.diag
         self._history_binding = None
+        self._proof_reader_failed = False  # logged once
         self._start_error: BaseException | None = None
         self._columns: set[str] = set()
         # Written and read on the store thread after the composite projection
@@ -3646,7 +3663,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute(f"PRAGMA cache_size=-{_WRITER_CACHE_KIB}")
-            conn.execute("BEGIN")
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
             conn.execute(QUEUED_SEND_NOW_RUNNABLE_INDEX_DDL)
             conn.execute(SESSIONS_DDL)
@@ -4244,8 +4261,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             time.monotonic() - submitted, running)
             raise FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline") from None
 
-    async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
-        """Run a materialized history callback with an optional monotonic deadline at dequeue."""
+    async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None,
+                           only_idle: bool = False) -> Any:
+        """Run a materialized history callback with an optional monotonic deadline at dequeue.
+
+        With `only_idle` it raises `StoreReadBusy` when the reader has any other work."""
         if self._history_binding is None:
             task = asyncio.current_task()
             cancellations = task.cancelling() if task is not None else 0
@@ -4259,9 +4279,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return _materialize_history_result(fn(conn))
 
             return await self.submit(checked)
-        return await self._read(self._history, fn, deadline=deadline)
+        return await self._read(self._history, fn, deadline=deadline, only_idle=only_idle)
 
-    async def _read(self, reader, fn, *, deadline, fenced=False):
+    async def _read(self, reader, fn, *, deadline, fenced=False, only_idle=False):
         if not self._shareable:
             return await self.submit(fn)
         actor = None if fenced else host_transfer.actor_context.get()
@@ -4281,6 +4301,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         with self._read_ready:
             if self._thread is None or self._closing:
                 raise RuntimeError("store is not running")
+            if only_idle and (reader.active or reader.queue):
+                raise StoreReadBusy("store reader has other work")
             # Reserve the head for execution even before an idle worker pops it.
             if reader is self._advisory and len(reader.queue) >= 4 + (not reader.active):
                 raise StoreReadBusy("store reader queue is full")
@@ -10244,19 +10266,25 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if not physical or _send_attempt_lifecycle(conn, physical) != (
                         delivery["proof_session_created_at"], delivery["proof_generation"]):
                     continue
-                if queued and pending and latest["delivery"] == COMMITTED_PENDING_PROOF:
-                    # Bare echoes require their existing receipt stamp. A structured
-                    # peer echo can instead carry its authenticated physical request.
-                    stamped = _send_event_matches_source(conn, target, event, _send_pair(row))
-                    if header_markers(occurrence_wire):
-                        unstamped = event.get("request_id") is None and event.get("receipt_id") is None
-                        eligible = (unstamped or stamped) and queued_peer_wire_matches(event, delivery)
-                    else:
-                        eligible = stamped
-                    if (eligible and _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)):
+                occurrence = None
+                if queued and (late or pending and latest["delivery"] == COMMITTED_PENDING_PROOF):
+                    # The operator's own stamp decides, whatever the text quotes.
+                    eligible = _own_operator_input(row, event)
+                    if pending and not eligible:
+                        # Bare echoes require their existing receipt stamp. A structured
+                        # peer echo can instead carry its authenticated physical request.
+                        stamped = _send_event_matches_source(conn, target, event, _send_pair(row))
+                        if header_markers(occurrence_wire):
+                            unstamped = event.get("request_id") is None and event.get("receipt_id") is None
+                            eligible = (unstamped or stamped) and queued_peer_wire_matches(event, delivery)
+                        else:
+                            eligible = stamped
+                    if eligible:
+                        occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)
+                    if occurrence and pending:
                         _insert_observed_send_landing(conn, latest, reason="provider_queued")
                         continue
-                occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries)
+                occurrence = occurrence or _proved_send_user_conn(conn, physical[0], delivery, deliveries)
                 if occurrence is not None:
                     proof = occurrence.proof(delivery)
                 elif event.get("kind") != "USER":
@@ -10425,8 +10453,17 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         ).fetchone() is not None)
 
     def _history_deliveries(self, conn, shared):
-        """Called only on the Store thread, inside the reader's savepoint."""
-        deliveries = conn.delivery_lookup.get(conn, shared=shared)
+        """Called on the connection's own thread, inside the reader's savepoint."""
+        if conn.history_reader:
+            from tell_proof import ProjectionDeliveries, ProjectionReuse
+            version = _history_delivery_key(conn)
+            if getattr(conn, "projection_version", None) != version:
+                conn.projection_deliveries = ProjectionDeliveries()
+                conn.projection_version = version
+            deliveries = conn.projection_deliveries
+            deliveries.reuse = deliveries.reuse or ProjectionReuse()
+        else:
+            deliveries = conn.delivery_lookup.get(conn, shared=shared)
         deliveries.reuse.enable_dispatch()
         deliveries.reuse.enable_exact_anchors()
         return deliveries
@@ -10472,18 +10509,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if newest_first is None:
                     return SessionEventPage(session_created_at=created_at,
                                             session_generation=session_generation)
-                if conn.history_reader:
-                    from tell_proof import ProjectionDeliveries, ProjectionReuse
-                    version = _history_delivery_key(conn)
-                    if getattr(conn, "projection_version", None) != version:
-                        conn.projection_deliveries = ProjectionDeliveries()
-                        conn.projection_version = version
-                    deliveries = conn.projection_deliveries
-                    deliveries.reuse = deliveries.reuse or ProjectionReuse()
-                    deliveries.reuse.enable_dispatch()
-                    deliveries.reuse.enable_exact_anchors()
-                else:
-                    deliveries = self._history_deliveries(conn, shared)
+                deliveries = self._history_deliveries(conn, shared)
                 try:
                     return SessionEventPage(reversed(_project_session_events_conn(
                         conn, newest_first, deliveries=deliveries, source_scope=(created_at, session_generation))),
@@ -10567,7 +10593,51 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self, stream_id: str, *, after_daemon_seq: int, limit: int, generation: str | None = None,
         physical_send: tuple[str, str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Read bounded proof rows in the current or requested lifecycle."""
+        """Read bounded proof rows in the current or requested lifecycle.
+
+        On the writer, so behind every write queued before it: only here may a
+        missing row end a wait for proof."""
+        snapshot = self._proof_tail_snapshot(
+            stream_id, after_daemon_seq=after_daemon_seq, limit=limit, generation=generation,
+            physical_send=physical_send)
+        return [] if snapshot is None else await self.submit(snapshot)
+
+    async def read_session_event_tail_for_proof(
+        self, stream_id: str, *, wait_s: float, after_daemon_seq: int, limit: int,
+        generation: str | None = None, physical_send: tuple[str, str, str] | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """The same rows from the history reader's committed snapshot, off the writer.
+
+        Only a hint: a row committed a moment later can take a match away. None when
+        that reader has no answer within `wait_s`: there is none, it has other work,
+        such as opening a chat, or it failed. The caller then asks the writer."""
+        if not self._shareable or self._history_binding is None:
+            return None
+        snapshot = self._proof_tail_snapshot(
+            stream_id, after_daemon_seq=after_daemon_seq, limit=limit, generation=generation,
+            physical_send=physical_send)
+        if snapshot is None:
+            return []
+        deadline = time.monotonic() + wait_s
+
+        @wraps(snapshot)
+        def timely(conn):
+            # The reader's connection may have opened only now.
+            if time.monotonic() >= deadline:
+                raise TimeoutError("proof read expired before execution")
+            return snapshot(conn)
+        try:
+            async with asyncio.timeout(wait_s):
+                return await self.read_history(timely, deadline=deadline, only_idle=True)
+        except (TimeoutError, StoreReadBusy):
+            return None
+        except Exception:
+            if not self._proof_reader_failed:
+                self._proof_reader_failed = True
+                log.warning("proof read failed on the history reader; the writer answers", exc_info=True)
+            return None
+
+    def _proof_tail_snapshot(self, stream_id, *, after_daemon_seq, limit, generation, physical_send):
         from tell_proof import delivery_wire, input_origin
 
         read = self._session_event_page_reader(
@@ -10575,7 +10645,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             after_daemon_seq=after_daemon_seq,
         )
         if read is None:
-            return []
+            return None
 
         def snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             shared = not conn.in_transaction
@@ -10615,7 +10685,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     deliveries.reuse = None
                 conn.execute("RELEASE session_history_snapshot")
 
-        return await self.submit(snapshot)
+        snapshot.__qualname__ = "Store.fetch_session_event_tail_for_proof.<locals>.snapshot"
+        return snapshot
 
     async def fetch_session_event_watermark(self, stream_id: str) -> int:
         """Newest durable row in the current session, without decode/projection.

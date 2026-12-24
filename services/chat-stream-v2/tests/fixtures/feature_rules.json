@@ -63,6 +63,7 @@
   "question_guard:QuestionGuard.write": "feature_write",
   "capacity_retry:CapacityRetry._transaction": "feature_write",
   "capacity_retry:CapacityRetry.notice_guard": "feature_write",
+  "close_waiting:CloseWaiting.ask": "feature_write",
   "comms:Comms._validate_assistant_request_target": "core",
   "coordination_holds:Holds.request": "feature_write",
   "digest_delivery_proof:reconcile": "feature_write",

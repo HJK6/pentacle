@@ -136,7 +136,7 @@ def _map_operator_notification(fields: Mapping[str, object]) -> ErrorFact | None
 #: Fixed causes a fenced close can name (`Sessions._fence_detail`); any other
 #: value is dropped rather than carried into the alert as free text.
 FENCE_CAUSES = frozenset({"working", "capture_unproven", "pane_unconfirmed", "subagent_running",
-                          "host_unreachable"})
+                          "host_unreachable", "operator_waiting"})
 
 
 def _fence_cause(fields: Mapping[str, object]) -> str | None:
