@@ -3694,6 +3694,20 @@ test('catalog board links in the chat draw once the catalog arrives and follow, 
   assert.match(s.$('[data-pane=assistant]').textContent, /Dashboard: fixture-other/);
 });
 
+test('links follow the catalog at once while a removed board that is in use stays open', async t => {
+  const s = catalogLinkShell(t, { items: [linkItem('l1', 'Shelf a', { dashboard: 'fixture-adapter', target: { path: ['a'] } })] });
+  await s.publish([s.boards.adapter]);
+  s.links()[0].click();
+  s.$('.hosted-body').dispatchEvent(new s.window.Event('pointerdown', { bubbles: true }));
+  await s.publish([s.boards.other]);
+  assert.equal(s.links().length, 0);
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  assert.deepEqual(s.unmounts, []);
+  await s.publish([s.boards.adapter, s.boards.other]);
+  assert.deepEqual(s.pressed(), ['adapter:fixture-adapter/a'], 'the board that came back is the one still open');
+  assert.equal(s.mounts.length, 1);
+});
+
 test('a Web host reconnect reads the catalog again, though no frame comes with it', async t => {
   let reconnect;
   const s = catalogLinkShell(t, { items: [linkItem('l1', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' })],

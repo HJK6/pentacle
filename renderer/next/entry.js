@@ -272,19 +272,40 @@ hostedFull.onclick = toggleDashboardFullScreen;
 const hostedClose = button('Close dashboard', icons.close, 'icon-button');
 hostedClose.onclick = closeDashboard;
 hostedHead.append(hostedFull, hostedClose);
+const hostedNotice = node('div', 'hosted-notice', hostedCard);
+hostedNotice.setAttribute('role', 'status');
 const hostedBody = node('div', 'hosted-body', hostedCard);
-let hostedMounted = null;
+let hostedMounted = null, boardUsed = 0, boardTimer = null;
+// Text a person typed into the open board; a field the board emptied or replaced no longer counts.
+const boardTyped = new Set();
+for (const type of ['pointerdown', 'keydown', 'wheel']) hostedBody.addEventListener(type, () => { boardUsed = Date.now(); }, { capture: true, passive: true });
+hostedBody.addEventListener('input', event => { if (event.inputType) boardTyped.add(event.composedPath()[0]); }, true);
+const boardInUse = () => Date.now() - boardUsed < 30_000 ||
+  [...boardTyped].some(field => field.isConnected && (field.value ?? field.textContent));
 const hostedDashboards = createHostedDashboards({
   specId: config.dashboards?.catalogSpecId || null,
+  canAsk: () => pageVisible() && cc.webConnectionState?.()?.open !== false,
+  onNotice: text => { if (hostedNotice.textContent !== text) hostedNotice.textContent = text; },
   onChange: () => {
     if (state.popover === 'dashboards') renderPopover();
-    // A board no longer in the catalog closes; an outage keeps the cached entries.
-    const open = catalogSlotId(state.layout.dash);
-    if (open && catalogSlot(hostedDashboards.find(open), catalogSlotTarget(state.layout.dash)) !== state.layout.dash) closeDashboard();
+    followCatalog();
     // Typed links to catalog boards become cards, or ordinary messages again, everywhere they are drawn.
     if (setDashboardBoards(hostedDashboards.state?.entries)) render();
   },
 });
+// A board no longer in the catalog closes, a changed one is mounted again; an outage keeps the cached
+// entries. Either waits while the board is in use, except that a missing one closes at once under the open menu.
+function followCatalog() {
+  window.clearTimeout(boardTimer);
+  const slot = state.layout.dash, id = catalogSlotId(slot);
+  if (!id) return;
+  const entry = hostedDashboards.find(id), gone = catalogSlot(entry, catalogSlotTarget(slot)) !== slot;
+  if (!gone) hostedTitle.textContent = entry.name;
+  if (!gone && (!hostedMounted || hostedMounted.runs === (entry.url || entry.code))) return;
+  if (hostedMounted && !(gone && state.popover === 'dashboards') && boardInUse()) { boardTimer = window.setTimeout(followCatalog, 5_000); return; }
+  if (gone) closeDashboard();
+  else { hostedMounted.slot = null; syncLayout(); }
+}
 // A catalog slot is `hosted:<id>` or `adapter:<id>[/<segment>...]`: an adapter link's target rides in its slot,
 // so another target replaces what the card shows and only the link showing is pressed.
 const catalogSlot = (entry, target = []) => !entry || (target.length && entry.kind !== 'web-adapter') ? null
@@ -814,12 +835,13 @@ function beforeStoreFrame(frame) {
   inventorySeen ||= rows.length > 0;
   shellBridge?.receiveInventory();
 }
+const pageVisible = () => shellTransport ? shellBridge?.canMarkSeen(document.hidden) === true : !document.hidden;
 function paintChatStatus() {
+  hostedDashboards.resume();
   const a = assistantSession();
   const active = new Set(Object.values(cards).filter(card => !card.element.hidden && card.id !== NEW_CHAT).map(card => card.id));
   if (a && !assistant.hidden) active.add(a.stream_id);
-  const pageVisible = shellTransport ? shellBridge?.canMarkSeen(document.hidden) === true : !document.hidden;
-  seen.update(sessions().filter(s => !hiddenClosed.has(s.stream_id)), active, pageVisible, inventorySeen);
+  seen.update(sessions().filter(s => !hiddenClosed.has(s.stream_id)), active, pageVisible(), inventorySeen);
   const unread = visibleChats().filter(s => seen.unread(s)).length;
   const assistantUnread = seen.unread(a);
   brand.classList.toggle('assistant-unread', assistant.hidden && assistantUnread);
@@ -1214,14 +1236,15 @@ function syncLayout(admitted = null) {
   const catalogId = visible.cards.includes('dash') ? catalogSlotId(state.layout.dash) : null;
   const catalogEntry = catalogId ? hostedDashboards.find(catalogId) : null;
   const catalogTarget = catalogSlotTarget(state.layout.dash);
-  const openSlot = catalogSlot(catalogEntry, catalogTarget) === state.layout.dash ? state.layout.dash : null;
+  // A mounted board stays until `followCatalog` lets it go.
+  const openSlot = catalogId && [hostedMounted?.slot, catalogSlot(catalogEntry, catalogTarget)].includes(state.layout.dash) ? state.layout.dash : null;
   if ((hostedMounted?.slot ?? null) !== openSlot) {
     hostedMounted?.unmount();
     hostedMounted = null;
     if (openSlot) {
       hostedTitle.textContent = catalogEntry.name;
       hostedCard.hidden = false;
-      hostedMounted = { slot: openSlot, unmount: mountCatalogEntry(catalogEntry, catalogTarget) };
+      hostedMounted = { slot: openSlot, runs: catalogEntry.url || catalogEntry.code, unmount: mountCatalogEntry(catalogEntry, catalogTarget) };
     }
   }
   hostedCard.hidden = !hostedMounted;
@@ -1890,7 +1913,7 @@ cc.onDisconnect?.(({ epoch }) => {
   lanesControl?.render();
   store.webHostDisconnected?.(epoch);
 });
-cc.onReconnect?.(({ epoch }) => { void checkReplyAccount(); questionsControl?.assetFrame({ type: '__reconnect' }); hostedDashboards.frame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; for (const card of Object.values(cards)) card.setConnected(true); void loadSnapshot().catch(() => {}); checkForUpdate(); });
+cc.onReconnect?.(({ epoch }) => { void checkReplyAccount(); hostedDashboards.resume(); questionsControl?.assetFrame({ type: '__reconnect' }); hostedDashboards.frame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; for (const card of Object.values(cards)) card.setConnected(true); void loadSnapshot().catch(() => {}); checkForUpdate(); });
 const designRoute = initialDesignRoute(window, 'workspace');
 if (designRoute) openDesign(designRoute.target);
 else syncLayout();

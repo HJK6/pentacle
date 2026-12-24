@@ -251,12 +251,16 @@ test('view refresh during script loading does not restore an obsolete registry',
   h.root.DASHBOARDS.push({ id: 'example-board', mount() {} }); tag.onload(); await promise;
   assert.deepEqual(h.root.DASHBOARDS, [original, current]);
 });
-test('switching versions and rolling back disables stale catalog styles', async () => {
-  const h = harness(), first = full(), second = full(); first.catalog_version = '0.2.0+aaaaaaa'; second.catalog_version = '0.2.1+bbbbbbb';
-  first.boards = []; second.boards = []; autoTags(h);
-  h.loader.merge({ catalog: first }, []); const n = await h.loader.loadTag(first, 'web/example.css', 'a'.repeat(64));
-  h.loader.merge({ catalog: second }, []); const n1 = await h.loader.loadTag(second, 'web/example.css', 'b'.repeat(64)); assert.equal(n.disabled, true); assert.equal(n1.disabled, false);
-  h.loader.merge({ catalog: first }, []); assert.equal(n.disabled, false); assert.equal(n1.disabled, true);
+test('styles follow the mounted board: reading another version leaves them, mounting it switches them, and back', async () => {
+  const h = harness(), first = full(), second = full(), main = h.root.document.querySelector('main');
+  first.catalog_version = '0.2.0+aaaaaaa'; second.catalog_version = '0.2.1+bbbbbbb';
+  autoTags(h, tag => { if (tag.getAttribute('src')?.endsWith('/example-board.js')) h.root.DASHBOARDS.push({ id: 'example-board', mount() {} }); });
+  const read = catalog => { catalog.boards = catalog.boards.filter(board => board.kind === 'web-adapter'); return h.loader.merge({ catalog }, []).boards[0]; };
+  const style = catalog => h.root.document.querySelector(`link[data-catalog-version="${catalog.catalog_version}"]`);
+  await read(first).mount(main, {}).ready;
+  const next = read(second); assert.equal(style(first).disabled, false);
+  await next.mount(main, {}).ready; assert.equal(style(first).disabled, true); assert.equal(style(second).disabled, false);
+  await read(first).mount(main, {}).ready; assert.equal(style(first).disabled, false); assert.equal(style(second).disabled, true);
 });
 
 test('N to N+1 to N reruns actual fixture library and adapter source without stale globals', async () => {

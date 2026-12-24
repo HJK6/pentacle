@@ -239,9 +239,35 @@ IDs remain readable, but the commands edit only the configured target. Direct
 catalog publication/deletion retains the internal fleet-seat restriction at
 every spec ID, including the configured target.
 
-Entering Dashboards fetches and validates the whole catalog. Re-entering fetches
-again; selecting a board does not refetch, and there is no catalog polling loop.
-Changed catalog content needs neither a host restart nor a renderer rebuild.
+Opening the Dashboards menu fetches and validates the whole catalog; selecting a
+board does not refetch, and there is no catalog polling loop. The page also reads
+the catalog when it loads, after an `asset.update` or `asset.removed` push for it
+and after a reconnect, so chat links and the open board follow it. Changed catalog
+content needs neither a host restart nor a renderer rebuild.
+
+**Open boards.** A web adapter is mounted again when its script, styles,
+libraries, actions or interval change, a hosted view when its URL changes. Any
+other catalog change leaves the open board alone. A board opened by a chat link
+keeps the link's `target` when it is mounted again. An entry that is missing or
+hidden, and a refused catalog, close it. Each of these waits while the board holds
+typed text or was touched, scrolled or typed in during the last 30 seconds, and is
+looked at again every 5 seconds; until then the old version runs on with its own
+styles. Opening the menu closes a missing or refused board at once. The page cannot
+see text typed inside a hosted view. Mounting again loses the scroll position and
+open rows.
+
+**Refresh interval.** `poll_interval_ms` is 2000 to 600000. The page calls the
+adapter's `pollFn` once the board is mounted and hands each answer to `update`. The
+interval counts from the end of a request, so two never overlap. Without an answer
+after 60 seconds the request counts as failed, its late answer is dropped and the
+interval starts again. Nothing is asked while the page is hidden or its connection
+to the web host is lost; a missed turn is made up once on return. A failed request
+leaves the board as it is. After two in a row a line above it reads “Board not
+updated”, with the reason when it is short and in words, until the next good answer.
+A board that did not load, or broke while it drew an answer, shows an error card and is
+mounted again at its next turn. The app embed page has its own loop: it asks from load
+on, stops while it is hidden, and after a failed request shows the error card and mounts
+the board again at the next interval.
 
 **Schema.** `services/_shared/asset_schema.py` validates bounded JSON with
 `schema_version:1`, `catalog_version`, `package`, `requires.host_api`, up to eight
