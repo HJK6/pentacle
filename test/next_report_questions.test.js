@@ -1123,7 +1123,7 @@ for (const place of PLACES) for (const phase of PHASES) {
       const page = await placedCard(t, place), { s, voice, settle } = page;
       const held = await speak(page, phase);
       page[how](); await settle();
-      if (how === 'reread') { assert.equal(laneCard.panel(s), null, 'the card waits for its place'); page.arrive(); await settle(); }
+      if (how === 'reread') { assert.equal(laneCard.panel(s).hidden, false, 'the card keeps its place'); page.arrive(); await settle(); }
       assert.equal(laneCard.panel(s).hidden, false);
       held.resolve(); await settle();
       if (phase !== 'transcription') { assert.equal(voice.recording, true); setHidden(s.document, true); await settle(); setHidden(s.document, false); }
@@ -1150,8 +1150,6 @@ for (const place of PLACES) test(`${place}: a recording ends within two seconds 
 
 // ---------------------------------------------------------------- a microphone is never open for long with no box showing it
 const boxGoes = {
-  'its lane is slow to read': { go: page => page.reread(), back: page => page.arrive() },
-  'its lane cannot be read': { go(page) { page.reread(); page.fail(); }, back: page => page.arrive() },
   'the seat is hidden': { go: ({ s }) => { s.$('#lane').hidden = true; }, back: ({ s }) => { s.$('#lane').hidden = false; } },
   'its page is taken out': { go(page) { page.parent = page.s.$('#lane'); page.parent.remove(); }, back: page => page.s.document.body.append(page.parent) },
   'only its style hides it': { go: ({ s }) => { s.window.Element.prototype.checkVisibility = () => false; }, back: ({ s }) => { delete s.window.Element.prototype.checkVisibility; } },
@@ -1185,6 +1183,29 @@ for (const [how, { go, back }] of Object.entries(boxGoes)) {
     assert.equal(laneCard.panel(s).hidden, false);
     setHidden(s.document, true); await settle(); voice.say('reason'); await settle();
     assert.equal(laneCard.field(s).value, 'why\nreason');
+  });
+}
+
+// The card keeps its place while its lane is read again, so the recording goes on; a question that goes still ends it.
+const laneReads = { 'is slow to read': page => page.reread(), 'cannot be read': page => { page.reread(); page.fail(); } };
+for (const place of ['lane', 'spec page']) for (const [how, read] of Object.entries(laneReads)) {
+  test(`${place}: a recording goes on while its lane ${how}`, async t => {
+    const page = await placedCard(t, place), { s, voice, settle } = page, clock = handClock(t, s.window);
+    await speak(page, 'recording');
+    read(page); await settle();
+    for (let at = 0; at < 60; at += 1) clock.pass(70);
+    await settle();
+    assert.deepEqual([voice.recording, laneCard.panel(s).hidden], [true, false]);
+    page.arrive(); await settle(); setHidden(s.document, true); await settle(); voice.say('reason'); await settle();
+    assert.equal(laneCard.field(s).value, 'why\nreason');
+  });
+
+  test(`${place}: a recording ends within two seconds when its question is answered elsewhere while its lane ${how}`, async t => {
+    const page = await placedCard(t, place), { s, voice, settle } = page, clock = handClock(t, s.window);
+    await speak(page, 'recording');
+    read(page); await settle();
+    s.control.update({ notifications: [placed('q-next', 'notice-next')] }); await settle(); clock.pass(1900); await settle();
+    assert.deepEqual([voice.recording, voice.microphone.opened[0].open, voice.listeners()], [false, false, 0]);
   });
 }
 
