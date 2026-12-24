@@ -473,11 +473,16 @@ function sliceSection(doc, parent, slice, ui, laneId) {
 /** A lane's page: the lead, ownership, bar and counts, its questions and updates, its slices, then its other open goals by state and the folds. */
 function drawLanePage(doc, body, model, ui, deps) {
   const laneId = model.lane.lane_id;
-  if (model.state === 'waiting') { const wait = el(doc, 'p', 'next-lanes-wait', body); wait.dataset.testid = 'next-lanes-connection-wait'; wait.textContent = 'Waiting for connection'; return; }
-  if (model.state === 'error') { retryLine(doc, body, { id: 'next-lanes-detail-retry', error: model.error, laneId, kind: 'members' }); return; }
-  if (model.state === 'loading') { loading(doc, body, 'next-lanes-lane-loading', 'Loading lane'); return; }
-  // As the phone: a failed refresh shows its retry line in place of the page, even while the detail is held (F13).
-  if (model.error) { retryLine(doc, body, { id: 'next-lanes-detail-retry', error: model.error, laneId, kind: 'members' }); return; }
+  // The lane's question cards come from the questions feed, not from the lane read: they are drawn above the line that
+  // stands for the page in every state, so an open card keeps its place while the lane is read.
+  if (model.state === 'waiting' || model.state === 'error' || model.state === 'loading' || model.error) {
+    if (deps.questions) deps.questions(body);
+    if (model.state === 'waiting') { const wait = el(doc, 'p', 'next-lanes-wait', body); wait.dataset.testid = 'next-lanes-connection-wait'; wait.textContent = 'Waiting for connection'; }
+    // As the phone: a failed refresh shows its retry line in place of the page, even while the detail is held (F13).
+    else if (model.state === 'error' || model.error) retryLine(doc, body, { id: 'next-lanes-detail-retry', error: model.error, laneId, kind: 'members' });
+    else loading(doc, body, 'next-lanes-lane-loading', 'Loading lane');
+    return;
+  }
   const page = el(doc, 'div', 'next-lanes-lane', body);
   page.dataset.testid = 'next-lanes-lane';
   const lead = el(doc, 'p', 'next-lanes-lead', page);
@@ -569,9 +574,17 @@ function drawItemPage(doc, body, model, ui, deps) {
   const page = el(doc, 'div', 'next-lanes-item', body);
   page.dataset.testid = 'next-lanes-spec';
   if (!model.member) {
+    // The item's question cards come from the questions feed: they stay above the loading or retry line.
+    if (deps.questions) deps.questions(page);
     if (model.error) retryLine(doc, page, { id: 'next-lanes-detail-retry', error: model.error, laneId: model.lane.lane_id, kind: model.routeGoalId ? 'goal' : 'members', goalId: model.routeGoalId });
     else loading(doc, page, 'next-lanes-item-loading', 'Loading lane');
     return;
+  }
+  // A failed read again keeps the item it showed, with the retry line above it and its question cards above that.
+  const questions = deps.questions;
+  if (model.error) {
+    if (questions) questions(page);
+    retryLine(doc, page, { id: 'next-lanes-detail-retry', error: model.error, laneId: model.lane.lane_id, kind: model.routeGoalId ? 'goal' : 'members', goalId: model.routeGoalId });
   }
   if (model.summary) { const summary = el(doc, 'p', 'next-lanes-item-summary', page); summary.textContent = model.summary; }
   if (model.stage || model.meta) {
@@ -581,7 +594,7 @@ function drawItemPage(doc, body, model, ui, deps) {
   }
   if (model.checks) roadBar(doc, page, { ...model.checks, testid: 'next-lanes-spec-bar' });
   if (model.trouble) { const trouble = el(doc, 'p', 'next-lanes-item-trouble', page); trouble.dataset.testid = 'next-lanes-item-trouble'; trouble.textContent = model.trouble; }
-  if (deps.questions) deps.questions(page);
+  if (questions && !model.error) questions(page);
   for (const fact of model.facts) factRow(doc, page, { key: fact.key, name: fact.name, text: fact.text, tone: fact.yellow ? 'yellow' : 'green', testid: `next-lanes-spec-fact-${fact.key}` });
   if (deps.youSaid) deps.youSaid(page);
   if (model.checksLeft) {

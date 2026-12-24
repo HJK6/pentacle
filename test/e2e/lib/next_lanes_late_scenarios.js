@@ -739,6 +739,53 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
   check(report, 'E8: the recovered question card appears at lane level',
     await session.eval(`document.querySelector('.next-lanes-scroll .next-question-card')?.dataset.questionId === ${JSON.stringify(ids[1])}`));
 
+  // The lane changes while its drawn page shows the off-preview question's card: its members read at the new revision is
+  // held for 2.5 s, and at every animation frame of the hold the page and the card are drawn and Loading lane is not.
+  const l11B = makeL11({ revision: REVISION_B, previewQuestionIds: [previewId], offPreviewQuestionIds: [offPreviewId] });
+  await session.eval(`(() => {
+    const control = window.__nextLanes;
+    control.versions[${JSON.stringify(L11_ID)}] = { ...control.versions[${JSON.stringify(L11_ID)}], ${JSON.stringify(REVISION_B)}: ${JSON.stringify(l11B)} };
+    control.holdRules.push({ laneId: ${JSON.stringify(L11_ID)}, goalId: null, membersLimit: 32, revision: ${JSON.stringify(REVISION_B)}, remaining: 1 });
+    const watch = window.__nextLanesPageStays = { run: true, frames: 0, missing: [] };
+    const step = () => {
+      if (!watch.run) return;
+      watch.frames += 1;
+      const scroll = document.querySelector('.next-lanes-scroll');
+      const page = !!scroll?.querySelector('[data-testid="next-lanes-lane"]');
+      const loading = !!scroll?.querySelector('[data-testid="next-lanes-lane-loading"]');
+      const card = !!scroll?.querySelector('.next-question-card[data-question-id=${JSON.stringify(ids[1])}]');
+      if (!page || loading || !card || scroll.dataset.level !== 'lane') watch.missing.push({ frame: watch.frames, page, loading, card });
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+    return true;
+  })()`);
+  const callsBeforeReread = (await laneCallEvidence(session, L11_ID)).length;
+  const rereadReceipt = await emitInventory(session, inventoryFrame([l11B, ordinary, noRoad]));
+  await session.waitFor(`window.__nextLanes.pending.some(item => item.laneId === ${JSON.stringify(L11_ID)} && item.revision === ${JSON.stringify(REVISION_B)} && Number(item.options.membersLimit) === 32 && item.options.goalId == null)`, { timeoutMs: ctx.timeoutMs });
+  await session.eval('new Promise(resolve => setTimeout(resolve, 2500))');
+  const heldWatch = await session.eval('({ frames: window.__nextLanesPageStays.frames, missing: window.__nextLanesPageStays.missing.slice(0, 5), missed: window.__nextLanesPageStays.missing.length })');
+  const rereadRelease = await session.eval(`window.__nextLanesReleaseMatchingAndFlush({ laneId: ${JSON.stringify(L11_ID)}, goalId: null, membersLimit: 32, revision: ${JSON.stringify(REVISION_B)} })`);
+  const releasedWatch = await session.eval('(() => { const watch = window.__nextLanesPageStays; watch.run = false; return { frames: watch.frames, missed: watch.missing.length }; })()');
+  const rereadCalls = (await laneCallEvidence(session, L11_ID)).slice(callsBeforeReread);
+  // L11 has 40 members, so the members read at B is one first page of 32 and one continuation after its last member.
+  const bMemberReads = rereadCalls.filter(call => call.membersLimit === 32 && call.goalId == null && !call.withSlices && call.revision === REVISION_B);
+  const bFirstPageLast = await session.eval(`(() => {
+    const first = window.__nextLanes.calls.filter(call => call.laneId === ${JSON.stringify(L11_ID)}).slice(${callsBeforeReread})
+      .find(call => Number(call.options.membersLimit) === 32 && call.options.goalId == null && !call.options.withSlices
+        && !call.options.membersAfter && call.revision === ${JSON.stringify(REVISION_B)});
+    return first?.reply?.members?.at(-1)?.spec_id || null;
+  })()`);
+  const cardAfterReread = await session.eval(`document.querySelector('.next-lanes-scroll .next-question-card')?.dataset.questionId || null`);
+  check(report, 'E8: a lane change keeps the drawn L11 page and its open question card at every frame of a held members read, then draws its answer',
+    rereadReceipt?.accepted === true && heldWatch.frames >= 10 && heldWatch.missed === 0 && releasedWatch.missed === 0
+      && rereadRelease?.released === true && rereadRelease.status === 'resolved' && rereadRelease.answeredRevision === REVISION_B
+      && bMemberReads.filter(call => !call.membersAfter).length === 1
+      && bMemberReads.filter(call => call.membersAfter).length === 1
+      && !!bFirstPageLast && bMemberReads.find(call => call.membersAfter)?.membersAfter === bFirstPageLast
+      && cardAfterReread === ids[1],
+    { rereadReceipt, heldWatch, releasedWatch, rereadRelease: flushReceipt(rereadRelease), rereadCalls, bFirstPageLast, cardAfterReread });
+
   await session.click('.next-lanes-back');
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'all'", { timeoutMs: ctx.timeoutMs });
   await closeQuestionList(session);
