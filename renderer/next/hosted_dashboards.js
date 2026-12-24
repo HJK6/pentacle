@@ -33,8 +33,9 @@ function catalogEntries(catalog) {
 // error. The returned stop ends it, and a read still out when it stops never
 // reaches the board. `mounted` holds the board's current `refs` and `mount()` mounts
 // it afresh: a failed read (an error answer or a throw) leaves the loader's error
-// card in place of the board, so the next read mounts the board again first and
-// `mounted.refs` follows. A read that fails after a stop still counts, since the
+// card in place of the board, so the next read first empties the board's container
+// (the loader's refs carry it), as a first mount finds it, then mounts the board
+// again, and `mounted.refs` follows. A read that fails after a stop still counts, since the
 // card is drawn all the same.
 function startBoardData(board, mounted, mount, timers = globalThis) {
   if (typeof board.pollFn !== 'function' || !board.pollInterval) return () => {};
@@ -44,7 +45,9 @@ function startBoardData(board, mounted, mount, timers = globalThis) {
     inFlight = true;
     let refs = mounted.refs;
     try {
-      if (mounted.failed) { mounted.failed = false; board.unmount(refs); refs = mounted.refs = mount(); }
+      if (mounted.failed) {
+        mounted.failed = false; board.unmount(refs); refs.container?.replaceChildren(); refs = mounted.refs = mount();
+      }
       const data = await board.pollFn(refs);
       if (data?.error) { if (mounted.refs === refs) mounted.failed = true; }
       else if (!stopped && data) board.update(refs, data);

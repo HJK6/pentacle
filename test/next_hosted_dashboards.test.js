@@ -215,3 +215,24 @@ test('through the real loader a failed read keeps the card, the next read mounts
   assert.equal(timers.active.size, 0);
   window.close();
 });
+
+test('a board mounted again after a failed read meets an empty container, as at its first mount, even when its adapter appends', async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const { window } = new JSDOM('<main></main>', { url: 'https://example.test' });
+  const adapter = fixtureAdapter(window, [{ error: 'synthetic outage' }, { reading: 'fixture reading' }], { append: true });
+  const cc = { assetList: async () => ({ assets: [{ asset_id: 'dashboard-catalog', content_type: 'dashboard-catalog', stream_id: 'example' }] }),
+    assetGet: async () => ({ asset: { body: adapterCatalog } }) };
+  const timers = handTimers();
+  const hosted = createHostedDashboards({ specId: 'spec', timers, loader: catalogLoader.createLoader({ root: window, cc, storage: null }) });
+  await hosted.read();
+  const container = window.document.querySelector('main');
+  const mounted = hosted.mountAdapter('example-board', container, { target: [] });
+  await settle();
+  assert.equal(container.querySelectorAll('[role="alert"]').length, 1);
+  timers.tick();
+  await settle();
+  assert.equal(container.querySelectorAll('[role="alert"]').length, 0, 'the card is gone');
+  assert.deepEqual([...container.children].map(node => [node.tagName, node.textContent]), [['OUTPUT', 'fixture reading']], 'the value is on the page exactly once');
+  hosted.unmountAdapter(mounted);
+  window.close();
+});

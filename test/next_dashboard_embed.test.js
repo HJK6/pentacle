@@ -210,6 +210,23 @@ test('through the real loader a failed read keeps the card, the next read mounts
   assert.equal(timers.active.size, 0);
 });
 
+test('on the embed page a board mounted again after a failed read meets an empty container, even when its adapter appends', async t => {
+  const dom = new JSDOM('<main id="app"></main>', { url: 'https://pentacle.example.ts.net/next/embed/dashboard/example-board', pretendToBeVisual: true });
+  t.after(() => dom.window.close());
+  const { window } = dom, root = window.document.getElementById('app'), timers = handTimers();
+  fixtureAdapter(window, [{ error: 'synthetic outage' }, { reading: 'fixture reading' }], { append: true });
+  Object.assign(window, { setInterval: timers.setInterval, clearInterval: timers.clearInterval,
+    fetch: async () => ({ ok: true, json: async () => ({ catalog: adapterCatalog }) }) });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await mountEmbeddedDashboard(window);
+  await flush();
+  assert.equal(root.querySelectorAll('[role="alert"]').length, 1);
+  timers.tick();
+  await flush();
+  assert.equal(root.querySelectorAll('[role="alert"]').length, 0, 'the card is gone');
+  assert.deepEqual([...root.children].map(node => [node.tagName, node.textContent]), [['OUTPUT', 'fixture reading']], 'the value is on the page exactly once');
+});
+
 for (const [name, url, reply] of [
   ['refused entry', '/next/embed/dashboard/fixture-adapter', { ok: false, json: async () => ({}) }],
   ['unreadable address', '/next/embed/dashboard/fixture-adapter/a/b/c/d', ok],
