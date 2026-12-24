@@ -55,19 +55,14 @@ def registration(conn, stream, rows):
     scope = _send_attempt_lifecycle(conn, [r for r in rows if r["receipt_id"] == first["receipt_id"]])
     if not scope:
         return None
-    chat = conn.execute("""SELECT c.*, f.position AS floor,t.stream_id AS parent
-        FROM v2_thread_chats c JOIN v2_threads t USING(thread_id)
-        JOIN v2_thread_filing_state f ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
-        WHERE c.stream_id=? AND c.generation=? AND f.source IN ('desk_chat_started','plus_started')
-        AND f.position<?""", (stream, scope[1], first["receipt_rowid"])).fetchone()
+    chat = conn.execute(f"""SELECT c.*,t.stream_id AS parent FROM {thread_chat.SERVED} c JOIN v2_threads t USING(thread_id)
+        WHERE c.stream_id=? AND c.generation=? AND c.floor<? AND (c.ceiling IS NULL OR c.ceiling>=?)""",
+        (stream, scope[1], first["receipt_rowid"], first["receipt_rowid"])).fetchone()
     home = None if chat else _home_opening(conn, stream, first)
     if home and home["target_generation"] == scope[1]:
         # Exposure registered this Chat in the same transaction that recorded the opening receipt.
-        chat = conn.execute("""SELECT c.*, f.position AS floor,t.stream_id AS parent
-            FROM v2_thread_chats c JOIN v2_threads t USING(thread_id)
-            JOIN v2_thread_filing_state f ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
-            WHERE c.stream_id=? AND c.generation=? AND c.thread_id=? AND c.spawn_key=?
-            AND f.source='desk_chat_started'""",
+        chat = conn.execute(f"""SELECT c.*,t.stream_id AS parent FROM {thread_chat.SERVED} c JOIN v2_threads t USING(thread_id)
+            WHERE c.stream_id=? AND c.generation=? AND c.thread_id=? AND c.spawn_key=?""",
             (stream, scope[1], home["thread_id"], thread_chat.DESK_CHAT + home["thread_id"])).fetchone()
     return chat
 
@@ -264,10 +259,9 @@ def unfiled_sends(conn):
     if not conn.execute("SELECT 1 FROM v2_thread_chats LIMIT 1").fetchone():
         return
     sql = f"""SELECT c.thread_id, r.to_stream_id, r.request_id
-        FROM v2_thread_chats c JOIN v2_thread_filing_state f
-        ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
-        AND f.source IN ('desk_chat_started','plus_started')
-        JOIN {tags.RECEIPT_TABLE} r ON r.to_stream_id=c.stream_id AND r.rowid>f.position
+        FROM {thread_chat.SERVED} c
+        JOIN {tags.RECEIPT_TABLE} r ON r.to_stream_id=c.stream_id AND r.rowid>c.floor
+            AND (c.ceiling IS NULL OR r.rowid<=c.ceiling)
         WHERE r.actor_trusted=1 AND r.actor_stream_id LIKE 'operator:%'
         AND COALESCE(r.reason,'') NOT LIKE 'coalesced_replay:%'
         AND json_valid(r.meta_json)

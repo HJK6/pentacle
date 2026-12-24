@@ -190,13 +190,16 @@ def may_move(conn, notice, metadata, generation, target, target_generation):
     else:
         row = conn.execute("SELECT thread_id FROM v2_thread_lead_deliveries WHERE notice_id=?",
                            (identity,)).fetchone()
-        if row is None:
-            from thread_home_route import copy_of
-            copy = copy_of(conn, identity)
-            row = copy and (copy["thread_id"],)
-        if row and "thread" in tags.routing_kinds(conn) and leads.current_lead(conn, row[0]) == {
-                "stream_id": target, "generation": target_generation}:
-            return True
+        from thread_home_route import copy_of, follow_copy
+        copy = copy_of(conn, identity)
+        row = row or copy and (copy["thread_id"],)
+        lead = {"stream_id": target, "generation": target_generation}
+        if row and "thread" in tags.routing_kinds(conn) and leads.current_lead(conn, row[0]) == lead:
+            if not copy:
+                return True
+            # Every Home copy names its seat and host, so the next seat gets its own.
+            follow_copy(conn, copy, lead)
+            return False
         reason = "lead_did_not_follow"
     conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason=?,last_error=?
         WHERE notice_id=? AND delivered_at IS NULL AND terminal_at IS NULL""",

@@ -28,8 +28,11 @@ CASE = "home-route-case:"
 WITHDRAWN = "home-route-withdrawn:"
 WAIT_S = 300
 LIMIT_S = 1800
-# Capture reports a turn's start in whole seconds, so it can precede its own input's timestamp.
+# Capture reports a turn's start in whole seconds, so it can differ from its own input's timestamp.
 START_SLACK_S = 2
+# The events that show whether a copy began a turn or joined a running one.
+TURN_EVENTS = """(json_extract(event_json,'$.kind') IN ('USER','TELL','ASSIST_TEXT','TOOL_USE','TOOL_RESULT')
+    OR json_extract(event_json,'$.raw.subtype') IN ('provider-turn-error','provider-turn-control'))"""
 # One open duty: admitted by a mark, not returned and without a final.
 OPEN = f"""FROM v2_home_route_marks m JOIN v2_thread_lead_deliveries d USING(stream_id,message_id)
     WHERE m.admitted_at IS NOT NULL AND {duty.HELD}"""
@@ -201,7 +204,9 @@ def decide(conn, store, stream, message, ids, answer, reason, *, set_by):
 
 
 def classify(conn, store, stream, message, spec):
-    """Apply the desk's mark inside its classification. A preset or returned one may be left out."""
+    """Apply the desk's mark inside its classification. A preset or returned one may be left out.
+
+    Only the first mark decides who answers."""
     from store_routing import _about_revision, _about_source, _save_about, initial_about
 
     if mode(conn) == "off":
@@ -224,13 +229,15 @@ def classify(conn, store, stream, message, spec):
         return
     if ids != before:
         _save_about(conn, stream, message, sequence, ids, revision + 1)
-    if prior["admitted_at"]:
-        # The desk owns a returned message for good. Only its label can still change.
-        return
-    decide(conn, store, stream, message, ids, answer, reason, set_by="desk")
+    _store_answer(conn, stream, message, answer, reason)
 
 
-def correct(conn, store, stream, message, ids, spec):
+def _store_answer(conn, stream, message, answer, reason):
+    conn.execute("""UPDATE v2_home_route_marks SET answer=?,answer_reason=?,set_by='desk'
+        WHERE stream_id=? AND message_id=?""", (answer, reason, stream, message))
+
+
+def correct(conn, ledger, stream, message, ids, spec):
     """Follow a corrected mark. The caller has checked the desk and saves the link itself."""
     prior = saved(conn, stream, message)
     if prior is None:
@@ -239,21 +246,16 @@ def correct(conn, store, stream, message, ids, spec):
                       else (prior["answer"], prior["answer_reason"]))
     current = open_duty(conn, stream, message)
     if current is None:
-        if not prior["admitted_at"] and prior["mode"] == "observe" and mode(conn) == "observe":
-            decide(conn, store, stream, message, ids, answer, reason, set_by="desk")
-        elif not prior["admitted_at"]:
-            conn.execute("""UPDATE v2_home_route_marks SET answer=?,answer_reason=?,set_by='desk'
-                WHERE stream_id=? AND message_id=?""", (answer, reason, stream, message))
+        _store_answer(conn, stream, message, answer, reason)
         return
     if ids == [current["thread_id"]] and answer == "leads":
         return
     if _acknowledged(conn, stream, message):
         raise ValueError("thread_duty_acknowledged")
     route = _route(conn, stream, message)
-    conn.execute("""UPDATE v2_home_route_marks SET answer=?,answer_reason=?,set_by='desk'
-        WHERE stream_id=? AND message_id=?""", (answer, reason, stream, message))
-    if not admits(mode(conn), "desk") or _select(conn, store, route, ids, answer, reason) is not None:
-        give_back(conn, stream, message, "wrong_mark")
+    _store_answer(conn, stream, message, answer, reason)
+    if not admits(mode(conn), "desk") or _select(conn, ledger.store, route, ids, answer, reason) is not None:
+        give_back(conn, ledger, stream, message, "wrong_mark")
         return
     lead, _ = _eligible(conn, stream, ids[0])
     _move(conn, route, current, ids[0], lead)
@@ -324,10 +326,17 @@ def _copy(conn, route, thread_id, lead, now, *, holds, acknowledged=False):
 
 def place_files(conn, *, row, owner, paths):
     """Freeze the staged paths in the copy, so every retry and proof uses the same text."""
+    from store_routing import _outbound_notice_digest
+
+    body, metadata = f"{row['body']}\nFiles: {', '.join(paths)}", json.loads(row["metadata"])
+    del metadata["attachments"]
+    metadata = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
+    digest = _outbound_notice_digest(row["kind"], row["dedupe_key"], row["recipient_stream_id"], row["tell_id"], body,
+                                     metadata, row["source_stream_id"] or "", row["episode_id"] or "")
     with conn:
-        placed = conn.execute("""UPDATE v2_outbound_notices SET body=?,metadata=json_remove(metadata,'$.attachments')
+        placed = conn.execute("""UPDATE v2_outbound_notices SET body=?,metadata=?,payload_digest=?
             WHERE notice_id=? AND lease_owner=? AND delivered_at IS NULL AND terminal_at IS NULL RETURNING *""",
-            (f"{row['body']}\nFiles: {', '.join(paths)}", row["notice_id"], owner)).fetchone()
+            (body, metadata, digest, row["notice_id"], owner)).fetchone()
     if placed is None:
         raise RuntimeError("outbound notice claim lost")
     return dict(placed)
@@ -369,6 +378,14 @@ def _move(conn, route, current, thread_id, lead, *, tell_previous=True):
         (thread_id, lead["stream_id"], lead["generation"], notice, stream, message))
 
 
+def follow_copy(conn, copy, lead):
+    """An unsent copy for information goes to a lead's next seat as a new copy, with its files staged there."""
+    conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='lead_moved',lease_owner=NULL,lease_until=NULL
+        WHERE notice_id=? AND delivered_at IS NULL AND terminal_at IS NULL""", (tags.timestamp(), copy["notice_id"]))
+    if not copy["duty"] and (route := _route(conn, copy["stream_id"], copy["message_id"])):
+        _copy(conn, route, copy["thread_id"], lead, tags.timestamp(), holds=False)
+
+
 def follow_lead(conn, thread_id, stream_id, generation):
     """Runs in the transaction that sets a lead, on every path that can replace one."""
     owner = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (thread_id,)).fetchone()
@@ -397,31 +414,31 @@ def settle(conn, stream, message):
         _withdraw_unsent(conn, notice, "duty_closed")
 
 
-def follow_desk(conn, route):
-    """The route of a returning message at a live desk seat, or None while there is none.
+def follow_desk(conn, ledger, route):
+    """The route of a returning message at the current desk seat, or None while no desk is live.
 
     A lead can hold a message for longer than the desk keeps its seat."""
     from store_host_transfer import successor
     from store_routing import _original_owner
-    from v2_runtime import primary_assistant_name
 
-    if leads.seat_active(conn, *successor(conn, *_original_owner(route))):
-        return route
-    desk = conn.execute("SELECT stream_id,generation FROM v2_assistant_direct_binding WHERE name=?",
-                        (primary_assistant_name(),)).fetchone()
-    if not desk or not leads.seat_active(conn, *desk):
-        return None
+    owner, binding = successor(conn, *_original_owner(route)), ledger.composite.owed.binding(conn)
+    desk = binding["stream_id"], binding["generation"]
+    if desk == owner or not leads.seat_active(conn, *desk):
+        return route if leads.seat_active(conn, *owner) else None
     conn.execute(f"""UPDATE {tags.ROUTE_TABLE} SET route_target=?,route_target_generation=?,
         route_json=json_remove(route_json,'$.carry') WHERE route_id=?""", (*desk, route["route_id"]))
     return conn.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE route_id=?", (route["route_id"],)).fetchone()
 
 
-def give_back(conn, stream, message, reason, *, note=None):
+def give_back(conn, ledger, stream, message, reason, *, note=None):
+    """Only for a duty a mark admitted. Any other one keeps its own return."""
+    if open_duty(conn, stream, message) is None:
+        raise ValueError("thread_duty_not_open")
     if note is not None:
         conn.execute("UPDATE v2_home_route_marks SET return_note=? WHERE stream_id=? AND message_id=?",
                      (note, stream, message))
-    if not duty.give_back(conn, stream, message, reason, note=note):
-        raise ValueError("thread_desk_unavailable" if open_duty(conn, stream, message) else "thread_duty_not_open")
+    if not duty.give_back(conn, ledger, stream, message, reason, note=note):
+        raise ValueError("thread_desk_unavailable")
 
 
 def hand_back(conn, ledger, writer, message, reason):
@@ -434,7 +451,7 @@ def hand_back(conn, ledger, writer, message, reason):
         raise ValueError("thread_duty_not_open")
     if not leads.lead_may_read(conn, writer["stream_id"], writer["generation"], current["thread_id"]):
         raise ValueError("thread_lead_unverified")
-    give_back(conn, stream, message, "handed_back", note=reason.strip())
+    give_back(conn, ledger, stream, message, "handed_back", note=reason.strip())
     return {"message_id": message, "state": "returned", "text": f"{message} returned to {duty.assistant_title()}."}
 
 
@@ -445,7 +462,7 @@ def take_back(conn, ledger, args, actor, generation):
     if not isinstance(message, str) or not message or reason not in TAKE_BACK_REASONS:
         raise ValueError("thread_take_back_invalid")
     require_about_desk(conn, ledger, actor, generation)
-    give_back(conn, ledger.composite_stream, message, reason)
+    give_back(conn, ledger, ledger.composite_stream, message, reason)
     return {"message_id": message, "state": "returned", "reason": reason, "text": f"{message} is yours again ({reason})."}
 
 
@@ -465,15 +482,16 @@ def set_mode(conn, ledger, args, role, actor):
     for current in open_duties(conn, ledger.composite_stream):
         if not admits(value, current["set_by"]):
             # The periodic check returns what no desk could take now.
-            duty.give_back(conn, ledger.composite_stream, current["message_id"], "route_off")
+            duty.give_back(conn, ledger, ledger.composite_stream, current["message_id"], "route_off")
 
 
 def direct_replies(conn, ledger):
     """Whether a direct reply can reach a lead now. Only then may an app send it through Home."""
     stream = ledger.composite_stream
-    return bool(stream and mode(conn) != "off" and tags.setting(conn, tags.PROTECTED_HOME) != "off"
-                and "thread" in tags.routing_kinds(conn) and tags.setting(conn, tags.LEAD_MODE) == "on"
-                and tags.setting(conn, tags.LEAD_PUBLISH_MODE) == "reply" and tags.setting(conn, tags.ENFORCE) == "on"
+    return bool(stream and mode(conn) != "off" and "thread" in tags.routing_kinds(conn)
+                and all(tags.setting(conn, name) == "on" for name in (
+                    tags.PROTECTED_HOME, tags.APPEND_V2, tags.LEAD_MODE, tags.ENFORCE))
+                and tags.setting(conn, tags.LEAD_PUBLISH_MODE) == "reply"
                 and ledger.store._strict_publication_state_conn(conn, stream)["enabled"])
 
 
@@ -490,31 +508,45 @@ async def show_direct_replies(ledger, shown=None):
 # --- cases ------------------------------------------------------------------
 
 def landing(conn, notice_id):
-    """When the holder's provider took the copy. Its input event is earlier than the settled receipt."""
+    """When the holder's provider took the copy, and from when a turn's start counts as after it.
+
+    The input event is earlier than the settled receipt."""
     row = conn.execute("""SELECT n.delivered_at,json_extract(t.reply,'$.delivery.proof_event_id') AS event
         FROM v2_outbound_notices n LEFT JOIN v2_tell_deliveries t ON t.tell_id=n.tell_id AND json_valid(t.reply)
         WHERE n.notice_id=?""", (notice_id,)).fetchone()
     if not row or not row["delivered_at"]:
-        return None
-    settled = tags.instant(row["delivered_at"]).timestamp()
+        return None, None
+    at = tags.instant(row["delivered_at"]).timestamp()
     event = tags.bound_event(conn, row["event"]) if type(row["event"]) is int else None
     try:
-        return min(settled, tags.instant(event["event_ts"]).timestamp()) if event else settled
+        at = min(at, tags.instant(event["event_ts"]).timestamp()) if event else at
     except (TypeError, ValueError):
-        return settled
+        pass
+    return at, at + (START_SLACK_S if event and _joined(conn, event) else -START_SLACK_S)
+
+
+def _joined(conn, event):
+    """Whether this input reached a turn that was already running."""
+    if (json.loads(event["event_json"]).get("raw") or {}).get("subtype") == "queued-command":
+        return True
+    before = conn.execute(f"""SELECT event_json FROM session_event_tail WHERE stream_id=? AND session_created_at=?
+        AND event_id<? AND coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0 AND {TURN_EVENTS}
+        ORDER BY event_id DESC LIMIT 1""", (event["stream_id"], event["session_created_at"], event["event_id"])).fetchone()
+    before = json.loads(before[0]) if before else {}
+    return before.get("kind") in {"USER", "TELL", "ASSIST_TEXT", "TOOL_USE", "TOOL_RESULT"} and not tags.is_turn_final(before)
 
 
 def _working(conn, current, turn_started):
     """The holder's running turn counts only when it began after the current copy landed."""
-    at = landing(conn, current["notice_id"])
+    _, since = landing(conn, current["notice_id"])
     started = turn_started(current["lead_stream_id"], current["lead_generation"])
-    return at is not None and started is not None and started >= at - START_SLACK_S
+    return since is not None and started is not None and started >= since
 
 
 def _causes(conn, current, now, turn_started):
     stream, message = current["stream_id"], current["message_id"]
     sent = conn.execute("SELECT sent_at FROM v2_home_route_copies WHERE notice_id=?", (current["notice_id"],)).fetchone()
-    at = landing(conn, current["notice_id"])
+    at, _ = landing(conn, current["notice_id"])
     if at is None:
         if now - tags.instant(sent[0]).timestamp() >= WAIT_S:
             yield "not_landed"
@@ -525,29 +557,39 @@ def _causes(conn, current, now, turn_started):
         yield "limit"
 
 
-def _case(conn, composite, current, cause, now):
-    """Record one cause for one copy. Only the case's first cause wakes the desk."""
-    from thread_subscription import _desk_recipient
+def _saved_case(conn, current):
+    """The duty's case and its causes so far."""
+    row = conn.execute("SELECT * FROM v2_home_route_cases WHERE stream_id=? AND message_id=?",
+                       (current["stream_id"], current["message_id"])).fetchone()
+    return row, json.loads(row["causes_json"]) if row else []
 
+
+def _case(conn, composite, current, new, now):
+    """Record these causes for the current copy. The case wakes the desk once, for its first cause.
+
+    Without a live desk the wake waits for one."""
     key = current["stream_id"], current["message_id"]
-    entry = {"cause": cause, "copy": current["notice_id"], "at": duty.timestamp(now)}
-    row = conn.execute("SELECT * FROM v2_home_route_cases WHERE stream_id=? AND message_id=?", key).fetchone()
-    causes = json.loads(row["causes_json"]) if row else []
-    if any((item["cause"], item["copy"]) == (cause, current["notice_id"]) for item in causes):
-        if row["notice_id"]:
-            return
-    else:
-        causes.append(entry)
+    row, causes = _saved_case(conn, current)
+    known = {(item["cause"], item["copy"]) for item in causes}
+    causes += [{"cause": cause, "copy": current["notice_id"], "at": duty.timestamp(now)}
+               for cause in new if (cause, current["notice_id"]) not in known]
+    if not causes:
+        return
     notice = row and row["notice_id"]
-    desk = None if notice else _desk_recipient(conn, composite, filing_required=False)
+    desk = None if notice else _case_desk(conn, composite)
     if desk:
         notice = CASE + sha256(json.dumps(key).encode()).hexdigest()
     conn.execute("""INSERT INTO v2_home_route_cases VALUES (?,?,?,?,?)
         ON CONFLICT(stream_id,message_id) DO UPDATE SET causes_json=excluded.causes_json,notice_id=excluded.notice_id""",
-        (*key, entry["at"], json.dumps(causes), notice))
+        (*key, causes[0]["at"], json.dumps(causes), notice))
     if desk:
         subscriptions.notify(conn, notice, ("operator_message", *key), desk, _case_text(current, causes[0]["cause"]),
                              kind="thread_delivery", event=("notice", "home_route_case"), path="home_route")
+
+
+def _case_desk(conn, composite):
+    from thread_subscription import _desk_recipient
+    return _desk_recipient(conn, composite, filing_required=False)
 
 
 def _case_text(current, cause):
@@ -573,7 +615,7 @@ def open_cases(conn, stream):
     return result
 
 
-def _turn_reader(composite):
+def turn_reader(composite):
     observer = getattr(composite, "turn_observer", None)
 
     def started(stream, generation):
@@ -586,20 +628,19 @@ def _write_checks(conn, composite, stream, now, turn_started):
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         for current in open_duties(conn, stream):
-            for cause in _causes(conn, current, now, turn_started):
-                _case(conn, composite, current, cause, now)
+            _case(conn, composite, current, list(_causes(conn, current, now, turn_started)), now)
 
 
 async def tick(ledger):
     stream, composite, now = ledger.composite_stream, ledger.composite, time.time()
-    reader = _turn_reader(composite)
+    reader = turn_reader(composite)
 
     def due(conn):
         for current in open_duties(conn, stream):
-            row = conn.execute("SELECT causes_json,notice_id FROM v2_home_route_cases WHERE stream_id=? AND message_id=?",
-                               (stream, current["message_id"])).fetchone()
-            known = {(item["cause"], item["copy"]) for item in json.loads(row[0])} if row and row[1] else set()
-            if any((cause, current["notice_id"]) not in known for cause in _causes(conn, current, now, reader)):
+            row, causes = _saved_case(conn, current)
+            known = {(item["cause"], item["copy"]) for item in causes}
+            if (row and not row["notice_id"] and _case_desk(conn, composite)
+                    or any((cause, current["notice_id"]) not in known for cause in _causes(conn, current, now, reader))):
                 return True
         return False
 
@@ -612,16 +653,21 @@ async def tick(ledger):
 
 async def turn_ended(ledger, stream, generation, started):
     """A holder's turn that began after its copy landed has ended with the duty still open."""
+    # The tracked start is the turn's own. Presence only knows when it first saw the seat work.
+    seat, _, tracked = ledger.duty_holders.get(stream, (None, None, None))
+    if seat == generation and tracked is not None:
+        started = tracked
+
     def stopped(conn):
         return [current for current in open_duties(conn, ledger.composite_stream)
                 if (current["lead_stream_id"], current["lead_generation"]) == (stream, generation)
-                and (at := landing(conn, current["notice_id"])) is not None and started >= at - START_SLACK_S]
+                and (since := landing(conn, current["notice_id"])[1]) is not None and started >= since]
 
     def write(conn):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             for current in stopped(conn):
-                _case(conn, ledger.composite, current, "stopped", time.time())
+                _case(conn, ledger.composite, current, ["stopped"], time.time())
 
     if not ledger.available or not ledger.composite_stream:
         return
@@ -631,6 +677,14 @@ async def turn_ended(ledger, stream, generation, started):
             await publish_states(ledger)
     except Exception:
         log.warning("subsystem=thread_home_route action=turn_end_failed stream=%s", stream, exc_info=True)
+
+
+async def holder_turn(ledger, stream, started):
+    """Follow a holder's tracked turn. A later start without an idle moment also ends the turn before it."""
+    generation, running, last = ledger.duty_holders[stream]
+    if running is not None and started is not None and started > running:
+        await turn_ended(ledger, stream, generation, running)
+    ledger.duty_holders[stream] = generation, started, last if started is None else started
 
 
 # --- what the operator and the desk see -------------------------------------
@@ -662,7 +716,7 @@ def _states(conn, stream, turn_started):
 async def publish_states(ledger, *, admitted=()):
     """Send one small frame per changed message. No client reloads its history for a state."""
     composite, stream = ledger.composite, ledger.composite_stream
-    reader = _turn_reader(composite)
+    reader = turn_reader(composite)
 
     def write(conn):
         with conn:
@@ -676,13 +730,21 @@ async def publish_states(ledger, *, admitted=()):
         return [state_of(conn, stream, message) for message in dict.fromkeys([*admitted, *sent])]
 
     def probe(conn):
-        holders = {row["lead_stream_id"]: (row["lead_generation"], reader(row["lead_stream_id"], row["lead_generation"])
-                                           is not None) for row in open_duties(conn, stream)}
+        holders = {row["lead_stream_id"]: row["lead_generation"] for row in open_duties(conn, stream)}
         return holders, bool(_states(conn, stream, reader))
+
+    def followed(holder, generation):
+        """The seat's running turn and the last one seen. Only `holder_turn` advances a known seat."""
+        known = ledger.duty_holders.get(holder)
+        if known and known[0] == generation:
+            return known
+        running = reader(holder, generation)
+        return generation, running, running
 
     sent = []
     # Presence wakes this only for these seats, and only when their turn starts or ends.
-    ledger.duty_holders, changed = await ledger.store.read_feature(probe)
+    holders, changed = await ledger.store.read_feature(probe)
+    ledger.duty_holders = {holder: followed(holder, generation) for holder, generation in holders.items()}
     if changed:
         await ledger.write(write)
     if not (admitted or sent) or composite.broadcast is None:
@@ -749,15 +811,17 @@ def day(conn, ledger, args):
 def _message(conn, ledger, route):
     stream, message = route["stream_id"], route["input_identity"]
     row = saved(conn, stream, message)
-    replies = conn.execute(f"""SELECT created_at,canonical_payload_json,publish_kind FROM {tags.PUBLICATION_TABLE}
-        WHERE stream_id=? AND reply_to_message_id=? ORDER BY created_at,event_id""", (stream, message)).fetchall()
+    # A reply to several messages names its writer once, on the publication it was merged into.
+    replies = conn.execute(f"""SELECT p.created_at,p.canonical_payload_json,p.publish_kind,
+            coalesce(w.canonical_payload_json,p.canonical_payload_json) AS written
+        FROM {tags.PUBLICATION_TABLE} p LEFT JOIN {tags.PUBLICATION_TABLE} w ON w.stream_id=p.stream_id
+            AND w.publication_key=json_extract(p.canonical_payload_json,'$.merged_into_publication_key')
+        WHERE p.stream_id=? AND p.reply_to_message_id=? ORDER BY p.created_at,p.event_id""", (stream, message)).fetchall()
     answered = None
     for reply in replies:
         payload = json.loads(reply["canonical_payload_json"])
         if payload.get("response_state") == "final" or reply["publish_kind"] == "result":
-            thread = payload.get("thread_id")
-            answered = ("lead" if "published_by" in payload and thread and thread in ids_of(conn, stream, message)
-                        else "desk")
+            answered = "lead" if "published_by" in json.loads(reply["written"]) else "desk"
             break
     back = duty.returned(conn, stream, message)
     case = _installed(conn) and conn.execute(

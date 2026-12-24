@@ -1105,7 +1105,7 @@ def classified_sets(conn, stream_id, inputs):
 
 
 def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_present,
-                        none_reason=None, none_reason_present=False, deferred_at=None, derived_none=False):
+                        none_reason=None, none_reason_present=False, deferred_at=None, derived_none=False, accepted=False):
     subject = ("publication", stored["stream_id"], stored["publication_key"])
     required = setting(conn, REQUIRED) == "on"
     if not stored["duplicate"]:
@@ -1113,7 +1113,7 @@ def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_p
         targets, reason = validate_publication_tags(
             conn, tags, tags_present=tags_present, none_reason=none_reason,
             none_reason_present=none_reason_present, required=required and not deferred_at and not derived_none,
-            accepted=bool(deferred_at or payload.get("classified_set")))
+            accepted=bool(accepted or deferred_at or payload.get("classified_set")))
         if targets is not None:
             add_tags(conn, publication_entry(conn, stored, event=stored["event"]), targets,
                      origin="publish", actor=actor, generation=generation, none_reason=None if derived_none else reason)

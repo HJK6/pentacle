@@ -999,7 +999,7 @@ def correct_about(conn, ledger, stream, request, inputs, expected, actor, genera
     if expected != revision:
         raise ValueError("assistant_about_revision_conflict")
     _save_about(conn, stream, message, sequence, ids, revision + 1)
-    thread_home_route.correct(conn, ledger.store, stream, message, ids, spec)
+    thread_home_route.correct(conn, ledger, stream, message, ids, spec)
     response = {"status": "corrected", "message_id": message, "daemon_seq": sequence,
                 "revision": revision + 1, "about_thread_ids": ids}
     conn.execute("INSERT INTO v2_assistant_thread_link_updates VALUES (?,?,?,?)",
@@ -1043,8 +1043,10 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             raise ValueError("assistant_classify_tags_invalid")
         if replay:
             kinds = [tag.partition(":")[0] for tag in spec["tags"] if isinstance(tag, str)]
+        # The thread kind can be off when a lead's message returns. Its Home tag still files the answer.
+        accepted = [*kinds, "thread"] if input_id in required and thread_reply_duty.returned(conn, stream, input_id) else kinds
         try:
-            targets = list(dict.fromkeys(thread_tags.parse_tag(v, kinds) for v in spec["tags"]))
+            targets = list(dict.fromkeys(thread_tags.parse_tag(v, accepted) for v in spec["tags"]))
             thread_tags.assert_tag_set(targets)
         except ValueError as exc:
             raise ValueError("assistant_classify_tags_invalid") from exc
@@ -1141,7 +1143,10 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
 def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str, request_id: str,
                    inputs: dict, actor_stream_id: str, actor_generation: str, file_tags, unavailable=False, ledger=None) -> dict[str, Any]:
     """Verify the owner and recover earlier decisions before checking new arrivals."""
-    if any(isinstance(spec, dict) and "about_thread_ids" in spec for spec in inputs.values()):
+    import thread_home_route
+    # A required mark belongs to the pass, so its owner sets it also after the desk moved to another seat.
+    if (thread_home_route.mode(conn) == "off"
+            and any(isinstance(spec, dict) and "about_thread_ids" in spec for spec in inputs.values())):
         require_about_desk(conn, ledger, actor_stream_id, actor_generation)
     owner_stream_id, owner_generation = _classification_owner_conn(
         conn, stream_id, dispatch_id, actor_stream_id, actor_generation)
@@ -3438,6 +3443,7 @@ class _RoutingStoreMixin:
                 publication_tags = derived_tags or tags
                 filing_tags_present = tags_present or bool(derived_tags)
                 derived_none = derived_tags == ["none"]
+                returned_home = False
                 strip_fields = (prior_payload is not None and not ({"note_type", "ref"} & prior_payload.keys())) if prior else not strict
                 if proactive_binding_name is not None and strip_fields:
                     from strict_publication import NOTE_FIELDS
@@ -3460,6 +3466,8 @@ class _RoutingStoreMixin:
                         if not filing_tags_present:
                             publication_tags = ["thread:" + target]
                             filing_tags_present = True
+                            returned_home = bool(reply_to_message_id and thread_reply_duty.returned(
+                                conn, stream_id, reply_to_message_id))
                 if prior is None and publication_key.startswith("loop-review:"):
                     guard = getattr(self, "review_publication_guard", None)
                     if guard is None or dispatch_id or not thread_tags_enabled or defer_tag_filing:
@@ -3523,6 +3531,7 @@ class _RoutingStoreMixin:
                                 direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id),
                             tags_present=filing_tags_present, none_reason=none_reason,
                             none_reason_present=none_reason_present, derived_none=derived_none,
+                            accepted=returned_home,
                         ))
                 elif defer_tag_filing and not stored["duplicate"]:
                     _defer_publication_tags_conn(

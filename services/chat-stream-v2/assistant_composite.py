@@ -934,10 +934,11 @@ class AssistantComposite:
         """Presence emitted for a stream; follow it for the bound seat and for leads that owe an answer."""
         holders = getattr(self.thread_ledger, "duty_holders", {})
         if stream_id in holders:
-            generation, seen = holders[stream_id]
-            started = self.turn_observer.current_turn_started_ms(stream_id, generation) is not None
-            if started != seen:
-                holders[stream_id] = generation, started
+            import thread_home_route
+            generation, running, _ = holders[stream_id]
+            started = thread_home_route.turn_reader(self)(stream_id, generation)
+            if started != running:
+                await thread_home_route.holder_turn(self.thread_ledger, stream_id, started)
                 await self.publish_duties()
         if self.enabled and stream_id and stream_id == self.config.direct_primary_stream_id:
             await self.publish_turn()
@@ -1319,11 +1320,14 @@ class AssistantComposite:
                 and await self.store.read_feature(thread_home_route.mode) != "off")
 
     async def _home_reply(self, route: dict[str, Any], admission: dict[str, Any]) -> bool:
-        """An operator's reply in Home, except to a reminder or a retro report, which keep their own paths."""
+        """An operator's reply or voice message in Home joins the desk's pass.
+
+        A reply to a reminder or a retro report keeps its own path."""
         parent = str(route.get("reply_to_message_id") or "")
-        return bool(parent and admission.get("home_thread_id") and not route.get("reply_to_question_id")
-                    and await self._home_routing() and not await self._retro_reply_recorded(parent)
-                    and not await self.owed.nudge_receipt(parent.removeprefix("publication:")))
+        return bool((parent or voice_context_from_route(route)) and admission.get("home_thread_id")
+                    and not route.get("reply_to_question_id") and await self._home_routing()
+                    and not (parent and (await self._retro_reply_recorded(parent)
+                                         or await self.owed.nudge_receipt(parent.removeprefix("publication:")))))
 
     async def _explicit_reply_target(self, route: dict[str, Any]) -> tuple[str, str, str | None] | None:
         """Use an explicit current correlation without spending a router turn."""

@@ -312,10 +312,8 @@ def test_desk_setting_a_lead_registers_its_visible_chat(tmp_path, filed):
         second = await seat(h, NEXT)
         await h.store.submit(lambda conn: waiting(conn, tid, agent["stream_id"], True))
         await command(h, "lead.set", tid, caller=desk, stream=NEXT)
-        assert await chat() is None  # An unanswered message still belongs to the former Chat.
+        assert await chat() == binding(second)  # In the same step, also with a message still waiting.
         await h.store.submit(lambda conn: waiting(conn, tid, agent["stream_id"], False))
-        await command(h, "lead.set", tid, caller=desk, stream=NEXT)
-        assert await chat() == binding(second)
         former = await h.store.submit(lambda conn: thread_chat.history_chat(conn, tid, agent["stream_id"])["generation"])
         assert former == agent["session_generation"]
         # The first lead can return. An operator's own assignment registers nothing.

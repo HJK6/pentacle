@@ -64,11 +64,11 @@ async def say(h, client, key, text="Which blue?", **fields):
     return row, json.loads(row["route_json"])["home_thread_id"]
 
 
-async def classify(h, row, own, mark, *, error=None, **others):
+async def classify(h, row, own, mark, *, error=None, request="classify", **others):
     """The desk's pass over one message, with the given mark fields."""
     async with seat(h, SEAT_A) as desk:
         result = await desk("assistant.classify", composite_stream_id=COMPOSITE_CHAT, dispatch_id=row["dispatch_id"],
-                            request_id="classify:" + row["dispatch_id"],
+                            request_id=f"{request}:{row['dispatch_id']}",
                             inputs={row["input_identity"]: {"tags": ["thread:" + own], **mark}, **others})
     if error:
         assert result.get("error_code") == error, result
@@ -223,7 +223,7 @@ def test_direct_reply_keeps_its_mark_without_a_duty(tmp_path, monkeypatch, block
         assert view["marks"]["one"] == {"about_thread_ids": [h.thread], "answer": "leads", "set_by": "service"}
         await classify(h, row, own, {})
         await desk_answer(h, row)
-    journey_of(tmp_path, monkeypatch, body)
+    journey_of(tmp_path, monkeypatch, body, mode)
 
 
 async def desk_line(h, client, key, *threads):
@@ -258,6 +258,80 @@ def test_direct_reply_parents(tmp_path, monkeypatch, mode):
             await classify(h, row, own, mark())
             await desk_answer(h, row)
     journey_of(tmp_path, monkeypatch, body, mode)
+
+
+@pytest.mark.parametrize("mode", ["observe", "on"])
+@pytest.mark.parametrize("kind", ["reminder", "retro"])
+def test_a_reply_to_a_reminder_or_retro_report_stays_with_the_desk(tmp_path, monkeypatch, kind, mode):
+    async def body(h, client):
+        import retro_proposals
+        parent = await desk_line(h, client, "a", h.thread)
+        now, key = thread_tags.timestamp(), parent.removeprefix("publication:")
+
+        def write(conn):
+            with conn:
+                if kind == "retro":
+                    retro_proposals.initialize(conn)
+                    conn.execute("""INSERT INTO v2_retro_report(report_id,report_message_id,conversation_id,created_at)
+                        VALUES ('retro',?,?,?)""", (retro_proposals.message_key(parent), COMPOSITE_CHAT, now))
+                    return
+                conn.execute("""INSERT INTO v2_assistant_owed_followup(owed_id,stream_id,kind,created_at,updated_at)
+                    VALUES ('owed',?,'task',?,?)""", (COMPOSITE_CHAT, now, now))
+                conn.execute("""INSERT INTO v2_assistant_owed_receipt
+                    (notice_key,owed_id,revision,occurrence,recipient,kind,publication_key,delivered_at)
+                    VALUES ('owed:1:1','owed',1,'1',?,'task',?,?)""", (SEAT_A, key, now))
+        await h.store.submit(write)
+        row, _ = await say(h, client, "one", reply_to_message_id=parent)
+        assert row["route_target"] == SEAT_A and await saved(h, "one") is None and not await copies(h)
+        await desk_answer(h, row)
+    journey_of(tmp_path, monkeypatch, body, mode)
+
+
+@pytest.mark.parametrize("mode", ["off", "observe", "on"])
+def test_a_voice_message_of_its_own_can_be_marked(tmp_path, monkeypatch, mode):
+    async def body(h, client):
+        from test_voice_context import CONTEXT
+        row, own = await say(h, client, "one", text="Spoken words", meta={"voice": {"duration_s": 15, "context_v1": CONTEXT}})
+        if mode == "off":
+            assert "one" not in (await pending(h, row))["pending_inputs"]
+            return await desk_answer(h, row)
+        await classify(h, row, own, {}, error="assistant_mark_required")
+        assert bool((await classify(h, row, own, mark(h.thread))).get("delegated")) is (mode == "on")
+        copy, = await query(h, "SELECT body FROM v2_outbound_notices WHERE kind='thread_delivery'")
+        assert "Spoken words" in copy["body"] and "<voice-context-v1>" in copy["body"]
+        await desk_answer(h, row, error="thread_lead_holds_reply" if mode == "on" else None)
+    journey_of(tmp_path, monkeypatch, body, mode)
+
+
+def test_an_automatic_mark_is_the_decision(tmp_path, monkeypatch):
+    """The desk's pass can correct the label of a direct reply, never who answers it."""
+    async def body(h, client):
+        other, parent = await opened(h, "Paper"), await lead_post(h)
+        await new_lead(h, other)
+        await rpc(h, "thread.lead.clear", thread_id=h.thread)
+        row, own = await say(h, client, "one", reply_to_message_id=parent)
+        assert (await saved(h, "one"))["outcome"] == "no_lead"
+        assert "delegated" not in await classify(h, row, own, mark(other))
+        stored = await saved(h, "one")
+        assert (stored["outcome"], stored["admitted_at"], stored["set_by"]) == ("no_lead", None, "desk")
+        assert not await copies(h)
+        assert direction(await history(client, include_thread_origins=True))["one"]["thread_id"] == other
+        await desk_answer(h, row)
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_a_correction_in_observe_keeps_the_first_decision(tmp_path, monkeypatch):
+    async def body(h, client):
+        other = await opened(h, "Paper")
+        await new_lead(h, other)
+        row, own = await say(h, client, "one")
+        await classify(h, row, own, mark(h.thread, answer="desk", answer_reason="operations"))
+        before = await copies(h)
+        await correct_mark(h, mark(other))
+        stored = await saved(h, "one")
+        assert (stored["outcome"], stored["answer"]) == ("operations", "leads") and await copies(h) == before
+        await desk_answer(h, row)
+    journey_of(tmp_path, monkeypatch, body, "observe")
 
 
 def test_the_desk_corrects_a_direct_reply_in_observe(tmp_path, monkeypatch):
@@ -329,14 +403,18 @@ def test_direct_reply_brings_its_files_and_voice_context(tmp_path, monkeypatch):
         assert not any("Files:" in row["body"] for row in await query(h, "SELECT body FROM v2_outbound_notices"))
         h.comms.blob_store.ready = True
         await queue.drain_once(force=True)
-        transport.fail = False
+        failed, transport.fail = [text for text in transport.tried if "Files:" in text], False
         await queue.drain_once(force=True)
         first, second = sorted((text for _, text in transport.pasted), key=lambda text: "Spoken words" in text)
         path = tmp_path / "staged" / f"{key}.png"
         assert first.endswith(f"\nFiles: {path}") and path.read_bytes() == data
         assert "Spoken words" in second and "<voice-context-v1>" in second and "Files:" not in second
         # After the file was staged, a retry sends the frozen text and stages nothing again.
-        assert staged == [SEAT_B, SEAT_B]
+        assert staged == [SEAT_B, SEAT_B] and failed == [first]
+        from store_routing import _outbound_notice_digest
+        for row in await query(h, "SELECT * FROM v2_outbound_notices WHERE kind='thread_delivery'"):
+            assert row["payload_digest"] == _outbound_notice_digest(
+                row["kind"], row["dedupe_key"], row["recipient_stream_id"], row["tell_id"], row["body"], row["metadata"], "", "")
         await reply(h, "final", "one")
         page = {row["subject_id"]: row for row in (await rpc(h, "timeline", thread=h.thread, full=True))["entries"]}
         assert page["one"]["attachments"][0]["key"] == key and page["two"]["text"] == "Spoken words"
@@ -373,11 +451,13 @@ def test_the_apps_see_when_a_direct_reply_reaches_a_lead(tmp_path, monkeypatch):
                 "INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", (STRICT, value)), conn.commit()))
             await return_due(h.composite)
         assert shown() is None
+        kinds = ",".join(await h.store.submit(thread_tags.routing_kinds))
         for mode in ("observe", "on"):
             await switch(h, mode)
             await return_due(h.composite)
             assert shown() is True
-            for name, wrong, right in ((thread_tags.LEAD_MODE, "observe", "on"),
+            for name, wrong, right in ((thread_tags.LEAD_MODE, "observe", "on"), (thread_tags.ENFORCE, "off", "on"),
+                                       (thread_tags.KINDS, "goal,lane", kinds),
                                        (thread_tags.LEAD_PUBLISH_MODE, "post", "reply")):
                 await rpc(h, "setting.set", name=name, value=wrong)
                 assert shown() is None
@@ -387,6 +467,14 @@ def test_the_apps_see_when_a_direct_reply_reaches_a_lead(tmp_path, monkeypatch):
             assert shown() is None
             await strict("on")
             assert shown() is True
+            # A used Home pauses instead of turning off, and it admits nothing without V2 append.
+            for name, wrong in ((thread_tags.PROTECTED_HOME, "paused"), (thread_tags.PROTECTED_HOME, "off"),
+                                (thread_tags.APPEND_V2, "off")):
+                for value in (wrong, "on"):
+                    await h.store.submit(lambda conn: (conn.execute(
+                        "INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", (name, value)), conn.commit()))
+                    await return_due(h.composite)
+                    assert shown() is (True if value == "on" else None)
         await rpc(h, "setting.set", name=thread_tags.HOME_ROUTE, value="off")
         assert shown() is None
     journey_of(tmp_path, monkeypatch, body, "off")
@@ -540,31 +628,41 @@ def test_hand_back_and_take_back(tmp_path, monkeypatch, acknowledged):
     journey_of(tmp_path, monkeypatch, body)
 
 
-async def replace_desk(h, name="fixture:desk"):
+async def replace_desk(h, name="fixture:desk", *, close=True):
     """The desk moves to a new seat and its old one closes, as main.py reports every close."""
     from test_thread_leads import seat as open_seat
+    former = h.desk
     created = await open_seat(h, name)
     await h.store.recover_assistant_binding(name=ALIAS, target_stream_id=name,
                                             target_generation=created["session_generation"])
     await h.composite.load_binding()
-    host, session = h.desk["stream_id"].split(":")
-    await h.store.update_session(host, session, status="closed", closed_at="2026-12-23T00:00:00Z", pane_status="pane_dead")
-    await h.composite.target_closed(h.desk["stream_id"], h.desk["session_generation"])
     h.desk = h.peer(stream_id=name, session_generation=created["session_generation"])
+    if close:
+        await close_desk(h, former)
+    return former
+
+
+async def close_desk(h, former):
+    host, session = former["stream_id"].split(":")
+    await h.store.update_session(host, session, status="closed", closed_at="2026-12-23T00:00:00Z", pane_status="pane_dead")
+    await h.composite.target_closed(former["stream_id"], former["session_generation"])
 
 
 @both
 @pytest.mark.parametrize("ending", ["final", "returned", "take_back"])
-def test_the_duty_outlives_the_desks_seat(tmp_path, monkeypatch, acknowledged, ending):
+@pytest.mark.parametrize("closes", ["before", "after"])
+def test_the_duty_outlives_the_desks_seat(tmp_path, monkeypatch, acknowledged, ending, closes):
     async def body(h, client):
         await held(h, client, acknowledged)
-        await replace_desk(h)
+        former = await replace_desk(h, close=closes == "before")
         shown = await rpc(h, "thread.show", thread_id=h.thread)
         assert [item["message_id"] for item in shown["held"]] == ["one"]
         if ending == "take_back":
             await rpc(h, "thread.take-back", h.desk, message_id="one", reason="lead_unreachable")
         else:
             await reply(h, ending)
+        if closes == "after":
+            await close_desk(h, former)
         row = await input_row(h, "one")
         assert row["delivery_state"] == "landed"
         if ending != "final":
@@ -582,6 +680,37 @@ def test_the_duty_outlives_the_desks_seat(tmp_path, monkeypatch, acknowledged, e
                      response_state="final", message="From the desk.", owes="none", _auth_context=h.desk),
                 actor_stream_id=h.desk["stream_id"])
         await rpc(h, "thread.finish", thread_id=h.thread)
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("mode", ["observe", "on"])
+def test_a_former_desk_marks_what_it_still_owns(tmp_path, monkeypatch, mode):
+    """A desk change leaves landed messages with their seat, which must mark them to answer."""
+    async def body(h, client):
+        from test_thread_leads import seat as open_seat
+        row, own = await say(h, client, "one")
+        created = await open_seat(h, "fixture:desk")
+        await h.store.recover_assistant_binding(name=ALIAS, target_stream_id="fixture:desk",
+                                                target_generation=created["session_generation"])
+        await h.composite.load_binding()
+        assert (await h.store.submit(h.composite.owed.binding))["stream_id"] == "fixture:desk"
+        await classify(h, row, own, {}, error="assistant_mark_required")
+        await classify(h, row, own, mark())
+        assert (await saved(h, "one"))["outcome"] == "none"
+        await desk_answer(h, row)
+    journey_of(tmp_path, monkeypatch, body, mode)
+
+
+def test_take_back_leaves_a_duty_no_mark_admitted(tmp_path, monkeypatch):
+    async def body(h, client):
+        from sessions import VerbError
+        await hand_over(h, client)
+        # As the ordinary lead delivery leaves it: a duty without a mark.
+        await h.store.submit(lambda conn: (conn.execute("DELETE FROM v2_home_route_marks"), conn.commit()))
+        await switch(h, "off")
+        with pytest.raises(VerbError, match="thread_duty_not_open"):
+            await rpc(h, "thread.take-back", h.desk, message_id="one", reason="wrong_mark")
+        assert await returned(h) is None
     journey_of(tmp_path, monkeypatch, body)
 
 
@@ -639,6 +768,26 @@ def test_corrected_mark(tmp_path, monkeypatch, acknowledged, passes):
     journey_of(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("owned", ["several", "no_lead", "operations", "returned"])
+def test_a_corrected_mark_hands_over_nothing_the_desk_owns(tmp_path, monkeypatch, owned):
+    async def body(h, client):
+        other = await opened(h, "Paper")
+        row, own = await say(h, client, "one")
+        await classify(h, row, own, {"several": mark(h.thread, other), "no_lead": mark(other), "returned": mark(h.thread),
+                                     "operations": mark(other, answer="desk", answer_reason="operations")}[owned])
+        if owned == "returned":
+            await rpc(h, "thread.take-back", h.desk, message_id="one", reason="wrong_mark")
+            await classify(h, row, own, {}, request="returned")
+        before = await copies(h)
+        second = await new_lead(h, other) if owned == "returned" else None
+        target = other if second else h.thread
+        assert (await correct_mark(h, mark(target))).get("revision") == 2
+        assert direction(await history(client, include_thread_origins=True))["one"]["thread_id"] == target
+        assert await copies(h) == before and not (await pending(h, row))["delegated"]
+        await desk_answer(h, row)
+    journey_of(tmp_path, monkeypatch, body)
+
+
 def test_a_landed_copy_is_withdrawn_by_notice(tmp_path, monkeypatch):
     async def body(h, client):
         other = await opened(h, "Paper")
@@ -687,12 +836,13 @@ def test_thread_stays_open_while_the_duty_is(tmp_path, monkeypatch, acknowledged
 @both
 @pytest.mark.parametrize("change,reason", [("kind", "kind_off"), ("strict", "strict_off"), ("publish", "mode_off"),
                                            ("closed", "thread_not_open"), ("lead", "no_lead"), ("route", "route_off")])
-def test_periodic_return(tmp_path, monkeypatch, acknowledged, change, reason):
+@pytest.mark.parametrize("case", [False, True])
+def test_periodic_return(tmp_path, monkeypatch, acknowledged, change, reason, case):
     async def body(h, client):
-        await held(h, client, acknowledged)
-        await tick(h, 301)
-        if not acknowledged:
-            assert (await cases(h))["one"]
+        row = await held(h, client, acknowledged)
+        if case:
+            await tick(h, 301)
+        assert bool(await cases(h)) is case
         assert await returned(h) is None
         if change == "kind":
             await rpc(h, "setting.set", name=thread_tags.KINDS, value="goal,lane")
@@ -712,6 +862,10 @@ def test_periodic_return(tmp_path, monkeypatch, acknowledged, change, reason):
         await tick(h, 302)
         assert await returned(h) == reason
         assert await h.store.submit(lambda conn: route.open_cases(conn, COMPOSITE_CHAT)) == []
+        # The desk answers under the setting that returned the message.
+        if not acknowledged:
+            await classify(h, row, json.loads(row["route_json"])["home_thread_id"], {}, request="returned")
+        await desk_answer(h, row)
     journey_of(tmp_path, monkeypatch, body)
 
 
@@ -837,6 +991,134 @@ def test_stopped(tmp_path, monkeypatch, acknowledged):
     journey_of(tmp_path, monkeypatch, body)
 
 
+class Observer:
+    """The presence tracker itself, fed with what a seat's pane shows."""
+    def __init__(self, h):
+        from working_state import WorkingStateTracker
+        self.h, self.tracker = h, WorkingStateTracker()
+        h.composite.turn_observer = self
+
+    def current_turn_started_ms(self, stream, generation):
+        return self.tracker.turn_started_ms(stream)
+
+    async def show(self, at, spinner=None):
+        raw = {"working": False} if spinner is None else {"working": True, "working_label": f"Working ({spinner}s)"}
+        if self.tracker.observe({"stream_id": SEAT_B, "raw": raw}, int(at * 1000)):
+            await self.h.composite.bound_turn_observed(SEAT_B)
+
+
+async def transcript(h, text, kind="user", at=0, **record):
+    """One record in the lead's own transcript, `at` seconds from now."""
+    from claude_jsonl_norm import normalize_claude_jsonl_record
+    host, name = SEAT_B.split(":", 1)
+    stamp = thread_tags.timestamp(thread_tags.datetime.fromtimestamp(time.time() + at, thread_tags.timezone.utc))
+    event, = normalize_claude_jsonl_record({
+        "type": kind, "sessionId": "native", "uuid": text, "timestamp": stamp,
+        "message": {"role": kind, "content": [{"type": "text", "text": text}], **record}}, host=host, session_name=name)
+    return await h.store.append_session_event(SEAT_B, event, identity=text, limit=100)
+
+
+async def prove_landing(h, event, key="one"):
+    """The receipt of the current copy, bound to its input event as the send path binds it."""
+    await land(h, key, age=2)
+    def write(conn):
+        with conn:
+            conn.execute("""INSERT INTO v2_tell_deliveries SELECT tell_id,?,0 FROM v2_outbound_notices WHERE notice_id=(
+                SELECT notice_id FROM v2_thread_lead_deliveries WHERE message_id=?)""",
+                (json.dumps({"delivery": {"proof_event_id": event}}), key))
+    await h.store.submit(write)
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_a_turn_counts_by_its_own_input(tmp_path, monkeypatch, joined):
+    """A turn that began a second before the copy landed took other input. The copy's own turn can look as early."""
+    async def body(h, client):
+        observer, now = Observer(h), time.time()
+        await hand_over(h, client)
+        if joined:
+            await transcript(h, "Other work", at=-1)
+        else:
+            await transcript(h, "Done", "assistant", at=-1, stop_reason="end_turn")
+        await prove_landing(h, await transcript(h, "The copy"))
+        await observer.show(now, 1)
+        assert (await saved(h, "one"))["state"] == ("waiting" if joined else "working")
+        await end_turn(h, 5)  # First seen after the landing. The tracked start decides.
+        assert await cases(h) == ({} if joined else {"one": ["stopped"]})
+        await tick(h, 301)
+        assert await cases(h) == ({"one": ["idle"]} if joined else {"one": ["stopped"]})
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@both
+def test_a_turn_that_runs_into_the_next_one_has_stopped(tmp_path, monkeypatch, acknowledged):
+    async def body(h, client):
+        observer, now = Observer(h), time.time()
+        await held(h, client, acknowledged)
+        await observer.show(now, 30)
+        await land(h, age=5)
+        await h.composite.publish_duties()
+        await observer.show(now + 10, 2)  # The turn from before the copy ran into the copy's own.
+        assert not await cases(h)
+        await observer.show(now + 20, 12)
+        assert not await cases(h)
+        await observer.show(now + 25, 1)  # A queued turn began without an idle moment.
+        assert await cases(h) == {"one": ["stopped"]} and len(await wakes(h)) == 1
+        await observer.show(now + 30)
+        assert await cases(h) == {"one": ["stopped"]} and len(await wakes(h)) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_the_last_of_several_turns_stops_the_duty(tmp_path, monkeypatch):
+    async def body(h, client):
+        observer, now = Observer(h), time.time()
+        await held(h, client, True)
+        await observer.show(now, 30)
+        await land(h, age=5)
+        await observer.show(now + 10, 2)
+        await observer.show(now + 15)
+        assert not await cases(h)
+        await end_turn(h, -30)  # Presence saw one working stretch, from before the copy.
+        assert await cases(h) == {"one": ["stopped"]}
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("cause", ["stopped", "not_landed"])
+def test_a_case_without_a_desk_wakes_the_next_one(tmp_path, monkeypatch, cause):
+    async def body(h, client):
+        await held(h, client, True)
+        with monkeypatch.context() as patch:
+            patch.setattr("thread_subscription._desk_recipient", lambda *_, **__: None)
+            if cause == "stopped":
+                await land(h)
+                await end_turn(h, 5)
+            else:
+                await tick(h, 301)
+                await land(h, age=302)  # The cause is gone before a desk is back.
+            assert await cases(h) == {"one": [cause]} and not await wakes(h)
+            await tick(h, 303)
+            assert not await wakes(h)
+        await tick(h, 304)
+        wake, = await wakes(h)
+        assert f"({cause})" in wake["body"] and await cases(h) == {"one": [cause]}
+        await new_lead(h, h.thread)
+        await tick(h, 305)
+        assert await wakes(h) == [wake]
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_a_nudge_leaves_the_case_open(tmp_path, monkeypatch):
+    async def body(h, client):
+        row = await held(h, client, False)
+        await tick(h, 301)
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+        async with seat(h, SEAT_A) as desk:
+            sent = await desk("tell", to_stream_id=SEAT_B, message="Please answer one.", tell_id="nudge")
+        assert sent.get("delivery_status"), sent
+        await tick(h, 302)
+        assert (await pending(h, row))["open_cases"][0]["causes"] == ["not_landed"] and len(await wakes(h)) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
 def test_moved_duty_counts_only_its_current_copy(tmp_path, monkeypatch):
     async def body(h, client):
         await held(h, client, True)
@@ -956,10 +1238,26 @@ def test_days_read_lists_each_copys_receipt(tmp_path, monkeypatch):
         await reply(h, "final")
         item, = (await rpc(h, "home.routes", h.desk, since="2020-01-01T00:00:00Z"))["messages"]
         assert item["answered_by"] == "lead" and not item["case"]["open"]
+        # Who answered stays as published, whatever the label says later.
+        await correct_mark(h, {"about_thread_ids": []})
+        item, = (await rpc(h, "home.routes", h.desk, since="2020-01-01T00:00:00Z"))["messages"]
+        assert item["answered_by"] == "lead" and item["mark"]["about_thread_ids"] == []
         await switch(h, "observe")
         row, own = await say(h, client, "two")
         await classify(h, row, own, mark(h.thread))
         assert "would go to the lead" in (await rpc(h, "home.routes", h.desk, since="2020-01-01T00:00:00Z"))["text"]
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_days_read_names_the_lead_of_a_grouped_final(tmp_path, monkeypatch):
+    async def body(h, client):
+        for key in ("one", "two"):
+            await hand_over(h, client, key)
+        group, = (await rpc(h, "thread.pending-replies", h.lead, thread_id=h.thread))["reply_sets"]
+        assert group["members"] == ["one", "two"]
+        await reply(h, "final", "one", reply_set=group["digest"])
+        view = await rpc(h, "home.routes", h.desk, since="2020-01-01T00:00:00Z")
+        assert [item["answered_by"] for item in view["messages"]] == ["lead", "lead"]
     journey_of(tmp_path, monkeypatch, body)
 
 
@@ -968,7 +1266,7 @@ def test_days_read_lists_each_copys_receipt(tmp_path, monkeypatch):
 class Fenced:
     """Runs the queue's own input check on the writer, then records each paste."""
     def __init__(self, store):
-        self.store, self.pasted, self.fail = store, [], False
+        self.store, self.pasted, self.tried, self.fail = store, [], [], False
 
     async def deliver_outbound_notice(self, msg, **_):
         check = msg.get("_thread_work_check")
@@ -976,6 +1274,7 @@ class Fenced:
             delivery = {"to_stream_id": msg["stream_id"],
                         "notification_answer_generation": msg["_notification_answer_generation"]}
             await self.store.submit(lambda conn: check(conn, msg["tell_id"], delivery))
+        self.tried.append(msg["message"])
         if self.fail:
             raise RuntimeError("no transport")
         self.pasted.append((msg["stream_id"], msg["message"]))
@@ -1013,7 +1312,7 @@ def test_a_handed_off_seat_brings_its_duty(tmp_path, monkeypatch):
         await hand_over(h, client)
         row, own = await say(h, client, "told")
         await classify(h, row, own, mark(h.thread, answer="desk", answer_reason="operations"))
-        created = await open_seat(h, "fixture:next")
+        created = await open_seat(h, "elsewhere:next")
         target = created["stream_id"], created["session_generation"]
 
         def move(conn):
@@ -1022,8 +1321,18 @@ def test_a_handed_off_seat_brings_its_duty(tmp_path, monkeypatch):
                 thread_leads.follow_seat(conn, SEAT_B, h.gen[SEAT_B], *target)
                 notice = conn.execute("""SELECT n.* FROM v2_outbound_notices n JOIN v2_home_route_copies c USING(notice_id)
                     WHERE c.message_id='told'""").fetchone()
+                # Staged on the first host before an attempt that never reached the pane.
+                conn.execute("UPDATE v2_outbound_notices SET body=body||char(10)||'Files: /first/host.png' WHERE notice_id=?",
+                             (notice["notice_id"],))
                 return thread_lead_delivery.may_move(conn, notice, json.loads(notice["metadata"]), h.gen[SEAT_B], *target)
-        assert await h.store.submit(move) is True
+        # Each seat has its own copy, so a receipt names the host that gave it.
+        assert await h.store.submit(move) is False
+        item = (await rpc(h, "home.routes", h.desk, since="2020-01-01T00:00:00Z"))["messages"][1]
+        assert [(c["holder"], c["host"], c["ended"]) for c in item["copies"]] == [
+            (SEAT_B, SEAT_B.split(":")[0], "lead_moved"), ("elsewhere:next", "elsewhere", None)]
+        text, = await query(h, """SELECT body,recipient_stream_id FROM v2_outbound_notices WHERE notice_id=(
+            SELECT notice_id FROM v2_home_route_copies WHERE message_id='told' ORDER BY sequence DESC LIMIT 1)""")
+        assert text["recipient_stream_id"] == "elsewhere:next" and "Files:" not in text["body"]
         assert [(c["lead_stream_id"], c["lead_generation"]) for c in await copies(h)][-1] == target
         await reply(h, "final", caller=h.peer(stream_id=target[0], session_generation=target[1]))
     journey_of(tmp_path, monkeypatch, body)

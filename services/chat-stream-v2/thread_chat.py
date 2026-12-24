@@ -24,6 +24,18 @@ CHOICES = {"host", "provider", "model", "effort", "catalog_version", "resolution
 PLUS_TITLE = "thread_plus_title"
 
 
+# Every Chat a thread's inputs can come from, with the receipts it may claim. A replaced lead's Chat
+# keeps the ones that came before its replacement.
+SERVED = """(SELECT c.*,f.position AS floor,NULL AS ceiling FROM v2_thread_chats c
+        JOIN v2_thread_filing_state f ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
+        AND f.source IN ('desk_chat_started','plus_started')
+    UNION ALL SELECT c.*,f.position,e.position FROM v2_thread_former_chats c
+        JOIN v2_thread_filing_state f ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
+        AND f.source='desk_chat_former'
+        JOIN v2_thread_filing_state e ON e.subject_stream=c.stream_id AND e.subject_id=c.thread_id
+        AND e.source='desk_chat_ended')"""
+
+
 def initialize(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_chats (
         thread_id TEXT PRIMARY KEY REFERENCES v2_threads(thread_id),
@@ -402,10 +414,7 @@ def register_lead(conn, item):
     """Give the desk's lead its Chat on the thread in the step that sets the lead.
 
     Best effort: a hidden, private or otherwise registered lead leads without one. A former lead's
-    Chat gives way only once it has no message waiting, so no operator input loses its place."""
-    from thread_native import unfiled
-    from thread_organization import unanswered
-
+    Chat gives way at once and keeps the messages it has already received."""
     identity, lead = item["thread_id"], item["lead"]
     if (item["state"] != "open" or tags.setting(conn, tags.APPEND_V2) != "on"
             or not _visible_lead(conn, item["stream_id"], identity, lead)):
@@ -415,10 +424,14 @@ def register_lead(conn, item):
         return
     prior = conn.execute("SELECT * FROM v2_thread_chats WHERE thread_id=?", (identity,)).fetchone()
     if prior:
-        if (prior["spawn_key"] != DESK_CHAT + identity or identity in set(unfiled(conn))
-                or identity in unanswered(conn, None, None)):
+        if prior["spawn_key"] != DESK_CHAT + identity:
             return
         conn.execute("INSERT OR IGNORE INTO v2_thread_former_chats VALUES (?,?,?,?)", tuple(prior))
+        conn.execute("""INSERT OR REPLACE INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
+            SELECT 'desk_chat_former',subject_stream,subject_id,position FROM v2_thread_filing_state
+            WHERE source='desk_chat_started' AND subject_stream=? AND subject_id=?""", (prior["stream_id"], identity))
+        conn.execute("""INSERT OR REPLACE INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
+            VALUES ('desk_chat_ended',?,?,?)""", (prior["stream_id"], identity, tags.send_receipt_high_water(conn)))
         conn.execute("DELETE FROM v2_thread_chats WHERE thread_id=?", (identity,))
     register_existing(conn, item, lead)
 

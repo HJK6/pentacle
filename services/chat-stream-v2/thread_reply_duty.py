@@ -301,7 +301,7 @@ def _notify(conn, route, thread, reason, acknowledged, note=None):
                                  metadata={"root_generation": generation})
 
 
-def give_back(conn, stream, message, reason, *, note=None):
+def give_back(conn, ledger, stream, message, reason, *, note=None):
     """Return one unfinished duty on the caller's transaction. The reason may be a check of its state."""
     import thread_home_route
     import thread_registry
@@ -319,7 +319,7 @@ def give_back(conn, stream, message, reason, *, note=None):
     if not reason:
         return False
     marked = thread_home_route.marked(conn, stream, message)
-    if marked and (route := thread_home_route.follow_desk(conn, route)) is None:
+    if marked and (route := thread_home_route.follow_desk(conn, ledger, route)) is None:
         return False
     conn.execute("""INSERT INTO v2_thread_lead_returns
         (stream_id,message_id,thread_id,returned_at,reason,acknowledged) VALUES (?,?,?,?,?,?)""",
@@ -331,10 +331,10 @@ def give_back(conn, stream, message, reason, *, note=None):
     return True
 
 
-def _return_one(conn, store, stream, message):
+def _return_one(conn, ledger, stream, message):
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        give_back(conn, stream, message, lambda *state: _reason(conn, store, *state))
+        give_back(conn, ledger, stream, message, lambda *state: _reason(conn, ledger.store, *state))
 
 
 async def return_due(composite):
@@ -355,7 +355,7 @@ async def return_due(composite):
     messages = await ledger.store.read_feature(lambda conn: [row[0] for row in conn.execute(
         f"SELECT d.message_id {open_inputs()} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
     for message in messages:
-        await ledger.write(lambda conn: _return_one(conn, ledger.store, stream, message))
+        await ledger.write(lambda conn: _return_one(conn, ledger, stream, message))
     import thread_home_route
     await thread_home_route.tick(ledger)
     from thread_work_notice import tick

@@ -769,9 +769,10 @@ each reminder from being sent again.
 With V2 append enabled, the desk's `thread lead set` also registers the
 lead's visible Chat on the thread, whether or not the thread is filed. A
 hidden or private lead leads without a Chat. Repeat the command once the seat
-is visible. When the desk replaces a lead, the new lead's Chat takes over
-once the former Chat has no message waiting. Its filed turns stay in the
-thread's history. An operator's Plus Chat keeps its registration.
+is visible. When the desk replaces a lead, the new lead's Chat takes over in
+the same step. The former Chat keeps the messages it received before that:
+they are filed on the thread, stay in its history and hold it open until they
+are answered. An operator's Plus Chat keeps its registration.
 
 An assignment by the operator registers nothing. In that case, to open an
 existing visible Chat from an ordinary thread on request, the current desk
@@ -1118,7 +1119,9 @@ tag.
 ```
 
 Without both fields a classification in `observe` or `on` fails with
-`assistant_mark_required`. During a ledger outage leave marks out. The desk
+`assistant_mark_required`. After a desk change the former seat marks the
+messages it still owns. A voice message is marked like any other unless it
+answers questions. During a ledger outage leave marks out. The desk
 answers those messages.
 
 In `on` the lead gets the duty when the mark names one thread with `leads`,
@@ -1130,6 +1133,10 @@ In every other case the desk answers and the ledger stores one reason: `none`,
 `several`, `thread_not_open`, `no_lead`, the desk's own reason or one of the
 three above. `observe` stores the same decision and admits nothing for a mark
 the desk set.
+
+The first mark decides who answers, also the one the service sets for a direct
+reply. A later correction on a message no lead holds changes only the stored
+mark.
 
 The copy carries the message's files, staged on the lead's host and listed as
 `Files:`, and a voice message's context. The thread's timeline shows the
@@ -1151,15 +1158,18 @@ The duty ends only as follows. Silence alone never returns it.
 | The route mode changes to `off` | Returned (`route_off`) |
 
 Finishing and parking the thread fail with `thread_pending_reply` until then.
-Closing the desk's seat does not end the duty. A message returned after that
-goes to the desk's new seat. While no desk is live, the lead's `--return`
-fails with `thread_desk_unavailable` and the periodic check waits.
+Closing the desk's seat does not end the duty. A returned message goes to the
+current desk seat, also while the former seat is still open. While no desk is
+live, the lead's `--return` fails with `thread_desk_unavailable` and the
+periodic check waits.
 A return is permanent and uses the notice described under
 [Return a message](#return-a-message-to-the-assistant). The desk can leave
-the mark out when it classifies a returned message.
+the mark out when it classifies a returned message, and the Home tag files its
+answer even while the thread kind is off.
 
 A case opens for an open duty at the first of these causes and wakes the desk
-once. Later causes are only recorded, also after the duty moved. Closing the
+once. Without a live desk the wake waits for the next one. Later causes are
+only recorded, also after the duty moved. Closing the
 duty closes the case. Until then `pending-replies` lists it under
 `open_cases`, and the desk's digest carries it when one is due anyway.
 
@@ -1167,7 +1177,7 @@ duty closes the case. Until then `pending-replies` lists it under
 | --- | --- |
 | `not_landed` | The current copy has not landed five minutes after it was sent |
 | `idle` | Five minutes after landing nobody acknowledged and the holder is not working |
-| `stopped` | A turn of the holder that began after the copy landed ended without an answer |
+| `stopped` | A turn of the holder that began after the copy landed ended without an answer, also when the next turn began at once |
 | `limit` | 30 minutes have passed since the duty was first admitted |
 
 The chat writes no late-reply marker for a message a lead holds.
@@ -1209,7 +1219,7 @@ Reminders and retro reports keep their own reply paths.
 
 The chat's session row has the capability `home_direct_reply_v1` only while
 such a reply can reach a lead: the route mode is `observe` or `on`, protected
-Home, the `thread` kind, lead delivery, enforcement and strict publication are
+Home, V2 append, the `thread` kind, lead delivery, enforcement and strict publication are
 on, and the lead publish mode is `reply`. A change of a ledger setting updates
 it at once, any other change with the next periodic check. With it, send the
 reply as a Home message with `reply_to_message_id`. For a voice operation use
