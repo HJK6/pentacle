@@ -7962,7 +7962,8 @@ def build_parser() -> argparse.ArgumentParser:
     asset_parser.add_argument("--timeout", type=float, default=30.0)
     asset_parser.set_defaults(func=asset)
 
-    title_parser = subparsers.add_parser("title")
+    title_parser = subparsers.add_parser(
+        "title", description="name this chat by its goal: two or three words, five at most")
     title_parser.add_argument("text", nargs="+")
     title_parser.add_argument("--timeout", type=float, default=30.0)
     title_parser.set_defaults(func=title)

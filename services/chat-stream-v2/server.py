@@ -538,6 +538,8 @@ MOBILE_LIST_HOLD_S = 5.0
 # A mobile client that announces `status_log_v1` gets this many of a chat's newest
 # status updates in each row, and reads the whole log with `inspect_stream`.
 MOBILE_STATUS_LOG_ENTRIES = 5
+# An agent's chat title. The operator names a chat freely.
+TITLE_WORDS_MAX = 5
 INSPECT_DEFAULT_EVENT_TAIL = 50
 INSPECT_TERMINAL_STATUSES = tuple(sorted(TERMINAL_REPORT_STATUSES))
 # v2's send path deliberately has no durable send-frame source. Returning a
@@ -4733,11 +4735,14 @@ class Server:
 
     async def _on_rename(self, msg: dict[str, Any]) -> dict[str, Any]:
         host, name = await self._authorize_seat_mutation(msg)
-        session = await self.sessions.rename(
-            host, name,
-            str(msg.get("display_name") or ""),
-            str(msg.get("source") or "agent").strip() or "agent",
-        )
+        title = str(msg.get("display_name") or "")
+        source = str(msg.get("source") or "agent").strip() or "agent"
+        words = sum(any(map(str.isalnum, word)) for word in title.split())
+        # The phone sends no source and an agent can claim any, so only the signed-in caller proves the operator.
+        if words > TITLE_WORDS_MAX and (msg.get("_auth_context") or {}).get("operator_authenticated") is not True:
+            raise VerbError("title_too_long", f"This title has {words} words. Use two or three, at most {TITLE_WORDS_MAX}. "
+                                              "The old title stays.")
+        session = await self.sessions.rename(host, name, title, source)
         stream_id = f"{host}:{name}"
         # The follow is bound to the generation and title this rename committed.
         await self._follow_thread_title(stream_id, explicit=True, session=session)

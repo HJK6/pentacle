@@ -288,7 +288,7 @@ def filing_hint(conn, ledger, stream, generation):
 
 def title_text(identity):
     return (f"Private daemon reminder: Pentacle thread {identity} has no chosen name yet. "
-            "Set a succinct durable goal of 2-7 words and the thread takes it:\n"
+            "Set a succinct durable goal (two or three words, five at most) and the thread takes it:\n"
             'agent-orch title "<succinct durable goal>"')
 
 
