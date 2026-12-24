@@ -2,6 +2,7 @@
 
 const H = require('./next_lanes_harness');
 const F = require('./next_lanes_fixtures');
+const { openLaneFromHome } = require('./next_lanes_late_scenarios');
 
 const PHONE_WIDTH = 440;
 const PHONE_HEIGHT = 956;
@@ -45,10 +46,6 @@ async function questionListOrder(ctx, expectedQuestionIds) {
   await wait(ctx, "document.querySelector('.lanes-card')?.hidden === true",
     'E7 question list closes before lane navigation');
   return evidence;
-}
-
-function rowSelector(laneId) {
-  return `.next-lanes-card[data-lane-id=${JSON.stringify(laneId)}]`;
 }
 
 function readExpression(laneId, revision, goalId = null) {
@@ -241,13 +238,13 @@ async function captureScene(ctx, questionId, lane, level, goalId = null, member 
       && ${readExpression(lane.inventory.lane_id, lane.detailRevision)}`, 'lane title and full members read');
   } else if (level === 'goal') {
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === ${JSON.stringify(level)}
-      && document.querySelector('.next-lanes-goal-title')?.textContent.trim() === ${JSON.stringify(lane.goals[0].title)}
+      && document.querySelector('.next-lanes-hero-title')?.textContent.trim() === ${JSON.stringify(lane.goals[0].title)}
       && ${readExpression(lane.inventory.lane_id, lane.detailRevision, goalId)}
-      && document.querySelector('.next-lanes-member-title[data-spec-id=${JSON.stringify(member.spec_id)}]')`,
+      && document.querySelector('[data-lanes-action="open-spec"][data-spec-id=${JSON.stringify(member.spec_id)}]')`,
       `${level} goal members and exact spec are ready`);
   } else {
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec'
-      && document.querySelector('.next-lanes-spec-title')?.textContent.trim() === ${JSON.stringify(member.title)}
+      && document.querySelector('.next-lanes-hero-title')?.textContent.trim() === ${JSON.stringify(member.title)}
       && ${readExpression(lane.inventory.lane_id, lane.detailRevision, goalId)}`,
       'spec title and its resolved goal read are ready');
   }
@@ -302,8 +299,9 @@ async function phoneScenario(ctx, ownedIds, hooks) {
 
   hooks.push(await H.enterNext(ctx, PHONE_WIDTH));
   await H.installLaneBridge(ctx, { frame, versions: H.laneDetailVersions([lane]) });
+  // The fixture lane is idle, so the shared sections put it in the closed Quiet lanes fold, as on the phone, not on a card.
   await wait(ctx, `document.querySelector('[aria-label="Questions (2)"]')
-    && document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(laneId)}]')`,
+    && document.querySelector('[data-testid="next-lanes-home"] [data-testid="next-lanes-fold-quiet"] .next-lanes-fold-count')?.textContent === '1'`,
     'fixture inventory and question count are rendered');
   const initial = await phoneGeometry(ctx);
   const initialRailHeight = initial.rail.rect?.height;
@@ -322,10 +320,10 @@ async function phoneScenario(ctx, ownedIds, hooks) {
 
   await ctx.session.click('[aria-label="Atlas"]');
   await wait(ctx, `!document.querySelector('.lanes-card').hidden
-    && !!document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(laneId)}]')`, 'phone lanes card opens');
+    && !!document.querySelector('[data-testid="next-lanes-home"]')`, 'phone lanes card opens');
   const rootGeometry = await phoneGeometry(ctx);
   assertFullPhoneStage(ctx, 'E7 all-lanes root view fills the available phone stage', rootGeometry);
-  await ctx.session.click(rowSelector(laneId));
+  await openLaneFromHome(ctx.session, laneId, ctx.timeoutMs);
   await captureScene(ctx, q1.question_id, lane, 'lane', null, memberA, [q1.question_id, q2.question_id], questionOrder);
 
   const laneCard = await questionCardState(ctx);
@@ -344,18 +342,18 @@ async function phoneScenario(ctx, ownedIds, hooks) {
   await wait(ctx, `document.querySelector('.next-lanes-scroll .next-question-card')?.dataset.questionId === ${JSON.stringify(q1.question_id)}`,
     'phone question pager wraps to the first exact question');
 
-  await ctx.session.click(`.next-lanes-stop-open[data-goal-id=${JSON.stringify(goalId)}]`);
+  await ctx.session.click(`[data-lanes-action="open-goal"][data-goal-id=${JSON.stringify(goalId)}]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal'
-    && document.querySelector('.next-lanes-goal-title')?.textContent.trim() === ${JSON.stringify(lane.goals[0].title)}
+    && document.querySelector('.next-lanes-hero-title')?.textContent.trim() === ${JSON.stringify(lane.goals[0].title)}
     && ${readExpression(laneId, REVISION, goalId)}
-    && document.querySelector('.next-lanes-member-title[data-spec-id=${JSON.stringify(specA)}]')
-    && document.querySelector('.next-lanes-member-title[data-spec-id=${JSON.stringify(specB)}]')`,
+    && document.querySelector('[data-lanes-action="open-spec"][data-spec-id=${JSON.stringify(specA)}]')
+    && document.querySelector('[data-lanes-action="open-spec"][data-spec-id=${JSON.stringify(specB)}]')`,
     'phone goal route has both exact members and its resolved goal read');
   await captureScene(ctx, q1.question_id, lane, 'goal', goalId, memberA, [q1.question_id, q2.question_id], questionOrder);
 
-  await ctx.session.click(`.next-lanes-member-title[data-spec-id=${JSON.stringify(specA)}]`);
+  await ctx.session.click(`[data-lanes-action="open-spec"][data-spec-id=${JSON.stringify(specA)}]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec'
-    && document.querySelector('.next-lanes-spec-title')?.textContent.trim() === ${JSON.stringify(memberA.title)}
+    && document.querySelector('.next-lanes-hero-title')?.textContent.trim() === ${JSON.stringify(memberA.title)}
     && document.querySelector('.next-lanes-scroll .next-question-card')?.dataset.questionId === ${JSON.stringify(q1.question_id)}
     && ${readExpression(laneId, REVISION, goalId)}`,
     'phone spec route has the exact member and question card after its resolved goal read');
@@ -363,7 +361,7 @@ async function phoneScenario(ctx, ownedIds, hooks) {
 
   await ctx.session.click('.next-lanes-back');
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal'
-    && document.querySelector('.next-lanes-member-title[data-spec-id=${JSON.stringify(specA)}]')
+    && document.querySelector('[data-lanes-action="open-spec"][data-spec-id=${JSON.stringify(specA)}]')
     && ${readExpression(laneId, REVISION, goalId)}`, 'phone Back returns to the loaded goal');
   await captureScene(ctx, q1.question_id, lane, 'goal', goalId, memberA, [q1.question_id, q2.question_id], questionOrder);
   await ctx.session.click('.next-lanes-back');

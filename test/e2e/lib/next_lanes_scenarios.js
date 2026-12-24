@@ -73,32 +73,61 @@ async function backToLanes(ctx) {
   await wait(ctx, "!document.querySelector('.lanes-face').hidden && !document.querySelector('.lanes-card').hidden", 'the Lanes face returns');
 }
 
+// A busy lane is a card; a quiet or parked lane is a row of its fold, as on the phone. Both open the lane.
 function rowSelector(laneId) {
-  return `.next-lanes-card[data-lane-id="${laneId}"]`;
+  return `.next-lanes-scroll [data-lanes-action="open-lane"][data-lane-id="${laneId}"]`;
+}
+
+async function openFolds(ctx, keys = ['quiet', 'parked']) {
+  await ctx.session.eval(`${JSON.stringify(keys)}.forEach(key => document.querySelector('[data-testid="next-lanes-fold-' + key + '"][aria-expanded="false"]')?.click())`);
+}
+
+/** Press a lane on the first page; a quiet or parked lane is first shown by opening its fold. */
+async function clickLane(ctx, laneId, real = false) {
+  await openFolds(ctx);
+  await wait(ctx, `!!document.querySelector(${sel(rowSelector(laneId))})`, `lane ${laneId} listed`);
+  if (real) await realPointerClick(ctx, rowSelector(laneId)); else await ctx.session.click(rowSelector(laneId));
 }
 
 async function rowState(ctx, laneId) {
   return ctx.session.eval(`(() => {
     const button = document.querySelector(${sel(rowSelector(laneId))});
-    const row = button?.closest('.next-lanes-card-wrap');
-    return row ? {text:row.textContent, marks:row.querySelectorAll('.next-lanes-question-mark').length,
-      attention:[...row.querySelectorAll('.next-lanes-gline')].map(x=>({text:x.textContent.trim(),
-        title:x.querySelector('.gl')?.textContent.trim() || '',
-        reason:x.querySelector('.gm')?.textContent.trim() || '', kind:x.querySelector('.next-lanes-nr')?.dataset.kind || ''})),
-      more:row.querySelector('.next-lanes-gmore')?.textContent.trim() || null,
-      state:row.querySelector('.next-lanes-goals-state')?.textContent.trim() || null,
-      retry:!!row.querySelector('.next-lanes-retry'), goalsNeeded:row.dataset.goalsReadNeeded || null} : null;
+    const row = button?.closest('.next-lanes-card-wrap') || button;
+    // The phone's card reads the inventory alone (D23): its line, meter and question mark; lead goals only with the feed (D24).
+    return row ? {text:row.textContent, marks:row.querySelectorAll('.next-lanes-qm').length, card:!!button.closest('.next-lanes-card-wrap'),
+      line:row.querySelector('[data-testid^="next-lanes-line-"]')?.textContent.trim() || null,
+      meter:row.querySelector('[data-testid^="next-lanes-meter-"] .next-lanes-meter-label')?.textContent.trim() || null,
+      attention:[...row.querySelectorAll('[data-testid^="next-lanes-goal-line-"]')].map(x=>({text:x.textContent.trim()})),
+      retry:/Retry/.test(row.textContent)} : null;
   })()`);
 }
 
-async function stopState(ctx) {
-  return ctx.session.eval(`([...document.querySelectorAll('.next-lanes-scroll .next-lanes-stop-open')]).map(button => ({
-    goalId:button.dataset.goalId || null,
-    number:button.querySelector('.next-lanes-nr b')?.textContent.trim() || null,
-    title:button.querySelector('.gt')?.textContent.trim() || '',
-    isDefault:button.dataset.defaultGoal === 'true',
-  }))`);
+/**
+ * The goals a lane page lists, as the phone draws them: open goals in groups by state, then the Parked and Finished
+ * folds, which this opens first. `loading` is the page waiting for its members read; it draws no goal until then.
+ */
+async function laneGoals(ctx) {
+  return ctx.session.eval(`(() => {
+    for (const id of ['next-lanes-fold-parked-goals', 'next-lanes-fold-finished-goals']) document.querySelector('.next-lanes-scroll [data-testid="' + id + '"][aria-expanded="false"]')?.click();
+    const body = document.querySelector('.next-lanes-scroll');
+    return { loading: !!body?.querySelector('[data-testid="next-lanes-lane-loading"]'),
+      groups: [...(body?.querySelectorAll('[data-testid^="next-lanes-lane-group-"]') || [])].map(group => group.dataset.testid.replace('next-lanes-lane-group-', '')),
+      finishedEarlier: !!body?.querySelector('[data-testid="next-lanes-finished-earlier"]'),
+      stops: [...(body?.querySelectorAll('[data-lanes-action="open-goal"]') || [])].map(button => ({
+        goalId: button.dataset.goalId || null, title: button.dataset.goalTitle || '', isDefault: button.dataset.defaultGoal === 'true' })) };
+  })()`);
 }
+
+/** A goal page's item groups in order: id, label, the spec rows drawn and the "Show N more" text when some are held back. */
+async function goalGroups(ctx) {
+  return ctx.session.eval(`[...document.querySelectorAll('.next-lanes-scroll [data-testid^="next-lanes-goal-group-"]')].map(group => ({
+    id: group.dataset.testid.replace('next-lanes-goal-group-', ''), label: group.querySelector('.next-lanes-label')?.textContent || '',
+    rows: [...group.querySelectorAll('[data-lanes-action="open-spec"]')].map(row => row.dataset.specId),
+    more: group.querySelector('[data-fold-key$="-more"]')?.textContent.trim() || null }))`);
+}
+const SAME = (a, b) => [...a].sort().join('|') === [...b].sort().join('|');
+const SPEC_ROW = specId => `.next-lanes-scroll [data-lanes-action="open-spec"][data-spec-id="${specId}"]`;
+const LANE_RETRY = laneId => `.next-lanes-retry-line[data-lane-id="${laneId}"][data-read-kind="members"]`;
 
 async function listItem(ctx, id) {
   await H.openQuestion(ctx, id);
@@ -182,10 +211,8 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
   const parked = F.makeParkedLane();
   const lanes = [l11, ordinary, quiet, parked];
   const frame = F.inventoryFrame(lanes);
-  await install(ctx, hooks, 1440, lanes, frame, {
-    holdRules: [{ laneId: F.L11_ID, membersLimit: 1, remaining: 1 }],
-  });
-  await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.L11_ID))}) && !!document.querySelector('.next-lanes-parked-toggle')`, 'root lanes card');
+  await install(ctx, hooks, 1440, lanes, frame);
+  await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.L11_ID))}) && !!document.querySelector('[data-testid="next-lanes-fold-parked"]')`, 'root lanes card');
   await wait(ctx, `document.querySelector('[aria-label^="Questions"]')?.dataset.count === '1'`, 'question rail count hydration');
   const rail = await ctx.session.eval(`({labels:[...document.querySelectorAll('.rail-button')].map(x=>x.getAttribute('aria-label')),
     assistantName:(()=>{const rows=window.PentacleChatStore?.getState()?.sessions||[];const visible=rows.filter(s=>s&&s.session_kind==='assistant_composite'&&s.visibility!=='hidden'&&s.closed_at==null&&s.status!=='closed');const a=visible.length===1?visible[0]:null;return a?.assistant_display_name||a?.display_name||a?.title||null;})(),
@@ -197,7 +224,7 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
     parkedBefore:!!document.querySelector(${sel(rowSelector(F.PARKED_ID))}),
     otherRailBadges:[...document.querySelectorAll('.rail-button')].filter(button=>!String(button.getAttribute('aria-label')||'').startsWith('Questions')
       && (button.hasAttribute('data-count')||!!button.querySelector('[data-count]'))).map(button=>button.getAttribute('aria-label')),
-    rootControls:document.querySelectorAll('.next-lanes-card .next-lanes-stop-counts,.next-lanes-card .next-lanes-progress').length,
+    folds:[...document.querySelectorAll('.next-lanes-fold[data-fold-key]')].map(b=>b.dataset.foldKey+':'+b.getAttribute('aria-expanded')),
     counts:document.querySelector('[data-testid="next-lanes-counts"]')?.textContent||null,
     map:!!document.querySelector('[data-testid="next-lanes-map"]'),
     mapWidth:document.querySelector('[data-testid="next-lanes-map"]')?.getBoundingClientRect().width||0,
@@ -210,44 +237,40 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
     && rail.labels.length === 7 && !rail.cardTitle && !rail.fullScreen, rail);
   check(ctx, 'E1 question rail data-count equals one', rail.questionsCount === '1', { questionsCount: rail.questionsCount });
   check(ctx, 'other rail controls have no question count badges', rail.otherRailBadges.length === 0, { otherRailBadges: rail.otherRailBadges });
-  check(ctx, 'quiet lane is present while parked lane stays folded', rail.quiet && !rail.parkedBefore, rail);
-  check(ctx, 'the first page is the line of counts, the map, then lane cards without a progress bar', rail.rootControls === 0 && rail.map && /working .* in progress .* quiet/.test(rail.counts || ''), rail);
+  // As on the phone, quiet lanes fold into Quiet lanes and parked lanes into Parked lanes; both start folded.
+  check(ctx, 'quiet and parked lanes start folded under Quiet lanes and Parked lanes', !rail.quiet && !rail.parkedBefore
+    && rail.folds.includes('quiet:false') && rail.folds.includes('parked:false'), rail);
+  check(ctx, 'the first page is the line of counts, the map, then lane cards', rail.map && /^\d+ working · .*\d+ quiet$/.test(rail.counts || ''), rail);
   check(ctx, 'the card is drawn 480 wide with the map 440 wide inside it', Math.abs(rail.cardWidth - 480) <= 1 && Math.abs(rail.mapWidth - 440) <= 1, rail);
   check(ctx, 'wide stage fits its 1440 px viewport without horizontal overflow', rail.width === 1440 && !rail.overflow, rail);
+  await openFolds(ctx, ['quiet']);
+  await wait(ctx, `!!document.querySelector(${sel(rowSelector(quiet.inventory.lane_id))})`, 'quiet lane fold opens');
   const quietState = await rowState(ctx, quiet.inventory.lane_id);
-  check(ctx, 'quiet row has no question mark, attention, more count, or retry', quietState?.marks === 0
-    && quietState.attention.length === 0 && quietState.more === null && !quietState.retry, quietState);
-  await ctx.session.click('.next-lanes-parked-toggle');
+  check(ctx, 'quiet lane is a fold row with no question mark, lead goals or retry', quietState && !quietState.card && quietState.marks === 0
+    && quietState.attention.length === 0 && !quietState.retry, quietState);
+  await ctx.session.click('[data-testid="next-lanes-fold-parked"]');
   await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.PARKED_ID))})`, 'parked lane fold opens');
   check(ctx, 'parked lane appears under its fold', await ctx.session.eval(`!!document.querySelector(${sel(rowSelector(F.PARKED_ID))})`));
-  await ctx.session.click('.next-lanes-parked-toggle');
+  await ctx.session.click('[data-testid="next-lanes-fold-parked"]');
   await wait(ctx, `!document.querySelector(${sel(rowSelector(F.PARKED_ID))})`, 'parked lane fold closes again');
   check(ctx, 'parked lane fold closes after opening', await ctx.session.eval(`!document.querySelector(${sel(rowSelector(F.PARKED_ID))})`));
 
-  await wait(ctx, `window.__nextLanes.pending.some(item=>item.laneId===${sel(F.L11_ID)} && Number(item.options.membersLimit)===1)`, 'L11 goals read held');
-  const pending = await rowState(ctx, F.L11_ID);
-  const callsBeforeGoals = await ctx.session.eval(`window.__nextLanes.calls.filter(call=>call.laneId===${sel(F.L11_ID)}).map(call=>Number(call.options.membersLimit))`);
-  const sentIds = l11.inventory.goals.map(goal => goal.goal_id);
-  check(ctx, 'preview member has one mark while the exact omitted goal awaits its held goals read',
-    previewMember.open_questions.count === 1 && previewMember.open_questions.first_question_id === q.question_id
-      && !sentIds.includes(omittedQuestionGoal.goal_id) && pending?.marks === 1 && pending.goalsNeeded === 'true'
-      && pending.attention.length === 0 && pending.more === null && JSON.stringify(callsBeforeGoals) === '[1]',
-    { previewMember, omittedQuestionGoal, sentIds, pending, callsBeforeGoals });
-  const releasedGoals = await ctx.session.eval(`window.__nextLanesReleaseMatching({laneId:${sel(F.L11_ID)},membersLimit:1})`);
-  check(ctx, 'the held goals page is explicitly released', releasedGoals === true, { releasedGoals });
-  await wait(ctx, `(() => {const b=document.querySelector(${sel(rowSelector(F.L11_ID))});const r=b?.closest('.next-lanes-card-wrap');return r?.querySelectorAll('.next-lanes-gline').length===2 && !!r.querySelector('.next-lanes-gmore')})()`, 'L11 goal lines and remaining count');
-  await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.L11_ID))})?.closest('.next-lanes-card-wrap')?.querySelector('.next-lanes-question-mark')`, 'previewed question marks the card');
+  await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.L11_ID))})?.closest('.next-lanes-card-wrap')?.querySelector('.next-lanes-qm')`, 'previewed question marks the card');
   const held = await rowState(ctx, F.L11_ID);
-  const afterGoalsCalls = await ctx.session.eval(`window.__nextLanes.calls.filter(call=>call.laneId===${sel(F.L11_ID)}).map(call=>Number(call.options.membersLimit))`);
-  check(ctx, 'L11 shows its two blocked goals as goal lines and six more in progress after the goals-only read',
-    held?.attention.length === 2 && held.more === '+6 more in progress' && JSON.stringify(afterGoalsCalls) === '[1]'
-      && held.attention.every(line => line.kind === 'blocked' && line.reason === 'blocked · 0/4'),
-    { held, afterGoalsCalls });
-  check(ctx, 'the previewed question marks the card and its omitted goal, never sent, is not drawn as a line',
-    held?.marks === 1 && held.text.includes('Waiting on you') && !sentIds.includes(omittedQuestionGoal.goal_id)
-      && omittedQuestionGoal.title === 'Fixture goal 8' && !held.attention.some(line => line.title === omittedQuestionGoal.title),
-    { questionGoalId: omittedQuestionGoal.goal_id, questionGoalTitle: omittedQuestionGoal.title,
-      attention: held?.attention, sentIds });
+  const homeCalls = await ctx.session.eval(`window.__nextLanes.calls.filter(call=>call.laneId===${sel(F.L11_ID)}).map(call=>Number(call.options.membersLimit))`);
+  const sentIds = l11.inventory.goals.map(goal => goal.goal_id);
+  // D23: home makes no members read (a question may still read goals to place itself). D24: the gate's daemon serves the
+  // updates feed, so the card leads with its first two previews, both blocked, as on the phone; with the feed off it has
+  // none (test/next_lanes.test.js, "the L11 card from home draws no lead goal rows without the updates feed…").
+  const leadRows = l11.inventory.goals.slice(0, 2).map(goal => `${goal.title}blocked`);
+  check(ctx, 'L11 is a card drawn from the inventory alone: its meter, its two blocked lead goals and no members read from home',
+    held?.card === true && /^\d+\/\d+ goals/.test(held.meter || '') && JSON.stringify(held.attention.map(row => row.text)) === JSON.stringify(leadRows)
+      && !held.retry && !homeCalls.includes(32),
+    { held, homeCalls, leadRows });
+  check(ctx, 'the previewed question marks the card once, and its omitted goal, never sent, is not drawn',
+    previewMember.open_questions.count === 1 && previewMember.open_questions.first_question_id === q.question_id
+      && held?.marks === 1 && !sentIds.includes(omittedQuestionGoal.goal_id) && !held.text.includes(omittedQuestionGoal.title),
+    { questionGoalId: omittedQuestionGoal.goal_id, questionGoalTitle: omittedQuestionGoal.title, held, sentIds });
 
   await H.cleanupHook(ctx, hooks.pop());
   const narrowHook = await H.enterNext(ctx, 900); hooks.push(narrowHook);
@@ -317,90 +340,77 @@ async function nextLanesDrillRun(ctx, ownedIds, hooks) {
     && stagedCalls.every(call => call.revision === F.REVISION_A), stagedCalls);
   const releasedGoals = await ctx.session.eval(`window.__nextLanesReleaseMatching({laneId:${sel(F.L11_ID)},membersLimit:1})`);
   check(ctx, 'the staged goals read is explicitly released before lane navigation', releasedGoals === true, { releasedGoals });
-  await ctx.session.click(rowSelector(F.L11_ID));
+  await clickLane(ctx, F.L11_ID);
   await wait(ctx, 'document.querySelector(".next-lanes-scroll")?.dataset.level === "lane"', 'lane view');
   await wait(ctx, `window.__nextLanes.pending.some(item=>item.laneId===${sel(F.L11_ID)} && Number(item.options.membersLimit)===32)`, 'L11 members read held');
-  const before = await ctx.session.eval(`({stops:document.querySelectorAll('.next-lanes-stop-open').length,
-    more:document.querySelector('.next-lanes-more-stops')?.textContent || '',
-    lastDefault:[...document.querySelectorAll('.next-lanes-stop-open')].at(-1)?.dataset.defaultGoal==='true'})`);
-  check(ctx, 'capped lane shows eight inventory goals, three more, and open no-goal work last before members arrive',
-    before.stops === 9 && before.more === '+3 more' && before.lastDefault, before);
-  const previewStops = await stopState(ctx);
-  const expectedPreviewStops = l11.inventory.goals.map(goal => ({ goalId: goal.goal_id, number: String(goal.pos + 1) }));
-  check(ctx, 'before detail, the capped stop IDs and numbers exactly match the eight inventory goals',
-    JSON.stringify(previewStops.slice(0, 8).map(stop => ({ goalId: stop.goalId, number: stop.number }))) === JSON.stringify(expectedPreviewStops)
-      && previewStops[8]?.isDefault,
-    { previewStops, expectedPreviewStops });
+  const before = await laneGoals(ctx);
+  // D38: as on the phone, the lane page waits for its members read; it no longer lists sent previews and "+3 more".
+  check(ctx, 'the capped lane page waits with Loading lane and draws no goal before members arrive',
+    before.loading && before.stops.length === 0, before);
   const releasedMembers = await ctx.session.eval(`window.__nextLanesReleaseMatching({laneId:${sel(F.L11_ID)},membersLimit:32})`);
   check(ctx, 'the first held member page is explicitly released', releasedMembers === true, { releasedMembers });
   await wait(ctx, `window.__nextLanes.calls.some(call=>call.laneId===${sel(F.L11_ID)} && Number(call.options.membersLimit)===32 && call.status==='resolved')`, 'initial L11 members accepted');
-  await wait(ctx, 'document.querySelectorAll(".next-lanes-stop-open").length === 12', 'all L11 stops and no-goal work after members read');
-  const laneDetailStops = await stopState(ctx);
-  const expectedFullStops = [...l11.goals.map(goal => ({ goalId: goal.goal_id, number: String(goal.pos + 1), isDefault: false })),
-    { goalId: null, number: '12', isDefault: true }];
-  check(ctx, 'all eleven numbered goals and the open no-goal stop appear last after all member pages',
-    JSON.stringify(laneDetailStops.map(stop => ({ goalId: stop.goalId, number: stop.number, isDefault: stop.isDefault }))) === JSON.stringify(expectedFullStops),
-    { laneDetailStops, expectedFullStops });
-  const openLooseDone = await ctx.session.eval(`({defaultStop:!!document.querySelector('.next-lanes-stop.default'),
-    finishedEarlier:!!document.querySelector('.next-lanes-finished-toggle'),
-    doneFold:!!document.querySelector('.next-lanes-stop.default .next-lanes-section-done'),
-    tail:document.querySelector('[data-testid="next-lanes-tail-default"]')?.textContent.trim() || '',
-    last:[...document.querySelectorAll('.next-lanes-stop')].at(-1)?.classList.contains('default') === true})`);
-  check(ctx, 'open no-goal work is the last stop and, as on the phone, shows no Done fold and no Finished earlier line',
-    openLooseDone.defaultStop && openLooseDone.last && !openLooseDone.finishedEarlier && !openLooseDone.doneFold, openLooseDone);
+  await wait(ctx, `!!document.querySelector('.next-lanes-scroll [data-testid="next-lanes-lane"]')`, 'L11 page after members read');
+  const laneDetailStops = await laneGoals(ctx);
+  const order = ['working', 'moving', 'blocked', 'queued', 'waiting'];
+  // The phone has no stop numbers; goals group by state, so the check is on the set of goals and the group order.
+  check(ctx, 'all eleven goals and the open no-goal work appear after all member pages, grouped in the phone\'s order',
+    SAME(laneDetailStops.stops.filter(stop => stop.goalId).map(stop => stop.goalId), l11.goals.map(goal => goal.goal_id))
+      && laneDetailStops.stops.filter(stop => stop.isDefault).length === 1
+      && JSON.stringify(laneDetailStops.groups) === JSON.stringify([...laneDetailStops.groups].sort((a, b) => order.indexOf(a) - order.indexOf(b))),
+    { laneDetailStops });
+  check(ctx, 'open no-goal work is a goal row and, as on the phone, there is no Finished earlier fold',
+    laneDetailStops.stops.some(stop => stop.isDefault) && !laneDetailStops.finishedEarlier, laneDetailStops);
   await ctx.session.eval('window.__nextLanesReleaseAll()');
 
-  const qGoalSelector = `.next-lanes-stop-open[data-goal-id="${questionGoalId}"]`;
+  const qGoalSelector = `.next-lanes-scroll [data-lanes-action="open-goal"][data-goal-id="${questionGoalId}"]`;
   await ctx.session.click(qGoalSelector);
   await wait(ctx, 'document.querySelector(".next-lanes-scroll")?.dataset.level === "goal"', 'goal view');
   await wait(ctx, `window.__nextLanes.calls.some(call=>call.laneId===${sel(F.L11_ID)} && call.options.goalId===${sel(questionGoalId)} && call.status==='resolved')`, 'exact goal members reply accepted');
-  const goalDetail = await ctx.session.eval(`(() => ({back:document.querySelector('.next-lanes-back')?.textContent || '',
-    sections:[...document.querySelectorAll('.next-lanes-section')].map(el=>el.className.match(/next-lanes-section-([a-z_]+)/)?.[1]),
-    firstToggle:!!document.querySelector('.next-lanes-section-toggle'),
-    laterTotal:document.querySelector('.next-lanes-section-later')?.querySelectorAll('.next-lanes-member-title').length || 0,
-    laterMore:document.querySelector('.next-lanes-section-later .next-lanes-show-more')?.textContent.trim() || null,
-    deprecatedVisible:!!document.querySelector('.next-lanes-member-title[data-spec-id="${deprecatedId}"]')}))()`);
-  const order = ['working', 'needs', 'in_progress', 'blocked', 'next', 'later', 'done'];
-  const sorted = [...goalDetail.sections].sort((a,b)=>order.indexOf(a)-order.indexOf(b));
-  check(ctx, 'goal detail names its lane in Back and keeps member sections in order', goalDetail.back.includes('Fixture lane eleven')
-    && JSON.stringify(goalDetail.sections) === JSON.stringify(sorted), goalDetail);
-  check(ctx, 'goal detail has exact Needs, Done, and capped Later membership evidence',
-    goalDetail.sections.includes('needs') && goalDetail.sections.includes('done') && goalDetail.laterTotal === 6
-      && goalDetail.laterMore === 'Show 2 more' && !goalDetail.deprecatedVisible, goalDetail);
-  await ctx.session.click('.next-lanes-section-later .next-lanes-show-more');
-  await wait(ctx, `document.querySelectorAll('.next-lanes-section-later .next-lanes-member-title').length === 8`, 'Later members expand to eight');
-  check(ctx, 'Later section expands all eight fixture members', await ctx.session.eval(`document.querySelectorAll('.next-lanes-section-later .next-lanes-member-title').length === 8`));
-  check(ctx, 'expanded Later section has no extra collapse control, matching the mock',
-    await ctx.session.eval(`!document.querySelector('.next-lanes-section-later .next-lanes-show-more')`));
-  if (goalDetail.firstToggle) {
-    await ctx.session.click('.next-lanes-section-toggle');
-    await wait(ctx, '!!document.querySelector(".next-lanes-section-done .next-lanes-member-list")', 'Done fold opens');
-    check(ctx, 'Done member fold opens and includes the completed member', await ctx.session.eval(`!!document.querySelector('.next-lanes-section-done .next-lanes-member-title[data-spec-id="spec_gate__next_lanes__09"]')`));
-    await ctx.session.click('.next-lanes-section-toggle');
-    await wait(ctx, '!document.querySelector(".next-lanes-section-done .next-lanes-member-list")', 'Done fold closes');
-    check(ctx, 'Done member fold closes', true);
-  } else check(ctx, 'Done member fold exists for the synthetic completed member', false, goalDetail);
-  const memberSelector = `.next-lanes-member-title[data-spec-id="${q.spec_id}"]`;
+  await wait(ctx, `!!document.querySelector('.next-lanes-scroll [data-testid^="next-lanes-goal-group-"]')`, 'goal item groups');
+  const goalBackText = await ctx.session.eval(`document.querySelector('.next-lanes-back')?.textContent || ''`);
+  const groups = await goalGroups(ctx);
+  const itemOrder = ['needs', 'working', 'blocked', 'waiting', 'in_progress', 'next', 'done'];
+  const notStarted = groups.find(group => group.id === 'next');
+  const notStartedTotal = Number(notStarted?.label.match(/ · (\d+)$/)?.[1] || 0);
+  const goalDetail = { back: goalBackText, groups, notStartedTotal,
+    deprecatedVisible: await ctx.session.eval(`!!document.querySelector(${sel(SPEC_ROW(deprecatedId))})`) };
+  check(ctx, 'goal detail names its lane in Back and keeps item groups in the phone\'s order', goalBackText.includes('Fixture lane eleven')
+    && JSON.stringify(groups.map(group => group.id)) === JSON.stringify(groups.map(group => group.id).sort((a, b) => itemOrder.indexOf(a) - itemOrder.indexOf(b))), goalDetail);
+  check(ctx, 'goal detail has Needs you, Done and a Not started list of six with Show more, and no deprecated item',
+    groups.some(group => group.id === 'needs') && groups.some(group => group.id === 'done')
+      && notStartedTotal > 6 && notStarted.rows.length === 6 && notStarted.more === `Show ${notStartedTotal - 6} more`
+      && !goalDetail.deprecatedVisible, goalDetail);
+  await ctx.session.click('.next-lanes-scroll [data-testid="next-lanes-goal-next-more"]');
+  await wait(ctx, `document.querySelectorAll('.next-lanes-scroll [data-testid="next-lanes-goal-group-next"] [data-lanes-action="open-spec"]').length === ${notStartedTotal}`, 'Not started expands in place');
+  check(ctx, 'Not started expands all its items in place', true);
+  check(ctx, 'the expanded list has no collapse control, as on the phone',
+    await ctx.session.eval(`!document.querySelector('.next-lanes-scroll [data-testid="next-lanes-goal-next-more"]')`));
+  // Done is an open list of three, then Show more (the phone's ItemList with cap 3).
+  await ctx.session.eval(`document.querySelector('.next-lanes-scroll [data-testid="next-lanes-goal-done-more"]')?.click()`);
+  await wait(ctx, `!!document.querySelector(${sel(`.next-lanes-scroll [data-testid="next-lanes-goal-group-done"] [data-spec-id="spec_gate__next_lanes__09"]`)})`, 'Done lists the completed member');
+  check(ctx, 'Done lists the completed member', true);
+  const memberSelector = SPEC_ROW(q.spec_id);
+  // Each open check is drawn as its mark and then its title: stripped of the mark, the text is the title exactly.
+  const openTitles = (l11.members.find(member => member.spec_id === q.spec_id).criteria || []).filter(item => item.disposition === 'open').map(item => item.title);
   await ctx.session.click(memberSelector);
   await wait(ctx, 'document.querySelector(".next-lanes-scroll")?.dataset.level === "spec"', 'spec view');
   const spec = await ctx.session.eval(`(() => ({back:document.querySelector('.next-lanes-back')?.textContent || '',
-    title:document.querySelector('.next-lanes-spec-title')?.textContent || '', stage:document.querySelector('.next-lanes-stage')?.textContent || '',
-    checks:!!document.querySelector('.next-lanes-checks'), recent:!!document.querySelector('.next-lanes-recent'),
-    facts:document.querySelectorAll('.next-lanes-fact').length, passed:!!document.querySelector('.next-lanes-passed-toggle'),
-    openChecks:[...document.querySelectorAll('.next-lanes-criteria-left li')].map(row=>row.textContent),
-    recentRows:document.querySelectorAll('.next-lanes-recent li').length}))()`);
-  check(ctx, 'spec view shows its chip, title, facts, checks, Recent, and exact goal Back label', spec.title.length > 0
+    title:document.querySelector('[data-testid="next-lanes-header-title"]')?.textContent || '', stage:document.querySelector('[data-testid="next-lanes-item-stage"]')?.textContent || '',
+    checks:!!document.querySelector('[data-testid="next-lanes-spec-bar"]'), recent:!!document.querySelector('[data-testid="next-lanes-section-recent"]'),
+    facts:document.querySelectorAll('.next-lanes-scroll [data-testid^="next-lanes-spec-fact-"]').length, passed:!!document.querySelector('[data-testid="next-lanes-spec-passed-open"]'),
+    openChecks:[...document.querySelectorAll('.next-lanes-check-left')].map(row=>row.textContent.replace(/^○\\s+/, '')),
+    recentRows:document.querySelectorAll('.next-lanes-recent-line').length}))()`);
+  check(ctx, 'spec view shows its stage, title, facts, checks, Recent, and exact goal Back label', spec.title.length > 0
     && spec.stage.length > 0 && spec.checks && spec.recent && spec.facts > 0
     && spec.back.includes(l11.goals.find(goal => goal.goal_id === questionGoalId).title)
-    && spec.openChecks.includes('Synthetic open check'), spec);
+    && JSON.stringify(spec.openChecks) === JSON.stringify(openTitles), { ...spec, openTitles });
+  // As on the phone, "Show N passed" opens the passed checks once; there is no fold to close them again.
   if (spec.passed) {
-    await ctx.session.click('.next-lanes-passed-toggle');
-    await wait(ctx, '!!document.querySelector(".next-lanes-criteria-passed")', 'passed checks fold opens');
-    check(ctx, 'passed checks fold opens', true);
-    await ctx.session.click('.next-lanes-passed-toggle');
-    await wait(ctx, '!document.querySelector(".next-lanes-criteria-passed")', 'passed checks fold closes');
-    check(ctx, 'passed checks fold closes', true);
-  } else check(ctx, 'passed checks fold exists', false, spec);
+    await ctx.session.click('[data-testid="next-lanes-spec-passed-open"]');
+    await wait(ctx, '!!document.querySelector(".next-lanes-check-passed") && !document.querySelector(\'[data-testid="next-lanes-spec-passed-open"]\')', 'passed checks open');
+    check(ctx, 'passed checks open in place', true);
+  } else check(ctx, 'passed checks have their Show passed line', false, spec);
   await ctx.session.click('.next-lanes-back');
   await wait(ctx, 'document.querySelector(".next-lanes-scroll")?.dataset.level === "goal"', 'spec Back returns to goal');
   const goalBack = await ctx.session.eval(`document.querySelector('.next-lanes-back')?.textContent || ''`);
@@ -422,36 +432,34 @@ async function nextLanesDrillRun(ctx, ownedIds, hooks) {
   await install(ctx, hooks, 1440, [finishedOnlyLane], F.inventoryFrame([finishedOnlyLane]), {
     holdRules: [{ laneId: F.L11_ID, membersLimit: 32, remaining: 1 }],
   });
-  await ctx.session.click(rowSelector(F.L11_ID));
+  await clickLane(ctx, F.L11_ID);
+  // The lane opens with a push; the page is read once the push is over, as for the first open.
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'finished-only lane page after the push');
   await wait(ctx, `window.__nextLanes.pending.some(item=>item.laneId===${sel(F.L11_ID)} && Number(item.options.membersLimit)===32)`, 'finished-only members read held');
   const finishedOnlyHeld = await laneCallEvidence(ctx, F.L11_ID);
   check(ctx, 'finished-only frame holds the current revision members read before placement evidence',
     finishedOnlyHeld.length === 1 && finishedOnlyHeld[0].membersLimit === 32
       && finishedOnlyHeld[0].revision === F.REVISION_A && finishedOnlyHeld[0].status === 'pending', finishedOnlyHeld);
-  const beforeFinishedRelease = await ctx.session.eval(`({finishedEarlier:!!document.querySelector('.next-lanes-finished-toggle'),
-    defaultStop:!!document.querySelector('.next-lanes-stop.default')})`);
+  const beforeFinishedRelease = await laneGoals(ctx);
   check(ctx, 'finished-only placement waits for the held full member read',
-    !beforeFinishedRelease.finishedEarlier && !beforeFinishedRelease.defaultStop, beforeFinishedRelease);
+    beforeFinishedRelease.loading && !beforeFinishedRelease.finishedEarlier && beforeFinishedRelease.stops.length === 0, beforeFinishedRelease);
   const releasedFinishedOnly = await ctx.session.eval(`window.__nextLanesReleaseMatching({laneId:${sel(F.L11_ID)},membersLimit:32})`);
   check(ctx, 'the finished-only members read is explicitly released', releasedFinishedOnly === true, { releasedFinishedOnly });
   await wait(ctx, `window.__nextLanes.calls.some(call=>call.laneId===${sel(F.L11_ID)} && Number(call.options.membersLimit)===32 && call.status==='resolved')`, 'finished-only members accepted');
-  await wait(ctx, `!!document.querySelector('.next-lanes-finished-toggle') && !document.querySelector('.next-lanes-stop.default')`, 'Finished earlier root fold appears after the completed read');
-  const finishedEarlier = await ctx.session.eval(`({label:document.querySelector('.next-lanes-finished-toggle')?.textContent.trim() || '',
-    count:document.querySelector('.next-lanes-finished-toggle')?.textContent.match(/Finished earlier · (\\d+)/)?.[1] || null,
-    defaultStop:!!document.querySelector('.next-lanes-stop.default')})`);
+  await wait(ctx, `!!document.querySelector('[data-testid="next-lanes-finished-earlier"]') && !document.querySelector('[data-default-goal="true"]')`, 'Finished earlier fold appears after the completed read');
+  const finishedEarlier = await ctx.session.eval(`({label:document.querySelector('[data-testid="next-lanes-finished-earlier"] .next-lanes-fold-text')?.textContent.trim() || '',
+    count:document.querySelector('[data-testid="next-lanes-finished-earlier"] .next-lanes-fold-count')?.textContent.trim() || null,
+    defaultStop:!!document.querySelector('[data-default-goal="true"]')})`);
   check(ctx, 'without open no-goal work, the completed loose member appears in Finished earlier once',
-    finishedEarlier.count === '1' && finishedEarlier.label.startsWith('Finished earlier · 1') && !finishedEarlier.defaultStop, finishedEarlier);
-  await ctx.session.click('.next-lanes-finished-toggle');
-  await wait(ctx, `!!document.querySelector('.next-lanes-section-done .next-lanes-section-toggle')`, 'Finished earlier Done fold');
-  await ctx.session.click('.next-lanes-section-done .next-lanes-section-toggle');
-  await wait(ctx, `!!document.querySelector('.next-lanes-section-done .next-lanes-member-title[data-spec-id="${completedLooseId}"]')`, 'Finished earlier member appears');
-  check(ctx, 'Finished earlier Done fold expands the exact completed loose member',
-    await ctx.session.eval(`!!document.querySelector('.next-lanes-section-done .next-lanes-member-title[data-spec-id="${completedLooseId}"]')`));
-  await ctx.session.click('.next-lanes-section-done .next-lanes-section-toggle');
-  await ctx.session.click('.next-lanes-finished-toggle');
-  const finishedClosed = await ctx.session.eval(`({expanded:document.querySelector('.next-lanes-finished-toggle')?.getAttribute('aria-expanded')==='true',
-    doneSections:document.querySelectorAll('.next-lanes-section-done').length})`);
-  check(ctx, 'Finished earlier closes after its Done fold closes', !finishedClosed.expanded && finishedClosed.doneSections === 0, finishedClosed);
+    finishedEarlier.count === '1' && finishedEarlier.label === 'Finished earlier' && !finishedEarlier.defaultStop, finishedEarlier);
+  await ctx.session.click('[data-testid="next-lanes-finished-earlier"]');
+  await wait(ctx, `!!document.querySelector(${sel(SPEC_ROW(completedLooseId))})`, 'Finished earlier member appears');
+  check(ctx, 'Finished earlier opens on the exact completed loose member',
+    await ctx.session.eval(`!!document.querySelector(${sel(SPEC_ROW(completedLooseId))})`));
+  await ctx.session.click('[data-testid="next-lanes-finished-earlier"]');
+  const finishedClosed = await ctx.session.eval(`({expanded:document.querySelector('[data-testid="next-lanes-finished-earlier"]')?.getAttribute('aria-expanded')==='true',
+    rows:!!document.querySelector(${sel(SPEC_ROW(completedLooseId))})})`);
+  check(ctx, 'Finished earlier closes again', !finishedClosed.expanded && !finishedClosed.rows, finishedClosed);
 
   // A fresh page gives the read controller a known A start for two successive
   // revision changes while a members read is in flight.
@@ -463,7 +471,7 @@ async function nextLanesDrillRun(ctx, ownedIds, hooks) {
   await H.installLaneBridge(ctx, { frame: F.inventoryFrame([revisionLanes[0]]), versions: {
     [F.L11_ID]: Object.fromEntries(revisionLanes.map(lane => [lane.detailRevision, lane])),
   }, holdRules: [{ laneId: F.L11_ID, membersLimit: 32, remaining: 2 }] });
-  await ctx.session.click(rowSelector(F.L11_ID));
+  await clickLane(ctx, F.L11_ID);
   await wait(ctx, `window.__nextLanes.pending.length === 1`, 'revision A members request held');
   for (const lane of revisionLanes.slice(1, 3)) {
     await setInventory(ctx, F.inventoryFrame([lane]));
@@ -471,16 +479,17 @@ async function nextLanesDrillRun(ctx, ownedIds, hooks) {
       await wait(ctx, `window.__nextLanes.calls.filter(call=>call.laneId===${sel(F.L11_ID)} && Number(call.options.membersLimit)===32).length === 2`, 'revision B members request restarted');
     }
   }
-  await wait(ctx, `!!document.querySelector('.next-lanes-retry[data-lane-id="${F.L11_ID}"][data-read-kind="members"]')`, 'Retry appears after repeated revisions');
+  await wait(ctx, `!!document.querySelector(${sel(LANE_RETRY(F.L11_ID))})`, 'Retry appears after repeated revisions');
   const revisionCalls = await ctx.session.eval(`window.__nextLanes.calls.filter(call=>call.laneId===${sel(F.L11_ID)} && Number(call.options.membersLimit)===32).length`);
   check(ctx, 'two successive revision changes fail closed and expose Retry', revisionCalls === 2, { revisionCalls });
   await ctx.session.eval('window.__nextLanesReleaseAll()');
-  await ctx.session.click(`.next-lanes-retry[data-lane-id="${F.L11_ID}"][data-read-kind="members"]`);
+  await ctx.session.click(LANE_RETRY(F.L11_ID));
   await wait(ctx, `window.__nextLanes.calls.some(call=>call.laneId===${sel(F.L11_ID)} && call.revision===${sel(F.REVISION_C)} && call.status==='resolved')`, 'Retry reads the current revision C');
-  await wait(ctx, 'document.querySelectorAll(".next-lanes-stop-open").length === 12 && !document.querySelector(".next-lanes-retry[data-read-kind=members]")', 'Retry reloads current revision');
+  await wait(ctx, `!!document.querySelector('.next-lanes-scroll [data-testid="next-lanes-lane"]') && !document.querySelector('.next-lanes-retry-line')`, 'Retry reloads current revision');
   const retryCall = await ctx.session.eval(`window.__nextLanes.calls.filter(call=>call.laneId===${sel(F.L11_ID)} && call.status==='resolved').at(-1)`);
-  check(ctx, 'Retry recovers the exact current revision and restores all stops', retryCall?.revision === F.REVISION_C
-    && await ctx.session.eval('document.querySelectorAll(".next-lanes-stop-open").length === 12'), retryCall);
+  const afterRetry = await laneGoals(ctx);
+  check(ctx, 'Retry recovers the exact current revision and draws all its goals', retryCall?.revision === F.REVISION_C
+    && afterRetry.stops.filter(stop => stop.goalId).length === 11, { retryCall, afterRetry });
 }
 
 async function nextQuestionsListRun(ctx, ownedIds, hooks) {
@@ -650,7 +659,7 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
   await openList(ctx, 103);
   await H.openQuestion(ctx, goalQ.question_id);
   await ctx.session.click(`.next-question-heading-link[data-testid="next-question-heading-${goalQ.question_id}"]`);
-  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-spec-title')?.textContent === ${sel(goalQuestionMember.title)}`, 'goal heading opens its fixture-titled spec after lanes card was closed');
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-hero-title')?.textContent === ${sel(goalQuestionMember.title)}`, 'goal heading opens its fixture-titled spec after lanes card was closed');
   await wait(ctx, `!!document.querySelector('.next-lanes-scroll .next-question-card[data-question-id="${goalQ.question_id}"]')`, 'goal question card mounts at spec level');
   const goalCardControls = await ctx.session.eval(`(() => {const card=document.querySelector('.next-lanes-scroll .next-question-card[data-question-id="${goalQ.question_id}"]');return !!card?.querySelector('.next-question-form')
     && !!card.querySelector('.next-question-skip') && !card.querySelector('[aria-label*="Voice"],button[class*="voice"]')})()`);
@@ -663,7 +672,7 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
   await openList(ctx, 103);
   await H.openQuestion(ctx, laneQ.question_id);
   await ctx.session.click(`.next-question-heading-link[data-testid="next-question-heading-${laneQ.question_id}"]`);
-  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-spec-title')?.textContent === ${sel(noGoalQuestionMember.title)}
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-hero-title')?.textContent === ${sel(noGoalQuestionMember.title)}
     && !document.querySelector('.lanes-card').hidden`, 'no-goal heading opens the visible lanes card at its spec');
   await wait(ctx, `!!document.querySelector('.next-lanes-scroll .next-question-card[data-question-id="${laneQ.question_id}"]')`, 'no-goal question card mounts at spec level');
   check(ctx, 'no-goal question card has an answer form with Skip and without voice controls', await ctx.session.eval(`(() => {const card=document.querySelector('.next-lanes-scroll .next-question-card[data-question-id="${laneQ.question_id}"]');return !!card?.querySelector('.next-question-form')
@@ -676,7 +685,7 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
   await openList(ctx, 103);
   await H.openQuestion(ctx, previewQ.question_id);
   await ctx.session.click(`.next-question-heading-link[data-testid="next-question-heading-${previewQ.question_id}"]`);
-  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-spec-title')?.textContent === ${sel(previewQuestionMember.title)}
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-hero-title')?.textContent === ${sel(previewQuestionMember.title)}
     && !document.querySelector('.lanes-card').hidden`, 'preview question opens the visible lanes card at its spec');
   const previewCardOk = await ctx.session.eval(`(() => {const card=document.querySelector('.next-lanes-scroll .next-question-card[data-question-id="${previewQ.question_id}"]');return !!card?.querySelector('.next-question-form')
     && !!card.querySelector('.next-question-skip') && !card.querySelector('[aria-label*="Voice"],button[class*="voice"]')})()`);
@@ -688,7 +697,7 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
   await openList(ctx, 103);
   await H.openQuestion(ctx, offQ.question_id);
   await ctx.session.click(`.next-question-heading-link[data-testid="next-question-heading-${offQ.question_id}"]`);
-  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-spec-title')?.textContent === ${sel(offPreviewQuestionMember.title)}
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-hero-title')?.textContent === ${sel(offPreviewQuestionMember.title)}
     && !document.querySelector('.lanes-card').hidden`, 'off-preview question opens the visible lanes card at its spec');
   const offCardOk = await ctx.session.eval(`(() => {const card=document.querySelector('.next-lanes-scroll .next-question-card[data-question-id="${offQ.question_id}"]');return !!card?.querySelector('.next-question-form')
     && !!card.querySelector('.next-question-skip') && !card.querySelector('[aria-label*="Voice"],button[class*="voice"]')})()`);
@@ -751,11 +760,11 @@ async function nextQuestionNoteRun(ctx, ownedIds, hooks) {
   check(ctx, 'producer receives selection and note', JSON.stringify(awaited).includes('A useful note') && JSON.stringify(awaited).includes('keep'));
   await H.cleanupHook(ctx, hooks.pop());
   await install(ctx, hooks, 1440, [lane], F.inventoryFrame([lane]));
-  await ctx.session.click(rowSelector(lane.inventory.lane_id));
+  await clickLane(ctx, lane.inventory.lane_id);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'`, 'note lane after reload');
-  await ctx.session.click(`.next-lanes-stop-open[data-goal-id="${lane.goals[0].goal_id}"]`);
+  await ctx.session.click(`.next-lanes-scroll [data-lanes-action="open-goal"][data-goal-id="${lane.goals[0].goal_id}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal'`, 'note goal after reload');
-  await ctx.session.click(`.next-lanes-member-title[data-spec-id="${specId}"]`);
+  await ctx.session.click(`[data-lanes-action="open-spec"][data-spec-id="${specId}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-you-said')?.textContent.includes('A useful note')`, 'note You said after reload');
   check(ctx, 'You said retains selection and note after reload', await ctx.session.eval(`(() => {const x=document.querySelector('.next-lanes-you-said')?.textContent||''; return x.includes('Keep') && x.includes('A useful note')})()`));
 }
@@ -770,13 +779,14 @@ async function nextQuestionAnswerRun(ctx, ownedIds, hooks) {
     questionSpecIds: [firstSpec, secondSpec], questionIdsBySpec: { [firstSpec]: [first.question_id], [secondSpec]: [second.question_id] } });
   await install(ctx, hooks, 1440, [lane], F.inventoryFrame([lane]));
   await wait(ctx, `document.querySelector('[aria-label="Questions (2)"]')`, 'two open questions');
-  await ctx.session.click(rowSelector(lane.inventory.lane_id));
+  await clickLane(ctx, lane.inventory.lane_id);
   await wait(ctx, 'document.querySelector(".next-lanes-scroll")?.dataset.level === "lane"', 'answer lane opens');
   await wait(ctx, 'document.querySelectorAll(".next-question-card").length === 1', 'question card mounted in lane');
   const initial = await ctx.session.eval(`(() => ({id:document.querySelector('.next-question-card')?.dataset.questionId,
     label:document.querySelector('.next-question-card-label')?.textContent,previous:!!document.querySelector('.next-question-prev'),next:!!document.querySelector('.next-question-next'),
     about:document.querySelector('.next-question-card .next-question-about')?.textContent||'',
-    beforeStops:!!document.querySelector('.next-question-cards')?.nextElementSibling?.classList.contains('next-lanes-stops')}))()`);
+    // As on the phone, a lane's question cards come before its goal groups.
+    beforeStops:(()=>{const q=document.querySelector('.next-lanes-question-cards'),g=document.querySelector('[data-testid^="next-lanes-lane-group-"]');return !!q&&!!g&&!!(q.compareDocumentPosition(g)&Node.DOCUMENT_POSITION_FOLLOWING);})()}))()`);
   const initialMemberSpec = initial.id === first.question_id ? firstSpec : secondSpec;
   const initialMemberTitle = lane.members.find(member=>member.spec_id===initialMemberSpec)?.title;
   check(ctx, 'two lane questions share one paged card with an observed starting question', initial.label === 'Question 1 of 2'
@@ -846,7 +856,7 @@ async function nextQuestionAnswerRun(ctx, ownedIds, hooks) {
   await wait(ctx, `document.querySelector('.lanes-card')?.hidden === true`, 'lanes card closes with the typed answer draft');
   await ctx.session.click('[aria-label="Atlas"]');
   await wait(ctx, `document.querySelector('.lanes-card')?.hidden === false`, 'lanes card reopens after preserving the typed draft');
-  await ctx.session.click(rowSelector(lane.inventory.lane_id));
+  await clickLane(ctx, lane.inventory.lane_id);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'`, 'answer lane reopens');
   await wait(ctx, `!!document.querySelector('.next-question-card[data-question-id="${first.question_id}"]')
     || !!document.querySelector('.next-question-card[data-question-id="${second.question_id}"]')`, 'a lane question card remounts after close');
@@ -884,24 +894,24 @@ async function nextQuestionAnswerRun(ctx, ownedIds, hooks) {
 
   const openQuestionLaneCard = await ctx.session.eval(`(() => {const card=document.querySelector('.next-question-card[data-question-id="${second.question_id}"]');return !!card?.classList.contains('is-attention') && !!card.querySelector('.next-question-form')})()`);
   check(ctx, 'the still-open question keeps its tinted answer card in the lane', openQuestionLaneCard);
-  await ctx.session.click(`.next-lanes-stop-open[data-goal-id="${lane.goals[0].goal_id}"]`);
+  await ctx.session.click(`.next-lanes-scroll [data-lanes-action="open-goal"][data-goal-id="${lane.goals[0].goal_id}"]`);
   await wait(ctx, 'document.querySelector(".next-lanes-scroll")?.dataset.level === "goal"', 'answered question goal view');
   const secondTitle = lane.members.find(member=>member.spec_id===secondSpec)?.title;
   const openAtGoal = await ctx.session.eval(`(() => {const card=document.querySelector('.next-question-card[data-question-id="${second.question_id}"]');
-    const needs=document.querySelector('.next-lanes-section-needs .next-lanes-member-title[data-spec-id="${secondSpec}"]');
+    const needs=document.querySelector('[data-testid="next-lanes-goal-group-needs"] [data-lanes-action="open-spec"][data-spec-id="${secondSpec}"]');
     return {card:!!card?.classList.contains('is-attention'),member:!!needs,about:card?.querySelector('.next-question-about')?.textContent||'',
       beforeNeeds:!!card&&!!needs&&!!(card.compareDocumentPosition(needs)&Node.DOCUMENT_POSITION_FOLLOWING)};})()`);
   check(ctx, 'the open question card sits before its Needs member with a tinted card and exact about-spec label',
     openAtGoal.card && openAtGoal.member && openAtGoal.about === secondTitle && openAtGoal.beforeNeeds,
     { ...openAtGoal, secondTitle });
-  await ctx.session.click(`.next-lanes-member-title[data-spec-id="${secondSpec}"]`);
+  await ctx.session.click(`[data-lanes-action="open-spec"][data-spec-id="${secondSpec}"]`);
   await wait(ctx, 'document.querySelector(".next-lanes-scroll")?.dataset.level === "spec"', 'open question spec view');
   const openAtSpec = await ctx.session.eval(`(() => ({card:document.querySelector('.next-question-card[data-question-id="${second.question_id}"]')?.classList.contains('is-attention') || false,
     form:!!document.querySelector('.next-question-card[data-question-id="${second.question_id}"] .next-question-form')}))()`);
   check(ctx, 'the open question is shown in a tinted answer card at spec level', openAtSpec.card && openAtSpec.form, openAtSpec);
   await ctx.session.click('.next-lanes-back');
   await wait(ctx, 'document.querySelector(".next-lanes-scroll")?.dataset.level === "goal"', 'return to answered question goal');
-  await ctx.session.click(`.next-lanes-member-title[data-spec-id="${firstSpec}"]`);
+  await ctx.session.click(`[data-lanes-action="open-spec"][data-spec-id="${firstSpec}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-you-said')?.textContent.includes(${sel(typed)})`, 'You said loads before reload');
   check(ctx, 'answered spec shows You said before reload', await ctx.session.eval(`document.querySelector('.next-lanes-you-said')?.textContent.includes(${sel(typed)})`));
 
@@ -910,11 +920,11 @@ async function nextQuestionAnswerRun(ctx, ownedIds, hooks) {
     questionSpecIds: [firstSpec, secondSpec], questionIdsBySpec: { [secondSpec]: [second.question_id] } });
   await H.cleanupHook(ctx, hooks.pop());
   await install(ctx, hooks, 1440, [lane], F.inventoryFrame([lane]));
-  await ctx.session.click(rowSelector(lane.inventory.lane_id));
+  await clickLane(ctx, lane.inventory.lane_id);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'`, 'lane opens after reload');
-  await ctx.session.click(`.next-lanes-stop-open[data-goal-id="${lane.goals[0].goal_id}"]`);
+  await ctx.session.click(`.next-lanes-scroll [data-lanes-action="open-goal"][data-goal-id="${lane.goals[0].goal_id}"]`);
   await wait(ctx, 'document.querySelector(".next-lanes-scroll")?.dataset.level === "goal"', 'goal opens after reload');
-  await ctx.session.click(`.next-lanes-member-title[data-spec-id="${firstSpec}"]`);
+  await ctx.session.click(`[data-lanes-action="open-spec"][data-spec-id="${firstSpec}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-you-said')?.textContent.includes(${sel(typed)})`, 'You said hydrates after reload');
   check(ctx, 'answered spec retains You said after reload', await ctx.session.eval(`document.querySelector('.next-lanes-you-said')?.textContent.includes(${sel(typed)})`));
 }
@@ -931,7 +941,7 @@ async function nextQuestionFocusRun(ctx, ownedIds, hooks) {
     questionIdsBySpec: { [specId]: [question.question_id] } });
   await install(ctx, hooks, 1440, [lane], F.inventoryFrame([lane]));
   await wait(ctx, `!!document.querySelector('[aria-label="Questions (1)"]')`, 'one durable question appears');
-  await ctx.session.click(rowSelector(lane.inventory.lane_id));
+  await clickLane(ctx, lane.inventory.lane_id);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'
     && !!document.querySelector('.next-lanes-scroll .next-question-card[data-question-id="${question.question_id}"] .next-question-option')`,
   'the lane card shows the question');
@@ -1168,34 +1178,33 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
   try {
     await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.L11_ID))})`, 'synthetic lane listed');
     await ctx.session.eval(`window.__stopLayoutTrace.intendedTarget = window.__stopLayoutTrace.describe(document.querySelector(${sel(rowSelector(F.L11_ID))}))`);
-    await realPointerClick(ctx, rowSelector(F.L11_ID));
+    await clickLane(ctx, F.L11_ID, true);
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' &&
-      document.querySelectorAll('.next-lanes-stop .next-lanes-nr.hatch').length >= 2`,
+      document.querySelectorAll('[data-testid="next-lanes-lane-group-blocked"] .next-lanes-goalrow').length >= 2`,
       'lane detail with at least two blocked goals');
     await wait(ctx, `!document.querySelector('[data-testid="next-lanes-stack"]')`, 'the push is over');
     const result = await ctx.session.eval(`(() => {
       const bounds = element => element?.getBoundingClientRect().toJSON();
       const head = bounds(document.querySelector('.next-lanes-head'));
-      const rows = [...document.querySelectorAll('.next-lanes-stop')]
-        .filter(row => row.querySelector('.next-lanes-nr.hatch')).slice(0, 2).map(row => ({
+      // The phone's goal row: its mark, then the title and its age on one line, the bar under them.
+      const rows = [...document.querySelectorAll('[data-testid="next-lanes-lane-group-blocked"] .next-lanes-goalrow')].slice(0, 2).map(row => ({
           row: bounds(row),
-          ring: bounds(row.querySelector('.next-lanes-stophead .next-lanes-nr')),
-          size: row.querySelector('.next-lanes-stophead .next-lanes-nr').dataset.size,
-          label: bounds(row.querySelector('.next-lanes-stophead .gt')),
-          word: bounds(row.querySelector('.next-lanes-stop-word')),
+          ring: bounds(row.querySelector('.next-lanes-im')),
+          label: bounds(row.querySelector('.next-lanes-goalrow-title')),
+          word: bounds(row.querySelector('.next-lanes-goalrow-age')),
         }));
       return { width: innerWidth, height: innerHeight, head, rows };
     })()`);
     await ctx.session.screenshot(path.join(ctx.report.dir, 'next-blocked-lanes-654x573.png'));
     const { width, height, head, rows } = result;
-    check(ctx, '654×573 blocked stops are ordered below the lane head with the ring, the title and the word each inside the row and in a line',
+    check(ctx, '654×573 blocked goal rows are ordered below the lane head with the mark, the title and the age each inside the row and in a line',
       width === 654 && height === 573 && rows.length === 2 && rows.every((entry, index) => {
         const { row, ring, label, word } = entry;
         const boxes = [ring, label, ...(word ? [word] : [])];
         return row.top >= (index ? rows[index - 1].row.bottom - 1 : head.bottom - 1) &&
           ring.right <= label.left + 1 && (!word || label.right <= word.left + 1) &&
           boxes.every(box => box.top >= row.top - 1 && box.bottom <= row.bottom + 1 && box.right <= row.right + 1);
-      }) && rows.every(entry => ['26', '36'].includes(entry.size)), result);
+      }), result);
   } catch (error) {
     try {
       const evidence = await ctx.session.eval(`(() => ({
@@ -1203,9 +1212,9 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
         pointers:window.__stopLayoutTrace?.pointers || [], clicks:window.__stopLayoutTrace?.clicks || [],
         viewLevel:document.querySelector('.next-lanes-scroll')?.dataset.level || null,
         firstFullRead:window.__stopLayoutTrace?.fullReads[0] || null,
-        badges:[...document.querySelectorAll('.next-lanes-stop .next-lanes-nr.hatch')].map(badge => ({
-          text:badge.textContent.trim(), title:badge.closest('.next-lanes-stop')?.querySelector('.gt')?.textContent.trim() || null,
-          bounds:badge.getBoundingClientRect().toJSON()}))
+        badges:[...document.querySelectorAll('[data-testid="next-lanes-lane-group-blocked"] .next-lanes-goalrow')].map(row => ({
+          text:row.textContent.trim(), title:row.dataset.goalTitle || null,
+          bounds:row.getBoundingClientRect().toJSON()}))
       }))()`);
       require('node:fs').writeFileSync(path.join(ctx.report.dir, 'next-lanes-stop-layout-failure.json'), JSON.stringify(evidence, null, 2));
       ctx.report.note('lanes stop layout failure evidence: next-lanes-stop-layout-failure.json');
@@ -1244,33 +1253,49 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
     const states = lanesMapStates(entries, drawn.width);
     const plan = states.plans[open], want = states.at[open];
     const rel = id => ({ x: Math.round(want[id].x * 1000) / 1000, y: Math.round(want[id].y * 1000) / 1000 });
-    const ids = Object.keys(want).sort();
+    // Option A: the outer places the plan steps back while an inner project is open fade out and, at rest, are not drawn.
+    const back = (states.back && states.back[open]) || [];
+    const ids = Object.keys(want).filter(id => !back.includes(id)).sort();
     const same = JSON.stringify(Object.keys(drawn.nodes).sort()) === JSON.stringify(ids)
       && ids.every(id => Math.abs(drawn.nodes[id].x - rel(id).x) <= 1.5 && Math.abs(drawn.nodes[id].y - rel(id).y) <= 1.5);
-    check(ctx, `${label}: every drawn place is where the shared plan puts it, with the map's height`, same && drawn.open === open
-      && Math.abs(drawn.height - plan.height) <= 1, { drawn, height: plan.height, want: Object.fromEntries(ids.map(id => [id, rel(id)])) });
+    check(ctx, `${label}: every drawn place is where the shared plan puts it, the places it steps back are not drawn, with the map's height`,
+      same && back.every(id => !drawn.nodes[id]) && drawn.open === open && Math.abs(drawn.height - plan.height) <= 1,
+      { drawn, height: plan.height, back, want: Object.fromEntries(ids.map(id => [id, rel(id)])) });
   };
   for (const theme of ['dark', 'light', 'cosmic']) {
     await ctx.session.eval(`document.documentElement.dataset.theme=${sel(theme)}; true`);
     await ctx.session.eval(`window.__nextLanesCloseLanes?.(); true`).catch(() => null);
     await wait(ctx, `document.documentElement.dataset.theme === ${sel(theme)} && !!document.querySelector('[data-testid="next-lanes-home"]')`, `${theme} first page`);
+    if (await ctx.session.eval(`document.querySelector('[data-testid="next-lanes-fold-quiet"]')?.getAttribute('aria-expanded') === 'true'`)) {
+      await ctx.session.click('[data-testid="next-lanes-fold-quiet"]');
+      await wait(ctx, `!document.querySelector('[data-testid="next-lanes-fold-quiet-rows"]')`, 'Quiet lanes closes');
+    }
     const sizes = await ctx.session.eval(`(() => { const r = s => document.querySelector(s)?.getBoundingClientRect().toJSON();
       const w = selector => [...document.querySelectorAll(selector)].map(n => Math.round(n.getBoundingClientRect().width));
       const scroll = document.querySelector('.next-lanes-scroll'), pad = getComputedStyle(scroll);
       const room = scroll.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight);
       return { card: r('.lanes-card'), map: r('[data-testid="next-lanes-map"]'), scrollbar: scroll.offsetWidth - scroll.clientWidth,
-        room, roomLeft: scroll.getBoundingClientRect().left + scroll.clientLeft + parseFloat(pad.paddingLeft), cardMarks: w('.next-lanes-card-mark .next-lanes-mk'),
-        projectMarks: w('.next-lanes-phead .next-lanes-cluster'), goalRings: w('.next-lanes-gline .next-lanes-nr'),
+        room, roomLeft: scroll.getBoundingClientRect().left + scroll.clientLeft + parseFloat(pad.paddingLeft), cardMarks: w('.next-lanes-card [data-testid^="next-lanes-badge-"]'),
+        projectMarks: w('.next-lanes-phead .next-lanes-pmark'),
         counts: document.querySelector('[data-testid="next-lanes-counts"]')?.textContent || null,
-        projects: [...document.querySelectorAll('.next-lanes-pgroup')].map(n => n.dataset.projectId) }; })()`);
+        projects: [...document.querySelectorAll('.next-lanes-pgroup')].map(n => n.dataset.projectId),
+        quietOpen: document.querySelector('[data-testid="next-lanes-fold-quiet"]')?.getAttribute('aria-expanded') === 'true' }; })()`);
     check(ctx, `${theme}: the card is 480 wide and the map is 440 wide, narrower only by a classic scrollbar, and centred in the room the list has`,
       Math.abs(sizes.card.width - 480) <= 1 && Math.abs(sizes.map.width - Math.min(440, sizes.room)) <= 1
       && (sizes.scrollbar > 0 || Math.abs(sizes.map.width - 440) <= 1)
       && Math.abs((sizes.map.left + sizes.map.width / 2) - (sizes.roomLeft + sizes.room / 2)) <= 2, sizes);
-    check(ctx, `${theme}: lane cards carry a 36 mark, project headings a 20 mark and goal lines an 18 ring`,
-      sizes.cardMarks.length > 0 && sizes.cardMarks.every(width => width === 36) && sizes.projectMarks.length === 2
-      && sizes.projectMarks.every(width => width === 20) && sizes.goalRings.length > 0 && sizes.goalRings.every(width => width === 18)
-      && JSON.stringify(sizes.projects.sort()) === JSON.stringify([F.PROJECT_ONE_ID, F.PROJECT_TWO_ID]), sizes);
+    // Project two's only lane is quiet, so while Quiet lanes is closed only project one has a heading, as on the phone.
+    check(ctx, `${theme}: with Quiet lanes closed, lane cards carry a 36 badge and the one project heading a 20 mark`,
+      !sizes.quietOpen && sizes.cardMarks.length > 0 && sizes.cardMarks.every(width => width === 36) && sizes.projectMarks.length === 1
+      && sizes.projectMarks.every(width => width === 20) && JSON.stringify(sizes.projects) === JSON.stringify([F.PROJECT_ONE_ID]), sizes);
+    // Opened, the fold lists project two's lane as a row with its 26 quiet mark; a quiet project has no heading in the fold.
+    await ctx.session.click('[data-testid="next-lanes-fold-quiet"]');
+    await wait(ctx, `!!document.querySelector(${sel(`[data-testid="next-lanes-fold-row-${F.ORDINARY_B_ID}"]`)})`, 'Quiet lanes opens');
+    const folded = await ctx.session.eval(`(() => { const row = document.querySelector(${sel(`[data-testid="next-lanes-fold-row-${F.ORDINARY_B_ID}"]`)});
+      return { mark: Math.round(row.querySelector('.next-lanes-qring').getBoundingClientRect().width),
+        headings: [...document.querySelectorAll('.next-lanes-pgroup')].map(n => n.dataset.projectId) }; })()`);
+    check(ctx, `${theme}: with Quiet lanes open, project two's lane is a fold row with a 26 quiet mark and project two has no heading`,
+      folded.mark === 26 && !folded.headings.includes(F.PROJECT_TWO_ID), folded);
     await comparePlan('', `${theme} closed map`);
     await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-projects-${theme}-closed.png`));
     await realPointerClick(ctx, nodeOf(F.PROJECT_ONE_ID));
@@ -1279,20 +1304,17 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
     await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-projects-${theme}-open.png`));
     await realPointerClick(ctx, nodeOf(F.L11_ID));
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'lane page after the push');
-    await wait(ctx, `document.querySelectorAll('.next-lanes-stop').length >= 11`, 'lane stops after the members read');
+    await wait(ctx, `!!document.querySelector('.next-lanes-scroll [data-testid="next-lanes-lane"] .next-lanes-goalrow')`, 'lane goal rows after the members read');
     const page = await ctx.session.eval(`(() => { const r = s => document.querySelector(s)?.getBoundingClientRect().toJSON();
-      const kind = { done: 'solid', working: 'live', moving: 'open' };
-      const stops = [...document.querySelectorAll('.next-lanes-stop')]; const last = stops.length - 1;
-      return { hero: Math.round(r('.next-lanes-hero .next-lanes-mk').width), crumb: document.querySelector('[data-testid="next-lanes-crumb"]')?.textContent || '',
+      return { hero: Math.round(r('[data-testid="next-lanes-hero-badge"]').width), crumb: document.querySelector('[data-testid="next-lanes-crumb"]')?.textContent || '',
         title: document.querySelector('.next-lanes-hero-title')?.textContent || '',
-        stops: stops.map((stop, index) => { const cls = [...stop.classList].find(name => name.startsWith('s-')).slice(2); const rail = stop.querySelector('.next-lanes-trail');
-          return { cls, big: stop.classList.contains('big'), ring: Math.round(stop.querySelector('.next-lanes-stophead .next-lanes-nr').getBoundingClientRect().width),
-            rail: rail ? rail.dataset.kind : null, want: index === last && cls !== 'working' ? null : (kind[cls] || 'faint') }; }) }; })()`);
-    check(ctx, `${theme}: the lane page head mark is 34, its crumb names the project, and every stop's ring is 36 for a lead goal and 26 otherwise`,
+        rows: [...document.querySelectorAll('.next-lanes-scroll .next-lanes-goalrow')].map(row => ({ cls: [...row.classList].find(name => name.startsWith('g-'))?.slice(2),
+          mark: row.querySelector('.next-lanes-im')?.dataset.kind || null, group: row.closest('[data-testid^="next-lanes-lane-group-"]')?.dataset.testid.replace('next-lanes-lane-group-', '') || null })) }; })()`);
+    // The phone's lane page: a 34 head badge, the project in the crumb, and each goal row in the group of its class with its mark.
+    const MARK = { working: 'working', moving: 'in_progress', blocked: 'blocked', waiting: 'waiting', queued: 'next' };
+    check(ctx, `${theme}: the lane page head badge is 34, its crumb names the project, and every goal row sits in its class's group with its mark`,
       page.hero === 34 && page.title === 'Fixture lane eleven' && page.crumb.startsWith('Fixture project one · ')
-      && page.stops.every(stop => stop.ring === (stop.big ? 36 : 26)), page);
-    check(ctx, `${theme}: each road segment's data-kind follows its goal: solid done, live working, open moving, faint otherwise`,
-      page.stops.every(stop => stop.rail === stop.want), page);
+      && page.rows.length > 0 && page.rows.every(row => row.group === row.cls && row.mark === MARK[row.cls]), page);
     await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-projects-${theme}-lane.png`));
     await ctx.session.click('.next-lanes-back');
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'all' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'back to the first page');
@@ -1312,7 +1334,7 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
           && screens.every(n => n.offsetLeft === 0 && n.offsetTop === 0 && n.offsetWidth === stack.clientWidth && n.offsetHeight === stack.clientHeight); })(),
       boxes: screens.map(n => { const r = n.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; }), cardBox: [Math.round(card.left), Math.round(card.top), Math.round(card.right), Math.round(card.bottom)] });
     if (window.__headProbe.length >= 400) clearInterval(window.__headTimer); }, 8); true`);
-  await realPointerClick(ctx, rowSelector(F.ORDINARY_B_ID));
+  await clickLane(ctx, F.ORDINARY_B_ID, true);
   ctx.report.note('after press: ' + JSON.stringify(await ctx.session.eval(`({level: document.querySelector('.next-lanes-scroll')?.dataset.level, stack: !!document.querySelector('[data-testid="next-lanes-stack"]'), n: window.__headProbe.length, moving: window.__headProbe.filter(r => r.moving).length, raf: typeof requestAnimationFrame, vis: document.visibilityState})`)));
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]') && window.__headProbe.some(row => row.moving)`, 'transition sampled');
   const probe = await ctx.session.eval('clearInterval(window.__headTimer), window.__headProbe');
@@ -1322,16 +1344,28 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
   // With motion on, going back puts the first page where it was left.
   await ctx.session.click('.next-lanes-back');
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'all' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'back to the first page for the scroll check');
-  const room = await ctx.session.eval(`(() => { const n = document.querySelector('.next-lanes-scroll'); n.scrollTop = 120; return { top: n.scrollTop, max: n.scrollHeight - n.clientHeight }; })()`);
-  // Clicking scrolls the row into view first, so the offset to come back to is the one at the press.
-  await ctx.session.eval(`document.addEventListener('pointerdown', () => { window.__topAtPress = document.querySelector('.next-lanes-scroll').scrollTop; }, { capture: true, once: true }); true`);
-  await realPointerClick(ctx, rowSelector(F.ORDINARY_B_ID));
-  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'lane page for the scroll check');
-  const pressedAt = await ctx.session.eval('window.__topAtPress');
-  await ctx.session.click('.next-lanes-back');
-  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'all' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'first page again');
-  const restored = await ctx.session.eval(`document.querySelector('.next-lanes-scroll').scrollTop`);
-  check(ctx, 'with motion on, going back leaves the first page scrolled where it was', room.top === 120 && pressedAt > 0 && restored === pressedAt, { room, pressedAt, restored });
+  // This fixture's first page fits the card at full height, so for this one check only the window is made shorter (the
+  // width, and with it every layout breakpoint, stays) and put back afterwards, also when the check fails.
+  const metrics = await ctx.session.eval('({ width: innerWidth, height: innerHeight })');
+  await ctx.session.send('Emulation.setDeviceMetricsOverride', { width: metrics.width, height: 560, deviceScaleFactor: 1, mobile: false });
+  try {
+    await wait(ctx, 'innerHeight === 560', 'the short height applied');
+    await ctx.session.eval('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+    const max = await ctx.session.eval(`(() => { const n = document.querySelector('.next-lanes-scroll'); return n.scrollHeight - n.clientHeight; })()`);
+    check(ctx, 'the scroll check has room: the first page can scroll at least 120 at the short height', max >= 120, { max, metrics });
+    const room = await ctx.session.eval(`(() => { const n = document.querySelector('.next-lanes-scroll'); n.scrollTop = 120; return { top: n.scrollTop, max: n.scrollHeight - n.clientHeight }; })()`);
+    // Clicking scrolls the row into view first, so the offset to come back to is the one at the press.
+    await ctx.session.eval(`document.addEventListener('pointerdown', () => { window.__topAtPress = document.querySelector('.next-lanes-scroll').scrollTop; }, { capture: true, once: true }); true`);
+    await clickLane(ctx, F.ORDINARY_B_ID, true);
+    await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'lane page for the scroll check');
+    const pressedAt = await ctx.session.eval('window.__topAtPress');
+    await ctx.session.click('.next-lanes-back');
+    await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'all' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'first page again');
+    const restored = await ctx.session.eval(`document.querySelector('.next-lanes-scroll').scrollTop`);
+    check(ctx, 'with motion on, going back leaves the first page scrolled where it was', room.top === 120 && pressedAt > 0 && restored === pressedAt, { room, pressedAt, restored });
+  } finally {
+    await ctx.session.send('Emulation.setDeviceMetricsOverride', { width: metrics.width, height: metrics.height, deviceScaleFactor: 1, mobile: false });
+  }
 }
 
 // The synthetic wait the phone fixture `lanes:readable_wait` and its simulator readback also show.
@@ -1366,26 +1400,32 @@ function waitingLane(state, { stored = false, blocker = false } = {}) {
 
 async function waitingPage(ctx) {
   return ctx.session.eval(`(() => ({
-    stops:[...document.querySelectorAll('.next-lanes-stop')].map(stop => ({goalId:stop.querySelector('.next-lanes-stop-open')?.dataset.goalId || null,
-      cls:[...stop.classList].find(name => name.startsWith('s-'))})),
-    sections:[...document.querySelectorAll('.next-lanes-section')].map(n => [...n.classList].find(name => name.startsWith('next-lanes-section-') && name !== 'next-lanes-section-toggle')),
-    facts:Object.fromEntries([...document.querySelectorAll('.next-lanes-fact')].map(n => [n.querySelector('.next-lanes-fact-label')?.textContent || '', n.querySelector('.next-lanes-fact-value')?.textContent || ''])),
-    stage:document.querySelector('.next-lanes-stage')?.textContent || null,
-    rowStages:[...document.querySelectorAll('.next-lanes-member-stage')].map(n => n.textContent),
+    stops:[...document.querySelectorAll('.next-lanes-scroll .next-lanes-goalrow')].map(row => ({goalId:row.dataset.goalId || null,
+      cls:[...row.classList].find(name => name.startsWith('g-'))})),
+    groups:[...document.querySelectorAll('.next-lanes-scroll [data-testid^="next-lanes-goal-group-"]')].map(n => n.dataset.testid.replace('next-lanes-goal-group-', '')),
+    facts:Object.fromEntries([...document.querySelectorAll('.next-lanes-scroll [data-testid^="next-lanes-spec-fact-"]')].map(n => [n.querySelector('.next-lanes-factrow-label')?.textContent || '', n.querySelector('.next-lanes-factrow-text')?.textContent || ''])),
+    stage:document.querySelector('[data-testid="next-lanes-item-stage"]')?.textContent || null,
+    rowKinds:[...document.querySelectorAll('.next-lanes-scroll .next-lanes-itemrow')].map(n => [...n.classList].find(name => name.startsWith('k-'))?.slice(2)),
   }))()`);
+}
+
+/** An idle lane is a row of the Quiet lanes fold, as on the phone (D25): open it, then wait for the lane's row. */
+async function listedLane(ctx, laneId, label) {
+  await openFolds(ctx);
+  await wait(ctx, `!!document.querySelector(${sel(rowSelector(laneId))})`, label);
 }
 
 async function openWaitingItem(ctx, lane) {
   const goalId = lane.goals[0].goal_id, specId = lane.members[0].spec_id;
-  await ctx.session.click(rowSelector(F.ORDINARY_A_ID));
-  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && document.querySelectorAll('.next-lanes-stop').length === 2`, 'waiting lane stops');
+  await clickLane(ctx, F.ORDINARY_A_ID);
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && document.querySelectorAll('.next-lanes-scroll .next-lanes-goalrow').length === 2`, 'waiting lane goal rows');
   const lanePage = await waitingPage(ctx);
   await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-${lane.members[0].status}-${lane.members[0].expected_wait.state}-lane.png`));
-  await ctx.session.click(`.next-lanes-stop-open[data-goal-id="${goalId}"]`);
-  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal' && !!document.querySelector('.next-lanes-member-title[data-spec-id="${specId}"]')`, 'waiting goal');
+  await ctx.session.click(`.next-lanes-scroll [data-lanes-action="open-goal"][data-goal-id="${goalId}"]`);
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal' && !!document.querySelector('[data-lanes-action="open-spec"][data-spec-id="${specId}"]')`, 'waiting goal');
   const goalPage = await waitingPage(ctx);
   await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-${lane.members[0].status}-${lane.members[0].expected_wait.state}-goal.png`));
-  await ctx.session.click(`.next-lanes-member-title[data-spec-id="${specId}"]`);
+  await ctx.session.click(`[data-lanes-action="open-spec"][data-spec-id="${specId}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec'`, 'waiting item');
   const itemPage = await waitingPage(ctx);
   await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-${lane.members[0].status}-${lane.members[0].expected_wait.state}-item.png`));
@@ -1395,51 +1435,133 @@ async function openWaitingItem(ctx, lane) {
 async function nextLanesWaitingRun(ctx, _ownedIds, hooks) {
   const lane = waitingLane('waiting');
   await install(ctx, hooks, 1440, [lane], F.inventoryFrame([lane]));
-  await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.ORDINARY_A_ID))})`, 'waiting lane row');
+  await listedLane(ctx, F.ORDINARY_A_ID, 'waiting lane row');
   const row = await rowState(ctx, F.ORDINARY_A_ID);
-  check(ctx, 'the mixed lane keeps its ordinary activity and its row still reads waiting until the review day',
-    lane.inventory.waiting.activity === 'idle' && /waiting until Jan 8/.test(row?.text || '') && !/blocked/.test(row?.text || ''), row);
+  // D25: an idle lane is a fold row with its title and age; it no longer carries a "waiting until" line.
+  check(ctx, 'the mixed lane keeps its ordinary activity, so home lists it in Quiet lanes, not as blocked',
+    lane.inventory.waiting.activity === 'idle' && row && !row.card && !/blocked/i.test(row.text || ''), row);
   const shown = await openWaitingItem(ctx, lane);
   check(ctx, 'the all-waiting goal moves after the actionable goal and draws as waiting',
-    json(shown.lanePage.stops) === json([{ goalId: lane.goals[1].goal_id, cls: 's-queued' }, { goalId: shown.goalId, cls: 's-waiting' }]), shown.lanePage);
-  check(ctx, 'the goal lists its item under Waiting, not Blocked', shown.goalPage.sections.includes('next-lanes-section-waiting')
-    && !shown.goalPage.sections.includes('next-lanes-section-blocked'), shown.goalPage);
-  check(ctx, 'the item shows the wait and the shipped fact beside its raw reason', /^Until Jan 8 · Thirty-day comparison\.$/.test(shown.itemPage.facts.Waiting || '')
+    json(shown.lanePage.stops) === json([{ goalId: lane.goals[1].goal_id, cls: 'g-queued' }, { goalId: shown.goalId, cls: 'g-waiting' }]), shown.lanePage);
+  check(ctx, 'the goal lists its item under Waiting, not Blocked', shown.goalPage.groups.includes('waiting')
+    && !shown.goalPage.groups.includes('blocked'), shown.goalPage);
+  // The phone's words: the wait as the daemon sends it.
+  check(ctx, 'the item shows the wait and the shipped fact beside its raw reason', shown.itemPage.facts.Waiting === `Until ${WAIT.until} · ${WAIT.reason}`
     && shown.itemPage.facts.Shipped === 'release-fixture' && !('Review' in shown.itemPage.facts), shown.itemPage);
-  check(ctx, 'the waiting item and its goal row read Waiting, not Blocked', shown.itemPage.stage === 'Waiting'
-    && shown.goalPage.rowStages.includes('Waiting') && !shown.goalPage.rowStages.includes('Blocked'), { item: shown.itemPage.stage, rows: shown.goalPage.rowStages });
+  check(ctx, 'the waiting item reads Waiting and its goal row is a waiting item, not a blocked one', shown.itemPage.stage === 'Waiting'
+    && shown.goalPage.rowKinds.includes('waiting') && !shown.goalPage.rowKinds.includes('blocked'), { item: shown.itemPage.stage, rows: shown.goalPage.rowKinds });
 
   const due = waitingLane('due');
   await install(ctx, hooks, 1440, [due], F.inventoryFrame([due]));
-  await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.ORDINARY_A_ID))})`, 'due lane row');
+  await listedLane(ctx, F.ORDINARY_A_ID, 'due lane row');
   const returned = await openWaitingItem(ctx, due);
   check(ctx, 'a due wait sends no view fields, so the goal keeps its raw place and its item is Blocked with a Review fact',
-    returned.lanePage.stops[0].goalId === returned.goalId && returned.goalPage.sections.includes('next-lanes-section-blocked')
-    && !returned.goalPage.sections.includes('next-lanes-section-waiting')
-    && /^Wait due · was until Jan 8 · Thirty-day comparison\.$/.test(returned.itemPage.facts.Review || '') && !('Waiting' in returned.itemPage.facts),
+    returned.lanePage.stops[0].goalId === returned.goalId && returned.goalPage.groups.includes('blocked')
+    && !returned.goalPage.groups.includes('waiting')
+    && returned.itemPage.facts.Review === `Wait due · was until ${WAIT.until} · ${WAIT.reason}` && !('Waiting' in returned.itemPage.facts),
     returned);
   check(ctx, 'a returned wait is a real blocker again: its item reads Blocked', returned.itemPage.stage === 'Blocked', returned.itemPage.stage);
   for (const stored of [false, true]) {
     const mixed = waitingLane('waiting', { stored, blocker: true });
     await install(ctx, hooks, 1440, [mixed], F.inventoryFrame([mixed]));
-    await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.ORDINARY_A_ID))})`, 'mixed lane row');
+    await listedLane(ctx, F.ORDINARY_A_ID, 'mixed lane row');
     const page = await openWaitingItem(ctx, mixed);
     check(ctx, `mixed goal preserves one independent blocker (stored=${stored})`,
-      page.goalPage.rowStages.filter(stage => stage === 'Blocked').length === 1
-      && page.goalPage.rowStages.filter(stage => stage === 'Waiting').length === 1
+      page.goalPage.rowKinds.filter(kind => kind === 'blocked').length === 1
+      && page.goalPage.rowKinds.filter(kind => kind === 'waiting').length === 1
       && page.itemPage.stage === 'Waiting' && page.itemPage.facts.Waiting.includes(WAIT.reason)
       && (!stored || page.itemPage.facts.Waiting.includes(WAIT.until)), page);
   }
   const review = waitingLane('due', { stored: true });
   await install(ctx, hooks, 1440, [review], F.inventoryFrame([review]));
-  await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.ORDINARY_A_ID))})`, 'stored review row');
+  await listedLane(ctx, F.ORDINARY_A_ID, 'stored review row');
   const page = await openWaitingItem(ctx, review);
   check(ctx, 'a stored review stays visible with its check time', page.itemPage.stage === 'Review due'
-    && page.itemPage.facts.Review.includes(WAIT.until) && page.goalPage.sections.includes('next-lanes-section-needs'), page);
+    && page.itemPage.facts.Review.includes(WAIT.until) && page.goalPage.groups.includes('needs'), page);
 
 }
 
+// The shared side-by-side fleet (next_lanes_side_by_side.js) in Dark and Light: the map closed, each inner project, the
+// switch between them, an outer project, then a lane, a goal, an item and the updates list, each pictured for the
+// packet beside the phone's. Every map state, closed and each of the fixture's projects open, shows the places, +N and project
+// name the shared plan shows, has inner and outer labels, and no outer label or project name overlaps another label.
+async function nextLanesSideBySideRun(ctx, _ownedIds, hooks) {
+  const S = require('./next_lanes_side_by_side');
+  const fixture = S.shiftStamps(S.sideBySideFixture(), Date.now());
+  await install(ctx, hooks, 1440, fixture.lanes, fixture.frame, { versions: fixture.versions });
+  await sideBySideJourney(ctx, fixture);
+}
+
+async function sideBySideJourney(ctx, fixture) {
+  const S = require('./next_lanes_side_by_side');
+  // The feed is the fixture daemon's, answered in the page as the phone harness answers it.
+  await ctx.session.eval(`(() => {
+    const daemon = (${S.feedDaemon.toString()})(${json(fixture.feed)}, ${json(fixture.frame)});
+    window.__sideBySideFeed = daemon;
+    window.cc.workLanesUpdates = request => daemon.read(request);
+    window.cc.workLanesUpdatesSeen = request => daemon.mark(request);
+    return true;
+  })()`);
+  await ctx.session.eval(`window.__nextLanesSetInventory(window.__sideBySideFeed.inventory())`);
+  await wait(ctx, `!!document.querySelector('[data-testid="updates-tile-all"]')`, 'the updates tile shows the fixture feed');
+  const id = key => `wp-fixture-sbs-${key}`;
+  const mapOpen = value => wait(ctx, `document.querySelector('[data-testid="next-lanes-map"]')?.dataset.open === ${sel(value)}`, `map open on ${value || 'nothing'}`);
+  const level = value => wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === ${sel(value)} && !document.querySelector('[data-testid="next-lanes-stack"]')`, `${value} screen`);
+  const shot = name => ctx.session.screenshot(path.join(ctx.report.dir, `side-by-side-${name}.png`));
+  const press = async selector => { if (await ctx.session.click(selector) !== true) throw new Error(`nothing to press: ${selector}`); };
+  const sameList = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const mapState = async (theme, key) => {
+    const probe = await ctx.session.eval(`(${S.mapProbe.toString()})()`);
+    const want = S.expectedMap(fixture.frame, probe.width)[key];
+    const ring = name => probe.labels.filter(label => label.ring === name);
+    const found = { open: probe.open, width: probe.width, places: probe.places, chips: probe.chips, want,
+      inner: ring('in').length, outer: ring('out').length, names: ring('name').map(label => label.text), overlaps: S.mapLabelOverlaps(probe.labels) };
+    check(ctx, `${theme}, ${key ? `${key.replace(id(''), '')} open` : 'map closed'}: the plan's places, +N and name are drawn, inner and outer labels show, and no drawn outer name overlaps a drawn inner name or a project name`,
+      !!want && probe.open === key && sameList(probe.places, want.places) && sameList(probe.chips, want.chips)
+      && found.inner > 0 && found.outer > 0 && sameList(found.names, want.name ? [want.name] : []) && found.overlaps.length === 0, found);
+  };
+  // Pictures are taken in three of the states the walk checks.
+  const pictured = { '': '1-home', atlas: '2-inner-open', beacon: '3-inner-switched', quarry: '4-outer-open' };
+  for (const theme of ['dark', 'light']) {
+    await ctx.session.eval(`document.documentElement.dataset.theme=${sel(theme)}; true`);
+    await wait(ctx, `document.documentElement.dataset.theme === ${sel(theme)} && !!document.querySelector('[data-testid="next-lanes-home"]')`, `${theme} home`);
+    await mapOpen('');
+    await mapState(theme, '');
+    await shot(`${theme}-${pictured['']}`);
+    for (const [key] of S.PROJECTS) {
+      await press(`[data-testid="next-lanes-map-project-${id(key)}"]`);
+      await mapOpen(id(key));
+      await mapState(theme, id(key));
+      if (pictured[key]) await shot(`${theme}-${pictured[key]}`);
+    }
+    await press('[data-testid="next-lanes-map-hub"]');
+    await mapOpen('');
+    const lane = fixture.lanes[0], goal = lane.sbsGoals[0];
+    await clickLane(ctx, lane.inventory.lane_id);
+    await level('lane');
+    await wait(ctx, `!!document.querySelector('.next-lanes-scroll [data-lanes-action="open-goal"][data-goal-id=${sel(goal.goal_id)}]')`, 'the lane lists its goals');
+    await shot(`${theme}-5-lane`);
+    await press(`.next-lanes-scroll [data-lanes-action="open-goal"][data-goal-id=${sel(goal.goal_id)}]`);
+    await level('goal');
+    await wait(ctx, `!!document.querySelector('.next-lanes-scroll [data-lanes-action="open-spec"][data-spec-id]')`, 'the goal lists its items');
+    await shot(`${theme}-6-goal`);
+    await press('.next-lanes-scroll [data-lanes-action="open-spec"][data-spec-id]');
+    await level('spec');
+    await shot(`${theme}-7-item`);
+    for (const next of ['goal', 'lane', 'all']) { await press('.next-lanes-back'); await level(next); }
+    await press('[data-testid="updates-tile-all"]');
+    await level('updates');
+    await wait(ctx, `document.querySelectorAll('[data-testid="updates-list-all"] .next-lanes-update').length > 0`, 'the updates list shows its first page');
+    await shot(`${theme}-8-updates`);
+    await press('.next-lanes-back');
+    await level('all');
+  }
+  await ctx.session.eval(`document.documentElement.dataset.theme='dark'; true`);
+}
+
 module.exports = {
+  sideBySideJourney,
+  nextLanesSideBySide: isolated(nextLanesSideBySideRun),
   nextLanesProjects: isolated(nextLanesProjectsRun),
   nextLanesRoot: isolated(nextLanesRootRun),
   nextLanesDrill: isolated(nextLanesDrillRun),

@@ -31,6 +31,7 @@ const { createLaneReads } = require('./lane_reads');
 const { createQuestions } = require('./questions');
 const { createQuestionNotifications } = require('./question_notifications');
 const { mountLanesCard, renderLaneIcon } = require('./lanes');
+const { createLaneFeed } = require('./lanes_updates');
 const { applyVersionedConnectionState } = require('../chat_stream_connection_state');
 const { mountChatList, PENCIL, TRASH } = require('./chat_list');
 const { isProtectedAssistant } = require('../chat_presentation');
@@ -66,6 +67,8 @@ let pendingLaneLink = new URLSearchParams(location.search).get('lane');
 let ordinaryThreadLink = null;
 let pendingThreadLink = new URLSearchParams(location.search).get('thread');
 const laneReads = createLaneReads({ show: (laneId, options) => cc.workLanesShow(laneId, options) });
+// The lane updates feed lives as long as a connection that confirmed it; seen marks are shared with the phone.
+const laneFeed = createLaneFeed({ read: request => cc.workLanesUpdates(request), mark: request => cc.workLanesUpdatesSeen(request) });
 const laneConnection = { stateVersion: null, connected: false, error: null };
 const laneListeners = new Set();
 function invalidateLaneInventory() {
@@ -78,6 +81,7 @@ let questionsControl = null;
 const questionNotifications = createQuestionNotifications(() => questionsControl?.update({ notifications: questionNotifications.values() }), { promptList: args => cc.promptList(args) });
 function applyLaneFrame(frame) {
   if (!frame) return;
+  laneFeed.frame(frame);
   if (frame.connected === false) {
     if (!applyVersionedConnectionState(laneConnection, frame, () => {})) return;
     renderVersionNotice();
@@ -1081,10 +1085,10 @@ function syncLayout(admitted = null) {
   pictureFull.setAttribute('aria-label', fullLabel);
   pictureFull.title = fullLabel;
   pictureFull.setAttribute('aria-pressed', String(state.layout.solo === 'dash'));
-  const lanesWereHidden = lanesCard.hidden;
   lanesCard.hidden = !visible.cards.includes('lanes');
   lanesCard.classList.toggle('alone', !lanesCard.hidden && visible.cards.length === 1 && assistant.hidden);
-  if (lanesWereHidden && !lanesCard.hidden) lanesControl?.render();
+  // Lanes draws again when its card comes back on screen, and leaves once when it goes.
+  lanesControl?.visibilityChanged();
   stageLayout.paint();
   layingOut = false;
   focusOnScreen();
@@ -1415,6 +1419,7 @@ function paintSeatFace() {
   questionsButton.classList.toggle('on', open && seatFace === 'questions');
   lanesButton.setAttribute('aria-pressed', String(open && seatFace === 'lanes'));
   questionsButton.setAttribute('aria-pressed', String(open && seatFace === 'questions'));
+  lanesControl?.visibilityChanged();
 }
 // The face shown in the seat. Questions keeps its place when Lanes takes the seat; leaving it lets go of a design opened for it.
 function setSeatFace(face) {
@@ -1593,6 +1598,7 @@ questionsControl = createQuestions({ document, cc, buildId: config.buildId, lane
 let laneRenderPending = false;
 questionsControl.subscribe(snapshot => { shellBridge?.publish({ questions: snapshot.openCount }); questionsButton.dataset.count = String(snapshot.openCount); questionsButton.setAttribute('aria-label', snapshot.openCount ? `Questions (${snapshot.openCount})` : 'Questions'); if (lanesControl && !laneRenderPending) { laneRenderPending = true; queueMicrotask(() => { laneRenderPending = false; lanesControl?.render(); }); } });
 lanesControl = mountLanesCard(lanesFace, { getState: () => ({ inventory: laneInventory, current: laneInventoryCurrent }), reads: laneReads, questions: questionsControl,
+  updates: { getFeed: laneFeed.getFeed, subscribe: laneFeed.subscribe }, visible: () => !lanesCard.hidden && seatFace === 'lanes',
   navigation: { onClose: () => { state.layout = layout.shut(state.layout, 'lanes', innerWidth); syncLayout(); } } });
 questionsControl.mountCard(questionsFace, { onClose: () => setLanesVisible(false) });
 store.subscribe(() => { questionsControl.update({ sessions: sessions() }); render(); });
@@ -1677,6 +1683,7 @@ cc.onDisconnect?.(({ epoch }) => {
   recoveryEpoch = null;
   inventoryIds = null;
   invalidateLaneInventory();
+  laneFeed.disconnect();
   laneConnection.connected = false;
   laneConnection.stateVersion = null;
   historyReads.setConnected(false);

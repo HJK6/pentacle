@@ -8,6 +8,7 @@
 const PUSH_MS = 430;
 const POP_MS = 340;
 const FLY_MS = 460;
+const FINISH_MARGIN_MS = 120;
 const UNDER_SCALE = 1.55;
 const OVER_SCALE = 0.8;
 const UNDER_GONE = 0.65;
@@ -47,14 +48,18 @@ function stackPoses(kind, p) {
   };
 }
 
-function createStackMotion({ doc, reduced = () => false, schedule = fn => globalThis.requestAnimationFrame(fn), stamp = () => globalThis.performance.now(), onDone = () => {} } = {}) {
+function createStackMotion({ doc, reduced = () => false, schedule = fn => globalThis.requestAnimationFrame(fn), stamp = () => globalThis.performance.now(), onDone = () => {}, timers = globalThis } = {}) {
   let running = null;
+  // A mark still flying after its push ended on time: it lands on its own clock, unless the person moves on first.
+  let landing = null;
+  const cancelLanding = () => { if (landing) landing.finish(); landing = null; };
 
   function settle() {
     if (!running) return;
     const current = running;
     running = null;
     current.token += 1;
+    if (current.timer !== null) { timers.clearTimeout(current.timer); current.timer = null; }
     current.finish();
   }
 
@@ -65,6 +70,7 @@ function createStackMotion({ doc, reduced = () => false, schedule = fn => global
    */
   function run({ root, kind, incoming, outgoing, point, mark, outgoingTop = 0 }) {
     settle();
+    cancelLanding();
     if (reduced() || !incoming || !outgoing || !root.contains(incoming)) { if (mark && mark.target) mark.target.style.visibility = ''; return null; }
     const ms = kind === 'push' ? PUSH_MS : POP_MS;
     const stack = doc.createElement('div');
@@ -79,6 +85,9 @@ function createStackMotion({ doc, reduced = () => false, schedule = fn => global
     const over = kind === 'push' ? incoming : outgoing;
     stack.append(under, over);
     for (const screen of [incoming, outgoing]) { screen.classList.add('next-lanes-screen'); screen.style.pointerEvents = 'none'; }
+    // The screen going away can be neither focused nor read while it moves.
+    outgoing.setAttribute('inert', '');
+    outgoing.setAttribute('aria-hidden', 'true');
     // Only once the screens are laid out in the stack can they hold an offset.
     incoming.scrollTop = incomingTop;
     outgoing.scrollTop = outgoingTop;
@@ -92,14 +101,20 @@ function createStackMotion({ doc, reduced = () => false, schedule = fn => global
     const flight = mark && mark.source && mark.target ? flyMark(mark) : null;
     const state = {
       token: 0,
+      timer: null,
       stack,
       finish() {
         const top = incoming.scrollTop;
+        const focused = doc.activeElement && incoming.contains(doc.activeElement) ? doc.activeElement : null;
         for (const screen of [incoming, outgoing]) { screen.classList.remove('next-lanes-screen'); screen.style.cssText = ''; delete screen.dataset.screen; }
+        outgoing.removeAttribute('inert');
+        outgoing.removeAttribute('aria-hidden');
         if (outgoing.parentNode) outgoing.remove();
         if (stack.parentNode) { stack.parentNode.insertBefore(incoming, stack); stack.remove(); }
         incoming.scrollTop = top;
-        if (flight) flight.finish();
+        // Moving the screen out of the stack loses its focus; it is put back.
+        if (focused && doc.activeElement !== focused && incoming.contains(focused)) focused.focus({ preventScroll: true });
+        if (flight && state.onTime) landing = flight; else if (flight) flight.finish();
         root.dataset.motion = '';
         onDone();
       },
@@ -111,20 +126,24 @@ function createStackMotion({ doc, reduced = () => false, schedule = fn => global
     const step = at => {
       if (running !== state || mine !== state.token) return;
       const t = clamp((at - t0) / ms);
-      if (t >= 1) { settle(); return; }
+      if (t >= 1) { state.onTime = true; settle(); return; }
       apply(ease(t));
       schedule(step);
     };
     schedule(step);
+    // The run ends on its own clock too, so a frame that never comes cannot leave two screens in the stack (F5b).
+    state.timer = timers.setTimeout(() => { state.timer = null; if (running === state && mine === state.token) settle(); }, ms + FINISH_MARGIN_MS);
+    if (state.timer && typeof state.timer.unref === 'function') state.timer.unref();
     if (flight) flight.start();
     return state;
   }
 
   /** A pressed lane's mark flies from where it was to the head of its page, arriving at 34. */
-  function flyMark({ source, target, root }) {
+  function flyMark({ source, target, clone: which = 'source' }) {
     const card = target.ownerDocument;
     const from = source.getBoundingClientRect(), to = target.getBoundingClientRect();
-    const clone = source.cloneNode(true);
+    // A goal's row mark becomes its badge: the badge flies from where the mark was.
+    const clone = (which === 'target' ? target : source).cloneNode(true);
     clone.classList.add('next-lanes-flying');
     clone.dataset.testid = 'next-lanes-flying-mark';
     clone.dataset.ms = String(FLY_MS);
@@ -132,17 +151,23 @@ function createStackMotion({ doc, reduced = () => false, schedule = fn => global
     card.body.appendChild(clone);
     target.style.visibility = 'hidden';
     const scale = to.width && from.width ? to.width / from.width : 1;
-    let done = false;
+    // The flight also ends on its own clock, its length plus a margin, so frames that stop coming (a hidden window) cannot
+    // leave the head mark hidden; finishing early or being cancelled clears it.
+    let done = false, landTimer = null;
     const flight = {
       clone,
       finish() {
         if (done) return;
         done = true;
+        if (landTimer !== null) { timers.clearTimeout(landTimer); landTimer = null; }
+        if (landing === flight) landing = null;
         clone.remove();
         target.style.visibility = '';
       },
       start() {
         const t0 = stamp();
+        landTimer = timers.setTimeout(() => { landTimer = null; flight.finish(); }, FLY_MS + FINISH_MARGIN_MS);
+        if (landTimer && typeof landTimer.unref === 'function') landTimer.unref();
         const step = at => {
           if (done) return;
           const raw = clamp((at - t0) / FLY_MS);
@@ -157,7 +182,7 @@ function createStackMotion({ doc, reduced = () => false, schedule = fn => global
     return flight;
   }
 
-  return { run, settle, get running() { return running; } };
+  return { run, settle() { settle(); cancelLanding(); }, get running() { return running; } };
 }
 
 module.exports = { FLY_MS, POP_MS, PUSH_MS, UNDER_GONE, OVER_WHOLE, bezier, createStackMotion, ease, stackPoses };

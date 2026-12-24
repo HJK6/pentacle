@@ -483,7 +483,7 @@ try {
     const payload = {
       type: 'hello',
       client: 'pentacle',
-      capabilities: { assistant_composite_v1: this._cfg?.features?.chatUi === true, work_lanes_v1: true },
+      capabilities: { assistant_composite_v1: this._cfg?.features?.chatUi === true, work_lanes_v1: true, work_lane_updates_v1: true },
       build_sha: this._buildSha,
       subscribe: this._helloSubscribePayload(),
     };
@@ -1140,6 +1140,29 @@ try {
     if (changedAfter !== undefined && changedAfter !== null) payload.changed_after = changedAfter;
     if (eventsAfter !== undefined && eventsAfter !== null) payload.events_after = eventsAfter;
     return this.sendCommand(payload, 'work_lanes.show', { rawResponse: true, timeoutMs: 120000 });
+  }
+
+  /**
+   * One page of the lane updates feed. Only the feed's selectors are sent, and nothing at all until this connection's
+   * snapshot confirmed `work_lane_updates_v1`. The daemon's reply comes back as it is, refusals included.
+   */
+  workLanesUpdates({ lane_id, goal_id, kinds, limit, before } = {}) {
+    if (this._capabilities.work_lane_updates_v1 !== true) return Promise.reject({ error_code: 'unsupported' });
+    const payload = { type: 'work_lanes.updates' };
+    if (lane_id !== undefined && lane_id !== null) payload.lane_id = lane_id;
+    if (goal_id !== undefined && goal_id !== null) payload.goal_id = goal_id;
+    if (kinds !== undefined && kinds !== null) payload.kinds = kinds;
+    if (limit !== undefined && limit !== null) payload.limit = limit;
+    if (before !== undefined && before !== null) payload.before = before;
+    return this.sendCommand(payload, 'work_lanes.updates', { rawResponse: true });
+  }
+
+  /** Mark updates seen: the shown lines by id, or a list's scope through the head of its first page. */
+  workLanesUpdatesSeen({ update_ids, scope, through } = {}) {
+    if (this._capabilities.work_lane_updates_v1 !== true) return Promise.reject({ error_code: 'unsupported' });
+    const payload = update_ids !== undefined ? { type: 'work_lanes.updates.seen', update_ids }
+      : { type: 'work_lanes.updates.seen', scope, through };
+    return this.sendCommand(payload, 'work_lanes.updates.seen', { rawResponse: true });
   }
 
   // Read methods only. The web bridge must independently establish a verified

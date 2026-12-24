@@ -715,6 +715,7 @@ const SCENARIOS = [
   ['next-typed-questions-daemon', require('./next_lanes_scenarios').nextTypedQuestionsDaemon],
   ['next-lanes-root', require('./next_lanes_scenarios').nextLanesRoot],
   ['next-lanes-projects', require('./next_lanes_scenarios').nextLanesProjects],
+  ['next-lanes-side-by-side', require('./next_lanes_scenarios').nextLanesSideBySide],
   ['next-lanes-drill', require('./next_lanes_scenarios').nextLanesDrill],
   ['next-lanes-waiting', require('./next_lanes_scenarios').nextLanesWaiting],
   ['next-lanes-stop-layout', require('./next_lanes_scenarios').nextLanesStopLayout],
@@ -732,6 +733,8 @@ const SCENARIOS = [
   ['next-new-chat-parity', require('./next_scenarios').newChatParity],
   ['next-restricted-default-account', require('./next_scenarios').restrictedDefaultAccount],
   ['design-retention', require('../design_retention_probe.cjs').scenario],
+  // Seeds its own lanes into a stopped daemon and restores the daemon's state before closed-chat-slot.
+  ['next-lanes-updates', require('./next_lanes_updates_scenario').nextLanesUpdates],
   ['closed-chat-slot', closedChatSlot],
   // Host-restart walk runs LAST: it tears the host process (and briefly the
   // daemon) down, so it must not disturb the deterministic scenarios above.

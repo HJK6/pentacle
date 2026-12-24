@@ -2936,3 +2936,79 @@ for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed
   assert.equal(writes.length,1);
   assert.match(s.$('.assistant-thread-address').textContent,/unavailable|saved/i);
 });
+
+// ---- F3: a lanes line counts as shown only while the seat is open with Lanes as its face (ReadableLanes.tsx `active`)
+async function openFeedShell(t) {
+  const REV = 'a'.repeat(64);
+  const line = id => ({ seq: Number(id.replace(/\D/g, '')), update_id: id, lane_id: 'wl-shell', lane_title: 'Shell lane', goal_id: null, goal_title: null,
+    spec_id: null, until: null, kind: 'item_done', text: `Line ${id}`, ts: '2026-12-15T05:50:00Z', seen_mark: null });
+  const work_lanes = { type: 'work_lanes.inventory', counts: { open: 1 }, latest_update: line('u-1'), updates_new: 2,
+    lanes: [{ lane_id: 'wl-shell', title: 'Shell lane', state: 'active', activity: 'working', progress_at: '2026-12-15T05:50:00Z', detail_revision: REV,
+      goal_road: '', goal_classes: '', goal_counts: [0, 0, 0, 0], goals_total: 0, members: [], members_total: 0, latest_update: line('u-2'), updates_new: 1, goals: [] }] };
+  const marks = [];
+  const s = openShell(t, 1440, null, false, window => {
+    // Reduced motion: a pushed screen is in place at once, so the card shows one screen at a time.
+    window.matchMedia = query => ({ matches: /reduce/.test(query), media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+    Object.assign(window.cc, {
+      getChatStreamState: async () => ({ connected: true, state_version: 1, capabilities: { work_lane_updates_v1: true },
+        sessions: window.PentacleChatStore.getState().sessions, work_lanes }),
+      workLanesUpdates: async () => ({ type: 'work_lanes.updates.ok', rows: [], next: null, new_total: 0, head: 2 }),
+      workLanesUpdatesSeen: async request => { marks.push(request); return { type: 'work_lanes.updates.seen.ok', mark: 1 }; },
+      workLanesShow: async () => ({ type: 'work_lanes.show.ok', lane: { lane_id: 'wl-shell' }, members: [], members_total: 0, members_next: null,
+        detail_revision: REV, projection: { lane_id: 'wl-shell', goals: [], goals_total: 0, members: [], members_total: 0, members_next: null } }),
+    });
+  });
+  await flush(); await flush();
+  const shown = selector => { const node = s.$(selector); return !!node && !node.hidden && !node.closest('[hidden]'); };
+  const label = name => s.$(`button[aria-label^="${name}"]`);
+  const lineMarks = () => marks.filter(mark => mark.update_ids).map(mark => mark.update_ids);
+  const laneLink = () => {
+    const link = s.window.document.createElement('a');
+    link.className = 'next-lane-name-link'; link.dataset.laneId = 'wl-shell'; link.textContent = 'Shell lane';
+    s.$('.pane .thread-inner').append(link);
+    link.click();
+  };
+  if (shown('.lanes-card')) label('Atlas').click();
+  await flush();
+  return { s, shown, label, marks, lineMarks, laneLink };
+}
+
+test('F3: a hidden or covered Lanes face marks nothing; hiding it by the rail or by Questions leaves its top screen once', async t => {
+  const { s, shown, label, lineMarks } = await openFeedShell(t);
+  const before = lineMarks().length;
+  label('Atlas').click();
+  await flush();
+  assert.equal(shown('.lanes-face'), true);
+  assert.ok(s.$('.lanes-face [data-testid="updates-tile-all"]'), 'home shows its tile line');
+  label('Questions').click();
+  await flush();
+  assert.deepEqual(lineMarks().slice(before), [['u-1']], 'Questions taking the seat leaves home once');
+  s.window.dispatchEvent(new s.window.Event('resize'));
+  label('Atlas').click();
+  await flush();
+  assert.deepEqual(lineMarks().slice(before), [['u-1']], 'coming back marks nothing');
+  label('Atlas').click();
+  await flush();
+  assert.equal(shown('.lanes-card'), false);
+  assert.deepEqual(lineMarks().slice(before), [['u-1'], ['u-1']], 'the rail hiding the seat leaves home once more, for the home it showed again');
+  label('Questions').click();
+  label('Questions').click();
+  await flush();
+  assert.equal(lineMarks().length - before, 2, 'opening and closing the seat on Questions marks no lanes line');
+});
+
+test('F3: a transcript lane link that opens the hidden card marks no home line it never showed', async t => {
+  const { s, shown, label, lineMarks, laneLink } = await openFeedShell(t);
+  const before = lineMarks().length;
+  laneLink();
+  await flush(); await flush();
+  assert.equal(shown('.lanes-face'), true);
+  assert.ok(s.$('.lanes-face [data-lanes-action="back"]'), 'the card opened on the lane, above home');
+  assert.deepEqual(lineMarks().slice(before), [], 'home was never on screen');
+  for (let i = 0; i < 40 && !s.$('.lanes-face [data-testid="updates-tile-wl-shell"]'); i++) await flush();
+  assert.ok(s.$('.lanes-face [data-testid="updates-tile-wl-shell"]'), 'the lane page is drawn with its own tile line');
+  label('Atlas').click();
+  await flush();
+  assert.equal(shown('.lanes-card'), false);
+  assert.deepEqual(lineMarks().slice(before), [['u-2']], 'hiding the card sends the lane line it showed, never the home line');
+});

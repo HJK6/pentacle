@@ -12,14 +12,14 @@ import test from 'node:test';
  */
 const SHARED: Record<string, string | null> = {
   'src/services/laneProjects.ts': '92efcda8e171b6e29303be462252d92a0207e1cd',
-  'src/services/lanesMap.ts': 'dc5968f0c49682383f222c436dac76ad13f7f0cb',
-  'src/services/readableLanes.ts': 'ee9c3009280b2bcedc3327bc63bc0f1f2e5404b5',
-  'src/types/laneViewTypes.ts': '3ed73b434b709970f49d282fecb8d215c541d751',
+  'src/services/lanesMap.ts': 'd24e6a1d2c2fe5907692e13a7b1cb5fec66bec23',
+  'src/services/readableLanes.ts': '4bcfe461e47de2d29288ad06924ffff9a49355c1',
+  'src/types/laneViewTypes.ts': '0a4a3dddacee0693276e66eb65a8a70882da2afe',
   'tests/laneProjects.test.ts': 'cff44d36d26bc408648f54ff87e7a27db125e67b',
-  'tests/lanesMap.test.ts': 'caae09e8859cadcfee0b0d06adeca81b7b934630',
-  'tests/readableLanes.test.ts': '02391c3ff49fe964f089d47089bb81abfe840d0b',
+  'tests/lanesMap.test.ts': 'fa550f20996110a1cf3ae873bfb61b60c15124e9',
+  'tests/readableLanes.test.ts': 'f31a0f12dbf609c7c61ddafeec93c036fdf75618',
   'tests/sharedLanesPin.test.ts': null,
-  'tests/support/lanesMapExhaustive.ts': '7656a4a108f4a46c94cafe60b5b8f2d653dd669b',
+  'tests/support/lanesMapExhaustive.ts': '5d77ee6168987f6bb196fc0076c61827126dd851',
 };
 
 const root = join(__dirname, '..');
