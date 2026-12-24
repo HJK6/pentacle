@@ -3408,6 +3408,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self.report_accepted_projection = None
         self.attachment_intent_check = None
         self.subscriber_role_binding = None
+        self.on_spawn_delivered = None
         # One policy shared by authenticated ingress, reservation and physical input.
         self.registered_chat = None
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
@@ -7519,6 +7520,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 store_exchange.append(conn, (source_fields.get("delivery_receipt") or {}).get("exchange"))
                 if source_fields.get("delivery_receipt"):
                     conn.execute("UPDATE v2_spawn_outcomes SET delivery_receipt=? WHERE host=? AND session_name=?", (json.dumps(source_fields["delivery_receipt"]), host, session_name))
+                if state == "delivered" and fields.get("start_thread") and self.on_spawn_delivered is not None:
+                    self.on_spawn_delivered(conn, host, session_name, str(fields.get("request_id") or ""), fields["start_thread"])
             conn.commit()
             return written
 

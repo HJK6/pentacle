@@ -27,6 +27,7 @@ APPEND_V2 = "thread.append.v2.enabled"
 ASSET_WRITES = "thread.assets.writes"
 EVOLUTION = "thread.evolution.writes"
 LANE_OWNERSHIP = "thread.lane.ownership"
+START_REQUIRE = "thread.start.require.mode"
 PLANNER = "thread.new_idea.planner"
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
@@ -67,6 +68,7 @@ DEFAULTS = {
     ASSET_WRITES: "off",
     EVOLUTION: "off",
     LANE_OWNERSHIP: "off",
+    START_REQUIRE: "off",
     PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off", HOME_ROUTE: "off",
     STATUS_ENFORCEMENT: "off",

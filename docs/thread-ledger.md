@@ -1015,7 +1015,8 @@ leads and independent spawn commands alone.
 3. Read the setting and pass its fields explicitly to
    `agent-orch spawn --role planner --no-self-close-on-completion` with
    `--provider`, `--model`, `--effort` and optional `--account`. Keep the
-   seat parented. Include the full idea, title and thread ID in the brief.
+   seat parented. Name the thread with `--thread <thread-id>` and include the
+   full idea, title and thread ID in the brief.
    Ask the planner to signal readiness and wait for confirmation before
    reading or posting. Reconcile a held spawn using its original key.
 4. Verify the active seat, assign it as lead and confirm success to the
@@ -1025,6 +1026,57 @@ leads and independent spawn commands alone.
 5. Classify later inputs by subject. Leave delegated inputs to their lead
    and answer every other reply set. For a message about two threads, use
    both tags, answer it and inform both leads.
+
+### Name the thread of a front desk start
+
+```sh
+agent-orch spawn --thread <thread-id> ...
+agent-orch spawn --no-thread "<reason>" ...
+agent-orch thread-ledger setting set thread.start.require.mode on
+agent-orch thread-ledger audit --since <timestamp>
+```
+
+A start can name the thread it belongs to, or say why it belongs to none. The
+daemon checks a given choice for every caller and stores it with the start:
+
+- `--thread` takes the id of an existing ordinary thread, open, parked or
+  finished. The Home thread, the thread of a direct chat and an unknown id are
+  refused.
+- `--no-thread` takes a reason that is not blank and has at most 1024
+  characters. The daemon does not judge it.
+
+A wrong choice, or both together, returns `spawn_thread_invalid`. When the
+ledger cannot be read, a start with `--thread` returns the retryable
+`thread_ledger_unavailable`. A start with `--no-thread` needs no read.
+
+`thread.start.require.mode` is `off` or `on` and defaults to `off`, where a
+start needs neither argument. With `on`, a new start by the bound front desk
+must carry one. Otherwise it returns `spawn_thread_required` with both forms,
+before anything is launched, reserved, scheduled or held for a ruling. This
+includes a planner, a start without a prompt and a start on another host.
+Other callers, handoffs, resumed seats, host transfers and recovery are not
+asked. If the ledger failed to start, the switch counts as `off`.
+
+`schedule reschedule` and `schedule recurring add` and `set` take the same two
+arguments. The choice is stored with the schedule, and every fire carries it
+without being asked. An edit keeps the stored choice unless it gives a new
+one. With `on`, a front desk edit of its own schedule without a stored choice
+must give one. Pausing, resuming, running or deleting a schedule, and
+switching the provider or account of another creator's rule, are not edits in
+this sense.
+
+The audit lists front desk starts with `--no-thread` for its period, in either
+mode, each with its launch time, seat and reason. A start counts once, when
+its seat launches: a held start after its release, a recurring one at every
+fire. Refused, held and failed starts and a repeated request do not count. A
+repeated request with the same key and another choice is a conflict. The list
+is there to be read. A start in it is not by itself a miss.
+
+`v2_start_threads` holds one row for each launched seat with a choice. A
+failed write is logged as `subsystem=start_threads action=count_failed` and
+never fails the start. An older daemon ignores this table, the setting and the
+nullable `start_thread_json` column of both schedule tables. Set the switch to
+`off` before restoring an older CLI, which cannot send either argument.
 
 ### Assign a lead and read the conversation
 

@@ -897,6 +897,9 @@ class AssistantLaneRulings:
         # R4: item (1)'s task link is checked when a new ruling request is admitted, not at release.
         if binding["state"] == "disabled" and not known:
             return None
+        starts = getattr(self.server.spawnctl, "start_threads", None)
+        if not known and starts is not None and (refusal := await starts.refusal(msg)):
+            raise refusal
         decision = auth.get("wip_decision")
         if decision and (not known or prior["state"] not in ("release_blocked", "approved", "done")):
             raise VerbError("wip_override_not_blocked", "Retry the approved WIP refusal with the original key.")

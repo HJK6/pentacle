@@ -377,6 +377,7 @@ def test_spawn_parser_fresh_schedule_matrix_is_total_over_live_actions():
             "--no-reparent-children", "--parent", "--top-level",
             "--self-close-on-completion", "--no-self-close-on-completion",
             "--no-watch", "--account", "--question-id", "--permit-option", "--confirm-token",
+            "--thread", "--no-thread",
             "--initial-prompt", "--initial-prompt-file",
         },
         "timing": {"--at", "--delay"},
