@@ -810,7 +810,44 @@ function buildHome({ inventory, lanes, questions, now, current, held, feed }) {
   };
 }
 
-function buildLanesViewModel({ inventory, reads, questions = {}, route = { level: 'all' }, now = Date.now(), expanded = new Set(), current = true, held, feed = false, screen = null } = {}) {
+const drawnKey = (kind, goalId) => `${kind}\u0000${goalId || ''}`;
+
+/**
+ * The lane's reads as a drawn page sees them: while connected, a read that holds no answer of the lane's current pair,
+ * whatever its status (out again, failed, or not yet restarted inside an inventory update or in a hidden tab), gives the
+ * answer the page last drew, so the page keeps what it showed until the new answer replaces it in one draw. The
+ * controller still holds only answers of the lane's current pair; only the page draws the older one.
+ */
+function drawnReads(reads, screen, laneId, current) {
+  if (!current || !reads || !screen || screen.laneId !== laneId || !screen.replies || !screen.replies.size) return reads;
+  return { ...reads, getRead(id, kind, goalId) {
+    const read = laneRead(reads, id, kind, goalId);
+    if (id !== laneId || !read || readReply(read)) return read;
+    const reply = screen.replies.get(drawnKey(kind, goalId));
+    return reply ? { ...read, reply } : read;
+  } };
+}
+
+/** Whether a lane, goal or spec page was drawn with its lane's answer, so its screen remembers what it drew. */
+function pageDrawn(model) {
+  if (model.level === 'lane') return model.state === 'ready' && !model.error;
+  if (model.level === 'goal') return !!model.complete;
+  return model.level === 'spec' && !!model.detailHeld;
+}
+
+/** What a screen remembers of its drawn page: the lane's answers it was drawn from and, on the lane page, the slices it showed. */
+function drawnRecord(previous, model, reads, route) {
+  const laneId = model.lane.lane_id;
+  const replies = new Map(previous && previous.laneId === laneId ? previous.replies : []);
+  const goalId = route && route.goalId || null;
+  for (const [kind, id] of [['members', null], ['goals', null], ...(goalId ? [['goal', goalId]] : [])]) {
+    const reply = readReply(laneRead(reads, laneId, kind, id));
+    if (reply) replies.set(drawnKey(kind, id), reply);
+  }
+  return { laneId, drawn: true, replies, slices: model.level === 'lane' ? model.shownSlices : null };
+}
+
+function buildLanesViewModel({ inventory, reads: liveReads, questions = {}, route = { level: 'all' }, now = Date.now(), expanded = new Set(), current = true, held, feed = false, screen = null } = {}) {
   const lanes = inventoryLanes(inventory);
   const currentRoute = route && route.level ? route : { level: 'all' };
   if (currentRoute.level === 'updates') return updatesView(lanes, currentRoute);
@@ -819,6 +856,7 @@ function buildLanesViewModel({ inventory, reads, questions = {}, route = { level
   }
   const lane = lanes.find(item => item.lane_id === currentRoute.laneId);
   if (!lane) return buildHome({ inventory, lanes, questions, now, current, held, feed });
+  const reads = drawnReads(liveReads, screen, lane.lane_id, current);
   if (currentRoute.level === 'lane') return { ...laneDetailView(lane, reads, questions, now, expanded, inventory, current, feed, screen), current };
   if (currentRoute.level === 'goal') return goalDetailView(lane, currentRoute, reads, questions, expanded, now, current, feed);
   if (currentRoute.level === 'spec') return specDetailView(lane, currentRoute, reads, questions, now);
@@ -1379,7 +1417,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     const top = stack[stack.length - 1];
     // The slices read starts with the lane page's detail read, before the page decides whether its first draw waits.
     if (ui.route.level === 'lane' && current) ensureSlices(ui.route.laneId);
-    const model = buildLanesViewModel({ inventory, reads, questions: questionSnapshot, route: ui.route, now: nowMs(), expanded, current, held: ui.held || undefined, feed: !!currentFeed(), screen: top.laneSlices || null });
+    const model = buildLanesViewModel({ inventory, reads, questions: questionSnapshot, route: ui.route, now: nowMs(), expanded, current, held: ui.held || undefined, feed: !!currentFeed(), screen: top.drawn || null });
     lastHome = model.level === 'all' ? model : null;
     if (model.level === 'all') { ui.held = model.held; map.update(model.entries, ui.room || Math.min(MAP_WIDTH, root.clientWidth || (view && view.innerWidth) || MAP_WIDTH)); }
     const route = readRoute(model);
@@ -1403,8 +1441,9 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
       goalHolds: top.holds ? parent => drawGoalHolds(doc, parent, top.holds.rows, { now: nowMs() }) : null,
     };
     currentBody = drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, deps: pageDeps });
-    // The lane screen remembers that its page was drawn, and the slices it showed, for as long as it is on the stack.
-    if (model.level === 'lane' && model.state === 'ready' && !model.error) top.laneSlices = { drawn: true, slices: model.shownSlices };
+    // A lane, goal or spec screen remembers what its page drew, for as long as it is on the stack: while its lane is read
+    // again, whatever starts the read, the page is drawn from that and not replaced by a loading line.
+    if (pageDrawn(model)) top.drawn = drawnRecord(top.drawn, model, reads, ui.route);
     top.shown = onScreen() ? shownFor(model, top) : null;
     if (top.visit && onScreen()) top.visit.show();
     bodyKey = routeKey(ui.route);
