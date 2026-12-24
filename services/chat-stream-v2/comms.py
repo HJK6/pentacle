@@ -2788,6 +2788,8 @@ class Comms:
                 lifecycle = (current.get("created_at"), current.get("session_generation") or "")
                 if plan.lifecycle is not None and plan.lifecycle != lifecycle:
                     raise VerbError("stale_session_generation", "target changed before input", phase="not_started")
+                if current and current.get("status") != "open":
+                    raise VerbError("stale_session_generation", "target closed before input", phase="not_started")
                 if self.capacity_retry is not None:
                     await self.capacity_retry.cancel_input(target)
                 # Persist the actual winning attempt's final-wire anchors before native input.
