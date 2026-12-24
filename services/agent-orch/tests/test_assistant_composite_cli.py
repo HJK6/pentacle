@@ -268,8 +268,8 @@ def test_assistant_about_message_id_point_read(monkeypatch):
 
 @pytest.mark.parametrize("extra, expected", [
     ([], {}),
-    (["--withdraw", "message:later", "--reason", "Vamshi cancelled it."],
-     {"withdraw": "message:later", "reason": "Vamshi cancelled it."}),
+    (["--withdraw", "message:later", "--reason", "The operator cancelled it."],
+     {"withdraw": "message:later", "reason": "The operator cancelled it."}),
 ])
 def test_open_discussion_sends_only_the_saved_scope(monkeypatch, extra, expected):
     captured = {}

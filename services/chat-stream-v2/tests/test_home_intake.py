@@ -222,7 +222,7 @@ def test_withdrawal_releases_only_with_a_later_operator_reference(tmp_path, monk
     async def check(h, desk, dispatch, classify, publish):
         assert (await classify(START, FIX))["status"] == "committed"
         withdraw = dict(dispatch_id=dispatch, expected_revision=1, withdraw="message:m1",
-                        reason="Vamshi cancelled the idea.")
+                        reason="The operator cancelled the idea.")
         assert error(await desk("assistant.open-discussion", **withdraw)) == "home_discussion_ack_required"
         assert (await publish(True, reply_to_message_ids=["m0", "m1"]))["event_id"]
         for bad, code in ((dict(withdraw, withdraw="message:m0"), "home_decision_reference_invalid"),

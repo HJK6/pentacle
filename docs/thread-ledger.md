@@ -939,7 +939,7 @@ cancellation or correction.
 
 ```sh
 agent-orch assistant open-discussion --dispatch-id DISPATCH --expected-revision REVISION \
-  --withdraw message:LATER_ID --reason "Vamshi cancelled the idea."
+  --withdraw message:LATER_ID --reason "The operator cancelled the idea."
 ```
 
 Withdrawal releases the final and keeps every delivery record. It never
