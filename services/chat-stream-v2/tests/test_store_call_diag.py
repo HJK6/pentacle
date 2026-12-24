@@ -204,7 +204,7 @@ def test_hourly_line_group_totals(caplog):
 
 
 FEATURE_GROUPS = (
-    "model_routing", "thread_ledger", "desk_heartbeat", "retro_guidance",
+    "model_routing", "thread_ledger", "start_threads", "desk_heartbeat", "retro_guidance",
     "mirror_lookup", "lane_lifecycle", "watch_wake", "window_schedule", "owed_items",
     "thread_promise_notices", "external_work",
     "front_desk_digest", "outbound_finisher", "voice_reconcile", "capacity_retry", "work_index_sweep",
