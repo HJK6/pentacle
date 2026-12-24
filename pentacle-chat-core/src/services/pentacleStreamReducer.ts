@@ -2736,27 +2736,21 @@ export function applyFetchedStreamEvents(
     ...requestedStreamIds,
     ...acceptedIncoming.map((event) => event.stream_id),
   ]);
-  const beforeFingerprints = new Map<string, string>();
-  for (const streamId of acceptedTouchedStreamIds) {
-    beforeFingerprints.set(streamId, streamContentFingerprint(state.events, streamId));
-  }
-
   const events = dedupeRecentEventsByStream(
-    [...state.events, ...acceptedIncoming.map(freezeEventInDev)],
+    [...state.events, ...keepUnchangedRows(state.events, acceptedIncoming).map(freezeEventInDev)],
     limit,
     uncappedStreamIds(state),
   );
 
   let eventContentVersionByStream = state.eventContentVersionByStream ?? {};
   let mutated = false;
-  for (const streamId of acceptedTouchedStreamIds) {
-    if (streamContentFingerprint(events, streamId) !== beforeFingerprints.get(streamId)) {
-      if (!mutated) {
-        eventContentVersionByStream = { ...eventContentVersionByStream };
-        mutated = true;
-      }
-      eventContentVersionByStream[streamId] = (eventContentVersionByStream[streamId] ?? 0) + 1;
+  for (const streamId of changedStreamIds(state.events, events)) {
+    if (!acceptedTouchedStreamIds.has(streamId)) continue;
+    if (!mutated) {
+      eventContentVersionByStream = { ...eventContentVersionByStream };
+      mutated = true;
     }
+    eventContentVersionByStream[streamId] = (eventContentVersionByStream[streamId] ?? 0) + 1;
   }
   // Derive the turn phase from the fetched history itself (in-band, event-only)
   // so a turn that started before the detail was opened renders as Working on
@@ -2983,22 +2977,68 @@ export function applyPentacleSnapshotMessage(
     : nextState;
 }
 
-// Cheap per-stream content fingerprint for snapshot/inventory comparison.
-// Uses (count, last-daemon-seq, last-text length) — enough to detect any
-// observable change in the visible transcript without iterating every event.
-function streamContentFingerprint(events: PentacleEvent[], streamId: string): string {
-  let count = 0;
-  let lastSeq: number | undefined;
-  let lastTextLen = 0;
-  let receiptFingerprint = '';
-  for (const item of events) {
-    if (item.stream_id !== streamId) continue;
-    count += 1;
-    lastSeq = Number(item.correlatedDaemonSeq ?? item.daemon_seq);
-    lastTextLen = typeof item.text === 'string' ? item.text.length : 0;
-    receiptFingerprint += `${item.receiptDirectMatch ? 1 : 0}:${String(item.raw?.receipt_state ?? '')}:${String(item.raw?.receipt_delivery ?? '')}|`;
+// How the daemon ends the text of an event too large for one history frame
+// (docs/chat_protocol.md): a shortened copy, never the event itself.
+const OVERSIZED_EVENT_PREVIEW_END = '\n\n[Event truncated for backfill; original retained by daemon.]';
+
+// The text a row shows: a TELL carries it in `raw.peer_payload`.
+function eventBody(event: PentacleEvent): string {
+  const peerPayload = String(event.kind).toUpperCase() === 'TELL' ? event.raw?.peer_payload : undefined;
+  return String((typeof peerPayload === 'string' && peerPayload) || (event.text ?? ''));
+}
+
+function isPreviewOf(event: PentacleEvent, held: PentacleEvent): boolean {
+  const body = eventBody(event);
+  if (!body.endsWith(OVERSIZED_EVENT_PREVIEW_END)) return false;
+  const start = body.slice(0, -OVERSIZED_EVENT_PREVIEW_END.length);
+  const heldBody = eventBody(held);
+  return heldBody.length > start.length && heldBody.startsWith(start)
+    && heldBody !== start + OVERSIZED_EVENT_PREVIEW_END;
+}
+
+// Equal content, in any order of keys; a missing key equals an undefined one.
+function sameContent(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (typeof left !== 'object' || typeof right !== 'object' || !left || !right) return false;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  return Object.keys(a).every((key) => sameContent(a[key], b[key]))
+    && Object.keys(b).every((key) => key in a || b[key] === undefined);
+}
+
+// Fetched rows as they go into the store: a row that says the same as the held
+// one, or only previews it, is the held one. An event reference that survives
+// means unchanged content, so a page read again changes nothing.
+function keepUnchangedRows(
+  heldEvents: readonly PentacleEvent[],
+  incoming: readonly PentacleEvent[],
+): PentacleEvent[] {
+  const rowKey = (event: PentacleEvent) => `${event.stream_id} ${liveEventDedupeKey(event)}`;
+  const incomingKeys = new Set(incoming.map(rowKey));
+  const heldByKey = new Map<string, PentacleEvent>();
+  for (const event of heldEvents) {
+    const key = rowKey(event);
+    if (incomingKeys.has(key)) heldByKey.set(key, event);
   }
-  return `${count}|${lastSeq ?? ''}|${lastTextLen}|${receiptFingerprint}`;
+  return incoming.map((event) => {
+    const held = heldByKey.get(rowKey(event));
+    return held && (sameContent(event, held) || isPreviewOf(event, held)) ? held : event;
+  });
+}
+
+// Streams that hold an event they did not hold before, or another number of them.
+function changedStreamIds(before: readonly PentacleEvent[], after: readonly PentacleEvent[]): Set<string> {
+  const held = new Set(before);
+  const changed = new Set<string>();
+  const counts = new Map<string, number>();
+  for (const event of before) counts.set(event.stream_id, (counts.get(event.stream_id) ?? 0) - 1);
+  for (const event of after) {
+    counts.set(event.stream_id, (counts.get(event.stream_id) ?? 0) + 1);
+    if (!held.has(event)) changed.add(event.stream_id);
+  }
+  for (const [streamId, difference] of counts) if (difference !== 0) changed.add(streamId);
+  return changed;
 }
 
 // Project the daemon-owned `hosts.stats` frame. The frame is a complete
