@@ -920,12 +920,15 @@ def test_pin_order_through_the_release_wrapper_with_the_optional_peer(tmp_path, 
     started, helper_errors = threading.Event(), []
 
     def during_the_wait():
+        async def broadcast(frame: dict) -> None:  # useful events are broadcast before the push is acknowledged
+            return None
+
         async def go():
             store = Store(db)
             store.start()
             started.set()  # its schema check is done before the pin tool opens its own Store
             try:
-                ep = EventPush(store, None, None, recent_limit=20, keys=push_keys)
+                ep = EventPush(store, broadcast, None, recent_limit=20, keys=push_keys)
                 for _ in range(200):
                     if await store.get("event_push.target_sha") == target:
                         break
