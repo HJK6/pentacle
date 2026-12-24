@@ -1667,7 +1667,11 @@ export class ChatStoreController {
   }
 
   replaceThreadOrigins(streamId: string, page: readonly PentacleEvent[] | null): void {
-    if (!this.disposed) this.setState(replaceThreadOrigins(this.state, streamId, page));
+    if (this.disposed) return;
+    const next = replaceThreadOrigins(this.state, streamId, page);
+    // Losing the accepted origins loses the pushed states too: the next read carries them.
+    const { [streamId]: dropped, ...kept } = next.messageDuties ?? {};
+    this.setState(!page && dropped ? { ...next, messageDuties: kept } : next);
   }
 
   /**

@@ -79,6 +79,14 @@ test('a reconnect drops pushed states so the next read decides', t => {
   assert.equal(view.line(), 'Phone editor', 'a lost Web host drops them too');
 });
 
+test('losing the accepted origins drops pushed states, so a later read decides', t => {
+  const view = mounted(t, history());
+  view.apply(frame('working', 2));
+  view.store.replaceThreadOrigins(STREAM, null);
+  view.store.replaceThreadOrigins(STREAM, [history()] as never);
+  assert.equal(view.line(), 'Phone editor', 'a return missed meanwhile leaves no old state');
+});
+
 test('nothing shows without the field, without the label, for another thread or for a malformed frame', t => {
   const view = mounted(t, history());
   assert.equal(view.line(), 'Phone editor');
