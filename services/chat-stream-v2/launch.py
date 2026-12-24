@@ -675,6 +675,7 @@ def build_launch(
     resume_cwd: str | None = None,
     cwd: str | None = None,
     account_binding: Any = None,
+    cursor_resume: dict | None = None,
 ) -> LaunchPlan:
     """Turn a RESOLVED (provider, model, effort) tuple into the exact launch v1
     emits. `launch_model`/`launch_effort` are None for a profile-default spawn
@@ -683,8 +684,6 @@ def build_launch(
     """
     if account_binding is not None and provider == "cursor":
         raise ValueError("cursor_named_accounts_unsupported")
-    if provider == "cursor" and resume_session_id is not None:
-        raise ValueError("resume_unsupported_provider: cursor")
     if account_binding is not None and provider == "gemini":
         raise ValueError("gemini_named_accounts_unsupported")
     if account_binding is not None:
@@ -768,17 +767,20 @@ def build_launch(
         )
     if provider == "cursor":
         from cursor_admission import prepare_cursor
-        native = prepare_cursor(machine, cwd=cwd)
+        # A resume reuses the stored chat and folder; spawnctl has checked both.
+        resumed = cursor_resume or {}
+        native = prepare_cursor(machine, cwd=resumed.get("cwd") or cwd, chat_id=resumed.get("chat_id"))
+        plan_name = native.pop("plan")
         session_id = str(uuid.uuid4())
         transcript_root = os.path.join(native["cwd"], ".cursor", "sessions")
         jsonl_path = os.path.join(transcript_root, session_id + ".jsonl")
         binding = {**native, "session_id": session_id, "transcript_root": transcript_root,
-                   "jsonl_path": jsonl_path, "provider": "cursor",
+                   "jsonl_path": jsonl_path, "provider": "cursor", "model": launch_model or "auto",
                    "python": cursor_python_executable(), "repl": os.path.realpath(machine.cursor_repl)}
         argv = [binding["python"], binding["repl"], "--agent", native["agent"],
                 "--session-id", session_id, "--chat-id", native["chat_id"],
-                "--transcript", jsonl_path, "--cwd", native["cwd"], "--model", "auto",
-                "--cli-version", native["cli_version"]]
+                "--transcript", jsonl_path, "--cwd", native["cwd"], "--model", binding["model"],
+                "--cli-version", native["cli_version"], "--plan", plan_name]
         command = (f"cd {shlex.quote(native['cwd'])} && "
                    + agent_orch_path_export(machine, provider_bin=native["agent"])
                    + stream_env_assignments(machine, tmux_session, stream_token_file)

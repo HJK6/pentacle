@@ -1055,7 +1055,9 @@ def batched_time_metrics(spec_ids: Iterable[str], *, data_dir: Path, work_root: 
 def _test_health(ctx: Context, specs: set[str]) -> dict[str, Any]:
     from test_attempt_metrics import summarize
     streams = {stream for spec in specs for stream in ctx.streams_by_spec.get(spec, ())}
-    records = { (r.host, r.provider, r.native, r.key): r for r in ctx.src.records if r.stream_id in streams }
+    # Cursor rows stay snapshot-only.
+    records = { (r.host, r.provider, r.native, r.key): r for r in ctx.src.records
+                if r.stream_id in streams and r.provider != 'cursor' }
     usage = [{'id': '|'.join(key), 'provider': r.provider, 'stream_id': r.stream_id,
               'generation': r.generation, 'observed': r.observed, 'tokens': r.tokens}
              for key, r in records.items()]

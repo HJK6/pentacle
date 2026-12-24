@@ -33,6 +33,8 @@ function classifySpawnFailure(error) {
   const code = error?.code || error?.error_code || error?.errorCode;
   // Unrecognized errors can come from the transport after admission.
   if (error?.action_committed === true) return 'ambiguous';
+  // Cursor admission refuses before anything starts.
+  if (typeof code === 'string' && (code.startsWith('cursor_') || code === 'provider_executable_missing')) return 'rejected';
   return ['spawn_refused', 'unsupported_host', 'spawn_provider_unavailable', 'spawn_model_unsupported',
     'spawn_model_retired', 'spawn_effort_unsupported', 'spawn_pair_unsupported', 'spawn_profile_unknown',
     'spawn_request_invalid', 'spawn_schema_unsupported', 'spawn_catalog_version_conflict'].includes(code)

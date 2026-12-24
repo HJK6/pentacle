@@ -27,7 +27,7 @@ import cursor_admission
 from boot_ready import (cursor_prompt_ready, cursor_prompt_submitted,
                         cursor_prompt_in_active_draft, submission_proven_after)
 from cursor_receipts import high_water, receipt_key
-from cursor_stream_norm import normalize_cursor_stream_records
+from cursor_stream_norm import TURN_REFUSED, normalize_cursor_stream_records
 from provider_accounts import transcript_allowed
 from machines import MachineConfig
 from ingest import _provider_command_matches, _native_session_identity_from_fd, _StreamIngest, _close_stream
@@ -37,58 +37,38 @@ CHAT = '11111111-2222-4333-8444-555555555555'
 FIXTURES = Path(__file__).parent / 'fixtures'
 
 
+STUB = FIXTURES / 'cursor_stub_agent.py'
+
+
+def install_stub(target: Path, folder: Path) -> Path:
+    """Copy the shared stub under this interpreter; state lives in ``folder``."""
+    target.write_text('#!' + sys.executable + '\n' + STUB.read_text().split('\n', 1)[1])
+    target.chmod(0o700)
+    folder.mkdir(parents=True, exist_ok=True)
+    stub_state(folder)
+    return target
+
+
+def stub_state(folder: Path, **state) -> None:
+    (folder / 'state.json').write_text(json.dumps({'fixtures': str(FIXTURES), **state}))
+
+
+def stub_calls(folder: Path, kind: str | None = None) -> list[dict]:
+    path = folder / 'calls.jsonl'
+    calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [call for call in calls if kind is None or call['kind'] == kind]
+
+
 @pytest.fixture
-def fake_agent(tmp_path):
-    binary = tmp_path / 'fake agent'
-    binary.write_text('#!' + sys.executable + '\n' + '''import json, os, sys, time, subprocess, signal
-from pathlib import Path
-args=sys.argv[1:]
-mode=os.environ.get('CURSOR_FAKE_MODE','ok')
-chat='11111111-2222-4333-8444-555555555555'
-if args[0]=='--version':
- print('bad' if mode=='version' else '2026.10.22-27dcf5f'); sys.exit(0)
-if args[0]=='status':
- if mode=='status_timeout':time.sleep(30)
- if mode=='status_bad':print('bad');sys.exit(0)
- if mode=='status_missing':print('{}');sys.exit(0)
- if mode=='status_exit':sys.exit(1)
- print(json.dumps({'isAuthenticated':mode!='signed_out'}));sys.exit(0)
-if args[0]=='create-chat':
- if mode=='create_timeout':time.sleep(30)
- print('bad' if mode=='create_bad' else chat,flush=True)
- sys.exit(0 if os.isatty(0) and os.isatty(1) else 9)
-# Model the pinned commander's option boundary, including last-option-wins.
-options={};operands=[];i=0
-while i<len(args):
- arg=args[i];i+=1
- if arg=='--':operands.extend(args[i:]);break
- name,sep,value=arg.partition('=')
- if name in ('--workspace','--resume','--output-format','--model'):
-  if not sep:value=args[i];i+=1
-  options[name]=value
- elif arg in ('-p','--trust','--force','--disable-auto-update','--stream-partial-output'):pass
- elif arg.startswith('-') and len(arg)>1:
-  print('unknown option',file=sys.stderr);sys.exit(1)
- else:operands.append(arg)
-prompt=' '.join(operands)
-Path(os.environ['CURSOR_FAKE_CALLS']).open('a').write(json.dumps({'argv':args,'options':options,'prompt':prompt,'pid':os.getpid(),'pgid':os.getpgrp()})+'\\n')
-def emit(d):print(json.dumps(d),flush=True)
-emit({'type':'system','subtype':'init','session_id':'wrong' if prompt=='mismatch' else chat})
-emit({'type':'user','session_id':chat,'message':{'content':[{'type':'text','text':prompt}]}})
-if prompt=='plan_error':
- print('ActionRequiredError: secret detail',file=sys.stderr,flush=True);sys.exit(1)
-if prompt.startswith('slow'):
- sub=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])
- Path(os.environ['CURSOR_FAKE_CALLS']+'.child').write_text(str(sub.pid))
- def stop(*_):
-  sub.terminate();sub.wait();sys.exit(143)
- signal.signal(signal.SIGTERM,stop)
- time.sleep(20)
-emit({'type':'assistant','message':{'content':[{'type':'text','text':'OK'}]}})
-emit({'type':'result','subtype':'success','is_error':False,'session_id':chat})
-''')
-    binary.chmod(0o700)
-    return binary
+def stub_dir(tmp_path, monkeypatch):
+    folder = tmp_path / 'stub-state'
+    monkeypatch.setenv('CURSOR_STUB_DIR', str(folder))
+    return folder
+
+
+@pytest.fixture
+def fake_agent(tmp_path, stub_dir):
+    return install_stub(tmp_path / 'fake agent', stub_dir)
 
 
 def plan(machine, **kwargs):
@@ -99,20 +79,25 @@ def plan(machine, **kwargs):
 def test_admission_and_launch_identity(tmp_path, fake_agent):
     machine = launch.local_machine('local', cwd=str(tmp_path), cursor_agent_bin=str(fake_agent))
     p = plan(machine)
-    assert p.cursor_binding['chat_id'] == CHAT
+    chat = p.cursor_binding['chat_id']
+    assert str(uuid.UUID(chat)) == chat
+    assert plan(machine).cursor_binding['chat_id'] != chat  # each create-chat is a new chat
     assert p.cursor_binding['cwd'] == str(tmp_path.resolve())
     assert p.jsonl_path.endswith(p.session_id + '.jsonl')
     assert p.cursor_binding['transcript_root'] == str(tmp_path / '.cursor/sessions')
-    assert '--chat-id ' + CHAT in p.command
+    assert '--chat-id ' + chat in p.command
     assert 'AGENT_ORCH_STREAM_ID=local:cursor-test' in p.command
     assert ' exec ' in p.command
 
 
-@pytest.mark.parametrize('mode,code', [('signed_out','cursor_not_authenticated'),('status_bad','cursor_status_unreadable'),
-    ('status_missing','cursor_status_unreadable'),('status_exit','cursor_status_unreadable'),
-    ('create_bad','cursor_chat_create_failed'),('version','cursor_version_mismatch')])
-def test_admission_failures(tmp_path, fake_agent, monkeypatch, mode, code):
-    monkeypatch.setenv('CURSOR_FAKE_MODE',mode)
+@pytest.mark.parametrize('state,code', [({'signed_in':False},'cursor_not_authenticated'),({'status':'bad'},'cursor_status_unreadable'),
+    ({'status':'missing'},'cursor_status_unreadable'),({'status':'exit'},'cursor_status_unreadable'),
+    ({'create':'bad'},'cursor_chat_create_failed'),({'version':'bad'},'cursor_version_mismatch')],
+    # Case ids stay as they are on main, so the gate's coverage comparison sees the same six cases.
+    ids=['signed_out-cursor_not_authenticated','status_bad-cursor_status_unreadable','status_missing-cursor_status_unreadable',
+         'status_exit-cursor_status_unreadable','create_bad-cursor_chat_create_failed','version-cursor_version_mismatch'])
+def test_admission_failures(tmp_path, fake_agent, stub_dir, state, code):
+    stub_state(stub_dir, **state)
     machine = launch.local_machine('local', cwd=str(tmp_path), cursor_agent_bin=str(fake_agent))
     with pytest.raises(ValueError, match=code):plan(machine)
 
@@ -143,7 +128,8 @@ def test_excluded_launches_and_bad_paths(tmp_path, fake_agent):
     with pytest.raises(ValueError,match='provider_executable_missing'):
         plan(replace(machine,cursor_agent_bin=str(tmp_path/'absent')))
     with pytest.raises(ValueError,match='cursor_cwd_invalid'):plan(machine,cwd=str(tmp_path/'absent'))
-    with pytest.raises(ValueError,match='resume_unsupported_provider'):plan(machine,resume_session_id=SID)
+    resumed=plan(machine,cursor_resume={'chat_id':CHAT,'cwd':str(tmp_path),'model':'auto'})
+    assert resumed.cursor_binding['chat_id']==CHAT and resumed.session_id!=SID  # stored chat, new transcript
     with pytest.raises(ValueError,match='cursor_named_accounts_unsupported'):plan(machine,account_binding=object())
     cfg=MachineConfig('remote','example.invalid',cwd='/work')
     with pytest.raises(ValueError,match='cursor_remote_unsupported'):launch.machine_from_config(cfg,provider='cursor')
@@ -258,13 +244,13 @@ def test_notices_malformed_records_and_line_identity():
 class Pane:
     def __init__(self,tmp_path,fake_agent,socket,*,retain_shell=False):
         self.socket=socket
-        self.calls=tmp_path/'calls.jsonl'
+        self.calls=tmp_path/'stub-state'/'calls.jsonl'
         self.path=tmp_path/'.cursor/sessions'/f'{SID}.jsonl'
         self.args=[launch.cursor_python_executable(),str(Path(launch.__file__).with_name('cursor_repl.py')),
             '--agent',str(fake_agent),'--session-id',SID,'--chat-id',CHAT,
             '--transcript',str(self.path),'--cwd',str(tmp_path),'--model','auto',
             '--cli-version','2026.10.22-27dcf5f']
-        self.command='CURSOR_FAKE_CALLS='+shlex.quote(str(self.calls))+' exec '+shlex.join(self.args)
+        self.command='CURSOR_STUB_DIR='+shlex.quote(str(self.calls.parent))+' exec '+shlex.join(self.args)
         self.run('new-session','-d','-x','240','-y','60','-s','cursor','sleep 300')
         self.run('set-option','-g','remain-on-exit','on')
         # A trailing command prevents shells from implicitly exec'ing the REPL.
@@ -290,7 +276,7 @@ class Pane:
         self.run('paste-buffer','-b','cursor-input','-t','cursor','-d','-p')
         if enter:self.run('send-keys','-t','cursor','Enter')
     def records(self):return [json.loads(l) for l in self.path.read_text().splitlines()]
-    def receipts(self):return [json.loads(l) for l in self.calls.read_text().splitlines()] if self.calls.exists() else []
+    def receipts(self):return stub_calls(self.calls.parent,'turn')
     def dead(self):return self.run('display-message','-p','-t','cursor','#{pane_dead}').stdout.strip()=='1'
     def close(self):self.run('kill-server',check=False)
 
@@ -341,10 +327,9 @@ def test_tmux_leading_hyphen_prompt_remains_data(pane,message):
 
 
 def test_tmux_busy_queue_receipt_and_ctrl_c_cleanup(pane):
-    pane.paste('slow first')
+    pane.paste('slow first [stub:slow]')
     pane.wait(lambda:len(pane.receipts())==1)
-    child_pid_file=Path(str(pane.calls)+'.child')
-    pane.wait(child_pid_file.exists)
+    pane.wait(lambda:stub_calls(pane.calls.parent,'turn_child'))
     baseline=pane.capture();pane.paste('queued-prompt')
     pane.wait(lambda:high_water(pane.capture())==2,timeout=2)
     assert submission_proven_after(pane.capture(),baseline,'queued-prompt','cursor')
@@ -353,14 +338,14 @@ def test_tmux_busy_queue_receipt_and_ctrl_c_cleanup(pane):
     pane.wait(lambda:len(pane.receipts())==2 and cursor_prompt_ready(pane.capture()))
     assert not submission_proven_after(pane.capture(),admitted,'queued-prompt','cursor')
     assert any(d.get('event')=='interrupted' for d in pane.records())
-    for pid in [pane.receipts()[0]['pgid'],int(child_pid_file.read_text())]:
+    for pid in [pane.receipts()[0]['pgid'],stub_calls(pane.calls.parent,'turn_child')[0]['child_pid']]:
         with pytest.raises(ProcessLookupError):os.kill(pid,0)
     pane.paste('after interrupt');pane.wait(lambda:len(pane.receipts())==3 and cursor_prompt_ready(pane.capture()))
 
 
 @pytest.mark.parametrize('control',['/exit','EOF'])
 def test_tmux_exit_while_busy_kills_group(pane,control):
-    pane.paste('slow exit')
+    pane.paste('slow exit [stub:slow]')
     pane.wait(lambda:len(pane.receipts())==1)
     if control=='EOF':pane.run('send-keys','-t','cursor','C-d')
     else:pane.paste('/exit')
@@ -372,14 +357,23 @@ def test_tmux_exit_while_busy_kills_group(pane,control):
 def test_tmux_idle_interrupt_plan_error_and_identity_mismatch(pane):
     pane.run('send-keys','-t','cursor','C-c')
     pane.wait(lambda:'use /exit to close' in pane.capture())
-    pane.paste('plan_error');pane.wait(lambda:cursor_prompt_ready(pane.capture()) and len(pane.receipts())==1)
+    pane.paste('[stub:plan]');pane.wait(lambda:cursor_prompt_ready(pane.capture()) and len(pane.receipts())==1)
     failed=next(r for r in pane.records() if r.get('event')=='turn_failed')
     assert failed['stderr_class']=='ActionRequiredError'
-    assert 'secret detail' not in pane.path.read_text()
-    pane.paste('mismatch');pane.wait(lambda:'! identity mismatch' in pane.capture())
+    assert 'stub provider detail' not in pane.path.read_text()
+    for marker,count in (('[stub:plan-result]',2),('[stub:error]',3)):
+        pane.paste(marker);pane.wait(lambda:cursor_prompt_ready(pane.capture()) and len(pane.receipts())==count)
+    assert 'stub provider detail' not in pane.path.read_text(), 'a failed result keeps no provider text'
+    failed_results=[r for r in pane.records() if r.get('type')=='result']
+    assert failed_results==[{'type':'result','subtype':'error','is_error':True}]*2
+    classes=[r['stderr_class'] for r in pane.records() if r.get('event')=='turn_failed']
+    assert classes==['ActionRequiredError','ActionRequiredError','other']
+    texts=[e['text'] for e in normalized(pane.records())]
+    assert texts.count(TURN_REFUSED)==2 and texts.count('Cursor turn failed')==1
+    pane.paste('[stub:mismatch]');pane.wait(lambda:'! identity mismatch' in pane.capture())
     before=len(pane.receipts());pane.paste('not admitted');time.sleep(.15)
     assert len(pane.receipts())==before
-    assert high_water(pane.capture())==2
+    assert high_water(pane.capture())==4
     notices=normalized(pane.records())
     assert sum('identity mismatch' in e['text'] for e in notices)==1
     pane.paste('/exit');pane.wait(pane.dead)
@@ -451,7 +445,7 @@ def test_ingest_launch_identity_replay_and_halt(tmp_path,monkeypatch,case):
     asyncio.run(run())
 
 
-def test_daemon_resolution_carries_launch_binding_and_refusal_codes(tmp_path,fake_agent,monkeypatch):
+def test_daemon_resolution_carries_launch_binding_and_refusal_codes(tmp_path,fake_agent,stub_dir):
     from spawnctl import SpawnCtl
     from types import SimpleNamespace
     from sessions import VerbError
@@ -460,7 +454,8 @@ def test_daemon_resolution_carries_launch_binding_and_refusal_codes(tmp_path,fak
     command,resolution,overrides=asyncio.run(ctl._resolve_launch({'provider':'cursor','model':'auto','effort':'default'},'local','cursor-test'))
     assert resolution['actual_launch_tuple']=={'provider':'cursor','model':'auto','effort':'default'}
     binding=overrides['observer_binding']['cursor']
-    assert binding['chat_id']==CHAT and binding['session_id']==overrides['claude_session_id']
+    assert len(stub_calls(stub_dir,'create-chat'))==1 and str(uuid.UUID(binding['chat_id']))==binding['chat_id']
+    assert binding['session_id']==overrides['claude_session_id']
     assert overrides['jsonl_path']==binding['jsonl_path']
     assert overrides['observer_binding']['executable']==launch.cursor_python_executable()
     assert '--resume' not in command  # native resume is per turn, never public resume
@@ -468,7 +463,7 @@ def test_daemon_resolution_carries_launch_binding_and_refusal_codes(tmp_path,fak
         with pytest.raises(VerbError) as e:
             asyncio.run(ctl._resolve_launch({'provider':'cursor','model':'auto','effort':'default',**msg},host,'cursor-test'))
         assert e.value.code==code
-    monkeypatch.setenv('CURSOR_FAKE_MODE','signed_out')
+    stub_state(stub_dir,signed_in=False)
     with pytest.raises(VerbError) as e:
         asyncio.run(ctl._resolve_launch({'provider':'cursor','model':'auto','effort':'default'},'local','cursor-test'))
     assert e.value.code=='cursor_not_authenticated'
@@ -520,14 +515,14 @@ def test_real_pane_root_and_durable_ingest_journey(pane):
             pump=Ingest(store,sessions,Transport(),broadcast,local_host='local',recent_limit=100)
             row=sessions.get('local:cursor')
             assert await pump._provider_root(row,'cursor') is not None
-            assert await pump._ingest_stream(row,state,100)==0
+            assert await pump._ingest_stream(row,state,100)==1  # the one plan notice
             before=pane.capture();pane.paste('real journey\nsecond line')
             pane.wait(lambda:len(pane.receipts())==1 and cursor_prompt_ready(pane.capture()))
             assert submission_proven_after(pane.capture(),before,'real journey\nsecond line','cursor')
             assert await pump._ingest_stream(row,state,100)==2
-            assert [e['kind'] for e in await store.fetch_session_event_tail('local:cursor',limit=100)]==['USER','ASSIST_TEXT']
+            assert [e['kind'] for e in await store.fetch_session_event_tail('local:cursor',limit=100)]==['SYSTEM','USER','ASSIST_TEXT']
             _close_stream(state);state=_StreamIngest()
             assert await pump._ingest_stream(row,state,100)==0
-            assert len([f for f in frames if f.get('type')=='chat.event'])==2
+            assert len([f for f in frames if f.get('type')=='chat.event'])==3
         finally:_close_stream(state);store.stop()
     asyncio.run(run())

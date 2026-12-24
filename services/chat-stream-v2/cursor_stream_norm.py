@@ -6,6 +6,9 @@ Deltas remain pane-only. Duplicate finals are compared to the last model flush.
 from __future__ import annotations
 import json
 from claude_jsonl_norm import _stamp_jsonl_event_identity
+from cursor_admission import _PLAN, plan_notice
+
+TURN_REFUSED = 'Cursor refused this turn. The plan does not cover it or its allowance is used up.'
 
 
 def _text(record):
@@ -64,15 +67,18 @@ def normalize_cursor_stream_records(records, *, host, session_name, session_id, 
                     kind = 'TOOL_RESULT'
                     extra = {'tool_use_id':call_id, 'tool_content':text}
         elif typ == 'result':
-            # Usage remains raw, with no accounting registration in v1.
-            if record.get('is_error') or record.get('subtype') != 'success':
-                kind, text = 'SYSTEM', 'Cursor turn failed'
-                extra = {'subtype':'api-error', 'usage':record.get('usage')}
+            # Usage is counted by ingest. A failed turn's single notice comes
+            # from the REPL's turn_failed record, never from this record.
+            pass
         elif typ == 'pentacle_repl':
             event = record.get('event')
-            if event in {'interrupted','identity_mismatch','turn_failed','exit'}:
+            if event == 'plan':
+                name = record.get('plan')
+                text, kind = plan_notice(name if isinstance(name, str) and _PLAN.fullmatch(name) else 'unknown'), 'SYSTEM'
+                extra = {'subtype':'cursor_plan'}
+            elif event in {'interrupted','identity_mismatch','turn_failed','exit'}:
                 text = {'interrupted':'Cursor turn interrupted', 'identity_mismatch':'Cursor chat identity mismatch',
-                        'turn_failed':'Cursor model unavailable on this plan' if record.get('stderr_class') == 'ActionRequiredError' else 'Cursor turn failed',
+                        'turn_failed':TURN_REFUSED if record.get('stderr_class') == 'ActionRequiredError' else 'Cursor turn failed',
                         'exit':'Cursor seat exited'}[event]
                 kind = 'SYSTEM'
                 extra = {'subtype':event}

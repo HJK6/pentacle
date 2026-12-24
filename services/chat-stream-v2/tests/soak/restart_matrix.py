@@ -83,6 +83,8 @@ class RestartDaemon:
         self.pids: list[int] = []
         self.ports: list[int] = []
         self.extra_env: dict[str, str] = {}
+        self.extra_args: list[str] = []
+        self.bind_timeout_s = 15.0
         self.entrypoint = "main.py"
 
     @property
@@ -109,7 +111,7 @@ class RestartDaemon:
             "--assets-db", str(self.root / "assets.db"), "--blob-root", str(self.root / "blobs"),
             "--disable-hosts", "--disable-usage-state-publisher",
             "--claude-bin", str(STUB), "--spawn-cwd", str(self.spawn_cwd),
-            "--projects-root", str(self.projects_root),
+            "--projects-root", str(self.projects_root), *self.extra_args,
         ]
         with open(self.logpath, "ab") as log:
             log.write(f"\n==== daemon start {time.time():.3f} ====\n".encode())
@@ -120,7 +122,7 @@ class RestartDaemon:
                                      stderr=subprocess.STDOUT, text=True, **_process_group_popen_kwargs())
         logf.close()
         self.pids.append(self.proc.pid)
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + self.bind_timeout_s
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"daemon exited before binding rc={self.proc.returncode}")
@@ -134,7 +136,7 @@ class RestartDaemon:
                         self.wait_spawn_ready()
                         return
             time.sleep(0.02)
-        raise RuntimeError("daemon did not bind within 15 s")
+        raise RuntimeError(f"daemon did not bind within {self.bind_timeout_s:g} s")
 
     def wait_spawn_ready(self, timeout: float = 30.0) -> None:
         """The startup reconcile pass runs before spawn admission opens."""
