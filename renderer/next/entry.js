@@ -1834,7 +1834,7 @@ cc.onChatStreamFrame(frame => {
   applyLaneFrame(frame);
   const reconnected = frame?.type === '__reconnect';
   if (reconnected || (frame?.connected === false && !laneConnection.connected)) earlierAssistantReader?.close();
-  if (frame?.type === 'pong') { void askAccount(); void earlierAssistantReader?.checkScope(); }
+  if (frame?.type === 'pong') void earlierAssistantReader?.checkScope();
   historyReads.setConnected(laneConnection.connected);
   if (reconnected) historyReads.reconnected();
   if (frame?.type === 'assistant.thread_origins.changed') historyReads.invalidateOrigins(frame.stream_id);
@@ -1924,5 +1924,6 @@ document.addEventListener('visibilitychange', paintChatStatus);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(); });
 document.addEventListener('selectionchange', () => { if (transcripts.some(transcript => paneFor(transcript).deferred && !selecting(transcript))) render(); });
 shellBridge?.bind();
-void askAccount();
-void loadSnapshot().catch(() => render());
+// Before the first answer the connection is not open yet, and a pong does not come on every connection.
+void loadSnapshot().catch(() => render()).then(askAccount);
+setInterval(askAccount, 30 * 1000);

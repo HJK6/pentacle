@@ -12,7 +12,7 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
   if (!openingClaims.has(namespace)) openingClaims.set(namespace, createDraftClaim());
   const claim = openingClaims.get(namespace), pictures = pagePictures(env, namespace, 'opening');
   const service = createThreadOpening({
-    nextId: () => env.crypto.randomUUID(), online: () => enabled && !disposed && env.navigator?.onLine !== false,
+    nextId() { const id = env.crypto.randomUUID(); carry?.(id); carry = null; return id; }, online: () => enabled && !disposed && env.navigator?.onLine !== false,
     update: change => store.transact(async tx => {
       const previous = (await tx.get(key)) ?? { draft: '' };
       if (!validThreadOpening(previous)) throw new Error('Opening unavailable');
@@ -26,7 +26,7 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
       return cc.threadStart(namespace, frame);
     },
   });
-  let timer, disposed = false;
+  let timer, disposed = false, carry = null;
   let picker = false, source, enabled = false, ready = false, busy = false, expanded = false, pending, refused = [];
   const drafts = doc.createElement('div');
   drafts.className = 'thread-recovery';
@@ -102,11 +102,12 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
     env.clearTimeout(timer);
     let committed = false;
     busy = true; note.textContent = 'Sending'; render();
+    if (media?.attachments) carry = consume;
     try {
       const result = original?.state === 'sending' ? await service.check(original.request_id)
-        : await service.submit(original?.input ?? input, original?.request_id, () => {
+        : await service.submit(original?.input ?? input, original?.request_id, saved => {
           committed = true; release();
-          consume?.();
+          if (media?.voice) consume?.(); else pictures.left([saved.pending.request_id]);
           if (!media?.voice && box.value === input) editor.setText('');
         }, source, media);
       pending = result.saved.pending; source = result.saved.linked_from;
@@ -143,6 +144,7 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
     async restore() {
     try {
       const saved = await service.load();
+      pictures.left([saved.pending, ...(saved.refused ?? [])].map(item => item?.request_id));
       ready = true;
       source = saved.linked_from; box.value = saved.draft; savedImages = saved.resumedMedia?.attachments; expanded = !!box.value || !!source || !!savedImages || !!pictures.items.length;
       pending = saved.pending;

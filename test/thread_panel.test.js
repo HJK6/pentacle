@@ -1854,8 +1854,8 @@ for (const mode of ['current', 'first']) {
     input.value = 'Original caption';
     input.dispatchEvent(new page.doc.defaultView.Event('input'));
     const complete = pickDeferredPhoto(page, 2);
-    for (let i = 0; i < 2; i++) {
-      assert.equal(complete.length, 1);
+    assert.equal(complete.length, 2);
+    while (complete.length) {
       complete.shift()();
       for (let j = 0; j < 25; j++) await flush();
     }
@@ -3396,7 +3396,7 @@ test('an upgrade or rollback finds every unsent word, photo, recording and lost 
 let photoPages = 0;
 async function photoPage(t, mode, options = {}) {
   const images = new Map(); let last;
-  const data = { show: withMedia, reply: savedMedia, namespace: (++photoPages).toString(16).padStart(64, 'e'), store: storeFixture(),
+  const data = { show: withMedia, reply: savedMedia, namespace: (++photoPages).toString(16).padStart(64, '0'), store: storeFixture(),
     media: { chatUploadBlob: async payload => photoBlob(payload) }, ...(mode === 'first' && { select: false, list: mediaList }), ...options };
   const rest = async () => { for (let i = 0; i < 12; i++) await flush(); };
   let mounted;
@@ -3515,23 +3515,87 @@ test('two boxes of one saved thread show the same pictures, and a sent one leave
   assert.deepEqual([by.sent(page), names(first), names(second)], [[['', 'a.png']], [], []]);
 });
 
-test('a message that was stored although the store failed takes only its own picture', async t => {
-  let lose = false;
+// `after` runs once a message is stored, before the page learns of it.
+function storeWithEnd(after) {
   const store = storeFixture(), transact = store.transact.bind(store);
   store.transact = async work => {
     let stored = false;
-    const result = await transact(tx => work({ get: tx.get, put: (key, value) => { stored ||= value?.state === 'not_submitted'; return tx.put(key, value); } }));
-    if (stored && lose) { lose = false; throw new Error('synthetic failure after the commit'); }
+    const result = await transact(tx => work({ get: tx.get, put: (key, value) => { stored ||= !!value?.pending || value?.state === 'not_submitted'; return tx.put(key, value); } }));
+    if (stored) await after();
     return result;
   };
+  return store;
+}
+
+for (const mode of ['current', 'first']) {
+  test(`${mode}: a picture whose message was stored just before the box was left is not offered again`, async t => {
+    let hold = null, storing = false;
+    const by = await photoPage(t, mode, { store: storeWithEnd(async () => { storing = true; await hold; }) }), page = await by.open();
+    typeIn(page, 'once'); await by.pick(page, 'a.png'); await by.ready('a.png');
+    let end; hold = new Promise(resolve => { end = resolve; });
+    await by.send(page); assert.ok(storing);
+    await by.leave(); hold = null; end(); await by.rest();
+    assert.deepEqual(by.sent(page), []);
+    await by.comeBack(page);
+    assert.deepEqual([box(page)?.value ?? '', by.names(page)], ['', []]);
+    assert.equal([...page.doc.querySelectorAll('.slot-chat-send-retry, .threads-compose-note')].length > 0, true, 'the stored message is still there');
+  });
+}
+
+test('a picture-only Send from a second box does not replace the words of the first', async t => {
+  const by = await photoPage(t, 'current'), page = await by.open();
+  const second = page.doc.createElement('div'); page.doc.body.append(second);
+  await by.comeBack(page, second);
+  typeIn(page, 'words of the first box'); await by.pick(page, 'a.png'); await by.ready('a.png');
+  const send = async () => { second.querySelector('[data-next-send]').click(); await by.rest(); };
+  await send();
+  assert.deepEqual([by.sent(page), second.querySelector('[data-next-message]').value, second.querySelector('[role=alert]').textContent],
+    [[], 'words of the first box', 'Draft changed. Check your message and send again.']);
+  await send();
+  assert.deepEqual(by.sent(page), [['words of the first box', 'a.png']]);
+});
+
+test('a second box that stays open does not send a picture whose message is already stored', async t => {
+  let hold = null, storing = false;
+  const by = await photoPage(t, 'current', { store: storeWithEnd(async () => { storing = true; await hold; }) }), page = await by.open();
+  const second = page.doc.createElement('div'); page.doc.body.append(second);
+  await by.comeBack(page, second);
+  await by.pick(page, 'a.png'); await by.ready('a.png');
+  let end; hold = new Promise(resolve => { end = resolve; });
+  await by.send(page); assert.ok(storing);
+  await by.leave(); hold = null; end(); await by.rest();
+  second.querySelector('[data-next-send]').click(); await by.rest();
+  assert.deepEqual([by.sent(page), by.names(page)], [[], []]);
+});
+
+test('two equal pictures stay two after a refusal and going back', async t => {
+  let refuse = true;
+  const by = await photoPage(t, 'current', { reply(frame) {
+    if (frame.type !== appendV2 || !refuse) return savedMedia();
+    refuse = false;
+    throw { type: appendV2 + '.error', thread_id: threadId, request_id: frame.request_id, error_code: 'attachment_missing' };
+  } }), page = await by.open();
+  await by.pick(page, 'a.png'); await by.ready('a.png'); await by.pick(page, 'a.png'); await by.ready('a.png'); await by.send(page);
+  page.button('Resume').click(); await by.rest();
+  await by.leave(); await by.comeBack(page);
+  assert.equal(by.names(page).length, 2);
+  page.doc.querySelector('[data-next-remove-attachment]').click(); await by.rest();
+  assert.equal(by.names(page).length, 1);
+  await by.send(page);
+  assert.deepEqual(by.sent(page), [['', 'a.png', 'a.png'], ['', 'a.png']]);
+});
+
+test('a message that was stored although the store failed takes only its own picture', async t => {
+  let lose = false;
+  const store = storeWithEnd(() => { if (lose) { lose = false; throw new Error('synthetic failure after the commit'); } });
   const by = await photoPage(t, 'current', { store }), page = await by.open();
   typeIn(page, 'once'); await by.pick(page, 'a.png'); await by.ready('a.png');
   lose = true; await by.send(page);
-  assert.deepEqual([lose, by.sent(page), by.names(page)], [false, [], ['a.png']]);
-  await by.pick(page, 'b.png'); await by.ready('b.png'); await by.send(page);
-  assert.deepEqual([by.sent(page), box(page).value, by.names(page)], [[], '', ['b.png']]);
+  assert.deepEqual([lose, by.sent(page), box(page).value, by.names(page)], [false, [], '', []]);
+  await by.pick(page, 'a.png'); await by.ready('a.png');
+  assert.deepEqual(by.names(page), ['a.png'], 'picked again, it is another picture');
   await by.send(page);
-  assert.deepEqual(by.sent(page), [['', 'b.png']]);
+  assert.deepEqual(by.sent(page), [['', 'a.png']]);
 });
 
 test('a refused message that is resumed with one more picture is a new message with both', async t => {

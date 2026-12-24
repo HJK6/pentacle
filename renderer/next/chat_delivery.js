@@ -4,7 +4,7 @@
 const { createThreadRecordRecovery } = require('./thread_record_recovery');
 const { threadMedia, closedDecision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { mountDeliveryRow, mountDeliveryWorking } = require('./delivery_controls');
-const { ALREADY_SENDING } = require('./draft_claim');
+const { ALREADY_SENDING, DRAFT_CHANGED } = require('./draft_claim');
 const { createDraftPictures } = require('./draft_records');
 
 async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, actions, makeIntent, getShow, isCurrent, isCurrentRead = isCurrent,
@@ -20,6 +20,15 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
     if (prior?.state !== 'draft' || prior.intent.input !== draft.text) throw new Error('Draft no longer available');
     resumedIntent = prior.intent;
   }
+  // The messages this device holds, once a picture may have left with one. Their pictures leave the draft.
+  async function storedMessages() {
+    if (!pictures.carried()) return [];
+    const rows = await outbox.records?.list(thread.id).catch(() => []) ?? [];
+    const ids = rows.filter(row => row.state !== 'draft').map(row => row.intent.request_id);
+    pictures.left(ids);
+    return ids;
+  }
+  await storedMessages();
   if (isCurrentRead() !== true) throw new Error('Thread scope unavailable');
   const drafts = new Map([[`thread:${thread.id}`, { text: draft.text ?? '', version: 0, pictures }]]);
   const transcript = transcriptHost || host.parentElement?.querySelector('.threads-history');
@@ -274,10 +283,19 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
     submittingVersion = version;
     const same = !media || JSON.stringify(threadMedia(media)) === JSON.stringify(threadMedia({ attachments: resumedIntent?.attachments }));
     const prior = resumedIntent?.input === text && !recordingId && same ? resumedIntent : null;
-    if (!recordingId && !prior && !pending) saveCurrent();
     let intent, result, record = false, committed = false, persisting = false, release = () => {};
     const delivery = left => onDelivery({ id: intent.request_id, left, result, clear: composer.isClear(recordingId), closeBox: composer.dispose });
     try {
+      if (!recordingId && !prior && !pending) {
+        // This box has stored no words of its own. Another one may have, and they are not replaced.
+        const stored = await draftQueue.load(thread.id, outbox);
+        if (draftVersion === version && stored.text) {
+          composer.setText(stored.text); draftVersion++;
+          pending = stored.version ? Promise.resolve(stored.version) : null;
+        }
+        if (draftVersion !== version) throw new Error(DRAFT_CHANGED);
+        saveCurrent();
+      }
       const persistedVersion = await pending;
       if (!usable()) throw new Error('Thread scope unavailable');
       release = await acquirePreparation();
@@ -290,11 +308,14 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
       intent = resumed || makeIntent(thread.id, text, show, closedDecision(show, thread.id, recordDraft ? prior.closed_decision : undefined), media || (recordDraft ? threadMedia(prior) : undefined), recordingId);
       if (recordDraft) intent = { ...intent, request_id: prior.request_id };
       record = intent.type === 'thread_ledger.thread.append.v2';
+      if (!recordingId) await storedMessages();
+      if (!recordingId && consumeImages?.(intent.request_id) === false) throw new Error(DRAFT_CHANGED);
       const callbacks = {
         onBeforePersist() { persisting = true; },
         onCommitted() {
           committed = true; releaseDraft();
-          if (!recordingId || !record) consumeImages?.();
+          if (!recordingId) pictures.left([intent.request_id]);
+          else if (!record) consumeImages?.();
           if (!recordingId) { attemptedVersion = version; resumedIntent = null; }
           if (record) records.track(intent.request_id);
           else turnStates.set(intent.request_id, 'pending');
@@ -315,11 +336,12 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
       if (result?.state === 'answered' && readable()) onReply(intent.request_id);
       else if (record && result?.state === 'saved' && readable()) onSaved();
     } catch (error) {
-      if (readable() && error?.code === 'draft_claimed') {
-        // Only the pictures that message carried are sent.
-        const sent = (await outbox.records?.list(thread.id).catch(() => []))?.find(row => row.intent.request_id === error.requestId);
+      if (error?.message === DRAFT_CHANGED) throw error;
+      const stored = !committed && !recordingId && (await storedMessages()).includes(intent?.request_id);
+      if (stored) committed = true;
+      if (readable() && (stored || error?.code === 'draft_claimed')) {
         if (draftVersion === version) {
-          consumeImages?.((sent?.intent.attachments ?? []).map(image => image.key)); composer.setText(''); draftVersion++; pending = null; resumedIntent = null;
+          composer.setSavedImages(); composer.setText(''); draftVersion++; pending = null; resumedIntent = null;
         }
         void records?.reload().catch(() => {});
         onSaved();

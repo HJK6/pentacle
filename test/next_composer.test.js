@@ -624,6 +624,35 @@ test('a picture that is never read leaves after a minute and says so, the rest o
   assert.deepEqual(u.calls.find(call => call.type === 'sendTurn').args[2].map(item => item.name), ['one.png']);
 });
 
+test('several pictures of one pick are read at once, so that one minute is enough for all', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const u = fixture(t), pictures = heldReads(u), picker = u.document.querySelector('[data-next-file-input]');
+  u.input.value = 'words'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  Object.defineProperty(picker, 'files', { configurable: true, value: ['one.png', 'two.png', 'three.png'].map(name => new u.dom.window.File([name], name, { type: 'image/png' })) });
+  picker.dispatchEvent(new u.dom.window.Event('change')); await flush();
+  await pictures.finish(1);
+  t.mock.timers.tick(60000); await flush();
+  assert.deepEqual(pictures.names(), ['two.png']);
+  u.send.click(); await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the message');
+  assert.deepEqual(u.calls.find(call => call.type === 'sendTurn').args[2].map(item => item.name), ['two.png']);
+});
+
+test('a registered message accepted under another account clears only its own draft', async t => {
+  let accept;
+  const drafts = createAccountDrafts(), u = fixture(t, { drafts, registered: { verify: async () => {} } });
+  u.chatStore.sendTurn = (_stream, _text, _images, { registered }) => { accept = registered.onAdmitted; return 'optimistic'; };
+  const write = words => { u.input.value = words; u.input.dispatchEvent(new u.dom.window.Event('input')); };
+  drafts.name('first'); write('words of one');
+  u.send.click(); await waitFor(() => accept, 'the message');
+  drafts.name('second'); write('words of two');
+  accept(); await flush();
+  assert.equal(u.input.value, 'words of two');
+  drafts.name('first'); drafts.name('second');
+  assert.equal(u.input.value, 'words of two');
+  drafts.name('first');
+  assert.equal(u.input.value, '');
+});
+
 test('pictures of two accounts are read side by side, also when the box closed before the first name', async t => {
   const drafts = createAccountDrafts(), u = fixture(t, { drafts }), pictures = heldReads(u);
   const open = () => { const box = mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread, streamId: 'fixture:chat',

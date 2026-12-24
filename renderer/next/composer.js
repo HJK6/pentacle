@@ -6,7 +6,7 @@ const {
   uploadVoiceBlob,
   MAX_DURATION_S,
 } = require('../web_voice');
-const { createDraftClaim, ALREADY_SENDING } = require('./draft_claim');
+const { createDraftClaim, ALREADY_SENDING, DRAFT_CHANGED } = require('./draft_claim');
 const { draftRecord } = require('./draft_records');
 
 const MAX_TEXTAREA_HEIGHT = 160;
@@ -267,17 +267,23 @@ function mountComposer({
   }
 
   async function uploadAttachments(items) {
+    const own = draft;
     if (!items.some(item => !item.saved)) return items.map(item => item.saved);
     upload.hidden = false;
     upload.textContent = 'Uploading';
-    try { return await uploadImages(items); }
-    finally { upload.hidden = true; upload.textContent = ''; }
+    try { return await uploadImages(items, own); }
+    finally { if (own === draft) { upload.hidden = true; upload.textContent = ''; } }
   }
 
-  async function uploadImages(items) {
+  function checkAccount(own) {
+    if (drafts.get(key) !== own) throw new Error('The account changed. Check your message and send again.');
+  }
+
+  async function uploadImages(items, own) {
     const uploaded = [];
     for (const item of items) {
       if (item.saved) { uploaded.push(item.saved); continue; }
+      checkAccount(own);
       if (typeof cc?.chatUploadBlob !== 'function') throw new Error('Image upload is unavailable.');
       const result = await cc.chatUploadBlob({ dataBase64: item.dataBase64, sizeHintBytes: item.bytes });
       if (!result?.ok || !result.blob_sha) throw new Error(result?.error || 'Image upload failed.');
@@ -306,9 +312,9 @@ function mountComposer({
       setError('');
       try {
         const attachments = await uploadAttachments(images);
-        if (disposed || version !== draft.version || images.some(item => !pictures.items.includes(item))) throw new Error('Draft changed. Check your message and send again.');
+        if (disposed || version !== draft.version || images.some(item => !pictures.items.includes(item))) throw new Error(DRAFT_CHANGED);
         const saved = await submitMedia(input.value, { attachments }, undefined,
-          carried => pictures.drop(images.filter((_, index) => !carried || carried.includes(attachments[index].key))), release);
+          message => pictures.carry(images, message), release);
         if (!saved) throw new Error('Could not save the images. Check the thread and try again.');
       } catch (reason) {
         setError(reason.message || 'Image upload failed.');
@@ -342,7 +348,9 @@ function mountComposer({
     setError('');
     updateControls();
     const finish = () => {
-      release(); sendPending = false;
+      release();
+      if (own !== draft) return;
+      sendPending = false;
       if (!disposed) updateControls();
     };
     const admitted = () => {
@@ -356,8 +364,7 @@ function mountComposer({
       if (registered) await registered.verify();
       if (reply && !await reply.check()) { reply.connected(); return; }
       const descriptors = await uploadAttachments(attachments);
-      // A reply checks the account itself.
-      if (!reply && drafts.get(key) !== own) throw new Error('The account changed. Check your message and send again.');
+      checkAccount(own);
       if (generation && !chatStore.getState().sessions?.some(row =>
         row.stream_id === stream && row.session_generation === generation && !row.closed && !row.closed_at && row.status !== 'closed'))
         throw new Error(registered ? 'The thread’s agent changed.' : 'The chat session changed. Check the conversation before sending.');

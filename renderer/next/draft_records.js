@@ -85,6 +85,18 @@ function createDraftPictures(env) {
     takeNotice() { const message = notice; notice = ''; return message; },
     drop,
     say: changed,
+    // A message names the pictures it takes before it is stored. Once it is found
+    // in the store they have left the draft, whichever box looks.
+    carry(taken, message) {
+      if (taken.some(item => !items.includes(item))) return false;
+      for (const item of taken) item.messages = [...(item.messages || []), message];
+      return true;
+    },
+    carried: () => items.some(item => item.messages),
+    left(messages) {
+      const gone = items.filter(item => item.messages?.some(id => messages.includes(id)));
+      if (gone.length) drop(gone);
+    },
     async pick(files) {
       const selected = Array.from(files || []), added = [];
       const accepted = selected.filter(file => file && ATTACHMENT_MIMES.has(String(file.type || '').toLowerCase()));
@@ -102,13 +114,16 @@ function createDraftPictures(env) {
         items.push(item); added.push([item, file]);
       }
       changed(problem);
-      for (const [item, file] of added) if (items.includes(item)) await read(item, file);
+      await Promise.all(added.map(([item, file]) => items.includes(item) && read(item, file)));
     },
-    // The uploaded pictures that are stored with the draft. One that is already here stays the same picture.
+    // The uploaded pictures that are stored with the draft, each one for itself, also when two are equal.
+    // One that is already here stays the same picture.
     restore(images = []) {
-      const known = new Map(items.flatMap(item => item.saved ? [[item.saved.key, item]] : []));
-      items = [...images.map((saved, index) => known.get(saved.key) || { saved, id: 'saved-' + index, name: 'Image ' + (index + 1) }),
-        ...items.filter(item => !item.saved)];
+      const known = items.filter(item => item.saved);
+      items = [...images.map((saved, index) => {
+        const at = known.findIndex(item => item.saved.key === saved.key);
+        return at < 0 ? { saved, id: randomId(env, 'saved'), name: 'Image ' + (index + 1) } : known.splice(at, 1)[0];
+      }), ...items.filter(item => !item.saved)];
       changed();
     },
   };
@@ -145,11 +160,14 @@ function createAccountDrafts() {
     get: key => drafts.get(key),
     set: (key, record) => drafts.set(key, record),
     watch(box) { boxes.add(box); return () => boxes.delete(box); },
+    // True when another account takes over.
     name(next) {
-      if (!next || next === account) return;
-      if (account) drafts = accounts.get(next) || new Map();
+      if (!next || next === account) return false;
+      const taken = !!account;
+      if (taken) drafts = accounts.get(next) || new Map();
       accounts.set(next, drafts); account = next;
       for (const box of [...boxes]) box();
+      return taken;
     },
   };
 }
