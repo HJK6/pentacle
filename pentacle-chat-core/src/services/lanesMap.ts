@@ -552,6 +552,10 @@ function projectPlan(nodes: ProjectNode[], width: number, hint: PlanHint): Relat
    stand on the circle, then just outside or inside it, at these offsets (the mock's of 2026-12-19). */
 const nameBox = (x: number, y: number, title: string): MapBox => { const w = 14 + 6.9 * title.length; return [x - w / 2, y - 7, x + w / 2, y + 7]; };
 const NAME_OFFSETS = [0, 18, -18, 28, -28, 38, -38, 48];
+/* From this width up an open inner project hides, fades or moves nothing on the outer ring: on the widest map (the Web map, and the
+   phone the operator uses) nothing really overlaps then, the operator's decision of 2026-12-24T19:24Z. Narrower maps keep stepping
+   back until that is decided. */
+const OUTER_STAYS_FROM = 440;
 /** Compute the closed layout and the layout for every project visible on it. */
 export function lanesMapStates(entries: ReadableLaneEntry[], width: number): ProjectState {
   const ranked = readableMapEntries(entries);
@@ -589,9 +593,10 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
     if (!Object.values(result.plans).some(p => p.outerRadius && p.outerRadius < widest)) break;
     result = build(widest);
   }
-  // While a project on the inner ring is open, an outer place whose box comes closer than 3 to an inner box steps back.
+  // While a project on the inner ring is open on a map narrower than OUTER_STAYS_FROM, an outer place whose box comes closer
+  // than 3 to an inner box steps back.
   const back: ProjectState['back'] = {};
-  for (const [key, plan] of Object.entries(result.plans)) back[key] = key && result.at[''][key].ring === 'in'
+  for (const [key, plan] of Object.entries(result.plans)) back[key] = key && width < OUTER_STAYS_FROM && result.at[''][key].ring === 'in'
     ? plan.outer.filter(p => plan.inner.some(q => touches(p.box, q.box, 3))).map(p => p.node ? p.node.id : `+${p.chip!.tone}`) : [];
   const dots: ProjectState['dots'] = {}, names: ProjectState['names'] = {};
   for (const entry of entries.filter(e => e.project)) {
