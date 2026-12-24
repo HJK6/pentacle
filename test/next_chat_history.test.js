@@ -229,9 +229,8 @@ test('automatic older reads use only remaining retention room and never expand t
   assert.deepEqual(expanded, []);
 });
 
-test('an evicted retained edge restores Earlier after a known history start', async () => {
-  // Only a full store pushes rows out.
-  const calls = [], events = [{ daemon_seq: 11 }, { daemon_seq: 14 }, ...Array.from({ length: 1198 }, (_, i) => ({ daemon_seq: 20 + i }))];
+for (const more of [1, 1198]) test(`an evicted retained edge restores Earlier after a known history start, ${more + 2} rows`, async () => {
+  const calls = [], events = [{ daemon_seq: 11 }, { daemon_seq: 14 }, ...Array.from({ length: more }, (_, i) => ({ daemon_seq: 20 + i }))];
   const store = { getState: () => ({ eventBucketsByStream: { a: { events } } }), setFocusedChatStreams() {}, setHistoryExpanded() {},
     selectSessionDetail: () => ({ transcriptItems: [{ id: 'held' }], remainingCount: 0 }) };
   const history = createChatHistory({ store, cc: { requestStreamEvents: async args => { calls.push(args); return args.beforeDaemonSeq

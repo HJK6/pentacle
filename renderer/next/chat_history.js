@@ -228,17 +228,30 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     // A walk that the store does not end has its own limit, and "Earlier messages" goes further back.
     if (!leaveGap(id, gap) && gap.walked >= PENTACLE_PER_STREAM_MAX_EVENTS) stopGap(id, gap);
   }
-  // Whether the store has pushed out rows from `place` on. Only a full store with a limit does
-  // that; an oldest row above `place` alone can mean rows that the store never takes.
-  function pushedOut(id, place) {
-    const current = store.getState?.();
-    if (retainedEvents(id).length < PENTACLE_PER_STREAM_MAX_EVENTS - FULL_STORE_SPARE || current.historyExpandedStreamIds?.includes(id)
-      || current.sessions?.some(item => item.stream_id === id && item.session_kind === 'assistant_composite')) return false;
-    return oldest(id) > (place ?? 0);
+  // Whether rows the chat held are gone, for example because a snapshot did not name the chat: the
+  // lowest row held is higher than it was since the place of the older pages was set, or there is
+  // none. Rows that the store never takes cannot raise it.
+  function rowsGone(id) {
+    const paging = state.historyPaging[id], low = oldest(id);
+    if (!paging) return false;
+    if (low !== null && (paging.lowest == null || low < paging.lowest)) paging.lowest = low;
+    return paging.lowest != null && low !== paging.lowest;
   }
-  // Then what it kept has no hole, and older pages go on below its oldest row.
+  // Whether the store has a limit and has reached it. It may then have refused rows as they came
+  // in; they were never held, so the lowest row held does not show that.
+  function storeFull(id) {
+    const current = store.getState?.();
+    return retainedEvents(id).length >= PENTACLE_PER_STREAM_MAX_EVENTS - FULL_STORE_SPARE && !current.historyExpandedStreamIds?.includes(id)
+      && !current.sessions?.some(item => item.stream_id === id && item.session_kind === 'assistant_composite');
+  }
+  // Whether the store lacks rows from `place` on that were read. An oldest row above `place`
+  // alone can mean rows that the store never takes.
+  const pushedOut = (id, place) => (rowsGone(id) || storeFull(id)) && oldest(id) > (place ?? 0);
+  // Then what is left has no hole, and older pages go on below its oldest row. With nothing left
+  // the next newest page says where they begin.
   function olderFromKept(id) {
-    Object.assign(state.historyPaging[id] ||= { loading: false }, { cursor: oldest(id), exhausted: false, paged: true });
+    const cursor = oldest(id);
+    state.historyPaging[id] = { cursor, lowest: cursor, exhausted: false, loading: false, paged: true };
   }
   function leaveGap(id, gap) {
     if (gap.before === null || !pushedOut(id, gap.before)) return false;
@@ -321,7 +334,9 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
   }
 
   function ensure(id) {
-    if (!id || !state.connected) return;
+    if (!id) return;
+    if (rowsGone(id) && oldest(id) === null) olderFromKept(id);
+    if (!state.connected) return;
     if (gaps.has(id)) {
       state.eventsLoadedFor.add(id);
       state.historyLoads[id] ||= { status: 'loading', error: '', attempt: 0 };
@@ -358,15 +373,14 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     const { onPage, ...origins } = originOptions(id);
     return { ...origins, beforeDaemonSeq: gap.before, gapPlace: () => gapPlace(id), onPage(stream, reply) {
       onPage?.(stream, reply);
-      if (gaps.get(stream) === gap && gap.stopped && gap.before === place && reply.complete === true
-        && !reply.historyLimited && reply.sessionGeneration === gap.generation) {
-        // A walk that failed goes on by itself again; one at the store's limit stops at once.
-        gap.stopped = false;
-        Object.assign(state.historyLoads[stream], { status: 'loading', error: '', exhausted: false });
-        takeGapPage(stream, gap, reply);
-        place = gap.before;
-        readNext();
-      } else place = undefined;
+      if (gaps.get(stream) !== gap || !gap.stopped || gap.before !== place || reply.historyLimited) { place = undefined; return; }
+      if (reply.complete !== true || reply.sessionGeneration !== gap.generation) { readAfresh(stream); return; }
+      // A walk that failed goes on by itself again; one at the store's limit stops at once.
+      gap.stopped = false;
+      Object.assign(state.historyLoads[stream], { status: 'loading', error: '', exhausted: false });
+      takeGapPage(stream, gap, reply);
+      place = gap.before;
+      readNext();
     } };
   }
 

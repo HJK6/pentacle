@@ -206,6 +206,7 @@ class ChatStreamClient {
     this._spawnCatalogRpcTimeoutMs = 15000;
     this._pending = new Map();
     this._streamEventChunks = new Map();
+    this._unnamedRows = new Set(); // Chats whose history held a row that names none, logged once each.
     this._livenessProbeInFlight = false;
     this._fetchBlobChunks = new Map();
     this._reconnectTimer = null;
@@ -555,7 +556,7 @@ try {
     return true;
   }
 
-  // One frame of a history page: it names the chat, and so does each of its rows.
+  // One frame of a history page: it names the chat, and no row of it names another one.
   // No sequence stands for two rows or lies outside the part that was asked for, and
   // all frames of a read are of one session generation. The same row may be repeated.
   _historyAnswerFits(read, msg) {
@@ -566,7 +567,7 @@ try {
     answer.generation = answered;
     return (Array.isArray(msg.events) ? msg.events : []).every(event => {
       const seq = event?.daemon_seq, row = JSON.stringify([event?.kind, event?.message_id ?? null]);
-      if (event?.stream_id !== read.stream_id || !Number.isSafeInteger(seq) || seq >= before
+      if ((event?.stream_id || read.stream_id) !== read.stream_id || !Number.isSafeInteger(seq) || seq >= before
         || (answer.seen.get(seq) ?? row) !== row) return false;
       answer.seen.set(seq, row);
       return true;
@@ -1140,7 +1141,13 @@ try {
     try {
       const reply = await this.requestStreamEventsRaw({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins: origins });
       if (reply?.ok === false) return reply;
-      const received = Array.isArray(reply?.events) ? reply.events : [];
+      const answered = Array.isArray(reply?.events) ? reply.events : [];
+      // A row that names no chat is left out, but it still counts for where the page ends.
+      const received = answered.filter(event => event?.stream_id);
+      if (received.length < answered.length && !this._unnamedRows.has(stream_id)) {
+        this._unnamedRows.add(stream_id);
+        console.warn('[ChatStream] history rows without a chat are left out:', stream_id, answered.find(event => !event?.stream_id)?.daemon_seq);
+      }
       // Origins are an opt-in read-time association. Only the requesting
       // renderer receives them; never keep or broadcast them with ordinary history.
       const events = received.map(rendererEvent);
@@ -1164,9 +1171,9 @@ try {
       if (events.length > 0 && originsOnly !== true) this._forwardFrame({ type: 'stream_events', stream_id, events }, deliver);
       // A limited answer is short because the daemon held back, not because history ends.
       const limited = reply?.history_limited === true;
-      const exhausted = !limited && events.length < effectiveLimit;
-      return { ok: true, stream_id, count: merged, received: events.length, complete, exhausted,
-        nextBeforeDaemonSeq: events.length ? Math.min(...events.map(event => Number(event?.daemon_seq)).filter(Number.isFinite)) : null,
+      const exhausted = !limited && answered.length < effectiveLimit;
+      return { ok: true, stream_id, count: merged, received: answered.length, complete, exhausted,
+        nextBeforeDaemonSeq: answered.length ? Math.min(...answered.map(event => Number(event?.daemon_seq)).filter(Number.isFinite)) : null,
         ...(originEvents && { originEvents }), ...(limited && { historyLimited: true }),
         ...(reply?.session_generation && { sessionGeneration: reply.session_generation }) };
     } catch (err) {

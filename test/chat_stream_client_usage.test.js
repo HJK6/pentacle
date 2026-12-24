@@ -683,7 +683,6 @@ test('a history answer that does not fit its read fails it, and no page sees any
     'an answer without a chat': [ok([row(5)], { stream_id: undefined })],
     'a row of another chat in a chunk': [chunk([row(5, 'stream-b')]), ok([])],
     'a row of another chat in the last frame': [chunk([row(5)]), ok([row(4, 'stream-b')])],
-    'a row without a chat': [ok([{ ...row(5), stream_id: undefined }])],
     'two rows with one sequence': [chunk([row(5)]), ok([{ ...row(5), message_id: 'other' }])],
     'a row that was not asked for': [ok([row(10)])],
     'a row without a whole sequence': [ok([row(1.5)])],
@@ -706,6 +705,27 @@ test('a history answer that does not fit its read fails it, and no page sees any
   const read = client.requestStreamEvents({ streamId: 'stream-a' });
   sendFrame(ws, { type: 'request_stream_events.error', request_id: ws.sent.at(-1).request_id, error: 'busy' });
   assert.deepEqual(await read, { ok: false, error: 'busy' }, 'an error may leave out the chat');
+});
+
+test('a history row that names no chat is left out and logged once, and the read goes on', async (t) => {
+  const { client, frames, ws } = openClient(), warned = [], { warn } = console;
+  console.warn = (...args) => warned.push(args.join(' '));
+  t.after(() => { console.warn = warn; client.destroy(); });
+  sendFrame(ws, { type: 'snapshot', events: [], sessions: [] });
+  frames.length = 0;
+  const events = Array.from({ length: 64 }, (_, i) => ({ daemon_seq: 100 + i, stream_id: 'stream-a', kind: 'USER', text: 'private' }));
+  delete events[0].stream_id; events[9].stream_id = null;
+  for (let time = 0; time < 2; time++) {
+    const page = client.requestStreamEvents({ streamId: 'stream-a', limit: 64 });
+    sendFrame(ws, { type: 'request_stream_events.ok', request_id: ws.sent.at(-1).request_id, stream_id: 'stream-a', complete: true, events: structuredClone(events) });
+    const reply = await page;
+    assert.deepEqual([reply.ok, reply.received, reply.exhausted, reply.nextBeforeDaemonSeq], [true, 64, false, 100], 'the page is as long as the daemon sent it');
+  }
+  const sent = frames.flatMap(frame => frame.events || []);
+  assert.equal(sent.length, 124);
+  assert.ok(sent.every(event => event.stream_id === 'stream-a'));
+  assert.equal(warned.length, 1);
+  assert.match(warned[0], /stream-a 100$/);
 });
 
 test('a history read below zero has no bound, for the daemon and for the check of its answer', async (t) => {
