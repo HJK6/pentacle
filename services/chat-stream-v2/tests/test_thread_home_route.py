@@ -1472,9 +1472,13 @@ def test_a_mark_is_accepted_and_stored_as_a_label_while_off(tmp_path, monkeypatc
     journey_of(tmp_path, monkeypatch, body, "off")
 
 
-def test_open_case_joins_a_digest_that_is_due_anyway(tmp_path, monkeypatch):
+@pytest.mark.parametrize("points", [False, True])
+def test_open_case_joins_a_digest_that_is_due_anyway(tmp_path, monkeypatch, points):
+    """Beside the pointer to the threads that are due, once thread points are on."""
     async def body(h, client):
         from message_envelopes import match_message_envelope
+        if points:
+            await rpc(h, "setting.set", name=thread_tags.STATUS_ENFORCEMENT, value="on")
         await hand_over(h, client)
         await tick(h, 301)
         digest = h.composite.front_desk_digest
@@ -1482,8 +1486,10 @@ def test_open_case_joins_a_digest_that_is_due_anyway(tmp_path, monkeypatch):
         await digest.ingress(target_stream_id=SEAT_A, body="Routine context", msg={"tell_id": "routine"}, verb="tell")
         await digest.tick()
         offer, = digest.offers.values()
-        item, = match_message_envelope(offer["body"])["open_message_cases"]
+        envelope = match_message_envelope(offer["body"])
+        item, = envelope["open_message_cases"]
         assert (item["message_id"], item["causes"]) == ("one", ["not_landed"])
+        assert ("due_threads" in envelope) == points
     journey_of(tmp_path, monkeypatch, body)
 
 

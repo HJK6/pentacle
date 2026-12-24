@@ -26,11 +26,14 @@ from thread_filing import (
 from _shared.specs_service import _resolve_specs_memory_root
 import thread_delivery_events as delivery
 import thread_peer_ingress as peer
+import thread_points
 import thread_lead_publish
 import thread_leads
 import thread_lead_delivery
 import thread_reply_duty
 import thread_registry
+import thread_review
+import thread_finish_notice
 import thread_direct
 import thread_home
 import thread_public_append
@@ -60,19 +63,22 @@ import thread_home_route
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
            | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS | thread_status.ACTIONS
-           | {thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
+           | {thread_review.PLACE, thread_review.DUE, thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
                thread_home_route.READ, thread_home_route.TAKE_BACK,
                "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {thread_status.UPDATE}
-          | {thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
+          | {thread_review.PLACE, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
               thread_home_route.TAKE_BACK,
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
+# The bound desk may change these on a recorded operator ruling, and switch the last two off without one.
+DESK_SETTINGS = (tags.STATUS_ENFORCEMENT, tags.CLOSE_CHECK, tags.CLOSE_NOTICE)
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "thread.append.status", "subscription.get",
                              "subscription.list", "rebuild", "rows.list", *thread_registry.READS, *thread_record.READS,
-                             thread_start.STATUS, thread_answer.READ, thread_status.READ, thread_home_route.READ, *thread_home.READS))
+                             thread_start.STATUS, thread_answer.READ, thread_status.READ, thread_points.READ, thread_review.DUE,
+                             thread_home_route.READ, *thread_home.READS))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 #: kv key holding the episode of an announced initialize failure until a later boot recovers it.
@@ -251,7 +257,7 @@ def timeline_key(row):
 
 
 def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None,
-                  actor=None, work=False, home_stream=None, anchor_key=None, subjects=None):
+                  actor=None, work=False, home_stream=None, anchor_key=None, subjects=None, own=False):
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
     entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
@@ -278,7 +284,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     elif kind == "thread":
         # A native send can freeze tag writes. Include original routes as
         # membership alongside tags and immutable lifecycle events.
-        sources = json.dumps([identity] if home_stream else thread_registry.thread_source_ids(conn, identity))
+        sources = json.dumps([identity] if home_stream or own else thread_registry.thread_source_ids(conn, identity))
         # CROSS JOIN keeps the small membership set outside the lookup even
         # when ORDER BY/LIMIT would favor a scan of the global time index.
         handed = not home_stream and thread_home_route.handed_over(conn, "SELECT value FROM json_each(?)")
@@ -800,6 +806,8 @@ class ThreadLedger:
         self.shadow = shadow
         self.memory_root, _ = _resolve_specs_memory_root()
         self._ready = asyncio.Event()
+        #: Phone push for a finished thread. Only the primary assistant's ledger gets one.
+        self.finish_push = None
         self.direct_lock = asyncio.Lock()
         self._public_fence_recovery_task = None
         self.available = False
@@ -994,6 +1002,8 @@ class ThreadLedger:
                 organization.initialize(conn)
                 thread_status.initialize(conn)
                 thread_status_enforcement.initialize(conn)
+                thread_points.initialize(conn)
+                thread_review.initialize(conn)
                 initialize_about_links(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
@@ -1104,7 +1114,7 @@ class ThreadLedger:
     def wire_handlers(self):
         handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
         for action in ("thread.list", "thread.show", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
-                       *thread_home.READS, thread_status.READ):
+                       *thread_home.READS, thread_status.READ, thread_points.READ):
             handlers["thread_ledger." + action] = self._handle_operator_record
         handlers["thread_ledger.timeline"] = self._handle_milestone_timeline
         return handlers
@@ -1236,6 +1246,8 @@ class ThreadLedger:
         design = (await thread_lead_publish.prepare_design(self, args, auth)
                   if action == "thread.post" and "dashboard_link" in args else None)
 
+        finished = []
+
         def operation(conn, external=None):
             if action in thread_home.READS:
                 stream = self.composite_stream
@@ -1313,10 +1325,16 @@ class ThreadLedger:
                 return thread_home_route.day(conn, self, args)
             if action == thread_status.READ:
                 return thread_status.read(conn, self, args, role, actor, generation, auth)
+            if action == thread_points.READ:
+                return thread_points.read(conn, self, args, role, actor, generation, auth)
             if action == thread_status.UPDATE:
                 return thread_status.update(conn, self, args, role, actor, generation)
+            if action == thread_review.DUE:
+                return thread_review.due(conn, self, args, role, actor)
             if action.startswith("thread."):
                 thread_home.require_ordinary(conn, identity, args.get("survivor_id"))
+            if action == thread_review.PLACE:
+                return thread_review.place(conn, self, args, role, actor, generation)
             if action == thread_work.PREVIEW:
                 if role not in {"desk", "operator"}:
                     raise ValueError(UNAUTHORIZED)
@@ -1367,6 +1385,8 @@ class ThreadLedger:
                         if role == "operator":
                             thread_record.operator(self, auth)
                         raise ValueError(thread_composite.CONFLICT)
+                finish = (thread_finish_notice.latest(conn, identity)
+                          if action == "thread.finish" and role == "desk" else None)
                 desk_merge = (role == "desk" and action in ("thread.merge", thread_work.UNDO)
                               and "ruling_id" not in args and (tags.setting(conn, tags.APPEND_V2) == "on"
                               or tags.setting(conn, tags.ASSET_WRITES) == "on"))
@@ -1381,11 +1401,14 @@ class ThreadLedger:
                                                  if splitting else None,
                                                  register_detached=(lambda c, source, assigned: thread_home.register_detached_source(
                                                      c, self, self.composite_stream, source, assigned)) if splitting else None,
-                                                 questions_path=self.questions_path, report_error=report_error)
+                                                 questions_path=self.questions_path, report_error=report_error,
+                                                 guard=lambda c, thread: thread_review.guard_close(c, self, thread, actor))
                 if action == "thread.lead.set" and role == "desk":
                     thread_chat.register_lead(conn, dict(result, stream_id=self.composite_stream))
                 if cleanup is not None:
                     result["open_owed_ids"] = cleanup
+                if action == "thread.finish" and role == "desk":
+                    thread_finish_notice.record(conn, self, result, finish, actor, generation, finished)
                 read_promises = False
                 if role == "operator" and action in {"thread.show", "thread.lead.set"}:
                     try:
@@ -1519,9 +1542,9 @@ class ThreadLedger:
                 name = args.get("name")
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
                                      tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
-                                     tags.STATUS_ENFORCEMENT, tags.HOME_DISCUSSIONS)
+                                     *DESK_SETTINGS, tags.HOME_DISCUSSIONS)
                 value = args.get("value")
-                if name == tags.STATUS_ENFORCEMENT and role == "desk":
+                if name in DESK_SETTINGS and role == "desk":
                     if not thread_status_enforcement.authorize_desk_setting(conn, self, args, actor, generation):
                         return {"name": name, "value": value, "text": f"{name} {value}"}
                 else:
@@ -1529,8 +1552,8 @@ class ThreadLedger:
                         raise ValueError(UNAUTHORIZED)
                     if name in operator_settings:
                         thread_record.operator(self, auth)
-                    if name == tags.STATUS_ENFORCEMENT and value != tags.setting(conn, name):
-                        thread_status_enforcement.record_setting(conn, actor, generation, tags.setting_value(name, value))
+                    if name in DESK_SETTINGS and value != tags.setting(conn, name):
+                        thread_status_enforcement.record_setting(conn, name, actor, generation, tags.setting_value(name, value))
                 if name == tags.PROTECTED_HOME:
                     value = thread_home.configure(conn, self, tags.setting_value(name, value), args, actor, external)
                 if name == tags.SHARED_HOME_HISTORY and value == "on" and tags.setting(conn, tags.PROTECTED_HOME) == "off":
@@ -1741,6 +1764,8 @@ class ThreadLedger:
                         if assets and scope:
                             report_error = await _closing_reports(stack, assets, scope[1], scope[2])
                         result = await self.write(mutate, settle_on_cancel=True)
+                    for notice in finished:
+                        thread_finish_notice.announce(self, notice)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
             if action == "thread.reply" and args.get("next_final") is True:
@@ -1766,7 +1791,8 @@ class ThreadLedger:
             return result
         try:
             history = (action in {"tags", "audit", "thread.append.status", thread_record.STATUS,
-                                  thread_start.STATUS, thread_answer.READ, thread_status.READ}
+                                  thread_start.STATUS, thread_answer.READ, thread_status.READ, thread_points.READ,
+                                  thread_review.DUE}
                        or action in (thread_home.HISTORY, "thread.review")
                        or (action == "thread.list" and args.get("view") == "open_attention"
                            and args.get("overview") is True and args.get("include_context") is True)
@@ -1775,6 +1801,11 @@ class ThreadLedger:
             if action == thread_answer.READ:
                 # Recheck after the history snapshot in case the assignment changed during paging.
                 await self.store.read_feature(lambda c: thread_answer.confirm(c, self, args, auth, result["entries"]))
+            if action == thread_points.READ:
+                def confirm_points(conn):
+                    role, actor, generation = self._authorize(conn, action, auth)
+                    thread_points.confirm(conn, self, args, role, actor, generation, auth, result)
+                await self.store.read_feature(confirm_points, slow=True)
             if action == thread_status.READ:
                 def confirm(conn):
                     role, actor, generation = self._authorize(conn, action, auth)

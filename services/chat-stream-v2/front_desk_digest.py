@@ -456,11 +456,12 @@ class FrontDeskDigest:
             "SELECT * FROM v2_outbound_notices WHERE kind=? AND recipient_stream_id=? "
             "AND delivered_at IS NULL AND terminal_at IS NULL ORDER BY created_at,notice_id", (HELD_KIND,target))])
 
-    def _block(self, rows, nid, references=None, cases=None):
+    def _block(self, rows, nid, references=None, cases=None, pointer=None):
         return build_message_envelope('lane_digest', notice_id=nid,
             lanes=[{'stream_id':r.get('source_stream_id'), 'text':r['body']} for r in rows],
             evaluated_at=rows[-1]['created_at'], **({'pending_thread_status': references} if references else {}),
-            **({'open_message_cases': cases} if cases else {}))
+            **({'open_message_cases': cases} if cases else {}),
+            **({'due_threads': pointer} if pointer else {}))
 
     @staticmethod
     def _context_block(body):
@@ -658,24 +659,25 @@ class FrontDeskDigest:
         # definite no-input outcome. Merge those drafts before any delivery.
         nid = reservations[0][0]['notice_id'] if reservations else 'd2:' + secrets.token_hex(32)
         from thread_home_route import open_cases
-        from thread_status_reminders import desk_references
+        from thread_status_reminders import desk_pointer, desk_references
 
-        body = self._block(rows, nid)
+        pointer = desk_pointer(conn, self.thread_ledger) if lane is None else None
+        body = self._block(rows, nid, pointer=pointer)
         tail = []
         if (self.mode == 'on' and not due and len(rows) > 1
                 and len(self._context_block(body).encode()) > CONTEXT_BYTES):
             def prefix_bytes(count):
-                return len(self._context_block(self._block(rows[:count], nid)).encode())
+                return len(self._context_block(self._block(rows[:count], nid, pointer=pointer)).encode())
 
             # Leave a too-large oldest member in deadline custody. It still
             # joins the tail if the timer wins before any attachment.
             count = max(1, bisect_right(range(1, len(rows)), CONTEXT_BYTES, key=prefix_bytes))
             rows, tail = rows[:count], rows[count:]
-            body = self._block(rows, nid)
+            body = self._block(rows, nid, pointer=pointer)
         references = desk_references(conn, self.thread_ledger, binding) if lane is None else []
         cases = open_cases(conn, self.config().stream_id) if lane is None else []
         if references or cases:
-            annotated = self._block(rows, nid, references, cases)
+            annotated = self._block(rows, nid, references, cases, pointer)
             if len(self._context_block(annotated).encode()) <= CONTEXT_BYTES:
                 body = annotated
         target, generation = binding

@@ -1042,6 +1042,16 @@ async def run(args: argparse.Namespace) -> int:
         registry=server.operator_credential_registry,
     )
     _wire_cosmo_reply_push(assistant_composites, _cosmo_push.push_reply)
+    # A finished thread notifies the operator's own phones. thread.close.notice keeps it off by default.
+    from thread_finish_notice import FinishPush
+
+    def _operator_push_table():
+        import boto3
+        return (boto3.resource("dynamodb", region_name=_uiverbs_mod.AWS_REGION)
+                .Table(_uiverbs_mod.PUSH_TOKENS_TABLE))
+
+    server.thread_ledger.finish_push = FinishPush(
+        table_factory=_operator_push_table, registry=server.operator_credential_registry)
     window_schedule = WindowSchedule(
         store, sessions, comms, spawnctl,
         local_host=args.local_host, broadcast=server.broadcast,

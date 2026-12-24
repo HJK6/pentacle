@@ -1376,7 +1376,8 @@ def _insert_event(conn, *, event_id, lane, operation, source_id, actor, generati
 
 def _publish_update_conn(conn, *, lane: dict[str, Any], kind: str, source_type: str, source_id: str,
                          summary: str, prior_state: str | None, actor: str, generation: str,
-                         grouped_ids: list[str] | None, stamp: str) -> tuple[str, int, dict[str, Any]]:
+                         grouped_ids: list[str] | None, stamp: str,
+                         finished_thread: str | None = None) -> tuple[str, int, dict[str, Any]]:
     update_id = f"lane-update:{lane['lane_id']}:{source_id}"
     source = {"type": source_type, "id": source_id}
     if grouped_ids:
@@ -1384,6 +1385,8 @@ def _publish_update_conn(conn, *, lane: dict[str, Any], kind: str, source_type: 
     lane_update = {"update_id": update_id, "lane_id": lane["lane_id"], "kind": kind, "summary": summary,
                    "source": source, "state": lane.get("work_state"), "prior_state": prior_state,
                    "owner_kind": lane.get("owner_kind"), "title": lane.get("title"), "ts": stamp}
+    if finished_thread:
+        lane_update["thread_id"] = finished_thread
     canonical = {"composite_stream_id": lane["stream_id"], "publish_kind": "lane_update",
                  "message": summary, "lane_update": lane_update}
     # Freeze membership at publication. Filing may run after a lane has closed.
@@ -1634,7 +1637,7 @@ def _replace_members_conn(conn, lane, payload):
 
 
 def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, payload, actor, generation,
-                binding_name, env_binding, digest, legacy_digest, fault, resolved_append=None,
+                binding_name, env_binding, digest, legacy_digest, fault, resolved_append=None, finished_thread=None,
                 activity_reader=None, capture_age_reader=None, external_config=None) -> dict[str, Any]:
     from store_assistant_binding import _binding_conn
     binding = _binding_conn(conn, env_binding or {}, name=binding_name, include_target=False)
@@ -1683,6 +1686,14 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             if enriched:
                 lane.update({key: enriched[key] for key in ("_members", "_goals", "_work_index_available",
                             "_external_packets", "_has_work_seat", "_has_external_work", "_activity_external_known")})
+        if operation == "update" and str(payload.get("source_id")).startswith("thread-finish:"):
+            # One finish makes one card, whoever records it second.
+            row = conn.execute("SELECT * FROM v2_work_lane_events WHERE lane_id=? AND source_id=?",
+                               (lane["lane_id"], payload["source_id"])).fetchone()
+            if row is not None:
+                event = _event_out(row)
+                return {"duplicate": True, "event": event, "lane": lane,
+                        "update": {"update_id": event["update_id"], "event_id": event["publication_event_id"]}}
         _guard_open_members_conn(conn, lane, operation, payload)
         if expected != int(lane["version"]):
             raise ValueError("assistant_lane_version_conflict")
@@ -1893,9 +1904,11 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
         grouped = update[3] if len(update) > 3 else None
         update_id, publication_event_id, published = _publish_update_conn(
             conn, lane=lane, kind=kind, source_type=source_type, source_id=source_id, summary=summary,
-            prior_state=prior_state, actor=actor, generation=generation, grouped_ids=grouped, stamp=stamp)
+            prior_state=prior_state, actor=actor, generation=generation, grouped_ids=grouped, stamp=stamp,
+            finished_thread=finished_thread)
         work_lane_updates.append(conn, update_id, lane["lane_id"],
-                                 payload.get("goal_id") if operation == "update" else None, kind, summary, stamp)
+                                 payload.get("goal_id") if operation == "update" else None, kind, summary, stamp,
+                                 thread=finished_thread)
         update_kind = kind
         conn.execute("UPDATE v2_assistant_composite_lanes SET last_update_id=? WHERE lane_id=?",
                      (update_id, lane["lane_id"]))

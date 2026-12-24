@@ -151,7 +151,8 @@ async def test_fact_labels_activation_boundary_and_mark_conflict(tmp_path):
             await update(h, "disabled-mark", [{"kind": "mark", "source": another, "classification": "query"}])
         assert "pending" not in await read(h, caller=auth(h.source))
         await enable(h)
-        assert (await read(h, caller=auth(h.source)))["pending"] == []
+        # The start stays at the first activation, so nothing sent while it was off is lost.
+        assert [item["source"]["subject_id"] for item in (await read(h, caller=auth(h.source)))["pending"]] == ["disabled"]
 
 
 @pytest.mark.asyncio

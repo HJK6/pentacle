@@ -362,6 +362,9 @@ delta and reconnect frames. Scoped and Dot clients cannot use the feed.
 {"type":"work_lanes.updates.ok","request_id":"page-1","head":43,"new_total":2,"next":null,"rows":[{"seq":42,"update_id":"item:wl-example:spec_demo__bridge:2","lane_id":"wl-example","lane_title":"Crossing","goal_id":"g_1234567890abcdef12345678","goal_title":"Open the bridge","spec_id":"spec_demo__bridge","kind":"item_done","text":"Traffic crosses the bridge.","ts":"2027-01-15T08:00:01.000Z","until":null,"seen_mark":null}]}
 ```
 
+A row for a finished thread also has `thread_id`. Its kind is `milestone`. See
+[the close notice](../../../docs/thread-ledger.md#the-desks-review-and-the-close-check).
+
 The optional selectors are `lane_id`, projected `goal_id` (requires a lane),
 `kinds` (up to ten kinds), exclusive `before` (positive sequence number), and
 `limit` (1–50, default 30). Omit the lane to include every lane, even a parked,

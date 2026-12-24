@@ -273,7 +273,7 @@ def _return(conn, stream, thread_id, args):
             "observed_event_sequence": observed_sequence}
 
 
-def _merge_plan(conn, stream, identity, survivor, questions_path):
+def _merge_plan(conn, stream, identity, survivor, questions_path, guard=None):
     from thread_registry import canonical_thread_id, thread_source_ids, revision, CURRENT
     from store_work_lanes import require_accountable_source_retained
 
@@ -301,6 +301,10 @@ def _merge_plan(conn, stream, identity, survivor, questions_path):
         check_pending(conn, stream, key)
     from thread_promises import guard_close
     guard_close(conn, stream, identity)
+    if guard:
+        # The absorbed thread is frozen by the merge, so both sides settle first.
+        guard(conn, identity)
+        guard(conn, survivor)
     import thread_leads as leads
     links = [dict(row) for row in conn.execute("""SELECT subject_kind,subject_stream,subject_id
         FROM v2_thread_tags WHERE target_kind='thread' AND target_id=? AND retired_at IS NULL
@@ -311,12 +315,12 @@ def _merge_plan(conn, stream, identity, survivor, questions_path):
 
 
 def request(conn, stream, action, args, actor, generation, current, *, questions_path=None, report_error=None,
-            desk_merge=False, desk_cleanup=False, validate_split=None, register_detached=None):
+            desk_merge=False, desk_cleanup=False, validate_split=None, register_detached=None, guard=None):
     from thread_registry import _show, canonical_thread_id, revision
 
     identity = current["thread_id"]
     if action == PREVIEW:
-        return _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path)
+        return _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path, guard)
     if generation is not None and isinstance(args.get("ruling_id"), str):
         args = dict(args, request_id="ruling:" + args["ruling_id"])
     if replay(conn, identity, action, args, actor, generation):
@@ -384,8 +388,10 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
                 raise ValueError("thread_successor_invalid")
             decision["successor_id"] = successor
         check_close(conn, identity, questions_path, report_error)
+        if guard:
+            guard(conn, identity)
     elif action == "thread.merge":
-        plan = _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path)
+        plan = _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path, guard)
         survivor = plan["survivor_id"]
         if args.get("expected_survivor_revision") != plan["expected_survivor_revision"]:
             raise ValueError("thread_revision_conflict")

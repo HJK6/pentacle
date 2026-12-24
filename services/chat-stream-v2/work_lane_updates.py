@@ -15,18 +15,20 @@ def ensure_schema(conn):
         lane_id TEXT NOT NULL, goal_id TEXT, spec_id TEXT, kind TEXT NOT NULL,
         text TEXT NOT NULL, ts TEXT NOT NULL, until TEXT, seen_mark INTEGER,
         superseded INTEGER NOT NULL DEFAULT 0)""")
+    if not any(row[1] == "thread_id" for row in conn.execute("PRAGMA table_info(v2_work_lane_updates)")):
+        conn.execute("ALTER TABLE v2_work_lane_updates ADD COLUMN thread_id TEXT")
     for name, keys in (("lane", "lane_id,seq"), ("goal", "lane_id,goal_id,seq"), ("item", "spec_id,seq")):
         conn.execute(f"CREATE INDEX IF NOT EXISTS idx_lane_updates_{name} ON v2_work_lane_updates({keys})")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_lane_updates_new ON v2_work_lane_updates(lane_id,seq) "
                  "WHERE seen_mark IS NULL AND superseded=0")
 
 
-def append(conn, key, lane, goal, kind, text, stamp, *, spec=None, until=None):
+def append(conn, key, lane, goal, kind, text, stamp, *, spec=None, until=None, thread=None):
     if spec and len(text) > 160:
         space = text.rfind(" ", 0, 160)
         text = text[:space if space > 0 else 159].rstrip() + "…"
-    conn.execute("""INSERT INTO v2_work_lane_updates(update_id,lane_id,goal_id,kind,text,ts,spec_id,until)
-                    VALUES(?,?,?,?,?,?,?,?)""", (key, lane, goal, kind, text, stamp, spec, until))
+    conn.execute("""INSERT INTO v2_work_lane_updates(update_id,lane_id,goal_id,kind,text,ts,spec_id,until,thread_id)
+                    VALUES(?,?,?,?,?,?,?,?,?)""", (key, lane, goal, kind, text, stamp, spec, until, thread))
 
 
 def item_change(conn, key, lane, transition, record, stamp):
@@ -108,12 +110,15 @@ def mark(conn, msg):
 
 
 _SELECT = """SELECT u.seq,u.update_id,u.lane_id,l.title AS lane_title,u.goal_id,u.spec_id,u.kind,
-                    u.text,u.ts,u.until,u.seen_mark FROM v2_work_lane_updates u
+                    u.text,u.ts,u.until,u.seen_mark,u.thread_id FROM v2_work_lane_updates u
              JOIN v2_assistant_composite_lanes l ON l.lane_id=u.lane_id WHERE u.superseded=0"""
 
 
 def _wire(row, titles):
-    return dict(row, goal_title=titles.get(row["goal_id"], {}).get("title"))
+    result = dict(row, goal_title=titles.get(row["goal_id"], {}).get("title"))
+    if result["thread_id"] is None:
+        del result["thread_id"]
+    return result
 
 
 def _count(conn, lane):

@@ -1590,7 +1590,8 @@ The exact current lead of an open ordinary thread can save changed authored
 facts without sending a chat message or changing Recent, attention or the
 thread's lifecycle revision. Use the current status read before saving and at
 handoff. A save requires the same lead generation, ordinary public provenance
-and standing-source checks as home-lane filing, and a singleton thread.
+and standing-source checks as home-lane filing. The survivor of a merge keeps
+saving under its current lead.
 The desk and operator may read status but cannot write lead-authored facts.
 
 ```sh
@@ -1607,8 +1608,10 @@ The first save must contain an objective. Include only facts that changed.
 | Kind | Fields |
 | --- | --- |
 | `objective` | `text`, `source` |
-| `check` | stable `check_id`, `text`, `state` of `open` or `met`, `source` |
-| `decision` | `choice`, optional `reason`, optional `supersedes` sequence, `source` |
+| `check` | stable `check_id`, `text`, `state` of `open` or `met`, optional `supersedes` point, `source` |
+| `decision` | `choice`, optional `reason`, optional `supersedes` point, `source` |
+| `idea` | `text`, optional `supersedes` point, `source` |
+| `filing` | `point`, `home`. See [Points](#points-and-where-they-were-filed). |
 | `progress` | `result`, `next`, `owner`, or `outcome`. Optional `source`. |
 
 A source has the exact `subject_kind`, `subject_stream` and `subject_id`
@@ -1617,7 +1620,7 @@ its time and verifies live membership and original provenance, including
 operator admission for routed operator messages. A status fact cannot create
 an approval or stand in for checking a source. A check marked met needs its
 own evidence. Progress from tool work can omit its source. Keep the text
-public-safe. Each decision in a batch uses a distinct source. A reversal
+public-safe. One source can support several facts in a batch. A reversal
 supersedes one live decision by sequence. The original decision stays in
 history.
 
@@ -1662,12 +1665,166 @@ native Chat input occurrences are filed after the landed receipt and can
 be referenced before a final reply, once the source is visible. The exact
 read preserves the existing full-text audience checks.
 
+### Points and where they were filed
+
+A point is a decision, a requirement (a `check`) or an idea saved from an
+operator message. Its ID is the thread and the fact's sequence there, shown
+as `P12`. Numbers have gaps because other facts share the sequence. Only
+messages admitted after coverage first started make points. A decision from
+an answered question, an approved Design or a report stays an ordinary fact.
+
+Say where each point was filed in the same `thread update` call. A new point
+takes an inline `home`. A point saved earlier takes a `filing` change with its
+number:
+
+```json
+[
+  {"kind": "decision", "choice": "Use one list", "home": {"kind": "spec", "id": "spec_demo__list"},
+   "source": {"subject_kind": "direct_message", "subject_stream": "host:seat", "subject_id": "request-id"}},
+  {"kind": "filing", "point": 12, "home": {"kind": "goal", "id": "epic_demo"}},
+  {"kind": "filing", "point": 14, "home": {"kind": "dropped",
+   "source": {"subject_kind": "direct_message", "subject_stream": "host:seat", "subject_id": "later-request"}}}
+]
+```
+
+A home is a `spec`, `goal`, `lane`, `rule` or `contact` with an `id` of at
+most 200 characters, or `dropped`. The daemon makes two checks. A named spec
+or goal must be in the current work index, which can take a minute to show a
+new one. A drop needs an operator message in this thread as its source. The
+statement records its author and time. It is not proof that the home covers
+the point. A later statement replaces an earlier one, and an identical one
+changes nothing.
+
+The receipt's `points` array gives the index of each point change with its
+`id` and `point`, for new and unchanged facts. A retry with the same key
+returns the same array.
+
+Correct or split a point with `supersedes`. All children of a split name the
+parent in one batch. A replaced point is no longer open and cannot be split
+again. A requirement keeps its number while its text stays the same. New text
+under the same `check_id` makes a new point that needs its own statement.
+A fact from a message that does not count, such as one from before the start,
+never replaces a point or takes its number. A replaced point holds again while
+none of its successors has a visible message. After a merge the survivor's
+lead can cite only the survivor's own messages in a save.
+
+For the current lead and the desk, the first status page has `open_points`,
+which lists every point without a statement, and `filing_position`, which
+moves with each saved point or statement. The thread revision does not move
+with them. Ideas appear only in point reads, because released clients refuse
+a status page with an unknown kind. A daemon that predates ideas shows one as
+an open check and keeps its number.
+
+Read points by their home or by their message:
+
+```sh
+agent-orch thread-ledger thread points --spec spec_demo__list --json
+agent-orch thread-ledger thread points --goal epic_demo --json
+agent-orch thread-ledger thread points --message '{"subject_kind":"direct_message","subject_stream":"host:seat","subject_id":"request-id"}' --json
+```
+
+The wire operation is `thread_ledger.thread.points` with exactly one of
+`spec`, `goal` or `source`. It returns up to 100 `points` and `next`,
+which is null on the last page. Pass it as `after` (`--after`) for the
+next page. A marker from which the reader may read nothing is refused as
+`thread_point_invalid`, whether its thread is unknown or hidden. Each
+point has its thread, number, kind, text, source, the message's opening
+words, its home and who filed it. A read by message also returns
+replaced points with `replaced_by`. Every read checks access to the
+thread and that the exact message is still visible to the reader, and
+omits the rest. The checks run again before the page is returned, and
+`next` follows from what is left. A point from several messages stays
+while one of them is visible. A drop whose message is gone shows a null
+`source`. Points of a merged thread keep their original thread and
+number, and the survivor's lead can read them.
+
+### The desk's review and the close check
+
+The bound desk keeps one record per thread. Read the status as desk first. It
+adds `revision`, `filing_position`, `placed`, `unplaced` and the current
+`review`. After setting the priorities with the usual tools, record the review:
+
+```sh
+agent-orch thread-ledger thread status THREAD_ID --json
+agent-orch thread-ledger thread place THREAD_ID --expected-revision REVISION \
+  --filing-position POSITION --place spec:spec_demo__list=now,host:lead \
+  --place goal:epic_demo=later --next-check UTC_TIME --json
+```
+
+A place is `now` with its lead's stream, `next`, `later` or `parked`. The
+daemon refuses the call with `thread_revision_conflict` if the revision or the
+filing position has moved since the read. Each call replaces the record,
+except the keep-open flag. Set that on the operator's word with `--keep-open`
+or `--keep-open-until UTC_TIME`, and clear it with `--clear-keep-open`.
+
+A thread is placed when no filing statement is newer than the desk's last call
+and that call gives a place to every spec and goal the current statements
+name. Only points with a visible message take part. A thread without
+statements is placed. Rules, contacts, lanes and drops
+need no place, only a call after them. Messages and lifecycle events do not
+undo it. A new desk keeps the record. `review` shows the desk's own places as
+it saved them, also when a point behind one can no longer be seen.
+
+The setting `thread.close.check` is `off` by default. Set it to `on`, or to
+one or more thread IDs separated by commas for a trial. For a checked thread
+the daemon refuses every finish and retire with `thread_close_unsettled` while
+a point has no statement, a counted message is pending, the thread is not
+placed or it is kept open. The message names what is missing. The check runs
+in the finishing transaction, after the existing refusals. A merge is refused
+the same way for each side that is checked, because the merged thread's
+statements are frozen from then on. If a source cannot be read, both are
+refused with `thread_ledger_source_unavailable`. The same holds while a
+current counted message has lost its delivery record. A retired or untagged
+message is not current. An operator tell counts only while its delivery row
+exists, and retention deletes delivered rows beyond the newest 1000. With
+coverage off nothing is refused.
+Turn the check off before turning coverage off.
+
+```sh
+agent-orch thread-ledger thread due --json
+```
+
+This desk read returns `threads`, `missed` and `unknown`. A thread is due when
+its next check has passed, or when it changed since the desk's last call and
+the operator left it for 3 hours while writing elsewhere. A thread without a
+review counts from its opening. The change is a new revision or filing
+position, so the desk's own call is none. Only proven operator messages count.
+Without proof that all admitted messages are filed, or when a source cannot be
+read, a thread is `unknown`. A kept-open thread is never due. `missed` lists
+each message still pending after its one reminder reached the lead and that
+same lead finished a turn that began after the reminder. The desk digest
+names this command in `due_threads` and copies nothing from it.
+
+With `thread.close.notice` on, a finish by the desk with a reason also
+records one `milestone` update on the home lane. It reads `Thread closed:` and
+the reason, cut at 280 characters, and carries the `thread_id`. Its source ID
+is `thread-finish:<thread ID>:<request ID>`, and a second update with that ID
+returns the first. The daemon then sends one notification with the thread
+title and the same line to the phones in the `PushTokens` table. A row counts
+while it is active, unexpired and registered with a current operator credential
+of the phone app. Each phone is checked again right before its request and
+skipped in doubt. Rows from an earlier daemon have no credential, so a phone
+must connect once after the upgrade. A thread
+without a home lane gets only the notification. A retry, a new request on a
+finished thread, an operator's own
+finish, a park and a reopen send nothing. A failed update or notification
+leaves the finish as it is and is not retried. The setting is `off` by
+default.
+
+The operator can change both settings directly. The bound desk can change them
+with `--ruling-message-id` and `--reason`, as for coverage. Each message is
+used once, so two settings need two messages. To switch either
+one `off` the desk needs only `--reason`, which is recorded.
+
 ### Message coverage and reminders
 
 The operator setting `thread.status.enforcement.enabled` defaults to `off`.
-When enabled, coverage begins at the original input admission boundary, so
-filing an older message later creates no obligation. Coverage applies to
-open ordinary singleton threads with verified public sources. It includes
+Coverage begins at the input admission boundary of the first enable, so
+filing an older message later creates no obligation. Disabling and enabling
+again keeps that boundary, also when an earlier daemon ran in between. A
+message admitted while it was off counts once it is on again. The survivor of
+a merge counts only its own messages. Coverage applies to
+open ordinary threads with verified public sources. It includes
 operator inputs, verified approved Designs and linked completed reports.
 
 Each source has one effective classification for its thread. A sourced
@@ -1713,9 +1870,8 @@ Definitely unsent coverage reminders are retired in the same transaction.
 Existing uncertain sends settle from their retained proof. The ordinary card
 policy resumes, and new classification hints are refused while disabled.
 Before rolling back to a daemon that predates the optional classification
-field, stop emitting that field and drain passes using it. A later enable
-establishes a new admission boundary. Previously claimed sources keep their
-claim.
+field, stop emitting that field and drain passes using it. Previously claimed
+sources keep their claim.
 
 ## Read the ledger
 
