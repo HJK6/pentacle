@@ -59,7 +59,7 @@ function draftClaim(draft) {
  * Mount the new-web composer into a shell-owned host.
  *
  * The shell owns the shared ChatStore, `cc` bridge, transcript renderer and the
- * `drafts` Map. `streamId` may be a string or a getter. Draft values are keyed
+ * `drafts`, a Map or the drafts by account. `streamId` may be a string or a getter. Draft values are keyed
  * by the stream id and retain text plus pending image attachments across an
  * unmount. Call `cancelRecording()` before switching panes or showing terminal
  * view; `dispose()` also cancels before removing the component.
@@ -101,12 +101,11 @@ function mountComposer({
   const textOnly = draftOnly || (scoped && typeof submitMedia !== 'function');
   if (!scoped && !textOnly && (!chatStore || typeof chatStore.sendTurn !== 'function')) throw new TypeError('Shared chat store is required.');
   const document = host.ownerDocument;
-  const draftMap = drafts instanceof Map ? drafts : new Map();
   const resolveStreamId = typeof streamId === 'function' ? streamId : () => streamId;
   const initialStreamId = resolveStreamId();
   const key = String(initialStreamId || draftKey || '');
   if (!key) throw new TypeError('A stream id or draft key is required.');
-  const draft = draftRecord(draftMap, key, env), pictures = draft.pictures;
+  let draft = draftRecord(drafts, key, env), pictures = draft.pictures;
   const capture = recorder || createBrowserRecorder(env, recorderOptions);
 
   const element = document.createElement('div');
@@ -319,7 +318,8 @@ function mountComposer({
     const stream = currentStreamId();
     const literal = input.value;
     if (!sendPending && pictures.reading()) { setError(IMAGES_LOADING); return; }
-    const attachments = pictures.items.slice();
+    const attachments = pictures.items.slice(), own = draft;
+    const refuse = message => own === draft ? setError(message) : own.pictures.say(message);
     if (sendPending || (!literal.trim() && !attachments.length)) return;
     if (!stream) { setError('Select a connected chat before sending.'); return; }
     // The line this message answers is fixed here: a later label is another message's.
@@ -346,9 +346,9 @@ function mountComposer({
       if (!disposed) updateControls();
     };
     const admitted = () => {
-      const unchanged = draft.text === textAtSend && versionAtSend === draft.version;
-      if (unchanged) { draft.text = ''; draft.version++; }
-      pictures.drop(attachments, true);
+      const unchanged = own.text === textAtSend && versionAtSend === own.version;
+      if (unchanged) { own.text = ''; own.version++; }
+      own.pictures.drop(attachments, true);
       finish();
       queueMicrotask(() => onSent?.(optimisticId, isClear(), reply));
     };
@@ -356,20 +356,22 @@ function mountComposer({
       if (registered) await registered.verify();
       if (reply && !await reply.check()) { reply.connected(); return; }
       const descriptors = await uploadAttachments(attachments);
+      // A reply checks the account itself.
+      if (!reply && drafts.get(key) !== own) throw new Error('The account changed. Check your message and send again.');
       if (generation && !chatStore.getState().sessions?.some(row =>
         row.stream_id === stream && row.session_generation === generation && !row.closed && !row.closed_at && row.status !== 'closed'))
         throw new Error(registered ? 'The thread’s agent changed.' : 'The chat session changed. Check the conversation before sending.');
       optimisticId = registered ? chatStore.sendTurn(stream, text, descriptors, { registered: {
         verify: registered.verify,
         onAdmitted: admitted,
-        onRefused(error) { setError(error?.message || 'Couldn’t verify the thread’s agent. Your draft is saved.'); finish(); },
+        onRefused(error) { refuse(error?.message || 'Couldn’t verify the thread’s agent. Your draft is saved.'); finish(); },
       } }) : reply ? chatStore.sendTurn(stream, text, descriptors, { reply_to_message_id: reply.messageId, registered: { verify: reply.verify, waits: true } })
         : chatStore.sendTurn(stream, text, descriptors);
       if (!optimisticId) throw new Error('Chat send failed.');
       if (registered) handedOff = true;
       else admitted();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason || 'Chat send failed.'));
+      refuse(reason instanceof Error ? reason.message : String(reason || 'Chat send failed.'));
     } finally {
       if (!handedOff) finish();
     }
@@ -774,13 +776,22 @@ function mountComposer({
   fitInput();
   updateControls();
 
-  const unwatch = pictures.watch(message => {
+  const showDraft = message => {
     if (input.value !== draft.text) input.value = draft.text;
     renderAttachments(); updateControls(); fitInput();
     if (message) setError(message);
     onImagesChanged?.();
-  });
+  };
+  let unwatch = pictures.watch(showDraft);
   setError(pictures.takeNotice());
+  const unwatchAccount = drafts.watch?.(() => {
+    if (drafts.get(key) === draft) return;
+    unwatch();
+    draft = draftRecord(drafts, key, env); pictures = draft.pictures;
+    unwatch = pictures.watch(showDraft);
+    sendPending = false; upload.hidden = true;
+    setError(pictures.takeNotice()); showDraft();
+  });
 
   return {
     element,
@@ -802,7 +813,7 @@ function mountComposer({
     cancelRecording,
     async dispose() {
       if (disposed) return;
-      unwatch();
+      unwatch(); unwatchAccount?.();
       await cancelRecording();
       disposed = true;
       for (const [target, type, handler] of listeners) target.removeEventListener(type, handler);

@@ -84,6 +84,7 @@ function createDraftPictures(env) {
     },
     takeNotice() { const message = notice; notice = ''; return message; },
     drop,
+    say: changed,
     async pick(files) {
       const selected = Array.from(files || []), added = [];
       const accepted = selected.filter(file => file && ATTACHMENT_MIMES.has(String(file.type || '').toLowerCase()));
@@ -135,4 +136,22 @@ function draftRecord(drafts, key, env) {
   return record;
 }
 
-module.exports = { createDraftPictures, pagePictures, draftRecord };
+// The drafts of the agent chats, by the account that wrote them. Only a name from the host
+// changes the account. What was written before the first one goes to it as it is.
+function createAccountDrafts() {
+  const accounts = new Map(), boxes = new Set();
+  let account = '', drafts = new Map();
+  return {
+    get: key => drafts.get(key),
+    set: (key, record) => drafts.set(key, record),
+    watch(box) { boxes.add(box); return () => boxes.delete(box); },
+    name(next) {
+      if (!next || next === account) return;
+      if (account) drafts = accounts.get(next) || new Map();
+      accounts.set(next, drafts); account = next;
+      for (const box of [...boxes]) box();
+    },
+  };
+}
+
+module.exports = { createDraftPictures, pagePictures, draftRecord, createAccountDrafts };

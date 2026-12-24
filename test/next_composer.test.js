@@ -9,15 +9,15 @@ const {
   VOICE_VISIBLE_BARS,
   VOICE_BUBBLE_BARS,
 } = require('../renderer/next/composer');
+const { createAccountDrafts } = require('../renderer/next/draft_records');
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered, replyTarget } = {}) {
+function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered, replyTarget, drafts = new Map() } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="host"></div><div id="thread"></div></body>', { pretendToBeVisual: true });
   const document = dom.window.document;
   const timers = new Map();
   const calls = [];
-  const drafts = new Map();
   const urls = [];
   const urlApi = {
     createObjectURL() { const url = `blob:fixture-${urls.length + 1}`; urls.push(url); return url; },
@@ -622,4 +622,18 @@ test('a picture that is never read leaves after a minute and says so, the rest o
   assert.deepEqual(state(), ['words', ['one.png'], 'This image could not be read.'], 'a late result changes nothing');
   u.send.click(); await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the message');
   assert.deepEqual(u.calls.find(call => call.type === 'sendTurn').args[2].map(item => item.name), ['one.png']);
+});
+
+test('pictures of two accounts are read side by side, also when the box closed before the first name', async t => {
+  const drafts = createAccountDrafts(), u = fixture(t, { drafts }), pictures = heldReads(u);
+  const open = () => { const box = mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread, streamId: 'fixture:chat',
+    drafts, cc: u.cc, chatStore: u.chatStore, env: u.env, recorder: u.recorder }); t.after(() => box.dispose()); };
+  u.input.value = 'early'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  pictures.pick('one.png'); await flush(); await u.controller.dispose();
+  drafts.name('first'); drafts.name('second'); open();
+  assert.deepEqual([u.input.value, pictures.names()], ['', []]);
+  pictures.pick('two.png'); await pictures.finish(1); await pictures.finish();
+  assert.deepEqual([u.input.value, pictures.names()], ['', ['two.png']]);
+  drafts.name('first');
+  assert.deepEqual([u.input.value, pictures.names()], ['early', ['one.png']]);
 });

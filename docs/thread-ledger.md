@@ -2712,6 +2712,15 @@ not within a minute, leaves the draft with a message; the words and the other
 pictures stay. A picture is not an edit of the words: one that is added while a
 message is on its way belongs to the next message.
 
+An unsent draft belongs to the account that wrote it. The page asks the host for
+the account when it starts, after a reconnect and with each heartbeat. As soon
+as it knows another account, the boxes of the agent chats show that account's
+drafts. The earlier ones stay in the page and are back when their account
+returns. No answer changes nothing. What was written before the first answer
+goes to the first account that is named. An ordinary message whose upload ends
+under another account is not sent and stays in its draft. A host that names no
+account, for example one with several allowed logins, cannot tell them apart.
+
 Immediately before a message goes to a registered thread, a fresh contextual
 `thread.show` must name the original stream and generation as both chat and
 lead. Otherwise nothing is sent and the draft stays:
