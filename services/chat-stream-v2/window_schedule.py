@@ -335,6 +335,21 @@ def due_schedules(conn, now):
     return ready, changed
 
 
+def _refuse_without_connectors(msg: dict[str, Any], seat: dict[str, Any] | None) -> None:
+    """Schedules and seats without account tools do not mix; refused before anything is stored.
+
+    A schedule another seat made can still fire on such a seat: that start goes
+    through `SpawnCtl._connectors_off` like any other and never gets the tools."""
+    if msg.get("no_connectors") not in (None, False):
+        raise VerbError("no_connectors_schedule_unsupported",
+                        "a seat without account tools cannot be started by a schedule or a recurring rule; "
+                        "nothing was stored. Start it now instead, without a time")
+    if (seat or {}).get("no_connectors") not in (None, False):
+        raise VerbError("no_connectors_schedule_unsupported",
+                        "this seat runs without account tools, so it cannot create or change a schedule or a "
+                        "recurring rule; nothing was stored. Ask the seat that started it to do this")
+
+
 class WindowSchedule:
     def __init__(
         self,
@@ -787,6 +802,7 @@ class WindowSchedule:
         # Objective resolution is lineage-aware and needs the parent, computed below.
         request_id = _valid_uuid(msg.get("request_id"))
         kind, actor, seat = await self._actor(msg)
+        _refuse_without_connectors(msg, seat)
         auth = msg.get("_auth_context") or {}
         owner_generation = str(auth.get("session_generation") or "")
         if kind != "seat" or owner_generation != str((seat or {}).get("session_generation") or ""):
@@ -2309,6 +2325,7 @@ class WindowSchedule:
     async def recurring_create(self, msg: dict[str, Any]) -> dict[str, Any]:
         request_id = _valid_uuid(msg.get("request_id"))
         kind, actor, seat = await self._actor(msg)
+        _refuse_without_connectors(msg, seat)
         if kind not in {"seat", "service"}:
             raise VerbError("not_authorized", "recurring owner must be a seat or service actor")
         replay = await self._mutation_replay(
@@ -2504,6 +2521,7 @@ class WindowSchedule:
 
     async def recurring_update(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, seat = await self._actor(msg)
+        _refuse_without_connectors(msg, seat)
         if msg.get("request_id"):
             replay = await self._mutation_replay(
                 msg, phase="routing_update", surface="schedule", actor_kind=kind, actor_id=actor,

@@ -384,7 +384,8 @@ def test_spawn_parser_fresh_schedule_matrix_is_total_over_live_actions():
         "client_only": {"--timeout", "--allow-past-time", "--allow-far-future", "--dry-run"},
         "request_identity": {"--request-id"},
         "rejected": {"--resume", "--confirm-model-change", "--idempotency-key", "--cwd", "--wip-override",
-                     "--handoff-from", "--pool-override-reason", "--pool-authority-ref", "--provision-only", "--lane-id"},
+                     "--handoff-from", "--pool-override-reason", "--pool-authority-ref", "--provision-only", "--lane-id",
+                     "--no-connectors"},
     }
     classified = [flag for values in groups.values() for flag in values]
     assert set(classified) == live_flags

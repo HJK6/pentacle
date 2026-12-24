@@ -57,7 +57,7 @@ ACTION_FIELDS = (
     "effort", "requested_effort", "schema", "spawn_profile", "catalog_version", "resolution_source",
     "command", "session_name", "cwd", "account", "resume_session_id", "role", "phase", "objective",
     "parent_stream_id", "handoff", "handoff_from_stream_id", "confirm_model_change", "reparent_children",
-    "spec_id", "spec_ids", "lane_id", "visibility", "no_watch", "self_close_on_completion",
+    "spec_id", "spec_ids", "lane_id", "visibility", "no_watch", "no_connectors", "self_close_on_completion",
     "provision_only", "disposition_waived_reason", "qa_spec_id", "qa_surface", "qa_cycle", "target_sha",
     "pool_override_reason", "pool_authority_ref", "initial_prompt_blob_sha",
     "routing", "coordination_only", "thread_id", "no_thread_reason",

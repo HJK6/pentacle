@@ -420,6 +420,13 @@ def _print_response(response: dict[str, object]) -> None:
 
 
 
+def _print_spawn_reply(response: dict[str, object]) -> None:
+    """Print the answer as one JSON line; repeat its warnings on stderr for a reader."""
+    _print_response(_public_session_reply(response))
+    for warning in response.get("warnings") or []:
+        print(f"agent-orch spawn: warning: {warning}", file=sys.stderr)
+
+
 def _spawn_ack_schemas() -> dict[str, object]:
     return {
         "inbox_v1": {
@@ -913,8 +920,15 @@ def _recurring_schedule_fields(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
+_NO_CONNECTORS_SCHEDULE = ("a seat without account tools cannot be started by a schedule or a recurring rule; "
+                           "nothing was sent. Start it now with `agent-orch spawn --no-connectors`")
+
+
 def schedule_recurring_add(args: argparse.Namespace) -> int:
     from _shared.spawn_objective import resolve_objective
+    if getattr(args, "no_connectors", False):
+        print(f"agent-orch schedule recurring add: {_NO_CONNECTORS_SCHEDULE}", file=sys.stderr)
+        return 2
     try:
         routing = model_routing_cli.intent(args)
     except ValueError as exc:
@@ -1254,6 +1268,8 @@ def _derive_default_idempotency_key(
         "lane_id": payload.get("lane_id"),
         "provision_only": payload.get("provision_only", False),
     }
+    if payload.get("no_connectors"):
+        canonical["no_connectors"] = True
     if payload.get("handoff_from_stream_id"):
         # Two seats sending the same handoff must not share a key.
         canonical["handoff_from_stream_id"] = payload["handoff_from_stream_id"]
@@ -1285,6 +1301,8 @@ def spawn(args: argparse.Namespace) -> int:
     handoff = bool(getattr(args, "handoff", False))
     top_level = bool(getattr(args, "top_level", False))
     scheduled = bool(getattr(args, "at", None) or getattr(args, "delay", None))
+    if scheduled and getattr(args, "no_connectors", False):
+        return _fresh_schedule_validation_error("no_connectors_schedule_unsupported", _NO_CONNECTORS_SCHEDULE)
     decision = getattr(args, "wip_override", None)
     if decision is not None and (scheduled or handoff or not decision.strip()):
         print("--wip-override requires an immediate lead spawn and a reason", file=sys.stderr)
@@ -1401,6 +1419,15 @@ def spawn(args: argparse.Namespace) -> int:
         given_key = getattr(args, "idempotency_key", None)
         # An entry from an older client has no intent and replays as before.
         unchanged = stored_entry.get("intent") in (None, handoff_intent)
+        if (stored_entry.get("intent") is None and getattr(args, "no_connectors", False)
+                and not stored_payload.get("no_connectors")):
+            # Repeating that older request would start the seat with the account's tools.
+            unchanged = False
+            if (given_key or getattr(args, "request_id", None)) in (None, stored_key):
+                print(f"agent-orch spawn: idempotency_key_conflict: the saved handoff request {stored_key} does not "
+                      "carry --no-connectors; nothing was sent. Pass a new --idempotency-key to send this handoff "
+                      "with the option", file=sys.stderr)
+                return 1
         if unchanged and given_key in (None, stored_key):
             # A fresh --request-id is only a new transport id for the same request.
             stored_handoff = stored_payload
@@ -1637,6 +1664,8 @@ def spawn(args: argparse.Namespace) -> int:
         payload["provision_only"] = True
     if getattr(args, "account", None) is not None:
         payload["account"] = args.account
+    if getattr(args, "no_connectors", False):
+        payload["no_connectors"] = True
     for field in ("pool_override_reason","pool_authority_ref"):
         if getattr(args,field,None) is not None: payload[field]=getattr(args,field)
     if spec_ids:
@@ -1740,7 +1769,7 @@ def spawn(args: argparse.Namespace) -> int:
             role_source=role_source,
             loaded_baseline=loaded_baseline,
         )
-    _print_response(_public_session_reply(response))
+    _print_spawn_reply(response)
     refused = not spawn_success and response.get("type") != "spawn.indeterminate" and response.get("state") != "starting"
     if changed_from_key is not None and refused and written_entry is not None:
         # The changed request did not claim, so the earlier request stays the
@@ -6352,6 +6381,7 @@ def _print_inspect_pretty(response: dict[str, object], *, max_text: int | None =
         "closed_at",
         "close_kind",
         "self_close_on_completion",
+        "no_connectors",
         "requested_model",
         "requested_effort",
         "effective_model",
@@ -6718,7 +6748,18 @@ def build_parser() -> argparse.ArgumentParser:
             timer_parser.add_argument("--on")
             timer_parser.add_argument("--repeat", action="store_true")
 
+    def _no_connectors_flag(parser: argparse.ArgumentParser, help_text: str) -> None:
+        # Absent unless given: a stored handoff's intent digest covers every parsed
+        # argument, so a new default would make its exact retry look changed.
+        parser.add_argument("--no-connectors", action="store_true", default=argparse.SUPPRESS, help=help_text)
+
     spawn_parser = subparsers.add_parser("spawn")
+    _no_connectors_flag(spawn_parser, (
+        "Start this Claude seat without the account's connectors (mail, chat, files, calendar and every other "
+        "one) and without web search and fetch. It stays that way for resumes, handoffs and child seats. Such "
+        "a seat can start only Claude seats, cannot create a schedule and cannot hold an authority role. Not "
+        "with --at or --delay. This is not a sandbox: the seat can still run commands and use the programs "
+        "and logins on its machine."))
     spawn_parser.add_argument("--account", help="Named account within existing launch authority; retained for delayed/recurring work. Omitted fresh launches use the target default.")
     spawn_parser.add_argument("--pool-override-reason",help="Current primary/operator: override one spawn's pool control")
     spawn_parser.add_argument("--pool-authority-ref",help="Authority receipt for that one spawn")
@@ -7007,6 +7048,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     recurring_add = recurring_sub.add_parser("add")
     _recurring_common(recurring_add, creating=True)
+    _no_connectors_flag(recurring_add, argparse.SUPPRESS)  # refused in words, not as an unknown argument
     recurring_add.set_defaults(func=schedule_recurring_add)
     recurring_set = recurring_sub.add_parser("set")
     recurring_set.add_argument("recurring_id")

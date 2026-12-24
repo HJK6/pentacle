@@ -387,6 +387,7 @@ class AssistantLaneRulings:
         generation = str((seat or {}).get("session_generation") or "")
         available = bool(seat and seat.get("status") == "open"
                          and seat.get("pane_status") == "pane_alive"
+                         and seat.get("no_connectors", 0) == 0
                          and generation)
         return {"state": "ready" if available else "unavailable", "source": source,
                 "stream_id": selected, "generation": generation}
@@ -402,6 +403,8 @@ class AssistantLaneRulings:
                 current = _seat_conn(conn, stream)
                 if current is None:
                     raise ValueError('shape_row_unavailable')
+                if current.get('no_connectors', 0) != 0:
+                    raise ValueError('assistant_authority_target_no_connectors')
                 if current.get('session_generation') != generation or self._authority_loss_evidence(current) is None:
                     raise ValueError('shape_generation_conflict')
                 account = current.get('account_binding')
@@ -491,6 +494,9 @@ class AssistantLaneRulings:
                         if (authority is None or authority.get("status") != "open"
                                 or authority.get("pane_status") != "pane_alive" or not authority.get("session_generation")):
                             raise ValueError("assistant_authority_target_unavailable")
+                        if authority.get("no_connectors", 0) != 0:
+                            # The saved replacement shape would start with the account's tools.
+                            raise ValueError("assistant_authority_target_no_connectors")
                         generation = authority["session_generation"]
                         if is_service and generation != actor_generation:
                             raise ValueError('assistant_authority_target_generation_changed')

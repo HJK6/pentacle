@@ -337,6 +337,9 @@ def _live_seat(row: dict[str, Any] | None, *, target: bool = False) -> None:
         raise ValueError("assistant_rebind_target_closed" if target else "assistant_rebind_actor_closed")
     if not row["session_generation"]:
         raise ValueError("assistant_rebind_generation_unavailable")
+    if target and row.get("no_connectors", 0) != 0:
+        # Its replacement would start with the account's tools.
+        raise ValueError("assistant_rebind_target_no_connectors")
 
 
 def _configured_spec_authorized(

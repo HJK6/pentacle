@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import hashlib
+import logging
 import re
 import time
 import uuid
@@ -10,6 +11,8 @@ import uuid
 from account_store import transaction
 from provider_accounts import AccountError, Binding
 from account_revalidation import revalidate_health, _valid_observation
+
+log=logging.getLogger("chat_streamd_v2.provider_accounts")
 
 _HOST_SUCCESS_OUTCOMES={"ok","healthy","recovered","success"}
 _HOST_FAILURE_OUTCOMES={
@@ -32,6 +35,7 @@ class AccountExecutor:
         self.execute = execute or self._execute
         self._sleep = sleep
         self._host_locks = {}
+        self.shared_rules = {}  # binding key -> finding of its last artifact check
 
     async def release(self, host, provider, action, operation_id, **options):
         """One host-scoped upgrade action through the same configured helper."""
@@ -115,6 +119,9 @@ class AccountExecutor:
         from provider_cli_artifact import code_identity
         try:
             proof=await self.execute(account,"verify-artifact",uuid.uuid4().hex,pin=pin)
+            # Not part of the proof: stored with it, a repaired folder would refuse a replayed start.
+            finding=proof.pop("shared_rules",None)
+            self.shared_rules[account.key]=finding if finding in ("missing","broken") else None
             artifact=pin["providers"][account.provider]["artifacts"].get(proof.get("platform"))
             platform_matches=(str(proof.get("platform") or "").startswith("darwin-") if account.platform=="macos"
                               else str(proof.get("platform") or "").startswith("linux-"))
@@ -532,6 +539,9 @@ class AccountExecutor:
                     or binding.generation != state["new_generation"] or binding.provider_id != old.provider_id
                     or binding.pool_id != old.pool_id or binding.home == old.home or not binding.enabled or not binding.healthy):
                 raise AccountError("account_host_binding_invalid")
+            if result.get("shared_rules") == "link_failed":
+                log.warning("subsystem=provider_accounts bug_ref=claude_seat_start_rules action=shared_rules_link_failed "
+                    "host=%s provider=%s account=%s generation=%s",binding.host,binding.provider,binding.alias,binding.generation)
             result = {"outcome": "recovered", "binding": binding.public()}
         else:
             result = {"outcome": result.get("outcome", "account_enrollment_failed")}
