@@ -94,6 +94,7 @@ function chat() { return { sameNodes: true, sameStream: true, sameTranscript: tr
 
 test('web gate collects the dashboard scenarios before destructive journeys', () => {
   assert.ok(SCENARIOS.some(([name]) => name === 'next-dashboards-design-only'));
+  assert.ok(SCENARIOS.some(([name]) => name === 'next-dashboard-links'));
   assert.ok(SCENARIOS.some(([name]) => name === 'composer-draft-per-chat'));
   const names = SCENARIOS.map(([name]) => name);
   const optimistic = names.indexOf('optimistic-reload');

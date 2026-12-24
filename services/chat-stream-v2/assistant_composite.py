@@ -391,6 +391,7 @@ class AssistantComposite:
         home_question_state: Callable[[str, str], Awaitable[str | None]] | None = None,
         home_question_recover: Callable[[str, str, str], Awaitable[bool]] | None = None,
         publication_attachments: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+        dashboard_boards: Callable[[], Awaitable[list[dict[str, Any]] | None]] | None = None,
         voice_answers_validate: VoiceAnswersValidate | None = None,
         sessions: Any = None,
     ) -> None:
@@ -414,6 +415,7 @@ class AssistantComposite:
         self.home_question_recover = home_question_recover
         self.voice_answers_validate = voice_answers_validate
         self.publication_attachments = publication_attachments
+        self.dashboard_boards = dashboard_boards
         self._worker: asyncio.Task[None] | None = None
         self._worker_lock = asyncio.Lock()
         # Set by _wake_worker; consumed at each worker exit decision so a wake
@@ -2114,6 +2116,11 @@ class AssistantComposite:
         body = msg.get("message")
         body = "" if body is None else str(body)
         attachment_ids = _id_list(msg.get("attachment_ids"), "assistant_publish_attachment_ids_invalid")
+        if "dashboard_link" in msg:
+            from design_links import require_catalog_link_shape
+
+            # A catalog link's text and upload count answer before the ordinary required fields.
+            require_catalog_link_shape(msg["dashboard_link"], body, len(attachment_ids))
         if (not publication_key or (not body and not attachment_ids)
                 or "dispatch_id" in msg and not dispatch_id):
             raise ValueError("assistant_publish_required_fields")
@@ -2217,12 +2224,12 @@ class AssistantComposite:
                 attachment["publisher"] = {"stream_id": actor_stream_id, "generation": actor_generation}
         dashboard_link = None
         if "dashboard_link" in msg:
-            from design_links import require_design_png, validate_design_link
+            from design_links import require_link_content, validate_dashboard_link
 
             if not proactive:
                 raise ValueError("assistant_publish_payload_invalid")
-            dashboard_link = validate_design_link(msg["dashboard_link"])
-            require_design_png(attachments)
+            dashboard_link = await validate_dashboard_link(msg["dashboard_link"], self.dashboard_boards)
+            require_link_content(dashboard_link, body, attachments)
         canonical_payload = {
             "composite_stream_id": self.config.stream_id,
             "dispatch_id": dispatch_id,

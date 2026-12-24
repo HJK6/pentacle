@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildDesignPath, parseDashboardLinkEvent } from 'pentacle-chat-core';
-import fixture from '../pentacle-chat-core/tests/fixtures/dashboard_links_v1.json';
+import { buildDashboardEmbedPath, buildDesignPath, parseDashboardEmbedPath, parseDashboardLinkEvent } from 'pentacle-chat-core';
+import fixture from '../pentacle-chat-core/tests/fixtures/dashboard_links_v2.json';
 
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
 
@@ -10,6 +10,13 @@ test('web Design routes round-trip the released shared contract in both presenta
     const link = parseDashboardLinkEvent(item.event);
     assert.deepEqual(link, item.link, item.name);
     if (!link) continue;
+    if (link.dashboard !== 'design') {
+      assert.deepEqual(item.paths, { workspace: null, embed: null }, item.name);
+      const embed = buildDashboardEmbedPath(link.dashboard, 'target' in link ? link.target : undefined);
+      assert.equal(embed, (item as { embed_path?: string }).embed_path, item.name);
+      assert.deepEqual(parseDashboardEmbedPath(embed), { dashboard: link.dashboard, ...('target' in link && link.target && { target: link.target }) }, item.name);
+      continue;
+    }
     for (const mode of ['workspace', 'embed'] as const) {
       const target = link.target && link.revision_id ? { ...link.target, revision_id: link.revision_id } : link.target;
       const address = buildDesignPath(target, mode);
@@ -60,4 +67,29 @@ test('revision addresses round-trip before the optional set without changing the
     assert.equal(buildDesignPath({ ...target, revision_id: 'bad' }, mode), null);
   }
   assert.equal(parseDashboardLinkEvent({ raw: { dashboard_link: { dashboard: 'design', target: { project_id: 'p', design_id: 'b', revision_id } } } }), null);
+});
+
+test('catalog board embed addresses round-trip, and the parser reads only what the builder writes', () => {
+  for (const item of fixture.embed_paths) {
+    assert.equal(buildDashboardEmbedPath(item.dashboard, item.target), item.path, item.name);
+    assert.deepEqual(parseDashboardEmbedPath(item.path), item.parsed, item.name);
+  }
+  for (const item of fixture.rejected_embed_builds) {
+    assert.equal(buildDashboardEmbedPath(item.dashboard, (item as { target?: { path: string[] } }).target), null, item.name);
+  }
+  for (const item of fixture.rejected_embed_paths) {
+    assert.equal(parseDashboardEmbedPath(item.path), null, item.name);
+    assert.equal(parseDesignRoute(item.path), null, item.name);
+  }
+});
+
+test('a generic link keeps Design rules untouched: Design paths never read a catalog link', () => {
+  const link = parseDashboardLinkEvent({ raw: { dashboard_link: { dashboard: 'sample-adapter', target: { path: ['a'] } } } });
+  assert.deepEqual(link, { dashboard: 'sample-adapter', target: { path: ['a'] } });
+  assert.equal(parseDashboardLinkEvent({ raw: { dashboard_link: { dashboard: 'design', target: { path: ['a'] } } } }), null);
+  assert.equal(buildDashboardEmbedPath('a'.repeat(64)), '/next/embed/dashboard/' + 'a'.repeat(64));
+  assert.equal(buildDashboardEmbedPath('a'.repeat(65)), null);
+  assert.equal(buildDashboardEmbedPath('sample-adapter', { path: ['a'.repeat(80)] }), '/next/embed/dashboard/sample-adapter/' + 'a'.repeat(80));
+  assert.equal(buildDashboardEmbedPath('sample-adapter', { path: ['a'.repeat(81)] }), null);
+  assert.equal(buildDashboardEmbedPath('sample-adapter', { path: ['a'], extra: 1 } as never), null);
 });

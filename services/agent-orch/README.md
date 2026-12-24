@@ -396,7 +396,7 @@ agent-orch send-file --upload-id <id> --to home:assistant --proactive
 ## Thread ledger
 
 Use repeatable `--tag` options with `assistant publish`, `send-file`,
-`send-image` and `send-design-link` when they publish into the assistant
+`send-image`, `send-design-link` and `send-dashboard-link` when they publish into the assistant
 chat. Choose an enabled target such as `goal:<epic-id>`, `lane:<lane-id>`
 or `thread:<thread-id>`. For `--tag none`, supply `--none-reason`.
 Ledger calls use the seat credential or, in an operator shell without a
@@ -2139,3 +2139,28 @@ thread's own conversation when it has no registered Chat. Reusing the request
 ID in the same thread keeps one post. The daemon verifies the lead generation
 and the managed PNG receipt on publication. The exact screen opens through the
 same Design viewer as an ordinary chat preview.
+
+### Send a dashboard link
+
+`send-dashboard-link` posts a link to any board in the live dashboard catalog
+that Web can open, shown as the card a Design link shows
+([docs/chat_protocol.md § Typed links to catalog boards](../../docs/chat_protocol.md)).
+
+```sh
+agent-orch send-dashboard-link sample-board shelf item \
+  --title "Item" --subtitle "Shelf" --image item.png --request-id share-item
+```
+
+- Up to three segments after the board id are the target the board opens. A
+  hosted view takes none.
+- The message text is `--caption`, else `--title`, else `Dashboard: <board>`,
+  so an older reader always has a line to show.
+- `--image` is optional and must be a PNG within the `send-image` limit.
+- Destinations are those of `send-design-link`: your own chat, the bound
+  front desk with `--note-type` and `--ref`, or `--thread <id>` as the current
+  lead or desk. Reusing the request ID keeps one post. The thread post key is
+  derived from the board and request ID (74 characters).
+- `send-dashboard-link design <project> <design> [view]` is exactly
+  `send-design-link`, request ID and thread post key included.
+- A refusal prints the daemon's reason, including an older daemon's
+  `dashboard_link_invalid`.

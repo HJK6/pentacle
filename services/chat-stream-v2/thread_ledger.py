@@ -441,7 +441,7 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
             _read_full_text(conn, row, identity, public_operator)
             if row["subject_kind"] == "publication" and row.get("full_text") and not row["source_missing"]:
                 # The authorized timeline membership above also owns the saved
-                # publication's Design metadata and preview attachment.
+                # publication's dashboard link metadata and preview attachment, when it has one.
                 publication = conn.execute(f"""SELECT json_extract(p.canonical_payload_json,'$.dashboard_link') AS link,
                     u.blob_sha,u.size_bytes FROM {tags.PUBLICATION_TABLE} p
                     LEFT JOIN v2_attachment_refs r ON r.owner_kind='publication'
@@ -449,7 +449,7 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                     LEFT JOIN v2_attachment_uploads u ON u.upload_id=r.upload_id AND u.blob_sha=r.blob_sha
                         AND u.state='ready' AND u.media_type='image/png'
                     WHERE p.stream_id=? AND p.publication_key=? AND p.merged_into_event_id IS NULL
-                      AND json_extract(p.canonical_payload_json,'$.dashboard_link.dashboard')='design'""",
+                      AND json_extract(p.canonical_payload_json,'$.dashboard_link.dashboard') IS NOT NULL""",
                     (row["subject_stream"], row["subject_id"])).fetchone()
                 if publication:
                     row["dashboard_link"] = json.loads(publication["link"])
@@ -1675,7 +1675,7 @@ class ThreadLedger:
                     from thread_promise_notices import writer
                     async with writer(self.store):
                         result = await self.store.commit_attachment_publication(
-                            args["attachment_ids"], self.composite_stream, design[1],
+                            args.get("attachment_ids", []), self.composite_stream, design[1],
                             thread_lead_publish.writer(auth), mutate)
                 elif splitting:
                     async with lock, AsyncExitStack() as stack:

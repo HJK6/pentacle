@@ -4029,7 +4029,8 @@
   ],
   "hosted_policy": {
     "tailnetSuffix": "example.ts.net",
-    "pentacleOrigin": "https://pentacle.example.ts.net"
+    "pentacleOrigin": "https://pentacle.example.ts.net",
+    "dashboardEmbed": true
   },
   "hosted_urls": [
     {

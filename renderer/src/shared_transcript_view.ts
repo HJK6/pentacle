@@ -38,8 +38,9 @@ import type {
   WebTranscriptInline,
   WebTranscriptTextPart,
   ChatAttachment,
+  DesignLink,
 } from 'pentacle-chat-core';
-import { splitFencedText, buildDesignPath, buildWebTranscriptDisplayBody, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
+import { splitFencedText, buildDesignPath, isDesignLink, buildWebTranscriptDisplayBody, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
 import { validVoiceMetadata } from './voice_metadata';
 
 // Chrome colors are a DESKTOP concern (legacy `chat_ui_state.js#hostChrome`),
@@ -60,12 +61,16 @@ export type TranscriptRenderOptions = {
   sessionGeneration?: string | null;
   allowReplies?: boolean;
   showDashboardLinks?: boolean;
+  /** The page's catalog boards a generic dashboard link may draw as a card; any other id stays an ordinary message. */
+  dashboardBoards?: readonly DashboardBoard[];
   pictureCards?: boolean;
   allowQueuedSendNow?: boolean;
   allowFailedDiscard?: boolean;
   resolvedQuestions?: readonly ResolvedQuestionRecord[];
   assistantThreadLabels?: ReadonlyMap<string, AssistantThreadLabel>;
 };
+
+export type DashboardBoard = { id: string; name: string; kind: 'hosted-view' | 'web-adapter' | string };
 
 type LocalFileLinkContext = {
   streamId: string;
@@ -642,13 +647,33 @@ function renderLaneUpdateCard(update: NonNullable<PentacleTranscriptItem['laneUp
 // DOM. Returns '' for items that must not produce a row (hidden:*, draft:*).
 const designMark = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/></svg>';
 
-function renderDesignLink(item: PentacleTranscriptItem): string {
+// The card a typed link draws: Design, or a catalog board this page's catalog can open.
+function renderDashboardLink(item: PentacleTranscriptItem, options: TranscriptRenderOptions): string {
   const link = item.dashboardLink;
   if (!link) return '';
+  if (isDesignLink(link)) return renderDesignLink(item, link);
+  const board = options.dashboardBoards?.find(entry => entry.id === link.dashboard);
+  if (!board || (board.kind !== 'hosted-view' && board.kind !== 'web-adapter') || (board.kind === 'hosted-view' && link.target)) return '';
+  // The value is the dashboard slot the link opens, the target path included.
+  const slot = (board.kind === 'web-adapter' ? 'adapter:' : 'hosted:') + board.id + (link.target ? '/' + link.target.path.join('/') : '');
+  const button = `type="button" data-next-dashboard-link="${escapeHtml(slot)}" data-dashboard="${escapeHtml(board.id)}" aria-pressed="false"`;
+  const png = item.attachments?.find(attachment => attachment.mime === 'image/png' && /^[0-9a-f]{64}$/.test(attachment.key));
+  if (!png && !link.title) {
+    return `<button class="next-design-preview next-design-chip" ${button}>${designMark}${escapeHtml(board.name)}</button>`;
+  }
+  const image = png
+    ? `<span class="next-design-preview-image" hidden><img alt="" data-media="" data-png="${escapeHtml(png.key)}"></span>`
+    : '';
+  const title = link.title || item.text.trim() || board.name;
+  const subtitle = link.subtitle ? board.name + ' · ' + link.subtitle : board.name;
+  return `<button class="next-design-preview" ${button}>${image}<strong>${escapeHtml(title)}</strong><span class="next-design-preview-subtitle">${designMark}${escapeHtml(subtitle)}</span></button>`;
+}
+
+function renderDesignLink(item: PentacleTranscriptItem, link: DesignLink): string {
   const target = link.target && link.revision_id ? { ...link.target, revision_id: link.revision_id } : link.target;
   const path = buildDesignPath(target, 'workspace');
   if (!path) return '';
-  const button = `type="button" data-next-design-link="${escapeHtml(path)}" aria-pressed="false"`;
+  const button = `type="button" data-next-design-link="${escapeHtml(path)}" data-next-dashboard-link="${escapeHtml('design:' + path)}" data-dashboard="design" aria-pressed="false"`;
   if (!link.target) {
     return `<button class="next-design-preview next-design-chip" ${button}>${designMark}Design</button>`;
   }
@@ -748,7 +773,7 @@ function renderTranscriptItemBodyHtml(
   // carrying attachments: render the same media button+img the operator's own
   // user-attachment bubble uses so whichever entry owns the viewer can
   // open images from either side of the chat.
-  const assistantAttachments = (options.showDashboardLinks && renderDesignLink(item)) ||
+  const assistantAttachments = (options.showDashboardLinks && renderDashboardLink(item, options)) ||
     renderAttachmentsHtml((item as PentacleTranscriptItem & { attachments?: RenderAttachment[] }).attachments,
       options.pictureCards ? item.id : undefined);
   const blocks = display.presentation === 'assistant-card' ? display.blocks : [];

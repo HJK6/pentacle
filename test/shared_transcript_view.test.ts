@@ -1702,6 +1702,91 @@ test('Next uses typed Design previews while legacy and malformed links keep thei
   }
 });
 
+test('a Design card is today\'s markup plus the two dashboard attributes', () => {
+  const png = { key: 'a'.repeat(64), mime: 'image/png', bytes: 67 };
+  const revision = 'b'.repeat(64);
+  const meta = { dashboard: 'design', target: { project_id: 'sample', design_id: 'orders', view_id: 'phone' },
+    title: 'Phone', subtitle: 'Orders', revision_id: revision };
+  const controller = controllerWithEvents([
+    makeEvent({ daemon_seq: 1, text: 'Look here', attachments: [png], raw: { dashboard_link: meta } }),
+    makeEvent({ daemon_seq: 2, text: '', raw: { dashboard_link: { dashboard: 'design' } } }),
+  ]);
+  const detail = controller.selectSessionDetail(STREAM, { visibleCount: 120 });
+  const html = renderTranscriptTimelineHtml(detail, CHROME, { showDashboardLinks: true,
+    dashboardBoards: [{ id: 'design', name: 'Shadow', kind: 'web-adapter' }] });
+  const mark = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/></svg>';
+  const path = '/next/design/sample/orders/phone?rev=' + revision;
+  // Byte for byte what Design drew before catalog links, with only the two attributes added.
+  const before = [
+    `<button class="next-design-preview" type="button" data-next-design-link="${path}" aria-pressed="false"><span class="next-design-preview-image" hidden><img alt="" data-media="/design-media/sample/${revision}/design-preview/orders/phone" data-png="${png.key}"></span><strong>Phone</strong><span class="next-design-preview-subtitle">${mark}Design · Orders</span></button>`,
+    `<button class="next-design-preview next-design-chip" type="button" data-next-design-link="/next/design" aria-pressed="false">${mark}Design</button>`,
+  ];
+  const added = (markup: string, slot: string) => markup.replace('" aria-pressed', `" data-next-dashboard-link="${slot}" data-dashboard="design" aria-pressed`);
+  assert.ok(html.includes(added(before[0], 'design:' + path)), html);
+  assert.ok(html.includes(added(before[1], 'design:/next/design')), html);
+});
+
+test('catalog board links draw the Design card form only for boards this page can open', () => {
+  const { catalogEntries } = require('../renderer/next/hosted_dashboards.js');
+  const web = { script: 'web/fixture.js', sha256: 'c'.repeat(64) };
+  const boards = catalogEntries({ boards: [
+    { id: 'fixture-hosted', name: 'Fixture Hosted', kind: 'hosted-view', hosted: { url: 'https://fixture.example.ts.net/' } },
+    { id: 'fixture-adapter', name: 'Fixture & Adapter', kind: 'web-adapter', web },
+    { id: 'fixture-assets', name: 'Fixture Assets', kind: 'web-adapter', web, actions: ['assetGet'] },
+    { id: 'fixture-household', name: 'Fixture Household', kind: 'web-adapter', web, actions: ['household'] },
+    { id: 'fixture-hidden', name: 'Fixture Hidden', kind: 'web-adapter', web, visible: false },
+    { id: 'fixture-report', name: 'Fixture Report', kind: 'report', report: {} },
+  ] });
+  const png = { key: 'd'.repeat(64), mime: 'image/png', bytes: 67 };
+  const link = (dashboard_link: object, extra: object = {}) => ({ raw: { dashboard_link }, ...extra });
+  const cases = [
+    link({ dashboard: 'fixture-hosted' }, { text: 'Dashboard: fixture-hosted' }),
+    link({ dashboard: 'fixture-adapter', target: { path: ['a', 'b'] }, subtitle: 'Shelf' }, { text: 'With picture', attachments: [png] }),
+    link({ dashboard: 'fixture-assets', title: 'Item <one>' }, { text: 'Item <one>' }),
+    link({ dashboard: 'fixture-missing' }, { text: 'Outside the catalog' }),
+    link({ dashboard: 'fixture-hidden' }, { text: 'Hidden board', attachments: [png] }),
+    link({ dashboard: 'fixture-report' }, { text: 'Report board' }),
+    link({ dashboard: 'fixture-household' }, { text: 'Unsupported actions' }),
+    link({ dashboard: 'fixture-hosted', target: { path: ['a'] } }, { text: 'Hosted with a target' }),
+  ].map((fields, index) => makeEvent({ daemon_seq: index + 1, ...fields }));
+  const detail = controllerWithEvents(cases).selectSessionDetail(STREAM, { visibleCount: 120 });
+  const { dom, container } = newDom();
+  try {
+    container.innerHTML = renderTranscriptTimelineHtml(detail, CHROME, { showDashboardLinks: true, dashboardBoards: boards });
+    const cards = [...container.querySelectorAll('[data-next-dashboard-link]')];
+    assert.deepEqual(cards.map(card => card.getAttribute('data-next-dashboard-link')),
+      ['hosted:fixture-hosted', 'adapter:fixture-adapter/a/b', 'adapter:fixture-assets']);
+    assert.deepEqual(cards.map(card => card.getAttribute('data-dashboard')), ['fixture-hosted', 'fixture-adapter', 'fixture-assets']);
+    assert.ok(cards.every(card => card.getAttribute('aria-pressed') === 'false' && !card.hasAttribute('data-next-design-link')));
+    // A bare link is the chip with the mark and the board name, under its message text.
+    assert.ok(cards[0].matches('.next-design-preview.next-design-chip'));
+    assert.equal(cards[0].textContent, 'Fixture Hosted');
+    assert.ok(cards[0].querySelector('svg'));
+    assert.match(cards[0].closest('article')?.textContent || '', /Dashboard: fixture-hosted/);
+    // A picture: the preview with the attachment as its only source.
+    assert.equal(cards[1].querySelector('strong')?.textContent, 'With picture');
+    assert.equal(cards[1].querySelector('.next-design-preview-subtitle')?.textContent, 'Fixture & Adapter · Shelf');
+    assert.equal(cards[1].querySelector('img')?.getAttribute('data-png'), png.key);
+    assert.equal(cards[1].querySelector('img')?.getAttribute('data-media'), '');
+    // A title and no picture: the text preview.
+    assert.ok(!cards[2].matches('.next-design-chip'));
+    assert.equal(cards[2].querySelector('strong')?.textContent, 'Item <one>');
+    assert.equal(cards[2].querySelector('img'), null);
+    assert.equal(cards[2].querySelector('.next-design-preview-subtitle')?.textContent, 'Fixture Assets');
+    // Everything else is the ordinary message, its text and picture.
+    for (const text of ['Outside the catalog', 'Hidden board', 'Report board', 'Unsupported actions', 'Hosted with a target']) {
+      assert.match(container.textContent || '', new RegExp(text));
+    }
+    assert.equal(container.querySelectorAll('.slot-chat-media-button').length, 1);
+    // Without a catalog every catalog link is an ordinary message.
+    container.innerHTML = renderTranscriptTimelineHtml(detail, CHROME, { showDashboardLinks: true });
+    assert.equal(container.querySelector('[data-next-dashboard-link]'), null);
+    assert.equal(container.querySelectorAll('.slot-chat-media-button').length, 2);
+  } finally {
+    dom.window.close();
+  }
+});
+
 test('registered thread Design publication is a single native Chat preview live and after history replay', () => {
   const png = { key: 'a'.repeat(64), mime: 'image/png', size: 67 };
   const link = { dashboard: 'design', target: { project_id: 'sample', design_id: 'orders', view_id: 'phone' },

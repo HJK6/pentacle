@@ -28,6 +28,7 @@ const { createCcHandlers, createCollector } = require(path.join(ROOT, 'main', 'c
 const { createWsBridge } = require('./ws_bridge');
 const { freezeWebDist, webHealthIdentity } = require('./web_build_id');
 const { createPrivateDashboardRoute, ROUTE_PREFIX: PRIVATE_FILES_PREFIX } = require('./private_dashboards');
+const { createDashboardEmbedRoute } = require('./dashboard_embed');
 const { createDesignRoutes, encoding } = require('./designs');
 const { compressAs } = require('../lib/design_live_library.cjs');
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
@@ -590,6 +591,12 @@ async function main(argv = process.argv.slice(2), snapshot) {
     authorize: req => identityAuth ? viewers.isOperator(viewers.viewerFor(req, auth))
       : auth ? auth.isAuthed(req) : loopbackRequestAllowed(req),
   });
+  // The app's operator-only page for one catalog board (server/dashboard_embed.js).
+  const dashboardEmbed = createDashboardEmbedRoute({
+    specId: CONFIG.dashboards?.catalogSpecId || null, client: chatStreamClient,
+    enabled: identityAuth, isOperator: viewers.isOperator,
+    servePage: (res, file) => serveStatic(res, file, configJson, frozen),
+  });
   const loginLimiter = createLoginLimiter();
   const server = http.createServer((req, res) => {
     // Keep a malformed Design path from normalizing into another route. Also
@@ -607,6 +614,12 @@ async function main(argv = process.argv.slice(2), snapshot) {
     const viewer = viewers.viewerFor(req, auth);
     if (designMode === 'embed' && !identityAuth) {
       res.writeHead(404).end('not found');
+      return;
+    }
+    // Reserved on the raw and the normalized path, so no alias reaches the static page.
+    const embedPath = dashboardEmbed.matches(rawPath) || dashboardEmbed.matches(urlPath);
+    if (embedPath && !identityAuth) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('not found');
       return;
     }
     // Token-authenticated navigation uses the existing login flow.
@@ -630,6 +643,7 @@ async function main(argv = process.argv.slice(2), snapshot) {
     }
     // Matched on the raw path only: a normalized alias falls through to the static 404.
     if (privateModules.matches(rawPath)) { void privateModules.handle(req, res, rawPath, viewer); return; }
+    if (embedPath) { void dashboardEmbed.handle(req, res, rawPath, viewer); return; }
     if (designMode) {
       const route = parseDesignRoute(req.url);
       if (!route) { res.writeHead(404).end('not found'); return; }

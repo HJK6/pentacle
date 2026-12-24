@@ -1288,8 +1288,8 @@ the pass and cannot be reclaimed with `assistant classify --correct`.
 
 ## Publish and correct tags
 
-Use repeatable `--tag` with `assistant publish`, `send-file`, `send-image` and
-`send-design-link`. Use `goal:<epic-id>` for a goal's work or `lane:<lane-id>`
+Use repeatable `--tag` with `assistant publish`, `send-file`, `send-image`,
+`send-design-link` and `send-dashboard-link`. Use `goal:<epic-id>` for a goal's work or `lane:<lane-id>`
 for work about a lane. A lane can stand alone. When enabled, `management`
 means assistant or fleet operations, `idea` means a new idea without a lane,
 and `issue` means an operator-reported problem with a product or delivered

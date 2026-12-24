@@ -73,7 +73,7 @@ async function build({ minify = false } = {}) {
     outfile: path.join(nextOut, 'bundle.js'), minify,
     plugins: [rendererResolvePlugin()], logLevel: 'info',
   });
-  for (const name of ['design']) {
+  for (const name of ['design', 'dashboard']) {
     await esbuild.build({
       entryPoints: [path.join(nextSource, name + '-embed-entry.js')], bundle: true,
       format: 'iife', target: 'es2020', platform: 'browser',
