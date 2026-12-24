@@ -148,7 +148,7 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
     asyncio.run(run())
 
 
-def test_refreshed_hello_keeps_the_input_results(tmp_path, monkeypatch):
+def test_late_setup_keeps_what_each_phone_announced(tmp_path, monkeypatch):
     async def start():
         return None
 
@@ -165,7 +165,12 @@ def test_refreshed_hello_keeps_the_input_results(tmp_path, monkeypatch):
                 "input-1": {"response_state": "failed", "final_visible_at": None},
             }},
         }
-        sessions = SimpleNamespace(list_open=lambda: [], get=lambda _stream_id: None)
+        updates = [{"text": f"update {index}"} for index in range(12)]
+        row = {
+            "stream_id": stream, "host": "fixture", "session_name": "assistant", "provider": "composite",
+            "session_generation": "fixture-generation", "status_card": {"update": "update 11", "updates": updates},
+        }
+        sessions = SimpleNamespace(list_open=lambda: [row], get=lambda stream_id: row if stream_id == stream else None)
         daemon = assemble_server(port=0, local_host="fixture", sessions=sessions)
         daemon.blobs = SimpleNamespace(abort_connection=lambda _socket: start())
         registry = operator_auth.OperatorCredentialRegistry(tmp_path / "credentials.json")
@@ -177,16 +182,26 @@ def test_refreshed_hello_keeps_the_input_results(tmp_path, monkeypatch):
             url = f"ws://127.0.0.1:{port}"
             async with (connect(url, compression=None, proxy=None) as phone,
                         connect(url, compression=None, proxy=None) as older_phone):
-                await _subscribe(phone, registry, "pentacle-mobile", "summary", True, "assistant_input_results_v1")
+                await _subscribe(phone, registry, "pentacle-mobile", "summary", True,
+                                 "assistant_input_results_v1", "status_log_v1")
                 await _subscribe(older_phone, registry, "pentacle-mobile", "summary", True)
                 await daemon.configure_error_alerts(None)
-                refreshed = json.loads(await _receive(phone, "snapshot"))
-                older = json.loads(await _receive(older_phone, "snapshot"))
+                refreshed, older = [json.loads(await _receive(socket, "snapshot")) for socket in (phone, older_phone)]
+                await daemon.broadcast({"type": "session.inventory", "sessions": [row]})
+                await daemon.broadcast(working)
+                rows, older_rows = [json.loads(await _receive(socket, "session.inventory"))["sessions"]
+                                    for socket in (phone, older_phone)]
+                state, older_state = [json.loads(await _receive(socket, "working.state")) for socket in (phone, older_phone)]
         finally:
             await daemon.close()
 
         slim = _without_activity(working)
-        assert refreshed["working_states"] == {stream: {**slim, "assistant_input_results": {"input-1": "failed"}}}
-        assert older["working_states"] == {stream: slim}
+        with_results = {**slim, "assistant_input_results": {"input-1": "failed"}}
+        short = {**row, "status_card": {**row["status_card"], "updates": updates[-5:], "updates_total": 12}}
+        # In the refreshed snapshot and in every frame after it.
+        assert (refreshed["working_states"], refreshed["sessions"]) == ({stream: with_results}, [short])
+        assert (state, rows) == (with_results, [short])
+        assert (older["working_states"], older["sessions"]) == ({stream: slim}, [row])
+        assert (older_state, older_rows) == (slim, [row])
 
     asyncio.run(run())
