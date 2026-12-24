@@ -41,6 +41,7 @@ import thread_request
 import thread_delivery_resolver as resolver
 import thread_composite
 import thread_record
+import start_threads
 import thread_start
 import thread_chat
 import thread_answer
@@ -809,6 +810,7 @@ class ThreadLedger:
         self.home_direct_reply = False
         self.init_error = None
         self.subscriber_timing = False
+        self.start_required = False
 
     @property
     def store(self):
@@ -1002,6 +1004,7 @@ class ThreadLedger:
                 thread_subscription.add_defaults(conn, resolver.defaults(),
                                                  upgrade_desk_immediate=resolver.UPGRADED_DESK_IMMEDIATE)
                 delivery.initialize(conn)
+                start_threads.initialize(conn)
                 initialize_notice_cursor(conn)
                 if tags.setting(conn, tags.FILING) == "on":
                     tags.ensure_filing_started(conn)
@@ -1012,6 +1015,7 @@ class ThreadLedger:
             self.protected_home = tags.setting(conn, tags.PROTECTED_HOME) != "off"
             self.shared_home_history = tags.setting(conn, tags.SHARED_HOME_HISTORY) == "on"
             self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
+            self.start_required = tags.setting(conn, tags.START_REQUIRE) == "on"
             return certified
         try:
             if hooks is not None:
@@ -1032,6 +1036,7 @@ class ThreadLedger:
             self.available = True
         except Exception as exc:
             self.init_error = f"{type(exc).__name__}: {exc}"
+            self.start_required = False
             log.exception("subsystem=thread_ledger action=initialize_failed")
         finally:
             self._ready.set()
@@ -1631,6 +1636,7 @@ class ThreadLedger:
                               report_coverage=reports, notice_coverage=notices,
                               input_source_coverage={"groups": input_groups}, delivery_coverage=coverage,
                               request_coverage=thread_request.audit(conn, since),
+                              starts_without_thread=start_threads.audit(conn, delivery_since),
                               delivery_entries="enabled" if tags.setting(conn, tags.FILING) == "on" else "disabled",
                               memory_cursor=spec_change_cursor(conn))
                 lines = _audit_lines(categories, waiting) + _peer_audit_lines(placement)
@@ -1639,6 +1645,7 @@ class ThreadLedger:
                 lines.extend(_source_coverage_lines("retained input source coverage", input_groups))
                 lines.extend(_delivery_audit_lines(coverage))
                 lines.extend(thread_request.audit_lines(result["request_coverage"]))
+                lines.extend(start_threads.audit_lines(result["starts_without_thread"]))
                 for surface, comparison in result["delivery_cutover"].items():
                     retired = f", {comparison['retired']} retired" if comparison["retired"] else ""
                     lines.append(f"resolver active {surface}: {comparison['admitted']} admissions, "
@@ -1702,6 +1709,8 @@ class ThreadLedger:
                     self.shared_home_history = result["value"] == "on"
                 if action == "setting.set" and result["name"] == tags.FILING:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
+                if action == "setting.set" and result["name"] == tags.START_REQUIRE:
+                    self.start_required = result["value"] == "on"
                 return result
             try:
                 if design is not None:

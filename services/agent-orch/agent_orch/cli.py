@@ -97,6 +97,7 @@ from .wsclient import (
 )
 
 from . import model_routing_cli
+from . import start_thread_cli
 
 import _shared
 from _shared.session_projection import public_session_reply as _public_session_reply
@@ -828,6 +829,7 @@ def schedule_reschedule(args: argparse.Namespace) -> int:
         "type": "schedule.reschedule",
         "schedule_id": args.schedule_id,
         "fires_at_utc": fires_at_utc,
+        **start_thread_cli.fields(args),
     }, mutation=True)
     response, transport_exit, transport_message = _run_schedule_once(payload, timeout=float(getattr(args, "timeout", 30.0) or 30.0))
     _print_response(response)
@@ -969,6 +971,7 @@ def schedule_recurring_add(args: argparse.Namespace) -> int:
         **spawn_fields,
         **_qa_request_fields(args),
         **_recurring_schedule_fields(args),
+        **start_thread_cli.fields(args),
         **prompt_payload,
     }
     self_close = _resolve_self_close_on_completion(args, visibility=visibility, parent=lineage, handoff=False)
@@ -1042,6 +1045,7 @@ def schedule_recurring_set(args: argparse.Namespace) -> int:
         "type": "schedule.recurring.update", "recurring_id": args.recurring_id,
         **_qa_request_fields(args),
         **_recurring_schedule_fields(args),
+        **start_thread_cli.fields(args),
     }
     for attr, key in (
         ("host", "target_host"),
@@ -1544,6 +1548,7 @@ def spawn(args: argparse.Namespace) -> int:
         if getattr(args, "account", None) is not None:
             payload["account"] = args.account
         payload.update(_question_guard_fields(args))
+        payload.update(start_thread_cli.fields(args))
         # Presence is part of the audit truth: JSON null means the caller omitted
         # that override, while the resolved tuple below records what will launch.
         if routing is None:
@@ -1627,6 +1632,7 @@ def spawn(args: argparse.Namespace) -> int:
     if getattr(args, "lane_id", None):
         payload["lane_id"] = args.lane_id
     payload.update(_question_guard_fields(args))
+    payload.update(start_thread_cli.fields(args))
     if getattr(args, "provision_only", False):
         payload["provision_only"] = True
     if getattr(args, "account", None) is not None:
@@ -6724,6 +6730,7 @@ def build_parser() -> argparse.ArgumentParser:
                               help="The option value whose choice permits this start.")
     spawn_parser.add_argument("--confirm-token", dest="question_confirm_token",
                               help="A unique chat reply that maps to --permit-option.")
+    start_thread_cli.add_arguments(spawn_parser)
     spawn_parser.add_argument("--provider", help="Legacy provider (optional for --handoff), or an authorized routing override.")
     spawn_parser.add_argument(
         "--model",
@@ -6942,6 +6949,7 @@ def build_parser() -> argparse.ArgumentParser:
     schedule_reschedule_time.add_argument("--delay")
     schedule_reschedule_parser.add_argument("--allow-past-time", action="store_true")
     schedule_reschedule_parser.add_argument("--allow-far-future", action="store_true")
+    start_thread_cli.add_arguments(schedule_reschedule_parser)
     schedule_reschedule_parser.add_argument("--request-id")
     schedule_reschedule_parser.add_argument("--from", dest="from_stream_id")
     schedule_reschedule_parser.add_argument("--timeout", type=float, default=30.0)
@@ -6989,6 +6997,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--parent", help="assistant (default, resolved at fire time), none, or a stream id")
         parser.add_argument("--spec-id", type=_spec_id_arg, action="append", required=creating)
         parser.add_argument("--objective")
+        start_thread_cli.add_arguments(parser)
         prompt_group = parser.add_mutually_exclusive_group(required=creating)
         prompt_group.add_argument("--initial-prompt")
         prompt_group.add_argument("--initial-prompt-file")

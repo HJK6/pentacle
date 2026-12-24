@@ -592,6 +592,7 @@ def assemble_server(**kwargs) -> Server:
     from household import Household
     from retro_guidance_rpc import RetroGuidance
     from seat_token_telemetry import SeatTokenTelemetry
+    from start_threads import StartThreads
     import thread_chat
     from thread_delivery_cutover import attachment_allowed, role_binding
     from thread_delivery_shadow import DeliveryShadow
@@ -634,6 +635,7 @@ def assemble_server(**kwargs) -> Server:
         server.store.attachment_intent_check = attachment_allowed
         server.store.subscriber_role_binding = role_binding
         server.store.registered_chat = thread_chat
+        server.store.on_spawn_delivered = StartThreads.launched
     server.handlers.update(server.thread_ledger.wire_handlers())
     server.lock_free_reads.update(LOCK_FREE_READS)
     server.retro_guidance = RetroGuidance(server) if server.store is not None else None
@@ -649,6 +651,7 @@ def assemble_server(**kwargs) -> Server:
         server.spawnctl.commissioner_claim = capacity.prepare_claim
         server.spawnctl.home_launch = capacity.home_launch
         server.spawnctl.commissioner_refusal = capacity.pane_collision_before_refusal
+        server.spawnctl.start_threads = StartThreads(server.thread_ledger)
     _attach_server_reactions(server)
     return server
 

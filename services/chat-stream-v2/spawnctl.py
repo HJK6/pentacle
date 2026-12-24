@@ -443,6 +443,8 @@ class SpawnCtl:
         self.window_schedule = None
         #: QuestionGuard (question_guard.py), wired by main.
         self.question_guard = None
+        #: StartThreads (start_threads.py), wired by main.
+        self.start_threads = None
         self.tmux = tmux or tmux_transport.Tmux()
         self.default_command = default_command
         #: Durable ownership token (spec §D3/INV-2): this daemon instance's
@@ -2457,7 +2459,8 @@ class SpawnCtl:
         rpc_delivery_determinism lane."""
         # Capability/provenance metadata must not break a pre-hotfix explicit retry.
         msg = msg.get("_routing_wire", msg)
-        volatile = {"request_id", "idempotency_key", "objective_supported", "objective_source", "_verified_continuation"}
+        volatile = {"request_id", "idempotency_key", "objective_supported", "objective_source", "_verified_continuation",
+                    "_start_thread"}
         canonical = {k: msg[k] for k in sorted(msg) if k not in volatile}
         if isinstance(canonical.get("_auth_context"), dict):
             canonical["_auth_context"] = {key: value for key, value in canonical["_auth_context"].items()
@@ -2897,6 +2900,11 @@ class SpawnCtl:
 
         if replay := await recorded_reply():
             return replay
+        if self.start_threads is not None:
+            if refusal := await self.start_threads.refusal(msg):
+                raise refusal
+            if start_thread := self.start_threads.record(msg):
+                msg = {**msg, "_start_thread": start_thread}
         if msg.get("handoff") and (msg.get("_auth_context") or {}).get("token_verified"):
             refusal = await self.sessions.may_mutate_seat(msg["_auth_context"], predecessor)
             if refusal:
@@ -3147,6 +3155,7 @@ class SpawnCtl:
                         "brief": brief,
                         "lane_provisioning": bool(lane_provisioning),
                         "delivery_receipt": delivery_receipt,
+                        **({"start_thread": msg["_start_thread"]} if msg.get("_start_thread") else {}),
                         **({spawn_creation.KEY: spawn_creation.initial()}
                            if host != self.sessions.local_host else {}),
                         "operator_initiated_top_level": (
@@ -4292,6 +4301,7 @@ class SpawnCtl:
             effective_effort=open_flds.get("effective_effort"),
             idempotency_key=_idem_key or None,
             request_payload_hash=(self._spawn_payload_hash(msg) if _idem_key else None),
+            start_thread=msg.get("_start_thread"),
         )
         # `resolution` carries the byte-parity launch-tuple fields (v1
         # daemon_worker_boot: spawn_profile / catalog_version / resolution_source
@@ -5499,6 +5509,7 @@ class SpawnCtl:
             idempotency_key=idempotency_key,
             request_payload_hash=request_payload_hash,
             **({"delivery_receipt": receipt} if isinstance(receipt, dict) else {}),
+            start_thread=intent.get("start_thread"),
         )
         return "adopted"
 
