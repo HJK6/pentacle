@@ -181,8 +181,10 @@ Before adopting a lane, follow [Lane organization](../../../docs/web_work_lanes.
   `agent-orch work-lane show <lane> [--members] [--json]`.
 - Derive a new lane ID with `lane-id --adoption-key <key>`, publish its goal
   charter, then `adopt --preview` or `adopt --apply <json-file>` with the observed
-  charter IDs. An adoption that would duplicate another open lane's title
-  refuses with `work_lane_title_conflict`.
+  charter IDs and an `icon` for each entry. An adoption that would duplicate
+  another open lane's title refuses with `work_lane_title_conflict`.
+- Choose a symbol with `agent-orch work-lane icons [--match <words>]`; see
+  [Lane icon selection](#lane-icon-selection).
 - The front desk moves the item to a working status and spawns a lead on it.
   If the lane's slot lacks a qualifying lead, bind the new one with
   `agent-orch work-lane set-lead <lane> --lead-stream-id <seat> --lead-generation <generation> --expected-version <version> --request-id <stable-id>`.
@@ -551,7 +553,8 @@ ordered by lane ID then spec ID, or an empty array. Flags are recomputed after
 any epic substitution, including an empty final list. They describe current
 inventory, grant no apply authority and may become outdated: apply rechecks
 atomically. CLI JSON retains the flags; `adopt --apply` strips this display-only
-metadata, just as it strips provenance/evidence.
+metadata, just as it strips provenance/evidence. It also strips `suggested_icon`,
+the best title match or null: the front desk writes the chosen key as `icon`.
 
 ### Read-only offline estimate preview
 
@@ -1007,7 +1010,7 @@ Road letters, detail and counts use the [goal class rules](#derived-lane-progres
 Working counts toward the combined working-or-moving total.
 
 The goal envelope limit is 2624 bytes to include eight `pos` fields and the
-nine-character icon key. The 64-letter road adds at most 79 bytes. Frame limits
+ten-character icon key. The 64-letter road adds at most 79 bytes. Frame limits
 remain 327680 bytes at 16 lanes and 1310720 at 64 lanes, including parked reasons.
 The shared core accepts road alignment only when the length matches the total,
 letters are valid, and every raw goal has a distinct integer position inside
@@ -1016,14 +1019,32 @@ the road. Otherwise it keeps the lane/goals with a null road and no positions.
 
 ## Lane icon selection
 
-The canonical palette appends `briefcase` (acquisition/business), `headset`
-(crm/support), `film` (animation/film), and `server` (host/server). Existing
-keyword matches retain their precedence. `work-lane set-text <lane> --icon <key>`
-sets an explicit icon; `--clear-icon` sends null and restores title fallback.
-These flags are mutually exclusive and may accompany `--title` or `--summary`.
-At least one text/icon flag is required. The daemon validates unknown keys as
-`work_lane_icon_invalid`; expected-version and request-id semantics are unchanged.
+Every lane with a work state carries a symbol: a key of
+`pentacle-chat-core/lane_icons.json`, the one table that defines keys, drawings,
+groups and keywords. `services/_shared/lane_icons.py` owns matching and refusal.
+Goals may omit an icon or set it to null.
 
+- `agent-orch work-lane icons [--match <words>] [--json]` lists the table, or the
+  keys whose key or keywords match a whole word. It reads the file, not the daemon.
+- Every `work_lane.adopt` entry needs a valid `icon`, for a new lane and for a
+  promoted routing row. `adopt --preview` adds `suggested_icon` to help the choice.
+  A routing-only row has no symbol until it is adopted.
+- `work-lane set-text <lane> --icon <key>` changes it, alone or with `--title` or
+  `--summary`. A null icon is refused, and so is any `set_text` that would leave the
+  lane without a valid symbol.
+
+A refusal has `error_code`, `error` (one sentence that names the title being written
+and close matches) and `suggestions` (at most five keys). Lanes use
+`work_lane_icon_required` for a null, missing or blank value and
+`work_lane_icon_invalid` for any other value that is not a key. Projects use
+`work_project_icon_invalid` for both. The CLI prints the reply as JSON and the
+sentence on stderr, with exit code 1.
+
+At every start the daemon gives each lane that has a work state but no valid symbol,
+closed lanes included, the best whole-word title match, or `flag`. Only the column
+changes: no version, event or timestamp. There is no one-time marker, so a lane
+written without a symbol by an older service is repaired at the next start.
+Reading returns the stored key and never guesses from the title.
 
 A detail member's `latest_event` is its latest attributed done report (`review_passed`,
 `review_failed`, or `reported_done`), or null. `status_behind` is true when a fresh,
@@ -1305,13 +1326,25 @@ Other refusals include `work_project_operation_invalid`,
 `work_project_actor_unverified`, `work_project_not_found`,
 `work_project_version_conflict`, `work_project_payload_invalid`,
 `work_project_title_invalid`, `work_project_title_conflict`,
-`work_project_icon_invalid`, `work_project_lane_not_found` and
-`work_project_lane_conflict` (the message identifies the other project).
+`work_project_icon_invalid`, `work_project_lane_not_found`,
+`work_project_needs_two_lanes` and `work_project_lane_conflict` (the message identifies the other project).
 
 `work_projects.list` pages full records by creation time and id, including
 removed rows when requested. `work_projects.show` returns the full row and the
 newest 100 events with a total count. The encoded project row and events stay
 below the daemon reply ceiling; the echoed read request id is outside that claim.
+A project needs at least two lanes that are not finished. A parked lane counts; a
+finished one does not. `create` and `set_lanes` refuse fewer with
+`work_project_needs_two_lanes`; use `remove` to end a project. Closing a lane is never
+refused because of its project. A project that drops below two is hidden: it leaves the
+inventory, and its lanes carry no `project_id` in the inventory, the lane list and lane
+show, so they stand alone. The count is taken over all its lanes before the frame cap.
+Its row does not change, and reopening the lane shows it again. `work_projects.list` and
+`show` add `open_lanes`, the number of its lanes that are not finished, and the CLI list
+marks such a row `(hidden: fewer than two unfinished lanes)`. A hidden project still owns
+its lanes and its title: putting one of its lanes into another project is refused with
+`work_project_lane_conflict` until the hidden project is removed.
+
 The inventory frame carries `projects` for projects with lanes in that frame,
 with only in-frame lane ids in stored order; each member lane carries
-`project_id`. Empty and entirely off-frame projects remain available in list.
+`project_id`. Hidden and entirely off-frame projects remain available in list.

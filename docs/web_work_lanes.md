@@ -5,7 +5,13 @@ The web renderer shows the daemon's first-class work lanes. The daemon owns lane
 ## Lane organization
 
 A project optionally groups the lanes of one product family. The front desk
-maintains its title, palette icon and ordered lanes with `agent-orch work-project`.
+maintains its title, symbol and ordered lanes with `agent-orch work-project`. A project
+holds at least two lanes that are not finished; a parked lane counts. One lane
+stands alone, without a project.
+
+Every lane and project has a symbol. List them with `agent-orch work-lane icons`
+and narrow the list with `--match <words>`; a write without a valid key is refused
+with close matches.
 
 Keep one lane per product area. A product area is a durable user-facing capability that groups related work, such as lanes UI or dashboards; a new seat, spec, ask, release or presentation variant does not by itself define a new area. Create a lane only for a new product area, after checking the existing lanes.
 
@@ -21,16 +27,17 @@ The Lanes card at `/` draws the same view as the phone's lanes screen, from the 
 
 **Which ring moves.** Only the ring the opened project stands on changes. When a project on the inner ring opens, switches or closes, every place on the outer circle stays where the closed map has it. On the Web map, 440 wide, the outer ring stays whole: nothing on it hides, fades or moves. Only on a narrower map do the few outer places (lanes, projects or +N) whose box would come within 3 of the opened inner ring fade out where they stand while it is open, cannot be pressed, and fade back on close. When a project on the outer circle opens, the inner ring and its radius stay as on the closed map. A switch between an inner and an outer project moves both rings, each for its own project. An opened inner ring holds at most eight places: the project's lanes first, then the other inner entries in order; any beyond eight are left out until it closes. A quiet lane of an open project is drawn muted at every ring size (the phone draws it with green rings on a ring of 52, D19, which Web does not copy). Every move of the map and of the screens also ends on its own clock: if no further animation frame comes, it sets its end state 120 ms after its length.
 
-**Where the rules live.** The classification, counts, order, dots, grouping and map plan are the shared files below. Each app keeps its own `workLanes.ts` (wire types and normalizer) and turns its inventory into the shared input in local code; on the web that is `renderer/next/lanes_input.js`. The web's own pieces are `lanes_card.js` (home, lane, goal and item pages), `lanes_map.js` (the map), `lanes_motion.js` (the screens' movement) and `lane_icon_words.js` (the phone's keyword rows for a lane with no stored icon).
+**Where the rules live.** The classification, counts, order, dots, grouping and map plan are the shared files below. Each app keeps its own `workLanes.ts` (wire types and normalizer) and turns its inventory into the shared input in local code; on the web that is `renderer/next/lanes_input.js`. The web's own pieces are `lanes_card.js` (home, lane, goal and item pages), `lanes_map.js` (the map), `lanes_motion.js` (the screens' movement) and `lane_glyph.js` (a symbol drawn from the shared table `lane_icons.json`, or its fallback for a missing or unknown key).
 
-**The shared files.** These nine paths exist in both `HJK6/pentacle` and `HJK6/pentacle-mobile` with the same bytes, under `pentacle-chat-core/`:
+**The shared files.** These twelve paths exist in both `HJK6/pentacle` and `HJK6/pentacle-mobile` with the same bytes, under `pentacle-chat-core/`:
 
-- `src/services/laneProjects.ts`, `src/services/lanesMap.ts`, `src/services/readableLanes.ts`
+- `lane_icons.json`
+- `src/services/laneProjects.ts`, `src/services/laneSlices.ts`, `src/services/lanesMap.ts`, `src/services/readableLanes.ts`
 - `src/types/laneViewTypes.ts`
-- `tests/laneProjects.test.ts`, `tests/lanesMap.test.ts`, `tests/readableLanes.test.ts`, `tests/support/lanesMapExhaustive.ts`
+- `tests/laneProjects.test.ts`, `tests/laneSlices.test.ts`, `tests/lanesMap.test.ts`, `tests/readableLanes.test.ts`, `tests/support/lanesMapExhaustive.ts`
 - `tests/sharedLanesPin.test.ts`
 
-`tests/sharedLanesPin.test.ts` holds the expected git blob id of every shared file except itself and fails when a local byte differs. It cannot see the other repository, so a change made in one repository and repinned there passes its own test. To change a shared file: make the same change in both repositories, update the blob ids in the pin test (the same bytes in both), run `npm --prefix pentacle-chat-core test` in each, and compare the two repositories with `git ls-tree -r <commit> -- <the nine paths>`; every path and blob id must be equal before either merges. The mobile repository also pins its core tree in `config/pentacle-chat-core-pin.json`; update it after the commit with `git rev-parse HEAD:pentacle-chat-core`.
+`tests/sharedLanesPin.test.ts` holds the expected git blob id of every shared file except itself and fails when a local byte differs. It cannot see the other repository, so a change made in one repository and repinned there passes its own test. To change a shared file: make the same change in both repositories, update the blob ids in the pin test (the same bytes in both), run `npm --prefix pentacle-chat-core test` in each, and compare the two repositories with `git ls-tree -r <commit> -- <the twelve paths>`; every path and blob id must be equal before either merges. The mobile repository also pins its core tree in `config/pentacle-chat-core-pin.json`; update it after the commit with `git rev-parse HEAD:pentacle-chat-core`.
 
 **Plain node and the shared files.** The phone's bundler and `tsc` need the shared files to import their siblings without a suffix, which plain node cannot load for `.ts`. The web test runner therefore starts every test with a narrow resolve hook, `scripts/lib/shared-lanes-resolve.js`: it adds `.ts` to a suffixless relative import made by one of the four shared source files and fails, naming the importer and the specifier, for anything else. The served bundle needs no hook (esbuild resolves the suffix), and `test/shared_lanes_resolve.test.js` fails if the shared file starts loading without the hook, so the dependency stays explicit. Web code outside the shared files imports `.ts` files with their suffix.
 
@@ -132,13 +139,12 @@ when the default Python lacks the daemon's modules.
 
 ## Structured spec facts
 
-Inventory lanes always carry `icon` (a key or null). Explicit icons are stored
-on the lane through the existing `set_text` operation's optional `icon` key;
-null clears the override. Invalid keys are refused. Without an override, the
-daemon matches the title against the ordered keyword table in
-`pentacle-chat-core/lane_icons.json`. Unknown legacy overrides project null
-and log one warning per unknown value. `LANE_ICON_KEYS` and `LaneIconKey` are
-exported by chat-core for consumers.
+Inventory lanes always carry `icon`, the stored key of a row in
+`pentacle-chat-core/lane_icons.json`. The title is never read for it. A stored
+key the table does not have projects null and logs one warning per value; the
+next daemon start replaces it. `LANE_ICON_KEYS` in chat-core is that table's key
+list, and chat-core keeps a project whose symbol it does not know, with the
+fallback key. See [lane symbols](../services/chat-stream-v2/docs/work-lanes.md#lane-icon-selection).
 
 The inventory's existing eight inline members carry optional display facts:
 
@@ -224,7 +230,7 @@ on a completed member cannot make a goal working. The same rule governs default
 goals, detail `working`, selection and counts; working counts as moving.
 
 The goal envelope limit is 2624 bytes to include eight `pos` fields and the
-nine-character icon key. The 64-letter road adds at most 79 bytes. Frame limits
+ten-character icon key. The 64-letter road adds at most 79 bytes. Frame limits
 remain 327680 bytes at 16 lanes and 1310720 at 64 lanes, including parked reasons.
 The shared core accepts road alignment only when the length matches the total,
 letters are valid, and every raw goal has a distinct integer position inside
