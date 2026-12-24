@@ -2,10 +2,35 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { SIDEBAR_MIN, SLOT_MIN } = require('../../../renderer/sidebar_resizer');
 const seeded = require('../fixtures/wrap-paste.json');
 const { reloadDashboardPage } = require('./dashboard_scenario');
 const { readViewport, clearAndSettle } = require('./viewport_settle');
 const { wrapSourceEvent, assertFreshWrapFixture, buildWrapSourceProofScript, pasteFixture } = require('./render_proofs');
+
+async function waitForWrapLayout(ctx, theme, width, height) {
+  const { session, cdp, timeoutMs, wrapProof } = ctx;
+  const { waitForValue } = require('./web_scenarios');
+  // The viewport can resize before the classic shell switches from split panes to one pane.
+  const narrow = !wrapProof && width < SIDEBAR_MIN + 2 * SLOT_MIN + 1;
+  let previous;
+  await waitForValue(session, cdp, `(() => {
+    if (innerWidth !== ${width} || innerHeight !== ${height}
+        || document.body.classList.contains('web-sidebar-narrow') !== ${narrow}) return null;
+    const cell = document.getElementById('cell-0');
+    const scroll = cell?.querySelector('.slot-chat-scroll');
+    const list = scroll?.querySelector('.slot-chat-list');
+    if (!list?.getClientRects().length) return null;
+    return [cell, scroll, list].map(element => {
+      const box = element.getBoundingClientRect();
+      return [box.width, box.height];
+    }).join(':');
+  })()`, current => {
+    const stable = typeof current === 'string' && current === previous;
+    previous = current;
+    return stable;
+  }, { timeoutMs, intervalMs: 25, label: `settled ${theme} wrap layout at ${width}x${height}` });
+}
 
 async function wrapPasteProof(ctx) {
   const { session, report, cdp, fixture, wrapProof, timeoutMs, url } = ctx;
@@ -71,7 +96,7 @@ async function wrapPasteProof(ctx) {
     for (const theme of ['default', 'chat-first']) for (const [width, height] of [[1440, 900], [390, 844]]) {
       await session.eval(`document.documentElement.classList.toggle('chat-first-style', ${theme === 'chat-first'})`);
       await session.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
-      await cdp.sleep(100);
+      await waitForWrapLayout(ctx, theme, width, height);
       const observed = await session.eval(buildWrapSourceProofScript('#cell-0 .slot-chat-list', source));
       result.geometry.push({ theme, width, ...observed });
       await session.screenshot(path.join(report.dir, `wrap-${theme}-${width}.png`));
