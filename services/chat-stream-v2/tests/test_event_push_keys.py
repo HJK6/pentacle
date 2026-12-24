@@ -286,9 +286,10 @@ def test_launchers_carry_no_key_value_or_env_file():
 # -- switch tool -------------------------------------------------------------
 
 
-def _run_tool(command, db, refs_path):
+def _run_tool(command, db, refs_path, hosts=("worker-one", "worker-two"), receipt=None):
     from tools import event_push_keys
-    return asyncio.run(event_push_keys.run(command, str(db), str(refs_path)))
+    receipt = receipt or str(Path(db).with_name(f"receipt-{secrets.token_hex(4)}.json"))
+    return asyncio.run(event_push_keys.run(command, str(db), str(refs_path), hosts=list(hosts), receipt=receipt))
 
 
 def test_switch_tool_checks_switches_and_proves_old_keys_refused(tmp_path, monkeypatch, capsys):
@@ -323,7 +324,7 @@ def test_switch_tool_checks_switches_and_proves_old_keys_refused(tmp_path, monke
     assert report["wal_truncated"] is True and report["held"] is True
     # A retry has no retired rows left, so it cannot repeat the old-key checks and is refused.
     retry_code, retry = _run_tool("switch", db, refs_path)
-    assert retry_code == 2 and retry["old_keys_present"] is False and "switched" not in retry
+    assert retry_code == 4 and retry["pre_switch"] is False and "switched" not in retry
     text = json.dumps(report) + json.dumps(retry)
     data = _db_bytes(tmp_path)
     for value in [*old.values(), *new.values()]:
@@ -350,8 +351,8 @@ def test_switch_needs_every_old_key_before_it_writes(tmp_path, monkeypatch):
     refs_path = tmp_path / "refs.json"
     keys = tmp_path / "keys"
     refs_path.write_text(_refs(_key_file(keys, "s", _made_up()), {"worker-one": _key_file(keys, "a", _made_up())}))
-    code, report = _run_tool("switch", tmp_path / "sessions.db", refs_path)
-    assert code == 2 and report["old_keys_present"] is False and "probe" not in report and "switched" not in report
+    code, report = _run_tool("switch", tmp_path / "sessions.db", refs_path, hosts=["worker-one"])
+    assert code == 2 and report["retired_exact"] is False and "probe" not in report and "switched" not in report
 
     async def untouched(store):
         return await store.get("event_push.key_refs"), await store.get("event_push.hold")
@@ -389,7 +390,7 @@ def test_hold_refuses_every_push_across_restart_until_open(tmp_path, monkeypatch
     db = str(tmp_path / "sessions.db")
     # Without the daemon's own line for the serving pid, the hold stays.
     code, report = asyncio.run(event_push_keys.run("open", db, str(refs_path), log_path=str(log_path), pid=os.getpid() + 1))
-    assert code == 1 and report["daemon_line_found"] is False
+    assert code == 2 and report["daemon_line_is_this_live_pid"] is False
     code, report = asyncio.run(event_push_keys.run("open", db, str(refs_path), log_path=str(log_path), pid=os.getpid()))
     assert code == 0 and report["opened"] is True
 
@@ -422,7 +423,7 @@ def test_open_refuses_when_the_daemon_could_not_load_a_key(tmp_path, monkeypatch
     (tmp_path / "daemon.log").write_text(caplog.text)
     code, report = asyncio.run(event_push_keys.run("open", str(tmp_path / "sessions.db"), str(refs_path),
                                                    log_path=str(tmp_path / "daemon.log"), pid=os.getpid()))
-    assert code == 1 and report["daemon_loaded_all"] is False
+    assert code == 2 and report["daemon_loaded_all"] is False
 
 
 def test_daemon_checks_keys_at_start():
@@ -502,8 +503,8 @@ def test_switch_tool_refuses_a_new_key_equal_to_a_retired_one(tmp_path, monkeypa
     asyncio.run(_with_store(tmp_path, seed))
     refs_path = tmp_path / "refs.json"
     refs_path.write_text(_refs(_key_file(tmp_path / "k", "s", reused), {}))
-    code, report = _run_tool("switch", tmp_path / "sessions.db", refs_path)
-    assert code == 1 and report["new_differs_from_retired"] is False and "switched" not in report
+    code, report = _run_tool("switch", tmp_path / "sessions.db", refs_path, hosts=[])
+    assert code == 2 and report["new_differs_from_retired"] is False and "switched" not in report
 
 
 # -- census: no made-up value in env, argv, logs or kv ------------------------
@@ -630,7 +631,8 @@ def test_pin_order_rehearsal_with_hold_open_and_restart_during_the_wait(tmp_path
         assert await store.get("event_push.target_sha") == prior  # read back: pin still P
 
     asyncio.run(_with_store(tmp_path, before))
-    code, report = asyncio.run(event_push_keys.run("switch", db, str(refs_path)))
+    code, report = asyncio.run(event_push_keys.run("switch", db, str(refs_path), hosts=["worker-one"],
+                                                   receipt=str(tmp_path / "receipt-1.json")))
     assert code == 0 and report["held"] and all(report["probe"].values())
 
     async def window(store, *, restart: bool):
@@ -678,10 +680,285 @@ def test_pin_order_rehearsal_with_hold_open_and_restart_during_the_wait(tmp_path
         path.unlink()
     clock[0] += 120
     asyncio.run(_with_store(tmp_path, before))
-    assert asyncio.run(event_push_keys.run("switch", db, str(refs_path)))[0] == 0
+    assert asyncio.run(event_push_keys.run("switch", db, str(refs_path), hosts=["worker-one"],
+                                           receipt=str(tmp_path / "receipt-2.json")))[0] == 0
 
     async def second(store):
         return await window(store, restart=False)
 
     assert asyncio.run(_with_store(tmp_path, second)) == target
     assert not any(v in caplog.text for v in [*old.values(), *new.values()])
+
+
+# -- ruling 3a: exact sets, uncached hold, receipt and exit codes ------------
+
+
+def _seed_three_literals(tmp_path):
+    old = {"secret": _made_up(), "worker-one": _made_up(), "worker-two": _made_up()}
+
+    async def seed(store):
+        await store.put("event_push.secret", old["secret"])
+        await store.put("event_push.host_secret.worker-one", old["worker-one"])
+        await store.put("event_push.host_secret.worker-two", old["worker-two"])
+
+    asyncio.run(_with_store(tmp_path, seed))
+    return old
+
+
+def _new_refs(tmp_path, hosts):
+    new = {"secret": _made_up(), **{h: _made_up() for h in hosts}}
+    keys = tmp_path / "keys"
+    refs_path = tmp_path / "refs.json"
+    refs_path.write_text(_refs(_key_file(keys, "s", new["secret"]), {h: _key_file(keys, h, new[h]) for h in hosts}))
+    return new, refs_path
+
+
+def _kv_names(tmp_path):
+    async def names(store):
+        return await store.submit(lambda conn: [r[0] for r in conn.execute(
+            "SELECT k FROM kv WHERE k LIKE 'event_push.%' ORDER BY k")])
+    return asyncio.run(_with_store(tmp_path, names))
+
+
+LITERALS = ["event_push.host_secret.worker-one", "event_push.host_secret.worker-two", "event_push.secret"]
+
+
+@pytest.mark.parametrize("refs_hosts,hosts", [(["worker-one"], ["worker-one"]),               # 4 checks, 3 rows
+                                              (["worker-one", "worker-two"], ["worker-one"]),  # --hosts short
+                                              (["worker-one"], ["worker-one", "worker-two"])])  # refs short
+def test_switch_needs_the_exact_host_and_retired_sets_before_deleting(tmp_path, monkeypatch, refs_hosts, hosts):
+    monkeypatch.delenv("PENTACLE_EVENT_PUSH_SECRET", raising=False)
+    _seed_three_literals(tmp_path)
+    _, refs_path = _new_refs(tmp_path, refs_hosts)
+    receipt = tmp_path / "receipt.json"
+    code, report = _run_tool("switch", tmp_path / "sessions.db", refs_path, hosts=hosts, receipt=str(receipt))
+    assert code == 2 and report["ready"] is False and "switched" not in report
+    assert not (report["hosts_exact"] and report["retired_exact"])
+    assert _kv_names(tmp_path) == LITERALS and not receipt.exists()  # nothing deleted, nothing written
+
+
+def test_hold_set_now_refuses_the_next_push_without_waiting_for_the_cache(tmp_path, monkeypatch):
+    monkeypatch.delenv("PENTACLE_EVENT_PUSH_SECRET", raising=False)
+    monkeypatch.setattr(event_push, "KEY_STATE_TTL_S", 60.0)  # the production cache, made long
+    bearer, proof = _made_up(), _made_up()
+    keys = tmp_path / "keys"
+    row = _refs(_key_file(keys, "s", bearer), {"worker-one": _key_file(keys, "a", proof)})
+
+    async def body(store):
+        await store.put("event_push.key_refs", row)
+        ep = EventPush(store, None, None, recent_limit=20, keys=push_keys)
+        frame = {"request_id": "r", "push_secret": bearer, "host": "worker-one", **_proof("worker-one", proof)}
+        assert (await ep.handle_host_stats(_stats(bearer)))["error"] == "bad_stats"  # admitted, state cached
+        await store.put("event_push.hold", "manual hold")
+        assert (await ep.handle_host_stats(_stats(bearer)))["error"] == "event_push_held"
+        assert (await ep.handle_push(frame))["error"] == "event_push_held"
+        def lift(conn):
+            with conn:
+                conn.execute("DELETE FROM kv WHERE k = 'event_push.hold'")
+        await store.submit(lift)
+        assert (await ep.handle_host_stats(_stats(bearer)))["error"] == "bad_stats"
+
+    asyncio.run(_with_store(tmp_path, body))
+
+
+def test_switch_receipt_and_exit_codes_tell_commit_from_noncommit(tmp_path, monkeypatch):
+    from tools import event_push_keys
+    monkeypatch.delenv("PENTACLE_EVENT_PUSH_SECRET", raising=False)
+    monkeypatch.delenv("PENTACLE_EVENT_PUSH_HOST_SECRET", raising=False)
+    old = _seed_three_literals(tmp_path)
+    new, refs_path = _new_refs(tmp_path, ["worker-one", "worker-two"])
+    db = tmp_path / "sessions.db"
+    taken = tmp_path / "taken.json"
+    taken.write_text("{}")
+    assert _run_tool("switch", db, refs_path, receipt=str(taken))[0] == 2  # never reuses a receipt
+    assert _kv_names(tmp_path) == LITERALS
+
+    # The state changes between the checks and the commit: nothing is written, exit 4.
+    real = event_push_keys._switch
+    monkeypatch.setattr(event_push_keys, "_switch", lambda row, names: real(row, names[:-1]))
+    lost = tmp_path / "lost.json"
+    code, report = _run_tool("switch", db, refs_path, receipt=str(lost))
+    assert code == 4 and "switched" not in report and _kv_names(tmp_path) == LITERALS
+    assert json.loads(lost.read_text())["phase"] == "not_committed"
+
+    # Committed, but the checkpoint did not complete: exit 3, the receipt says so.
+    def unfinished(row, names):
+        op = real(row, names)
+        return lambda conn: op(conn) and False
+    monkeypatch.setattr(event_push_keys, "_switch", unfinished)
+    receipt = tmp_path / "receipt.json"
+    code, report = _run_tool("switch", db, refs_path, receipt=str(receipt))
+    assert code == 3 and report["switched"] and report["wal_truncated"] is False
+    body = json.loads(receipt.read_text())
+    assert body["phase"] == "committed" and body["wal_truncated"] is False and len(body["probe"]) == 6
+    assert all(body["probe"].values()) and body["retired_rows"] == LITERALS
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    assert _kv_names(tmp_path) == ["event_push.hold", "event_push.key_refs"]
+    assert not any(v in receipt.read_text() for v in [*old.values(), *new.values()])
+    # A retry after the commit is refused as not pre-switch (4), never as a failed check (2).
+    assert _run_tool("switch", db, refs_path, receipt=str(tmp_path / "again.json"))[0] == 4
+
+
+def test_open_needs_the_newest_key_line_from_the_live_serving_pid(tmp_path, monkeypatch):
+    from tools import event_push_keys
+    monkeypatch.delenv("PENTACLE_EVENT_PUSH_SECRET", raising=False)
+    keys = tmp_path / "keys"
+    row = _refs(_key_file(keys, "s", _made_up()), {"worker-one": _key_file(keys, "a", _made_up())})
+    refs_path = tmp_path / "refs.json"
+    refs_path.write_text(row)
+    digest = push_keys.refs_digest(row)
+    good = f"event.push keys: pid={os.getpid()} refs={digest} held=yes bearer=loaded host.worker-one=loaded"
+    later = good.replace(f"pid={os.getpid()}", "pid=999999").replace("host.worker-one=loaded", "host.worker-one=unreadable")
+    log = tmp_path / "stderr.log"
+
+    async def seed(store):
+        await store.put("event_push.key_refs", row)
+        await store.put("event_push.hold", "key switch")
+
+    asyncio.run(_with_store(tmp_path, seed))
+    db = str(tmp_path / "sessions.db")
+    log.write_text(f"2026-12-26T01:40:00.000Z INFO chat_streamd_v2.event_push {good}\n"
+                   f"2026-12-26T01:40:05.000Z ERROR chat_streamd_v2.event_push {later}\n")
+    code, report = asyncio.run(event_push_keys.run("open", db, str(refs_path), log_path=str(log), pid=os.getpid()))
+    assert code == 2 and report["daemon_line_is_this_live_pid"] is False  # a newer line from another process
+    log.write_text(f"2026-12-26T01:40:00.000Z INFO chat_streamd_v2.event_push {good}\n")
+    code, report = asyncio.run(event_push_keys.run("open", db, str(refs_path), log_path=str(log), pid=os.getpid()))
+    assert code == 0 and report["opened"] is True
+
+
+# -- ruling 3a point 3: pin order through the release wrapper, optional peer ---
+
+
+def _wrapper_pin_status(rc: int, out: str) -> str:
+    """The release wrapper's own pin classifier (plain_release.sh pin_move), run unchanged."""
+    import subprocess
+    script = (DEPLOY / "plain_release.sh").read_text()
+    start = script.index("PIN_RECORD=$(\"$PY\" -c '") + len("PIN_RECORD=$(\"$PY\" -c '")
+    code = script[start:script.index("' \"$rc\" \"$out\")", start)]
+    done = subprocess.run([sys.executable, "-c", code, str(rc), out], capture_output=True, text=True, check=True)
+    return done.stdout.splitlines()[0]
+
+
+@pytest.mark.parametrize("mode", ["both_join", "optional_absent", "no_restart"])
+def test_pin_order_through_the_release_wrapper_with_the_optional_peer(tmp_path, monkeypatch, capsys, caplog, mode):
+    """Two satellites, worker-two optional (as Merlin is). The release's pin step refuses
+    with the exact expired-observation error (wrapper: failed, exit 8). After switch and
+    open, the required one runs at M with auto-update off; the direct pin step stages M,
+    and during its wait the optional one joins and the required one restarts (PASS, 0).
+    Without the optional one the step is PARTIAL (2), which the wrapper treats as success,
+    so sign-off must still require it; without the restart it times out (1)."""
+    import subprocess
+    import threading
+    from tools import event_push_keys, event_push_pin
+    monkeypatch.delenv("PENTACLE_EVENT_PUSH_SECRET", raising=False)
+    monkeypatch.delenv("PENTACLE_EVENT_PUSH_HOST_SECRET", raising=False)
+    monkeypatch.setattr(event_push_pin, "SATELLITE_HOSTS", ("worker-one", "worker-two"))
+    monkeypatch.setattr(event_push_pin, "OPTIONAL_SATELLITE_HOSTS", ("worker-two",))
+    monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda path, sha: {"sha": sha})
+    monkeypatch.setattr(event_push_pin, "SATELLITE_READBACK_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr(event_push_pin, "SATELLITE_READBACK_DEADLINE_SECONDS", 1.5 if mode == "no_restart" else 20)
+    monkeypatch.setattr(event_push_pin.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(
+        command, 0, json.dumps({"ok": True, "status": "PASS", "failures": [], "untested": []}), ""))
+    monkeypatch.setattr(sys, "argv", ["event_push_pin.py"])
+    prior, target = "1" * 40, "2" * 40
+    old = _seed_three_literals(tmp_path)
+    new, refs_path = _new_refs(tmp_path, ["worker-one", "worker-two"])
+    db = str(tmp_path / "sessions.db")
+    pin_argv = ["--db", db, "--stage", target, "--gate-evidence", str(tmp_path / "gate.json")]
+
+    def frame(host, incarnation, pid, *, useful):
+        message = EventPush._host_proof_message(host, target, pid)
+        msg = {"type": "event.push", "request_id": incarnation, "push_secret": new["secret"], "host": host,
+               "satellite_sha": target, "satellite_pid": pid, "satellite_incarnation": incarnation,
+               "wire_version": 2, "high_water": {}, "chat_recovery_pending": 0, "chat_recovery_gaps": [],
+               "events": [], "source_host_proof": hmac.new(new[host].encode(), message, hashlib.sha256).hexdigest()}
+        if useful:
+            msg["events"] = [{"stream_id": f"{host}:s1", "provider": "claude", "kind": "USER",
+                              "text": "rehearsal", "raw": {"jsonl_record_uuid": f"{host}-{incarnation}"}}]
+        return msg
+
+    async def before(store):
+        await store.put("event_push.target_sha", prior)
+        await store.put("event_push.runtime.worker-one", json.dumps(  # its last push, 61 s before
+            {"sha": prior, "pid": 5, "incarnation": "old-boot", "admitted": True, "observed_at": "t0",
+             "observed_at_epoch": time.time() - 61, "useful_events": 1, "useful_observed_at_epoch": time.time() - 61,
+             "recovery_pending": 0, "recovery_gaps": []}))
+        for host in ("worker-one", "worker-two"):
+            await store.open_session(host, "s1", provider="claude", pane_pid="8001")
+
+    asyncio.run(_with_store(tmp_path, before))
+    # 1. The release's pin step, satellites stopped: exact refusal, wrapper "failed" (release exit 8).
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as refused:
+        event_push_pin.main(pin_argv)
+    err = capsys.readouterr().err
+    assert refused.value.code == 2
+    assert "event_push_pin.py: error: required satellite worker-one has no runtime observation in the last 60 s" in err
+    assert _wrapper_pin_status(2, "").startswith("failed")
+    # 2. Switch, then open on the daemon's own line.
+    code, _ = _run_tool("switch", db, refs_path, receipt=str(tmp_path / "receipt.json"))
+    assert code == 0
+
+    async def opened(store):
+        assert await store.get("event_push.target_sha") == prior  # read back: pin still P
+        ep = EventPush(store, None, None, recent_limit=20, keys=push_keys)
+        with caplog.at_level(logging.INFO, logger=event_push.log.name):
+            await ep.report_key_state()
+        (tmp_path / "stderr.log").write_text(caplog.text)
+        assert (await event_push_keys.run("open", db, str(refs_path), log_path=str(tmp_path / "stderr.log"),
+                                          pid=os.getpid()))[0] == 0
+        ep._key_state = None
+        # 3. Required satellite at M, auto-update off: refused as mismatched, but observed.
+        assert (await ep.handle_push(frame("worker-one", "boot-1", 11, useful=False)))["error"] == (
+            "satellite_version_mismatch")
+
+    asyncio.run(_with_store(tmp_path, opened))
+
+    def during_the_wait():
+        async def go():
+            store = Store(db)
+            store.start()
+            try:
+                ep = EventPush(store, None, None, recent_limit=20, keys=push_keys)
+                for _ in range(200):
+                    if await store.get("event_push.target_sha") == target:
+                        break
+                    await asyncio.sleep(0.02)
+                else:
+                    raise AssertionError("the pin never read M")
+                if mode == "no_restart":
+                    return
+                if mode == "both_join":
+                    reply = await ep.handle_push(frame("worker-two", "join-1", 21, useful=True))
+                    assert reply["type"] == "event.push.ok", reply
+                reply = await ep.handle_push(frame("worker-one", "boot-2", 12, useful=True))
+                assert reply["type"] == "event.push.ok", reply
+            finally:
+                store.stop()
+        asyncio.run(go())
+
+    helper = threading.Thread(target=during_the_wait)
+    helper.start()
+    try:
+        if mode == "no_restart":
+            with pytest.raises(RuntimeError, match="activation deadline"):  # direct exit 1
+                event_push_pin.main(pin_argv)
+            assert _wrapper_pin_status(1, "").startswith("failed")
+            rc, out = 1, ""
+        else:
+            capsys.readouterr()
+            rc = event_push_pin.main(pin_argv)
+            out = capsys.readouterr().out
+    finally:
+        helper.join(timeout=30)
+    status = _wrapper_pin_status(rc, out)
+    if mode == "both_join":
+        assert (rc, json.loads(out.splitlines()[-1])["status"]) == (0, "PASS") and status == "PASS"
+    elif mode == "optional_absent":
+        assert rc == 2 and status.startswith("PARTIAL pending: worker-two")  # not a three-host sign-off
+
+    async def readback(store):
+        return await store.get("event_push.target_sha")
+
+    assert asyncio.run(_with_store(tmp_path, readback)) == target  # read back before any retry
+    assert not any(v in caplog.text + out for v in [*old.values(), *new.values()])

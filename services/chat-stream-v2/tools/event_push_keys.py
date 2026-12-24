@@ -13,15 +13,24 @@ The refs file holds names only, the same JSON as kv `event_push.key_refs`:
 `check`    loads every named key in this process, compares with the retired
            literal rows (in memory) and runs the six admission checks below
            without writing anything.
-`switch`   requires a retired row for the bearer and for every host named, then
-           runs `check`; only if every result is true does it, in one transaction,
-           set the hold (kv `event_push.hold`), write the reference row and delete
-           the retired rows (cells zeroed, WAL truncated). A retry finds no retired
-           rows and is refused: success always includes the old-key checks.
+`switch`   requires the exact host set (`--hosts`) to equal the hosts the refs name
+           and the hosts of the retired rows, no reference row and no hold yet, and
+           all 2 + 2n checks true. Only then does it write the six results to a new
+           receipt file (`--receipt`) and, in one transaction that re-verifies that
+           state, set the hold (kv `event_push.hold`), write the reference row and
+           delete exactly the named retired rows (cells zeroed, WAL truncated).
+
+Exit codes (check and switch):
+  0  ready (check) / committed, checkpoint complete (switch)
+  2  refused, nothing written: a precondition or a check is false
+  3  committed, but the WAL checkpoint did not complete: run it again
+  4  refused, nothing written: already switched or not in the pre-switch state
+  1  unexpected error: the state is unknown until the kv names are read
 `hold`     sets the hold (no checks), to stop all admission at once.
 `open`     removes the hold, only when the reference row equals the refs file and
-           the serving daemon's newest key-state line (its own load, under its own
-           identity) names this row, held=yes, and every key loaded.
+           the newest key-state line in the daemon's effective stderr log comes from
+           the given pid, which is alive, and names this row, held=yes, and every key
+           loaded (the daemon's own load, under its own identity).
 `dummy-stage`, `dummy-check`, `dummy-delete`
            write one made-up SecureString, load it through the same path under a
            service identity (prints loads=true/false), and delete it.
@@ -42,8 +51,10 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
+import time
 import sys
 from pathlib import Path
 
@@ -64,6 +75,7 @@ DUMMY_ROOT = "/pentacle/"
 DUMMY_NAME, DUMMY_FIELD = "event_push_dummy", "secret"
 _RETIRED_WHERE = "k = ? OR k GLOB ?"
 _RETIRED_ARGS = (EVENT_PUSH_LITERAL_SECRET_KEY, EVENT_PUSH_LITERAL_HOST_PREFIX + "*")
+EXIT_OK, EXIT_UNEXPECTED, EXIT_REFUSED, EXIT_CHECKPOINT, EXIT_NOT_PRE_SWITCH = 0, 1, 2, 3, 4
 _PROBE_SHA = "0" * 40
 _PROBE_PID = 1
 _KEY_LINE = re.compile(r"event\.push keys: pid=(\d+) refs=(\S+) held=(yes|no)((?: \S+=\S+)+)\s*$")
@@ -74,22 +86,59 @@ def _retired_names(conn) -> list[str]:
     return [r[0] for r in conn.execute(f"SELECT k FROM kv WHERE {_RETIRED_WHERE} ORDER BY k", _RETIRED_ARGS)]
 
 
-def _switch(row: str):
-    """One transaction: hold on, write the reference row, delete the retired literal rows.
+class _StateChanged(Exception):
+    """The pre-switch state changed between the checks and the commit; nothing was written."""
 
-    `secure_delete` zeroes the deleted cells in place, so the live file keeps no freed
-    copy; returns whether the WAL was checkpointed and truncated.
+
+def _pre_switch(conn) -> dict:
+    """Names only: the retired rows, and whether a reference row or a hold already exists."""
+    present = {r[0] for r in conn.execute("SELECT k FROM kv WHERE k IN (?, ?)",
+                                          (EVENT_PUSH_KEY_REFS_KEY, EVENT_PUSH_HOLD_KEY))}
+    return {"retired": _retired_names(conn), "key_refs": EVENT_PUSH_KEY_REFS_KEY in present,
+            "hold": EVENT_PUSH_HOLD_KEY in present}
+
+
+def _switch(row: str, names: list[str]):
+    """One transaction: hold on, write the reference row, delete exactly `names`.
+
+    It re-verifies inside the transaction that the retired rows are exactly `names` and
+    that no reference row or hold exists; otherwise it writes nothing. `secure_delete`
+    zeroes the deleted cells in place; returns whether the WAL checkpoint completed.
     """
     def op(conn):
         conn.execute("PRAGMA secure_delete = ON")
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(f"DELETE FROM kv WHERE {_RETIRED_WHERE}", _RETIRED_ARGS)
-            conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (EVENT_PUSH_KEY_REFS_KEY, row))
-            conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (EVENT_PUSH_HOLD_KEY, "key switch"))
+            state = _pre_switch(conn)
+            if state["retired"] != sorted(names) or state["key_refs"] or state["hold"]:
+                raise _StateChanged()
+            marks = ", ".join("?" * len(names))
+            if conn.execute(f"DELETE FROM kv WHERE k IN ({marks})", names).rowcount != len(names):
+                raise _StateChanged()
+            conn.execute("INSERT INTO kv (k, v) VALUES (?, ?)", (EVENT_PUSH_KEY_REFS_KEY, row))
+            conn.execute("INSERT INTO kv (k, v) VALUES (?, ?)", (EVENT_PUSH_HOLD_KEY, "key switch"))
         busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         return bool(busy) and busy[0] == 0
     return op
+
+
+def _write_receipt(path: str, receipt: dict, *, create: bool) -> None:
+    """Names and booleans only; created exclusively (0600) before the commit, replaced after."""
+    data = (json.dumps(receipt, sort_keys=True) + "\n").encode()
+    if create:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return
+    tmp = f"{path}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
 
 
 def _set_hold(on: bool):
@@ -199,24 +248,35 @@ def launcher(refs_path: str, host: str) -> tuple[int, list[str]]:
                f"PENTACLE_EVENT_PUSH_HOST_SECRET_REF={refs['host_secret'][host]}"]
 
 
-def daemon_key_line(log_path: str, pid: int) -> dict | None:
-    """The newest key-state line the daemon with `pid` wrote, as facts (names and booleans)."""
+def daemon_key_line(log_path: str) -> dict | None:
+    """The newest key-state line in the daemon's log, as facts (pid, names and booleans)."""
     found = None
     with open(log_path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
             match = _KEY_LINE.search(line)
-            if match and int(match.group(1)) == pid:
-                found = {"refs": match.group(2), "held": match.group(3) == "yes",
+            if match:
+                found = {"pid": int(match.group(1)), "refs": match.group(2), "held": match.group(3) == "yes",
                          **dict(item.split("=", 1) for item in match.group(4).split())}
     return found
 
 
-async def run(command: str, db: str, refs_path: str, *, ssm=None, log_path: str = "", pid: int = 0) -> tuple[int, dict]:
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+async def run(command: str, db: str, refs_path: str, *, ssm=None, log_path: str = "", pid: int = 0,
+              hosts: list[str] | None = None, receipt: str = "") -> tuple[int, dict]:
     row = Path(refs_path).read_text(encoding="utf-8").strip()
     refs = push_keys.parse_refs_row(row)
     report: dict = {"command": command, "refs_well_formed": refs is not None}
     if refs is None:
-        return 2, report
+        return EXIT_REFUSED, report
     store = Store(db)
     store.start()
     new: dict[str, str] = {}
@@ -224,44 +284,65 @@ async def run(command: str, db: str, refs_path: str, *, ssm=None, log_path: str 
     try:
         if command == "open":
             current = await store.get(EVENT_PUSH_KEY_REFS_KEY)
-            line = daemon_key_line(log_path, pid) if log_path and pid > 0 else None
+            line = daemon_key_line(log_path) if log_path else None
             report["row_matches_refs"] = current == row
             report["held"] = await store.get(EVENT_PUSH_HOLD_KEY) is not None
             report["daemon_line_found"] = line is not None
-            hosts = [f"host.{h}" for h in refs["host_secret"]]
+            report["daemon_line_is_this_live_pid"] = bool(line) and pid > 0 and line["pid"] == pid and _alive(pid)
+            names = [f"host.{h}" for h in refs["host_secret"]]
             report["daemon_attests_row"] = bool(line) and line["refs"] == push_keys.refs_digest(row) and line["held"]
-            report["daemon_loaded_all"] = bool(line) and all(line.get(k) == "loaded" for k in ["bearer", *hosts])
-            if not all(report[k] for k in ("row_matches_refs", "held", "daemon_attests_row", "daemon_loaded_all")):
-                return 1, report
+            report["daemon_loaded_all"] = bool(line) and all(line.get(k) == "loaded" for k in ["bearer", *names])
+            if not all(report[k] for k in ("row_matches_refs", "held", "daemon_line_is_this_live_pid",
+                                           "daemon_attests_row", "daemon_loaded_all")):
+                return EXIT_REFUSED, report
             await store.submit(_set_hold(False))
             report["opened"] = True
-            return 0, report
+            return EXIT_OK, report
+        state = await store.submit(_pre_switch)
+        report["retired_rows"] = state["retired"]
+        report["pre_switch"] = not state["key_refs"] and not state["hold"] and bool(state["retired"])
+        if not report["pre_switch"]:
+            return EXIT_NOT_PRE_SWITCH, report
+        expected_hosts = sorted(hosts or [])
+        expected = [EVENT_PUSH_LITERAL_SECRET_KEY, *(EVENT_PUSH_LITERAL_HOST_PREFIX + h for h in expected_hosts)]
+        report["hosts_exact"] = bool(expected_hosts) and sorted(refs["host_secret"]) == expected_hosts
+        report["retired_exact"] = state["retired"] == sorted(expected)
         report["env_retired_names"] = push_keys.literal_env_names()
         loads, new = await asyncio.to_thread(_load_all, refs, ssm=ssm)
         report["loads"] = loads
         report["distinct"] = len(set(new.values())) == len(new)
-        literal_names = await store.submit(_retired_names)
-        report["retired_rows"] = literal_names
-        for name in literal_names:
+        for name in state["retired"]:
             value = await store.get(name)
             if value:
                 old[_retired_role(name)] = value
+        report["old_keys_present"] = len(old) == len(state["retired"])
         report["new_differs_from_retired"] = not (set(new.values()) & set(old.values()))
-        needed = {"secret", *(f"host_secret.{h}" for h in refs["host_secret"])}
-        report["old_keys_present"] = needed <= set(old)
-        ready = (all(loads.values()) and report["distinct"] and report["new_differs_from_retired"]
-                 and report["old_keys_present"] and not report["env_retired_names"])
+        ready = (report["hosts_exact"] and report["retired_exact"] and report["old_keys_present"]
+                 and all(loads.values()) and report["distinct"] and report["new_differs_from_retired"]
+                 and not report["env_retired_names"])
         if ready:
             report["probe"] = await _probe(_AfterSwitch(store, row), refs, new, old, ssm=ssm)
-            ready = all(report["probe"].values())
+            ready = len(report["probe"]) == 2 + 2 * len(expected_hosts) and all(report["probe"].values())
         report["ready"] = ready
         if command == "check" or not ready:
-            return (0 if ready else (2 if not report["old_keys_present"] else 1)), report
-        report["wal_truncated"] = await store.submit(_switch(row))
-        report["switched"] = True
-        report["held"] = True
-        report["retired_rows_deleted"] = sorted(old)
-        return 0, report
+            return (EXIT_OK if ready else EXIT_REFUSED), report
+        if not receipt or os.path.lexists(receipt):
+            report["refused"] = "--receipt must name a new file"
+            return EXIT_REFUSED, report
+        receipt_body = {"phase": "checked", "refs": push_keys.refs_digest(row), "hosts": expected_hosts,
+                        "retired_rows": state["retired"], "probe": report["probe"],
+                        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        _write_receipt(receipt, receipt_body, create=True)
+        try:
+            truncated = await store.submit(_switch(row, state["retired"]))
+        except _StateChanged:
+            report["refused"] = "the pre-switch state changed before the commit; nothing was written"
+            _write_receipt(receipt, {**receipt_body, "phase": "not_committed"}, create=False)
+            return EXIT_NOT_PRE_SWITCH, report
+        _write_receipt(receipt, {**receipt_body, "phase": "committed", "wal_truncated": truncated}, create=False)
+        report.update(switched=True, held=True, wal_truncated=truncated,
+                      retired_rows_deleted=sorted(old), receipt=receipt)
+        return (EXIT_OK if truncated else EXIT_CHECKPOINT), report
     finally:
         new.clear()
         old.clear()
@@ -307,9 +388,10 @@ def main(argv: list[str] | None = None) -> int:
                                             "dummy-stage", "dummy-check", "dummy-delete"))
     parser.add_argument("--db", help="the coordinator's sessions.db (check, switch, hold, open)")
     parser.add_argument("--refs", help="JSON file of references (names only)")
-    parser.add_argument("--hosts", default="", help="stage: comma-separated satellite hosts")
+    parser.add_argument("--hosts", default="", help="stage, check, switch: the exact comma-separated satellite hosts")
+    parser.add_argument("--receipt", default="", help="switch: a new file for the checks and commit receipt")
     parser.add_argument("--host", default="", help="launcher: the satellite host")
-    parser.add_argument("--log", default="", help="open: the daemon log (PENTACLE_LOG_PATH)")
+    parser.add_argument("--log", default="", help="open: the daemon's effective stderr log (PENTACLE_DAEMON_STDERR_PATH)")
     parser.add_argument("--pid", type=int, default=0, help="open: the serving daemon pid")
     parser.add_argument("--out", default="", help="dummy-stage: file to write the pinned dummy reference to")
     parser.add_argument("--ref", default="", help="dummy-check: the pinned dummy reference")
@@ -331,7 +413,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "hold":
         code, report = asyncio.run(hold(args.db))
     else:
-        code, report = asyncio.run(run(args.command, args.db, args.refs, log_path=args.log, pid=args.pid))
+        code, report = asyncio.run(run(args.command, args.db, args.refs, log_path=args.log, pid=args.pid,
+                                       hosts=[h for h in args.hosts.split(",") if h], receipt=args.receipt))
     print(json.dumps(report, sort_keys=True))
     return code
 

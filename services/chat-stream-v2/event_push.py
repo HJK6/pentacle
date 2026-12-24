@@ -278,8 +278,12 @@ class EventPush:
         return refs
 
     async def _held(self) -> bool:
+        """Read on every push, never from the key-state cache: a hold set now refuses the next push."""
+        held = await self.store.get(EVENT_PUSH_HOLD_KEY) is not None
+        if held != self._key_held:
+            self._key_state = None  # report the change through the key-state line
         await self._key_refs()
-        return self._key_held
+        return held
 
     async def report_key_state(self) -> dict[str, Any]:
         """Check now (start, or on demand) and log the key-state line; see `_report_key_state`."""
