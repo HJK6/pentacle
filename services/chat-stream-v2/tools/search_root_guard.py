@@ -2,13 +2,15 @@
 import json, os, shlex, sys
 from pathlib import Path
 
-TOOLS, PREFIXES = {"find", "bfs", "grep", "ugrep", "rg"}, {"sudo", "env", "xargs", "command", "nice", "time",
-                                                          "do", "then", "else", "!", "{"}  # a command follows these too
+TOOLS, PREFIXES = {"find", "bfs", "grep", "ugrep", "rg"}, {
+    "sudo", "env", "xargs", "command", "nice", "time",
+    "do", "then", "else", "!", "{", "if", "elif", "while", "until"}  # a command follows these too
 VALUED = {"-e", "-f", "--regexp", "--file"}
 SEARCH = ("Refused: a search rooted at / or the home folder stalls this host. "
           "Use `mdfind -name <name>`, or search a named folder.")
 PLUTIL = ("Refused: `plutil -extract KEY FORMAT FILE` overwrites the file. "
-          "Add `-o -`, use the format raw, or read it with Python plistlib.")
+          "Print it with `plutil -extract KEY json -o - FILE`, or read the file with Python plistlib. "
+          "The format raw prints plain values only.")
 
 
 def extra_roots(home):  # optional host-local exact roots, one absolute path per line; any bad line drops the file
@@ -37,7 +39,11 @@ def refusal(command, home):  # the message for a refused command, or None
     lexer.whitespace, lexer.whitespace_split = " \t\r", True  # a newline outside quotes separates commands
     segment = []
     for token in [*lexer, ";"]:
-        if not token or not set(token) <= set("();|&\n"):
+        if "$(" in token:  # a quoted command substitution: look inside it; quoted backticks are mostly Markdown
+            try: inner = refusal(token.replace("$(", " ( "), home)
+            except ValueError: inner = None
+            if inner: return inner
+        if not token or not (set(token) <= set("();|&\n") or token in ("<(", ">(")):
             segment.append(token); continue
         while segment and (segment[0] in PREFIXES or segment[0].startswith("-") or "=" in segment[0]):
             segment.pop(0)
