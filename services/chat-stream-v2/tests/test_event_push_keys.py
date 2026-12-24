@@ -860,7 +860,7 @@ def test_pin_order_through_the_release_wrapper_with_the_optional_peer(tmp_path, 
     import types
     # Only the pin tool's canary is faked; the wrapper classifier below runs for real.
     monkeypatch.setattr(event_push_pin, "subprocess", types.SimpleNamespace(
-        CompletedProcess=subprocess.CompletedProcess, run=lambda command, **kw: subprocess.CompletedProcess(
+        CompletedProcess=subprocess.CompletedProcess, SubprocessError=subprocess.SubprocessError, run=lambda command, **kw: subprocess.CompletedProcess(
             command, 0, json.dumps({"ok": True, "status": "PASS", "failures": [], "untested": []}), "")))
     monkeypatch.setattr(sys, "argv", ["event_push_pin.py"])
     prior, target = "1" * 40, "2" * 40

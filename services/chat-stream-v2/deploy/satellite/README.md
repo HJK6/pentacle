@@ -67,25 +67,43 @@ and older code would admit the old keys again. Recovery is forward only.
 2. `launcher --refs <file> --host <h>`: the two lines for that host's template.
 3. Stop the satellites after their acknowledged offsets cover their sources, and
    let their last observations age past 60 s.
-4. `check --db <sessions.db> --refs <file>`, then `switch` with the same arguments.
-   `switch` needs a retired row for the bearer and every host, loads every new key,
-   and runs six admission checks through `EventPush.handle_push` over a read-only
-   view of the database after the switch: old bearer `unauthorized`, new bearer
-   admitted, per host new proof admitted and old proof `unauthorized_source_host`.
-   Only if all are true does one transaction set `event_push.hold`, write the
-   reference row and delete the retired rows (zeroed in place, `secure_delete`;
-   WAL truncated, `wal_truncated`). A retry finds no retired rows and exits 2.
-   Older code, which cannot read the hold, now finds no key and refuses everything.
+4. `check --db <sessions.db> --refs <file> --hosts <h1>,<h2>`, then `switch` with the
+   same arguments and `--receipt <new file>`. `switch` refuses, writing nothing,
+   unless `--hosts` equals the hosts the refs name; the retired rows are exactly
+   the bearer row plus one per host; no reference row or hold exists; and all
+   2 + 2n admission checks pass. The checks run through `EventPush.handle_push`
+   over a read-only view of the database after the switch: old bearer
+   `unauthorized`, new bearer admitted, and per host new proof admitted and old
+   proof `unauthorized_source_host`.
+   It then writes the results to the receipt and, in one transaction that
+   re-verifies that state, sets `event_push.hold`, writes the reference row and
+   deletes exactly those rows (zeroed in place, `secure_delete`, WAL truncated).
+   Exit codes:
+   - 0: committed;
+   - 3: committed, checkpoint incomplete;
+   - 2: refused, nothing written;
+   - 4: refused, nothing written, because the state is not pre-switch;
+   - 1: unknown, so read the kv names and the receipt.
+   A noncommit is never retried. Older code, which cannot read the hold, finds no
+   key after the commit and refuses everything.
 5. Release the daemon. Its pin step finds no recent observation and exits 8 with
-   the pin unchanged; read back the serving SHA and the pin.
-6. `open --db … --refs … --log <PENTACLE_LOG_PATH> --pid <serving pid>`: removes the
-   hold only if the row equals the refs file and that daemon's newest key-state line
-   names this row, `held=yes`, and every key `loaded`.
+   the pin unchanged (`event_push_pin.py: error: required satellite <host> has no
+   runtime observation in the last 60 s`); read back the serving SHA and the pin.
+6. `open --db … --refs … --log <PENTACLE_DAEMON_STDERR_PATH> --pid <serving pid>`
+   removes the hold only if the row equals the refs file and the newest key-state
+   line in that log comes from the live serving pid, names this row, says
+   `held=yes`, and has every key `loaded`. The hold is read uncached on every push.
 7. Start each required satellite at the release with
    `PENTACLE_SATELLITE_NO_AUTOUPDATE=1` (its mismatched pushes count as
    observations), run the pin step `--stage <release>`, confirm the pin reads the
-   release, then restart the satellite without that line during the 420 s wait.
-   An optional satellite starts with its new launcher whenever it is back.
+   release, then, during the same 420 s wait, start each optional satellite with its
+   new launcher and restart the required one without that line.
+   The pin step's direct exits are:
+   - 0: PASS;
+   - 2: a refusal before staging (stderr `error:`), or PARTIAL (an optional peer
+     not delivered; the release wrapper counts PARTIAL as success);
+   - 1: the wait timed out after staging.
+   Read back the pin before any retry.
 
 `hold --db …` sets the hold at any time (no checks), to stop all admission.
 Rollback restores only non-secret configuration and repairs forward with fresh
