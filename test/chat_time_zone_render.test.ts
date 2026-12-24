@@ -110,6 +110,29 @@ test('a time inside emphasis, code or a link sees the text before it, across inl
   assert.equal(proseOf('ok **18:30 UTC**', 'Asia/Kolkata'), 'ok 12:00 AM GMT+5:30');
 });
 
+test('a full time near a day word converts in agent prose and stays as written in the user bubble', () => {
+  const near = 'Tomorrow the build starts at 2026-12-24T04:00Z.', timestamp = '2026-12-23T23:45:00Z';
+  const user = [near, 'tomorrow at 2026-12-24T22:00Z', 'We ship Thursday, window opens Dec 24 at 22:00 UTC'];
+  const base = { host: 'example', session_name: 'assistant', session_id: 'assistant', stream_id: streamId, provider: 'composite', timestamp };
+  for (const [zone, local] of [['America/Chicago', 'Wed, Dec 23, 10:00 PM CST'], ['Asia/Kolkata', 'Thu, Dec 24, 9:30 AM GMT+5:30']]) under(zone, () => {
+    const controller = new ChatStoreController();
+    controller.applyFrame({ type: 'snapshot', connected: true, sessions: [{
+      host: 'example', session_name: 'assistant', stream_id: streamId,
+      session_kind: 'assistant_composite', provider: 'composite', visibility: 'visible',
+      capabilities: { pane: false, terminal: false, assistant_composite_v1: true },
+    }], events: [
+      ...user.map((text, index) => ({ ...base, kind: 'USER', daemon_seq: index + 1, message_id: `user-${index}`, text })),
+      { ...base, kind: 'ASSIST_TEXT', daemon_seq: 9, message_id: 'agent', text: near.replace('Tomorrow', '**Tomorrow**') },
+    ] });
+    const dom = new JSDOM(renderTranscriptTimelineHtml(controller.selectSessionDetail(streamId)));
+    try {
+      const doc = dom.window.document;
+      assert.deepEqual([...doc.querySelectorAll('.slot-chat-user-bubble')].map((el) => el.textContent), user);
+      assert.ok((doc.body.textContent || '').includes(`Tomorrow the build starts at ${local}.`), zone);
+    } finally { dom.window.close(); controller.dispose(); }
+  });
+});
+
 test('chat renders prose colons following UTC times, including bold and ranges', () => {
   assert.equal(proseOf('about 2026-12-23T07:05Z: the list'), 'about Dec 23, 1:05 AM CST: the list');
   assert.equal(proseOf('about **2026-12-23T07:05Z: the list**'), 'about Dec 23, 1:05 AM CST: the list');
