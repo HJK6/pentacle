@@ -115,3 +115,10 @@ def summarize_activity(inputs):
             "oldest_pending_at": min((p["accepted_at"] for p in pending), default=None),
             "inputs": {item["message_id"]: item for item in recent},
             "has_more": len(inputs) > len(recent)}
+
+
+def input_results(activity):
+    # A recorded failure or uncertainty keeps its state after a late answer, so
+    # the answer time decides whether the input still needs attention.
+    return {message_id: item["response_state"] for message_id, item in activity["inputs"].items()
+            if item["response_state"] in {"failed", "uncertain"} and not item["final_visible_at"]}

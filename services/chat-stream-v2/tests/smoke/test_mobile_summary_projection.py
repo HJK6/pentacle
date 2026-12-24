@@ -21,11 +21,11 @@ async def _receive(socket, kind):
                 return raw
 
 
-async def _subscribe(socket, registry, kind, mode, verified):
+async def _subscribe(socket, registry, kind, mode, verified, *capabilities):
     welcome = json.loads(await _receive(socket, "welcome"))
     hello = {
         "type": "hello", "client": kind,
-        "capabilities": {"assistant_composite_v1": True},
+        "capabilities": {"assistant_composite_v1": True, **dict.fromkeys(capabilities, True)},
         "subscribe": {"events_mode": mode, "exclude_event_types": ["hosts.stats"]},
     }
     if verified:
@@ -59,7 +59,14 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
     async def run():
         stream = "fixture:assistant"
         second_stream = "fixture:secondary-assistant"
-        activity = {"pending_count": 1, "inputs": {"input-1": {"response_state": "awaiting_reply"}}}
+        agent_stream = "fixture:agent"
+        activity = {"pending_count": 1, "inputs": {
+            "input-1": {"response_state": "awaiting_reply", "final_visible_at": None},
+            "input-2": {"response_state": "failed", "final_visible_at": None},
+            "input-3": {"response_state": "uncertain", "final_visible_at": None},
+            "input-4": {"response_state": "failed", "final_visible_at": "2026-11-28T09:59:00Z"},
+        }}
+        results = {"assistant_input_results": {"input-2": "failed", "input-3": "uncertain"}}
         full_row = {
             "stream_id": stream, "host": "fixture", "session_name": "assistant", "title": "Résumé",
             "provider": "composite",
@@ -73,7 +80,10 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
             "type": "working.state", "stream_id": stream, "timestamp": "2026-11-28T10:00:00Z",
             "tokens_phase": "down", "tokens_input": 10, "assistant_activity": activity,
         }
-        working_states = {stream: working, second_stream: {**working, "stream_id": second_stream}}
+        working_states = {
+            stream: working, second_stream: {**working, "stream_id": second_stream},
+            agent_stream: {**_without_activity(working), "stream_id": agent_stream},
+        }
         sessions = SimpleNamespace(
             list_open=lambda: [full_row], get=lambda stream_id: full_row if stream_id == stream else None,
         )
@@ -84,7 +94,9 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
         daemon.working_state_trackers.append(SimpleNamespace(snapshot=lambda _now: working_states))
         subscriptions = {
             "mobile": ("pentacle-mobile", "summary", True),
+            "results_mobile": ("pentacle-mobile", "summary", True, "assistant_input_results_v1"),
             "desktop": ("pentacle", "summary", True),
+            "results_desktop": ("pentacle", "summary", True, "assistant_input_results_v1"),
             "unverified_mobile": ("pentacle-mobile", "summary", False),
             "full_mobile": ("pentacle-mobile", "full", True),
         }
@@ -112,15 +124,19 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
         # session row and both working-state entries against the fixture.
         snapshot = json.loads(frames["desktop"]["snapshot"])
         assert snapshot["capabilities"]["summary_source_event"] is True
-        for label, (_, mode, _) in subscriptions.items():
+        for label, (_, mode, *_) in subscriptions.items():
             row = full_row if mode == "full" else summary_row
             state, states = working, working_states
             capabilities = snapshot["capabilities"]
-            if label == "mobile":
+            if label in {"mobile", "results_mobile"}:
                 row = _mobile_row(row)
                 state = _without_activity(state)
                 states = {key: _without_activity(value) for key, value in states.items()}
                 capabilities = {key: value for key, value in capabilities.items() if key != "summary_source_event"}
+            if label == "results_mobile":
+                # The agent's state has no activity, so it gets no results either.
+                state = {**state, **results}
+                states = {key: value if key == agent_stream else {**value, **results} for key, value in states.items()}
             assert frames[label] == {
                 "snapshot": _compact_json({**snapshot, "capabilities": capabilities, "events_mode": mode,
                                            "sessions": [row], "working_states": states}),
@@ -128,5 +144,49 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
                 "working.state": json.dumps(state),
             }, label
         assert full_row["assistant_activity"] == working["assistant_activity"] == activity
+
+    asyncio.run(run())
+
+
+def test_refreshed_hello_keeps_the_input_results(tmp_path, monkeypatch):
+    async def start():
+        return None
+
+    # Only the snapshot refresh that ends the late setup matters here.
+    monkeypatch.setattr("error_alerts.ErrorAlerts", lambda *_: SimpleNamespace(
+        start=start, request=None, transcribe=None, send=None))
+    monkeypatch.setattr("outbound_finisher.OutboundFinisher", lambda *_: SimpleNamespace(start=start))
+
+    async def run():
+        stream = "fixture:assistant"
+        working = {
+            "type": "working.state", "stream_id": stream, "timestamp": "2026-11-28T10:00:00Z",
+            "tokens_phase": "idle", "assistant_activity": {"pending_count": 0, "inputs": {
+                "input-1": {"response_state": "failed", "final_visible_at": None},
+            }},
+        }
+        sessions = SimpleNamespace(list_open=lambda: [], get=lambda _stream_id: None)
+        daemon = assemble_server(port=0, local_host="fixture", sessions=sessions)
+        daemon.blobs = SimpleNamespace(abort_connection=lambda _socket: start())
+        registry = operator_auth.OperatorCredentialRegistry(tmp_path / "credentials.json")
+        registry.initialize()
+        daemon.operator_credential_registry = registry
+        daemon.working_state_trackers.append(SimpleNamespace(snapshot=lambda _now: {stream: working}))
+        try:
+            port = await daemon.bind()
+            url = f"ws://127.0.0.1:{port}"
+            async with (connect(url, compression=None, proxy=None) as phone,
+                        connect(url, compression=None, proxy=None) as older_phone):
+                await _subscribe(phone, registry, "pentacle-mobile", "summary", True, "assistant_input_results_v1")
+                await _subscribe(older_phone, registry, "pentacle-mobile", "summary", True)
+                await daemon.configure_error_alerts(None)
+                refreshed = json.loads(await _receive(phone, "snapshot"))
+                older = json.loads(await _receive(older_phone, "snapshot"))
+        finally:
+            await daemon.close()
+
+        slim = _without_activity(working)
+        assert refreshed["working_states"] == {stream: {**slim, "assistant_input_results": {"input-1": "failed"}}}
+        assert older["working_states"] == {stream: slim}
 
     asyncio.run(run())

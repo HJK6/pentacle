@@ -45,6 +45,15 @@ clients may ignore them:
   `timestamp` for the latest committed tool observation
   ([daemon README](../services/chat-stream-v2/README.md#tests-and-supported-integrations)).
   Mobile summary rows omit it.
+- Offer `assistant_input_results_v1` in hello. Mobile summary clients get
+  `working.state` and the snapshot's `working_states` without
+  `assistant_activity`; one that offers this capability gets
+  `assistant_input_results` in its place, a map from message ID to `failed` or
+  `uncertain` (delivery unconfirmed). It covers the newest 100 inputs, leaves
+  out an input once its final answer is visible, and is sent empty too, so a
+  client replaces the map with each frame. A mobile summary client that does
+  not offer it still gets neither; all other clients keep `assistant_activity`
+  and get no map.
 
 ## Frame sizes and client allowance
 

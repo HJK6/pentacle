@@ -192,21 +192,23 @@ class _Rows:
         self.inventory_emits = getattr(self, "inventory_emits", 0) + 1
 
 
+def _insert_route(conn, identity, seconds_before_now, delivery_state="landed"):
+    from retention import ROUTE_TABLE
+
+    stamp = _iso(seconds_before_now)
+    conn.execute(
+        f"INSERT INTO {ROUTE_TABLE} "
+        "(route_id, stream_id, input_identity, payload_digest, input_request_id, body, "
+        "routing_state, delivery_state, created_at, updated_at, dispatch_id, route_json) "
+        "VALUES (?, ?, ?, 'digest', ?, 'body', 'resolved', ?, ?, ?, ?, '{}')",
+        (f"{COMPOSITE}:{identity}", COMPOSITE, identity, identity, delivery_state, stamp, stamp,
+         f"{COMPOSITE}:dispatch-{identity}"),
+    )
+
+
 def _seed_owed_and_answered(conn):
     """One input acknowledged 7 h ago with no final, three newer answered."""
-    from retention import ROUTE_TABLE
     import json
-
-    def route(identity, seconds_before_now):
-        stamp = _iso(seconds_before_now)
-        conn.execute(
-            f"INSERT INTO {ROUTE_TABLE} "
-            "(route_id, stream_id, input_identity, payload_digest, input_request_id, body, "
-            "routing_state, delivery_state, created_at, updated_at, dispatch_id, route_json) "
-            "VALUES (?, ?, ?, 'digest', ?, 'body', 'resolved', 'landed', ?, ?, ?, '{}')",
-            (f"{COMPOSITE}:{identity}", COMPOSITE, identity, identity, stamp, stamp,
-             f"{COMPOSITE}:dispatch-{identity}"),
-        )
 
     def publish(identity, seconds_before_now, kind, marker):
         conn.execute(
@@ -219,10 +221,10 @@ def _seed_owed_and_answered(conn):
              f"{COMPOSITE}:dispatch-{identity}", identity, kind, _iso(seconds_before_now)),
         )
 
-    route("owed", 7 * 3600)
+    _insert_route(conn, "owed", 7 * 3600)
     publish("owed", 7 * 3600 - 18, "status", "acknowledged")
     for index, age in enumerate((3000, 1200, 300)):
-        route(f"answered-{index}", age)
+        _insert_route(conn, f"answered-{index}", age)
         publish(f"answered-{index}", age - 30, "result", "final")
     conn.commit()
 
@@ -293,17 +295,18 @@ async def _composite_fixture(monkeypatch):
     return store, rows, frames, composite, presence, server, clock
 
 
+class _Socket:
+    remote_address = ("127.0.0.1", 12345)
+
+    async def send(self, _payload):
+        return None
+
+
 async def _hello_working_state(server):
     """The hello snapshot as a composite-capable client receives it."""
     import json
 
-    class Socket:
-        remote_address = ("127.0.0.1", 12345)
-
-        async def send(self, _payload):
-            return None
-
-    client = Socket()
+    client = _Socket()
     server._register_client(client)
     try:
         frames = await server._dispatch(json.dumps({
@@ -313,6 +316,22 @@ async def _hello_working_state(server):
         server._unregister_client(client)
     snapshot = frames[1]
     return snapshot["working_states"].get(COMPOSITE), snapshot
+
+
+async def _phone_working_states(server, live, **capabilities):
+    """One composite state on a phone: its live frame and its hello entry."""
+    import json
+
+    client = _Socket()
+    server._register_client(client)
+    try:
+        frames = await server._dispatch(json.dumps({
+            "type": "hello", "capabilities": {"assistant_composite_v1": True, **capabilities},
+        }), websocket=client)
+        return (server._frame_for_client(client, "working.state", live),
+                frames[1]["working_states"].get(COMPOSITE))
+    finally:
+        server._unregister_client(client)
 
 
 def _composite_frames(frames):
@@ -347,8 +366,8 @@ def _listen(composite, presence):
     presence.turn_listeners.append(composite.bound_turn_observed)
 
 
-async def _publish_owed_final(store):
-    """The front desk answers the seven-hour input mid-turn."""
+async def _publish_owed(store, kind, marker):
+    """The front desk writes about the seven-hour input mid-turn."""
     import json
 
     def publish(conn):
@@ -356,9 +375,9 @@ async def _publish_owed_final(store):
             "INSERT INTO v2_assistant_composite_publications "
             "(publication_key, stream_id, payload_digest, canonical_payload_json, dispatch_id, "
             "reply_to_message_id, publish_kind, event_id, created_at) "
-            "VALUES (?, ?, 'digest', ?, ?, 'owed', 'result', 2, ?)",
-            (f"{COMPOSITE}:pub-owed-final", COMPOSITE, json.dumps({"response_state": "final"}),
-             f"{COMPOSITE}:dispatch-owed", _iso(0)),
+            "VALUES (?, ?, 'digest', ?, ?, 'owed', ?, 2, ?)",
+            (f"{COMPOSITE}:pub-owed-{marker}", COMPOSITE, json.dumps({"response_state": marker}),
+             f"{COMPOSITE}:dispatch-owed", kind, _iso(0)),
         )
         conn.commit()
 
@@ -432,6 +451,111 @@ def test_active_then_idle_through_summary_profiles_hello_and_inventory(monkeypat
                     assert payload["elapsed_ms"] == elapsed
                     assert payload["tokens_phase"] == ("down" if working else "idle")
                 assert live["assistant_activity"]["pending_count"] == 1
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("routing", "delivery", "result", "answered"),
+    [
+        ("routing_failed", None, "failed", "failed"),
+        ("resolved", "failed", "failed", "answered"),
+        ("resolved", "uncertain", "uncertain", "uncertain"),
+    ],
+)
+def test_phone_input_results_last_until_the_final_answer(monkeypatch, routing, delivery, result, answered):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        monkeypatch.setattr(server, "_uses_mobile_summary", lambda _websocket: True)
+
+        async def next_state(results, state):
+            """Exactly one new frame, with these results only for a phone that asked."""
+            [live] = _composite_frames(frames)[published:]
+            assert live["assistant_activity"]["inputs"]["owed"]["response_state"] == state
+            slim = {key: value for key, value in live.items() if key != "assistant_activity"}
+            phone, hello = await _phone_working_states(server, live, assistant_input_results_v1=True)
+            assert phone == {**slim, "assistant_input_results": results}
+            assert hello["assistant_input_results"] == results
+            older_phone, older_hello = await _phone_working_states(server, live)
+            assert older_phone == slim
+            assert "assistant_input_results" not in older_hello
+            return live
+
+        try:
+            published = 0
+            await composite.refresh_activity()
+            await next_state({}, "acknowledged")
+
+            published = len(_composite_frames(frames))
+            await composite._update_route(
+                f"{COMPOSITE}:owed", routing_state=routing, delivery_state=delivery, error_code="fixture_failure")
+            live = await next_state({"owed": result}, result)
+            # A phone that does not see this chat gets neither state nor results.
+            assert await _phone_working_states(
+                server, live, assistant_composite_v1=False, assistant_input_results_v1=True) == (None, None)
+
+            published = len(_composite_frames(frames))
+            await _publish_owed(store, "prose", "progress")
+            await composite.refresh_activity()
+            await next_state({"owed": result}, result)
+
+            published = len(_composite_frames(frames))
+            await _publish_owed(store, "result", "final")
+            await composite.refresh_activity()
+            await next_state({}, answered)
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_phone_input_results_follow_the_last_hello(monkeypatch):
+    async def run():
+        import json
+
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        monkeypatch.setattr(server, "_uses_mobile_summary", lambda _websocket: True)
+        client = _Socket()
+        server._register_client(client)
+        try:
+            await composite.refresh_activity()
+            live = _composite_frames(frames)[-1]
+            for capable in (True, False, True):
+                await server._dispatch(json.dumps({
+                    "type": "hello",
+                    "capabilities": {"assistant_composite_v1": True, "assistant_input_results_v1": capable},
+                }), websocket=client)
+                assert ("assistant_input_results" in server._frame_for_client(client, "working.state", live)) is capable
+            server._unregister_client(client)
+            assert client not in server._client_assistant_input_results_v1
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_phone_input_results_cover_the_newest_hundred_inputs(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        monkeypatch.setattr(server, "_uses_mobile_summary", lambda _websocket: True)
+
+        def seed(conn):
+            # With the four seeded inputs, 101 in total.
+            _insert_route(conn, "failed-101st", 9 * 3600, "failed")
+            _insert_route(conn, "failed-100th", 8 * 3600, "failed")
+            for index in range(95):
+                _insert_route(conn, f"newer-{index}", 100 + index)
+            conn.commit()
+
+        await store.submit(seed)
+        try:
+            await composite.refresh_activity()
+            live = _composite_frames(frames)[-1]
+            phone, hello = await _phone_working_states(server, live, assistant_input_results_v1=True)
+            for payload in (phone, hello):
+                assert payload["assistant_input_results"] == {"failed-100th": "failed"}
         finally:
             store.stop()
 
@@ -559,7 +683,7 @@ def test_final_published_mid_turn_keeps_the_turn_clock(monkeypatch):
             await _observe_front_desk(presence, "Determining… (12s · thinking)")
             start = _composite_frames(frames)[-1]["working_turn_started_ms"]
             clock["s"] += 4
-            await _publish_owed_final(store)
+            await _publish_owed(store, "result", "final")
             await composite.refresh_activity()
 
             live = _composite_frames(frames)[-1]
