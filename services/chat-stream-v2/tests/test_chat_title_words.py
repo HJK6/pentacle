@@ -16,12 +16,13 @@ def test_an_agent_title_of_six_words_is_refused_and_the_old_one_stays(tmp_path, 
             seats = await _fleet(daemon, store)
             _bind_desk(daemon, seats["desk"][0])
             child = seats["child"][0]
-            title = lambda text, by: rpc(daemon, "rename", as_seat=seats[by], stream_id=child,  # noqa: E731
-                                         display_name=text, source="agent")
+            title = lambda text, by, source="agent": rpc(  # noqa: E731
+                daemon, "rename", as_seat=seats[by], stream_id=child, display_name=text, source=source)
             assert (await title(f"  {FIVE.replace(' ', '  ')} ", "child"))["type"] == "rename.ok"
             before = (await store.fetch_session(HOST, "child"))["title"]
-            for by in ("child", "parent", "desk"):
-                reply = await title(SIX, by)
+            # An agent that claims to be the operator is still an agent.
+            for by, source in ((by, source) for by in ("child", "parent", "desk") for source in ("agent", "manual")):
+                reply = await title(SIX, by, source)
                 assert (reply["type"], reply["error_code"]) == ("rename.error", "title_too_long"), reply
                 assert "6 words" in reply["error"] and "at most 5" in reply["error"]
                 assert (await store.fetch_session(HOST, "child"))["title"] == before

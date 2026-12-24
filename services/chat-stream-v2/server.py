@@ -4738,9 +4738,8 @@ class Server:
         title = str(msg.get("display_name") or "")
         source = str(msg.get("source") or "agent").strip() or "agent"
         words = sum(any(map(str.isalnum, word)) for word in title.split())
-        # The phone sends no source, so only the caller tells the operator's rename from an agent's.
-        if (source == "agent" and words > TITLE_WORDS_MAX
-                and (msg.get("_auth_context") or {}).get("operator_authenticated") is not True):
+        # The phone sends no source and an agent can claim any, so only the signed-in caller proves the operator.
+        if words > TITLE_WORDS_MAX and (msg.get("_auth_context") or {}).get("operator_authenticated") is not True:
             raise VerbError("title_too_long", f"This title has {words} words. Use two or three, at most {TITLE_WORDS_MAX}. "
                                               "The old title stays.")
         session = await self.sessions.rename(host, name, title, source)
