@@ -39,7 +39,7 @@ import type {
   WebTranscriptTextPart,
   ChatAttachment,
 } from 'pentacle-chat-core';
-import { splitFencedText, buildDesignPath, buildWebTranscriptDisplayBody, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
+import { splitFencedText, buildDesignPath, buildWebTranscriptDisplayBody, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parsePentacleQuestionAnswerText, interpretPentacleEvent, MESSAGE_DUTY_LABELS } from 'pentacle-chat-core';
 import { validVoiceMetadata } from './voice_metadata';
 
 // Chrome colors are a DESKTOP concern (legacy `chat_ui_state.js#hostChrome`),
@@ -185,9 +185,9 @@ function assistantThreadOpen(label: AssistantThreadLabel, text = '') {
   return `<button type="button" class="assistant-thread-open" data-assistant-thread-open="${escapeHtml(label.id)}" aria-label="${escapeHtml('Open thread ' + label.title)}" title="${escapeHtml(label.title)}" style="--assistant-thread-lane:${assistantThreadColor(label.hue)}">${assistantThreadMark(label)}${text ? `<span>${escapeHtml(text)}</span>` : ''}</button>`;
 }
 
-export function renderAssistantInputLabels(labels: readonly AssistantThreadLabel[], multiple = labels.length > 1, key?: string): string {
+export function renderAssistantInputLabels(labels: readonly AssistantThreadLabel[], multiple = labels.length > 1, key?: string, state?: string): string {
   if (!labels.length) return '';
-  return `<div class="assistant-thread-input-labels${multiple ? ' multiple' : ''}"${key ? ` data-chat-control-key="${escapeHtml(key)}"` : ''}>${labels.map(label => assistantThreadOpen(label, multiple ? '' : label.title)).join('')}</div>`;
+  return `<div class="assistant-thread-input-labels${multiple ? ' multiple' : ''}"${key ? ` data-chat-control-key="${escapeHtml(key)}"` : ''}>${labels.map(label => assistantThreadOpen(label, multiple ? '' : label.title)).join('')}${state ? `<span class="assistant-thread-state">· ${state}</span>` : ''}</div>`;
 }
 
 export function renderAssistantThreadReply(label: AssistantThreadLabel, quote: AssistantThreadQuote | null, bodyHtml: string): string {
@@ -861,7 +861,8 @@ export function renderTranscriptItemHtml(
   const labels = item.isUser && origin?.direction === 'for' && options.assistantThreadLabels
     ? renderAssistantInputLabels(origin.threadIds.flatMap(id => {
       const label = options.assistantThreadLabels?.get(id); return label ? [label] : [];
-    }), origin.threadIds.length > 1, JSON.stringify([options.streamId, item.id, 'assistant-labels'])) : '';
+    }), origin.threadIds.length > 1, JSON.stringify([options.streamId, item.id, 'assistant-labels']),
+      item.duty && MESSAGE_DUTY_LABELS[item.duty.state]) : '';
   const note = item.threadSourceMissing ? 'Source unavailable' : item.threadPreview ? 'Preview' : '';
   return rendered + labels + (note ? `<div class="threads-entry-label">${note}</div>` : '');
 }

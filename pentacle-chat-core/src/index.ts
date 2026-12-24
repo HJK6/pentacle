@@ -14,6 +14,7 @@ export * from './services/pentacleStreamReducer';
 export * from './services/messageSummary';
 export * from './services/pentacleChatModel';
 export { decodeThreadOrigin, type ThreadOrigin } from './services/threadOrigins';
+export { MESSAGE_DUTY_LABELS, applyPentacleMessageDuty, resolveMessageDuty } from './services/messageDuty';
 export * from './services/markdown';
 export * from './services/utcProse';
 export { buildWebTranscriptDisplayBody } from './services/webTranscriptDisplay.cjs';

@@ -29,6 +29,7 @@ import {
   selectSessionDetail,
   selectPentacleDerivedEventIndex,
   applyPentacleMessageSummary,
+  applyPentacleMessageDuty,
   optimisticMatchesServerUser,
   OPTIMISTIC_RECONCILE_WINDOW_MS,
   logTelemetry,
@@ -1231,6 +1232,12 @@ export class ChatStoreController {
     if (!Number.isInteger(epoch) || epoch < this.webEpoch || this.disposed) return;
     this.webEpoch = epoch;
     this.webReady = false;
+    this.dropMessageDuties();
+  }
+
+  // A state change may have been missed; the next accepted history read carries it.
+  private dropMessageDuties(): void {
+    if (this.state.messageDuties) this.setState({ ...this.state, messageDuties: undefined });
   }
 
   /** Called only after a current, authenticated connected snapshot is merged. */
@@ -1849,6 +1856,7 @@ export class ChatStoreController {
         : generation + 1;
       this.limits = nullLimits();
       this.limitsHealth = null;
+      this.dropMessageDuties();
       if (Number.isFinite(generation)) {
         if (frame.daemon_restarted === true) {
           this.setState(markDaemonRestartSurvivorsIndeterminate(this.state, generation));
@@ -1875,6 +1883,12 @@ export class ChatStoreController {
         this.armStaleTurnSettle(wsStreamId);
       }
       this.setState(applyPentacleWorkingState(this.state, frame as unknown as WorkingStateData));
+      return this.state;
+    }
+
+    if (type === 'message.duty') {
+      const next = applyPentacleMessageDuty(this.state, frame);
+      if (next !== this.state) this.setState(next);
       return this.state;
     }
 
