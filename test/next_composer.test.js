@@ -12,7 +12,7 @@ const {
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered } = {}) {
+function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered, replyTarget } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="host"></div><div id="thread"></div></body>');
   const document = dom.window.document;
   const timers = new Map();
@@ -67,7 +67,7 @@ function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered } 
   };
   const controller = mountComposer({
     host: document.querySelector('#host'), transcript: document.querySelector('#thread'),
-    streamId, drafts, cc, chatStore, env, recorder, registered,
+    streamId, drafts, cc, chatStore, env, recorder, registered, replyTarget,
   });
   t.after(async () => { await controller.dispose(); dom.window.close(); });
   return {
@@ -391,6 +391,20 @@ for (const committed of [false, true]) test(`ordinary Chat discards a failed voi
   assert.equal(u.calls.filter(call => call.type === 'sendTurn').length, 0);
 });
 
+
+test('a voice reply discarded while it waits for the connection is never sent', async t => {
+  let back;
+  const reply = { messageId: 'line', connected: () => true, verify: () => new Promise(resolve => { back = resolve; }) };
+  const u = fixture(t, { replyTarget: () => reply });
+  await startRecording(u);
+  u.setSample(0.5, 1000);
+  u.document.querySelector('[data-next-voice-send]').click();
+  await waitFor(() => back, 'the wait');
+  await u.controller.cancelRecording();
+  back(); await flush(); await flush();
+  assert.equal(u.calls.filter(call => ['chatUploadBlob', 'sendTurn'].includes(call.type)).length, 0);
+  assert.equal(u.thread.querySelector('[data-next-voice-pending]'), null);
+});
 
 test('registered draft refusal keeps the input and sends no ordinary turn', async t => {
   const u = fixture(t, { registered: { verify: async () => { throw new Error('The thread’s agent changed.'); } } });

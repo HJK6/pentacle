@@ -142,7 +142,8 @@ export type ChatStoreDiagnosticsHook = (info: {
 // chatStreamClient.sendMessage({ ..., requestId })). Returns the IPC result so
 // the controller can mark dispatched/failed. Injectable for tests.
 type VoiceMeta = { voice: { duration_s: number } };
-type RegisteredSend = { verify: () => Promise<void>; onAdmitted?: () => void; onRefused?: (error: unknown) => void };
+// `waits`: verify itself waits for the present connection, so a send may outlive the one it began on.
+type RegisteredSend = { verify: () => Promise<void>; waits?: boolean; onAdmitted?: () => void; onRefused?: (error: unknown) => void };
 
 export type ChatSendBridge = (args: {
   streamId: string;
@@ -1310,7 +1311,8 @@ export class ChatStoreController {
         if (registered) {
           try {
             await registered.verify();
-            if (this.socketGeneration !== generation) throw new Error("Couldn’t verify the thread’s agent. Your draft is saved.");
+            if (registered.waits) generation = this.socketGeneration;
+            else if (this.socketGeneration !== generation) throw new Error("Couldn’t verify the thread’s agent. Your draft is saved.");
           } catch (error) {
             try { registered.onRefused?.(error); } catch (_) { /* The delivery state still records the refusal. */ }
             delete registered.onRefused;

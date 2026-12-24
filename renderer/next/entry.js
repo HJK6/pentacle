@@ -190,7 +190,7 @@ const assistantLabels = createAssistantThreadLabels({ cc,
   primary: () => assistantSession()?.stream_id, items: assistantItems, onChange: paintAssistantLabels,
   nativeAvailable: binding => visibleChats().some(row => row.stream_id === binding.stream_id && row.session_generation === binding.generation),
   seats: () => visibleChats().map(row => `${row.stream_id} ${row.session_generation} ${row.display_name || row.title}`).sort().join('\n'),
-  onScopeLost: () => clearAssistantQuote(),
+  onScopeLost: () => { clearAssistantQuote(); void checkReplyAccount(); },
 });
 let refreshAssistantBrowse = false;
 const historyReads = createChatHistory({ cc, store, primary: assistantSession,
@@ -470,15 +470,96 @@ function openThreads() {
 const addressedDrafts = new Map();
 const addressNotice = node('div', 'assistant-thread-address-error', assistantComposer);
 addressNotice.setAttribute('role', 'status'); addressNotice.hidden = true;
-function showAddressNotice(text = '') { addressNotice.textContent = text; addressNotice.hidden = !text; }
 let addressedThread = null, addressRevision = 0;
-function clearAddress() {
-  addressRevision++; showAddressNotice();
+// A reply can fail or stay unclear after its label closed. Its row is in the
+// thread; the assistant composer says where to look for as long as one needs it.
+// A thread record keeps its address alive off the page to follow the receipt.
+const sentReplies = new Map();
+const FAILED_TURNS = new Set(['not_delivered', 'failed_after_delivery', 'refused_stale_lead']);
+let addressText = '';
+function paintAddressNotice() {
+  const text = addressText || ([...sentReplies.values()].some(reply => reply.failed) ? 'Check delivery in the thread.' : '');
+  addressNotice.textContent = text; addressNotice.hidden = !text;
+}
+function showAddressNotice(text = '') { addressText = text; paintAddressNotice(); }
+const following = address => [...sentReplies.values()].some(reply => reply.address === address);
+function releaseReply(id) {
+  const address = sentReplies.get(id)?.address;
+  sentReplies.delete(id);
+  if (address?.finish && !following(address)) { address.finish(); address.finish = null; }
+  paintAddressNotice();
+}
+function releaseReplies(done) { for (const [id, reply] of [...sentReplies]) if (done(reply, id)) releaseReply(id); }
+const dismissReplies = () => releaseReplies(reply => reply.failed);
+function checkSentReplies() {
+  closeLockedAddress();
+  if (!sentReplies.size) return;
+  const sends = store.getState().optimisticSends || {};
+  for (const [id, reply] of sentReplies) if (!reply.address) reply.failed = ['failed', 'indeterminate'].includes(sends[id]?.status);
+  releaseReplies((reply, id) => !reply.address && !sends[id]);
+  paintAddressNotice();
+}
+function followRecords(states) { releaseReplies((reply, id) => reply.failed && states.get(id)?.receiptCaption === 'sent'); }
+async function checkReplyAccount() {
+  if (!sentReplies.size && !addressedThread) return;
+  let scope = null;
+  try { scope = await cc.threadScopeGet(); } catch (_) { return; }
+  if (!scope) return;
+  releaseReplies(reply => reply.scope.namespace !== scope.namespace);
+  if (addressedThread && addressedThread.scope.namespace !== scope.namespace) refuseAddress(addressedThread);
+}
+// The label can close between the two halves of a double tap on Send. The
+// second half belongs to the reply, not to the composer that is now under it.
+const SECOND_TAP_MS = 500;
+let replySentAt = -Infinity;
+const dropSecondTap = event => {
+  if ((event.type === 'keydown' && event.key !== 'Enter') || window.performance.now() - replySentAt >= SECOND_TAP_MS) return;
+  event.preventDefault(); event.stopPropagation();
+};
+assistantComposer.addEventListener('click', dropSecondTap, true);
+assistantComposer.addEventListener('keydown', dropSecondTap, true);
+// The label closes once its message is taken over.
+function closeSentAddress(address) {
+  if (addressedThread !== address || (address.refused && !address.messageId)) return;
+  const focused = address.root.contains(document.activeElement);
+  address.closed = true;
+  if (following(address)) { address.finish = address.dispose; address.dispose = null; }
+  removeAddress(); showAddressNotice();
+  replySentAt = window.performance.now();
+  mountAssistantComposer(assistantSession()?.stream_id);
+  if (focused) assistantComposerControl?.focus();
+}
+// A locked label waits for its message to get through, for example with Retry
+// once the flag is back. A message missing here went out from the service.
+const THROUGH = new Set(['dispatched', 'acked', 'echoed', 'reconciled']);
+function closeLockedAddress() {
+  const address = addressedThread;
+  if (!address?.refused || !address.sent) return;
+  const send = store.getState().optimisticSends?.[address.sent];
+  if (send && !THROUGH.has(send.status)) return;
+  address.sent = null;
+  if (assistantComposerControl?.isClear()) closeSentAddress(address);
+}
+function deliverAddressed(address, { id, left, result, clear }) {
+  if (left || result?.state === 'not_submitted') {
+    dismissReplies();
+    sentReplies.set(id, { scope: address.scope, address });
+    if (clear) closeSentAddress(address);
+  }
+  const reply = sentReplies.get(id);
+  if (left || !reply) return;
+  if (!address.closed || (result?.dispatchId && !FAILED_TURNS.has(result.state))) releaseReply(id);
+  else { reply.failed = true; paintAddressNotice(); }
+}
+function clearAddress() { addressRevision++; showAddressNotice(); removeAddress(); }
+function removeAddress() {
   if (!addressedThread) return;
   const prior = addressedThread;
   addressedThread = null;
   prior.dispose?.();
-  prior.root.remove(); prior.voice.remove();
+  prior.root.remove();
+  if (prior.messageId) return; // Its composer is the assistant's own and stays.
+  prior.voice.remove();
   assistantComposerControl = null;
   assistantComposerStream = null;
   if (currentPicture?.addressed === prior) closeDashboard();
@@ -487,25 +568,81 @@ function cancelAddress() {
   clearAddress(); mountAssistantComposer(assistantSession()?.stream_id);
   assistantComposerControl?.focus();
 }
+const ADDRESS_LOST = 'Thread unavailable. Your draft is saved.';
 function refuseAddress(address) {
   if (addressedThread !== address || address.refused) return;
   address.refused = true;
   address.dispose?.();
   address.root.querySelector('.assistant-thread-address-heading span').textContent = 'Thread reply unavailable';
+  if (address.messageId) { showAddressNotice(ADDRESS_LOST); return; }
   address.editor.replaceChildren();
   address.voice.replaceChildren();
-  address.editor.textContent = 'Thread unavailable. Your draft is saved.';
+  address.editor.textContent = ADDRESS_LOST;
   if (currentPicture?.addressed === address) closeDashboard();
 }
-async function addressAssistantReply(id) {
+function addressHeading(label) {
+  const root = node('div', 'assistant-thread-address', assistantComposer);
+  const heading = node('div', 'assistant-thread-address-heading', root);
+  const name = node('span', '', heading); name.textContent = 'Reply in ' + label.title;
+  const cancel = button('Cancel thread reply', icons.close, 'icon-button'); heading.append(cancel);
+  cancel.onclick = cancelAddress;
+  return root;
+}
+// While the service takes a reply to a line as an ordinary assistant message,
+// the assistant composer sends it and only a label is added. The way is chosen
+// here and stays with the message, also for Retry.
+const homeReplies = () => assistantSession()?.capabilities?.home_direct_reply_v1 === true;
+const NOT_CONNECTED = 'Not connected. Try again when the connection is back.';
+// Whether the session list came over the present connection. Only these replies ask.
+let listCurrent = false;
+const listWaiters = [];
+function setListCurrent(current) {
+  listCurrent = current;
+  if (!current) return;
+  for (const resolve of listWaiters.splice(0)) resolve();
+  if (addressText === NOT_CONNECTED) showAddressNotice(addressedThread?.refused ? ADDRESS_LOST : '');
+}
+const freshList = () => listCurrent ? Promise.resolve() : new Promise(resolve => { listWaiters.push(resolve); });
+function addressHomeReply(label, messageId) {
+  const home = assistantSession().stream_id;
+  clearAddress(); mountAssistantComposer(home);
+  const root = addressHeading(label);
+  assistantComposer.insertBefore(root, assistantComposerControl.element);
+  // Every way out of the page asks here. A tap needs a fresh list now; a message
+  // already under way waits for it, and is then checked against the same account.
+  const address = { id: label.id, home, root, scope: label.scope, messageId,
+    connected() {
+      if (!listCurrent) showAddressNotice(NOT_CONNECTED);
+      return listCurrent;
+    },
+    async check() {
+      const scope = await cc.threadScopeGet();
+      if (!listCurrent) return false;
+      if (scope?.namespace !== label.scope.namespace || assistantSession()?.stream_id !== home || !homeReplies())
+        throw new Error('Thread reply unavailable.');
+      return true;
+    },
+    async verify() { do await freshList(); while (!await address.check()); } };
+  addressedThread = address;
+  assistantComposerControl.focus();
+}
+// A thread's own composer takes the place of the present one, and with it a recording.
+function recordingInTheWay() {
+  if (!assistantComposerControl?.recording()) return false;
+  showAddressNotice('Send or discard the recording first.');
+  return true;
+}
+async function addressAssistantReply(id, messageId) {
   const label = assistantLabels.labels().get(id);
   if (!label?.writable || !label.route || !label.scope) return;
-  const ticket = ++addressRevision; showAddressNotice();
+  if (!homeReplies() && recordingInTheWay()) return;
+  const ticket = ++addressRevision; showAddressNotice(); dismissReplies(); replySentAt = -Infinity;
   const failed = () => {
     if (ticket !== addressRevision) return;
     showAddressNotice('Thread unavailable. Select it again.');
     assistantLabels.clear(); void assistantLabels.request(true);
   };
+  if (homeReplies()) { if (messageId) addressHomeReply(label, messageId); else failed(); return; }
   const home = assistantSession()?.stream_id;
   let start, route;
   try {
@@ -515,15 +652,12 @@ async function addressAssistantReply(id) {
     if (!sameScope(start, await cc.threadScopeGet())) { failed(); return; }
   } catch (_) { failed(); return; }
   if (ticket !== addressRevision || assistantSession()?.stream_id !== home) return;
-  if (assistantLabels.labels().get(id) !== label || !route || JSON.stringify(route) !== JSON.stringify(label.route)) { failed(); return; }
+  if (homeReplies() || assistantLabels.labels().get(id) !== label || !route || JSON.stringify(route) !== JSON.stringify(label.route)) { failed(); return; }
+  if (recordingInTheWay()) return; // Started during the lookup.
   clearAddress();
   void assistantComposerControl?.dispose?.();
   assistantComposerStream = home;
-  const root = node('div', 'assistant-thread-address', assistantComposer);
-  const heading = node('div', 'assistant-thread-address-heading', root);
-  const name = node('span', '', heading); name.textContent = 'Reply in ' + label.title;
-  const cancel = button('Cancel thread reply', icons.close, 'icon-button'); heading.append(cancel);
-  cancel.onclick = cancelAddress;
+  const root = addressHeading(label);
   const editor = node('div', 'assistant-thread-address-editor', root);
   const voice = node('div', 'voice-host', assistantThread);
   const address = { id, home, root, editor, voice, scope: start, route };
@@ -539,7 +673,7 @@ async function addressAssistantReply(id) {
     }).catch(() => {});
   });
   assistantComposerControl = { focus: () => editor.querySelector('[data-next-message]')?.focus(),
-    cancelRecording: () => address.control?.cancelRecording?.(), dispose: clearAddress };
+    recording: () => address.control?.recording?.(), cancelRecording: () => address.control?.cancelRecording?.(), dispose: clearAddress };
   if (route.kind === 'native') {
     const key = JSON.stringify([start.namespace, id, route.binding.stream_id, route.binding.generation]);
     if (!addressedDrafts.has(key)) addressedDrafts.set(key, new Map());
@@ -547,13 +681,20 @@ async function addressAssistantReply(id) {
       streamId: route.binding.stream_id, generation: route.binding.generation });
     const control = mountComposer({ host: editor, transcript: voice, streamId: route.binding.stream_id,
       drafts: addressedDrafts.get(key), cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions,
-      registered: { verify }, placeholder: 'Message ' + label.title });
+      registered: { verify }, placeholder: 'Message ' + label.title,
+      onSent(sent, clear) {
+        dismissReplies();
+        sentReplies.set(sent, { scope: start });
+        checkSentReplies();
+        if (clear) closeSentAddress(address);
+      } });
     address.control = control; address.dispose = () => void control.dispose();
     control.focus();
   } else {
     const control = mountThreadPopover(editor, { env: window, initialThreadId: id,
       addressedRoute: route, addressedVoice: voice, addressedScope: start, recorderOptions: microphone.recorderOptions,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
+      onDelivery: delivery => deliverAddressed(address, delivery), onDeliveryStates: followRecords,
       onScopeLost: () => refuseAddress(address), onRevoke: () => refuseAddress(address) });
     address.control = control;
     address.dispose = () => control.destroy();
@@ -561,11 +702,17 @@ async function addressAssistantReply(id) {
 }
 function mountAssistantComposer(id) {
   if (addressedThread && id !== addressedThread.home) clearAddress();
+  else if (addressedThread && homeReplies() !== !!addressedThread.messageId) refuseAddress(addressedThread);
   if (!id || id === assistantComposerStream) return;
   assistantComposerControl?.dispose();
   assistantComposerStream = id;
   assistantComposerControl = mountComposer({ host: assistantComposer, transcript: assistantVoice, streamId: id,
-    drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions });
+    drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions,
+    replyTarget: () => addressedThread?.messageId ? addressedThread : null,
+    onSent(sent, clear, reply) { showAddressNotice(); dismissReplies();
+      if (reply?.refused) { reply.sent = sent; closeLockedAddress(); }
+      else if (reply && clear) closeSentAddress(reply);
+    } });
 }
 function closePopover() {
   if (state.popover === 'threads') {
@@ -640,8 +787,10 @@ function beforeStoreFrame(frame) {
   // opener filter), so absence only counts between inventories on one connection.
   // Every snapshot, with or without sessions, starts a fresh view; only inventories compare.
   if (frame && (frame.connected === false || frame.type === '__reconnect' || frame.type === 'snapshot')) inventoryIds = null;
+  if (frame && (frame.connected === false || frame.type === '__reconnect')) setListCurrent(false);
   if (!frame || frame.connected === false || !Array.isArray(frame.sessions) ||
       !['snapshot', 'session.inventory'].includes(frame.type)) return;
+  setListCurrent(true);
   const rows = frame.sessions;
   const ids = new Set(rows.map(s => s.stream_id));
   for (const id of hiddenClosed) if (!ids.has(id)) hiddenClosed.delete(id);
@@ -828,7 +977,7 @@ function attachTranscript(transcript, source) {
     const quote = event.target.closest('[data-assistant-thread-source]');
     if (quote) { void jumpAssistantQuote(quote.dataset.assistantThreadSource); return; }
     const reply = event.target.closest('[data-assistant-thread-reply]');
-    if (reply) { void addressAssistantReply(reply.dataset.assistantThreadReply); return; }
+    if (reply) { void addressAssistantReply(reply.dataset.assistantThreadReply, reply.dataset.assistantThreadMessage); return; }
   }
   const historyButton = event.target.closest('.next-history-retry,.next-history-earlier');
   // A selection holds the transcript still; asking for history lets go of it.
@@ -854,7 +1003,10 @@ function attachTranscript(transcript, source) {
   const retry = event.target.closest('.slot-chat-send-retry');
   if (retry) store.retryOptimisticSend(retry.dataset.optimisticId);
   const discard = event.target.closest('.slot-chat-send-discard');
-  if (discard) store.discardFailedOptimisticSend(discard.dataset.optimisticId);
+  if (discard) {
+    if (addressedThread?.sent === discard.dataset.optimisticId) addressedThread.sent = null;
+    store.discardFailedOptimisticSend(discard.dataset.optimisticId);
+  }
   const sendNow = event.target.closest('.slot-chat-send-now');
   if (sendNow && store.canSendQueuedNow(sendNow.dataset.streamId, sendNow.dataset.optimisticId)) store.sendQueuedNow(sendNow.dataset.streamId, sendNow.dataset.optimisticId);
   });
@@ -867,7 +1019,7 @@ function renderPopover() {
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
       initialThreadId: ordinaryThreadLink,  env: window, recorderOptions: microphone.recorderOptions, onClose: closeThread, onReady: anchorPopover,
       onNavigate: navigateThread, onBinding: bindThread, onSummary: updateThreadSummary, jumpNativeSource, markLinks,
-      questionController: () => questionsControl,
+      questionController: () => questionsControl, onDeliveryStates: followRecords,
       onQuestion: async (id, control, valid) => {
         const context = threadContext, seat = threadSeat(), stream = threadStream();
         if (!control || !seat || !stream || !valid() || cards[seat].id !== stream) return false;
@@ -1028,7 +1180,8 @@ function syncLayout(admitted = null) {
   const visible = layout.fits(state.layout, innerWidth);
   if ((visible.assistant || innerWidth < layout.PHONE_WIDTH) && state.layout.overlay) state.layout = layout.dismissAssistant(state.layout);
   const overlay = state.layout.overlay;
-  if (!assistant.hidden && !visible.assistant && !overlay) void assistantComposerControl?.cancelRecording();
+  // A recording after its Stop is a message: it stays or goes out while the chat is away.
+  if (!assistant.hidden && !visible.assistant && !overlay && assistantComposerControl?.recording() !== 'stopped') void assistantComposerControl?.cancelRecording();
   assistant.hidden = !visible.assistant && !overlay;
   assistant.classList.toggle('assistant-overlay', overlay);
   keepButton.hidden = !overlay && (innerWidth < layout.PHONE_WIDTH || !visible.assistant || (!state.layout.solo && !visible.cards.some(key => key !== 'lanes')));
@@ -1619,6 +1772,11 @@ questionsControl = createQuestions({ document, cc, buildId: config.buildId, lane
     if (!session) return;
     if (assistant.hidden) showAssistant();
     mountAssistantComposer(session.stream_id);
+    // Words under a label are a reply to its thread. A question's text is not one.
+    if (addressedThread?.messageId) {
+      if (!assistantComposerControl.isClear()) { showAddressNotice('Finish or cancel the thread reply first.'); return false; }
+      clearAddress();
+    }
     const prior = drafts.get(session.stream_id)?.text;
     assistantComposerControl?.setText([prior, message].filter(Boolean).join('\n\n'));
     assistantComposerControl?.focus();
@@ -1634,7 +1792,7 @@ lanesControl = mountLanesCard(lanesFace, { getState: () => ({ inventory: laneInv
   updates: { getFeed: laneFeed.getFeed, subscribe: laneFeed.subscribe }, visible: () => !lanesCard.hidden && seatFace === 'lanes',
   navigation: { onClose: () => { state.layout = layout.shut(state.layout, 'lanes', innerWidth); syncLayout(); } } });
 questionsControl.mountCard(questionsFace, { onClose: () => setLanesVisible(false) });
-store.subscribe(() => { questionsControl.update({ sessions: sessions() }); render(); });
+store.subscribe(() => { questionsControl.update({ sessions: sessions() }); render(); checkSentReplies(); });
 laneListeners.add(() => {
   questionsControl.update({ inventory: laneInventory }); lanesControl?.render();
   assistantLabels.clear(); historyReads.invalidateOrigins(); render();
@@ -1708,7 +1866,8 @@ async function loadSnapshot() {
 }
 cc.onDisconnect?.(({ epoch }) => {
   chatWindow.clearMarkers();
-  if (addressedThread) refuseAddress(addressedThread);
+  // A label over the assistant composer waits for the reconnect: only another account ends it.
+  if (addressedThread && !addressedThread.messageId) refuseAddress(addressedThread);
   earlierAssistantReader?.close();
   if (state.popover === 'threads') closePopover();
   const id = threadContext?.id, namespace = activeThread?.getNamespace?.();
@@ -1716,6 +1875,7 @@ cc.onDisconnect?.(({ epoch }) => {
   reconnectThread = id && namespace ? { id, namespace, layout: state.layout } : null;
   recoveryEpoch = null;
   inventoryIds = null;
+  setListCurrent(false);
   invalidateLaneInventory();
   laneFeed.disconnect();
   // The host socket dropped with no connected:false frame: slices are read again once the reconnect snapshot arrives.
@@ -1726,7 +1886,7 @@ cc.onDisconnect?.(({ epoch }) => {
   lanesControl?.render();
   store.webHostDisconnected?.(epoch);
 });
-cc.onReconnect?.(({ epoch }) => { questionsControl?.assetFrame({ type: '__reconnect' }); hostedDashboards.frame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; void loadSnapshot().catch(() => {}); checkForUpdate(); });
+cc.onReconnect?.(({ epoch }) => { void checkReplyAccount(); questionsControl?.assetFrame({ type: '__reconnect' }); hostedDashboards.frame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; void loadSnapshot().catch(() => {}); checkForUpdate(); });
 const designRoute = initialDesignRoute(window, 'workspace');
 if (designRoute) openDesign(designRoute.target);
 else syncLayout();

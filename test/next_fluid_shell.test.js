@@ -2850,7 +2850,8 @@ for (const heldReader of [false,true]) test(heldReader ? 'QA held reader revocat
   assert.equal(nativeSends.length,1);
   assert.deepEqual(nativeSends[0].slice(0,2),[native.stream_id,'Native thread draft']);
   assert.equal(typeof nativeSends[0][2].registered.verify,'function');
-  s.$('[aria-label="Cancel thread reply"]').click();
+  await eventually(()=>!s.$('.assistant-thread-address'));
+  assert.equal(s.$('[data-pane=assistant] [data-next-message]').value,'Assistant ordinary draft');
 
   changed=true;
   s.frame({type:'assistant.thread_origins.changed',stream_id:stream});
@@ -2864,7 +2865,7 @@ for (const heldReader of [false,true]) test(heldReader ? 'QA held reader revocat
   assert.equal(s.$('[data-pane=assistant] .thread-inner').dataset.rendered.includes('Music composer'),false);
 });
 
-for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed saved input keeps its unknown delivery row across Cancel and reopen' : 'Assistant saved-thread reply preserves its draft through Cancel and writes once using the existing scoped editor', async t => {
+for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed saved input keeps its unknown delivery row after the label closed and reopened' : 'Assistant saved-thread reply preserves its draft through Cancel and writes once using the existing scoped editor', async t => {
   const wire = threadWire, id = wire.show.thread_id, scope = {namespace:'a'.repeat(64),connectionGeneration:'1'};
   const stream = 'fixture:assistant', answer = { id:'assistant-answer', messageId:'publication:synthetic', daemonSeq:12,
     timestamp:'2026-12-23T07:00:00Z', kind:'ASSIST_TEXT', text:'Answer for this thread', displayRule:'bubble:assistant',
@@ -2912,29 +2913,29 @@ for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed
   assert.equal(writes.length,1);assert.equal(writes[0].thread_id,id);assert.equal(writes[0].input,'Saved thread draft');
   assert.equal(writes[0].type,'thread_ledger.thread.append.v2');
   assert.equal(s.calls.some(([action])=>action==='send'),false);
+  await eventually(()=>!s.$('.assistant-thread-address'));
+  assert.equal(s.$('[data-pane=assistant] [data-next-message]').value,'Assistant draft stays');
   if (unknownDelivery) {
-    const row = await eventually(()=>s.$('.assistant-thread-delivery .slot-chat-row[data-thread-request-id]'));
-    assert.equal(row.dataset.threadRequestId,writes[0].request_id);
-    assert.match(row.textContent,/Saved thread draft/);
-    assert.ok(row.querySelector('.slot-chat-send-status.is-sending'));
-    assert.equal(row.querySelector('.slot-chat-send-retry'),null,'unknown receipt is not a retry grant');
-    s.$('[aria-label="Cancel thread reply"]').click();
+    await eventually(()=>!s.$('.assistant-thread-address-error').hidden);
     assert.equal(s.$('.assistant-thread-delivery'),null);
     s.$('[data-assistant-thread-reply]').click();
     const restored=await eventually(()=>s.$('.assistant-thread-delivery .slot-chat-row[data-thread-request-id]'));
     assert.equal(restored.dataset.threadRequestId,writes[0].request_id);
+    assert.match(restored.textContent,/Saved thread draft/);
     assert.ok(restored.querySelector('.slot-chat-send-status.is-sending'));
+    assert.equal(restored.querySelector('.slot-chat-send-retry'),null,'unknown receipt is not a retry grant');
     assert.equal(writes.length,1,'reopen cannot resend a previous unknown input');
     return;
   }
-  await eventually(()=>!second.value);
-  second.value='Keep after denial';second.dispatchEvent(new s.window.Event('input',{bubbles:true}));
+  s.$('[data-assistant-thread-reply]').click();
+  const third=await eventually(()=>s.$('.assistant-thread-address [data-next-message]'));
+  assert.equal(third.value,'');
+  third.value='Keep after denial';third.dispatchEvent(new s.window.Event('input',{bubbles:true}));
   for(let i=0;i<10;i++)await flush();
   authorized=false;
   s.$('.assistant-thread-address [data-next-send]').click();
-  for(let i=0;i<10;i++)await flush();
+  await eventually(()=>/unavailable|saved/i.test(s.$('.assistant-thread-address').textContent));
   assert.equal(writes.length,1);
-  assert.match(s.$('.assistant-thread-address').textContent,/unavailable|saved/i);
 });
 
 // ---- F3: a lanes line counts as shown only while the seat is open with Lanes as its face (ReadableLanes.tsx `active`)

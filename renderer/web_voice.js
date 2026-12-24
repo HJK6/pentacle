@@ -59,7 +59,7 @@ async function voiceRequestId(logicalId, target, generation, sequence) {
 }
 
 // docs/committed-outbound-send.md: the mandate a web voice take commits before its upload.
-async function voiceCommit({ id, streamId, generation, composite, clientBuild, audio, durationS }) {
+async function voiceCommit({ id, streamId, generation, composite, clientBuild, audio, durationS, replyToMessageId }) {
   const sequence = 1;
   const optimisticId = `voice-${id}`;
   const requestId = await voiceRequestId(id, streamId, generation, sequence);
@@ -67,6 +67,7 @@ async function voiceCommit({ id, streamId, generation, composite, clientBuild, a
     voice_operation: { version: 1, operation_id: id, origin_stream_id: streamId, origin_generation: generation, operation_kind: 'voice_chat', client_build: clientBuild },
     send_mandate: {
       version: 1, request_id: requestId, optimistic_id: optimisticId, ...(composite ? { msg_id: optimisticId } : {}), sequence,
+      ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
       meta: { voice: { duration_s: durationS } }, client_build: clientBuild,
       original_request: { protocol: 'voice-v1', logical_id: id, target: streamId, generation, sequence },
       audio,
@@ -79,7 +80,7 @@ async function voiceCommit({ id, streamId, generation, composite, clientBuild, a
 // With outbound_commit_v1 the take commits its send before uploading, so the
 // daemon finishes it even if this page goes away; a refused or failed commit
 // falls back to the client-owned path with the same identity.
-function createVoiceTake({ streamId, blob, durationS, id, levels = [], interrupted = false }, io) {
+function createVoiceTake({ streamId, blob, durationS, id, levels = [], interrupted = false, replyToMessageId }, io) {
   let state = { status: 'ready', durationS, streamId, id, levels, interrupted };
   let running = false; let discarded = false; let blobSha; let transcript;
   let committed; let identity; // committed: undefined (not tried), true (daemon owns it), false (client owns it)
@@ -90,7 +91,7 @@ function createVoiceTake({ streamId, blob, durationS, id, levels = [], interrupt
     const origin = io.commit && UUID.test(id) && ['audio/wav', 'audio/mp4'].includes(blob.type) ? io.origin?.(streamId) : null;
     if (!origin?.generation) return false;
     const unit = await voiceCommit({ id, streamId, generation: origin.generation, composite: !!origin.composite, clientBuild: io.clientBuild || 'pentacle-web',
-      audio: { sha256: await sha256Hex(await blob.arrayBuffer()), mime: blob.type, bytes: blob.size }, durationS });
+      audio: { sha256: await sha256Hex(await blob.arrayBuffer()), mime: blob.type, bytes: blob.size }, durationS, replyToMessageId });
     const reply = await io.commit(unit);
     if (reply?.ok && reply.server_send === true) {
       identity = { requestId: unit.send_mandate.request_id, optimisticId: unit.send_mandate.optimistic_id, originalRequest: unit.send_mandate.original_request };
