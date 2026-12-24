@@ -106,7 +106,7 @@ CODEX_OPERATOR_QUESTION_INSTRUCTION = (
 VISIBLE_SESSION_METADATA_INSTRUCTION = (
     "Pentacle visible-session setup: after the first substantive operator request "
     "and before extended work, run `agent-orch title` with a concise durable goal "
-    "and `agent-orch status` with the goal, plan, and current update. Refresh the "
+    "(two or three words, five at most) and `agent-orch status` with the goal, plan, and current update. Refresh the "
     "status card at material milestones. If `agent-orch title` prints a thread with "
     "thread_id and filing_sequence, run `agent-orch thread-ledger thread show <thread_id> "
     "--include-context --json`; if one of its lane_choices fits the work, run "

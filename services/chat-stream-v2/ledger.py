@@ -1543,7 +1543,7 @@ CONTEXT_COMPACT_COMMAND = (
     "with evidence pointers; current next action. Drop tool output and resolved threads."
 )
 
-NUDGE_TITLE_TEXT = 'Please run: agent-orch title "<succinct durable goal>" (2-7 words).'
+NUDGE_TITLE_TEXT = 'Please run: agent-orch title "<succinct durable goal>" (two or three words, five at most).'
 NUDGE_CARD_TEXT = (
     'Please update your status card: agent-orch status --update "<one-line progress note>"'
     " [--step-done <N>]. Set --goal/--plan if unset; revise them if they have changed."

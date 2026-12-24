@@ -671,7 +671,7 @@ path. Transfer does not publish a package or reopen the former owner.
 
 ## Self-titling
 
-Agents self-title with `agent-orch title "<succinct durable goal>"` once they understand the session goal. The shared AGENTS.md rule is the primary mechanism; the daemon only backstops web-opened interactive chats with a low-frequency naming nudge through the same peer-delivery path when they remain unnamed.
+Agents self-title with `agent-orch title "<succinct durable goal>"` once they understand the session goal. Use two or three words, five at most: the daemon refuses a longer title from an agent with `title_too_long` and keeps the old one. The operator can choose any title. The shared AGENTS.md rule is the primary mechanism; the daemon only backstops web-opened interactive chats with a low-frequency naming nudge through the same peer-delivery path when they remain unnamed.
 
 ## Model routing
 

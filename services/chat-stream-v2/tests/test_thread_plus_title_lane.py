@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from sessions import VerbError
 from spawnctl import SpawnCtl
 from test_advisor_rule_forward import operator
 from test_assistant_composite_addressing import _run
@@ -115,6 +116,10 @@ def test_thread_follows_agent_title_until_someone_names_it(tmp_path, monkeypatch
                 client, _, identity, binding):
             sid = binding["stream_id"]
             if order == "after-binding":
+                assert await title_of(client, identity) == f"New chat · {HOST}"
+                # A title above the word limit names neither the chat nor its thread.
+                with pytest.raises(VerbError, match="at most 5"):
+                    await h.server._on_rename({"stream_id": sid, "display_name": "Notes of the last Pentacle sprint"})
                 assert await title_of(client, identity) == f"New chat · {HOST}"
                 await h.server._on_rename({"stream_id": sid, "display_name": TITLE})
             assert await title_of(client, identity) == TITLE

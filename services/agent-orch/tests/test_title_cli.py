@@ -183,6 +183,12 @@ def test_title_prints_only_public_response_fields(monkeypatch, capsys, tmp_path,
             id="error-object",
         ),
         pytest.param(
+            {"type": "rename.error", "error_code": "title_too_long", "error": "This title has 6 words."},
+            {"type": "rename.error", "error_code": "title_too_long", "error": "This title has 6 words."},
+            1,
+            id="title-too-long",
+        ),
+        pytest.param(
             {"type": "rename.error", "error_code": 12},
             {"type": "rename.error", "error_code": "invalid_error_code"},
             1,
