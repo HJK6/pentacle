@@ -123,8 +123,11 @@ class Recipient:
     """The session one message was accepted for, and the pane tmux first named for it.
 
     Read the pane before `look`: a pane read afterwards could already be the next
-    session's. tmux never uses a pane ID again while its server runs, and a restarted
-    server has lost the loaded text, so input to `pane` reaches this session or nobody."""
+    session's. tmux never uses a pane ID again while its server runs. After a restart
+    a session of the same name can get the same ID. `look` refuses it when the service
+    opened that session, but not when it was started in tmux under a name the service
+    still has open. A key after the look can reach either. The loaded text cannot: it
+    is lost with the old server."""
 
     def __init__(self, name: str, look: Callable[[], Awaitable[None]], gone: Callable[[], VerbError]):
         self.name = name
@@ -156,7 +159,7 @@ def _recipient(name: str) -> Recipient | None:
 
 def _input_target(name: str) -> str:
     recipient = _recipient(name)
-    # With the session in front, a pane number reused after a server restart is not found in another session.
+    # With the session in front, a pane number reused after a server restart is not found under another name.
     return f"{_target(name)}.{recipient.pane}" if recipient is not None and recipient.pane else _target(name)
 
 
