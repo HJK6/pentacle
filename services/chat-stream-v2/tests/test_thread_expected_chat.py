@@ -1,0 +1,223 @@
+"""A message written in a thread reaches that thread's registered agent, or nobody."""
+from contextlib import asynccontextmanager
+import hashlib
+from types import SimpleNamespace
+
+import pytest
+
+from sessions import VerbError
+from smoke.test_connection_logging_socket import _connection
+from store import STREAM_TOKEN_HASH_VERSION
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER
+from test_send_semantics import PNG, SHA
+from test_thread_answer import seat
+from test_thread_brief import LANE
+from test_thread_record import opened, rpc
+from test_thread_spawn import clients, enable, install_transcript, operator, prepare, _run
+
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+WORDS = "For this thread only"
+PHOTO = [{"key": SHA, "sha256": SHA, "mime": "image/png", "size": len(PNG)}]
+
+
+@asynccontextmanager
+async def thread(h, tmp_path, monkeypatch):
+    """One thread whose registered Chat is SEAT_B, and the operator's client."""
+    _, h.filing = await prepare(h)
+    await enable(h)
+    await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
+
+    def place_lane(conn):
+        with conn:
+            conn.execute("UPDATE v2_assistant_composite_lanes SET stream_id=? WHERE lane_id=?",
+                         (h.ledger.composite_stream, LANE))
+    await h.store.submit(place_lane)
+    h.desk = seat(h, SEAT_A)
+    h.thread = await opened(h)
+    h.binding = dict(stream_id=SEAT_B, generation=h.gen[SEAT_B])
+    await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+    await rpc(h, "thread.file", h.desk, thread_id=h.thread, home_lane=LANE, expected_filing=0, register_chat=h.binding)
+    async with clients(h, tmp_path) as devices:
+        async with operator(h, devices[1][1]) as client:
+            install_transcript(h, monkeypatch)
+            h.client = client
+            yield
+
+
+async def lead(h, stream):
+    if stream is None:
+        await rpc(h, "thread.lead.clear", h.desk, thread_id=h.thread)
+    else:
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=stream)
+
+
+async def send(h, key="r", *, expected=True, **fields):
+    fields.setdefault("text", WORDS)
+    chat = {"expected_chat": dict(thread_id=h.thread, generation=h.binding["generation"])} if expected else {}
+    return await h.client.rpc("send", **{**dict(to_stream_id=SEAT_B, request_id=key, optimistic_id=key), **chat, **fields})
+
+
+async def inside(h):
+    await h.filing.tick()
+    page = await h.client.rpc("thread_ledger.timeline", thread=h.thread, full=True)
+    return sum(row["subject_kind"] == "direct_message" for row in page["entries"])
+
+
+def inputs(h):
+    return h.inputs_at(SEAT_B), h.inputs_at(SENDER)
+
+
+@pytest.mark.parametrize("change", ["none", "changed", "cleared"])
+def test_only_the_registered_chat_takes_the_message(tmp_path, monkeypatch, change):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            if change != "none":
+                await lead(h, SENDER if change == "changed" else None)
+            sent = await send(h)
+            if change == "none":
+                assert sent.get("delivery") == "landed", sent
+                assert inputs(h) == (1, 0) and await inside(h) == 1
+            else:
+                assert (sent["type"], sent["error_code"]) == ("send.error", "thread_chat_stale"), sent
+                assert inputs(h) == (0, 0) and await inside(h) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_a_returned_lead_takes_the_message_in_the_thread(tmp_path, monkeypatch):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            await lead(h, SENDER)
+            await lead(h, SEAT_B)
+            sent = await send(h)
+            assert sent.get("delivery") == "landed" and inputs(h) == (1, 0), sent
+            assert await inside(h) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("expected", [True, False])
+@pytest.mark.parametrize("change", [SENDER, None])
+@pytest.mark.parametrize("photo", [False, True])
+def test_a_repeat_after_a_new_lead_returns_the_first_receipt(tmp_path, monkeypatch, expected, change, photo):
+    async def journey(h):
+        fields = {"attachments": PHOTO} if photo else {}
+        async with thread(h, tmp_path, monkeypatch):
+            first = await send(h, expected=expected, **fields)
+            assert first.get("delivery") == "landed", first
+            before = await inside(h)
+            await lead(h, change)
+            again = await send(h, expected=expected, **fields)
+            assert again.get("receipt_id") == first["receipt_id"] and again["coalesced"] is True, again
+            assert again["delivery"] == "landed" and again["to_stream_id"] == SEAT_B
+            assert inputs(h) == (1, 0) and await inside(h) == before
+            # Other words or another thread under the same ID are no repeat.
+            for other in ({"text": "Other words"}, {"expected_chat": dict(thread_id="thr-" + "9" * 32,
+                                                                         generation=h.binding["generation"])}):
+                wrong = await send(h, **{**fields, **other})
+                assert wrong["type"] == "send.error" and inputs(h) == (1, 0), wrong
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("kind", ["photo", "voice"])
+def test_a_lead_changed_while_the_service_prepares_the_message(tmp_path, monkeypatch, kind):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            name = "stage_attachments" if kind == "photo" else "_prepare_send_plan"
+            prepared = getattr(h.comms, name)
+
+            async def slow(*args, **options):
+                result = await prepared(*args, **options)
+                await lead(h, SENDER)
+                return result
+            with monkeypatch.context() as preparing:
+                preparing.setattr(h.comms, name, slow)
+                sent = await send(h, **({"attachments": PHOTO} if kind == "photo" else {"meta": {"voice": {"duration_s": 2}}}))
+            assert "thread_chat_stale" in (sent.get("error_code"), sent.get("reason")), sent
+            assert sent.get("delivery") in (None, "not_landed") and inputs(h) == (0, 0)
+            # Not landed is no answer: the repeat passes the check like a new message.
+            assert (await send(h)).get("error_code") == "thread_chat_stale" and inputs(h) == (0, 0)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_the_registered_chat_of_one_thread_takes_no_message_for_another(tmp_path, monkeypatch):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            other = await opened(h, "Another thread")
+            # The registry gives a session one thread to lead; a page can still name the wrong one.
+            with pytest.raises(VerbError, match="thread_lead_seat_busy"):
+                await rpc(h, "thread.lead.set", h.desk, thread_id=other, stream=SEAT_B)
+            wrong = await send(h, expected_chat=dict(thread_id=other, generation=h.binding["generation"]))
+            assert wrong.get("error_code") == "thread_chat_stale" and inputs(h) == (0, 0), wrong
+            assert (await send(h, "own")).get("delivery") == "landed" and inputs(h) == (1, 0)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("value", [None, "thr", [], {}, {"thread_id": "t"}, {"thread_id": "t", "generation": 1},
+                                   {"thread_id": " ", "generation": "g"},
+                                   {"thread_id": "t", "generation": "g", "stream_id": "s"}])
+def test_a_malformed_expectation_is_refused(tmp_path, monkeypatch, value):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            sent = await send(h, expected_chat=value)
+            assert sent.get("error_code") == "bad_request" and inputs(h) == (0, 0), sent
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("target", [SEAT_B, "nowhere:nobody"])
+def test_only_the_operator_can_name_the_thread(tmp_path, monkeypatch, target):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            with pytest.raises(VerbError) as error:
+                await h.server._on_send({"to_stream_id": target, "text": WORDS, "from_stream_id": SENDER, "msg_id": 7,
+                                         "request_id": "peer", "_auth_context": h.peer(),
+                                         "expected_chat": dict(thread_id=h.thread, generation=h.binding["generation"])})
+            assert error.value.code == "thread_chat_unauthorized" and inputs(h) == (0, 0)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_without_the_field_nothing_changes(tmp_path, monkeypatch):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            assert (await send(h, expected=False)).get("delivery") == "landed" and await inside(h) == 1
+            await lead(h, SENDER)
+            # Clients without the field still write to the session itself, as an ordinary Chat.
+            assert (await send(h, "later", expected=False)).get("delivery") == "landed"
+            assert inputs(h) == (2, 0) and await inside(h) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_the_snapshot_offers_the_field_to_those_who_may_use_it(tmp_path, monkeypatch):
+    async def journey(h):
+        token = "synthetic-seat-token"
+        host, name = SENDER.split(":")
+        await h.store.grant_stream_token(host, name, hashlib.sha256(token.encode()).hexdigest(),
+                                         STREAM_TOKEN_HASH_VERSION)
+
+        async def offered(**hello):
+            async with _connection(h.server) as socket:
+                return (await socket.hello(**hello))[-1]["capabilities"]
+
+        async with clients(h, tmp_path) as devices:
+            _, scoped = h.server.operator_credential_registry.issue("pentacle-mobile", scope={"stream": SEAT_B})
+            for _, device in devices:
+                for mode in ("full", "summary"):
+                    assert (await offered(envelope=device, subscribe={"events_mode": mode}))["expected_chat_v1"] is True
+            seat_token = dict(from_stream_id=SENDER, stream_token=token)
+            for other in ({}, {"envelope": scoped}, seat_token, {"envelope": devices[0][1], **seat_token}):
+                assert "expected_chat_v1" not in await offered(**other), other
+            # Committed voice sends are added while the frame goes out; the field stays offered beside them.
+            monkeypatch.setattr(h.server, "error_alerts", SimpleNamespace(finisher=object()))
+            voice = await offered(envelope=devices[0][1])
+            assert voice["outbound_commit_v1"] is True and voice["expected_chat_v1"] is True
+            # Without the registry every send with the field is refused.
+            monkeypatch.setattr(h.store, "registered_chat", None)
+            assert "expected_chat_v1" not in await offered(envelope=devices[0][1])
+
+    _run(tmp_path, journey, front_desk=True)

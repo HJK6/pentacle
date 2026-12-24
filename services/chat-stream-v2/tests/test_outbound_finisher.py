@@ -210,6 +210,19 @@ async def test_u1_non_operator_callers_are_refused(voice_harness, verb, auth):
     assert await row(h, m["voice_operation"]["operation_id"]) is None
 
 
+@pytest.mark.asyncio
+async def test_a_take_for_a_thread_is_not_sent_to_a_session_that_is_not_its_chat(voice_harness):
+    import thread_chat
+    h = voice_harness
+    h.store.registered_chat = thread_chat
+    m = voice_meta(h)
+    mandate = voice_mandate(m["voice_operation"], expected_chat={"thread_id": "thr-one", "generation": "first"})
+    assert "error_code" not in await upload_voice(h, m, mandate)
+    done = await settle(h, m["voice_operation"]["operation_id"])
+    assert done["data"]["state"] == "failed" and h.provider.pastes == [], done
+    assert done["data"]["server_finish_failed_code"] == "thread_chat_stale"
+
+
 # -- U3 idempotency / crash -----------------------------------------------------
 
 @pytest.mark.asyncio

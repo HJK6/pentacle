@@ -610,11 +610,32 @@ def verify_binding(conn, stream, original, actor):
         raise ValueError("thread_chat_stale")
 
 
-async def ingress(store, stream, actor, generation=None):
+def expected_chat(msg):
+    """The thread and agent generation the operator wrote a message for; None without the field."""
+    from sessions import VerbError
+
+    if "expected_chat" not in msg:
+        return None
+    auth = msg.get("_auth_context") or {}
+    if not (auth.get("operator_authenticated") and auth.get("operator_principal")):
+        raise VerbError("thread_chat_unauthorized", "Only the operator's message can name its thread", phase="not_started")
+    value = msg["expected_chat"]
+    if (not isinstance(value, dict) or set(value) != {"thread_id", "generation"}
+            or any(not isinstance(part, str) or not part.strip() for part in value.values())):
+        raise VerbError("bad_request", "expected_chat must name one thread_id and generation", phase="not_started")
+    return value
+
+
+async def ingress(store, stream, actor, generation=None, expected=None):
     from sessions import VerbError
 
     try:
-        return await store.read_feature(lambda c: send_binding(c, stream, generation, actor=actor))
+        binding = await store.read_feature(
+            lambda c: send_binding(c, stream, generation or (expected or {}).get("generation"), actor=actor))
+        # Without a registration the session is an ordinary Chat, which this message was not written for.
+        if expected and (binding is None or any(binding[key] != value for key, value in expected.items())):
+            raise ValueError("thread_chat_stale")
+        return binding
     except ValueError as exc:
         raise VerbError(str(exc), "The registered Chat assignment changed", phase="not_started") from exc
 

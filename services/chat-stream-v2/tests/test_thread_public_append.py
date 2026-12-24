@@ -1172,7 +1172,7 @@ def test_receiver_staging_failure_does_not_quarantine(tmp_path, monkeypatch):
 
         async def fail_load(cmd, *args):
             commands.append(cmd)
-            return (1, "staging refused") if cmd == "load-buffer" else (0, "0")
+            return (1, "staging refused") if cmd == "load-buffer" else (0, "0 %1")
 
         monkeypatch.setattr(transport, "run", fail_load)
         with monkeypatch.context() as stage:
@@ -1274,7 +1274,7 @@ def test_receiver_phase_same_key(tmp_path, monkeypatch, failure, armed):
                 if failure == "wrong_phase":
                     raise VerbError("paste_failed", "fixture", phase="not_started" if armed else "body_maybe_pasted")
                 raise VerbError(failure, "fixture")
-            return 0, "0"
+            return 0, "0 %1"
 
         monkeypatch.setattr(transport, "run", fail)
         with monkeypatch.context() as stage:
@@ -1329,7 +1329,7 @@ def test_receiver_arm_cancellation_survives_cleanup_error(tmp_path, monkeypatch,
             commands.append(cmd)
             if cmd == "delete-buffer" and cleanup == "buffer":
                 raise VerbError("tmux_failed", "cleanup failed")
-            return 0, "0"
+            return 0, "0 %1"
 
         async def interrupted(name, text, *, before_body, **options):
             async def cancel():
@@ -1384,7 +1384,7 @@ def test_receiver_staging_then_armed_failure_on_one_request(tmp_path, monkeypatc
                 raise VerbError("tmux_timeout", "before arm")
             if cmd == "paste-buffer":
                 raise VerbError("tmux_timeout", "after arm")
-            return 0, "0"
+            return 0, "0 %1"
 
         monkeypatch.setattr(transport, "run", run)
         monkeypatch.setattr(h.tmux, "paste", transport.paste)

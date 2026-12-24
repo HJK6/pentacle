@@ -109,11 +109,74 @@ class ChatGuard:
         targets = [value for flag, value in zip(args, args[1:]) if flag == "-t"]
         if args[0] in ("load-buffer", "delete-buffer") and not targets:
             return
-        if args[0] not in ("capture-pane", "display-message", "paste-buffer", "send-keys") or targets != [self.target]:
+        recipient = RECIPIENT.get()
+        pane = _input_target(recipient.name) if recipient is not None and _target(recipient.name) == self.target else None
+        if (args[0] not in ("capture-pane", "display-message", "paste-buffer", "send-keys")
+                or targets not in ([self.target], [pane])):
             raise VerbError("thread_chat_transport_mismatch", "Chat pane changed")
 
 
 CHAT_GUARDS: ContextVar[tuple[ChatGuard, ...]] = ContextVar("thread_chat_guards", default=())
+
+
+class Recipient:
+    """The session one message was accepted for, and the pane tmux first named for it.
+
+    Read the pane before `look`: a pane read afterwards could already be the next
+    session's. tmux never uses a pane ID again while its server runs. After a restart
+    a session of the same name can get the same ID. `look` refuses it when the service
+    opened that session, but not when it was started in tmux under a name the service
+    still has open. A key after the look can reach either. The loaded text cannot: it
+    is lost with the old server."""
+
+    def __init__(self, name: str, look: Callable[[], Awaitable[None]], gone: Callable[[], VerbError]):
+        self.name = name
+        self.look = look
+        self.gone = gone
+        self.pane: str | None = None
+
+    def pin(self, rc: int, out: str) -> None:
+        """Keep the pane named last in tmux's answer; without one nothing may be sent."""
+        if self.pane is not None:
+            return
+        pane = out.split()[-1:]
+        if rc == 0 and pane and re.fullmatch(r"%[0-9]+", pane[0]):
+            self.pane = pane[0]
+        elif (rc == 0 and not out.strip()) or (rc != 0 and _pane_gone(out)):
+            # For a missing session tmux fills the query with blanks and reports no error.
+            raise self.gone()
+        else:
+            raise VerbError("paste_failed", out.strip() or "pane query failed", phase="not_started")
+
+
+RECIPIENT: ContextVar[Recipient | None] = ContextVar("message_recipient", default=None)
+
+
+def _recipient(name: str) -> Recipient | None:
+    recipient = RECIPIENT.get()
+    return recipient if recipient is not None and recipient.name == name else None
+
+
+def _input_target(name: str) -> str:
+    recipient = _recipient(name)
+    # With the session in front, a pane number reused after a server restart is not found under another name.
+    return f"{_target(name)}.{recipient.pane}" if recipient is not None and recipient.pane else _target(name)
+
+
+def _pane_gone(out: str) -> bool:
+    """Only a tmux that answers proves this; an unreachable one says nothing about the pane."""
+    return any(text in out for text in ("can't find pane", "can't find session", "can't find window"))
+
+
+async def press_escape(tmux: Any, name: str) -> None:
+    """Interrupt only the session the message was accepted for."""
+    recipient = _recipient(name)
+    if recipient is not None:
+        recipient.pin(*await tmux.run("display-message", "-p", "-t", _input_target(name), "#{pane_id}"))
+        await recipient.look()
+    await tmux.run("send-keys", "-t", _input_target(name), "Escape")
+
+
 _ACTIVE_LAUNCH_TMUX: ContextVar[Any] = ContextVar(
     "active_launch_tmux", default=None
 )
@@ -492,17 +555,22 @@ class Tmux:
 
     async def _cancel_copy_mode(self, name: str) -> bool:
         """Leave tmux copy-mode before a write can be consumed as a mode key."""
-        target = _target(name)
+        recipient = _recipient(name)
         rc, out = await self.run(
-            "display-message", "-p", "-t", target, "#{pane_in_mode} #{pane_mode}",
+            "display-message", "-p", "-t", _input_target(name), "#{pane_in_mode} #{pane_mode} #{pane_id}",
         )
+        if recipient is not None:
+            recipient.pin(rc, out)
+        target = _input_target(name)
         if rc != 0:
             log.warning("pane_mode_query_failed stream=%s detail=%s", name, out.strip())
             return False
         fields = out.strip().split(maxsplit=1)
         if not fields or fields[0] != "1":
             return False
-        mode = fields[1] if len(fields) > 1 else "unknown"
+        mode = fields[1].split()[0] if len(fields) > 1 else "unknown"
+        if recipient is not None:
+            await recipient.look()
         rc, out = await self.run("send-keys", "-t", target, "-X", "cancel")
         if rc != 0:
             log.warning("pane_mode_cancel_failed stream=%s mode=%s detail=%s", name, mode, out.strip())
@@ -538,6 +606,7 @@ class Tmux:
         remote file and load that path instead. If supplied, `on_enter` receives
         the monotonic timestamp of successful Enter before paste-file cleanup."""
         assert_injectable(text)  # the one chokepoint every injection passes
+        recipient = _recipient(name)
         if reject_mode:
             if not await self.input_mode_clear(name):
                 raise VerbError(
@@ -564,9 +633,12 @@ class Tmux:
                 raise VerbError("paste_failed", out.strip() or "load-buffer failed", phase=phase)
             # Staging cannot reach the receiver. Persist the hold only once
             # staging succeeds and before submitting any body to the pane.
-            if before_body is not None:
+            if recipient is not None or before_body is not None:
                 try:
-                    await before_body()
+                    if recipient is not None:
+                        await recipient.look()
+                    if before_body is not None:
+                        await before_body()
                 except BaseException:
                     try:
                         await self.run("delete-buffer", "-b", buf)
@@ -574,11 +646,13 @@ class Tmux:
                         log.warning("Staged buffer cleanup failed: %s", type(cleanup_error).__name__)
                     raise
             phase = "body_maybe_pasted"
-            command = ("paste-buffer", "-b", buf, "-t", _target(name), "-d", "-p")
+            command = ("paste-buffer", "-b", buf, "-t", _input_target(name), "-d", "-p")
             if preserve_newlines:
                 command += ("-r",)
             rc, out = await self.run(*command)
             if rc != 0:
+                if recipient is not None and _pane_gone(out):
+                    raise recipient.gone()
                 raise VerbError("paste_failed", out.strip() or "paste-buffer failed", phase=phase)
             # Returning from paste-buffer proves the bytes reached the pty, not
             # that a provider TUI finished folding the bracketed paste into its
@@ -592,7 +666,7 @@ class Tmux:
                     phase=phase,
                 )
             phase = "enter_failed"
-            rc, out = await self.run("send-keys", "-t", _target(name), "Enter")
+            rc, out = await self.run("send-keys", "-t", _input_target(name), "Enter")
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "send-keys Enter failed", phase=phase)
             if on_enter is not None:
@@ -643,7 +717,7 @@ class Tmux:
             pane_in_mode = False
         else:
             pane_in_mode = await self._cancel_copy_mode(name)
-        rc, out = await self.run("send-keys", "-t", _target(name), "Enter")
+        rc, out = await self.run("send-keys", "-t", _input_target(name), "Enter")
         if rc != 0:
             raise VerbError(
                 "paste_failed", out.strip() or "send-keys Enter failed", phase="enter_failed",

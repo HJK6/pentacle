@@ -162,7 +162,7 @@ class _KeySequenceTmux:
             self.events.append(key)
             if key == "Escape":
                 self.turn_interrupted = True
-        return 0, ""
+        return 0, "%1" if args[:1] == ("display-message",) else ""
 
 
 class _KeySequenceSpawn:
@@ -364,7 +364,7 @@ class _CodexNoticeTmux:
         # performs no second input operation.
 
     async def run(self, *args: str, **kwargs: object) -> tuple[int, str]:
-        return 0, ""
+        return 0, "%1" if args[:1] == ("display-message",) else ""
 
 
 class _CodexNoticeSpawn:

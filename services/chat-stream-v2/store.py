@@ -129,7 +129,7 @@ from store_specs import (
 )
 from claude_jsonl_norm import strip_peer_delivery_envelope
 from submission_events import COMMITTED_PENDING_PROOF, COMMITTED_PENDING_PROOF_STATUSES, provider_text_digest
-from receipt_proof import SWEPT_REASON
+from receipt_proof import STALE_RECIPIENT, SWEPT_REASON
 from v2_runtime import iso_now, primary_assistant_name
 
 
@@ -1309,6 +1309,19 @@ def _unconfirmed_send_projection(result):
     result.update(state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False)
     result.pop("attempts", None)
     return result
+
+
+def _replayed_thread_send(conn, target, history, identity, thread_id):
+    """The receipt of the same message already sent in the same thread, whoever leads it now."""
+    if not history or _send_logical_identity(history[0]) != identity:
+        return None
+    chat = (_send_metadata(history[0]) or {}).get("_registered_chat")
+    if not chat or thread_id not in (None, chat["thread_id"]):
+        return None
+    exact = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
+    if exact is None or "not_landed" in (exact["state"], exact["delivery"]):
+        return None
+    return _coalesced_winner(conn, exact)
 
 
 def _coalesced_winner(conn, row):
@@ -7296,6 +7309,27 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                    or promise_check is not None or thread_work_check is not None)
         return await self.submit(prepare_guarded if guarded else _op)
 
+    async def settle_unsent_tell(self, tell_id: str, envelope: dict[str, Any] | None, *, prepared: bool) -> None:
+        """Record the refusal of a tell that reached nobody, or free its ID with None.
+
+        Only the call that `prepared` the row may replace it; any other row stays."""
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                if prepared:
+                    conn.execute(
+                        "DELETE FROM v2_tell_deliveries WHERE tell_id=? "
+                        "AND json_extract(reply,'$.delivery.delivery_status')='proof_unavailable' "
+                        "AND json_extract(reply,'$.delivery.submission_attempts')=0 "
+                        "AND json_extract(reply,'$.delivery.front_desk_attachment') IS NULL "
+                        "AND json_extract(reply,'$.advisor_rule_intent') IS NULL", (tell_id,))
+                if envelope is not None:
+                    conn.execute(
+                        "INSERT INTO v2_tell_deliveries (tell_id, reply, created_at) VALUES (?,?,?)"
+                        " ON CONFLICT(tell_id) DO NOTHING",
+                        (tell_id, json.dumps(envelope, separators=(",", ":")), time.time()))
+
+        await self.submit(_op)
+
     async def promote_tell_delivery(
         self, tell_id: str, payload_digest: str, *, proof: dict[str, Any] | None = None,
         reconcile: bool = False,
@@ -9392,6 +9426,17 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
+    async def replayed_send(
+        self, to_stream_id: str, request_id: str, *, display_text: str, attachments: list[dict[str, Any]],
+        optimistic_id: str | None, actor_stream_id: str | None, actor_trusted: bool, thread_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Read-only: `_replayed_thread_send` for a message whose assignment check failed."""
+        identity = (to_stream_id, _safe_provenance_id(actor_stream_id), actor_trusted, optimistic_id, display_text,
+                    json.dumps(attachments, separators=(",", ":"), sort_keys=True))
+        return await self.submit(lambda conn: _replayed_thread_send(
+            conn, to_stream_id, _send_receipt_history(conn, to_stream_id, request_id, receipt_stream=to_stream_id),
+            identity, thread_id))
+
     async def reconcile_send_receipt(
         self, to_stream_id: str, request_id: str, *, original_generation: str | None = None,
         allow_bound_tell: bool = False, settle_unproved_before: float | None = None,
@@ -9725,7 +9770,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         raise ValueError("thread_chat_request_conflict")
 
             history = _send_receipt_history(conn, target, request, receipt_stream=target)
+            refused = next((row for row in history if row["reason"] == STALE_RECIPIENT
+                            and row["delivery"] == "not_landed"), None)
+            if refused is not None:
+                # The name may belong to another session by now; this ID was not meant for it.
+                return {"coalesced": True, "winner": _send_receipt_row(refused, include_rowid=True)}
             if history:
+                if (history[0]["wire_digest"] == wire_digest and (winner := _replayed_thread_send(
+                        conn, target, history, identity, chat["thread_id"] if chat else None)) is not None):
+                    return {"coalesced": True, "winner": winner}
                 require_same_chat(history[0])
             exact = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
             prior_delivery = None

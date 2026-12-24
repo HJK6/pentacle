@@ -430,7 +430,7 @@ class OutboundFinisher:
         else:
             host, _, name = origin.partition(":")
             frame.update(host=host, session_name=name, text=text, optimistic_id=mandate["optimistic_id"])
-        for key in ("attachments", "meta", "reply_to_message_id", "reply_to_question_id"):
+        for key in ("attachments", "meta", "reply_to_message_id", "reply_to_question_id", "expected_chat"):
             if mandate.get(key):
                 frame[key] = mandate[key]
         frame["_auth_context"] = _auth(principal)

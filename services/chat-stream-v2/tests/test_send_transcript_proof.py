@@ -267,7 +267,7 @@ def test_paste_error_releases_watch_without_a_second_paste(tmp_path, monkeypatch
                 assert args[-1] == "Enter"
                 now = 11.0
                 return int(enter_failed), ""
-            return 0, "0"
+            return 0, "0 %1"
 
         def unlink(*, missing_ok):
             nonlocal now

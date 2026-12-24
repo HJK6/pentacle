@@ -66,7 +66,9 @@ def hosted_dashboard_frame_policy():
     policy = hosted_dashboard_policy()
     return None if policy is None else {**policy, "dashboardEmbed": True}
 from _shared.report_payload_v1 import is_advisor_rule_report
-from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
+from comms import (
+    ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, note_recipient, validate_send_attachments,
+)
 from send_timing import send_counter
 from tmux_transport import sanitize_injectable
 from ingest import BROADCAST_FAILED
@@ -4497,6 +4499,12 @@ class Server:
             "capabilities": {
                 "close_expected_generation": True,
                 "history_session_generation": True,
+                # Only to a caller whose send may carry the field, typed or spoken.
+                **({"expected_chat_v1": True} if (
+                    getattr(self.store, "registered_chat", None) is not None
+                    and self._operator_authenticated(websocket)
+                    and not (msg.get("_auth_context") or {}).get("token_verified")
+                ) else {}),
                 **({} if mobile_summary else {"summary_source_event": True}),
                 **({"error_alerts_v1": True,
                     **({"outbound_commit_v1": True} if self.error_alerts.finisher is not None else {})}
@@ -5068,6 +5076,7 @@ class Server:
         if "advisor_rule_message_id" in msg:
             return await self.comms.tell_advisor_rule(
                 msg, composite=self._front_desk_composite(), lane_rulings=self.lane_rulings)
+        msg = note_recipient(self.sessions, msg)
         if _is_primary_alias(msg.get("to_stream_id")):
             return await self._alias_tell(msg)
         host, name = await self.sessions.resolve(msg)
@@ -5396,6 +5405,9 @@ class Server:
         from provider_accounts import AccountError, reject_overrides
         try: reject_overrides(msg)
         except AccountError as exc: raise VerbError(str(exc), str(exc), **exc.context) from None
+        from thread_chat import expected_chat as read_expected_chat
+        expected_chat = read_expected_chat(msg)
+        msg = note_recipient(self.sessions, msg)
         msg, desk_label, desk_map_ok = desk_stamp.stamp_with_label(msg)
         desk_dispatch = desk_label is not None
         # Desk credentials are identified by the map. Before rollout, verify
@@ -5413,6 +5425,8 @@ class Server:
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         composite = self._composite_for(stream_id)
         if composite is not None:
+            if expected_chat is not None:
+                raise VerbError("thread_chat_stale", "The assistant is no thread's Chat", phase="not_started")
             if auth.get("dot_principal"):
                 # Attributed external handoff to the CURRENT assistant binding, not an
                 # operator grant; bypasses the operator-only composite intake.
@@ -5499,9 +5513,20 @@ class Server:
         direct_msg.pop("_assistant_composite_backend_dispatch", None)
         direct_msg.pop("_thread_public_delivery", None)
         direct_msg.pop("_registered_chat", None)
-        if auth.get("operator_authenticated") and auth.get("operator_principal") and self.store.registered_chat is not None:
-            direct_msg["_registered_chat"] = await self.store.registered_chat.ingress(
-                self.store, stream_id, auth["operator_principal"], msg.get("expected_session_generation"))
+        operator = auth.get("operator_principal") if auth.get("operator_authenticated") else None
+        if expected_chat is not None and self.store.registered_chat is None:
+            raise VerbError("thread_chat_stale", "Chat registration unavailable", phase="not_started")
+        if operator and self.store.registered_chat is not None:
+            try:
+                binding = await self.store.registered_chat.ingress(
+                    self.store, stream_id, operator, msg.get("expected_session_generation"), expected_chat)
+            except VerbError:
+                # A repeated message gets its first receipt, also after its thread changed the lead.
+                replay = await self.comms.replayed_send(msg, stream_id, expected_chat)
+                if replay is None:
+                    raise
+                return replay
+            direct_msg["_registered_chat"] = binding
         direct_msg[_INGRESS_ROUTE] = True
         # Routine backend-ingress suppression applies to a composite's hidden
         # backend seats (the primary's astra/luna); resolve the owning composite for the

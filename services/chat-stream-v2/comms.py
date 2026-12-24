@@ -65,10 +65,10 @@ from boot_ready import (
 from ingest import report_broadcast_failure
 from mirror import _extract_live_state
 from outbound_notices import ensure_notice_marker, notice_needle
-from receipt_proof import SWEPT_REASON
+from receipt_proof import STALE_RECIPIENT, SWEPT_REASON
 from sessions import VerbError
 from tmux_transport import (
-    RECEIPT_TIMEOUT_S, assert_injectable, receipt_needle, sanitize_injectable,
+    RECEIPT_TIMEOUT_S, RECIPIENT, Recipient, _input_target, assert_injectable, press_escape, receipt_needle, sanitize_injectable,
 )
 from submission_events import (
     COMMITTED_PENDING_PROOF,
@@ -401,6 +401,28 @@ class _TranscriptProof:
     queued: bool = False
 
 
+def _session_identity(row: dict[str, Any]) -> tuple[Any, str]:
+    return row.get("created_at"), str(row.get("session_generation") or "")
+
+
+def note_recipient(sessions: Any, msg: dict[str, Any]) -> dict[str, Any]:
+    """Fix which session holds the addressed name, before the first wait."""
+    stream = str(msg.get("stream_id") or msg.get("to_stream_id") or "").strip() or (
+        f"{str(msg.get('host') or '').strip()}:{str(msg.get('session_name') or '').strip()}")
+    row = sessions.get(stream)
+    return {**msg, "_recipient": _session_identity(row) if row else None}
+
+
+def _recipient_gone(msg: dict[str, Any], target: str) -> VerbError:
+    """Another session's name is not permission to write to it."""
+    if isinstance(msg.get("_assistant_alias_binding"), dict) or isinstance(msg.get("_logical_front_desk"), dict):
+        # Addressed to the role, not to this session: the same ID may follow the role.
+        return VerbError("assistant_binding_stale", "the assistant's session changed before input; nothing was sent; retry",
+                         phase="not_started", retryable=True)
+    return VerbError(STALE_RECIPIENT, "the addressed session is gone; nothing was sent; send a new message",
+                     phase="not_started", retryable=False, target_stream_id=target)
+
+
 async def _ignore_tell_prerequisite(_route: dict, _prerequisite: tuple[str, str, str]) -> None:
     pass
 
@@ -667,9 +689,14 @@ class Comms:
         ``pasted_unsubmitted`` and a same-ID replay performs no input.
         """
         tell_id = str(msg.get("tell_id") or "").strip() or uuid.uuid4().hex[:12]
+        if "_recipient" not in msg:
+            msg = note_recipient(self.sessions, msg)
         try:
             route, body = await self._route(msg)
         except VerbError as exc:
+            # The ID may belong to a call that is still at the pane. Its record is not ours.
+            if tell_id not in self._inflight:
+                await self._settle_unsent_tell(msg, tell_id, exc, prepared=False)
             if exc.code in {CODEX_RESET_BLOCKED, CODEX_INITIAL_PROMPT_PENDING}:
                 await self._record_blocked_input(
                     msg, tell_id, exc, verb="tell", receipt=False,
@@ -690,6 +717,8 @@ class Comms:
         if prior is not None:
             if "advisor_rule_intent" in prior or "advisor_rule_tombstone" in prior:
                 raise self._conflict(tell_id)
+            if prior["reply"].get("error_code") == STALE_RECIPIENT:
+                raise _recipient_gone(msg, str(prior["reply"]["to_stream_id"]))
             # A logical FD retry after a rebind returns the original committed
             # outcome; an attempt is reconciled at the seat it was made on.
             matched = self._same_logical_payload(tell_id, digest, prior, logical, body) if logical else digest
@@ -788,6 +817,7 @@ class Comms:
                 reply=await self._pool_tell_refusal(msg,tell_id,route,digest,exc)
                 outcome=("ok",reply)
                 return reply
+            await self._settle_unsent_tell(msg, tell_id, exc, prepared=True)
             if isinstance(exc, VerbError) and exc.code == CODEX_RESET_BLOCKED:
                 await self._record_blocked_input(
                     msg, tell_id, exc, verb="tell", receipt=False,
@@ -798,6 +828,22 @@ class Comms:
             self._inflight.pop(tell_id, None)
             if not fut.done():
                 fut.set_result(outcome)
+
+    async def _settle_unsent_tell(self, msg: dict[str, Any], tell_id: str, exc: Exception, *, prepared: bool) -> None:
+        """A tell whose recipient is gone reached nobody: refuse its ID for good, or free it.
+
+        A repeat would take the new session for the right one. Messages to the front
+        desk follow the role, and daemon notices are routed by their own queue."""
+        if not isinstance(exc, VerbError) or exc.code not in (STALE_RECIPIENT, "assistant_binding_stale"):
+            return
+        envelope = None
+        if exc.code == STALE_RECIPIENT and msg.get(_INGRESS_ROUTE) is True:
+            target = str(exc.extra["target_stream_id"])
+            fields = {"tell_id": tell_id, "to_stream_id": target, "delivery_status": "not_landed",
+                      "submission_confirmed": False}
+            envelope = {"payload_digest": "", "reply": {"type": "tell.error", "error_code": exc.code, **fields},
+                        "delivery": {"text": "", "reason": exc.code, **fields}}
+        await self.store.settle_unsent_tell(tell_id, envelope, prepared=prepared)
 
     def _arm_tell_ingress(self, msg: dict[str, Any], route: dict[str, Any]) -> None:
         """A server-routed external tell may spend its decision on this target."""
@@ -830,6 +876,7 @@ class Comms:
             raise VerbError("advisor_rule_fd_unverified", "live front desk principal required")
         if not isinstance(target, str) or lane_rulings is None:
             raise VerbError("advisor_rule_advisor_unverified", "retained advisor recipient required")
+        noted = note_recipient(self.sessions, {"stream_id": target})["_recipient"]
 
         from store_lifecycle_authority import logical_payload_hash
         digest = logical_payload_hash({**msg, "tell_id": tell_id})
@@ -855,7 +902,8 @@ class Comms:
                         tell_id, digest, reconcile=True)) or prior
                 reply = {**prior["reply"], "duplicate": True}
             else:
-                route = await self._resolve_route({**msg, "stream_id": target}, verb="tell")
+                route = await self._resolve_route(
+                    {**msg, "stream_id": target, "_recipient": noted}, verb="tell")
                 if route["final_target"] != target or route["original_target"] != target:
                     raise VerbError("advisor_rule_advisor_unverified", "advisor delivery cannot be redirected")
                 async with self._pane_input_lock(target):
@@ -1070,6 +1118,8 @@ class Comms:
         """Inject once, then durably record the provider's truth boundary."""
         binding = await self.store.exchange_binding(str(msg.get("from_stream_id") or msg.get("actor_stream_id") or ""), str(route["final_target"]))
         original = await self.store.fetch_session(*self.sessions.split(str(route["final_target"]))) or {}
+        if original.get("status") != "open" or _session_identity(original) != route["recipient"]:
+            raise _recipient_gone(msg, str(route["final_target"]))
         prepared = False
         attachment = None
         wire = body
@@ -1402,6 +1452,13 @@ class Comms:
                     if row is not None: await runtime.maintenance_input(row)
             except AccountError as exc:
                 raise VerbError(str(exc),str(exc),**exc.context) from None
+        if (noted := msg.get("_recipient")) is not None:
+            # A successor is followed only from the session the message was accepted for.
+            origin = str(route["original_target"])
+            held = row if origin == target else await self.store.fetch_session(*self.sessions.split(origin))
+            if held is not None and _session_identity(held) != noted:
+                raise _recipient_gone(msg, origin)
+        route["recipient"] = _session_identity(row or {})
         if row and row.get("status") == "closed" and row.get("close_kind") == "account_control":
             binding = row.get("account_binding") or {}
             provider, alias = binding.get("provider"), binding.get("alias")
@@ -1799,6 +1856,7 @@ class Comms:
             if proof_provider and before_paste is not None:
                 return await before_paste(watermark)
         token=_POOL_INPUT_MESSAGE.set(msg)
+        aim=RECIPIENT.set(self._fixed_recipient(msg, route))
         try:
             confirmed, attempts, proof, watermark, refusal_phase = await self._inject_body(
                 tmux, name, body, provider, bool(msg.get("urgent")), target,
@@ -1806,8 +1864,31 @@ class Comms:
                 before_paste=prepare if proof_provider or overdue else None, attach=attach,
                 preserve_newlines=advisor_rule, recovery_verb=recovery_verb,
             )
-        finally: _POOL_INPUT_MESSAGE.reset(token)
+        finally:
+            RECIPIENT.reset(aim)
+            _POOL_INPUT_MESSAGE.reset(token)
         return confirmed, attempts, provider, proof, watermark, refusal_phase
+
+    def _fixed_recipient(self, msg: dict[str, Any], route: dict[str, Any]) -> Recipient:
+        """Every key and paste of this delivery reaches the routed session's pane, or nothing."""
+        target = str(route["final_target"])
+        host, name = self.sessions.split(target)
+
+        def read(conn):
+            row = conn.execute(
+                "SELECT s.status,s.created_at,g.generation FROM sessions s LEFT JOIN v2_session_generations g "
+                "ON g.host=s.host AND g.session_name=s.session_name WHERE s.host=? AND s.session_name=?",
+                (host, name)).fetchone()
+            return tuple(row) if row is not None else (None, None, None)
+
+        async def look():
+            try:
+                status, created_at, generation = await self.store.read_feature(read)
+            except Exception as exc:  # noqa: BLE001 - no answer means no input
+                raise VerbError("paste_failed", "recipient check failed", phase="not_started") from exc
+            if status != "open" or (created_at, str(generation or "")) != route["recipient"]:
+                raise _recipient_gone(msg, target)
+        return Recipient(name, look, lambda: _recipient_gone(msg, target))
 
     async def _prepare_answer_input(
         self, msg: dict, route: dict, body: str, watermark: EventWatermark,
@@ -1880,7 +1961,7 @@ class Comms:
             await self._assert_codex_pane_input_safe(stream_id, before)
         if urgent and not preserve_newlines:
             async with self._account_input_guard(stream_id,recovery_verb=recovery_verb):
-                await tmux.run("send-keys", "-t", f"={name}:", "Escape")
+                await press_escape(tmux, name)
             before = None
             if provider == "codex":
                 before = await tmux.capture(name)
@@ -1903,7 +1984,7 @@ class Comms:
             async def paste(on_enter: Callable[[float], None]) -> None:
                 if preserve_newlines:
                     if urgent:
-                        await tmux.run("send-keys", "-t", f"={name}:", "Escape")
+                        await press_escape(tmux, name)
                     await tmux.paste(name, body, preserve_newlines=True, on_enter=on_enter)
                 else:
                     await tmux.paste(name, body, on_enter=on_enter)
@@ -1936,7 +2017,7 @@ class Comms:
                 await msg["_promise_paste"](msg, tmux, name, body)
             elif preserve_newlines:
                 if urgent:
-                    await tmux.run("send-keys", "-t", f"={name}:", "Escape")
+                    await press_escape(tmux, name)
                 await tmux.paste(name, body, preserve_newlines=True)
             else:
                 await tmux.paste(name, body)
@@ -2323,12 +2404,13 @@ class Comms:
             sender = getattr(tmux, "send_enter", None)
             if callable(sender):
                 return await sender(name)
-            rc, output = await tmux.run("send-keys", "-t", f"={name}:", "Enter")
+            rc, output = await tmux.run("send-keys", "-t", _input_target(name), "Enter")
             if rc != 0:
                 raise VerbError("paste_failed", output.strip() or "send-keys Enter failed")
             return None
         except VerbError as exc:
-            exc.extra.setdefault("phase", "enter_failed")
+            # The text is already in the pane, also when its session is gone by now.
+            exc.extra["phase"] = "enter_failed"
             raise
         except Exception as exc:  # noqa: BLE001 - public send error is stable
             raise VerbError("paste_failed", str(exc), phase="enter_failed") from exc
@@ -2386,8 +2468,11 @@ class Comms:
 
     async def _attempt_send_delivery(self, plan: SendPlan) -> tuple[bool, int, str, str | None]:
         token=_POOL_INPUT_MESSAGE.set(plan.message)
+        aim=RECIPIENT.set(self._fixed_recipient(plan.message, plan.route))
         try: return await self._attempt_send_delivery_bound(plan)
-        finally: _POOL_INPUT_MESSAGE.reset(token)
+        finally:
+            RECIPIENT.reset(aim)
+            _POOL_INPUT_MESSAGE.reset(token)
 
     @staticmethod
     def _assert_fallback_retry_composer(
@@ -2439,7 +2524,7 @@ class Comms:
             await self._assert_codex_pane_input_safe(target, before)
         if plan.message.get("urgent"):
             async with input_guard(recovery_verb="send"):
-                await tmux.run("send-keys", "-t", f"={name}:", "Escape")
+                await press_escape(tmux, name)
             before = None
             if provider == "codex":
                 before = await tmux.capture(name)
@@ -2664,7 +2749,8 @@ class Comms:
         phase = "not_started" if chat and not plan.chat_paste_possible else "body_maybe_pasted"
         if isinstance(exc, VerbError):
             phase = str(exc.extra.get("phase") or phase)
-        if chat and plan.chat_paste_possible and phase == "not_started":
+        gone = isinstance(exc, VerbError) and exc.code in (STALE_RECIPIENT, "assistant_binding_stale")
+        if chat and plan.chat_paste_possible and phase == "not_started" and not gone:
             phase = "body_maybe_pasted"
         if plan.message.get("_thread_public_delivery") is not None:
             # Receipt metadata may be missing or describe a later operation.
@@ -2797,9 +2883,9 @@ class Comms:
                 current = (locked[0] if locked is not None else await self.store.fetch_session(host, name)) or {}
                 lifecycle = (current.get("created_at"), current.get("session_generation") or "")
                 if plan.lifecycle is not None and plan.lifecycle != lifecycle:
-                    raise VerbError("stale_session_generation", "target changed before input", phase="not_started")
+                    raise _recipient_gone(plan.message, target)
                 if current and current.get("status") != "open":
-                    raise VerbError("stale_session_generation", "target closed before input", phase="not_started")
+                    raise _recipient_gone(plan.message, target)
                 if self.capacity_retry is not None:
                     await self.capacity_retry.cancel_input(target)
                 # Persist the actual winning attempt's final-wire anchors before native input.
@@ -2978,6 +3064,8 @@ class Comms:
             )
         winner_queued = winner_confirmed and winner_reason == "provider_queued"
         target = str(plan.route["final_target"])
+        if winner_reason == STALE_RECIPIENT and winner_delivery == "not_landed":
+            raise _recipient_gone(plan.message, target)
         host, name = self.sessions.split(target)
         result: dict[str, Any] = {
             "type": "send.result", "host": host, "session_name": name,
@@ -3005,6 +3093,30 @@ class Comms:
         if winner_queued:
             result["provider_queued"] = True
         return result
+
+    async def replayed_send(
+        self, msg: dict[str, Any], target: str, expected_chat: dict[str, str] | None,
+    ) -> dict[str, Any] | None:
+        """The first receipt of a thread message sent before its thread changed the lead."""
+        request_id = str(msg.get("request_id") or "")
+        body = str((msg.get("message") if "message" in msg else msg.get("text")) or "")
+        if msg.get("sanitize"):
+            body = sanitize_injectable(body)
+        try:
+            attachments = validate_send_attachments(msg["attachments"]) if msg.get("attachments") else []
+        except AttachmentValidationError:
+            return None
+        plan = SendPlan(
+            message=msg, route={"original_target": target, "final_target": target, "forwarded": False, "hops": [target]},
+            body=body, display_text=body.strip() if attachments else body, attachments=attachments, wire_text="",
+            optimistic_id=str(msg.get("optimistic_id") or "").strip() or None)
+        _, actor_stream_id, actor_trusted = self._send_provenance(msg)
+        winner = await self.store.replayed_send(
+            target, request_id, display_text=plan.display_text, attachments=attachments,
+            optimistic_id=plan.optimistic_id, actor_stream_id=actor_stream_id, actor_trusted=actor_trusted,
+            thread_id=(expected_chat or {}).get("thread_id")) if request_id else None
+        return None if winner is None else await self._coalesced_send_result(
+            plan, request_id=request_id, receipt_id=str(winner["receipt_id"]), winner=winner)
 
     async def send(self, msg: dict[str, Any]) -> dict[str, Any]:
         started = time.monotonic()
@@ -3065,12 +3177,19 @@ class Comms:
         # could diverge from the receipt request_id and defeat correlation.
         if msg.get("request_id") != request_id:
             msg = {**msg, "request_id": request_id}
+        if "_recipient" not in msg:
+            msg = note_recipient(self.sessions, msg)
         try:
             plan = await self._prepare_send_plan(msg)
         except VerbError as exc:
-            if exc.code in {CODEX_RESET_BLOCKED, CODEX_INITIAL_PROMPT_PENDING, "bootstrap_not_ready"}:
+            if exc.code in {CODEX_RESET_BLOCKED, CODEX_INITIAL_PROMPT_PENDING, "bootstrap_not_ready", STALE_RECIPIENT}:
                 await self._record_blocked_input(msg, request_id, exc)
             raise
+        for hop in plan.route["hops"][:-1]:
+            # The claim below knows only the last name of a forwarded message.
+            prior = await self.store.get_send_receipt(hop, request_id)
+            if prior is not None and prior.get("reason") == STALE_RECIPIENT:
+                raise _recipient_gone(msg, hop)
         target = str(plan.route["final_target"])
         target_host, target_name = self.sessions.split(target)
         # A composite backend turn already has immutable route, dispatch and
@@ -3137,7 +3256,7 @@ class Comms:
             fact = self.front_desk_digest.delivery(target, msg, "send", request_id)
             if fact is not None:
                 plan.meta["_front_desk_delivery"] = fact
-        claim = await self.store.claim_or_coalesce_send(
+        try: claim = await self.store.claim_or_coalesce_send(
             to_stream_id=target,
             request_id=request_id,
             receipt_id=receipt_id,
@@ -3153,11 +3272,14 @@ class Comms:
             thread_public_claim=public_claim,
             **({"home_guard": msg["_auth_context"]["home_opening"][0]} if "_home_opening" in plan.meta else {}),
         )
+        except ValueError as exc:
+            if not str(exc).startswith("thread_chat_"): raise
+            raise VerbError(str(exc), "The registered Chat assignment changed", phase="not_started") from exc
         if claim.get("coalesced"):
             return await self._coalesced_send_result(
                 plan, request_id=request_id, receipt_id=receipt_id, winner=claim["winner"],
             )
-        plan.lifecycle = claim["lifecycle"]
+        plan.lifecycle = plan.route["recipient"]
         if fact := claim.get("front_desk_delivery"):
             plan.meta["_front_desk_delivery"] = fact
         runtime = getattr(self, "account_runtime", None)
