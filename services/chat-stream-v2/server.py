@@ -4499,6 +4499,12 @@ class Server:
             "capabilities": {
                 "close_expected_generation": True,
                 "history_session_generation": True,
+                # Only to a caller whose send may carry the field, typed or spoken.
+                **({"expected_chat_v1": True} if (
+                    getattr(self.store, "registered_chat", None) is not None
+                    and self._operator_authenticated(websocket)
+                    and not (msg.get("_auth_context") or {}).get("token_verified")
+                ) else {}),
                 **({} if mobile_summary else {"summary_source_event": True}),
                 **({"error_alerts_v1": True,
                     **({"outbound_commit_v1": True} if self.error_alerts.finisher is not None else {})}

@@ -437,7 +437,8 @@ the thread has another lead; a receipt that says `not_landed` is no such
 answer. Without the field a session that is no thread's Chat gets the message
 as ordinary input. An older daemon ignores the field, so a client keeps its own
 check before the send. A committed voice send carries the field in its
-`send_mandate`.
+`send_mandate`. A daemon that takes the field in both tells an authenticated
+operator so with the snapshot capability `expected_chat_v1: true`.
 
 ## Session interrupt
 

@@ -1,9 +1,13 @@
 """A message written in a thread reaches that thread's registered agent, or nobody."""
 from contextlib import asynccontextmanager
+import hashlib
+from types import SimpleNamespace
 
 import pytest
 
 from sessions import VerbError
+from smoke.test_connection_logging_socket import _connection
+from store import STREAM_TOKEN_HASH_VERSION
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER
 from test_send_semantics import PNG, SHA
 from test_thread_answer import seat
@@ -185,5 +189,35 @@ def test_without_the_field_nothing_changes(tmp_path, monkeypatch):
             # Clients without the field still write to the session itself, as an ordinary Chat.
             assert (await send(h, "later", expected=False)).get("delivery") == "landed"
             assert inputs(h) == (2, 0) and await inside(h) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_the_snapshot_offers_the_field_to_those_who_may_use_it(tmp_path, monkeypatch):
+    async def journey(h):
+        token = "synthetic-seat-token"
+        host, name = SENDER.split(":")
+        await h.store.grant_stream_token(host, name, hashlib.sha256(token.encode()).hexdigest(),
+                                         STREAM_TOKEN_HASH_VERSION)
+
+        async def offered(**hello):
+            async with _connection(h.server) as socket:
+                return (await socket.hello(**hello))[-1]["capabilities"]
+
+        async with clients(h, tmp_path) as devices:
+            _, scoped = h.server.operator_credential_registry.issue("pentacle-mobile", scope={"stream": SEAT_B})
+            for _, device in devices:
+                for mode in ("full", "summary"):
+                    assert (await offered(envelope=device, subscribe={"events_mode": mode}))["expected_chat_v1"] is True
+            seat_token = dict(from_stream_id=SENDER, stream_token=token)
+            for other in ({}, {"envelope": scoped}, seat_token, {"envelope": devices[0][1], **seat_token}):
+                assert "expected_chat_v1" not in await offered(**other), other
+            # Committed voice sends are added while the frame goes out; the field stays offered beside them.
+            monkeypatch.setattr(h.server, "error_alerts", SimpleNamespace(finisher=object()))
+            voice = await offered(envelope=devices[0][1])
+            assert voice["outbound_commit_v1"] is True and voice["expected_chat_v1"] is True
+            # Without the registry every send with the field is refused.
+            monkeypatch.setattr(h.store, "registered_chat", None)
+            assert "expected_chat_v1" not in await offered(envelope=devices[0][1])
 
     _run(tmp_path, journey, front_desk=True)
