@@ -6747,7 +6747,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         raise VerbError("work_lane_provisioning_forbidden", "The current FD binding changed before provisioning")
             existing = json.loads(res.get("payload") or "{}")
             prior_intent = dict(payload)
-            for key in ("exchange_binding", spawn_creation.KEY):
+            for key in ("exchange_binding", "start_thread", spawn_creation.KEY):
                 if key in existing:
                     prior_intent[key] = existing[key]
                 elif res.get("payload") is not None and key == spawn_creation.KEY:

@@ -13,6 +13,7 @@ import pytest
 
 from main import assemble_server
 from sessions import VerbError
+from submission_events import EventProof, EventWatermark
 from test_spawn_wip_cap import HOST
 from test_thread_brief import OPERATOR
 from test_thread_registry import ENABLED, UNKNOWN
@@ -141,6 +142,8 @@ class Peer:
         self.tmux, self.peers = tmux, {"peer": None}
 
     def known(self, host): return host == "peer"
+
+    def is_online(self, host): return host == "peer"
 
     async def ensure_reachable(self, _host, _operation): return None
 
@@ -553,6 +556,68 @@ async def test_a_start_that_settles_after_a_restart_is_counted(env):
     outcome, = await rows(env.store, "SELECT state FROM v2_spawn_outcomes")
     assert outcome["state"] == "delivered"
     assert await desk.counted() == [(HOST + ":child", "Routine check")]
+
+
+class Proof:
+    """The event store: it shows the spawn's own prompt after its boundary."""
+    async def watermark(self, stream_id):
+        return EventWatermark(stream_id, 0, "reachable")
+
+    async def wait(self, stream_id, **_kwargs):
+        return EventProof("proven", stream_id, 0, event_id=1, event_ts="2026-12-24T00:00:00Z")
+
+    lookup = wait
+
+
+@pytest.mark.asyncio
+async def test_a_prompted_start_keeps_its_choice_through_the_refresh_before_the_paste(env):
+    """The start rewrites its intent before the paste. A daemon that stops after it still counts the seat."""
+    desk = await Desk.open(env)
+    desk.ctl.hosts, desk.ctl.submission_proof = Peer(desk.tmux), Proof()
+    settle = env.store.set_spawn_outcome
+
+    async def stopped(host, name, state, **fields):
+        if state == "delivered":
+            raise asyncio.CancelledError
+        return await settle(host, name, state, **fields)
+    env.monkeypatch.setattr(env.store, "set_spawn_outcome", stopped)
+    with pytest.raises(asyncio.CancelledError):
+        await desk.spawn(host="peer", key="late", prompt="Look.", no_thread_reason="Routine check")
+    env.monkeypatch.setattr(env.store, "set_spawn_outcome", settle)
+    reservation, = await env.store.reservations(include_expired=True)
+    intent = json.loads(reservation["payload"])
+    assert intent["brief"] and intent["delivery_receipt"]["proof_watermark_state"] == "reachable"
+    assert await desk.counted() == []
+    desk.ctl.instance_id = "next-daemon"
+
+    async def nonce(*_args):
+        return True, reservation["nonce"]
+    env.monkeypatch.setattr(desk.ctl, "_tmux_nonce", nonce)
+    await change(env.store, "UPDATE v2_stream_reservations SET expires_at=0")
+    for _ in range(2):
+        await desk.ctl.reconcile_spawn_intents()
+        outcome, = await rows(env.store, "SELECT state,delivery_evidence FROM v2_spawn_outcomes")
+        assert outcome["state"] == "delivered"
+        assert await desk.counted() == [("peer:child", "Routine check")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", ["shadow", "filing"])
+async def test_a_ledger_that_fails_after_reading_the_switch_asks_nothing(env, late):
+    desk = await Desk.open(env)
+    # The next daemon on the same store.
+    ledger = assemble_server(store=env.store, sessions=desk.sessions, spawnctl=desk.ctl, local_host=HOST).thread_ledger
+    ledger.server.assistant_composite = desk.server.assistant_composite
+    read = []
+
+    async def broken(*_args, **_kwargs):
+        read.append(ledger.start_required)
+        raise RuntimeError("late failure")
+    env.monkeypatch.setattr(*((ledger.shadow, "start") if late == "shadow" else (ledger, "reconcile_deferred_tag_filing")), broken)
+    await ledger.initialize()
+    assert read == [True] and ledger.available is False and ledger.init_error == "RuntimeError: late failure"
+    assert desk.ctl.start_threads.ledger is ledger
+    assert (await desk.spawn())["type"] == "spawn.ok"
 
 
 @pytest.mark.asyncio

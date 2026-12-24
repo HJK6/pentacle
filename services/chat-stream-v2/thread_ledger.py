@@ -1036,6 +1036,7 @@ class ThreadLedger:
             self.available = True
         except Exception as exc:
             self.init_error = f"{type(exc).__name__}: {exc}"
+            self.start_required = False
             log.exception("subsystem=thread_ledger action=initialize_failed")
         finally:
             self._ready.set()
