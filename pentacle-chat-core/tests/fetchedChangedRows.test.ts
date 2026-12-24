@@ -6,6 +6,8 @@ import {
   applyFetchedStreamEvents,
   initialPentacleStreamState,
   reconcileOptimisticSendWithServerEvent,
+  replaceThreadOrigins,
+  selectSessionDetail,
   sendOptimisticMessage,
   type ChatAttachment,
   type PentacleEvent,
@@ -74,6 +76,35 @@ for (const [mode, options] of Object.entries(modes)) {
     for (const page of [rows(85, 100), rows(37, 100), rows(100, 100)]) {
       assert.equal(applyFetchedStreamEvents(state, wire(page), options), state);
     }
+  });
+
+  test(`the same labelled page again returns the same state, ${mode}`, () => {
+    const page = (thread: string) => [1, 2].map((seq) => row(seq, { raw: { assistant_composite: true,
+      thread_origin: { direction: 'for', thread_ids: [thread] } } }));
+    const labels = (state: PentacleStreamState) => selectSessionDetail(state, STREAM_ID,
+      { visibleCount: 'all', emitRenderTelemetry: false })!.transcriptItems.map((item) => item.threadOrigin);
+    const first = page(`thr-${'a'.repeat(32)}`);
+    const plain = open([]);
+    const assistant = { ...plain, sessions: plain.sessions.map((session) => ({ ...session, session_kind: 'assistant_composite' as const })) };
+    // The label step takes the evidence out of the held rows; the page still carries it.
+    const state = replaceThreadOrigins(applyFetchedStreamEvents(assistant, first, options), STREAM_ID, first);
+    assert.equal(applyFetchedStreamEvents(state, wire(first), options), state);
+    assert.equal(replaceThreadOrigins(state, STREAM_ID, wire(first)), state);
+    assert.deepEqual(labels(state), Array(2).fill({ direction: 'for', threadIds: [`thr-${'a'.repeat(32)}`] }));
+
+    const other = page(`thr-${'b'.repeat(32)}`);
+    const next = replaceThreadOrigins(applyFetchedStreamEvents(state, wire(other), options), STREAM_ID, wire(other));
+    assert.deepEqual(labels(next), Array(2).fill({ direction: 'for', threadIds: [`thr-${'b'.repeat(32)}`] }));
+  });
+
+  test(`a page changes only its own chat, also when another holds the same sequences, ${mode}`, () => {
+    const other = rows(1, 3).map((event) => ({ ...event, stream_id: 'fixture:other', session_id: 'fixture:other', text: 'Other' }));
+    const before = applyFetchedStreamEvents(open(rows(1, 3)), other);
+    const after = applyFetchedStreamEvents(before, wire([row(1), row(2, { text: 'Second row' }), row(3)]), options);
+    const of = (state: PentacleStreamState, id: string) => state.events.filter((event) => event.stream_id === id);
+    assert.deepEqual(of(after, STREAM_ID).map((event) => event.text), ['Row 1', 'Second row', 'Row 3']);
+    of(after, 'fixture:other').forEach((event, index) => assert.equal(event, of(before, 'fixture:other')[index]));
+    assert.equal(after.eventContentVersionByStream?.['fixture:other'], before.eventContentVersionByStream?.['fixture:other']);
   });
 }
 

@@ -2736,16 +2736,16 @@ export function applyFetchedStreamEvents(
     ...requestedStreamIds,
     ...acceptedIncoming.map((event) => event.stream_id),
   ]);
+  const heldByStream = selectPentacleDerivedEventIndex(state).byStream;
   const events = dedupeRecentEventsByStream(
-    [...state.events, ...keepUnchangedRows(state.events, acceptedIncoming).map(freezeEventInDev)],
+    [...state.events, ...keepUnchangedRows(heldByStream, acceptedIncoming).map(freezeEventInDev)],
     limit,
     uncappedStreamIds(state),
   );
 
   let eventContentVersionByStream = state.eventContentVersionByStream ?? {};
   let mutated = false;
-  for (const streamId of changedStreamIds(state.events, events)) {
-    if (!acceptedTouchedStreamIds.has(streamId)) continue;
+  for (const streamId of changedStreamIds(acceptedTouchedStreamIds, heldByStream, events)) {
     if (!mutated) {
       eventContentVersionByStream = { ...eventContentVersionByStream };
       mutated = true;
@@ -3007,34 +3007,56 @@ function sameContent(left: unknown, right: unknown): boolean {
     && Object.keys(b).every((key) => key in a || b[key] === undefined);
 }
 
+// The label step (replaceThreadOrigins) reads the evidence from the page and takes it
+// out of the held row, so a page that carries it again says nothing new.
+function withoutTakenOrigin(event: PentacleEvent, held: PentacleEvent): PentacleEvent {
+  if (!event.raw || !('thread_origin' in event.raw) || (held.raw && 'thread_origin' in held.raw)) return event;
+  const { thread_origin: _taken, ...raw } = event.raw;
+  return { ...event, raw };
+}
+
 // Fetched rows as they go into the store: a row that says the same as the held
 // one, or only previews it, is the held one. An event reference that survives
 // means unchanged content, so a page read again changes nothing.
 function keepUnchangedRows(
-  heldEvents: readonly PentacleEvent[],
+  heldByStream: ReadonlyMap<string, readonly PentacleEvent[]>,
   incoming: readonly PentacleEvent[],
 ): PentacleEvent[] {
-  const rowKey = (event: PentacleEvent) => `${event.stream_id} ${liveEventDedupeKey(event)}`;
-  const incomingKeys = new Set(incoming.map(rowKey));
-  const heldByKey = new Map<string, PentacleEvent>();
-  for (const event of heldEvents) {
-    const key = rowKey(event);
-    if (incomingKeys.has(key)) heldByKey.set(key, event);
+  const heldRows = new Map<string, Map<string | null, PentacleEvent | undefined>>();
+  for (const event of incoming) {
+    const rows = heldRows.get(event.stream_id) ?? new Map<string | null, PentacleEvent | undefined>();
+    heldRows.set(event.stream_id, rows.set(liveEventDedupeKey(event), undefined));
+  }
+  for (const [streamId, rows] of heldRows) {
+    for (const event of heldByStream.get(streamId) ?? []) {
+      const key = liveEventDedupeKey(event);
+      if (rows.has(key)) rows.set(key, event);
+    }
   }
   return incoming.map((event) => {
-    const held = heldByKey.get(rowKey(event));
-    return held && (sameContent(event, held) || isPreviewOf(event, held)) ? held : event;
+    const held = heldRows.get(event.stream_id)?.get(liveEventDedupeKey(event));
+    return held && (sameContent(withoutTakenOrigin(event, held), held) || isPreviewOf(event, held)) ? held : event;
   });
 }
 
-// Streams that hold an event they did not hold before, or another number of them.
-function changedStreamIds(before: readonly PentacleEvent[], after: readonly PentacleEvent[]): Set<string> {
-  const held = new Set(before);
-  const changed = new Set<string>();
+// Which of these streams hold an event they did not hold before, or another number of them.
+function changedStreamIds(
+  streamIds: ReadonlySet<string>,
+  heldByStream: ReadonlyMap<string, readonly PentacleEvent[]>,
+  after: readonly PentacleEvent[],
+): Set<string> {
+  const held = new Set<PentacleEvent>();
   const counts = new Map<string, number>();
-  for (const event of before) counts.set(event.stream_id, (counts.get(event.stream_id) ?? 0) - 1);
+  for (const streamId of streamIds) {
+    const rows = heldByStream.get(streamId) ?? [];
+    for (const event of rows) held.add(event);
+    counts.set(streamId, -rows.length);
+  }
+  const changed = new Set<string>();
   for (const event of after) {
-    counts.set(event.stream_id, (counts.get(event.stream_id) ?? 0) + 1);
+    const count = counts.get(event.stream_id);
+    if (count === undefined) continue;
+    counts.set(event.stream_id, count + 1);
     if (!held.has(event)) changed.add(event.stream_id);
   }
   for (const [streamId, difference] of counts) if (difference !== 0) changed.add(streamId);
