@@ -727,6 +727,8 @@ const SCENARIOS = [
   ['next-question-note', require('./next_lanes_scenarios').nextQuestionNote],
   ['next-question-focus', require('./next_lanes_scenarios').nextQuestionFocus],
   ['next-question-uncertain', require('./next_lanes_scenarios').nextQuestionUncertain],
+  // The feed scenario starts with no earlier lane updates. The lane-links fixture publishes a real update.
+  ['next-lanes-updates', require('./next_lanes_updates_scenario').nextLanesUpdates],
   ['next-lane-links', require('./next_lanes_e6_scenario').nextLaneLinks],
   ['next-lanes-phone', require('./next_lanes_phone_scenario').nextLanesPhone],
   ['next-lane-data-recovery', require('./next_lanes_late_scenarios').nextLaneDataRecovery],
@@ -735,8 +737,6 @@ const SCENARIOS = [
   ['next-new-chat-parity', require('./next_scenarios').newChatParity],
   ['next-restricted-default-account', require('./next_scenarios').restrictedDefaultAccount],
   ['design-retention', require('../design_retention_probe.cjs').scenario],
-  // Seeds its own lanes into a stopped daemon and restores the daemon's state before closed-chat-slot.
-  ['next-lanes-updates', require('./next_lanes_updates_scenario').nextLanesUpdates],
   ['closed-chat-slot', closedChatSlot],
   // Host-restart walk runs LAST: it tears the host process (and briefly the
   // daemon) down, so it must not disturb the deterministic scenarios above.

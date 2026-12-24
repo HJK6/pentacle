@@ -862,8 +862,7 @@ async function nextQuestionAnswerRun(ctx, ownedIds, hooks) {
   await wait(ctx, `document.querySelector('.lanes-card')?.hidden === true`, 'lanes card closes with the typed answer draft');
   await ctx.session.click('[aria-label="Atlas"]');
   await wait(ctx, `document.querySelector('.lanes-card')?.hidden === false`, 'lanes card reopens after preserving the typed draft');
-  await clickLane(ctx, lane.inventory.lane_id);
-  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'`, 'answer lane reopens');
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'`, 'the reopened card is back on the answer lane');
   await wait(ctx, `!!document.querySelector('.next-question-card[data-question-id="${first.question_id}"]')
     || !!document.querySelector('.next-question-card[data-question-id="${second.question_id}"]')`, 'a lane question card remounts after close');
   const remountedCardId = await ctx.session.eval(`document.querySelector('.next-question-card')?.dataset.questionId || null`);

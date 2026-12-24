@@ -221,6 +221,9 @@ async function nextLanesUpdates(ctx) {
       { unseen: settled?.filter(([, mark]) => mark === null) });
   } finally {
     await restore();
+    await session.send('Page.navigate', { url: ctx.url });
+    await session.waitFor(`location.href === ${q(ctx.url)} && document.readyState === 'complete'
+      && !!document.getElementById('session-list')`, { timeoutMs, label: 'classic fixture restored' });
   }
 }
 

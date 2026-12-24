@@ -1006,7 +1006,8 @@ module.exports.fluidTwoChats = isolated(async ctx => {
   const secondSlot = (await fluidRead(s)).streams.chat2;
   await s.eval(`(() => {
     const link = document.createElement('button'); link.textContent='Synthetic Design link';
-    link.dataset.nextDesignLink='/next/design'; link.className='fluid-test-link';
+    link.dataset.nextDesignLink='/next/design';
+    link.dataset.nextDashboardLink='design:/next/design'; link.className='fluid-test-link';
     document.querySelector('${pane('chat2')} .thread-inner').append(link); return true;
   })()`);
   await s.click('.fluid-test-link');
