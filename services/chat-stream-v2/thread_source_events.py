@@ -32,7 +32,7 @@ NOTICE_KINDS = frozenset({
     "account_control_closed_input", "account_control_exempt", "account_control_input_refused",
     "account_control_limit_reached", "account_control_parent", "account_control_spawn_refused",
     "account_control_summary", "account_pool_cap_warning", "account_pool_meter_problem",
-    "account_pool_meter_recovered", "assistant_composite_authority", "assistant_composite_authority_request",
+    "account_pool_meter_recovered", "account_shared_rules_missing", "assistant_composite_authority", "assistant_composite_authority_request",
     "assistant_lane_ruling_request", "codex_capacity_exhausted", "dispatch_no_reply", "assistant_filing_deferred", "external_work_due",
     "fd_turn_budget", "fleet_check_fault", "fleet_gap", "gate_queue", "guidance_batch", "heartbeat_silence", "operator_close_children", "owed_due", "reconciler",
     "screen_lease_contended", "screen_lease_revoked", "send_swept", "spawn_delivery_failed",

@@ -19,7 +19,8 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from provider_accounts import AccountError, Registry, _component, _mkdir, _private, environment, write_private_json
+from provider_accounts import (AccountError, Registry, _component, _mkdir, _private, environment, link_shared_rules,
+    shared_rules_finding, write_private_json)
 from provider_account_native import (
     adopt, claude_identity, claude_observation, codex_observation, enroll, native_login, verify_binary,
     native_run, classify_error, minimal_turn,
@@ -407,7 +408,9 @@ class NativeHost:
                 if action=="verify-artifact":
                     from provider_cli_artifact import verify
                     if not active or active.generation!=expected_generation: raise AccountError("account_login_generation_stale")
-                    return verify(active,cell,pin,run=self.run)
+                    proof=verify(active,cell,pin,run=self.run)
+                    finding=shared_rules_finding(active.home) if provider=="claude" else None
+                    return {**proof,"shared_rules":finding} if finding else proof
                 identity={"provider":provider,"alias":alias,"expected_generation":expected_generation,"generation":generation}
                 if action.startswith("repin-reconcile"):
                     return self._reconcile_repin(action,active,cell,identity,operation_id,pin,reconcile)
@@ -498,6 +501,10 @@ class NativeHost:
                         model=model, effort=effort, cwd=cell["cwd"], test_profile=profile, manifest=cell.get("bootstrap", {}), run=self.run,
                         before_activate=before_activate if pin is not None else None)
                 result = identity | {"state": "done", "outcome": "ok", "binding": bound.public()}
+                # Linked only now: the login's exact-answer turn runs without the rules.
+                # A fault goes into the answer, because the daemon reads stderr with it.
+                if provider == "claude" and not link_shared_rules(bound.home):
+                    result["shared_rules"] = "link_failed"
                 if pin is not None:
                     self.registry._validate_home(bound)
                     observed=self.observation(bound)

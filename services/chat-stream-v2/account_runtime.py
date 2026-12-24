@@ -612,18 +612,22 @@ class AccountRuntime:
         if row.get("account_binding"): await self.run(lambda accounts:accounts.bind_session(row))
 
     async def admit_launch(self, row, *, message=None, new_effect=False):
-        """Read-only host verification, then one serialized durable launch decision."""
+        """Read-only host verification, then one serialized durable launch decision.
+
+        Returns a warning for the start answer when the account folder lacks the shared rules.
+        """
         if not row.get("account_binding"): return
         from account_pool_control import write_admitted_seat_override
         from provider_cli_pin import check, digest, canonical,consumer_current
         message = message or {}
         binding=Binding.from_public(row["account_binding"])
         pin=await self.run(lambda a:check(a,binding))
-        proof=None
+        proof=finding=None
         if pin is not None:
             if self.executor is None: raise AccountError("provider_cli_verification_unavailable")
             async with self.executor._host_locks.setdefault(binding.host,asyncio.Lock()):
                 proof=await self.executor.verify_artifact(binding,pin)
+                finding=self.executor.shared_rules.get(binding.key)
         async with self.pin_lock:
             def commit(a):
                 from account_store import transaction
@@ -696,6 +700,21 @@ class AccountRuntime:
             except AccountError as exc:
                 await self.record_spawn_refusal(message, exc)
                 raise
+        return await self._warn_shared_rules(binding,finding) if finding else None
+
+    async def _warn_shared_rules(self,binding,finding):
+        """Tell the log, the front desk and the caller. A missing file never stops a start."""
+        log.warning("subsystem=provider_accounts bug_ref=claude_seat_start_rules action=shared_rules_%s host=%s provider=%s account=%s generation=%s",
+            finding,binding.host,binding.provider,binding.alias,binding.generation)
+        def record(a):
+            import account_notices
+            from account_store import transaction
+            with transaction(a.conn):
+                account_notices.shared_rules(a.conn,self._primary_pair_conn(a.conn),binding,finding)
+        try: await self.run(record,settle_on_cancel=True)
+        except Exception: log.exception("shared rules notice was not filed for host=%s account=%s",binding.host,binding.alias)
+        return (f"This seat starts without the shared rules: the CLAUDE.md of its account folder on {binding.host} "
+                +("is missing." if finding=="missing" else "is a link that leads nowhere."))
 
     @staticmethod
     def key(binding):

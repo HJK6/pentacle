@@ -114,6 +114,28 @@ def _mkdir(path: Path) -> None:
     _private(path, directory=True)
 
 
+def _shared_rules(home: str) -> tuple[str, str]:
+    """The user's shared Claude rules on this machine, and their place in an account home."""
+    return os.path.expanduser("~/.claude/CLAUDE.md"), os.path.join(home, "CLAUDE.md")
+
+
+def link_shared_rules(home: str) -> bool:
+    """Give a new Claude home the shared rules. False only when a needed link could not be made."""
+    source, target = _shared_rules(home)
+    if os.path.lexists(target) or not os.path.isfile(source): return True
+    try: os.symlink(source, target)
+    except OSError: return False
+    return True
+
+
+def shared_rules_finding(home: str) -> str | None:
+    """Why a Claude home starts without the shared rules; None when there is nothing to report."""
+    source, target = _shared_rules(home)
+    if os.path.isfile(target): return None
+    if os.path.islink(target): return "broken"
+    return "missing" if os.path.isfile(source) else None
+
+
 @dataclass(frozen=True)
 class Binding:
     provider: str

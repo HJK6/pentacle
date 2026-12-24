@@ -3907,6 +3907,7 @@ class SpawnCtl:
             # An explicitly reused name is a fresh pane, with its own Enter budget.
             self._native_trust_entered.discard(f"{host}:{name}")
         account_runtime = getattr(self, "account_runtime", None)
+        rules_warning = None
         if account_runtime is not None and not open_flds.get("account_binding"):
             if (msg.get("command") or not provider) and await account_runtime.enrolled(host):
                 raise VerbError("managed_command_forbidden","retained managed enrollment forbids raw commands")
@@ -3922,7 +3923,7 @@ class SpawnCtl:
                     **_launch_payload(msg), **({"_pool_spawn_override": override} if override else {}),
                     **({"_account_resume_source": resume_source} if resume_source else {}),
                 }
-                await account_runtime.admit_launch({**open_flds, "host":host, "stream_id":f"{host}:{name}"},
+                rules_warning = await account_runtime.admit_launch({**open_flds, "host":host, "stream_id":f"{host}:{name}"},
                     message=admission_message, new_effect=True)
             except AccountError as exc:
                 raise VerbError(str(exc), exc.detail, **exc.context) from None
@@ -4030,6 +4031,8 @@ class SpawnCtl:
         if admission is not None and msg.get("schema") == "SpawnRequestV2" and not admission.done():
             accepted = self._starting_spawn_reply(host, name, request_id, "admitted", delivery_receipt)
             accepted["session"].update(session | resolution)
+            if rules_warning:
+                accepted["warnings"] = [rules_warning]
             idempotency_key = str(msg.get("idempotency_key") or request_id).strip()
             if idempotency_key:
                 accepted.update(await self._admitted_for_key(host, idempotency_key))
@@ -4314,6 +4317,7 @@ class SpawnCtl:
             **({"model_routing": decision} if decision else {}),
             "session": {**session, **resolution, "state": "ready", "bootstrap_state": "ready"},
             "initial_prompt_delivery": receipt,
+            **({"warnings": [rules_warning]} if rules_warning else {}),
         }
         # AC9 truthful reconcile: enumerate every session admitted for this key so
         # a success can never under-report duplicates. The atomic claim guarantees
