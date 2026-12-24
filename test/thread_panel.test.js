@@ -1229,6 +1229,7 @@ test('media withdrawal at fresh show never sends the caption alone or loses the 
 
 function installVoiceCapture(page, onCapture = () => {}) {
   const env = page.doc.defaultView;
+  Object.defineProperty(page.doc, 'hidden', { configurable: true, value: false });
   env.isSecureContext = true;
   env.navigator.mediaDevices = {getUserMedia: async constraints => { onCapture(constraints); return {getTracks: () => []}; }};
   env.AudioContext = class {

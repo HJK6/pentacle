@@ -191,9 +191,11 @@ const DEVICE_GONE_ERRORS = new Set(['OverconstrainedError', 'NotFoundError']);
 // `getDeviceId` returns the chosen input id or null for the browser default.
 // `onDeviceFailure(deviceId)` reports a chosen input that has gone away;
 // `onCaptureStart()` lets the caller refresh device labels after permission.
+// `start(allowed)` asks once the microphone is open, and again once audio runs,
+// whether it may still record. `recheck()` asks while audio is still starting.
 function createBrowserRecorder(env = globalThis, { getDeviceId = () => null, onDeviceFailure, onCaptureStart } = {}) {
   let stream; let context; let source; let analyser; let samples; let processor; let recorder; let chunks; let started;
-  let interrupted; let onInterrupted; let captureDone; let trackListeners = [];
+  let interrupted; let onInterrupted; let captureDone; let trackListeners = []; let recheck;
   async function cleanup() {
     for (const [track, listener] of trackListeners) track.removeEventListener?.('ended', listener);
     trackListeners = [];
@@ -205,11 +207,14 @@ function createBrowserRecorder(env = globalThis, { getDeviceId = () => null, onD
   }
   return {
     setInterruptionHandler(handler) { onInterrupted = handler; },
-    async start() {
+    recheck() { recheck?.(); },
+    async start(allowed) {
+      const check = () => { if (allowed && !allowed()) throw new Error('Recording is no longer allowed.'); };
       try {
         const deviceId = getDeviceId() || null;
         try { stream = await env.navigator.mediaDevices.getUserMedia({ audio: audioConstraint(deviceId) }); }
         catch (error) { if (deviceId && DEVICE_GONE_ERRORS.has(error?.name)) onDeviceFailure?.(deviceId); throw error; }
+        check();
         onCaptureStart?.();
         chunks = []; interrupted = false;
         for (const track of stream.getTracks()) {
@@ -218,7 +223,12 @@ function createBrowserRecorder(env = globalThis, { getDeviceId = () => null, onD
         }
         const AudioContext = env.AudioContext || env.webkitAudioContext;
         if (!AudioContext) throw new Error('Audio capture and metering are unavailable in this browser.');
-        context = new AudioContext(); await context.resume();
+        context = new AudioContext();
+        await (allowed ? new Promise((resolve, reject) => {
+          recheck = () => { try { check(); } catch (error) { reject(error); } };
+          context.resume().then(resolve, reject);
+        }) : context.resume());
+        recheck = null; check();
         source = context.createMediaStreamSource(stream);
         analyser = context.createAnalyser(); analyser.fftSize = 2048;
         samples = new Float32Array(analyser.fftSize);
@@ -241,7 +251,7 @@ function createBrowserRecorder(env = globalThis, { getDeviceId = () => null, onD
           source.connect(processor); processor.connect(context.destination);
         }
         started = nowMs(env);
-      } catch (error) { await cleanup(); throw error; }
+      } catch (error) { recheck = null; await cleanup(); throw error; }
     },
     poll() {
       if (!analyser) return { level: 0, durationMs: 0 };

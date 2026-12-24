@@ -10,6 +10,7 @@ const { createDraftClaim, ALREADY_SENDING } = require('./draft_claim');
 
 const MAX_TEXTAREA_HEIGHT = 160;
 const VOICE_SAMPLE_MS = 70;
+const HIDDEN_START = 'Recording did not start because the page was hidden.';
 const VOICE_VISIBLE_BARS = 110;
 const VOICE_BUBBLE_BARS = 22;
 const ATTACHMENT_LIMIT = 5;
@@ -671,6 +672,7 @@ function mountComposer({
 
   function onVisibilityChange() {
     if (document.hidden && voicePhase === 'recording') void finishVoice('interrupted');
+    else if (voicePhase === 'starting') capture.recheck?.();
   }
 
   async function startVoice() {
@@ -699,6 +701,13 @@ function mountComposer({
     voicePhase = 'starting';
     const generation = ++voiceGeneration;
     startInterrupted = false;
+    let hidden = false;
+    // Nothing records unseen, or for a box that is gone or was cancelled.
+    const allowed = () => {
+      if (generation !== voiceGeneration) return false;
+      hidden ||= document.hidden;
+      return !hidden;
+    };
     makeStartingPanel();
     micButton.disabled = true;
     const interrupted = () => {
@@ -708,11 +717,12 @@ function mountComposer({
     capture.setInterruptionHandler?.(interrupted);
     document.addEventListener('visibilitychange', onVisibilityChange);
     try {
-      await capture.start();
-      if (generation !== voiceGeneration) {
+      await capture.start(allowed);
+      if (!allowed()) {
         await capture.discard();
         releaseCapture();
         restoreComposer();
+        if (hidden) setError(HIDDEN_START);
         return;
       }
       voicePhase = 'recording';
@@ -729,7 +739,7 @@ function mountComposer({
       }
       releaseCapture();
       restoreComposer();
-      setError(reason instanceof Error ? reason.message : 'Voice recording failed.');
+      setError(hidden ? HIDDEN_START : reason instanceof Error ? reason.message : 'Voice recording failed.');
     }
   }
 
@@ -836,6 +846,7 @@ function mountComposer({
       finally { releaseCapture(); restoreComposer(); }
     } else if (phase === 'starting' || phase === 'stopping') {
       // The pending start/stop owns recorder cleanup and checks the generation.
+      capture.recheck?.();
       voicePanel.hidden = true;
       voicePanel.replaceChildren();
       controls.hidden = false;

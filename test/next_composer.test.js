@@ -13,7 +13,7 @@ const {
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered, replyTarget } = {}) {
-  const dom = new JSDOM('<!doctype html><body><div id="host"></div><div id="thread"></div></body>');
+  const dom = new JSDOM('<!doctype html><body><div id="host"></div><div id="thread"></div></body>', { pretendToBeVisual: true });
   const document = dom.window.document;
   const timers = new Map();
   const calls = [];
