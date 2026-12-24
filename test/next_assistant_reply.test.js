@@ -1205,7 +1205,7 @@ async function narrow(s) {
   if (s.$(s.pane).hidden) await back(s);
 }
 async function leave(s) {
-  s.$('.rail [aria-label="Lanes"]').click();
+  s.$('.rail [aria-label="Atlas"]').click();
   await eventually(() => s.$(s.pane).hidden, 'assistant chat hidden');
 }
 async function back(s) {
