@@ -315,14 +315,17 @@ terminalize a pending notice to obtain fresh debt delivery.
 
 ## Where a wait for proof reads
 
-A send or tell that waits for its USER event polls the history reader, not the
-writer, so a wait does not hold up other writes. A prompt found there counts:
-the reader only sees committed rows. A missing one never does: the reader may be
-behind a write that is still queued. The question that ends a wait as unproved
-therefore goes to the writer, behind every write queued before it. Where a limit
-cuts reads off, the last 0.5 s (`PROOF_WRITER_RESERVE_S`) is kept for it. A poll
-the reader has not answered after 0.1 s (`PROOF_READER_WAIT_S`), and any read
-that fails there, goes to the writer at once. Single lookups stay on the writer.
+Only the writer decides whether a send or tell that waits for its USER event is
+proved, for yes and for no. A row committed a moment later can take a match
+away, so what the history reader sees is a hint. The wait polls that reader, to
+keep the writer free, and asks the writer the same question when the reader's
+rows would end the wait. If the writer does not agree, the wait goes on.
+
+In the last 0.5 s (`PROOF_WRITER_RESERVE_S`) of a wait whose limit cuts reads
+off, and at the limit of the others, only the writer is asked, behind every
+write queued before the question. A poll also goes to the writer at once when
+the history reader has other work, such as opening a chat, has not answered
+after 0.1 s (`PROOF_READER_WAIT_S`), or fails. Single lookups stay on the writer.
 
 ## Proof-pending settlement
 

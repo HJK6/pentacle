@@ -3338,7 +3338,7 @@ from store_voice_operations import VoiceOperationsStoreMixin, DDL as VOICE_OPERA
 
 
 class StoreReadBusy(RuntimeError):
-    """The reader already has four waiting calls."""
+    """The reader has four waiting calls, or any other work when the caller wants it idle."""
 
 
 class _StoreReadExpired(TimeoutError):
@@ -4245,8 +4245,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             time.monotonic() - submitted, running)
             raise FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline") from None
 
-    async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
-        """Run a materialized history callback with an optional monotonic deadline at dequeue."""
+    async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None,
+                           only_idle: bool = False) -> Any:
+        """Run a materialized history callback with an optional monotonic deadline at dequeue.
+
+        With `only_idle` it raises `StoreReadBusy` when the reader has any other work."""
         if self._history_binding is None:
             task = asyncio.current_task()
             cancellations = task.cancelling() if task is not None else 0
@@ -4260,9 +4263,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return _materialize_history_result(fn(conn))
 
             return await self.submit(checked)
-        return await self._read(self._history, fn, deadline=deadline)
+        return await self._read(self._history, fn, deadline=deadline, only_idle=only_idle)
 
-    async def _read(self, reader, fn, *, deadline, fenced=False):
+    async def _read(self, reader, fn, *, deadline, fenced=False, only_idle=False):
         if not self._shareable:
             return await self.submit(fn)
         actor = None if fenced else host_transfer.actor_context.get()
@@ -4282,6 +4285,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         with self._read_ready:
             if self._thread is None or self._closing:
                 raise RuntimeError("store is not running")
+            if only_idle and (reader.active or reader.queue):
+                raise StoreReadBusy("store reader has other work")
             # Reserve the head for execution even before an idle worker pops it.
             if reader is self._advisory and len(reader.queue) >= 4 + (not reader.active):
                 raise StoreReadBusy("store reader queue is full")
@@ -10581,8 +10586,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     ) -> list[dict[str, Any]] | None:
         """The same rows from the history reader's committed snapshot, off the writer.
 
-        None when that reader has no answer within `wait_s`: there is none, it is
-        busy or it failed. The caller then asks the writer."""
+        Only a hint: a row committed a moment later can take a match away. None when
+        that reader has no answer within `wait_s`: there is none, it has other work,
+        such as opening a chat, or it failed. The caller then asks the writer."""
         if not self._shareable or self._history_binding is None:
             return None
         snapshot = self._proof_tail_snapshot(
@@ -10590,10 +10596,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             physical_send=physical_send)
         if snapshot is None:
             return []
+        deadline = time.monotonic() + wait_s
+
+        @wraps(snapshot)
+        def timely(conn):
+            # The reader's connection may have opened only now.
+            if time.monotonic() >= deadline:
+                raise TimeoutError("proof read expired before execution")
+            return snapshot(conn)
         try:
             async with asyncio.timeout(wait_s):
-                return await self.read_history(snapshot, deadline=time.monotonic() + wait_s)
-        except TimeoutError:
+                return await self.read_history(timely, deadline=deadline, only_idle=True)
+        except (TimeoutError, StoreReadBusy):
             return None
         except Exception:
             if not self._proof_reader_failed:

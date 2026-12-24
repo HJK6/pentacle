@@ -1997,12 +1997,13 @@ class Comms:
             # (claude_jsonl_norm subtype queued-command), the direct analogue of
             # codex's native-queue proof — a genuinely-queued message becomes a
             # confirmed landing rather than an inferred committed_pending_proof.
+            final = time.monotonic() >= deadline
             if provider in ("codex", "claude") and await self._submission_event_proven(
-                stream_id, body, watermark, final=False,
+                stream_id, body, watermark, final=final,
             ):
                 return True
             if time.monotonic() >= deadline:
-                return provider in ("codex", "claude") and await self._submission_event_proven(
+                return not final and provider in ("codex", "claude") and await self._submission_event_proven(
                     stream_id, body, watermark)
             await asyncio.sleep(SUBMISSION_EVIDENCE_POLL_S)
 
@@ -2167,12 +2168,15 @@ class Comms:
             source = getattr(timing, "physical_send", None)
             if source is not None:
                 send_proof["physical_send"] = (*source, body)
-        tail = await proof_tail(
-            self.store, stream_id, final=final, limit=500, after_daemon_seq=watermark, **send_proof,
-        )
-        matches = [event for event in tail
-            if self._daemon_seq(event) > watermark
-            and self._tail_event_matches_submission(event, stream_id, body)]
+
+        def matching(tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [event for event in tail
+                if self._daemon_seq(event) > watermark
+                and self._tail_event_matches_submission(event, stream_id, body)]
+        matches = matching(await proof_tail(
+            self.store, stream_id, final=final, ends=lambda tail: bool(matching(tail)),
+            limit=500, after_daemon_seq=watermark, **send_proof,
+        ))
         system_matches = [event for event in matches if event.get("kind") == "SYSTEM"]
         if system_matches:
             return len(system_matches) == 1

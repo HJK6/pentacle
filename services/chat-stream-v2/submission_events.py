@@ -8,6 +8,7 @@ event from the stream's authoritative Store.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import re
@@ -28,8 +29,7 @@ SPAWN_SUBMISSION_PROOF_BOUND_S = 120.0
 PROOF_POLL_S = 0.25
 #: A poll waits this long for the history reader, then asks the writer.
 PROOF_READER_WAIT_S = 0.1
-#: The end of a wait for proof kept for questions to the writer, which alone may
-#: leave a prompt unproved.
+#: The last part of a wait for proof asks the writer only.
 PROOF_WRITER_RESERVE_S = 0.5
 
 # The single non-fatal wire status for a durably-committed action (paste left
@@ -93,24 +93,20 @@ def system_submission_matches(event: dict[str, Any], expected_text: str) -> bool
     )
 
 
-async def proof_tail(store: Any, stream_id: str, *, final: bool, **args: Any) -> list[dict[str, Any]]:
-    """Post-watermark rows. A found prompt counts from any committed snapshot. A
-    missing one is only worth another poll until a `final` read, on the writer,
-    has seen every write queued before it."""
+async def proof_tail(
+    store: Any, stream_id: str, *, final: bool, ends: Callable[[list[dict[str, Any]]], bool], **args: Any,
+) -> list[dict[str, Any]]:
+    """Post-watermark rows, always the writer's.
+
+    A row committed a moment later can take a match away, so the history reader
+    only says whether the writer is worth asking: when its rows would end the
+    wait (`ends`). Otherwise there is nothing yet. A `final` read skips it."""
     read = None if final else getattr(store, "read_session_event_tail_for_proof", None)
     if read is not None:
-        rows = await read(stream_id, wait_s=PROOF_READER_WAIT_S, **args)
-        if rows is not None:
-            return rows
+        hint = await read(stream_id, wait_s=PROOF_READER_WAIT_S, **args)
+        if hint is not None and not ends(hint):
+            return []
     return await store.fetch_session_event_tail_for_proof(stream_id, **args)
-
-
-def _poll_step(deadline: float) -> float:
-    """Sleep to the next poll, never past the start of the writer's reserve."""
-    remaining = deadline - time.monotonic()
-    if remaining > PROOF_WRITER_RESERVE_S:
-        remaining -= PROOF_WRITER_RESERVE_S
-    return min(PROOF_POLL_S, max(0.0, remaining))
 
 
 @dataclass(frozen=True)
@@ -144,6 +140,11 @@ class EventProof:
         }
 
 
+def _ends_wait(proof: EventProof) -> bool:
+    """A later row can still bring the initial prompt after unrelated ones."""
+    return proof.state not in {"pending", "unreachable"} and proof.reason != "initial_user_event_mismatch"
+
+
 class DurableUserEventProof:
     #: `commit_wake.ProofWake` from local ingest, wired by main; None polls only.
     proof_wake: Any = None
@@ -161,6 +162,7 @@ class DurableUserEventProof:
 
     async def _read(
         self, stream_id: str, *, after: int | None, timeout_s: float | None = None, final: bool = True,
+        ends: Callable[[Any], bool] = bool,
     ) -> tuple[str, Any, str]:
         if timeout_s is not None and float(timeout_s) <= 0:
             return "unreachable", [], "event_store_deadline_expired"
@@ -175,7 +177,7 @@ class DurableUserEventProof:
             read = (
                 self.store.fetch_session_event_watermark(stream_id)
                 if after is None else proof_tail(
-                    self.store, stream_id, final=final, limit=500, after_daemon_seq=after,
+                    self.store, stream_id, final=final, ends=ends, limit=500, after_daemon_seq=after,
                 )
             )
             result = await (
@@ -191,23 +193,29 @@ class DurableUserEventProof:
         return "reachable", result, ""
 
     async def _events(
-        self, stream_id: str, *, after: int, timeout_s: float | None = None, final: bool = True,
-    ) -> tuple[str, list[dict], str]:
-        state, events, reason = await self._read(stream_id, after=after, timeout_s=timeout_s, final=final)
+        self, stream_id: str, *, after: int, decide: Callable[[list[dict]], EventProof],
+        timeout_s: float | None = None, final: bool = True,
+    ) -> EventProof:
+        """What `decide` makes of the rows after `after`."""
+        def rows(events: Any) -> list[dict]:
+            # UI projection can expose an unproven native TELL as literal USER.
+            # That display choice must not promote its transport proof eligibility.
+            return (
+                [
+                    {**event, "kind": "TELL"}
+                    if event.get("kind") == "USER" and isinstance(event.get("raw"), dict)
+                       and event["raw"].get("input_source_kind") == "TELL" else event
+                    for event in events
+                    if isinstance(event, dict) and self._seq(event) > after
+                ]
+                if isinstance(events, list) else []
+            )
+        state, events, reason = await self._read(
+            stream_id, after=after, timeout_s=timeout_s, final=final,
+            ends=lambda events: _ends_wait(decide(rows(events))))
         if state != "reachable":
-            return state, [], reason
-        # UI projection can expose an unproven native TELL as literal USER.
-        # That display choice must not promote its transport proof eligibility.
-        return "reachable", (
-            [
-                {**event, "kind": "TELL"}
-                if event.get("kind") == "USER" and isinstance(event.get("raw"), dict)
-                   and event["raw"].get("input_source_kind") == "TELL" else event
-                for event in events
-                if isinstance(event, dict) and self._seq(event) > after
-            ]
-            if isinstance(events, list) else []
-        ), ""
+            return EventProof("unreachable", stream_id, after, reason=reason)
+        return decide(rows(events))
 
     async def watermark(self, stream_id: str) -> EventWatermark:
         """Take one watermark snapshot.
@@ -271,11 +279,14 @@ class DurableUserEventProof:
                 "unreachable", stream_id, watermark.daemon_seq,
                 reason=watermark.reason or "event_watermark_unreachable",
             )
-        state, events, reason = await self._events(
+        return await self._events(
             stream_id, after=watermark.daemon_seq, timeout_s=timeout_s, final=final,
+            decide=lambda events: self._decide(events, stream_id, expected_text, watermark),
         )
-        if state != "reachable":
-            return EventProof("unreachable", stream_id, watermark.daemon_seq, reason=reason)
+
+    def _decide(
+        self, events: list[dict], stream_id: str, expected_text: str, watermark: EventWatermark,
+    ) -> EventProof:
         system_matches = [event for event in events
             if self._seq(event) > watermark.daemon_seq
             and str(event.get("stream_id") or stream_id) == stream_id
@@ -329,23 +340,26 @@ class DurableUserEventProof:
         # The commit signal is only a faster wake; the poll stays the fallback.
         wake = self.proof_wake
         seen = wake.subscribe(stream_id) if wake is not None else None
+        final = True
         try:
             while True:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                # Only the writer's answer may leave the prompt unproved.
+                if remaining <= 0 and final:
                     return observed
+                final = remaining <= PROOF_WRITER_RESERVE_S
                 observed = await self.lookup(
                     stream_id,
                     expected_text=expected_text,
                     watermark=watermark,
-                    timeout_s=remaining,
-                    final=remaining <= PROOF_WRITER_RESERVE_S,
+                    timeout_s=remaining if remaining > 0 else PROOF_WRITER_RESERVE_S,
+                    final=final,
                 )
-                if observed.state not in {"pending", "unreachable"}:
+                if _ends_wait(observed):
                     return observed
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= deadline and final:
                     return observed
-                step = _poll_step(deadline)
+                step = min(PROOF_POLL_S, max(0.0, deadline - time.monotonic()))
                 if seen is None:
                     await asyncio.sleep(step)
                 else:
@@ -366,56 +380,59 @@ class DurableUserEventProof:
         """
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         observed = EventProof("pending", stream_id, 0)
+        final = True
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and final:
+                return observed
+            final = remaining <= PROOF_WRITER_RESERVE_S
+            observed = await self._events(
+                stream_id, after=0, timeout_s=remaining if remaining > 0 else PROOF_WRITER_RESERVE_S, final=final,
+                decide=lambda events: self._decide_initial(events, stream_id, expected_text),
+            )
+            if _ends_wait(observed):
+                return observed
+            await asyncio.sleep(min(PROOF_POLL_S, max(0.0, deadline - time.monotonic())))
+
+    def _decide_initial(self, events: list[dict], stream_id: str, expected_text: str) -> EventProof:
         # Native argv delivery is a literal payload contract. Unlike the legacy
         # post-paste proof, it must not normalize whitespace, line endings, or
         # any other bytes before confirming Codex's first USER event.
-        expected = expected_text
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return observed
-            state, events, reason = await self._events(
-                stream_id, after=0, timeout_s=remaining, final=remaining <= PROOF_WRITER_RESERVE_S,
-            )
-            if state != "reachable":
-                observed = EventProof("unreachable", stream_id, 0, reason=reason)
+        user_events = [
+            event for event in events
+            if str(event.get("stream_id") or stream_id) == stream_id
+            and str(event.get("kind") or "") in {"USER", "TELL"}
+        ]
+        if user_events:
+            matching_events = [
+                event for event in user_events
+                if (
+                    (event.get("raw") or {}).get("peer_wire_text")
+                    if event.get("kind") == "TELL" else event.get("text")
+                ) == expected_text
+            ]
+            if not matching_events:
+                first = user_events[0]
+                return EventProof(
+                    "rejected", stream_id, 0,
+                    event_id=self._seq(first),
+                    event_ts=str(first.get("timestamp") or "") or None,
+                    reason="initial_user_event_mismatch",
+                )
+            elif len(matching_events) != 1:
+                first = matching_events[0]
+                return EventProof(
+                    "rejected", stream_id, 0,
+                    event_id=self._seq(first),
+                    event_ts=str(first.get("timestamp") or "") or None,
+                    reason="initial_user_event_not_exactly_once",
+                )
             else:
-                user_events = [
-                    event for event in events
-                    if str(event.get("stream_id") or stream_id) == stream_id
-                    and str(event.get("kind") or "") in {"USER", "TELL"}
-                ]
-                if user_events:
-                    matching_events = [
-                        event for event in user_events
-                        if (
-                            (event.get("raw") or {}).get("peer_wire_text")
-                            if event.get("kind") == "TELL" else event.get("text")
-                        ) == expected
-                    ]
-                    if not matching_events:
-                        first = user_events[0]
-                        observed = EventProof(
-                            "rejected", stream_id, 0,
-                            event_id=self._seq(first),
-                            event_ts=str(first.get("timestamp") or "") or None,
-                            reason="initial_user_event_mismatch",
-                        )
-                    elif len(matching_events) != 1:
-                        first = matching_events[0]
-                        return EventProof(
-                            "rejected", stream_id, 0,
-                            event_id=self._seq(first),
-                            event_ts=str(first.get("timestamp") or "") or None,
-                            reason="initial_user_event_not_exactly_once",
-                        )
-                    else:
-                        first = matching_events[0]
-                        return EventProof(
-                            "proven", stream_id, 0,
-                            event_id=self._seq(first),
-                            event_ts=str(first.get("timestamp") or "") or None,
-                        )
-                else:
-                    observed = EventProof("pending", stream_id, 0)
-            await asyncio.sleep(_poll_step(deadline))
+                first = matching_events[0]
+                return EventProof(
+                    "proven", stream_id, 0,
+                    event_id=self._seq(first),
+                    event_ts=str(first.get("timestamp") or "") or None,
+                )
+        else:
+            return EventProof("pending", stream_id, 0)

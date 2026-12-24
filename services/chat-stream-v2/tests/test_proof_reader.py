@@ -1,10 +1,12 @@
-"""Proof polls read off the writer; only the writer may leave a prompt unproved."""
+"""Proof polls read off the writer; only the writer decides."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
+import sqlite3
 import threading
 import time
 
@@ -13,6 +15,7 @@ import pytest
 import comms as comms_module
 from comms import Comms, _TranscriptProof
 from store import Store
+import submission_events
 from submission_events import DurableUserEventProof, EventWatermark
 from test_history_delivery_revision import STREAM, db, seed  # noqa: F401 - db is a fixture
 from test_read_projection_deliveries import BIRTH
@@ -20,14 +23,15 @@ from test_read_projection_deliveries import BIRTH
 pytestmark = pytest.mark.asyncio
 BODY = "a prompt of its own"
 RESERVE = 0.5
+RESERVED = "# AGENTS.md instructions for a fixture"
 
 
-def insert(conn, text=BODY):
+def insert(conn, text=BODY, kind="USER", key=None):
     with conn:
         return conn.execute(
             "INSERT INTO session_event_tail(stream_id,session_created_at,event_key,event_json,event_ts,recorded_at)"
             " VALUES(?,?,?,?,?,1)",
-            (STREAM, BIRTH, text, json.dumps({"kind": "USER", "stream_id": STREAM, "text": text}), BIRTH)).lastrowid
+            (STREAM, BIRTH, key or text, json.dumps({"kind": kind, "stream_id": STREAM, "text": text}), BIRTH)).lastrowid
 
 
 @contextlib.asynccontextmanager
@@ -66,22 +70,22 @@ class Pane:
         return ""
 
 
-async def ask(store, path, watermark, limit):
+async def ask(store, path, watermark, limit, *, stream=STREAM, body=BODY):
     """Each wait for proof that polls, as (proven, its limit)."""
     proof, comms = DurableUserEventProof(store, local_host="host-a"), Comms(store, None, None)
     started = time.monotonic()
     if path == "wait":
-        found = (await proof.wait(STREAM, expected_text=BODY, timeout_s=limit,
-                                  watermark=EventWatermark(STREAM, watermark, "reachable"))).proven
+        found = (await proof.wait(stream, expected_text=body, timeout_s=limit,
+                                  watermark=EventWatermark(stream, watermark, "reachable"))).proven
     elif path == "initial":
-        found = (await proof.wait_for_initial_user_event(STREAM, expected_text=BODY, timeout_s=limit)).proven
+        found = (await proof.wait_for_initial_user_event(stream, expected_text=body, timeout_s=limit)).proven
     elif path == "transcript":
-        found = await comms._transcript_evidence(STREAM, BODY, watermark, _TranscriptProof(deadline=started + limit))
+        found = await comms._transcript_evidence(stream, body, watermark, _TranscriptProof(deadline=started + limit))
     else:
         comms_module.SUBMISSION_EVIDENCE_TIMEOUT_S, saved = limit, comms_module.SUBMISSION_EVIDENCE_TIMEOUT_S
         try:
-            found = await comms._submission_evidence(Pane(), "proof", BODY, "claude", baseline="",
-                                                     stream_id=STREAM, watermark=watermark)
+            found = await comms._submission_evidence(Pane(), "proof", body, "claude", baseline="",
+                                                     stream_id=stream, watermark=watermark)
         finally:
             comms_module.SUBMISSION_EVIDENCE_TIMEOUT_S = saved
     return found, started + limit
@@ -149,12 +153,173 @@ async def test_split_messages_read_the_same_after_each_delivery(db, monkeypatch)
 
 
 @pytest.mark.parametrize("path", PATHS)
-async def test_a_committed_prompt_is_proven_while_the_writer_is_busy(db, path):  # noqa: F811
+async def test_a_prompt_the_reader_finds_waits_for_the_writers_word(db, monkeypatch, path):  # noqa: F811
     watermark = await ready(db, path)
     await db.submit(insert)
+    questions = asked(monkeypatch, db)
     async with held(db.submit):
-        found, limit = await asyncio.wait_for(ask(db, path, watermark, 2.0), 4)
-    assert found and time.monotonic() < limit
+        waiting = asyncio.create_task(ask(db, path, watermark, 3.0))
+        await asyncio.sleep(0.3)
+        assert not waiting.done()
+    assert (await waiting)[0]
+    assert [name for name, _ in questions] == ["reader", "writer"]
+
+
+@contextlib.asynccontextmanager
+async def pinned(store, monkeypatch):
+    """The first history read keeps the rows it sees until the block ends."""
+    monkeypatch.setattr(submission_events, "PROOF_READER_WAIT_S", 5)
+    entered, release = threading.Event(), threading.Event()
+    original = store.read_history
+
+    async def read(fn, **options):
+        def paused(conn):
+            conn.execute("SELECT count(*) FROM session_event_tail").fetchone()
+            entered.set()
+            assert release.wait(20)
+            return fn(conn)
+        return await original(paused, **options)
+    monkeypatch.setattr(store, "read_history", read)
+    try:
+        yield entered
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("path", PATHS)
+async def test_a_second_equal_prompt_committed_a_moment_later_counts(db, monkeypatch, path):  # noqa: F811
+    """`initial` needs its prompt exactly once; the other waits need that of SYSTEM context."""
+    watermark = await ready(db, path)
+    kind, text = ("USER", BODY) if path == "initial" else ("SYSTEM", RESERVED)
+    await db.submit(lambda conn: insert(conn, text, kind))
+    async with pinned(db, monkeypatch) as entered:
+        waiting = asyncio.create_task(ask(db, path, watermark, 1.2, body=text))
+        assert await asyncio.to_thread(entered.wait, 5)
+        await db.submit(lambda conn: insert(conn, text, kind, key="second"))
+    assert not (await waiting)[0]
+
+
+@pytest.mark.parametrize("path", ["wait", "transcript", "pane", "send"])
+async def test_a_rival_tell_committed_a_moment_later_takes_the_match_away(tmp_path, monkeypatch, path):
+    """The only matching row is another sender's native TELL. With one delivery
+    it shows its payload, with a second possible owner its whole wire text."""
+    from claude_jsonl_norm import normalize_claude_jsonl_records
+    from test_account_pool_control import OPERATOR
+    from test_proof_tail_read import BODY as PAYLOAD, SENDER, WIRE
+    from test_send_transcript_proof import _counted_world
+    from v2_runtime import iso_now
+    tmux, store, server, worker = await _counted_world(tmp_path, file_backed=True)()
+    target, evidence, sent = worker["stream_id"], {}, []
+
+    async def deliver(tell_id):
+        await store.put_tell_delivery(tell_id, {"payload_digest": tell_id, "delivery": {
+            **evidence, "tell_id": tell_id, "to_stream_id": target, "text": WIRE, "request_payload_hash": tell_id,
+            "sender_verified": True, "sender_kind": "peer", "from_stream_id": SENDER, "sender_generation": "sender-gen"}})
+
+    async def native_tell():
+        host, session = target.split(":")
+        current = await store.fetch_session(host, session)
+        watermark = await store.fetch_session_event_watermark(target)
+        [tell] = normalize_claude_jsonl_records(
+            [{"type": "user", "message": {"content": WIRE}, "timestamp": iso_now()}], host=host, session_name=session)
+        assert tell["kind"] == "TELL" and tell["text"] == PAYLOAD
+        seq = await store.append_session_event(target, tell, identity="another-senders-tell", limit=500)
+        evidence.update(proof_event_id=seq, proof_watermark=watermark, proof_watermark_state="reachable",
+                        proof_session_created_at=current["created_at"], proof_generation=current["session_generation"])
+        await deliver("fixture-tell")
+
+    async def paste(name, text, *, on_enter=None, **options):
+        """The send's own prompt never shows up."""
+        sent.append(text)
+        if on_enter is not None:
+            on_enter(time.monotonic())
+        await native_tell()
+
+    async def proven():
+        if path == "send":
+            reply = await server.comms.send({"stream_id": target, "message": PAYLOAD, "request_id": "operator-one",
+                                             "_auth_context": OPERATOR})
+            assert sent == [PAYLOAD]
+            return reply["submission_confirmed"]
+        return (await ask(store, path, evidence["proof_watermark"], 1.2, stream=target, body=PAYLOAD))[0]
+    monkeypatch.setattr(tmux, "paste", paste)
+    try:
+        if path != "send":
+            await native_tell()
+            assert await proven(), "one owner: the payload matches"
+        async with pinned(store, monkeypatch) as entered:
+            waiting = asyncio.create_task(proven())
+            assert await asyncio.to_thread(entered.wait, 5)
+            await deliver("second-owner")
+        assert not await waiting
+    finally:
+        store.stop()
+
+
+async def test_a_poll_never_joins_other_work_on_the_history_reader(db):  # noqa: F811
+    watermark = await ready(db, "transcript")
+    args = {"wait_s": 5, "after_daemon_seq": watermark, "limit": 500}
+    async with held(db.read_history):
+        started = time.monotonic()
+        assert await asyncio.gather(*(db.read_session_event_tail_for_proof(STREAM, **args) for _ in range(8))) == [None] * 8
+        assert time.monotonic() - started < 1
+        page = asyncio.create_task(db.fetch_session_event_page(STREAM, before_daemon_seq=None, limit=10, history=True))
+        await asyncio.sleep(0)
+        assert len(db._history.queue) == 1
+        assert await db.read_session_event_tail_for_proof(STREAM, **args) is None
+    assert await page
+    assert await db.read_session_event_tail_for_proof(STREAM, **args) == []
+
+
+async def test_a_poll_that_expires_while_the_connection_opens_does_not_run(db, monkeypatch):  # noqa: F811
+    watermark = await ready(db, "transcript")
+    opening, release, ran = threading.Event(), threading.Event(), []
+    connect, snapshot = sqlite3.connect, db._proof_tail_snapshot
+
+    def slow(name, *args, **options):
+        if str(name).endswith("?mode=ro"):
+            opening.set()
+            assert release.wait(20)
+        return connect(name, *args, **options)
+
+    def tracked(*args, **options):
+        read = snapshot(*args, **options)
+        return functools.wraps(read)(lambda conn: ran.append(True) or read(conn))
+    monkeypatch.setattr(sqlite3, "connect", slow)
+    monkeypatch.setattr(db, "_proof_tail_snapshot", tracked)
+    reading = asyncio.create_task(db.read_session_event_tail_for_proof(
+        STREAM, wait_s=0.1, after_daemon_seq=watermark, limit=500))
+    try:
+        assert await asyncio.to_thread(opening.wait, 5)
+        assert await reading is None
+    finally:
+        release.set()
+    assert await db.fetch_session_event_page(STREAM, before_daemon_seq=None, limit=1, history=True)
+    assert not ran
+
+
+async def test_a_pane_read_past_the_limit_asks_the_writer_once(db, monkeypatch):  # noqa: F811
+    watermark = await ready(db, "pane")
+    questions = asked(monkeypatch, db)
+
+    async def slow(self, name):
+        await asyncio.sleep(0.1)
+        return ""
+    monkeypatch.setattr(Pane, "capture", slow)
+    assert not (await ask(db, "pane", watermark, 0.05))[0]
+    assert [name for name, _ in questions] == ["writer"]
+
+
+@pytest.mark.parametrize("path", ["wait", "initial"])
+async def test_a_stall_past_the_limit_still_ends_on_the_writer(db, monkeypatch, path):  # noqa: F811
+    watermark = await ready(db, path)
+    await db.submit(insert)
+
+    async def behind(*args, **kwargs):
+        time.sleep(1.0)  # the event loop itself is held up
+        return []
+    monkeypatch.setattr(db, "read_session_event_tail_for_proof", behind)
+    assert (await ask(db, path, watermark, 0.8))[0]
 
 
 @pytest.mark.parametrize("path", PATHS)
@@ -213,8 +378,10 @@ async def test_the_last_question_goes_to_the_writer_with_time_left(db, monkeypat
     assert who[0] == "reader" and who[-1] == "writer"
     writer = [at for name, at in questions if name == "writer"]
     if path in ("wait", "initial"):
-        # Their limit cuts a read off, so the writer is first asked well before it.
-        assert limit - writer[0] >= RESERVE - 0.15
+        # Their limit cuts a read off, so the writer is first asked well before it,
+        # and polls go on at their pace until then.
+        assert limit - writer[0] >= 0.2
+        assert limit - writer[-1] <= 0.35
         assert max(at for name, at in questions if name == "reader") < writer[0]
     else:
         # Their last read starts at the limit and is never cut off.
