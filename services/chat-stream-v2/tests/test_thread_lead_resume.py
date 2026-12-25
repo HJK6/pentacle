@@ -5,6 +5,7 @@ import pytest
 
 import test_send_semantics
 from store import Store
+from store_usage import history_bind_identity_conn
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
 from test_spawn_resume import _write_transcript
 from test_thread_direct import close_lead, install_transcript, native_event, prepare
@@ -28,7 +29,8 @@ async def resume(client, machine, sid, native):
 
 
 @pytest.mark.parametrize("case", ["original", "successor", "same-name", "detached", "codex",
-                                  "intervening", "wrong-receipt", "not-delivered"])
+                                  "intervening", "wrong-receipt", "not-delivered",
+                                  "matched-id", "conflicting-id"])
 def test_resume_after_restart(tmp_path, monkeypatch, case):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "resume.db")))
@@ -80,7 +82,19 @@ def test_resume_after_restart(tmp_path, monkeypatch, case):
                 generation = uuid.uuid4().hex
                 opened = await h.sessions.open(host, name, provider="codex", pane_status="pane_alive",
                                                session_generation=generation)
-                binding = {"generation": generation, "transcript": {"session_id": str(uuid.uuid4())}}
+                observed = str(uuid.uuid4())
+                if case in {"matched-id", "conflicting-id"}:
+                    retained = observed if case == "matched-id" else str(uuid.uuid4())
+
+                    def remember(conn):
+                        with conn:
+                            history_bind_identity_conn(conn, host, name, previous,
+                                                       native_session_id=retained, digest="test")
+                            assert conn.execute("""SELECT native_session_id FROM v2_session_generation_history
+                                WHERE host=? AND session_name=? AND generation=?""",
+                                (host, name, previous)).fetchone()[0] == retained
+                    await h.store.submit(remember)
+                binding = {"generation": generation, "transcript": {"session_id": observed}}
                 # Store.update_session fences the write with the exact session birth.
                 bound = await h.store.update_session(host, name, expected_generation=opened["created_at"],
                                                      observer_binding=binding)
@@ -100,7 +114,9 @@ def test_resume_after_restart(tmp_path, monkeypatch, case):
             for _ in range(3):
                 await filing.tick()
             after = await show(client, tid)
-            if case not in {"original", "successor", "codex"}:
+            if case == "conflicting-id":
+                assert after["lead"] == dict(stream_id=target, generation=previous), "conflicting transcript inherited lead"
+            if case not in {"original", "successor", "codex", "matched-id"}:
                 assert not after.get("lead_qualifies") and not after.get("chat")
                 assert not after.get("append_target") and after.get("append_protocol") != "composite_v2"
                 assert h.inputs_at(target) == (0 if transferred else 1)
