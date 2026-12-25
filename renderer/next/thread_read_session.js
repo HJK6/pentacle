@@ -270,6 +270,9 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
       error = kind === 'reset' ? 'List unavailable' : '';
       notify(); return;
     }
+    // A combined source has already lost its composer, but can still be
+    // checking or displaying an authorized link to the surviving thread.
+    if (selected && denied && (kind === 'deny' || kind === 'source')) onSourceDenied(threadId);
     if (selected && !denied) {
       const row = list.find(item => item.id === selected);
       if (kind === 'deny' && threadId === selected) invalidateSelection(true, ticket, true);

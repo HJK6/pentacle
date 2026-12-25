@@ -263,7 +263,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     },
   };
   let refreshTimer = null, refreshEpoch = 0;
-  let combinedSource = null, combinedLink = null;
+  let combinedSource = null, combinedTarget = null, combinedLink = null;
   let selectionLead = null, selectionRecord = false, selectionObserved = false, selectionLocked = false, preparationTail = Promise.resolve();
   function acquirePreparation() {
     const selected = boundary.current(), previous = preparationTail;
@@ -281,7 +281,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   function stopRefresh() {
     refreshEpoch++;
     if (refreshTimer != null) env.clearTimeout(refreshTimer);
-    refreshTimer = null; combinedSource = null; combinedLink = null;
+    refreshTimer = null; combinedSource = null; combinedTarget = null; combinedLink = null;
   }
   let foregroundReads = 0;
   function enableOpening(result) {
@@ -325,9 +325,15 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   }
   // The combined source keeps its selection, but no longer owns a history or
   // composer. Passive shows cannot grant a send or replace a different route.
+  function hasCombinedDetail(row) {
+    // shared_view deliberately returns a successful public overview, including
+    // the merge pointer. Only the authorized contextual reply has these fields.
+    return row?.filing && typeof row.stream_id === 'string' && !!row.stream_id.trim()
+      && typeof row.revision === 'string' && !!row.revision.trim();
+  }
   async function checkCombined(id, first, tapped) {
     if (disposed || scopeLost || (tapped && tapped !== combinedLink)) return;
-    const hadLink = !!combinedLink;
+    const hadLink = !!combinedLink, priorTarget = first?.merged_into || combinedTarget;
     stopRefresh();
     const epoch = refreshEpoch;
     const current = () => {
@@ -341,13 +347,13 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       return decodeThreadShow(reply, key);
     };
     if (!current()) return;
-    combinedSource = id;
+    combinedSource = id; combinedTarget = priorTarget;
     if (hadLink) refresh(session.snapshot());
     try {
       await checkScope();
       if (!current()) return;
       const source = first || await read(id);
-      if (!current() || !source || source.state === 'unregistered') return;
+      if (!current() || !hasCombinedDetail(source) || source.state === 'unregistered') return;
       const target = source.merged_into;
       if (target === null && source.canonical_thread_id === id) {
         await checkScope();
@@ -356,13 +362,14 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       }
       if (source.state !== 'finished' || !/^thr-[a-f0-9]{32}$/.test(target)
         || target === id || target !== source.canonical_thread_id || (tapped && target !== tapped.id)) return;
+      combinedTarget = target;
       const destination = await read(target);
-      if (!current() || !destination || destination.merged_into !== null
+      if (!current() || !hasCombinedDetail(destination) || destination.merged_into !== null
         || destination.canonical_thread_id !== target || !['open', 'parked', 'finished'].includes(destination.state)
         || !destination.title?.trim()) return;
       // A slow target response can straddle an undo or a second combination.
       const confirmed = await read(id);
-      if (!current() || confirmed?.state !== 'finished' || confirmed.merged_into !== target
+      if (!current() || !hasCombinedDetail(confirmed) || confirmed.state !== 'finished' || confirmed.merged_into !== target
         || confirmed.canonical_thread_id !== target || confirmed.revision !== source.revision) return;
       await checkScope();
       if (!current()) return;
@@ -617,6 +624,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     currentQuestions: () => questionRows.filter(q => questionShow?.waiting_for_operator?.includes(q.question_id)),
     onHistoryHidden() { actionEpoch++; },
     onSourceDenied(id, separate = false) {
+      if (combinedSource && (id === combinedSource || id === combinedTarget)) stopRefresh();
       const reread = questionPending || (separate && questionRows.some(q => q.origin_thread_id === id));
       questionEpoch++; questionPending = null; actionEpoch++;
       questionRows = questionRows.filter(question => question.origin_thread_id !== id);
