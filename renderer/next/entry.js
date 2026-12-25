@@ -45,6 +45,7 @@ const { createChatWindow, chatFor, renderLedgerHistory, setDashboardBoards, pane
 const { createChatHistory } = require('./chat_history');
 const { createAssistantThreadLabels, replyRoute, sameScope } = require('./assistant_thread_labels');
 const { registeredSendGuard } = require('./thread_chat');
+const { createAccountDrafts } = require('./draft_records');
 const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const store = window.PentacleChatStore;
 const view = window.PentacleChatView;
@@ -56,7 +57,7 @@ const mountThreadPopover = createThreadPopover(cc);
 const config = window.__PENTACLE_CONFIG__ || {};
 const catalogLoader = createSpawnCatalogLoader(() => cc.chatSpawnCatalog());
 const root = document.getElementById('app');
-const drafts = new Map();
+const drafts = createAccountDrafts();
 let laneInventory = core.emptyWorkLanesInventory();
 let laneInventoryCurrent = false;
 let pendingLaneLink = new URLSearchParams(location.search).get('lane');
@@ -519,11 +520,13 @@ function checkSentReplies() {
   paintAddressNotice();
 }
 function followRecords(states) { releaseReplies((reply, id) => reply.failed && states.get(id)?.receiptCaption === 'sent'); }
-async function checkReplyAccount() {
-  if (!sentReplies.size && !addressedThread) return;
+function checkReplyAccount() { if (sentReplies.size || addressedThread) void askAccount(); }
+// One answer serves the unsent drafts and the replies.
+async function askAccount() {
   let scope = null;
-  try { scope = await cc.threadScopeGet(); } catch (_) { return; }
+  try { scope = await cc.threadScopeGet?.(); } catch (_) { return; }
   if (!scope) return;
+  drafts.name(scope.namespace);
   releaseReplies(reply => reply.scope.namespace !== scope.namespace);
   if (addressedThread && addressedThread.scope.namespace !== scope.namespace) refuseAddress(addressedThread);
 }
@@ -1913,7 +1916,7 @@ cc.onDisconnect?.(({ epoch }) => {
   lanesControl?.render();
   store.webHostDisconnected?.(epoch);
 });
-cc.onReconnect?.(({ epoch }) => { void checkReplyAccount(); hostedDashboards.resume(); questionsControl?.assetFrame({ type: '__reconnect' }); hostedDashboards.frame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; for (const card of Object.values(cards)) card.setConnected(true); void loadSnapshot().catch(() => {}); checkForUpdate(); });
+cc.onReconnect?.(({ epoch }) => { void askAccount(); hostedDashboards.resume(); questionsControl?.assetFrame({ type: '__reconnect' }); hostedDashboards.frame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; for (const card of Object.values(cards)) card.setConnected(true); void loadSnapshot().catch(() => {}); checkForUpdate(); });
 const designRoute = initialDesignRoute(window, 'workspace');
 if (designRoute) openDesign(designRoute.target);
 else syncLayout();
@@ -1921,4 +1924,6 @@ document.addEventListener('visibilitychange', paintChatStatus);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(); });
 document.addEventListener('selectionchange', () => { if (transcripts.some(transcript => paneFor(transcript).deferred && !selecting(transcript))) render(); });
 shellBridge?.bind();
-void loadSnapshot().catch(() => render());
+// Before the first answer the connection is not open yet, and a pong does not come on every connection.
+void loadSnapshot().catch(() => render()).then(askAccount);
+setInterval(askAccount, 30 * 1000);

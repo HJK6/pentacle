@@ -38,11 +38,13 @@ async function eventually(read, what = String(read)) {
 // `send` answers the chat bridge and `append` the thread bridge, once per message.
 // `modules` wraps what the page loads, by the name it asks for.
 async function shell(t, { route = 'native', capabilities = {}, send = () => ({ ok: true }), append, commit, transcribe,
-  indexedDB = fakeIndexedDB(), modules = {} } = {}) {
+  indexedDB = fakeIndexedDB(), modules = {}, firstAccount = 'a'.repeat(64), connecting = false } = {}) {
   const dom = new JSDOM('<main id="app"></main>', { url: 'https://fixture.invalid/next/', runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
-  const state = { route, namespace: 'a'.repeat(64), epoch: 1, open: true, level: 0.5, clock: 0 };
+  const state = { route, namespace: firstAccount, epoch: 1, open: true, level: 0.5, clock: 0 };
   const sends = [], appends = [], commits = [], uploads = [];
+  // As in the browser: the page starts while its connection is still being made.
+  if (connecting) { state.open = false; state.list = flush().then(() => { state.open = true; }); }
   const sessions = [
     { stream_id: HOME, session_kind: 'assistant_composite', session_generation: 'generation-home', title: 'Assistant',
       visibility: 'visible', provider: 'composite', host: 'assistant', session_name: 'assistant', online: true, capabilities },
@@ -66,7 +68,8 @@ async function shell(t, { route = 'native', capabilities = {}, send = () => ({ o
   window.URL.revokeObjectURL = () => {};
   window.Image = class { set src(_) { this.naturalWidth = 3; this.naturalHeight = 2; setImmediate(() => this.onload()); } };
   window.performance.now = () => state.clock;
-  const later = window.setTimeout;
+  const later = window.setTimeout, intervals = [], every = window.setInterval;
+  window.setInterval = (fn, ms) => { intervals.push([ms, fn]); return every(fn, ms); };
   window.setTimeout = (fn, ms) => later(fn, state.fast ? 1 : ms);
   Object.defineProperty(window.navigator, 'mediaDevices', { value: { getUserMedia: async () => ({ getTracks: () => [{ readyState: 'live', stop() {} }] }) } });
   window.AudioContext = class {
@@ -106,7 +109,7 @@ async function shell(t, { route = 'native', capabilities = {}, send = () => ({ o
     chatOutboundCommit: async unit => { commits.push(unit); return commit ? commit(unit) : { ok: false, error_code: 'unsupported' }; },
     chatOutboundGet: async () => ({ ok: true, state: 'committed' }), chatOutboundCancel: async () => ({ ok: true }),
     webConnectionState: () => ({ open: state.open, epoch: state.epoch }),
-    threadScopeGet: async () => state.open ? scope() : null,
+    threadScopeGet: async () => state.open && state.namespace ? scope() : null,
     threadList: async (_, view) => ({ ...wire.list, view, threads: [
       { ...wire.list.threads[0] }, { ...wire.list.threads[0], thread_id: OTHER, canonical_thread_id: OTHER, title: 'Second',
         filing: { ...wire.list.threads[0].filing, mark: OTHER } } ] }),
@@ -145,6 +148,7 @@ async function shell(t, { route = 'native', capabilities = {}, send = () => ({ o
     inventory() { frame({ type: 'session.inventory', sessions: structuredClone(sessions) }); },
     disconnect() { state.open = false; disconnect({ epoch: state.epoch }); },
     reconnect() { state.epoch++; state.open = true; reconnect({ epoch: state.epoch }); },
+    halfMinute: () => intervals.filter(([ms]) => ms === 30000).forEach(([, fn]) => fn()),
     // The daemon goes away and comes back behind an open page connection.
     daemonAway() { frame({ connected: false }); },
     daemonBack() {
@@ -180,7 +184,7 @@ async function shell(t, { route = 'native', capabilities = {}, send = () => ({ o
     },
     async voice() { await s.record(); $('[data-next-voice-send]').click(); },
   };
-  await eventually(() => $('[data-assistant-thread-reply]') && s.box(), 'assistant chat with a reply control');
+  await eventually(() => (!firstAccount || $('[data-assistant-thread-reply]')) && s.box(), 'assistant chat with a reply control');
   return s;
 }
 
@@ -586,6 +590,12 @@ test('flag: a change of the lead or a short disconnect does not lock the label, 
   other.state.namespace = 'c'.repeat(64);
   other.reconnect();
   await eventually(() => other.title() === 'Thread reply unavailable', 'locked label');
+  await settle();
+  assert.equal(other.box().value, '', 'the words left with their account');
+  other.disconnect();
+  other.state.namespace = 'a'.repeat(64);
+  other.reconnect();
+  await settle(); await settle();
   assert.equal(other.box().value, 'Mine');
 });
 
@@ -849,7 +859,7 @@ test('an ordinary recording goes out after the same reconnect as before', async 
 
 // The real transport ends an upload with its connection. The first of these two
 // keeps it alive on purpose, to reach the check behind it.
-test('flag: a picture whose upload ends after the account changed fails in the assistant chat', async t => {
+test('flag: a picture whose upload ends after the account changed stays with its account', async t => {
   let uploaded;
   const s = await shell(t, DIRECT);
   s.window.cc.chatUploadBlob = () => new Promise(resolve => { uploaded = resolve; });
@@ -861,11 +871,12 @@ test('flag: a picture whose upload ends after the account changed fails in the a
   otherAccount(s);
   await eventually(() => s.title() === 'Thread reply unavailable', 'locked label');
   await settle();
-  uploaded({ ok: true, blob_sha: 'a'.repeat(64) });
-  await eventually(() => s.rows(HOME)[0]?.status === 'failed', 'failed row');
-  assert.equal(s.left(), 0);
-  assert.match(homeText(s), /Account one/);
+  uploaded({ ok: true, blob_sha: 'a'.repeat(64) }); await settle();
+  assert.deepEqual([s.left(), s.rows(HOME)], [0, []]);
+  assert.doesNotMatch(homeText(s), /Account one/);
   assert.equal(s.title(), 'Thread reply unavailable', 'nothing got through');
+  await asAccount(s, ONE);
+  assert.deepEqual(draftNow(s), ['Account one', 1]);
 });
 
 test('flag: a picture whose upload ends with the connection keeps words, picture and label', async t => {
@@ -1521,4 +1532,176 @@ test('the thread list still closes with a click outside, its own button and Esca
   s.$(`[data-assistant-thread-open="${THREAD}"]`).click();
   s.$('.stage').click();
   assert.equal(s.$('.popover').hidden, true, 'a click outside after a tap on a label');
+});
+
+// An unsent draft of the assistant chat belongs to the account that wrote it.
+const ONE = 'a'.repeat(64), TWO = 'c'.repeat(64);
+const asAccount = async (s, namespace) => { s.disconnect(); s.state.namespace = namespace; s.reconnect(); await settle(); await settle(); };
+const draftNow = s => [s.box().value, s.window.document.querySelectorAll('[data-pane=assistant] .composer-host .next-composer-attachment').length];
+
+test('unsent words and pictures leave the box with their account and are back with it', async t => {
+  const s = await shell(t);
+  s.type('Words of one'); await s.picture();
+  await asAccount(s, ONE);
+  assert.deepEqual(draftNow(s), ['Words of one', 1], 'the same account keeps its draft');
+  await asAccount(s, TWO);
+  assert.deepEqual(draftNow(s), ['', 0]);
+  s.type('Words of two');
+  await asAccount(s, ONE);
+  assert.deepEqual(draftNow(s), ['Words of one', 1]);
+  s.button('send').click();
+  await eventually(() => s.left() === 1, 'the message');
+  assert.deepEqual([s.sends[0].text, s.sends[0].attachments.length], ['Words of one', 1]);
+  await asAccount(s, TWO);
+  assert.deepEqual(draftNow(s), ['Words of two', 0]);
+});
+
+test('another account on the same connection takes over within half a minute, without any pong', async t => {
+  const s = await shell(t);
+  s.type('Words of one');
+  s.state.namespace = TWO; s.halfMinute(); await settle();
+  assert.deepEqual(draftNow(s), ['', 0]);
+});
+
+test('a page that starts before its connection is open knows the first account by itself', async t => {
+  const s = await shell(t, { connecting: true });
+  s.type('Words of one');
+  await asAccount(s, TWO);
+  assert.deepEqual(draftNow(s), ['', 0], 'they are not taken for words of the second account');
+  await asAccount(s, ONE);
+  assert.deepEqual(draftNow(s), ['Words of one', 0]);
+});
+
+test('a reply to a thread is refused as soon as the page knows another account', async t => {
+  const s = await shell(t);
+  await s.reply();
+  s.type('Reply of one');
+  s.state.namespace = TWO; s.halfMinute(); await settle();
+  assert.equal(s.title(), 'Thread reply unavailable');
+  assert.deepEqual([...s.window.document.querySelectorAll('textarea')].filter(node => node.value), []);
+});
+
+// Known limit: the panel notices with its own reading of the thread, every five seconds.
+for (const first of [false, true]) {
+  test(`${first ? 'a first message' : 'an open thread'} leaves the page with its account by itself`, async t => {
+    const s = await shell(t, { route: 'record' }), list = s.window.cc.threadList;
+    const written = () => [...s.window.document.querySelectorAll('textarea')].map(node => node.value).filter(Boolean);
+    s.window.cc.threadList = async (...args) => ({ ...await list(...args), start_protocol: 'composite_v2', media_protocol: 'thread_media_v1' });
+    s.state.fast = true;
+    s.$(`[data-assistant-thread-open="${THREAD}"]`).click();
+    let box = await eventually(() => s.$('.threads-detail [data-next-message]'), 'thread box');
+    if (first) {
+      (await eventually(() => s.$('[aria-label="New linked thread"]'), 'link')).click();
+      box = await eventually(() => s.$('[aria-label="First message"]'), 'first message');
+    }
+    box.value = 'Private words'; box.dispatchEvent(new s.window.Event('input', { bubbles: true })); await settle();
+    assert.deepEqual(written(), ['Private words']);
+    s.state.namespace = TWO;
+    await eventually(() => !written().length, 'the words of the first account are gone');
+  });
+}
+
+test('no answer about the account changes nothing in the box', async t => {
+  const s = await shell(t), ask = s.window.cc.threadScopeGet;
+  s.type('Words of one');
+  s.window.cc.threadScopeGet = async () => null;
+  await asAccount(s, TWO);
+  s.type('Words of one, longer');
+  s.window.cc.threadScopeGet = async () => { throw new Error('timeout'); };
+  s.halfMinute(); await settle();
+  assert.deepEqual(draftNow(s), ['Words of one, longer', 0]);
+  s.window.cc.threadScopeGet = ask;
+  s.halfMinute(); await settle();
+  assert.deepEqual(draftNow(s), ['', 0], 'the answer came');
+  await asAccount(s, ONE);
+  assert.deepEqual(draftNow(s), ['Words of one, longer', 0]);
+});
+
+test('the first account takes over the words and a picture that is still being read', async t => {
+  let read;
+  const s = await shell(t, { firstAccount: null });
+  s.window.Image = class { set src(_) { this.naturalWidth = 3; this.naturalHeight = 2; read = () => this.onload(); } };
+  s.type('Early words');
+  const input = s.button('file-input');
+  Object.defineProperty(input, 'files', { configurable: true, value: [new s.window.File(['bytes'], 'note.png', { type: 'image/png' })] });
+  input.dispatchEvent(new s.window.Event('change', { bubbles: true }));
+  await eventually(() => read, 'the picture is being read');
+  s.state.namespace = ONE; s.halfMinute(); await settle();
+  assert.equal(s.box().value, 'Early words');
+  await asAccount(s, TWO);
+  read(); await settle();
+  assert.deepEqual(draftNow(s), ['', 0]);
+  await asAccount(s, ONE);
+  assert.deepEqual(draftNow(s), ['Early words', 1]);
+});
+
+test('a message whose upload ends under another account is not sent and stays with its own', async t => {
+  let uploaded;
+  const s = await shell(t);
+  s.window.cc.chatUploadBlob = () => new Promise(resolve => { uploaded = resolve; });
+  s.type('Words of one'); await s.picture();
+  s.button('send').click();
+  await eventually(() => uploaded, 'upload started');
+  await asAccount(s, TWO);
+  const alert = () => s.$('[data-pane=assistant] .composer-host [role=alert]').textContent;
+  s.type('Words of two'); s.button('send').click();
+  await eventually(() => s.left() === 1, 'the message of the second account, beside the held upload');
+  s.type('More of two');
+  uploaded({ ok: true, blob_sha: 'a'.repeat(64) }); await settle();
+  assert.deepEqual([s.sends.map(call => call.text), draftNow(s), alert()], [['Words of two'], ['More of two', 0], '']);
+  await asAccount(s, ONE);
+  assert.deepEqual([draftNow(s), alert()], [['Words of one', 1], 'The account changed. Check your message and send again.']);
+});
+
+test('a second picture is not uploaded once the page knows another account', async t => {
+  const waiting = [];
+  const s = await shell(t);
+  s.window.cc.chatUploadBlob = () => new Promise(resolve => { waiting.push(() => resolve({ ok: true, blob_sha: 'a'.repeat(64) })); });
+  s.type('Words of one'); await s.picture(); await s.picture(); await settle();
+  assert.deepEqual(draftNow(s), ['Words of one', 2]);
+  s.button('send').click();
+  await eventually(() => waiting.length, 'first upload');
+  await asAccount(s, TWO);
+  waiting[0](); await settle();
+  assert.equal(waiting.length, 1);
+  await asAccount(s, ONE); await settle();
+  assert.deepEqual([s.left(), draftNow(s)], [0, ['Words of one', 2]]);
+});
+
+test('the end of an upload of the first account does not end the one of the second', async t => {
+  const waiting = [];
+  const s = await shell(t), state = () => [s.$('[data-pane=assistant] .composer-host [data-next-upload]').hidden, s.button('send').disabled];
+  s.window.cc.chatUploadBlob = () => new Promise(resolve => { waiting.push(() => resolve({ ok: true, blob_sha: 'a'.repeat(64) })); });
+  const send = async words => { s.type(words); await s.picture(); s.button('send').click(); await settle(); };
+  await send('Words of one'); await asAccount(s, TWO); await send('Words of two');
+  assert.deepEqual([waiting.length, state()], [2, [false, true]]);
+  waiting[0](); await settle();
+  assert.deepEqual(state(), [false, true]);
+  waiting[1]();
+  await eventually(() => s.left() === 1, 'the message of the second account');
+  assert.equal(s.sends[0].text, 'Words of two');
+});
+
+test('flag: a reply whose upload ends under another account stays with its own account', async t => {
+  let uploaded;
+  const s = await shell(t, DIRECT);
+  s.window.cc.chatUploadBlob = () => new Promise(resolve => { uploaded = resolve; });
+  await s.reply();
+  s.type('Reply of one'); await s.picture();
+  s.button('send').click();
+  await eventually(() => uploaded, 'upload started');
+  await asAccount(s, TWO);
+  s.type('Words of two');
+  uploaded({ ok: true, blob_sha: 'a'.repeat(64) }); await settle();
+  assert.deepEqual([s.left(), s.rows(HOME), draftNow(s)], [0, [], ['Words of two', 0]], 'nothing of the first account in the chat');
+  await asAccount(s, ONE);
+  const alert = s.$('[data-pane=assistant] .composer-host [role=alert]').textContent;
+  assert.deepEqual([draftNow(s), alert], [['Reply of one', 1], 'The account changed. Check your message and send again.']);
+  s.button('send').click(); await settle();
+  assert.deepEqual([s.left(), s.title()], [0, 'Thread reply unavailable'], 'Send waits until the label is closed');
+  s.window.cc.chatUploadBlob = async () => ({ ok: true, blob_sha: 'a'.repeat(64) });
+  s.$('[aria-label="Cancel thread reply"]').click(); await settle();
+  s.button('send').click();
+  await eventually(() => s.left() === 1, 'sent as an ordinary message');
+  assert.equal(s.sends[0].options.reply_to_message_id, undefined);
 });

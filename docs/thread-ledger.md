@@ -2703,6 +2703,36 @@ meantime says "A message is already sending. Please wait." A second browser tab
 shares the stored draft of a saved thread, and only one tab can claim a stored
 revision. Drafts of agent chats and registered threads live in the open page.
 
+A picture belongs to its draft from the moment it is picked or pasted. It stays
+there when the conversation is left, also while it is still being read or a
+Send with it did not go out. Pictures keep the order in which they were picked,
+at most five. They live in the open page, so a reload loses the ones that were
+not sent. Send waits until every picture is read. One that cannot be read, or
+not within a minute, leaves the draft with a message; the words and the other
+pictures stay. A picture is not an edit of the words: one that is added while a
+message is on its way belongs to the next message. The same picture picked
+twice counts as two. Once a message is stored on this device, its pictures are
+no longer in the draft, also when the conversation was left at that moment.
+
+If a saved thread is open in two boxes and one has no words of its own, its Send
+does not replace the words the other has stored. It shows them and says "Draft
+changed. Check your message and send again."
+
+An unsent draft belongs to the account that wrote it. The page asks the host for
+the account once its connection is open, after a reconnect and every 30 seconds.
+As soon as it knows another account, the boxes of the agent chats show that
+account's drafts. The earlier ones stay in the page and are back when their
+account returns. No answer changes nothing. What was written before the first
+answer goes to the first account that is named. If the account changes while
+the pictures of a message upload, no further picture is uploaded, the message is
+not sent and it stays in its draft. A reply to a line of the assistant chat does
+the same and leaves no failed row. A reply label to a thread is refused at once.
+An open thread or first message closes with its next reading, within about five
+seconds. A new name on an open connection can go unnoticed for up to 30 seconds.
+Until then the earlier words stay visible, and a message sent to an agent chat
+goes out under the new account. A host that names no account, for example one
+with several allowed logins, cannot tell them apart.
+
 Immediately before a message goes to a registered thread, a fresh contextual
 `thread.show` must name the original stream and generation as both chat and
 lead. Otherwise nothing is sent and the draft stays:
