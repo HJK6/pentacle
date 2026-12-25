@@ -260,6 +260,9 @@ Without a declaration, one final settles every proven operator input since
 the previous final of the same transcript. Inputs whose own delivery record
 names a verified peer or service neither join nor prevent this. A queue
 receipt needs the corresponding stamped USER in the same generation.
+If that USER is a whole input of its own, a later input that contains its words
+among others leaves its proof as it is. A second input with exactly the same
+words still leaves it unproven. Part of a merged input has no such protection.
 An input without such a record, a changed assignment, another sender or an
 uncertain turn leaves all of them open for desk review. A tell ID in the
 text is not a record.

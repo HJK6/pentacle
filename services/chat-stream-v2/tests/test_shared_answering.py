@@ -886,6 +886,78 @@ def test_a_turn_without_exact_proof_stays_waiting(tmp_path, monkeypatch, case):
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.parametrize("case", ["filing", "reviewed", "retry"])
+def test_one_final_answers_queued_messages_that_an_agent_quotes(tmp_path, monkeypatch, case):
+    """Two messages waited, one tell repeats both, and the turn holds a third. In `retry` nothing waited:
+    each first attempt was refused before any input, and its Retry was confirmed at once."""
+    import thread_native
+    import thread_tags as tags
+    from test_assistant_composite_addressing import SENDER
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            stamp, paste = h.store.stamp_event_with_send_receipt, h.tmux.paste
+
+            async def ingest_step(event):
+                event, = await h.store.prepare_native_input_events([event])  # every input here stays one row
+                return await stamp(event)
+            monkeypatch.setattr(h.store, "stamp_event_with_send_receipt", ingest_step)
+
+            async def refuse(*args, **kwargs):
+                raise VerbError("paste_failed", "load-buffer failed", phase="not_started")
+
+            users = {}
+            for key in ("a", "b"):
+                if case == "retry":
+                    monkeypatch.setattr(h.tmux, "paste", refuse)
+                    first = await c.send(key)
+                    monkeypatch.setattr(h.tmux, "paste", paste)
+                    second = await c.send(key)
+                    assert first["delivery"] == "not_landed" and first["receipt_id"] != second["receipt_id"]
+                    assert second["submission_confirmed"]
+                    users[key] = (await h.store.fetch_session_event_tail(c.sid, limit=1))[0]["daemon_seq"]
+                    continue
+                c.lost = True
+                assert (await c.send(key))["delivery"] == "committed_pending_proof"
+                c.lost, c.queued = False, True
+                users[key] = await c.ingest("Question " + key, "queued-" + key)
+                c.queued = False
+                landed = await h.store.get_send_receipt(c.sid, key)
+                assert (landed["delivery"], landed["reason"]) == ("landed", "provider_queued")
+            await h.server._on_tell(dict(to_stream_id=c.sid, from_stream_id=SENDER, _auth_context=h.peer(),
+                                         text='Both "Question a" and "Question b" still wait.', tell_id="quote"))
+            assert (await c.send("c"))["submission_confirmed"]
+            users["c"] = (await h.store.fetch_session_event_tail(c.sid, limit=1))[0]["daemon_seq"]
+            await c.filing.tick()
+            assert await c.states() == dict.fromkeys(users, "waiting")
+            event = await c.final()
+            if case == "reviewed":
+                def manifest(conn):
+                    target, members = tags.bound_event(conn, event), []
+                    for key, number in users.items():
+                        user = tags.bound_event(conn, number)
+                        receipt = [r for r in tags.receipt_rows(conn, key, c.sid) if tags.proven_receipt(r)][-1]
+                        members.append(dict(
+                            receipt_row=receipt["receipt_rowid"], receipt_id=receipt["receipt_id"], request_id=key,
+                            user=dict(id=number, body_sha256=thread_native.body_hash(user)),
+                            final=dict(id=event, body_sha256=thread_native.body_hash(target))))
+                    return dict(stream=c.sid, thread=c.tid, generation=c.chat["generation"],
+                                birth=target["session_created_at"], members=members)
+                evidence = await h.store.read_history(manifest)
+                for mode in ("preview", "apply"):
+                    change, = (await c.ledger.request("thread.reconcile-replies", dict(
+                        mode=mode, manifest=evidence), c.desk))["changed"]
+                    assert (change["event_id"], change["members"]) == (event, ["a", "b", "c"])
+            for _ in range(2):
+                await c.filing.tick()
+                await c.restart()
+            assert await c.links() == dict.fromkeys(users, event)
+            assert await c.states() == dict.fromkeys(users, "filed") and not await c.blocked()
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_reconcile_settles_an_older_turn_without_a_manifest(tmp_path, monkeypatch):
     file_store(tmp_path, monkeypatch)
 
