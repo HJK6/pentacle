@@ -349,7 +349,7 @@ async function mountLedgerComposer(host, { compose, thread, outbox, draftQueue, 
     if (row || (confirmedAfter !== undefined && latestAccepted > confirmedAfter)) {
       voiceHandoff = null; complete?.();
     }
-  }, recording: composer.recording, cancelRecording: composer.cancelRecording, async dispose() { disposed = true; voiceHandoff = null;
+  }, setPlaceholder: composer.setPlaceholder, recording: composer.recording, cancelRecording: composer.cancelRecording, async dispose() { disposed = true; voiceHandoff = null;
     working.dispose();
     transcript?.removeEventListener('click', sendAction);
     input.removeEventListener('input', changed);

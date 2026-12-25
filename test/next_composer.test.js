@@ -138,6 +138,24 @@ test('U3: textarea growth stops at 160 px and scrolls after the cap', t => {
   assert.equal(u.input.style.overflowY, 'hidden');
 });
 
+test('a new placeholder fits the empty box and leaves a draft or a covered box at its height', t => {
+  const u = fixture(t);
+  let measured = 44;
+  Object.defineProperty(u.input, 'scrollHeight', { configurable: true, get: () => measured });
+  u.controller.setPlaceholder('Message a thread with a long name');
+  assert.equal(u.input.placeholder, 'Message a thread with a long name');
+  assert.equal(u.input.style.height, '44px');
+  measured = 0;
+  u.controller.setPlaceholder('Message a covered box');
+  assert.equal(u.input.placeholder, 'Message a covered box');
+  assert.equal(u.input.style.height, '44px', 'a box without a layout keeps its height');
+  measured = 22;
+  u.input.value = 'Draft';
+  u.controller.setPlaceholder('Message another name');
+  assert.equal(u.input.placeholder, 'Message another name');
+  assert.equal(u.input.style.height, '44px');
+});
+
 test('U3: drafts are keyed by chat stream and survive composer disposal', async t => {
   const u = fixture(t);
   u.input.value = 'chat A draft';
