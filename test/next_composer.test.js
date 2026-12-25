@@ -9,15 +9,15 @@ const {
   VOICE_VISIBLE_BARS,
   VOICE_BUBBLE_BARS,
 } = require('../renderer/next/composer');
+const { createAccountDrafts } = require('../renderer/next/draft_records');
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered, replyTarget } = {}) {
+function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered, replyTarget, drafts = new Map() } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="host"></div><div id="thread"></div></body>', { pretendToBeVisual: true });
   const document = dom.window.document;
   const timers = new Map();
   const calls = [];
-  const drafts = new Map();
   const urls = [];
   const urlApi = {
     createObjectURL() { const url = `blob:fixture-${urls.length + 1}`; urls.push(url); return url; },
@@ -533,4 +533,154 @@ test('a refusal after admission says why and does not release a newer send', asy
   assert.equal(verified, 2, 'the second send is still the only one under way');
   hold(); await waitFor(() => turns().length === 2, 'the second send');
   assert.equal(turns()[1].args[1], 'second');
+});
+
+// Each picture is read when the test says so.
+function heldReads(u) {
+  const reads = [];
+  u.env.Image = class { naturalWidth = 12; naturalHeight = 10; set src(_) { reads.push(() => this.onload()); } };
+  return {
+    pick(name) {
+      const event = new u.dom.window.Event('paste');
+      const file = new u.dom.window.File([name], name, { type: 'image/png' });
+      Object.defineProperty(event, 'clipboardData', { value: { items: [{ kind: 'file', type: file.type, getAsFile: () => file }], files: [file] } });
+      u.input.dispatchEvent(event);
+    },
+    // The first or the second that is still being read.
+    async finish(index = 0) {
+      await waitFor(() => reads[index], 'a picture to read');
+      reads.splice(index, 1)[0]();
+      for (let i = 0; i < 20; i++) await flush();
+    },
+    names: () => [...u.document.querySelectorAll('.next-composer-attachment-name')].map(node => node.textContent),
+  };
+}
+
+test('two pictures pasted one after the other both arrive, in the order they were pasted', async t => {
+  const u = fixture(t), pictures = heldReads(u);
+  pictures.pick('one.png'); pictures.pick('two.png');
+  await pictures.finish(1); await pictures.finish();
+  assert.deepEqual(pictures.names(), ['one.png', 'two.png']);
+  u.send.click();
+  await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the message');
+  assert.deepEqual(u.calls.find(call => call.type === 'sendTurn').args[2].map(item => item.name), ['one.png', 'two.png']);
+});
+
+test('a picture still being read when the chat is left is in that chat again, and in no other', async t => {
+  const u = fixture(t), pictures = heldReads(u);
+  const open = streamId => mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread, streamId,
+    drafts: u.drafts, cc: u.cc, chatStore: u.chatStore, env: u.env, recorder: u.recorder });
+  pictures.pick('one.png'); await flush(); await u.controller.dispose();
+  const other = open('fixture:other'); t.after(() => other.dispose());
+  await pictures.finish();
+  assert.deepEqual(pictures.names(), []);
+  await other.dispose();
+  const back = open('fixture:chat'); t.after(() => back.dispose());
+  assert.deepEqual(pictures.names(), ['one.png']);
+});
+
+test('a picture pasted while a message uploads goes with the next one, without the sent words', async t => {
+  let finish;
+  const u = fixture(t, { upload: () => finish ? { ok: true, blob_sha: 'b'.repeat(64) }
+    : new Promise(resolve => { finish = () => resolve({ ok: true, blob_sha: 'a'.repeat(64) }); }) }), pictures = heldReads(u);
+  u.input.value = 'first words'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  pictures.pick('one.png'); await pictures.finish();
+  u.send.click(); await waitFor(() => finish, 'the held upload');
+  pictures.pick('two.png'); await pictures.finish(); finish();
+  const sent = () => u.calls.filter(call => call.type === 'sendTurn').map(call => [call.args[1], ...call.args[2].map(item => item.name)]);
+  await waitFor(() => sent().length, 'the message');
+  assert.deepEqual([sent(), pictures.names(), u.input.value], [[['first words', 'one.png']], ['two.png'], '']);
+  u.send.click(); await waitFor(() => sent().length === 2, 'the next message');
+  assert.deepEqual(sent()[1], ['', 'two.png']);
+});
+
+test('Send waits until every picture is read', async t => {
+  const u = fixture(t), pictures = heldReads(u);
+  u.input.value = 'with both'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  pictures.pick('one.png'); pictures.pick('two.png'); await pictures.finish();
+  u.send.click(); await flush();
+  assert.equal(u.document.querySelector('[role="alert"]').textContent, 'Wait for the images to finish loading before sending.');
+  assert.equal(u.calls.length, 0);
+  await pictures.finish(); u.send.click();
+  await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the message');
+  assert.equal(u.calls.find(call => call.type === 'sendTurn').args[2].length, 2);
+});
+
+test('a picture that is never read leaves after a minute and says so, the rest of the draft stays', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const u = fixture(t), pictures = heldReads(u);
+  u.input.value = 'words'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  pictures.pick('one.png'); await pictures.finish();
+  pictures.pick('two.png'); await flush(); await u.controller.dispose();
+  t.mock.timers.tick(60000); await flush();
+  const back = mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread, streamId: 'fixture:chat',
+    drafts: u.drafts, cc: u.cc, chatStore: u.chatStore, env: u.env, recorder: u.recorder });
+  t.after(() => back.dispose());
+  const state = () => [u.input.value, pictures.names(), u.document.querySelector('[role="alert"]').textContent];
+  assert.deepEqual(state(), ['words', ['one.png'], 'This image could not be read.']);
+  await pictures.finish();
+  assert.deepEqual(state(), ['words', ['one.png'], 'This image could not be read.'], 'a late result changes nothing');
+  u.send.click(); await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the message');
+  assert.deepEqual(u.calls.find(call => call.type === 'sendTurn').args[2].map(item => item.name), ['one.png']);
+});
+
+test('several pictures of one pick are read at once, so that one minute is enough for all', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const u = fixture(t), pictures = heldReads(u), picker = u.document.querySelector('[data-next-file-input]');
+  u.input.value = 'words'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  Object.defineProperty(picker, 'files', { configurable: true, value: ['one.png', 'two.png', 'three.png'].map(name => new u.dom.window.File([name], name, { type: 'image/png' })) });
+  picker.dispatchEvent(new u.dom.window.Event('change')); await flush();
+  await pictures.finish(1);
+  t.mock.timers.tick(60000); await flush();
+  assert.deepEqual(pictures.names(), ['two.png']);
+  u.send.click(); await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the message');
+  assert.deepEqual(u.calls.find(call => call.type === 'sendTurn').args[2].map(item => item.name), ['two.png']);
+});
+
+test('a registered message accepted under another account clears only its own draft', async t => {
+  let accept;
+  const drafts = createAccountDrafts(), u = fixture(t, { drafts, registered: { verify: async () => {} } });
+  u.chatStore.sendTurn = (_stream, _text, _images, { registered }) => { accept = registered.onAdmitted; return 'optimistic'; };
+  const write = words => { u.input.value = words; u.input.dispatchEvent(new u.dom.window.Event('input')); };
+  drafts.name('first'); write('words of one');
+  u.send.click(); await waitFor(() => accept, 'the message');
+  drafts.name('second'); write('words of two');
+  accept(); await flush();
+  assert.equal(u.input.value, 'words of two');
+  drafts.name('first'); drafts.name('second');
+  assert.equal(u.input.value, 'words of two');
+  drafts.name('first');
+  assert.equal(u.input.value, '');
+});
+
+test('pictures of two accounts are read side by side, also when the box closed before the first name', async t => {
+  const drafts = createAccountDrafts(), u = fixture(t, { drafts }), pictures = heldReads(u);
+  const open = () => { const box = mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread, streamId: 'fixture:chat',
+    drafts, cc: u.cc, chatStore: u.chatStore, env: u.env, recorder: u.recorder }); t.after(() => box.dispose()); };
+  u.input.value = 'early'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  pictures.pick('one.png'); await flush(); await u.controller.dispose();
+  drafts.name('first'); drafts.name('second'); open();
+  assert.deepEqual([u.input.value, pictures.names()], ['', []]);
+  pictures.pick('two.png'); await pictures.finish(1); await pictures.finish();
+  assert.deepEqual([u.input.value, pictures.names()], ['', ['two.png']]);
+  drafts.name('first');
+  assert.deepEqual([u.input.value, pictures.names()], ['early', ['one.png']]);
+});
+
+test('a reply whose account changes while it is checked uploads nothing and goes back to its own account', async t => {
+  let checked;
+  const reply = { connected: () => true, check: () => new Promise(resolve => { checked = () => resolve(true); }) };
+  const drafts = createAccountDrafts(), u = fixture(t, { drafts, replyTarget: () => reply }), pictures = heldReads(u);
+  drafts.name('first');
+  u.input.value = 'words of one'; u.input.dispatchEvent(new u.dom.window.Event('input'));
+  pictures.pick('one.png'); await pictures.finish();
+  u.send.click(); await waitFor(() => checked, 'the check of the reply');
+  drafts.name('second'); checked();
+  for (let i = 0; i < 20; i++) await flush();
+  assert.deepEqual(u.calls, []);
+  assert.deepEqual([u.input.value, pictures.names()], ['', []]);
+  assert.equal(u.document.querySelector('[data-next-upload]').hidden, true, 'the box of the other account shows no upload');
+  drafts.name('first');
+  assert.deepEqual([u.input.value, pictures.names()], ['words of one', ['one.png']]);
+  assert.equal(u.document.querySelector('[role="alert"]').textContent, 'The account changed. Check your message and send again.');
 });
