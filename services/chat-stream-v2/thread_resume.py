@@ -54,14 +54,23 @@ def _verified(conn, stream, old, new, receipt):
         if "resume_previous_generation" in proof:
             if proof["resume_previous_generation"] != old:
                 return False
-        else:
-            # Older Codex native resumes recorded only the new generation after matching
-            # the retained transcript. Require its current observer and adjacent history.
+        elif seat["provider"] != "codex":
+            return False
+        # Older Codex receipts name only the new generation. The observer must
+        # belong to it. No retained identity may contradict the current transcript.
+        if seat["provider"] == "codex":
             observer = json.loads(seat["observer_binding"] or "null")
-            if (seat["provider"] != "codex" or not isinstance(observer, dict)
-                    or observer.get("generation") != new or not isinstance(observer.get("transcript"), dict)
-                    or not observer["transcript"].get("session_id")):
+            if (not isinstance(observer, dict) or observer.get("generation") != new
+                    or not isinstance(observer.get("transcript"), dict)):
                 return False
+            transcript = observer["transcript"]
+            native = transcript.get("session_id")
+            if transcript.get("native_session_id") not in (None, native):
+                return False
+        else:
+            native = seat["claude_session_id"]
+        if not isinstance(native, str) or not native.strip():
+            return False
     except (TypeError, ValueError):
         return False
     rows = conn.execute("""SELECT generation,provider,created_at,closed_at,native_session_id
@@ -74,8 +83,8 @@ def _verified(conn, stream, old, new, receipt):
             and latest["provider"] == prior["provider"] == seat["provider"]
             and latest["closed_at"] is None and prior["closed_at"]
             and prior["created_at"] <= prior["closed_at"] <= latest["created_at"]
-            and (not prior["native_session_id"] or not latest["native_session_id"]
-                 or prior["native_session_id"] == latest["native_session_id"]))
+            and prior["native_session_id"] in (None, native)
+            and latest["native_session_id"] in (None, native))
 
 
 def reconcile(conn, parent, after, end, *, probe):
