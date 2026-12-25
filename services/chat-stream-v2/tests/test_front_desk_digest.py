@@ -758,6 +758,19 @@ def test_successful_spawn_ruling_emits_no_frontdesk_notice_but_others_do():
     asyncio.run(run())
 
 
+async def service_origin(store, event_id):
+    """Read the original provider input, before projection removes any held context."""
+    from tell_proof import input_origin
+
+    def read(conn):
+        raw, = conn.execute("SELECT event_json FROM session_event_tail WHERE event_id=?", (event_id,)).fetchone()
+        return input_origin(conn, json.loads(raw), event_id)
+
+    origin = await store.submit(read)
+    assert origin["verified"] and origin["kind"] == "service"
+    return origin
+
+
 def test_notification_answer_with_held_items_preserves_trusted_envelope(tmp_path, monkeypatch):
     _notification_answer_with_held_items(tmp_path, monkeypatch, "off")
 
@@ -803,6 +816,8 @@ def _notification_answer_with_held_items(tmp_path, monkeypatch, mode):
             if mode == 'on':
                 assert provider.pastes[0].startswith(answer['text'])
                 assert 'receipt: finished' in provider.pastes[0]
+                origin = await service_origin(store, answer["daemon_seq"])
+                assert origin["front_desk_trigger"] == answer["text"]
                 await composite.front_desk_digest.tick()
                 assert not await composite.front_desk_digest._rows(target)
             else:

@@ -382,10 +382,38 @@ def _complete(conn, assignment, birth, previous, final, revisions):
 
 def _machine_input(conn, event, event_id):
     """Only its own verified delivery makes an input a machine's. An unknown one may be the operator's."""
-    from tell_proof import input_origin
+    from tell_proof import delivery_wire, input_origin, retained_proof
 
     origin = input_origin(conn, event, event_id)
-    return origin["verified"] and origin["kind"] in ("peer", "service")
+    if origin["kind"] != "unknown":
+        return origin["verified"] and origin["kind"] in ("peer", "service")
+    stream, text = event.get("stream_id"), delivery_wire(event)
+    if (not stream or not isinstance(text, str) or event.get("request_id") is not None
+            or event.get("receipt_id") is not None):
+        return False
+
+    # Count matching tells before filtering by kind. Even an unmarked second tell
+    # makes ownership unclear, and other notices can carry the operator's words.
+    rows = conn.execute("""SELECT tell_id,reply FROM v2_tell_deliveries
+        WHERE json_extract(reply,'$.delivery.to_stream_id')=?
+        AND json_extract(reply,'$.delivery.text')=? LIMIT 2""", (stream, text)).fetchall()
+    if len(rows) != 1 or not conn.execute("""SELECT 1 FROM v2_outbound_notices
+            WHERE tell_id=? AND recipient_stream_id=? AND body=?
+            AND kind IN ('thread_plus_title','thread_lane','title_nudge','thread_status_reminder')""",
+            (rows[0]["tell_id"], stream, text)).fetchone():
+        return False
+    payload = json.loads(rows[0]["reply"])
+    delivery = payload["delivery"]
+    generation = delivery.get("notification_answer_generation")
+    seat = thread_chat._seat_conn(conn, stream)
+    if (not seat or not generation or generation != seat["session_generation"] or "proof_generation" in delivery
+            or delivery.get("tell_id") != rows[0]["tell_id"] or delivery.get("submission_confirmed") is not True
+            or delivery.get("proof_state") != "proven" or type(delivery.get("proof_event_id")) is not int
+            or delivery["proof_event_id"] != event_id):
+        return False
+    delivery.update(proof_generation=generation, proof_session_created_at=seat["created_at"])
+    proof = retained_proof(conn, payload)
+    return proof is not None and proof.get("proof_event_id") == event_id
 
 
 def window(conn, assignment, *, final=None, legacy=False, interval=None, read_only=False):
