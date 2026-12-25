@@ -180,9 +180,10 @@ function holdingPlace(scroller, host, change) {
   const anchor = [...host.querySelectorAll('[data-transcript-key]')].find(row => row.getBoundingClientRect().bottom > top);
   const before = anchor?.getBoundingClientRect().top;
   change();
-  if (!scroller.clientHeight || scroller.scrollHeight === height) return;
-  if (pinned) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-  else if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - before;
+  if (!scroller.clientHeight) return;
+  // A line can move from above the reader to below, so an unchanged height still needs the anchor checked.
+  if (!pinned) { if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - before; }
+  else if (scroller.scrollHeight !== height) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
 }
 // The page's catalog boards (renderer/next/hosted_dashboards.js entries) a typed link to
 // a catalog board may draw as a card. Thread histories repaint when they change; the

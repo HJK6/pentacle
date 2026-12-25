@@ -120,3 +120,33 @@ test('each Status log row shows its label and its words once', t => {
   assert.deepEqual(rows.map(row => [row.querySelectorAll('small').length, row.querySelectorAll('b').length]), [[1, 1], [1, 1]]);
   assert.deepEqual(rows.map(row => row.querySelector('small').textContent).sort(), ['Criterion open', 'Decision']);
 });
+
+test('a check that moves or is withdrawn keeps the message being read in place, also when the height stays', t => {
+  const view = mounted(t);
+  const scroller = view.host.parentElement;
+  let top = 0;
+  const height = () => 1000 + view.lines().length * 40;
+  Object.defineProperties(scroller, {
+    clientHeight: { get: () => 200 }, scrollHeight: { get: height },
+    scrollTop: { get: () => top, set: value => { top = Math.max(0, Math.min(value, height() - 200)); } },
+  });
+  view.env.HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this === scroller) return { top: 0, bottom: 200 };
+    let y = 0;
+    for (let node = this.previousElementSibling; node; node = node.previousElementSibling)
+      y += node.classList.contains('thread-event-line') ? 40 : 100;
+    return { top: y - top, bottom: y - top + 100 };
+  };
+  view.chat.ledger({ history: history(message(1), message(2), message(3)) });
+  view.chat.updateSummary(held({ checks: [check(6, 1)] }));
+  top = 250; // message 2 is the first one in view
+  view.chat.updateSummary(held({ checks: [check(9, 3)] }));
+  assert.equal(top, 210, 'the check moved below the message being read');
+  view.chat.updateSummary(held({ checks: [check(11, 1)] }));
+  assert.equal(top, 250, 'and back above it');
+  view.chat.updateSummary(held());
+  assert.equal(top, 210, 'a failed read withdraws the line');
+  view.chat.updateSummary(held({ checks: [check(11, 1)] }));
+  assert.equal(top, 250, 'the next good read restores it');
+  assert.equal(view.lines().length, 1);
+});
