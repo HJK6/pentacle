@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 
 import pytest
 
@@ -45,15 +44,9 @@ if {preconfigured!r}:
     assert tuple(logging.getLogger().handlers) == original_handlers
     assert logging.getLogger().level == logging.ERROR
 '''
-    keys = Path(tempfile.mkdtemp())  # 0700; the satellite loads made-up keys from 0600 files
-    refs = {}
-    for name in ('PENTACLE_EVENT_PUSH_SECRET_REF', 'PENTACLE_EVENT_PUSH_HOST_SECRET_REF'):
-        (keys / name).write_text(f'fixture-{name}\n')
-        (keys / name).chmod(0o600)
-        refs[name] = f'file:{keys / name}'
     env = {**os.environ, 'TZ': 'Pacific/Honolulu', 'PYTHONPATH': str(SERVICE),
            'PENTACLE_HOST_ID': 'test-host', 'PENTACLE_SATELLITE_HOST': 'test-host',
-           'PENTACLE_SATELLITE_LOG_LEVEL': level, **refs}
+           'PENTACLE_SATELLITE_LOG_LEVEL': level}
     return subprocess.run([sys.executable, '-c', script], env=env, text=True,
                           capture_output=True, timeout=20, check=True).stderr
 

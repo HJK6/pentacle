@@ -2,7 +2,6 @@
 import asyncio
 from copy import deepcopy
 import json
-import secrets
 
 import pytest
 
@@ -10,9 +9,7 @@ from ingest import Ingest, IngestConfig, _close_stream, append_ingested_event
 from routing_integrity import RoutingIntegrity
 from sessions import Sessions
 from main import assemble_sessions
-import push_keys
-from store import (EVENT_PUSH_HOLD_KEY, EVENT_PUSH_KEY_REFS_KEY, EVENT_PUSH_LITERAL_HOST_PREFIX,
-                   EVENT_PUSH_LITERAL_SECRET_KEY, Store)
+from store import Store
 from store_call_diag import call_name
 
 
@@ -80,64 +77,16 @@ def write(path, items):
     path.write_text("".join(json.dumps(record) + "\n" for record in items))
 
 
-PIN_KEY = "event_push.target_sha"
-FAKE_BEARER_REF = "ssm:/fixture/event-push/bearer:1"
-FAKE_HOST_REF = "ssm:/fixture/event-push/host-fixture:1"
-# Read once per push: the hold, uncached (desk ruling), then the target pin.
-PUSH_READS = [EVENT_PUSH_HOLD_KEY, PIN_KEY]
-# The key-state refresh: the first push, a hold change, or after KEY_STATE_TTL_S.
-KEY_REFRESH_READS = [EVENT_PUSH_HOLD_KEY, EVENT_PUSH_KEY_REFS_KEY, EVENT_PUSH_LITERAL_SECRET_KEY,
-                     EVENT_PUSH_LITERAL_HOST_PREFIX + "fixture"]
-
-
-class _FakePushKeys:
-    """The push_keys interface with made-up values: it never reads SSM, a file or the environment."""
-    PushKeyError = push_keys.PushKeyError
-    parse_refs_row = staticmethod(push_keys.parse_refs_row)
-    refs_digest = staticmethod(push_keys.refs_digest)
-
-    def __init__(self, values):
-        self.values = values
-
-    def literal_env_names(self):
-        return []
-
-    def load(self, ref, *, role):
-        return self.values[ref]
-
-
-async def push_sink(store):
-    """The shared push fixture, measured on the real key path: a fake loader and valid fake references."""
-    from test_event_push import _sink
-    sink, casts, _ = _sink(store)
-    bearer = "fixture-" + secrets.token_hex(16)
-    sink.keys = _FakePushKeys({FAKE_BEARER_REF: bearer, FAKE_HOST_REF: "fixture-" + secrets.token_hex(16)})
-    del sink._secret  # the shared fixture stubs it; use the loader instead
-    await store.put(EVENT_PUSH_KEY_REFS_KEY, json.dumps(
-        {"secret": FAKE_BEARER_REF, "host_secret": {"fixture": FAKE_HOST_REF}}))
-    return sink, casts, bearer
-
-
-def named_gets(store, patch, keys):
-    """Record the kv key of every Store.get, while `patch` is active."""
-    original = store.get
-
-    async def get(key):
-        keys.append(key)
-        return await original(key)
-    patch.setattr(store, "get", get)
-
-
-async def replay_through(ingress, store, lifecycle, frames):
+def replay_through(ingress, store, lifecycle, frames):
     if ingress == "push":
-        from test_event_push import _push
-        sink, casts, bearer = await push_sink(store)
+        from test_event_push import _push, _sink
+        sink, casts, _ = _sink(store)
 
         async def append(event):
             if event["provider"] == "codex":
                 event = {**event, "source_pane_pid": lifecycle["pane_pid"]}
             host, _, _ = event["stream_id"].partition(":")
-            ack = await sink.handle_push(_push(sink, [event], host=host, secret=bearer))
+            ack = await sink.handle_push(_push(sink, [event], host=host))
             assert ack["type"] == "event.push.ok" and not ack["dropped"], ack
             frames.extend(casts)
             casts.clear()
@@ -199,7 +148,6 @@ def test_ingest_writer_trips_by_event_kind(tmp_path, ingress, kind, text, raw, e
         store, _ = await fixture(tmp_path / "transcript.jsonl", "claude")
         frames = []
         calls = []
-        gets = []
         original = store.submit
 
         async def count(fn, **options):
@@ -210,59 +158,28 @@ def test_ingest_writer_trips_by_event_kind(tmp_path, ingress, kind, text, raw, e
             target = "fixture:replay"
             lifecycle = await store.fetch_open_session_lifecycle(target, pane_pid="4321")
             assert lifecycle is not None
-            append = await replay_through(ingress, store, lifecycle, frames)
+            append = replay_through(ingress, store, lifecycle, frames)
             event = {"kind": kind, "text": text, "stream_id": target, "provider": "claude",
                      "timestamp": STAMP, "raw": {"jsonl_record_uuid": "one", **raw}}
             with monkeypatch.context() as patch:
                 patch.setattr(store, "submit", count)
-                named_gets(store, patch, gets)
                 assert await append(event) == 1
-            inserted_calls, inserted_gets = calls.copy(), gets.copy()
+            inserted_calls = calls.copy()
             calls.clear()
-            gets.clear()
             before = await store.fetch_session_event_tail(target, limit=500)
             with monkeypatch.context() as patch:
                 patch.setattr(store, "submit", count)
-                named_gets(store, patch, gets)
                 assert await append(event) == 0
             assert await store.fetch_session_event_tail(target, limit=500) == before
             assert len(frames) == 1
             counts = len(inserted_calls), len(calls)
             record_property("writer_trips_insert_duplicate", json.dumps(counts))
-            record_property("named_gets_insert_duplicate", json.dumps([inserted_gets, gets]))
             if ingress == "push":
-                # Every push reads PUSH_READS and records arrival and completion (2 writes). The first
-                # push also refreshes the key state; the duplicate, inside KEY_STATE_TTL_S, does not.
-                assert inserted_gets == PUSH_READS[:1] + KEY_REFRESH_READS + PUSH_READS[1:], inserted_gets
-                assert gets == PUSH_READS, gets
-                expected_count = (expected[0] + 2 + len(inserted_gets), expected[1] + 2 + len(gets))
+                # The fixture push also reads the target pin and records arrival and completion.
+                expected_count = tuple(count + 3 for count in expected)
             else:
-                assert inserted_gets == gets == [], {"insert": inserted_gets, "duplicate": gets}
                 expected_count = expected
             assert counts == expected_count, {"insert": inserted_calls, "duplicate": calls}
-        finally:
-            store.stop()
-    asyncio.run(run())
-
-
-def test_push_hold_set_between_pushes_refuses_the_next_push_inside_the_key_cache(tmp_path):
-    """A hold written between two pushes, well inside KEY_STATE_TTL_S, refuses the second push
-    before any write: the hold is read on every push, never from the key-state cache."""
-    from test_event_push import _push
-
-    async def run():
-        store, _ = await fixture(tmp_path / "transcript.jsonl", "claude")
-        try:
-            sink, _, bearer = await push_sink(store)
-            first = {"kind": "USER", "text": "before the hold", "stream_id": "fixture:replay", "provider": "claude",
-                     "timestamp": STAMP, "raw": {"jsonl_record_uuid": "hold-one"}}
-            ack = await sink.handle_push(_push(sink, [first], host="fixture", secret=bearer))
-            assert ack["type"] == "event.push.ok" and ack["inserted"] == 1, ack
-            tail = await store.fetch_session_event_tail("fixture:replay", limit=500)
-            await store.put(EVENT_PUSH_HOLD_KEY, "switch")
-            second = {**first, "text": "after the hold", "raw": {"jsonl_record_uuid": "hold-two"}}
-            assert (await sink.handle_push(_push(sink, [second], host="fixture", secret=bearer)))["error"] == "event_push_held"
-            assert await store.fetch_session_event_tail("fixture:replay", limit=500) == tail
         finally:
             store.stop()
     asyncio.run(run())
@@ -422,7 +339,7 @@ def test_stored_tell_repairs_promotion_after_crash(monkeypatch, ingress, replay_
                 "WHERE host='localhost' AND session_name='v2-late-proof'"), c.commit()))
             lifecycle = await store.fetch_open_session_lifecycle(request["stream_id"], pane_pid="4321")
             frames = []
-            append = await replay_through(ingress, store, lifecycle, frames)
+            append = replay_through(ingress, store, lifecycle, frames)
             if replay_wire == "non-string":
                 raw = {k: v for k, v in event["raw"].items() if k != "peer_wire_text"}
                 event = {**event, "text": None, "raw": raw}
@@ -539,7 +456,7 @@ def test_stored_send_repairs_unbound_receipt_after_crash(tmp_path, ingress, repa
                 "WHERE host=? AND session_name=?", (HOST, NAME)), c.commit()))
             lifecycle = await store.fetch_open_session_lifecycle(target, pane_pid="4321")
             frames = []
-            append = await replay_through(ingress, store, lifecycle, frames)
+            append = replay_through(ingress, store, lifecycle, frames)
             assert await append(event) == 0
             rows = await store.submit(lambda c: [dict(row) for row in c.execute(
                 "SELECT meta_json FROM v2_send_receipts WHERE to_stream_id=? "

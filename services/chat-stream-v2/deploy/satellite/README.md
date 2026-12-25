@@ -9,105 +9,30 @@ without a second watcher. It retains atomic native-source/cursor metadata,
 is supervised, and updates to the exact SHA coordinator pins. See
 `satellite.py`'s module docstring for the design.
 
-## 0. Push keys (both ends)
+## 0. Shared push secret (both ends)
 
-`event.push` fails closed. Three keys authenticate it: one shared bearer and one
-proof key per satellite host. Each key is a separate AWS SSM `SecureString`:
+`event.push` fails closed: coordinator refuses every push unless a secret is configured
+on BOTH ends and they match.
 
-- `/pentacle/event_push/secret` (bearer, every satellite and the coordinator)
-- `/pentacle/event_push/host_secret/<host>` (one per satellite, never shared)
+- **coordinator** daemon env: `PENTACLE_EVENT_PUSH_SECRET=<secret>` (or kv
+  `event_push.target_sha`'s sibling key `event_push.secret`). Set it in coordinator's
+  chat_streamd launchd plist / deploy env.
+- **Satellite host**: write `~/.config/pentacle/satellite.env` (mode 600):
 
-Every process loads the keys it needs itself, in process (`push_keys.py`), from a
-**reference**, never a value: `ssm:<parameter name>:<version>`, pinned to the
-staged version (satellites and the reference row refuse an unpinned SSM name), or, where a host cannot reach SSM at start, `file:<path>` naming a single-line
-file owned by the user, mode `0600`, in a folder of mode `0700`
-(e.g. `file:~/.config/pentacle/event_push/secret`). One reference per key; there
-is no fallback.
-
-No key value goes into an environment variable, an env file, a launcher, a
-process argument, the coordinator's kv table, a log line or an error. The retired
-value variables `PENTACLE_EVENT_PUSH_SECRET` and `PENTACLE_EVENT_PUSH_HOST_SECRET`
-are refused: a satellite that sees either one refuses to start, and a coordinator
-that sees either one, or a kv row `event_push.secret` / `event_push.host_secret.<host>`,
-refuses every push and logs which source to remove.
-
-- **Coordinator**: kv `event_push.key_refs` holds the names only, one row, so all
-  three switch together:
-
-  ```json
-  {"secret": "ssm:/pentacle/event_push/secret:<v>",
-   "host_secret": {"<host>": "ssm:/pentacle/event_push/host_secret/<host>:<v>"}}
+  ```
+  PENTACLE_SATELLITE_HOST=workstation
+  PENTACLE_SATELLITE_WS=ws://coordinator.example:7791
+  PENTACLE_EVENT_PUSH_SECRET=<the same secret>
+  PENTACLE_EVENT_PUSH_HOST_SECRET=<this host's per-host HMAC secret>
   ```
 
-  A changed row is picked up within 5 s; values it no longer names leave the
-  process. At start and on every change the daemon logs one line, names and
-  booleans only: `event.push keys: pid=<pid> refs=<digest> held=yes|no bearer=loaded
-  host.<h>=loaded|unreadable …` (ERROR if anything is not loaded). While kv
-  `event_push.hold` exists every push is refused (`event_push_held`). Write and
-  check these rows only with `tools/event_push_keys.py` (§0.1).
-- **Satellite**: the launcher sets `PENTACLE_EVENT_PUSH_SECRET_REF` and
-  `PENTACLE_EVENT_PUSH_HOST_SECRET_REF` (the `__PUSH_SECRET_REF__` and
-  `__HOST_SECRET_REF__` placeholders, filled with the two lines
-  `event_push_keys.py launcher --refs <staged refs> --host <host>` prints) beside `PENTACLE_SATELLITE_HOST` and
-  `PENTACLE_SATELLITE_WS` (see the two templates in this folder). The satellite
-  needs read access to its own two parameters only.
+Replace `workstation` with this satellite's registered machine name and
+`coordinator.example` with the reachable daemon address before installation.
 
-Create keys only with `tools/event_push_keys.py stage` (§0.1): it generates and
-stores them in process, so no value passes through a command argument or a shell.
-
-### 0.1 Replacing all three keys
-
-Replace the three together; there is no dual-key period. **Never restore a
-database copy from before the switch**: it brings the retired literal rows back,
-and older code would admit the old keys again. Recovery is forward only.
-`tools/event_push_keys.py` prints names, versions and yes/no only:
-
-1. `stage --hosts <h1>,<h2> --refs <new file>`: generates the keys in process,
-   stores each as a new SecureString version, writes the refs file pinned to them.
-2. `launcher --refs <file> --host <h>`: the two lines for that host's template.
-3. Stop the satellites after their acknowledged offsets cover their sources, and
-   let their last observations age past 60 s.
-4. `check --db <sessions.db> --refs <file> --hosts <h1>,<h2>`, then `switch` with the
-   same arguments and `--receipt <new file>`. `switch` refuses, writing nothing,
-   unless `--hosts` equals the hosts the refs name; the retired rows are exactly
-   the bearer row plus one per host; no reference row or hold exists; and all
-   2 + 2n admission checks pass. The checks run through `EventPush.handle_push`
-   over a read-only view of the database after the switch: old bearer
-   `unauthorized`, new bearer admitted, and per host new proof admitted and old
-   proof `unauthorized_source_host`.
-   It then writes the results to the receipt and, in one transaction that
-   re-verifies that state, sets `event_push.hold`, writes the reference row and
-   deletes exactly those rows (zeroed in place, `secure_delete`, WAL truncated).
-   Exit codes:
-   - 0: committed;
-   - 3: committed, checkpoint incomplete;
-   - 2: refused, nothing written;
-   - 4: refused, nothing written, because the state is not pre-switch;
-   - 1: unknown, so read the kv names and the receipt.
-   A noncommit is never retried. Older code, which cannot read the hold, finds no
-   key after the commit and refuses everything.
-5. Release the daemon. Its pin step finds no recent observation and exits 8 with
-   the pin unchanged (`event_push_pin.py: error: required satellite <host> has no
-   runtime observation in the last 60 s`); read back the serving SHA and the pin.
-6. `open --db … --refs … --log <PENTACLE_DAEMON_STDERR_PATH> --pid <serving pid>`
-   removes the hold only if the row equals the refs file and the newest key-state
-   line in that log comes from the live serving pid, names this row, says
-   `held=yes`, and has every key `loaded`. The hold is read uncached on every push.
-7. Start each required satellite at the release with
-   `PENTACLE_SATELLITE_NO_AUTOUPDATE=1` (its mismatched pushes count as
-   observations), run the pin step `--stage <release>`, confirm the pin reads the
-   release, then, during the same 420 s wait, start each optional satellite with its
-   new launcher and restart the required one without that line.
-   The pin step's direct exits are:
-   - 0: PASS;
-   - 2: a refusal before staging (stderr `error:`), or PARTIAL (an optional peer
-     not delivered; the release wrapper counts PARTIAL as success);
-   - 1: the wait timed out after staging.
-   Read back the pin before any retry.
-
-`hold --db …` sets the hold at any time (no checks), to stop all admission.
-Rollback restores only non-secret configuration and repairs forward with fresh
-keys. Never put an exposed key back.
+Generate the bearer once with `openssl rand -hex 32` and share it across the
+fleet. Generate a distinct host proof secret for each satellite and provision
+the matching coordinator key `event_push.host_secret.<host>`; the host proof
+secret must not be shared across hosts.
 
 ## 1. Dedicated checkout (do NOT use a dev worktree)
 
@@ -311,9 +236,8 @@ reason=over_send_cap`.
 - `PENTACLE_SATELLITE_DISABLE=1` — kill switch: stay connected, push nothing.
 - `PENTACLE_SATELLITE_NO_AUTOUPDATE=1` — never git-checkout/exec-restart (stay on the running SHA;
   a configured exact pin rejects mismatched pushes and requests an update).
-- `PENTACLE_EVENT_PUSH_SECRET_REF`, `PENTACLE_EVENT_PUSH_HOST_SECRET_REF` — references (§0) to the
-  bearer and this satellite's proof key; usage-bearing pushes sign
-  `event.push.v1\0<host>\0<satellite-sha>\0<satellite-pid>` with the proof key.
+- `PENTACLE_EVENT_PUSH_HOST_SECRET` — this satellite's per-host HMAC secret;
+  usage-bearing pushes sign `event.push.v1\0<host>\0<satellite-sha>\0<satellite-pid>`.
 - `PENTACLE_SATELLITE_CHAT_CHECKPOINT_PATH` — override the metadata file for an owned service/test instance.
 - `PENTACLE_SATELLITE_UPDATE_ORIGIN` — expected exact origin URL; configure only the authoritative release repository.
 - `PENTACLE_SATELLITE_INTERVAL_S`, `PENTACLE_SATELLITE_MAX_EVENTS`, `PENTACLE_SATELLITE_MAX_READ_BYTES`, `PENTACLE_SATELLITE_UPDATE_MIN_INTERVAL_S` — existing loop knobs.
