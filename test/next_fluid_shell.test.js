@@ -3878,3 +3878,50 @@ for (const when of ['before the catalog arrives', 'after the board leaves the ca
     assert.equal(dialog(), null, 'the dialog closes and the picture opens beside the chat');
   });
 }
+
+test('the bound Chat draws a saved decision after its source message and opens to his words', async t => {
+  const s = filingShell(t, true);
+  const said = { id: 'said', kind: 'USER', isUser: true, tone: 'user', displayRule: 'bubble:user',
+    text: 'Use one shared tempo for the whole set.', messageId: 'send-7', daemonSeq: 7 };
+  const select = s.window.PentacleChatStore.selectSessionDetail;
+  s.window.PentacleChatStore.selectSessionDetail = (stream, ...args) => stream === binding.stream_id
+    ? { streamId: stream, transcriptItems: [said] } : select(stream, ...args);
+  const decision = { kind: 'decision', sequence: 4, saved_at: '2026-12-23T12:00:00Z', choice: 'One shared tempo', active: true,
+    source: { happened_at: '2026-12-23T11:59:00Z', subject_kind: 'operator_message', subject_stream: binding.stream_id, subject_id: 'send-7' } };
+  s.window.cc.threadSummary = async (_scope, threadId, requestId) => ({ type: 'thread_ledger.thread.status.ok', thread_id: threadId,
+    request_id: requestId, current: { objective: null, checks: [], decisions: [decision], progress: null },
+    freshness: { objective_present: false, last_visible_save_at: null, progress_at: null, operator_messages_since_save: null },
+    events: [decision], next_before: null });
+  await s.select();
+  const line = await eventually(() => s.canvas().querySelector('.thread-event-line'));
+  assert.equal(line.querySelector('small').textContent, 'Decision');
+  assert.equal(line.querySelector('.thread-event-number').textContent, 'P4');
+  assert.match(line.previousElementSibling.textContent, /Use one shared tempo for the whole set/);
+  assert.equal(line.querySelector('.thread-event-words').textContent, said.text);
+  assert.equal(line.getAttribute('data-hue'), 'cyan', "the thread's lane colour reaches the line in the bound Chat");
+});
+
+for (const bound of [true, false]) {
+  test(`showing earlier messages in ${bound ? 'the bound' : 'an ordinary'} Chat sends no status request`, async t => {
+    let summaries = 0, shown = 0;
+    const s = bound ? filingShell(t, true) : openShell(t, 1440, null, false, useRealChatView);
+    const select = s.window.PentacleChatStore.selectSessionDetail;
+    const stream = bound ? binding.stream_id : 'fixture:a';
+    const row = { id: 'held', kind: 'USER', isUser: true, tone: 'user', displayRule: 'bubble:user', text: 'A held message.' };
+    s.window.PentacleChatStore.selectSessionDetail = (id, options) => {
+      if (id !== stream) return select(id, options);
+      if (options?.visibleCount > 120) shown++;
+      return { streamId: id, transcriptItems: [row], remainingCount: shown ? 0 : 60 };
+    };
+    const read = s.window.cc.threadSummary;
+    s.window.cc.threadSummary = (...args) => { summaries++; return read?.(...args); };
+    if (bound) await s.select(); else s.choose('a');
+    const older = await eventually(() => s.$('.chat-card:not([hidden]) .next-history-earlier'));
+    await flush();
+    const before = summaries;
+    older.click();
+    await eventually(() => shown);
+    await flush();
+    assert.equal(summaries, before);
+  });
+}

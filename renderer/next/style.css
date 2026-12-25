@@ -1150,8 +1150,8 @@ html[data-theme=light] .threads-group[data-hue=neutral] .threads-lane-dot{backgr
 .popover.threads-popover .threads-compose>button:disabled{color:var(--faint)}.threads-list .threads-compose textarea{display:block;width:100%;min-height:76px;resize:vertical;border:0;background:var(--raised);border-radius:14px;padding:12px;color:var(--text)}.threads-compose-note{color:var(--dim);font-size:12px}
 
 /* The authorized lane hue colors the list and header marks. */
-.threads-row,.threads-mark-wrap[data-hue],.next-chat-machine[data-hue],.thread-status-content[data-hue]{--thread-hue:var(--thread-lane-color,var(--thread-neutral))}
-html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-machine[data-hue],.thread-status-content[data-hue]){--thread-hue:color-mix(in srgb,var(--thread-lane-color,var(--thread-light-neutral)) 35%,var(--thread-marker-shade))}
+.threads-row,.threads-mark-wrap[data-hue],.next-chat-machine[data-hue],.thread-event-line[data-hue],.thread-status-content[data-hue]{--thread-hue:var(--thread-lane-color,var(--thread-neutral))}
+html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-machine[data-hue],.thread-event-line[data-hue],.thread-status-content[data-hue]){--thread-hue:color-mix(in srgb,var(--thread-lane-color,var(--thread-light-neutral)) 35%,var(--thread-marker-shade))}
 html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-machine[data-hue])[data-hue=neutral]{--thread-hue:var(--thread-light-neutral)}
 .next-chat-machine[data-hue]{color:var(--thread-hue)}
 .threads-list{align-self:flex-start;max-height:calc(100vh - 48px)}
@@ -1205,7 +1205,27 @@ html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-
 .thread-status-tools{position:sticky;top:0;z-index:2;background:var(--surface);padding:10px 24px;display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--line)}
 .thread-status-tools .thread-status-notice{margin:0;color:var(--amber)}
 .thread-status-review{margin:16px 0}.thread-status-review img{display:block;max-width:100%;max-height:72vh;object-fit:contain;margin:auto;border:1px solid var(--line);border-radius:12px}.thread-status-review figcaption{color:var(--dim);font-size:13px;text-align:center;margin-top:6px}
-.thread-source-marker{margin-top:7px;color:var(--dim);font-size:12px}.thread-source-marker summary{color:var(--accent);cursor:pointer}.thread-source-highlight{outline:2px solid var(--accent);outline-offset:3px}
+.thread-source-highlight{outline:2px solid var(--accent);outline-offset:3px}
+/* A saved objective or decision, one line after the message it came from. */
+.thread-event-line{align-self:flex-start;max-width:100%;margin-top:-6px;line-height:1.35;overflow-wrap:anywhere}
+.thread-event-line+.thread-event-line{margin-top:-12px}
+.thread-event-line[open]{margin-left:-10px;margin-right:-10px;padding:9px 10px 11px;border-radius:10px;background:color-mix(in srgb,var(--text) 7%,var(--clear))}
+.thread-event-head{display:grid;grid-template-columns:16px minmax(0,1fr) auto;column-gap:12px;align-items:start;list-style:none}
+summary.thread-event-head{cursor:pointer}
+summary.thread-event-head::-webkit-details-marker{display:none}
+.thread-event-mark{width:16px;height:16px;margin-top:17px;display:grid;place-items:center;color:var(--accent)}
+.thread-event-mark:empty:before{content:"";width:9px;height:9px;border-radius:50%;background:currentColor}
+.thread-event-line.is-objective .thread-event-mark{color:var(--thread-hue,var(--dim))}
+.thread-event-line.is-check .thread-event-mark{color:var(--faint);font-size:14px;line-height:1}
+.thread-event-line.is-check.met .thread-event-mark{color:var(--accent)}
+.thread-event-copy{min-width:0;font-size:14px}
+.thread-event-copy small{display:block;color:var(--faint);font-size:11.5px;line-height:1;margin-bottom:4px}
+.thread-event-copy b{display:block;font-weight:600}
+.thread-event-number{margin-top:18px;font-family:var(--mono);font-size:11px;color:var(--faint);white-space:nowrap}
+.thread-event-line.superseded .thread-event-mark{color:var(--faint)}
+.thread-event-line.superseded .thread-event-mark:before{background:var(--clear);box-shadow:inset 0 0 0 1px currentColor}
+.thread-event-line.superseded b{color:var(--faint);text-decoration:line-through}
+.thread-event-words{margin:8px 0 0 28px;padding:9px 13px;border-radius:13px 13px 4px 13px;background:var(--raised);font-size:13.5px;line-height:1.45;white-space:pre-wrap}
 
 .chat-inline-questions{width:min(100% - 32px,var(--read,720px));margin:0 auto 12px}
 .chat-inline-questions:empty{display:none}
