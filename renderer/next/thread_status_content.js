@@ -179,12 +179,10 @@ function renderThreadStatusContent(root, model, {
       : toggle ? button('thread-status-event-copy', '', () => onToggle(item.key))
         : node('div', 'thread-status-event-copy');
     if (toggle && !item.question) copy.setAttribute('aria-expanded', String(isOpen));
-    copy.append(node('small', '', item.label),
-      node('b', '', eventText(row) || item.question?.title || item.label));
     const time = node('time', '', date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }));
     time.setAttribute('datetime', item.when);
     const line = node('span', 'thread-status-event-line');
-    line.append(node('small', '', item.label + (isSuperseded ? ' · Superseded' : '')), time);
+    line.append(node('small', '', item.label + (isSuperseded && item.label !== 'Superseded' ? ' · Superseded' : '')), time);
     copy.append(line, node('b', '', eventText(row) || item.question?.title || item.label));
     element.append(dot, copy);
     if (isOpen && toggle) {

@@ -14,7 +14,11 @@ function threadChatEntries(history) {
       continue;
     }
     const source = entry.pointer?.thread_id;
-    if (entry.detail === 'opened') {
+    if (entry.detail === 'renamed') {
+      // A missing source never shows the title it was saved with.
+      const title = entry.sourceMissing ? '' : (entry.text || '').trim();
+      visible.push({ ...entry, text: title ? `Renamed to ${title}` : 'Thread renamed' });
+    } else if (entry.detail === 'opened') {
       if (entry.sourceMissing) visible.push({ ...entry, text: 'Thread opened' });
     } else if (entry.detail === 'lead_set') {
       // The frozen registry event carries a prior binding in its own formatted
@@ -87,7 +91,7 @@ const { decorateSendLines, decorateAgentRows } = require('./chat_status');
 const { linkAssistantNames } = require('./lane_links');
 const { promiseMarkers, withPromiseReceipts } = require('./promise_markers');
 const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, rowsFrom } = require('./chat_history');
-const { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceMarkers, repaintKeepingLines } = require('./thread_sources');
+const { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceLines, repaintKeepingLines } = require('./thread_sources');
 
 // Chat views resolve the same bundled renderer from their document. No
 // conversation adapter supplies a renderer or alternate DOM representation.
@@ -214,7 +218,7 @@ function mountChat(host, conversation = {}) {
     const entry = key && paintedHistory.find(row => threadChatEntryKey(row) === key);
     return entry && !entry.preview ? entry.text : null;
   }
-  const paintFacts = () => paintSourceMarkers(host, paintedSummary, ledgerRow, ledgerWords, paintedHue);
+  const paintFacts = () => paintSourceLines(host, paintedSummary, ledgerRow, ledgerWords, paintedHue);
   function ledgerNote(thread) {
     const error = thread.historyError ? '<div class="next-history-note threads-entry-label" role="status">History unavailable.</div>' : '';
     const older = '<button type="button" class="next-history-earlier threads-older" data-chat-control-key="older"' + (!thread.hasOlder ? ' hidden' : '') + (thread.loadingOlder ? ' disabled' : '') + '>Show earlier messages</button>';
@@ -437,7 +441,7 @@ function createChatWindow({ source, actions, extras, env }) {
     return id == null ? null : items.find(item => item.id === id)?.text;
   }
   function paintNativeFacts(host, stream, summary, hue) {
-    paintSourceMarkers(host, summary, source => nativeRow(host, stream, source), source => nativeWords(host, stream, source), hue);
+    paintSourceLines(host, summary, source => nativeRow(host, stream, source), source => nativeWords(host, stream, source), hue);
   }
   function updateNativeSummary(host, stream, summary, hue) {
     holdingPlace(host.parentElement, host, () => paintNativeFacts(host, stream, summary, hue));

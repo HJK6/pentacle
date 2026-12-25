@@ -32,14 +32,20 @@ function renderedSourceRow(host, stream, id) {
 // The facts the client already holds. A replaced decision stays replaced in every held copy.
 function sourceRecords(summary) {
   const current = summary?.current;
-  const rows = [current?.objective, ...(current?.checks || []), ...(current?.decisions || []), ...(summary?.events || []), ...(summary?.decisions || [])];
+  const rows = [current?.objective, ...(current?.decisions || []), ...(summary?.events || []), ...(summary?.decisions || [])];
   const held = new Map();
   for (const row of rows) {
-    if (!row?.source || row.kind === 'progress') continue;
+    if (!row?.source || !threadFactLabel(row)) continue;
     held.set(row.sequence, held.get(row.sequence)?.active === false ? { ...row, active: false } : row);
   }
   return [...held.values()];
 }
+// Chat draws a check from the current snapshot only; an older revision never comes back with older history.
+function chatFacts(summary) {
+  const checks = (summary?.current?.checks || []).filter(check => check?.source && check.text);
+  return [...sourceRecords(summary), ...checks].sort((a, b) => a.sequence - b.sequence);
+}
+const factLabel = record => record.kind === 'check' ? (record.state === 'met' ? 'Met' : 'Open') : threadFactLabel(record);
 function groupByRow(records, findRow) {
   const groups = new Map();
   for (const record of records) {
@@ -55,32 +61,11 @@ function outermostRow(host, row) {
   for (let node = row?.parentElement; node && node !== host; node = node.parentElement) if (node.hasAttribute('data-transcript-key')) row = node;
   return row;
 }
-function paintCheckMarkers(host, records, findRow) {
-  const groups = groupByRow(records, findRow);
-  for (const old of host.querySelectorAll?.('.thread-source-marker') || []) {
-    const facts = groups.get(old.parentElement);
-    if (!facts || old.dataset.sequences !== facts.map(record => record.sequence).join(',')) old.remove();
-    else groups.delete(old.parentElement);
-  }
-  const doc = host.ownerDocument;
-  for (const [row, facts] of groups) {
-    const marker = doc.createElement('details'); marker.className = 'thread-source-marker';
-    marker.dataset.sequences = facts.map(record => record.sequence).join(',');
-    const heading = doc.createElement('summary');
-    heading.textContent = facts.map(record => record.state === 'met' ? 'Check met' : 'Check recorded').join(' · ');
-    marker.append(heading);
-    for (const record of facts) {
-      const line = doc.createElement('div'); line.textContent = record.text; marker.append(line);
-      if (record.reason) { const reason = doc.createElement('div'); reason.textContent = record.reason; marker.append(reason); }
-    }
-    row.append(marker);
-  }
-}
-
-// An objective takes its target mark; a decision's dot is drawn by the stylesheet.
-function eventMark(doc, kind) {
+// An objective takes its target mark, a check the criteria tick or ring; a decision's dot is drawn by the stylesheet.
+function eventMark(doc, record) {
   const mark = doc.createElement('span'); mark.className = 'thread-event-mark'; mark.setAttribute('aria-hidden', 'true');
-  if (kind === 'objective') mark.append(objectiveMark(doc));
+  if (record.kind === 'objective') mark.append(objectiveMark(doc));
+  else if (record.kind === 'check') mark.textContent = record.state === 'met' ? '✓' : '○';
   return mark;
 }
 function eventLine(doc, record, words) {
@@ -90,11 +75,12 @@ function eventLine(doc, record, words) {
     return element;
   };
   const superseded = record.kind === 'decision' && record.active === false;
-  const line = node(words ? 'details' : 'div', `thread-event-line is-${record.kind}${superseded ? ' superseded' : ''}`);
+  const met = record.kind === 'check' && record.state === 'met';
+  const line = node(words ? 'details' : 'div', `thread-event-line is-${record.kind}${superseded ? ' superseded' : ''}${met ? ' met' : ''}`);
   const head = node(words ? 'summary' : 'div', 'thread-event-head');
   const copy = node('span', 'thread-event-copy');
-  copy.append(node('small', '', threadFactLabel(record)), node('b', '', record.kind === 'decision' ? record.choice : record.text));
-  head.append(eventMark(doc, record.kind), copy,
+  copy.append(node('small', '', factLabel(record)), node('b', '', record.kind === 'decision' ? record.choice : record.text));
+  head.append(eventMark(doc, record), copy,
     node('span', 'thread-event-number', record.kind === 'decision' ? `P${record.sequence}` : ''));
   line.append(head);
   if (words) line.append(node('div', 'thread-event-words', words));
@@ -109,7 +95,7 @@ function paintEventLines(host, records, findRow, sourceWords, hue) {
     let previous = row;
     for (const record of facts) {
       const words = sourceWords(record.source) || '';
-      const painted = JSON.stringify([threadFactLabel(record), record.choice ?? record.text, words]);
+      const painted = JSON.stringify([factLabel(record), record.choice ?? record.text, words]);
       const sequence = String(record.sequence), after = row.getAttribute('data-transcript-key');
       const key = identity(after, sequence);
       let line = old.get(key);
@@ -131,12 +117,9 @@ function paintEventLines(host, records, findRow, sourceWords, hue) {
   for (const line of old.values()) line.remove();
 }
 
-// Objectives and decisions read as lines after their source message; checks keep their marker on it.
-function paintSourceMarkers(host, summary, findRow, sourceWords = () => null, hue = null) {
-  const records = sourceRecords(summary);
-  paintCheckMarkers(host, records.filter(record => record.kind === 'check'), findRow);
-  const lines = records.filter(record => threadFactLabel(record)).sort((a, b) => a.sequence - b.sequence);
-  paintEventLines(host, lines, source => outermostRow(host, findRow(source)), sourceWords, hue);
+// Saved facts read as lines after their source message.
+function paintSourceLines(host, summary, findRow, sourceWords = () => null, hue = null) {
+  paintEventLines(host, chatFacts(summary), source => outermostRow(host, findRow(source)), sourceWords, hue);
 }
 
 // Lines are not part of the rendered transcript, so it is repainted without them
@@ -154,4 +137,4 @@ function repaintKeepingLines(host, repaint) {
     last.set(line.dataset.after, line);
   }
 }
-module.exports = { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceMarkers, repaintKeepingLines };
+module.exports = { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceLines, repaintKeepingLines };
