@@ -2554,6 +2554,22 @@ test('mounted ledger refresh expires details while retaining draft, cursor and s
   assert.equal(page.frames.filter(f => /thread\.append\.v[12]$/.test(f.type)).length, 0);
 });
 
+const threadName = page => page.doc.querySelector('.threads-detail .next-chat-title span').textContent;
+
+test('a rename made elsewhere shows at the top of the open thread and in its empty message box after one refresh', async t => {
+  let title = wire.show.title;
+  const page = await recordPanel(t, { show: () => ({ ...noLead, title }) });
+  assert.equal(threadName(page), 'Existing');
+  assert.equal(page.input.placeholder, 'Message Existing');
+  title = 'Renamed elsewhere';
+  await page.refresh();
+  assert.equal(threadName(page), 'Renamed elsewhere');
+  assert.equal(page.doc.querySelector('[data-next-message]'), page.input);
+  assert.equal(page.input.placeholder, 'Message Renamed elsewhere');
+  assert.equal(page.calls('thread_ledger.thread.show').length, 2, 'the name comes with the ordinary refresh');
+  assert.equal(page.calls('thread_ledger.timeline').length, 2);
+});
+
 test('published thread Design renders the shared button, exact screen and PNG fallback on reopen', async () => {
   const { readTimelinePage } = require('../renderer/next/threads_read_model');
   const { renderLedgerHistory, chatFor } = require('../renderer/next/chat');
