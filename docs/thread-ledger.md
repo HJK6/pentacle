@@ -2719,6 +2719,40 @@ timeline still uses its own `after_key`. Unknown freshness and denied optional
 reads have explicit display states. Neither opening the panel nor reading a
 source initiates a turn.
 
+A saved objective, scope, decision or check also reads as one line in the
+conversation, right after its source message: `Objective set`, `Scope set`, `Decision`,
+`Superseded`, or for a check `Met` with a tick or `Open` with a ring, then the
+full saved text, and for a decision `P<sequence>`. Lines under one message run
+in sequence order. Opening a line shows the source message's full text; a
+preview row's line does not open. Lines come only from facts the client already
+holds (the current values and the status pages it has loaded). The conversation
+sends no status request for them, so an older fact has no line until it is held.
+A check line comes only from the current values, under the message of its latest
+revision; while that message is not loaded there is no line, and an older
+revision never stands in for it. The Event log keeps every revision. Objective
+and decision labels come from `threadFactLabels` in pentacle-chat-core. An
+objective carries the same target mark on the line and in the Event log. A scope
+carries a small ring in the thread's lane colour in both places, and a replaced
+one keeps its line. The service saves scopes only with
+`thread.status.scope.enabled` on.
+
+A saved rename reads `Renamed to <title>` with that event's own title, also in
+a read-only thread. Without a usable title, or when its source is missing, it
+reads `Thread renamed`.
+
+Specs, goals and lanes saved for filed points read as cards in the
+conversation, one card per status call and one line per home: `Spec created`,
+`Spec updated`, `Goal created`, `Goal updated`, `Lane created` or
+`Lane updated`, and its name. The cards are the `filings` field of the first
+status page, sent when `thread.filing_lines.enabled` is on; the conversation sends no
+request for them. A card is placed by its saved time among the loaded
+messages, after a message of the same time. One older than every loaded
+message stays out until that history is loaded, and stands at the top once
+there is no older history. A tap opens the home's lane view; a spec or goal in
+no lane has no arrow and no tap. The labels, the field's decoder and the
+placement rule are shared in pentacle-chat-core (`threadFactLabels`,
+`threadFilings`).
+
 A source link matches the original rendered occurrence by its verified
 identity. A missing or unpositionable row requests a single full ordinary
 `thread_ledger.timeline` entry with `anchor_key` and `limit: 1`. The response

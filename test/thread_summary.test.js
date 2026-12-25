@@ -26,6 +26,15 @@ function reply(id = 'thread-a', request = 'req', overrides = {}) {
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+test('a page with a scope fact is read, with or without it in the current values', () => {
+  const scope = { ...common(31), kind: 'scope', text: 'Web only' };
+  const page = overrides => decodeThreadSummary(reply('thread-a', 'req', { events: [scope, ...events.slice(0, 24)], next_before: 7, ...overrides }), 'thread-a', 'req');
+  assert.ok(page({ current: { ...current, scope } }));
+  assert.ok(page({}));
+  assert.equal(page({ current: { ...current, scope: objective } }), null);
+  assert.equal(page({ events: [{ ...scope, source: null }, ...events.slice(0, 24)] }), null);
+});
+
 test('status page binds correlation and thread, validates exclusive cursors and current independently', () => {
   assert.ok(decodeThreadSummary(reply(), 'thread-a', 'req'));
   assert.equal(decodeThreadSummary(reply(), 'thread-b', 'req'), null);

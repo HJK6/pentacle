@@ -209,7 +209,9 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
           sendList(socket, { event, args: [known ? list.changes : list.full] });
           continue;
         }
-        if (event === 'chat-stream:frame' && args[0]?.type === 'assistant.thread_origins.changed') {
+        const type = event === 'chat-stream:frame' ? args[0]?.type : undefined;
+        if (['assistant.thread_origins.changed', 'message.duty'].includes(type)
+          || (type === 'message.summary' && String(args[0].stream_id).startsWith('thread:'))) {
           const current = authorizeThreadOrigins?.(connection.event);
           if (typeof current !== 'function' || current() !== true) continue;
         }
