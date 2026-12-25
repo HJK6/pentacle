@@ -19,7 +19,8 @@ NAME = "review-child"
 PARENT = "host-a:front-desk"
 
 
-async def retained(store, account, path, *, name=NAME, closed=True):
+async def retained(store, account, path, *, name=NAME, closed=True, renumbered=False):
+    """``renumbered``: the volume had another device number when the file was bound."""
     row = await store.open_session(HOST, name, provider="codex", parent_stream_id=PARENT,
                                    role="qa", account_binding=account.public(), pane_pid="41",
                                    observer_binding={"executable": account.executable})
@@ -27,7 +28,7 @@ async def retained(store, account, path, *, name=NAME, closed=True):
     assert await store.bind_observer_transcript(
         row["stream_id"], generation=row["session_generation"], pane_pid="41",
         expected=row["observer_binding"], transcript={"path": str(path), "provider": "codex",
-            "session_id": RESUME_ID, "file_id": [stat.st_dev, stat.st_ino]})
+            "session_id": RESUME_ID, "file_id": [stat.st_dev + renumbered, stat.st_ino]})
     if closed:
         await store.mark_closed(HOST, name, closed_at="2026-01-12T00:00:00Z",
                                 pane_status="pane_dead", expected_generation=row["session_generation"])
@@ -91,14 +92,15 @@ def test_codex_resume_refuses_changed_identity_after_lookup(tmp_path, monkeypatc
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_closed_codex_resume_reopens_same_row_and_launches_native_session(tmp_path, explicit):
+@pytest.mark.parametrize(("explicit", "renumbered"), [(False, False), (True, False), (False, True)],
+                         ids=["False", "True", "renumbered"])
+def test_closed_codex_resume_reopens_same_row_and_launches_native_session(tmp_path, explicit, renumbered):
     async def run():
         store, runtime = await setup()
         try:
             account, path = fixture_paths(tmp_path)
             await runtime.run(lambda registry: registry.register(account))
-            prior = await retained(store, account, path)
+            prior = await retained(store, account, path, renumbered=renumbered)
             tmux = ResumeTmux()
             machine = launch.local_machine(HOST, cwd=str(tmp_path), codex_bin=account.executable)
             ctl = SpawnCtl(store, runtime.sessions, tmux=tmux, machine=machine)
@@ -182,15 +184,22 @@ def test_codex_resume_preserves_staged_prompt_as_one_argument(tmp_path):
     ("missing", "resume_transcript_not_found"), ("foreign", "resume_foreign_target"),
     ("duplicate_row", "resume_foreign_target"), ("replaced", "resume_foreign_target"),
     ("cross_home", "account_resume_cross_home_forbidden"), ("duplicate_file", "resume_foreign_target"),
+    ("renumbered_foreign", "resume_foreign_target"), ("renumbered_replaced", "resume_foreign_target"),
+    ("renumbered_duplicate_file", "resume_foreign_target"),
+    ("renumbered_linked_folder", "resume_foreign_target"), ("other_volume", "resume_foreign_target"),
+    ("renumbered_other_volume", "resume_foreign_target"),
 ])
-def test_codex_resume_refuses_before_mutation(tmp_path, case, code):
+def test_codex_resume_refuses_before_mutation(tmp_path, monkeypatch, case, code):
+    renumbered = case.startswith("renumbered_")
+    case = case.removeprefix("renumbered_")
+
     async def run():
         account, path = fixture_paths(tmp_path)
         store, runtime = await setup()
         try:
             if case == "cross_home":
                 path = path.rename(tmp_path / path.name)
-            row = await retained(store, account, path, closed=case != "open")
+            row = await retained(store, account, path, closed=case != "open", renumbered=renumbered)
             if case == "duplicate_row":
                 await retained(store, account, path, name="second-reviewer")
             if case == "duplicate_file":
@@ -202,6 +211,18 @@ def test_codex_resume_refuses_before_mutation(tmp_path, case, code):
                 path.unlink()
             if case == "foreign":
                 path.write_text(json.dumps({"type": "session_meta", "payload": {"id": "other", "cwd": str(tmp_path)}}))
+            if case == "linked_folder":
+                path.parent.rename(tmp_path / "elsewhere")
+                path.parent.symlink_to(tmp_path / "elsewhere")
+            if case == "other_volume":
+                # Only the probe's own process sees the open file on another volume than its folders.
+                (tmp_path / "sitecustomize.py").write_text(
+                    "import os\nfstat = os.fstat\n"
+                    "def elsewhere(fd):\n"
+                    "    info = fstat(fd)\n"
+                    "    return os.stat_result((*info[:2], info.st_dev + 1, *info[3:]))\n"
+                    "os.fstat = elsewhere\n")
+                monkeypatch.setenv("PYTHONPATH", str(tmp_path))
             tmux = ResumeTmux()
             if case == "pane":
                 tmux.alive.add(NAME)

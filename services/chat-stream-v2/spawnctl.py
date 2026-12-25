@@ -138,13 +138,14 @@ class _DeliveredCodexResume(Exception):
         self.reply = reply
 
 
-# The target host owns both the rollout and its device/inode namespace.
+# The target host owns both the rollout and its device/inode namespace. A boot may
+# renumber st_dev, never the inode: the rollout must lie on its account root's volume.
 _CODEX_RESUME_PROBE = r"""
 import json, os, stat, sys
 from pathlib import Path
 
 root, path = map(Path, sys.argv[1:3])
-expected, device, inode = sys.argv[3:]
+expected, inode = sys.argv[3:]
 def probe():
     if not (root.is_absolute() and root == root.resolve() and path.is_relative_to(root)
             and path == path.resolve() and path.name.endswith("-" + expected + ".jsonl")):
@@ -156,7 +157,7 @@ def probe():
         return "foreign", ""
     with path.open("rb") as handle:
         info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or (str(info.st_dev), str(info.st_ino)) != (device, inode):
+        if not stat.S_ISREG(info.st_mode) or (info.st_dev, str(info.st_ino)) != (root.stat().st_dev, inode):
             return "foreign", ""
         header = json.loads(handle.readline(1024 * 1024))
     meta = header.get("payload", {})
@@ -1298,7 +1299,7 @@ class SpawnCtl:
                 or not Path(path).is_relative_to(root)):
             raise VerbError("account_resume_cross_home_forbidden", "rollout is outside the retained account")
 
-        args = ("-c", _CODEX_RESUME_PROBE, root, path, session_id, *map(str, file_id))
+        args = ("-c", _CODEX_RESUME_PROBE, root, path, session_id, str(file_id[1]))
         if self.hosts is None:
             rc, output = await tmux_transport._exec(sys.executable, *args, timeout=15)
         else:
