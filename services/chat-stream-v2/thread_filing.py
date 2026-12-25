@@ -552,6 +552,32 @@ class ThreadLedgerFiling:
         self.tell_wait_after = self.tell_wait_end = None
         self.public_wait_after = ""
         self.late_proofs_checked = False
+        self.chat_after, self.chat_through = 0, None
+
+    async def _ask_chat_changes(self):
+        """A desk transfer may precede closure, including before this daemon started."""
+        import thread_chat
+
+        parent, after = self.ledger.composite_stream, self.chat_after
+
+        def check(conn):
+            # Freeze the end of each sweep so new assignments cannot postpone a second look.
+            through = self.chat_through
+            if through is None:
+                through = conn.execute("SELECT coalesce(max(sequence),0) FROM v2_thread_lead_events").fetchone()[0]
+            cursor, ready = thread_chat.reconcile_manual_change(conn, parent, after, through, PAGE_SIZE, probe=True)
+            return cursor, through, ready
+
+        def write(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if tags.setting(conn, tags.FILING) == "on":
+                    thread_chat.reconcile_manual_change(conn, parent, after, through, PAGE_SIZE, probe=False)
+
+        cursor, through, ready = await self.ledger.store.read_feature(check)
+        self.chat_after, self.chat_through = (cursor, through) if 0 < cursor < through else (0, None)
+        if ready:
+            await self.ledger.write(write)
 
     async def _ask_late_proofs(self):
         """Once per start: an earlier version moved the receipts cursor past late proofs without filing them."""
@@ -1019,6 +1045,10 @@ class ThreadLedgerFiling:
                     checked[source] = await self._ask_source(source)
                 except Exception:
                     log.exception("subsystem=thread_filing source=%s action=page_failed", source)
+            try:
+                await self._ask_chat_changes()
+            except Exception:
+                log.exception("subsystem=thread_filing source=chat_changes action=page_failed")
             try:
                 await self._ask_late_proofs()
             except Exception:

@@ -340,9 +340,12 @@ through Chat after the start receipt, contextual `show.chat` and live
 session agree on the stream and generation. A lead alone cannot open
 Chat. Saved history remains available if the bound session goes away.
 
-For a thread created through the Chat picker, the bound front desk can
-set a different live lead after the original session is confirmed closed.
-That decision enables the ordinary thread composer. The original Chat
+For a thread created through the Chat picker, replies become available
+when the bound front desk assigns a different live lead and the original
+session is confirmed closed. These can happen in either order. If the desk
+acts first, the filing pass checks for closure and verifies that the same
+assignment still holds, including for transfers made before an upgrade.
+Refresh the thread after filing to see the composer. The original Chat
 registration stays with its first generation. The daemon starts no agent
 and forwards no old input. An interrupted operator request with a verified
 receipt stays in the original history as unanswered until a reply is proven.
