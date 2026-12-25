@@ -487,7 +487,8 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                     row.update(thread_record.media(conn, saved))
             elif (row["subject_kind"] == "operator_message" and row.get("full_text") and not row["source_missing"]
                   and (thread_home_route.marked(conn, row["subject_stream"], row["subject_id"])
-                       or thread_home_route.ids_of(conn, row["subject_stream"], row["subject_id"]))):
+                       or role in {"operator", "desk"}
+                       and thread_home_route.ids_of(conn, row["subject_stream"], row["subject_id"]))):
                 sent = conn.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
                                     (row["subject_stream"], row["subject_id"])).fetchone()
                 row.update(thread_record.media(conn, sent))

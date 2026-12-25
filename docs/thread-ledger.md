@@ -1213,7 +1213,9 @@ length.
 
 The operator and the desk also see every Home message whose saved link names
 only this thread, in every mode and without a lead. A returned message stays,
-except after `wrong_mark`, and a corrected link moves it. A message another
+except after `wrong_mark`, and a corrected link moves it. A correction that
+takes the answer from the lead to the desk for the same thread also counts as
+`wrong_mark` today, so that message leaves the page. A message another
 thread's lead holds or answered stays in that thread. The desk's answer shows
 in the thread its own label names. Without a label it shows when every
 message it answers shows there. Otherwise the answer stays in Home. A lead's
