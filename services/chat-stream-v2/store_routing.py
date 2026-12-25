@@ -895,6 +895,10 @@ def initialize_about_links(conn):
         stream_id TEXT NOT NULL, message_id TEXT NOT NULL, event_id INTEGER NOT NULL,
         thread_ids_json TEXT NOT NULL, revision INTEGER NOT NULL,
         PRIMARY KEY(stream_id,message_id))""")
+    # A link to one thread is exactly that thread's one-item list. SQLite fills the index once from the
+    # existing links and keeps it on every write, also on one by an older service.
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_assistant_thread_links_thread
+        ON v2_assistant_thread_links(thread_ids_json)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_assistant_thread_link_updates (
         stream_id TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
         response_json TEXT NOT NULL, PRIMARY KEY(stream_id,request_id))""")

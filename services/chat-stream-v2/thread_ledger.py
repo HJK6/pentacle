@@ -259,9 +259,11 @@ def timeline_key(row):
 
 
 def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None,
-                  actor=None, work=False, home_stream=None, anchor_key=None, subjects=None, own=False):
+                  actor=None, work=False, home_stream=None, anchor_key=None, subjects=None, own=False,
+                  exchanges=False):
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
-    entries tied with the last one seen; `after_key` continues exactly after a row."""
+    entries tied with the last one seen; `after_key` continues exactly after a row.
+    `exchanges` adds the Home messages that belong to the thread without its lead, for the operator and the desk."""
     kind, identity = target
     if kind == "thread":
         thread_registry.require_enabled(conn)
@@ -273,7 +275,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         raise ValueError("thread_limit_invalid")
     params = []
     where = []
-    handed = None
+    handed = selected = None
     source = "v2_thread_entries e"
     if kind == "stream":
         where.append("e.subject_stream=?")
@@ -290,6 +292,9 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         # CROSS JOIN keeps the small membership set outside the lookup even
         # when ORDER BY/LIMIT would favor a scan of the global time index.
         handed = not home_stream and thread_home_route.handed_over(conn, "SELECT value FROM json_each(?)")
+        selected = sources
+        if handed and exchanges:
+            handed, selected = thread_home_route.EXCHANGES, json.dumps(thread_home_route.exchanges(conn, sources))
         source = """(
             SELECT subject_kind,subject_stream,subject_id FROM v2_thread_tags
                 WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?))
@@ -304,7 +309,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
                 AND (routing_state='queued' OR json_extract(route_json,'$.admission_mode')='thread_v2')
             """ + (" UNION " + handed if handed else "") + """
             ) AS members CROSS JOIN v2_thread_entries e USING(subject_kind,subject_stream,subject_id)"""
-        params.extend((sources,) * (4 if handed else 3))
+        params.extend((sources,) * 3 + ((selected,) if handed else ()))
     else:
         filter_sql = "(t.target_kind=? AND t.target_id=?)"
         params.extend((kind, identity))
@@ -326,9 +331,9 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         where.append(organization.VISIBLE_SOURCE)
         params.append(actor)
     if handed:
-        # The thread's lead got the text of these Home messages, so its page may show them.
+        # The thread's lead got the text of these Home messages, or their reader may read Home itself.
         where.append(f"({thread_home.VISIBLE_SUBJECT} OR (e.subject_kind,e.subject_stream,e.subject_id) IN ({handed}))")
-        params.append(sources)
+        params.append(selected)
     elif not home_stream:
         where.append(thread_home.VISIBLE_SUBJECT)
     if work:
@@ -481,7 +486,8 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                 if saved and saved["stream_id"] == row["subject_stream"]:
                     row.update(thread_record.media(conn, saved))
             elif (row["subject_kind"] == "operator_message" and row.get("full_text") and not row["source_missing"]
-                  and thread_home_route.marked(conn, row["subject_stream"], row["subject_id"])):
+                  and (thread_home_route.marked(conn, row["subject_stream"], row["subject_id"])
+                       or thread_home_route.ids_of(conn, row["subject_stream"], row["subject_id"]))):
                 sent = conn.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
                                     (row["subject_stream"], row["subject_id"])).fetchone()
                 row.update(thread_record.media(conn, sent))
@@ -1647,7 +1653,8 @@ class ThreadLedger:
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
                                      after_key=args.get("after_key"), anchor_key=anchor, subjects=[subject] if subject else None,
                                      kinds=(entry_kind,) if entry_kind else None, actor=actor,
-                                     work=role == "seat" and target[0] == "thread")
+                                     work=role == "seat" and target[0] == "thread",
+                                     exchanges=role in {"operator", "desk"})
                 public_operator = None
                 if full and role == "operator" and any(
                         row["subject_kind"] in {"direct_message", "direct_reply"} for row in rows):
