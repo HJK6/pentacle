@@ -501,6 +501,19 @@ def test_adopt_apply_sends_the_symbol_and_prints_a_refusal_sentence(monkeypatch,
     assert capsys.readouterr().err == sentence + '\n'
 
 
+def test_an_older_refusal_keeps_its_sentence_off_stderr(monkeypatch, tmp_path, capsys):
+    refusal = {'type': 'assistant.operation.error', 'error_code': 'unauthorized', 'error': 'Only the bound desk may do this'}
+    _wire(monkeypatch, refusal)
+    assert _run(['work-lane', 'set-text', 'wl-1', '--expected-version', '3', '--request-id', 'icon', '--icon', 'film']) == 1
+    printed = capsys.readouterr()
+    assert json.loads(printed.out) == refusal and printed.err == ''
+    plan = tmp_path / 'plan.json'
+    plan.write_text(json.dumps([{'adoption_key': 'stream:one', 'title': 'Trips', 'icon': 'plane'}]))
+    assert _run(['work-lane', 'adopt', '--apply', str(plan)]) == 1
+    printed = capsys.readouterr()
+    assert json.loads(printed.out)['response'] == refusal and printed.err == ''
+
+
 def test_icons_lists_the_table_without_a_daemon(monkeypatch, capsys):
     sent = _wire(monkeypatch, {'type': 'unexpected'})
     assert _run(['work-lane', 'icons']) == 0

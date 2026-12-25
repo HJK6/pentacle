@@ -6063,9 +6063,8 @@ class Server:
                 "source_confirmed": stored_answer.get("source") == answer_source}
 
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
-        from store_work_lanes import (WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
+        from store_work_lanes import (LaneIconRefused, WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
                                       WorkLaneMemberInUse, WorkLanePauseRefused, WorkLaneLeadAlreadyBound)
-        from _shared.lane_icons import LaneIconRefused
         composite = self._composite_for_message(msg)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         if composite is None or not auth.get("token_verified"):

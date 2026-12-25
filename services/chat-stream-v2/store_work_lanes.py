@@ -26,7 +26,8 @@ from store_specs import EXPLICIT_GRANTS
 from work_lane_members import validate_members, validate_title
 import work_lane_slices
 import work_lane_updates
-from _shared.lane_icons import LANE_ICON_KEYS, backfill_icon, match_icons, require_icon
+# LaneIconRefused is here for server.py: chat core may not import _shared.lane_icons (FEATURE-RULES.md).
+from _shared.lane_icons import LANE_ICON_KEYS, LaneIconRefused, backfill_icon, match_icons, require_icon
 from _shared.work_goals import EPIC_ID, derive_lane_id, goal_id, goal_progress, lane_work_status
 from work_lane_progress import lane_state, seat_live, seat_working
 from store_work_index import (ensure_work_index_schema, save_index_conn, member_ids, members_conn, _state_conn, _SPEC_ID_CHUNK,

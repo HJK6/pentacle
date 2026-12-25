@@ -32,10 +32,14 @@ def _call(args: argparse.Namespace, payload: dict[str, Any]) -> dict[str, Any]:
                                           timeout=float(getattr(args, "timeout", 30.0) or 30.0)))
 
 
+# Only these refusals are also printed as their sentence, on stderr. Every other one is the JSON reply alone.
+_SENTENCE_REFUSALS = ("work_lane_icon_required", "work_lane_icon_invalid", "work_project_icon_invalid",
+                      "work_project_needs_two_lanes")
+
+
 def _print_refusal(response: dict[str, Any]) -> None:
-    """A refusal that explains itself is also printed as its sentence, on stderr."""
-    error = response.get("error")
-    if response.get("error_code") and isinstance(error, str) and error != response["error_code"]:
+    code, error = response.get("error_code"), response.get("error")
+    if code in _SENTENCE_REFUSALS and isinstance(error, str) and error != code:
         print(error, file=sys.stderr)
 
 

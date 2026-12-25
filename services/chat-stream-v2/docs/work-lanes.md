@@ -1037,8 +1037,9 @@ A refusal has `error_code`, `error` (one sentence that names the title being wri
 and close matches) and `suggestions` (at most five keys). Lanes use
 `work_lane_icon_required` for a null, missing or blank value and
 `work_lane_icon_invalid` for any other value that is not a key. Projects use
-`work_project_icon_invalid` for both. The CLI prints the reply as JSON and the
-sentence on stderr, with exit code 1.
+`work_project_icon_invalid` for both. The CLI prints the reply as JSON, with exit code 1.
+For these three codes and `work_project_needs_two_lanes`, and for no other refusal, it
+also prints the sentence on stderr.
 
 At every start the daemon gives each lane that has a work state but no valid symbol,
 closed lanes included, the best whole-word title match, or `flag`. Only the column
