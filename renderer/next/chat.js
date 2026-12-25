@@ -213,7 +213,13 @@ function mountChat(host, conversation = {}) {
     if (destroyed) return;
     ledgerThread = thread;
     ledgerChats.add(repaintLedger);
-    if (!thread.historyRevoked && (!reveal && scroller.hidden || selecting(host))) { pending = thread; return; }
+    if (!thread.historyRevoked && (!reveal && scroller.hidden || selecting(host))) {
+      // Selection can defer additions, never the withdrawal of a row or its controls.
+      const retained = new Set((thread.history || []).map(row => JSON.stringify(row.identity)));
+      if (paintedHistory.every(row => row.local || retained.has(JSON.stringify(row.identity)))) {
+        pending = thread; return;
+      }
+    }
     pending = null;
     const savedPosition = thread.historyRevoked ? null : pendingPosition;
     pendingPosition = null;
