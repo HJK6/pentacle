@@ -1252,11 +1252,17 @@ test('a refused draft resumed in a finished thread keeps its request ID', async 
 });
 
 test('a merged finished thread refuses Send and keeps the words', async t => {
-  const page = await recordPanel(t, { show: () => ({ ...finished(), merged_into: 'thr-' + '1'.repeat(32), canonical_thread_id: 'thr-' + '1'.repeat(32) }) });
-  await page.send('Too late here');
+  const store = storeFixture(), scope = 'a'.repeat(64);
+  const box = createThreadOutbox({ store, scope, clientId: 'web-profile' });
+  await box.saveDraft(threadId, 'Too late here');
+  // Even the target lookup returns the original ID. Never use that as authority.
+  const other = 'thr-' + '1'.repeat(32);
+  const page = await recordPanel(t, { store, show: () => ({ ...finished(), merged_into: other, canonical_thread_id: other }) });
   assert.equal(page.calls(appendV2).length, 0);
-  assert.equal(page.doc.querySelector('[data-next-send]').disabled, true);
-  assert.equal(page.input.value, 'Too late here');
+  assert.equal(page.doc.querySelector('[data-next-send]'), null);
+  assert.equal(page.doc.querySelector('.threads-links button'), null);
+  assert.equal(await box.readDraft(threadId), 'Too late here');
+  assert.equal(await box.readDraft(other), null);
 });
 
 for (const state of ['not_submitted', 'unknown']) {

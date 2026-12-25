@@ -523,8 +523,13 @@ alone does not put a parked conversation back in the browser. Omit the
 view for a full inventory, audit or title search. An explicit `state`
 still requests exactly that state. A filtered list cannot establish or
 revoke access to a selected thread. Use an authorized `thread.show`
-and `timeline` by original ID, including for history links. Never
-redirect a missing or merged selection to a different conversation.
+and `timeline` by original ID, including for history links. A missing or merged
+selection never redirects automatically. On Web, when A is combined into B,
+keep A selected and its draft separate. Remove its history and composer.
+Only show the name of B and the action to open it after fresh reads of A
+and B agree on the destination. Check again on activation. Passive reads
+carry no permission to send. A changed account, connection or selection
+invalidates the action. Undo restores the ordinary view of A.
 
 ### Closed messages in V2
 

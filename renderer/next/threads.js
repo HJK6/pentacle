@@ -181,6 +181,10 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
   let links;
   function showLinks(thread) {
     links.replaceChildren();
+    if (thread.combined) {
+      const { title, open } = thread.combined;
+      links.append(button('', 'Open ' + title, open));
+    }
     if (thread.linkedFrom && threads.some(row => row.id === thread.linkedFrom))
       links.append(button('', 'Open source', () => select(thread.linkedFrom)));
     if (thread.canLink && onLink) {
@@ -255,6 +259,13 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
     jumpQuestion(id, control, valid) {
       if (!historyChat?.openQuestion(id)) return false;
       return control.jump(() => historyChat?.findQuestion(id), valid);
+    },
+    // Direct links and restored sources need not be in the attention list.
+    // Start with a blank detail so no cached title or revoked composer carries over.
+    openChecked(id) {
+      threads = threads.filter(row => row.id !== id);
+      threads.push({ id, title: '' });
+      select(id);
     },
     open(id) {
       if (threads.some(row => row.id === id)) select(id);
