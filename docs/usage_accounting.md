@@ -312,7 +312,7 @@ every local transcript once: Claude `~/.claude/projects/**/*.jsonl` (including
 500, resumable by a per-file (size, mtime) cursor; a re-run is a no-op.
 
 ```
-# satellite host, with the service's nonsecret settings and key references (README §0) set
+# satellite host (its satellite.env supplies the WS URL and secrets)
 python3 services/chat-stream-v2/satellite.py --backfill --dry-run
 python3 services/chat-stream-v2/satellite.py --backfill
 ```
