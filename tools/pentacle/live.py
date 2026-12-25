@@ -7,6 +7,8 @@ import sys
 import time
 from pathlib import Path
 
+FOLDER_TRUST = "claude_folder_trust_required"
+
 
 def probe(snapshot):
     from .discovery import run
@@ -14,17 +16,21 @@ def probe(snapshot):
                  ("gemini", "--gemini-bin"), ("cursor", "--cursor-agent-bin")]
     proc = snapshot.daemon_process
     if proc is None:
-        return False
+        return "fail"
     provider = next((name for name, option in providers if proc.option(option)), None)
     if provider is None:
-        return False
+        return "fail"
     result = run([snapshot.python, Path(__file__).resolve(), provider], timeout=155,
                  cwd=snapshot.root, env=snapshot.cli_environment())
     try:
         value = json.loads(result.stdout)
-        return result.returncode == 0 and value == {"replied": True, "closed": True}
+        if result.returncode == 0 and value == {"replied": True, "closed": True}:
+            return "ok"
+        if result.returncode != 0 and isinstance(value, dict) and value.get("reason") == FOLDER_TRUST:
+            return FOLDER_TRUST
     except ValueError:
-        return False
+        pass
+    return "fail"
 
 
 def _main(provider):
@@ -37,6 +43,7 @@ def _main(provider):
     deadline = time.monotonic() + 120
     stream_id = None
     replied, closed = False, False
+    folder_trust = False
     request_id = "doctor-" + uuid.uuid4().hex
     try:
         catalog = asyncio.run(spawn_catalog_get_once(config, timeout=10))
@@ -53,12 +60,19 @@ def _main(provider):
                    "objective": "Pentacle functional health check"}
         payload.update(model=profile[0], effort=profile[1])
         response = asyncio.run(spawn_once(config, payload, timeout=min(50, max(1, deadline - time.monotonic()))))
-        stream_id = response.get("stream_id") or response.get("session", {}).get("stream_id")
-        if not stream_id:
+        folder_trust = provider == "claude" and response.get("type") == "spawn.error" and response.get("error_code") == FOLDER_TRUST
+        stream_id = response.get("stream_id") or (response.get("session") or {}).get("stream_id")
+        if not stream_id or folder_trust:
             return replied, closed
         while time.monotonic() < deadline:
             value = asyncio.run(inspect_stream_once(config, stream_id, event_tail=30,
                               timeout=min(10, max(0.1, deadline - time.monotonic()))))
+            audit = value.get("close_audit") or {}
+            reason = audit.get("reason")
+            folder_trust = (provider == "claude" and isinstance(reason, str)
+                            and (reason == FOLDER_TRUST or reason.startswith(FOLDER_TRUST + ": ")))
+            if folder_trust or (value.get("session") or {}).get("status") == "closed":
+                break
             for event in value.get("recent_events", []):
                 if event.get("kind") == "ASSIST_TEXT" and "PENTACLE_DOCTOR_OK" in str(event.get("text") or ""):
                     replied = True
@@ -80,7 +94,10 @@ def _main(provider):
                 closed = response.get("type") == "close.ok"
             except Exception:
                 closed = False
-        print(json.dumps({"replied": replied, "closed": closed}))
+        result = {"replied": replied, "closed": closed}
+        if folder_trust:
+            result["reason"] = FOLDER_TRUST
+        print(json.dumps(result))
     return replied, closed
 
 

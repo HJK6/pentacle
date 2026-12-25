@@ -13,6 +13,71 @@ from pentacle.live import _main
 
 
 class LiveTest(unittest.TestCase):
+    def test_folder_trust_close_reaches_live_check(self):
+        from pentacle.doctor import CHECKS, evaluate
+        from pentacle.live import probe
+        config = types.ModuleType("agent_orch.config")
+        config.load_config = lambda: types.SimpleNamespace(host_id="example")
+        client = types.ModuleType("agent_orch.wsclient")
+        async def catalog(*args, **kwargs):
+            return {"profiles": {"test_prompt": {"claude": ["test-model", "low"]}}}
+        async def spawn(*args, **kwargs):
+            return {"type": "spawn.ok", "stream_id": "example:probe"}
+        inspections = iter([{"session": {"status": "closed"}, "recent_events": [],
+                             "close_audit": {"reason": "claude_folder_trust_required: Claude requires folder trust for this workspace before it can start"}},
+                            {"recent_events": [{"kind": "ASSIST_TEXT", "text": "PENTACLE_DOCTOR_OK"}]}])
+        async def inspect(*args, **kwargs):
+            return next(inspections)
+        async def close(*args, **kwargs):
+            return {"type": "close.ok"}
+        client.spawn_catalog_get_once, client.spawn_once = catalog, spawn
+        client.inspect_stream_once, client._operator_envelope_rpc = inspect, close
+        modules = {"agent_orch": types.ModuleType("agent_orch"), "agent_orch.config": config, "agent_orch.wsclient": client}
+        with patch.dict(sys.modules, modules), patch("pentacle.live.time.sleep"), contextlib.redirect_stdout(io.StringIO()) as output:
+            _main("claude")
+        snapshot = types.SimpleNamespace(daemon_process=types.SimpleNamespace(option=lambda name: name == "--claude-bin"),
+                                         python="python", root=Path("."), cli_environment=lambda: {})
+        result = types.SimpleNamespace(returncode=1, stdout=output.getvalue())
+        with patch("pentacle.discovery.run", return_value=result):
+            fact = probe(snapshot)
+        facts = {key: "ok" for key, *_ in CHECKS}
+        facts["live.reply"] = ("ok" if fact else "fail") if isinstance(fact, bool) else fact
+        check = evaluate(facts, live=True)[-1]
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("folder trust", check["finding"])
+        self.assertEqual(check["fix"], "Run claude once in your workspace folder and accept its trust question, before the first chat.")
+
+    def test_spawn_trust_error_and_other_failures_are_fixed_outcomes(self):
+        from pentacle.doctor import CHECKS, evaluate
+        from pentacle.live import probe
+        config = types.ModuleType("agent_orch.config")
+        config.load_config = lambda: types.SimpleNamespace(host_id="example")
+        client = types.ModuleType("agent_orch.wsclient")
+        async def catalog(*args, **kwargs):
+            return {"profiles": {"test_prompt": {"claude": ["test-model", "low"]}}}
+        async def spawn(*args, **kwargs):
+            return {"type": "spawn.error", "error_code": "claude_folder_trust_required", "error": "SECRET_SEED"}
+        async def unused(*args, **kwargs):
+            self.fail("No session was admitted")
+        client.spawn_catalog_get_once, client.spawn_once = catalog, spawn
+        client.inspect_stream_once, client._operator_envelope_rpc = unused, unused
+        modules = {"agent_orch": types.ModuleType("agent_orch"), "agent_orch.config": config, "agent_orch.wsclient": client}
+        with patch.dict(sys.modules, modules), contextlib.redirect_stdout(io.StringIO()) as output:
+            _main("claude")
+        self.assertNotIn("SECRET_SEED", output.getvalue())
+        snapshot = types.SimpleNamespace(daemon_process=types.SimpleNamespace(option=lambda name: name == "--claude-bin"),
+                                         python="python", root=Path("."), cli_environment=lambda: {})
+        for payload, expected in ((output.getvalue(), "claude_folder_trust_required"),
+                                  ('{"reason":"SECRET_SEED"}', "fail")):
+            with patch("pentacle.discovery.run", return_value=types.SimpleNamespace(returncode=1, stdout=payload)):
+                fact = probe(snapshot)
+            self.assertEqual(fact, expected)
+            facts = {key: "ok" for key, *_ in CHECKS}
+            check = evaluate({**facts, "live.reply": fact}, live=True)[-1]
+            if expected == "fail":
+                self.assertEqual(check["finding"], "The functional reply or session cleanup failed.")
+                self.assertEqual(check["fix"], "Check provider authentication and run pentacle doctor --live again.")
+
     def test_reply_cleanup_uses_connection_bound_operator_transport(self):
         self.run_probe({"profiles": {
             "agent_orch": {"claude": ["ordinary-model", "high"]},

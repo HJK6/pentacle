@@ -43,6 +43,10 @@ CHECKS = [
 
 # Further fixed outcomes of one check: fact value -> (status, finding, fix).
 VARIANTS = {
+    "live.reply": {
+        "claude_folder_trust_required": ("fail", "Claude requires folder trust for this workspace before it can start.",
+                                         "Run claude once in your workspace folder and accept its trust question, before the first chat."),
+    },
     "web.reachable": {
         "challenge": ("warn", "The web host asks for sign-in, so web health and version are unverified.",
                       "Nothing is required; UPGRADE.md explains preparing a sign-in web host for upgrade."),
@@ -289,7 +293,7 @@ class Snapshot:
         facts["workspace.roots"] = self.workspace_status()
         if live and facts["daemon.commit"] == facts.get("deps.cli") == "ok":
             from .live import probe
-            facts["live.reply"] = "ok" if probe(self) else "fail"
+            facts["live.reply"] = probe(self)
         return facts
 
     def provider_status(self):
