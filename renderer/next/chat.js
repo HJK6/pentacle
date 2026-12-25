@@ -120,7 +120,7 @@ const panes = new WeakMap();
 function paneFor(element) {
   let pane = panes.get(element);
   if (!pane) {
-    pane = { rows: FIRST_ROWS, top: null, tail: null, anchor: null, loading: false, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0 };
+    pane = { rows: FIRST_ROWS, top: null, tail: null, anchor: null, loading: false, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, heldTop: null, tailText: null, summary: null };
     panes.set(element, pane);
   }
   return pane;
@@ -173,7 +173,7 @@ async function revealChatRow(body, findRow, current) {
   return bounds && bounds.height > 0 && viewport.height > 0 && bounds.bottom > viewport.top && bounds.top < viewport.bottom ? row : null;
 }
 
-// Lines from a late status read must not move the reader.
+// Lines from a status change must not move the reader.
 function holdingPlace(scroller, host, change) {
   const top = scroller.getBoundingClientRect().top, height = scroller.scrollHeight;
   const pinned = height - scroller.clientHeight - scroller.scrollTop <= 2;
@@ -181,9 +181,15 @@ function holdingPlace(scroller, host, change) {
   const before = anchor?.getBoundingClientRect().top;
   change();
   if (!scroller.clientHeight) return;
-  // A line can move from above the reader to below, so an unchanged height still needs the anchor checked.
-  if (!pinned) { if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - before; }
-  else if (scroller.scrollHeight !== height) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const pane = paneFor(host), end = () => Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  pane.heldTop = null;
+  // A line can move from above the reader to below, so an unchanged height still needs checking, at the end too.
+  if (pinned) scroller.scrollTop = end();
+  else if (anchor) {
+    scroller.scrollTop += anchor.getBoundingClientRect().top - before;
+    // Still above the end: nothing moves this reader until they scroll or the chat itself changes.
+    if (end() - scroller.scrollTop > 2) pane.heldTop = scroller.scrollTop;
+  }
 }
 // The page's catalog boards (renderer/next/hosted_dashboards.js entries) a typed link to
 // a catalog board may draw as a card. Thread histories repaint when they change; the
@@ -240,10 +246,16 @@ function mountChat(host, conversation = {}) {
     const savedPosition = thread.historyRevoked ? null : pendingPosition;
     pendingPosition = null;
     const previousTop = scroller.scrollTop, previousHeight = scroller.scrollHeight;
-    const pinned = scroll?.atLatest() ?? previousHeight - scroller.clientHeight - previousTop <= 2;
     const history = thread.historyRevoked ? [] : withThreadSends(threadChatEntries(thread.history || []), thread.sends || new Map(), thread.latestAccepted);
     const oldKeys = paintedHistory.map(threadChatEntryKey), oldIds = paintedHistory.map(row => JSON.stringify(row.identity));
     const newIds = history.map(row => JSON.stringify(row.identity));
+    // With nothing new said, a status change or a held place keeps a reader who is above the end.
+    // An older page lands before the first row shown, so it is not something new said.
+    const existing = new Set(oldIds), from = newIds.findIndex(row => existing.has(row));
+    const keep = from >= 0 && newIds.slice(from).every(row => existing.has(row)) && history.at(-1)?.text === paintedHistory.at(-1)?.text
+      && previousHeight - scroller.clientHeight - previousTop > 2
+      && (paneFor(host).heldTop === previousTop || (thread.summary ?? null) !== (paintedSummary ?? null));
+    const pinned = !keep && (scroll?.atLatest() ?? previousHeight - scroller.clientHeight - previousTop <= 2);
     const viewportTop = scroller.getBoundingClientRect().top;
     const anchor = [...host.querySelectorAll('[data-transcript-key]')].find(row => row.getBoundingClientRect().bottom > viewportTop);
     const anchorKey = anchor?.getAttribute('data-transcript-key'), anchorTop = anchor?.getBoundingClientRect().top;
@@ -273,8 +285,9 @@ function mountChat(host, conversation = {}) {
         scroller.scrollTop = previousTop + (first > 0 && last === newIds.length - 1 ? scroller.scrollHeight - previousHeight : 0);
       }
     }
+    paneFor(host).heldTop = keep && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 2 ? scroller.scrollTop : null;
     if (scroll) {
-      const existing = new Set(oldIds), shown = new Set(oldKeys);
+      const shown = new Set(oldKeys);
       const added = pinned ? 0 : history.filter((entry, index) => entry.arrived && !entry.sourceMissing
         && (entry.kind === 'input' || entry.kind === 'reply') && !existing.has(newIds[index])
         && !shown.has(threadChatEntryKey(entry))).length;
@@ -348,7 +361,8 @@ function mountChat(host, conversation = {}) {
     position() {
       const top = scroller.getBoundingClientRect().top;
       const anchor = [...host.querySelectorAll('[data-transcript-key]')].find(row => row.getBoundingClientRect().bottom > top);
-      return { top: scroller.scrollTop, pinned: scroll?.atLatest() ?? (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2),
+      return { top: scroller.scrollTop, pinned: paneFor(host).heldTop !== scroller.scrollTop
+          && (scroll?.atLatest() ?? (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2)),
         key: anchor?.getAttribute('data-transcript-key'), offset: anchor && anchor.getBoundingClientRect().top - top };
     },
     resume,
@@ -562,7 +576,7 @@ function createChatWindow({ source, actions, extras, env }) {
     if (element.dataset.streamId !== (id || '')) {
       nativeSourceItems.delete(element);
       delete element.dataset.rendered;
-      Object.assign(pane, { rows: FIRST_ROWS, top: null, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
+      Object.assign(pane, { rows: FIRST_ROWS, top: null, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, heldTop: null, tailText: null, summary: null, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
     }
     element.dataset.streamId = id || '';
     if (!id) {
@@ -579,6 +593,14 @@ function createChatWindow({ source, actions, extras, env }) {
     // its scroll event arrives. Respect that upward move before choosing to stick.
     if (element.dataset.rendered !== undefined && pane.pinned && scroller.clientHeight > 0 && scroller.getBoundingClientRect().width > 0
         && scroller.scrollTop < pane.lastTop && !atLatest(scroller)) pane.pinned = false;
+    if (element.dataset.rendered !== undefined && scroller.clientHeight) {
+      const latest = store.selectSessionDetail(id, { visibleCount: 1, includeDraft: false })?.transcriptItems?.at(-1);
+      const settled = latest?.id === pane.tail && latest?.text === pane.tailText;
+      const marked = pane.heldTop === scroller.scrollTop;
+      if (settled && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 2
+          && (marked || (context.thread?.summary ?? null) !== (pane.summary ?? null))) pane.pinned = false;
+      else if (!settled && marked) { pane.pinned = atLatest(scroller); pane.heldTop = null; }
+    }
     const stick = !element.dataset.rendered || pane.pinned;
     if (!flushOrigins && pane.holding && !stick) return;
     if (pane.holding && !flushOrigins) { pane.holding = false; pane.rows = FIRST_ROWS; }
@@ -593,6 +615,8 @@ function createChatWindow({ source, actions, extras, env }) {
     if (wanted > pane.rows) { pane.rows = wanted; detail = select(); }
     pane.top = detail?.transcriptItems?.[0]?.id ?? null;
     pane.tail = detail?.transcriptItems?.at(-1)?.id ?? null;
+    pane.tailText = detail?.transcriptItems?.at(-1)?.text;
+    pane.summary = context.thread?.summary ?? null;
     const bound = context.thread;
     if (bound) {
       detail = withPromiseReceipts(detail, bound.id, bound.receipts);
@@ -735,6 +759,7 @@ function createChatWindow({ source, actions, extras, env }) {
       if (!scroller.clientHeight) return;
       const top = scroller.scrollTop, up = top < pane.lastTop, down = top > pane.lastTop;
       pane.lastTop = top;
+      if (top !== pane.heldTop) pane.heldTop = null;
       if (up || down) pane.fillDone = true;
       if (atLatest(scroller)) {
         pane.pinned = true;
@@ -755,7 +780,7 @@ function createChatWindow({ source, actions, extras, env }) {
     const observer = env.ResizeObserver && new env.ResizeObserver(() => {
       syncBottom();
       if (!pane.fillDone && !pane.fillPending) scheduleFill(transcript, transcript.dataset.streamId);
-      if (!pane.pinned || pane.anchor || !scroller.clientHeight) return;
+      if (!pane.pinned || pane.anchor || !scroller.clientHeight || scroller.scrollTop === pane.heldTop) return;
       if (Date.now() - pane.touched < 500) pane.pinned = atLatest(scroller);
       else moveTo(scroller, pane, scroller.scrollHeight);
     });
