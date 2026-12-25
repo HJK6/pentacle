@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 'use strict';
-const { headlessChromeArgs } = require('./lib/chrome_launch.cjs');
+const { headlessChromeArgs, localChromeEnv } = require('./lib/local_chrome.cjs');
 
 // ── Pentacle web-mode E2E gate (lane 3 of spec_pentacle__web_mode_2026_09) ───
 //
@@ -32,13 +32,6 @@ const { dispatchScenario } = require('./lib/scenario_dispatch');
 const { REBIND_HOST } = require('./lib/cross_origin_scenario');
 const { installLinkedChatFixture } = require('./lib/next_linked_chat');
 
-// Chrome honours only the last --host-resolver-rules flag, so fold the
-// DNS-rebinding probe's mapping (cross-origin-boundary) into any fixture rules.
-function withResolverRule(chromeArgs, rule) {
-  const prefix = '--host-resolver-rules=';
-  const existing = chromeArgs.filter((arg) => arg.startsWith(prefix)).map((arg) => arg.slice(prefix.length));
-  return [...chromeArgs.filter((arg) => !arg.startsWith(prefix)), prefix + [...existing, rule].join(', ')];
-}
 const catalogFixtures = require('./lib/dashboard_catalog_fixture');
 const { startHostedModelerFixture } = require('./lib/hosted_modeler_fixture');
 const { startFakeCosmo } = require('./lib/fake_cosmo_server');
@@ -215,6 +208,21 @@ async function groupEmpty(pgid, deadline, inspection) {
     }
   }
   return true;
+}
+
+// With a session, Chrome is first asked to close itself (Browser.close) and its exit awaited,
+// within CHROME_CLOSE_MS in all; stopOwnedGroup then ends whatever is left. Without a session
+// (attach failed) nothing is asked. The result goes into chrome_cleanup.normal_close.
+const CHROME_CLOSE_MS = 3000;
+async function closeChromeNormally(session, proc) {
+  if (!session || !proc || !proc.pid) return { attempted: false, closed: false };
+  // Sent without awaiting a reply: Chrome may drop the socket before it answers, and a pending
+  // session.send would keep its own 30 s timer alive. Only the exit is awaited, within the bound.
+  let error = null;
+  try { session.ws.send(JSON.stringify({ id: 2147483647, method: 'Browser.close' })); } catch (e) { error = e.message; }
+  const started = Date.now();
+  const closed = error ? false : await onceExit(proc, CHROME_CLOSE_MS);
+  return { attempted: true, closed, ms: Date.now() - started, ...(closed ? {} : { error: error || `Chrome did not exit within ${CHROME_CLOSE_MS} ms of Browser.close` }) };
 }
 
 // A failed CDP attach and final teardown can both stop the same child. Share
@@ -483,11 +491,12 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
     const registryPath = path.join(scratch, 'operator-auth', 'registry.json');
     const tokenPath = path.join(scratch, 'operator-auth', 'token');
     const generatedCount = fs.existsSync(registryPath) ? Object.keys(JSON.parse(fs.readFileSync(registryPath, 'utf8')).credentials || {}).length : 0;
+    const normalClose = await closeChromeNormally(session, chrome);
     try { if (session) session.close(); } catch {}
     let chromeCleanupError = null;
-    try { runtime.chromeCleanup = await stopOwnedGroup(chrome); } catch (e) {
+    try { runtime.chromeCleanup = { ...await stopOwnedGroup(chrome), normal_close: normalClose }; } catch (e) {
       chromeCleanupError = e;
-      runtime.chromeCleanup = { pid: chrome && chrome.pid, exited: false, error: e.message,
+      runtime.chromeCleanup = { pid: chrome && chrome.pid, exited: false, error: e.message, normal_close: normalClose,
         ...(e.inspection?.length ? { inspection: e.inspection } : {}) };
     }
     try { if (runtime.tmuxSession) tmux(['kill-session', '-t', `=${runtime.tmuxSession}`], { stdio: 'ignore' }); } catch {}
@@ -750,14 +759,17 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       assertNotStopping(runtime);
       cdpPort = args.cdpPort || await freePort();
       assertNotStopping(runtime);
+      // local_chrome.cjs folds the fixture's resolver rules and the DNS-rebinding probe's mapping
+      // (cross-origin-boundary) into its one flag; a served proof's own host stays reachable.
       chrome = spawn(chromeBin, [
-        ...headlessChromeArgs(), `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${userDataDir}`,
+        ...headlessChromeArgs([...(runtime.modelerFixture?.chromeArgs || []), `--host-resolver-rules=MAP ${REBIND_HOST} 127.0.0.1`],
+          { servedHost: args.servedUrl ? new URL(url).hostname : undefined }),
+        `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${userDataDir}`,
         '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
         '--disable-gpu', '--window-size=1600,1000',
         // A HOME without a login keychain (isolated gate runs) otherwise leaves the page target at about:blank on macOS.
         url,
-        ...withResolverRule(runtime.modelerFixture?.chromeArgs || [], `MAP ${REBIND_HOST} 127.0.0.1`),
-      ], { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      ], { stdio: ['ignore', 'pipe', 'pipe'], detached: true, env: localChromeEnv(scratch) });
       chrome.stdout.on('data', (d) => chromeLog.push(String(d)));
       chrome.stderr.on('data', (d) => chromeLog.push(String(d)));
       try {
