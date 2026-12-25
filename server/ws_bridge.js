@@ -209,7 +209,7 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
           sendList(socket, { event, args: [known ? list.changes : list.full] });
           continue;
         }
-        if (event === 'chat-stream:frame' && args[0]?.type === 'assistant.thread_origins.changed') {
+        if (event === 'chat-stream:frame' && ['assistant.thread_origins.changed', 'message.duty'].includes(args[0]?.type)) {
           const current = authorizeThreadOrigins?.(connection.event);
           if (typeof current !== 'function' || current() !== true) continue;
         }

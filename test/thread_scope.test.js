@@ -206,6 +206,10 @@ test('origin invalidation reaches only a currently authorized Web sender', () =>
   bridge.broadcast('chat-stream:frame', changed);
   assert.deepEqual(operator.frames,[{event:'chat-stream:frame',args:[changed]}]);
   assert.deepEqual(visitor.frames,[]);
+  const duty={type:'message.duty',stream_id:'assistant:assistant',message_id:'m',duty:{thread_id:'t',state:'working',revision:1}};
+  bridge.broadcast('chat-stream:frame', duty);
+  assert.deepEqual(operator.frames.pop(),{event:'chat-stream:frame',args:[duty]});
+  assert.deepEqual(visitor.frames,[]);
   namespace = null;
   bridge.broadcast('chat-stream:frame', changed);
   assert.equal(operator.frames.length,1);

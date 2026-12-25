@@ -33,6 +33,13 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Open the web page faster on a slow connection: a first visit downloads about a third less, because the scripts are minified and the terminal's code loads when a terminal is first opened. See [the workspace](docs/WEB_NEXT.md#chat-history-and-message-formatting).
 - An open dashboard board on the web stays up to date. A board with a refresh interval gets its data when it opens and again at that interval, counted from the last answer, and keeps what it shows when an update fails. A newly published version replaces the open one without opening the menu, and waits while you type in the board or have just used it. After two failed updates in a row a line above the board says it was not updated. See [Runtime catalog](docs/dashboards_view.md#runtime-catalog).
 
+- Show the scope a thread's lead saved as a Scope set line after its message and in the Status event log. It appears once a scope is saved. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
+- Show in a thread's conversation which specs, goals and lanes were created or updated for the points filed there, one line each, opening the home. It shows once the service's filing lines setting is on. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
+
+- Show on a message that a thread lead answers whether it is waiting, working, acknowledged or answered, next to the thread's name. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
+
+- Show the answering agent's summary on a long or spoken message once one is saved, with the exact sent text one click away. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
+
 - Remove the progress ring from the thread Status button and Status view. An event row shows its kind and time on one line, an objective has a target mark, and an unknown message count is no longer printed.
 
 - Start a Claude seat without its account's connectors with `agent-orch spawn --no-connectors`: no mail, chat, files, calendar or other connector, and no web search or fetch. The option stays through resumes, handoffs and child seats. Such a seat can start only Claude seats, cannot create a schedule, cannot create or edit a recurring rule and cannot become the front desk or the ruling authority; the option does not work with `--at`, `--delay` or recurring rules. It is not a sandbox: the seat still runs commands. It needs Claude Code 2.1.321 or newer on the target. Close these seats before going back to an older daemon. See [seats without account tools](services/agent-orch/README.md#start-a-claude-seat-without-account-tools).
@@ -44,6 +51,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Keep an urgent message to a Cursor chat whole. It arrived with a stray `[200~`, and its first line was sent on its own.
 
 - Start, use, stop, close and resume Cursor chats: New chat on Web lists Cursor (the model chip reads Cursor Auto), a refused start reads a plain sentence and a changed retry is a fresh attempt, Stop interrupts a running Cursor turn, `agent-orch spawn --provider cursor --resume <session id> --top-level` reopens a closed Cursor chat on its original stream, `agent-orch inspect --json` shows the Cursor token counts, and each start shows the Cursor plan. The phone lists Cursor when it asks with `accept_providers`. New thread does not offer Cursor. See [Cursor](docs/cursor_provider.md), including setting up another machine.
+
+- Show a thread's saved objective, decisions and success checks as small lines after the messages they came from, written out in full with the source words one click away. A check reads Met or Open with its mark, and a rename says what the thread was renamed to. The Status event log now says Objective set and Superseded, and an objective has a target mark there and on its line. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
 
 - Retire classic web and its popout windows. Open Pentacle at `/`. Catalog boards that require additional host actions are unavailable on web. Their adapters and data are preserved. See [Web](docs/WEB_NEXT.md).
 
