@@ -433,13 +433,31 @@ def test_the_threads_page_shows_question_and_answer(tmp_path, monkeypatch):
         await classify(h, row, own, mark(h.thread, answer="desk", answer_reason="operations"))
         await desk_answer(h, row)
         await hand_over(h, client)
-        assert await page() == {"Which blue?"}
+        assert await page() == {"For the desk", "From the desk.", "Which blue?"}
         await reply(h, "final")
-        assert await page() == {"Which blue?", "Navy."}
+        assert await page() == {"For the desk", "From the desk.", "Which blue?", "Navy."}
         await hand_over(h, client, "two")
         await rpc(h, "thread.take-back", h.desk, message_id="two", reason="wrong_mark")
         view = await rpc(h, "timeline", thread=h.thread, full=True)
         assert "two" not in {row["subject_id"] for row in view["entries"]}
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+def test_the_threads_page_keeps_a_message_its_lead_hands_back(tmp_path, monkeypatch, acknowledged):
+    async def body(h, client):
+        async def page():
+            view = await rpc(h, "timeline", thread=h.thread, full=True)
+            return [(row["author"], row["text"]) for row in reversed(view["entries"]) if row["subject_kind"] != "thread_event"]
+        row = await held(h, client, acknowledged)
+        kept = [("operator", "Which blue?"), *([(SEAT_B, "Navy.")] if acknowledged else [])]
+        assert await page() == kept
+        await reply(h, "returned")
+        assert await page() == kept
+        if not acknowledged:
+            await classify(h, row, json.loads(row["route_json"])["home_thread_id"], {}, request="returned")
+        await desk_answer(h, row)
+        assert await page() == [*kept, (SEAT_A, "From the desk.")]
     journey_of(tmp_path, monkeypatch, body)
 
 
