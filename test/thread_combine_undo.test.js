@@ -90,7 +90,7 @@ function storeFixture() {
 const outbox = store => createThreadOutbox({ store, scope: namespace, clientId: 'web-profile' });
 
 // The page, its bridge and the thread routes of the Web host are real; the service behind them answers from a recording.
-async function openPage(t, { state, store = storeFixture(), link, shared, split, staleHistory, ordinary, gap, source, assigned } = {}) {
+async function openPage(t, { state, store = storeFixture(), link, shared, split, staleHistory, ordinary, gap, source, assigned, denied } = {}) {
   const dom = new JSDOM('<div id="host"></div>', { runScripts: 'outside-only' }), env = dom.window, doc = env.document;
   installSharedChatView(env);
   // jsdom calls every page hidden, and a hidden one never asks for the list again.
@@ -99,7 +99,7 @@ async function openPage(t, { state, store = storeFixture(), link, shared, split,
   let now = 0, timeouts = 0, failNext = false, holdOlder, held;
   env.setTimeout = (work, delay = 0) => { timers.set(work, now + delay); return work; };
   env.clearTimeout = work => timers.delete(work);
-  let service, questions = [];
+  let service, questions = [], account = namespace;
   const revisions = [], leads = [], refusals = [];
   function change(name, history) {
     service = recording(name);
@@ -146,13 +146,14 @@ async function openPage(t, { state, store = storeFixture(), link, shared, split,
   change(state, staleHistory);
   async function ask(frame, requestId = frame.request_id) {
     frames.push(frame);
+    if (frame.type === show && denied && frame.thread_id === denied) throw new Error('Thread unavailable');
     const reply = service.replies.get(question(frame));
     if (!reply) { unknown.push(frame); throw new Error('Not recorded'); }
     if (reply.type.endsWith('.error')) {
       refusals.push([frame.type, frame.thread, reply.error_code]);
       throw { ...reply, request_id: requestId };
     }
-    if (held?.type === frame.type) {
+    if (held?.type === frame.type && (!held.id || held.id === frame.thread_id)) {
       const { wait } = held; held = null; await wait;
     }
     if (frame.type === show && frame.thread_id === B) { revisions.push(reply.revision); leads.push(reply.lead?.stream_id); }
@@ -170,7 +171,7 @@ async function openPage(t, { state, store = storeFixture(), link, shared, split,
       return ask(frame, options.requestId);
     } } });
   const cc = buildCc({ connectionState, on() {}, fire() {}, async call(channel, ...args) {
-    if (channel === 'thread-scope:get') return { namespace };
+    if (channel === 'thread-scope:get') return { namespace: account };
     if (channel === 'chat-stream:prompt-list') return ask({ type: 'prompt.list' });
     if (channel === 'thread-ledger:timeline' && failNext && (failNext !== 'older' || args[2])) {
       failNext = false; timeouts++;
@@ -202,9 +203,15 @@ async function openPage(t, { state, store = storeFixture(), link, shared, split,
       return paints;
     },
     holdOlder() { let release; holdOlder = new Promise(resolve => { release = resolve; }); return release; },
-    holdNext(type) {
+    deny(id) { denied = id; },
+    switchAccount() { account = 'b'.repeat(64); },
+    mergeInto(id, target) {
+      const row = [...service.replies.values()].find(row => row.type === show + '.ok' && row.thread_id === id);
+      Object.assign(row, { merged_into: target, canonical_thread_id: target, state: 'finished' });
+    },
+    holdNext(type, id) {
       let release;
-      held = { type, wait: new Promise(resolve => { release = resolve; }) };
+      held = { type, id, wait: new Promise(resolve => { release = resolve; }) };
       return release;
     },
     async older() {
@@ -282,13 +289,117 @@ for (const way of ['its next refresh', 'a press on Send', 'an old link']) {
       await (way === 'a press on Send' ? page.send() : page.wait());
     }
     assert.deepEqual(page.words(), []);
-    assert.deepEqual(page.about(B), [], 'the page did not turn to the other thread');
-    assert.ok(!page.host.textContent.includes(titles[B]));
+    offered(page);
     assert.equal(await outbox(store).readDraft(A), DRAFT);
     assert.equal(await outbox(store).readDraft(B), null);
     page.quiet();
   });
 }
+
+function targetButton(page) {
+  return [...page.host.querySelectorAll('button')].find(button => button.textContent === 'Open ' + titles[B]);
+}
+function offered(page) {
+  const button = targetButton(page);
+  assert.ok(button, 'missing authorized Open B action');
+  assert.ok(!button.disabled && !button.closest('[hidden]'));
+  assert.ok(page.host.textContent.includes('Combined into ' + titles[B]));
+  assert.equal(page.box(), null);
+  assert.deepEqual(page.words(), []);
+  assert.deepEqual(page.about(B).map(f => f.type), [show], 'only the permission check, no B history');
+  return button;
+}
+function unavailable(page) {
+  assert.equal(targetButton(page), undefined);
+  assert.ok(!page.host.textContent.includes(titles[B]));
+  assert.deepEqual(page.words(), []);
+  assert.equal(page.box(), null);
+  assert.ok(!page.about(B).some(f => f.type !== show));
+  page.quiet();
+}
+
+test('old link checks both threads again and opens B once, leaving the draft with A', async t => {
+  const store = storeFixture();
+  await outbox(store).saveDraft(A, DRAFT);
+  const page = await openPage(t, { state: 'merged', store, link: A });
+  const open = offered(page), count = page.frames.length;
+  open.click(); open.click(); await settle();
+  const later = page.frames.slice(count);
+  const reads = later.filter(f => f.type === show).map(f => f.thread_id);
+  assert.deepEqual(reads.slice(0, 2), [A, B]);
+  assert.equal(later.filter(f => f.thread === B && f.type === timeline && !f.after_key).length, 1);
+  assert.deepEqual(page.words(), pages('merged')[B]);
+  assert.equal(page.box().value, '');
+  assert.equal(await outbox(store).readDraft(B), null);
+  await page.back(); page.state('undone'); await page.wait(); await page.open(A);
+  assert.equal(page.box().value, DRAFT);
+  assert.deepEqual(page.words(), pages('undone')[A]);
+  page.quiet();
+});
+
+test('old link never reveals B from the list when the fresh target read fails', async t => {
+  const page = await openPage(t, { state: 'merged', link: A, denied: B });
+  unavailable(page);
+  assert.equal(page.about(B).length, 1, 'missing fresh target read');
+});
+
+for (const change of ['deny A', 'deny B', 'other target', 'second merge', 'undo']) {
+  test('old link refuses a stale click after ' + change, async t => {
+    const page = await openPage(t, { state: 'merged', link: A });
+    const open = offered(page);
+    if (change === 'undo') page.state('undone');
+    else if (change.startsWith('deny')) page.deny(change === 'deny A' ? A : B);
+    else page.mergeInto(change === 'other target' ? A : B, 'thr-' + 'c'.repeat(32));
+    open.click(); await settle();
+    if (change === 'undo') {
+      assert.equal(targetButton(page), undefined);
+      assert.deepEqual(page.words(), pages('undone')[A]);
+    } else unavailable(page);
+    assert.ok(!page.about(B).some(f => f.type === timeline));
+    page.quiet();
+  });
+}
+
+for (const change of ['account', 'socket', 'selection']) {
+  test('old link discards a late target read across a change of ' + change, async t => {
+    const page = await openPage(t, { state: 'merged', link: A });
+    const open = offered(page), release = page.holdNext(show, B);
+    open.click(); await settle();
+    assert.equal(page.about(B).length, 2);
+    assert.equal(targetButton(page), undefined);
+    if (change === 'account') page.switchAccount();
+    if (change === 'socket') await page.cut();
+    if (change === 'selection') await page.back();
+    release(); await settle();
+    if (change === 'selection') assert.deepEqual(page.list(), [B]);
+    else unavailable(page);
+    assert.ok(!page.about(B).some(f => f.type === timeline));
+    page.quiet();
+  });
+}
+
+test('old link drops the name and action on revoked access without a click', async t => {
+  const page = await openPage(t, { state: 'merged', link: A });
+  const stale = offered(page);
+  page.deny(B); await page.wait();
+  unavailable(page);
+  stale.click(); await settle();
+  unavailable(page);
+});
+
+test('an open combined source resumes A with its draft when undo is observed', async t => {
+  const page = await openPage(t, { state: 'before', link: A });
+  await page.type(DRAFT);
+  page.state('merged'); await page.wait();
+  const stale = offered(page);
+  page.state('undone'); await page.wait();
+  stale.click(); await settle();
+  assert.equal(targetButton(page), undefined);
+  assert.deepEqual(page.words(), pages('undone')[A]);
+  assert.equal(page.box().value, DRAFT);
+  assert.ok(!page.about(B).some(f => f.type === timeline));
+  page.quiet();
+});
 
 test('after undo both threads are back with their own messages, later ones and the draft in their place', async t => {
   const store = storeFixture(), page = await openPage(t, { state: 'before', store });
@@ -807,7 +918,7 @@ test('combining and undo behind a lost connection show the same after it is back
 
   const second = await openPage(t, { state: 'merged', store, link: A });
   assert.deepEqual(second.words(), []);
-  assert.deepEqual(second.about(B), []);
+  offered(second);
   await second.back(); await second.open(B);
   assert.deepEqual(second.words(), pages('merged')[B]);
   assert.equal(second.box().value, '');
