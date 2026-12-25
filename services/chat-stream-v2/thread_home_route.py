@@ -9,6 +9,7 @@ import json
 import logging
 import time
 
+import thread_home
 import thread_leads as leads
 import thread_registry
 import thread_reply_duty as duty
@@ -349,6 +350,49 @@ def handed_over(conn, parameter):
         FROM v2_thread_lead_deliveries d JOIN v2_home_route_marks m USING(stream_id,message_id)
         WHERE d.thread_id IN ({parameter}) AND m.admitted_at IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b WHERE b.stream_id=d.stream_id AND b.message_id=d.message_id)"""
+
+
+# Reads what `exchanges` found, in the shape of `handed_over`.
+EXCHANGES = """SELECT json_extract(value,'$[0]') AS subject_kind,json_extract(value,'$[1]') AS subject_stream,
+            json_extract(value,'$[2]') AS subject_id FROM json_each(?)"""
+
+
+def exchanges(conn, sources):
+    """The Home messages on a thread's page for the operator and the desk, with the desk's answers.
+
+    Beside what `handed_over` selects, a message belongs to the one thread its saved link names. The link follows
+    a correction, the thread of a duty does not. An answer without a label of its own must not show words
+    about another subject, so each message it answers has to belong."""
+    threads = "SELECT value FROM json_each(:sources)"
+    # CROSS JOIN and the materialized sets fix the order: from the thread's few messages to their answers, by index.
+    return [tuple(row) for row in conn.execute(f"""WITH linked AS MATERIALIZED (
+            SELECT l.stream_id,l.message_id,l.thread_ids_json FROM v2_assistant_thread_links l
+            WHERE l.thread_ids_json IN (SELECT json_array(value) FROM json_each(:sources))
+        ), question AS MATERIALIZED (
+            SELECT subject_stream AS stream_id,subject_id AS message_id FROM ({handed_over(conn, threads)})
+            UNION
+            SELECT stream_id,message_id FROM linked WHERE message_id NOT GLOB 'publication:*'
+              AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_deliveries d WHERE d.stream_id=linked.stream_id
+                  AND d.message_id=linked.message_id AND d.thread_id NOT IN ({threads}) AND {duty.HELD})
+              AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b WHERE b.stream_id=linked.stream_id
+                  AND b.message_id=linked.message_id AND b.reason='wrong_mark'
+                  AND json_array(b.thread_id)=linked.thread_ids_json))
+        SELECT 'operator_message',stream_id,message_id FROM question
+        UNION
+        SELECT 'publication',stream_id,substr(message_id,length('publication:')+1) FROM linked
+            WHERE message_id GLOB 'publication:*'
+        UNION
+        SELECT 'publication',p.stream_id,p.publication_key FROM question
+            CROSS JOIN {tags.PUBLICATION_TABLE} r ON r.stream_id=question.stream_id
+                AND r.reply_to_message_id=question.message_id
+            CROSS JOIN {tags.PUBLICATION_TABLE} p ON p.event_id=r.event_id AND p.merged_into_event_id IS NULL
+            WHERE {thread_home.HOME_PUBLICATION}
+              AND NOT EXISTS (SELECT 1 FROM v2_assistant_thread_links l WHERE l.stream_id=p.stream_id
+                  AND l.message_id='publication:'||p.publication_key)
+              AND NOT EXISTS (SELECT 1 FROM {tags.PUBLICATION_TABLE} a WHERE a.event_id=p.event_id
+                  AND a.reply_to_message_id IS NOT NULL
+                  AND (a.stream_id,a.reply_to_message_id) NOT IN (SELECT stream_id,message_id FROM question))""",
+        {"sources": sources})]
 
 
 def copy_of(conn, notice_id):
