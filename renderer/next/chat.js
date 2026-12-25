@@ -620,12 +620,12 @@ function createChatWindow({ source, actions, extras, env }) {
     // its scroll event arrives. Respect that upward move before choosing to stick.
     if (element.dataset.rendered !== undefined && pane.pinned && scroller.clientHeight > 0 && scroller.getBoundingClientRect().width > 0
         && scroller.scrollTop < pane.lastTop && !atLatest(scroller)) pane.pinned = false;
+    const summaryChanged = (context.thread?.summary ?? null) !== pane.summary;
     if (element.dataset.rendered !== undefined && scroller.clientHeight) {
       const latest = store.selectSessionDetail(id, { visibleCount: 1, includeDraft: false })?.transcriptItems?.at(-1);
       const settled = latest?.id === pane.tail && latest?.text === pane.tailText;
       const marked = pane.heldTop === scroller.scrollTop;
-      if (settled && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 2
-          && (marked || (context.thread?.summary ?? null) !== (pane.summary ?? null))) pane.pinned = false;
+      if (settled && (marked || summaryChanged)) pane.pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2;
       else if (!settled && marked) { pane.pinned = atLatest(scroller); pane.heldTop = null; }
     }
     const stick = !element.dataset.rendered || pane.pinned;
@@ -666,7 +666,10 @@ function createChatWindow({ source, actions, extras, env }) {
     const targets = context.home ? extras.laneTargets() : [];
     const linkVersion = JSON.stringify(targets);
     if (element.dataset.rendered === html && element.dataset.linkVersion === linkVersion) {
-      decorateSendLines(element, store); paintThreadMarkers();
+      decorateSendLines(element, store);
+      // The card renders before updateNativeSummary, so measure before the first change to the lines.
+      if (summaryChanged) holdingPlace(scroller, element, paintThreadMarkers);
+      else paintThreadMarkers();
       pane.anchor = null;
       updateBottom(element);
       scheduleFill(element, id);
