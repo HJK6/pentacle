@@ -16,6 +16,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- When your agent resumes the same conversation after a restart, you can reply in its thread again. A different conversation using the same seat name cannot take its place.
+
 - A message you sent while an agent was busy stays confirmed when a later message contains its words among others, as long as it reached the agent as an input of its own. Before, one such quote left the message waiting for good. A second message with exactly the same words still does.
 - On the web, when two combined threads are separated again, the open thread stops showing the other thread’s messages. Losing access to the other thread also removes its messages. Your draft stays in place.
 - Doctor's live reply check now explains how to accept Claude's folder trust question when it blocks the session.

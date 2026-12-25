@@ -1142,11 +1142,16 @@ Parking and finishing end the assignment in the state change itself.
 Reopening leaves the thread unled.
 
 A handoff or host transfer moves the exact recorded generation to its
-successor in the custody transaction. Closing a seat without a successor
-or reopening it at another generation leaves the recorded lead in place
-and ends its access. Assign it again to bind the new generation. A seat can
-hold one thread even when that assignment no longer qualifies. To free it,
-replace or clear the lead, park the thread or finish it.
+successor in the custody transaction. Closing a seat ends its access. When
+the same visible seat resumes its verified Claude or Codex conversation,
+the filing pass records a new lead event on the open thread. It checks the
+delivered resume against the immediately preceding generation and the
+current assignment. A desk transfer keeps its original evidence through
+these events. Earlier messages stay with the generation that received them.
+A different conversation or an unverified restart requires a fresh
+assignment. A seat can hold one thread even when that assignment no
+longer qualifies. To free it, replace or clear the lead, park the thread or
+finish it.
 
 Removing `thread` from `thread.tags.kinds` disables lead commands, thread
 reads and automatic moves. The history stays intact. If a seat moved while

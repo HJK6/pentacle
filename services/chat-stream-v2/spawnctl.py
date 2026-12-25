@@ -3254,6 +3254,11 @@ class SpawnCtl:
                 delivery_receipt=delivery_receipt,
                 native_initial_prompt=native_initial_prompt,
             )
+            if resume_generation and provider in {"claude", "codex"} and resume_generation != spawn_generation:
+                # _resolve_resume_target verified the retained provider conversation.
+                # Bind both ends to this outcome, including a resume with no brief.
+                delivery_receipt.update(resume_previous_generation=resume_generation,
+                                        resume_generation=spawn_generation)
             if native_initial_prompt and self.instance_id:
                 delivery_receipt["spawn_daemon_instance_id"] = self.instance_id
             # Graph admission ends before boot. A winning parent close makes
