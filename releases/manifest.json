@@ -1,4 +1,6 @@
 {
   "schema_version": 1,
-  "releases": []
+  "releases": [
+    {"version": "2.0.0", "commit": "798c71bdc7015e5f04a73cf79389c7e946fcc566", "date": "2026-12-25", "changelog_sections": ["2026-12-25"], "tested_update_from": ["3b9a81902db9822518c1ed0a01318b6abfafb130"], "required_actions": [], "evidence_sha256": "d958099204badd9d322d2c5b2c68a720263a6135f2fb0830f2edf52f78f0d8f4"}
+  ]
 }

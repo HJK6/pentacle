@@ -41,7 +41,8 @@ Keep the defaults if the owner has no preference.
    clone, select the latest stable release with its block (stop and tell the
    owner if it reports that none is published), then Node.js 22.12+, Python 3.11+,
    tmux, dependencies and provider paths. Use a
-   private workspace outside this checkout. For mobile-only use, the daemon
+   private workspace outside this checkout. Run `claude` once in that workspace folder
+   and accept its trust question, before the first chat. For mobile-only use, the daemon
    needs the Python dependencies, tmux and provider CLI; the web host is optional.
    For a fresh installation with Zephyr, use the [assistant setup steps](#name-and-bootstrap-your-own-assistant)
    in place of steps 3 and 4, then continue at step 5. Confirm a reply from
