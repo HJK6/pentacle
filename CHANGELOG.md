@@ -12,9 +12,11 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 Stable versions, newest first, and the dated section each one cut (the manifest
 stays authoritative; see [releasing](docs/releasing.md)):
 
-- None yet.
+- 2.0.0: 2026-12-25
 
 ## Unreleased
+
+## 2026-12-25
 
 - Publish a design again after a tool update: Chrome and WebKit are compared only for screens whose prepared page, viewport or ready selector changed, so an older unchanged screen no longer stops a publication. `design-library.cjs parity` lists every screen of a revision that the two engines place differently. See [Design library](docs/design-library.md#prepare-and-publish).
 - Home, agent chats, registered threads and saved threads on the web use the same message box, with the same picture button and the microphone chosen in Settings. The words stay in the box until the message is accepted, and one draft sends one message at a time, also after you go back. Before a message goes to a registered thread, the page checks that the thread still has the same agent. If not, nothing is sent and the draft stays.
