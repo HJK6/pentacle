@@ -263,6 +263,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     },
   };
   let refreshTimer = null, refreshEpoch = 0;
+  let combinedSource = null, combinedTarget = null, combinedLink = null;
   let selectionLead = null, selectionRecord = false, selectionObserved = false, selectionLocked = false, preparationTail = Promise.resolve();
   function acquirePreparation() {
     const selected = boundary.current(), previous = preparationTail;
@@ -277,7 +278,11 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       return unlock;
     });
   }
-  function stopRefresh() { refreshEpoch++; if (refreshTimer != null) env.clearTimeout(refreshTimer); refreshTimer = null; }
+  function stopRefresh() {
+    refreshEpoch++;
+    if (refreshTimer != null) env.clearTimeout(refreshTimer);
+    refreshTimer = null; combinedSource = null; combinedTarget = null; combinedLink = null;
+  }
   let foregroundReads = 0;
   function enableOpening(result) {
     opening.enable(result.start_protocol === 'composite_v2', result.media_protocol === 'thread_media_v1',
@@ -317,6 +322,66 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         await activeComposer?.refreshStatuses?.();
       } catch (_) {} finally { scheduleRefresh(threadId, epoch); }
     }, 5000);
+  }
+  // The combined source keeps its selection, but no longer owns a history or
+  // composer. Passive shows cannot grant a send or replace a different route.
+  function hasCombinedDetail(row) {
+    // shared_view deliberately returns a successful public overview, including
+    // the merge pointer. Only the authorized contextual reply has these fields.
+    return row?.filing && typeof row.stream_id === 'string' && !!row.stream_id.trim()
+      && typeof row.revision === 'string' && !!row.revision.trim();
+  }
+  async function checkCombined(id, first, tapped) {
+    if (disposed || scopeLost || (tapped && tapped !== combinedLink)) return;
+    const hadLink = !!combinedLink, priorTarget = first?.merged_into || combinedTarget;
+    stopRefresh();
+    const epoch = refreshEpoch;
+    const current = () => {
+      if (disposed || scopeLost || epoch !== refreshEpoch) return false;
+      const state = session.snapshot();
+      return state.selected === id && state.denied;
+    };
+    const read = async key => {
+      const reply = await cc.threadShow(namespace, key, 'composite_v2', 'refresh');
+      assertConnection();
+      return decodeThreadShow(reply, key);
+    };
+    if (!current()) return;
+    combinedSource = id; combinedTarget = priorTarget;
+    if (hadLink) refresh(session.snapshot());
+    try {
+      await checkScope();
+      if (!current()) return;
+      const source = first || await read(id);
+      if (!current() || !hasCombinedDetail(source) || source.state === 'unregistered') return;
+      const target = source.merged_into;
+      if (target === null && source.canonical_thread_id === id) {
+        await checkScope();
+        if (current()) view.openChecked(id);
+        return;
+      }
+      if (source.state !== 'finished' || !/^thr-[a-f0-9]{32}$/.test(target)
+        || target === id || target !== source.canonical_thread_id || (tapped && target !== tapped.id)) return;
+      combinedTarget = target;
+      const destination = await read(target);
+      if (!current() || !hasCombinedDetail(destination) || destination.merged_into !== null
+        || destination.canonical_thread_id !== target || !['open', 'parked', 'finished'].includes(destination.state)
+        || !destination.title?.trim()) return;
+      // A slow target response can straddle an undo or a second combination.
+      const confirmed = await read(id);
+      if (!current() || !hasCombinedDetail(confirmed) || confirmed.state !== 'finished' || confirmed.merged_into !== target
+        || confirmed.canonical_thread_id !== target || confirmed.revision !== source.revision) return;
+      await checkScope();
+      if (!current()) return;
+      if (tapped) { view.openChecked(target); return; }
+      const link = { id: target, title: destination.title, open: () => void checkCombined(id, null, link) };
+      combinedLink = link;
+      refresh(session.snapshot());
+    } catch (_) {
+      // An unanswered or denied read has the same presentation as a missing thread.
+    } finally {
+      if (current()) refreshTimer = env.setTimeout(() => void checkCombined(id), 5000);
+    }
   }
   function revokeHistory(threadId) {
     clearSummary();
@@ -410,6 +475,11 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         const decoded = decodeThreadShow(result, payload.thread_id);
         const now = boundary.current();
         const selected = now.threadId === payload.thread_id && now.selectionGeneration === selection.selectionGeneration;
+        if (!disposed && !addressedRoute && selected && filingTicket >= filingBindingTicket && decoded?.merged_into) {
+          revokeHistory(payload.thread_id);
+          void checkCombined(payload.thread_id, decoded);
+          return result;
+        }
         if (!disposed && selectionObserved && selected && filingTicket >= filingBindingTicket
           && ((result?.type === 'thread_ledger.thread.show.ok' && result.thread_id === payload.thread_id && result.state === 'unregistered')
             || decoded?.merged_into || (decoded && decoded.canonical_thread_id !== payload.thread_id))) {
@@ -533,16 +603,18 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     if (state.selected && !rows.some(row => row.id === state.selected)) {
       rows.push({ id: state.selected, title: '' });
     }
+    const combined = state.denied && combinedSource === state.selected ? combinedLink : null;
     const hue = state.context?.hue || 'neutral';
     const markHue = state.selected ? onFiling?.(state.selected, hue) ?? hue : 'neutral';
     view.update(rows.map(row => row.id !== state.selected ? row : {
       ...row, ...(state.context || {}),
       ...(state.error && !state.context ? { subtitle: '', lane: '' } : {}),
-      ...summaryModel(state), hue: markHue, title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
+      ...summaryModel(state), hue: markHue, combined,
+      title: combined ? 'Combined into ' + combined.title : state.context?.title || (state.error ? 'Thread unavailable' : row.title),
       linkedFrom: state.context && lastShow?.linked_from,
       canLink: state.context && selectionRecord && opening.canLink(),
       history: state.history, sends, latestAccepted: state.latestAccepted,
-      historyError: !!state.error,
+      historyError: !!state.error && !combined,
       historyRevoked: state.denied, historyPosition: state.cachedPosition, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }), { filingOnly });
     if (state.selected && selectedAuthorized(state.selected)) onSummary?.(state.selected, summaryModel(state), summaryActions);
@@ -552,6 +624,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     currentQuestions: () => questionRows.filter(q => questionShow?.waiting_for_operator?.includes(q.question_id)),
     onHistoryHidden() { actionEpoch++; },
     onSourceDenied(id, separate = false) {
+      if (combinedSource && (id === combinedSource || id === combinedTarget)) stopRefresh();
       const reread = questionPending || (separate && questionRows.some(q => q.origin_thread_id === id));
       questionEpoch++; questionPending = null; actionEpoch++;
       questionRows = questionRows.filter(question => question.origin_thread_id !== id);
@@ -743,6 +816,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     session.refreshInventory({ invalidateFacts: !getInventory().inventoryCurrent });
   });
   function refreshOnFocus() {
+    if (combinedSource && !disposed && !host.ownerDocument.hidden) { void checkCombined(combinedSource); return; }
     if (!disposed && !host.ownerDocument.hidden && boundary.current().threadId) {
       void session.refreshFiling().then(() => { void summarySession.load(); void refreshQuestions(); }).catch(() => {});
     }
