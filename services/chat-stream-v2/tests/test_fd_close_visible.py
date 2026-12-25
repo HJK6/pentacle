@@ -41,7 +41,7 @@ async def lane(env, *, owner="operator", pointer="chat"):
     await composite.ensure_projection()
     # A lane cannot be created without an observed goal charter naming it.
     await seed_pending_goal(env.store, "epic_fdclose", derive_lane_id(HOST + ":assistant", "stream:target"))
-    payload = {"adoption_key": "stream:target", "title": "Disposable work", "summary": "Synthetic lane",
+    payload = {"adoption_key": "stream:target", "title": "Disposable work", "icon": "cube", "summary": "Synthetic lane",
                "owner_kind": owner, "work_state": "paused", "no_spec_reason": "Isolated acceptance",
                "goals": ["epic_fdclose"],
                "visible_chat": {"stream_id": HOST + ":target", "generation": await env.gen("target")}}

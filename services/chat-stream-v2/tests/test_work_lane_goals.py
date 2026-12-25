@@ -287,6 +287,7 @@ def test_maximum_goal_envelope_and_correlated_full_frame_budgets():
     from test_work_projects import test_stored_projects_and_empty_rows_fit_actual_frame_budgets
     test_stored_projects_and_empty_rows_fit_actual_frame_budgets()
     from server import _encode_frame
+    from _shared.lane_icons import LANE_ICON_KEYS
     from test_work_lane_spec_fields import _budget_frame
     maximum = {'goal_id': 'g_' + 'f' * 24, 'title': wire_title(('😀\\\"\n' * 100)),
                'state': 'in_progress', 'done': 2147483647, 'total': 2147483647,
@@ -296,6 +297,8 @@ def test_maximum_goal_envelope_and_correlated_full_frame_budgets():
                 'detail_revision': 'f' * 64}
     compact_size = lambda value: len(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode())
     assert compact_size(envelope) <= 2624
+    longest = max(LANE_ICON_KEYS, key=len)
+    assert compact_size({**envelope, 'goals': [{**maximum, 'icon': longest}] * 8}) <= 2624
     road = {'goal_road': 'w' * 64}
     assert compact_size(road) - compact_size({}) + 1 <= 79
     # The four progress keys sit on the lane record, outside the goal envelope.

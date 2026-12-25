@@ -2248,6 +2248,16 @@
     "not_applicable": null
   },
   {
+    "command": "work-lane icons",
+    "argv": [
+      "work-lane",
+      "icons"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_icons",
+    "network_entry": null,
+    "not_applicable": "local table"
+  },
+  {
     "command": "work-lane estimate-preview",
     "argv": [
       "work-lane",

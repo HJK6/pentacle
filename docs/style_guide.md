@@ -11,8 +11,8 @@ The phone app is a separate repository. Its own rules and its full colour table 
 | Colours | The token block at the start of `renderer/next/style.css` | `constants/themes/{cosmic,dark,light}.ts` |
 | Type, spacing | The same block (`--font`, `--display`, `--label`, `--mono`, `--radius`); faces in `renderer/next/fonts/` | `constants/themes/shared.ts` (`Fonts`, `TypeScale`, `Spacing`); faces in `assets/fonts/` |
 | Navigation and control icons | `icons` in `renderer/next/entry.js`; a control's own icon sits in the view that owns it | Tab icons in `app/(tabs)/_layout.tsx`; a control's own icon sits in its component |
-| Lane icons | `ICONS` in `renderer/next/lanes.js` | `GLYPHS` in `src/components/lanes/LaneIcon.tsx` |
-| Lane icon keys and keywords | `pentacle-chat-core/lane_icons.json` | The same table through `pentacle-chat-core` |
+| Lane icons | Rows of `pentacle-chat-core/lane_icons.json`, drawn by `renderer/next/lane_glyph.js` | Rows of the same table, drawn by `src/components/lanes/LaneIcon.tsx` |
+| Lane symbols: keys, drawings, groups and keywords | `pentacle-chat-core/lane_icons.json` | The same table through `pentacle-chat-core` |
 | Lane colours | `pentacle-chat-core/lane_hues.json`; the daemon stores one swatch on each lane | No copy yet; add the same table when the phone first draws a lane's colour |
 | Host sigils, including the assistant's lamp | `renderer/src/cosmic_components.ts`; the lanes map draws the lamp from `LAMP_PATH` in `renderer/next/lanes_map.js` | `src/components/MachineSigil.tsx` |
 | Logo | `renderer/next/pentacle.png`; see [branding](branding.md) | `assets/images/`; see that repository's `docs/branding.md` |
@@ -54,7 +54,8 @@ No state is told apart by colour alone. Working, idle, queued, sending, sent, fa
 - Reuse an icon that exists. Look in the files above before drawing anything.
 - Draw a new icon on a 24-unit grid as an outline: no fill, `currentColor` stroke, round caps and joins. Use the stroke weight of the set it joins: 1.5 for web navigation and controls, 1.7 for lane icons, 2 for phone tabs.
 - Sigils are a separate family on a 64-unit grid with a 2.4 stroke. Copy a sigil from its source; never redraw one.
-- A lane icon must exist under the same key in three places: `lane_icons.json`, the web `ICONS` table and the phone `GLYPHS` table. Add it to all three in the same change.
+- A lane symbol exists in one place, a row of `pentacle-chat-core/lane_icons.json`: key, label, group, keywords and a glyph made only of `path`, `circle` and `rect`. The daemon, the web and the phone all read that file, so a new row needs no code. A key has at most nine letters. Paths use only the commands M L H V C S A Z, and every end point stays inside 0 to 24. Change the file with the same bytes in both repositories ([shared files](web_work_lanes.md#the-lanes-card-in-the-new-web)).
+- A lane or project is never drawn with letters. A missing or unknown key draws the table's `fallback` glyph, marked `data-icon="unknown"` on the web and `lane-icon-unknown` on the phone.
 - An icon takes its colour from the text colour of its control. Do not hard-code one.
 
 ## Motion

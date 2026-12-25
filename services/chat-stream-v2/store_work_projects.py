@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from _shared.lane_icons import validate_icon
+from _shared.lane_icons import require_icon
 from _shared.work_goals import derive_lane_id
 from store_routing import _assistant_actor_conn
 from work_lane_members import validate_title
@@ -43,6 +43,22 @@ def project_rows_conn(conn, include_removed=False):
         'ORDER BY created_at, project_id')]
 
 
+PROJECT_MIN_OPEN_LANES = 2
+
+
+def counted_projects_conn(conn, include_removed=False):
+    """Project rows with ``open_lanes``: how many of their lanes are not finished. A parked lane counts."""
+    unfinished = {row[0] for row in conn.execute(
+        "SELECT lane_id FROM v2_assistant_composite_lanes WHERE work_state IS NOT NULL AND work_state!='done'")}
+    return [{**project, 'open_lanes': sum(lane_id in unfinished for lane_id in project['lanes'])}
+            for project in project_rows_conn(conn, include_removed)]
+
+
+def shown_projects_conn(conn):
+    """The one rule for showing a project. A hidden project's lanes are sent as lanes that stand alone."""
+    return [project for project in counted_projects_conn(conn) if project['open_lanes'] >= PROJECT_MIN_OPEN_LANES]
+
+
 def _title(value):
     if not isinstance(value, str):
         raise ValueError('work_project_title_invalid')
@@ -58,13 +74,8 @@ def _title(value):
     return value
 
 
-def _icon(value):
-    try:
-        if value is None:
-            raise ValueError()
-        return validate_icon(value)
-    except ValueError:
-        raise ValueError('work_project_icon_invalid') from None
+def _icon(value, title):
+    return require_icon(value, title, code='work_project_icon_invalid')
 
 
 class WorkProjectLaneConflict(ValueError):
@@ -75,18 +86,30 @@ class WorkProjectLaneConflict(ValueError):
         super().__init__(f"{self.code}: {project_id}")
 
 
+class WorkProjectNeedsTwoLanes(ValueError):
+    code = "work_project_needs_two_lanes"
+
+    def __init__(self):
+        super().__init__("A project needs at least two lanes that are not finished. A parked lane counts. "
+                         "One lane stands alone, without a project.")
+
+
 def _lanes(conn, value, stream_id, project_id):
     if (not isinstance(value, list) or len(value) > 64 or
             any(not isinstance(item, str) for item in value) or len(set(value)) != len(value)):
         raise ValueError('work_project_payload_invalid')
+    unfinished = 0
     for lane_id in value:
         lane = conn.execute('SELECT stream_id, work_state FROM v2_assistant_composite_lanes WHERE lane_id=?', (lane_id,)).fetchone()
         if lane is None or lane['stream_id'] != stream_id or lane['work_state'] is None:
             raise ValueError('work_project_lane_not_found')
+        unfinished += lane['work_state'] != 'done'
     wanted = set(value)
     for project in project_rows_conn(conn):
         if project['project_id'] != project_id and wanted.intersection(project['lanes']):
             raise WorkProjectLaneConflict(project['project_id'])
+    if unfinished < PROJECT_MIN_OPEN_LANES:
+        raise WorkProjectNeedsTwoLanes()
     return list(value)
 
 
@@ -149,7 +172,7 @@ class WorkProjects:
                 if operation == 'create':
                     if set(payload) - {'title', 'icon', 'lanes'} or 'title' not in payload:
                         raise ValueError('work_project_payload_invalid')
-                    title = _title(payload['title']); icon = _icon(payload.get('icon'))
+                    title = _title(payload['title']); icon = _icon(payload.get('icon'), title)
                     lanes = _lanes(conn, payload.get('lanes', []), stream_id, pid)
                     _title_unique(conn, title, stream_id, pid)
                     accepted = {'title': title, 'icon': icon, 'lanes': lanes}
@@ -163,7 +186,7 @@ class WorkProjects:
                         if 'title' in payload:
                             accepted['title'] = _title(payload['title']); _title_unique(conn, accepted['title'], stream_id, pid)
                         if 'icon' in payload:
-                            accepted['icon'] = _icon(payload['icon'])
+                            accepted['icon'] = _icon(payload['icon'], accepted.get('title', project['title']))
                         project.update(accepted)
                     elif operation == 'set_lanes':
                         if set(payload) != {'lanes'}:
@@ -192,7 +215,7 @@ class WorkProjects:
 
     async def list(self, *, include_removed=False, limit=200, after_created_at=None, after_project_id=None):
         def read(conn):
-            rows = project_rows_conn(conn, include_removed)
+            rows = counted_projects_conn(conn, include_removed)
             if after_created_at is not None:
                 rows = [p for p in rows if (p['created_at'], p['project_id']) > (after_created_at, after_project_id)]
             page = rows[:limit]
@@ -204,7 +227,7 @@ class WorkProjects:
 
     async def show(self, project_id):
         def read(conn):
-            project = _row(conn.execute('SELECT * FROM v2_work_projects WHERE project_id=?', (project_id,)).fetchone())
+            project = next((p for p in counted_projects_conn(conn, True) if p['project_id'] == project_id), None)
             if project is None:
                 raise ValueError('work_project_not_found')
             total = conn.execute('SELECT count(*) FROM v2_work_project_events WHERE project_id=?', (project_id,)).fetchone()[0]

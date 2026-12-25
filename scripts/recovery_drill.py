@@ -463,7 +463,7 @@ async def run_drill(state_dir: Path, *, composite_stream: str, binding_name: str
                 conn.commit()
             await store.submit(_seed_goal)
             await composite.operation({"composite_stream_id": composite_stream, "operation": "work_lane.adopt", "request_id": "drill-fixture-lane",
-                "payload": {"adoption_key": "request:drill-fixture", "title": "Recovery fixture", "summary": "Fixture",
+                "payload": {"adoption_key": "request:drill-fixture", "title": "Recovery fixture", "icon": "flask", "summary": "Fixture",
                     "work_state": "paused", "owner_kind": "operator", "visible_chat": {"stream_id": composite_stream},
                     "goals": ["epic_drill_fixture"], "no_spec_reason": "Isolated recovery fixture"},
                 "_auth_context": {"token_verified": True, "stream_id": holder, "session_generation": generation}},

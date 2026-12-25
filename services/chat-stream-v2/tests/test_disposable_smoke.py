@@ -31,7 +31,7 @@ def test_real_cli_lane_and_card_are_disposable():
                 derive_lane_id(target, "stream:postdeploy-override-smoke-test"))
             plan = harness["state_path"] / "plan.json"
             plan.write_text(json.dumps([{"adoption_key": "stream:postdeploy-override-smoke-test",
-                "title": "Daemon override smoke", "summary": "Disposable override test.",
+                "title": "Daemon override smoke", "icon": "cube", "summary": "Disposable override test.",
                 "owner_kind": "operator", "work_state": "paused", "goals": ["epic_smokeoverride"],
                 "visible_chat": {"stream_id": target},
                 "no_spec_reason": "One-off deployment override test, not ongoing work."}]))

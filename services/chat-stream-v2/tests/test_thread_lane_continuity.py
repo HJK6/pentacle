@@ -39,7 +39,7 @@ async def mapped(h):
     reply = await h.composite.operation({
         "type": "assistant.operation", "request_id": "adopt", "composite_stream_id": COMPOSITE_CHAT,
         "operation": "work_lane.adopt", "_auth_context": seat(h, SEAT_A),
-        "payload": {"adoption_key": key, "title": "Continuity", "accountable_thread_id": h.thread,
+        "payload": {"adoption_key": key, "title": "Continuity", "icon": "cube", "accountable_thread_id": h.thread,
                     "visible_chat": {"stream_id": COMPOSITE_CHAT}, "work_state": "paused",
                     "goals": ["epic_fixture_continuity"]},
     }, actor_stream_id=SEAT_A)

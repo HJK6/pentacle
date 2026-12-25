@@ -5,19 +5,17 @@
 // questions. Clients never reorder `lanes[]` and never derive the header count
 // from sessions. Contract fixture: tests/fixtures/work-lanes-inventory.json.
 
+import laneIcons from '../../lane_icons.json' with { type: 'json' };
+
 export type WorkLaneState = 'active' | 'paused' | 'blocked';
 export type WorkLaneVisibleChatAvailability = 'open' | 'history' | 'unavailable';
 export type WorkLaneUpdateKind =
   | 'major_decision' | 'lane_started' | 'lane_completed' | 'lane_blocked' | 'lane_unblocked' | 'milestone';
 
 export const WORK_LANE_OPEN_STATES: readonly WorkLaneState[] = ['active', 'paused', 'blocked'];
-/** Keys in lane_icons.json; its ordered keyword table is the resolver authority. */
-export const LANE_ICON_KEYS = [
-  'pentacle', 'flask', 'cube', 'phone', 'bot', 'bug', 'truck', 'wrench', 'columns', 'rocket',
-  'hammer', 'eye', 'camera', 'cursor', 'home', 'book', 'chart', 'shield', 'key', 'leaf',
-  'briefcase', 'headset', 'film', 'server',
-] as const;
-export type LaneIconKey = typeof LANE_ICON_KEYS[number];
+/** The keys of lane_icons.json, in its order. */
+export const LANE_ICON_KEYS: readonly string[] = laneIcons.icons.map((icon) => icon.key);
+export type LaneIconKey = string;
 /** Ordered keys mirror the canonical lane_hues.json; parity is tested. */
 export const LANE_HUE_KEYS = ['violet', 'cyan', 'yellow', 'pink', 'mint', 'purple', 'sky', 'lime', 'magenta', 'aqua', 'sand', 'orchid', 'teal', 'rose', 'lavender', 'chartreuse'] as const;
 export type LaneHueKey = typeof LANE_HUE_KEYS[number];
@@ -532,8 +530,8 @@ function normalizeGoal(raw: unknown): WorkLaneGoal | null {
   return { ...progress, goal_id: id, title: raw.title, rank,
     ...(targetDate ? { target_date: targetDate } : {}),
     ...(parkedAt ? { parked_at: parkedAt } : {}),
-    ...('icon' in raw ? { icon: typeof raw.icon === 'string' && LANE_ICON_KEYS.includes(raw.icon as LaneIconKey)
-      ? raw.icon as LaneIconKey : null } : {}) };
+    ...('icon' in raw ? { icon: typeof raw.icon === 'string' && LANE_ICON_KEYS.includes(raw.icon)
+      ? raw.icon : null } : {}) };
 }
 
 function normalizeSelectedGoal(raw: unknown): WorkLane['selected_goal'] {
@@ -714,7 +712,7 @@ function normalizeLane(raw: unknown): WorkLane | null {
     detail_revision: typeof raw.detail_revision === 'string' && /^[0-9a-f]{64}$/.test(raw.detail_revision)
       ? raw.detail_revision : null,
     title: str(raw.title) ?? '',
-    icon: typeof raw.icon === 'string' && LANE_ICON_KEYS.includes(raw.icon as LaneIconKey) ? raw.icon as LaneIconKey : null,
+    icon: typeof raw.icon === 'string' && LANE_ICON_KEYS.includes(raw.icon) ? raw.icon : null,
     hue: typeof raw.hue === 'string' && LANE_HUE_KEYS.includes(raw.hue as LaneHueKey) ? raw.hue as LaneHueKey : null,
     summary: str(raw.summary) ?? '',
     state,
@@ -759,9 +757,11 @@ export function normalizeWorkLanesInventory(frame: unknown): WorkLanesInventory 
   for (const raw of Array.isArray(frame.projects) ? frame.projects : []) {
     if (!isRec(raw)) continue;
     const id = nonEmpty(raw.project_id), title = nonEmpty(raw.title);
-    if (!id || !title || seen.has(id) || typeof raw.icon !== 'string' || !LANE_ICON_KEYS.includes(raw.icon as LaneIconKey)) continue;
+    if (!id || !title || seen.has(id)) continue;
     seen.add(id);
-    projects.push({ project_id: id, title, icon: raw.icon as LaneIconKey, version: finite(raw.version),
+    // A symbol newer than this build keeps its project and draws the fallback.
+    const icon = typeof raw.icon === 'string' && LANE_ICON_KEYS.includes(raw.icon) ? raw.icon : laneIcons.fallback.key;
+    projects.push({ project_id: id, title, icon, version: finite(raw.version),
       lanes: Array.isArray(raw.lanes) ? raw.lanes.filter((id): id is string => typeof id === 'string') : [] });
   }
   return { ...updateSummary(frame), projects, lanes, counts, truncated: frame.truncated === true, generated_at: str(frame.generated_at), work_index: normalizeWorkIndex(frame.work_index) };

@@ -26,7 +26,8 @@ from store_specs import EXPLICIT_GRANTS
 from work_lane_members import validate_members, validate_title
 import work_lane_slices
 import work_lane_updates
-from _shared.lane_icons import validate_icon
+# LaneIconRefused is here for server.py: chat core may not import _shared.lane_icons (FEATURE-RULES.md).
+from _shared.lane_icons import LANE_ICON_KEYS, LaneIconRefused, backfill_icon, match_icons, require_icon
 from _shared.work_goals import EPIC_ID, derive_lane_id, goal_id, goal_progress, lane_work_status
 from work_lane_progress import lane_state, seat_live, seat_working
 from store_work_index import (ensure_work_index_schema, save_index_conn, member_ids, members_conn, _state_conn, _SPEC_ID_CHUNK,
@@ -1156,8 +1157,8 @@ class _WorkLanesStoreMixin:
             row = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id,
                        external_config=getattr(self, "external_work_config", None), ids_snapshot=snapshot,
                        attendance_inputs=True)), None)
-            from store_work_projects import project_rows_conn
-            for project in project_rows_conn(conn):
+            from store_work_projects import shown_projects_conn
+            for project in shown_projects_conn(conn):
                 if row is not None and lane_id in project["lanes"]:
                     row["project_id"] = project["project_id"]
                     break
@@ -1224,8 +1225,8 @@ class _WorkLanesStoreMixin:
             with hue_transaction(conn, begin="BEGIN"):
                 rows = work_lane_rows_conn(conn, include_done=include_done, attendance_inputs=True,
                                            external_config=getattr(self, "external_work_config", None))
-                from store_work_projects import project_rows_conn
-                projects = project_rows_conn(conn)
+                from store_work_projects import shown_projects_conn
+                projects = shown_projects_conn(conn)
                 mapping = {lane_id: p["project_id"] for p in projects for lane_id in p["lanes"]}
                 for row in rows:
                     if row["lane_id"] in mapping:
@@ -1825,8 +1826,11 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                 changes["title"] = validate_title(_text(payload["title"], TITLE_MAX, "work_lane_title_invalid", required=True))
             if "summary" in payload:
                 changes["summary"] = _text(payload["summary"], SUMMARY_MAX, "work_lane_payload_invalid") or ""
+            # Checked on every text write, so none leaves a lane without a symbol.
+            icon = require_icon(payload["icon"] if "icon" in payload else lane.get("icon"),
+                                changes.get("title", lane.get("title")))
             if "icon" in payload:
-                changes["icon"] = validate_icon(payload["icon"])
+                changes["icon"] = icon
         elif operation == "set_members":
             if "append_member" in payload:
                 if set(payload) != {"append_member"}:
@@ -1934,7 +1938,7 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
 def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_binding, stamp, expected):
     allowed = {"adoption_key", "title", "summary", "owner_kind", "work_state", "blocker", "lead",
                "visible_chat", "lane_id", "emit_started", "evidence", "members", "no_spec_reason", "goals",
-               "accountable_thread_id"}
+               "accountable_thread_id", "icon"}
     if set(payload) - allowed:
         raise ValueError("work_lane_payload_invalid")
     key = _text(payload.get("adoption_key"), 300, "work_lane_adoption_key_invalid", required=True)
@@ -1946,6 +1950,7 @@ def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_
     if conn.execute("SELECT 1 FROM v2_assistant_composite_lanes WHERE title=? "
                     "AND work_state IN ('active','paused','blocked')", (title,)).fetchone():
         raise ValueError("work_lane_title_conflict")
+    icon = require_icon(payload.get("icon"), title)
     summary = _text(payload.get("summary"), SUMMARY_MAX, "work_lane_payload_invalid") or ""
     owner = payload.get("owner_kind", "fd")
     if owner not in OWNER_KINDS:
@@ -1981,7 +1986,7 @@ def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_
     members, reason = validate_members(payload.get("members", []), payload.get("no_spec_reason"),
                                        allow_empty_without_reason=True)
     columns = {"work_state": state, "work_state_reason": "fd", "blocker": blocker, "owner_kind": owner,
-               "title": title, "visible_chat_stream_id": chat, "visible_chat_generation": chat_gen,
+               "title": title, "icon": icon, "visible_chat_stream_id": chat, "visible_chat_generation": chat_gen,
                "adoption_key": key, "first_admitted_at": stamp, "updated_at": stamp,
                "members_json": _canonical(members), "no_spec_reason": reason}
     if bound[0] is not None or target_id is None:
@@ -2126,6 +2131,7 @@ def _adopt_preview_conn(conn, composite_stream_id: str, env_binding) -> list[dic
                          "bound_backend_kind": lane.get("bound_backend_kind")},
         })
     for candidate in out:
+        candidate["suggested_icon"] = next(iter(match_icons(candidate["title"])), None)
         candidate["member_conflicts"] = member_conflicts_conn(
             conn, composite_stream_id, candidate["members"], candidate.get("lane_id"))
     return out
@@ -2166,6 +2172,16 @@ def _complete_lane_conn(conn, lane: dict[str, Any], stamp: str) -> None:
                   expected=None, payload={"to": "done", "auto": "goals_done", "goals": goals}, stamp=stamp)
     _open_completed_episode_conn(conn, lane["lane_id"], stamp)
     repair_hues_conn(conn)
+
+
+def backfill_lane_icons(conn) -> None:
+    """Give every product lane without a valid symbol one from its title, at every start.
+
+    Only the column changes: no version, event or timestamp, so lane ages stay. There is
+    no marker, so a row written while an older service ran is repaired at the next start."""
+    rows = conn.execute("SELECT lane_id,title,icon FROM v2_assistant_composite_lanes WHERE work_state IS NOT NULL").fetchall()
+    conn.executemany("UPDATE v2_assistant_composite_lanes SET icon=? WHERE lane_id=?",
+                     [(backfill_icon(title), lane_id) for lane_id, title, icon in rows if icon not in LANE_ICON_KEYS])
 
 
 def repair_duplicate_lane_leads(conn):

@@ -6063,7 +6063,7 @@ class Server:
                 "source_confirmed": stored_answer.get("source") == answer_source}
 
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
-        from store_work_lanes import (WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
+        from store_work_lanes import (LaneIconRefused, WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
                                       WorkLaneMemberInUse, WorkLanePauseRefused, WorkLaneLeadAlreadyBound)
         composite = self._composite_for_message(msg)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
@@ -6104,6 +6104,8 @@ class Server:
             raise VerbError(exc.code, str(exc), **exc.details) from exc
         except WorkLaneLeadAlreadyBound as exc:
             raise VerbError(exc.code, str(exc), other_lane_id=exc.other_lane_id) from exc
+        except LaneIconRefused as exc:
+            raise VerbError(exc.code, str(exc), suggestions=exc.suggestions) from exc
         except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse) as exc:
             raise VerbError(exc.code, str(exc)) from exc
         except ValueError as exc:
