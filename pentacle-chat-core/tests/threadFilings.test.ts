@@ -8,7 +8,7 @@ const card = (order: number, minute: number) => ({ saved_at: `2026-12-24T12:${St
 test('each kind has a created and an updated label in the one map', () => {
   assert.deepEqual((['spec', 'goal', 'lane'] as const).flatMap(kind => [true, false].map(created => threadFilingLabel({ kind, created }))),
     ['Spec created', 'Spec updated', 'Goal created', 'Goal updated', 'Lane created', 'Lane updated']);
-  assert.equal(Object.keys(THREAD_FACT_LABELS).length, 9);
+  assert.equal(Object.keys(THREAD_FACT_LABELS).length, 10);
 });
 
 test('an unreadable card or item is left out and the rest stay', () => {
