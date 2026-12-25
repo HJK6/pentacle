@@ -339,8 +339,8 @@ test('old link checks both threads again and opens B once, leaving the draft wit
 
 test('old link never reveals B from the list when the fresh target read fails', async t => {
   const page = await openPage(t, { state: 'merged', link: A, denied: B });
-  unavailable(page);
   assert.equal(page.about(B).length, 1, 'missing fresh target read');
+  unavailable(page);
 });
 
 for (const change of ['deny A', 'deny B', 'other target', 'second merge', 'undo']) {
