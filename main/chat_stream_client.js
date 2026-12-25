@@ -205,6 +205,7 @@ class ChatStreamClient {
     // request stays retryable. Overridable in tests.
     this._spawnCatalogRpcTimeoutMs = 15000;
     this._pending = new Map();
+    this._sendPages = new Map(); // request id -> the page that sent, for results that follow the first.
     this._streamEventChunks = new Map();
     this._unnamedRows = new Set(); // Chats whose history held a row that names none, logged once each.
     this._livenessProbeInFlight = false;
@@ -700,6 +701,10 @@ try {
         rawResponse: options?.rawResponse === true,
         deliver: options?.deliver,
       };
+      if (prefix === 'send' && options?.deliver) {
+        this._sendPages.set(request_id, options.deliver);
+        if (this._sendPages.size > this._recentLimit) this._sendPages.delete(this._sendPages.keys().next().value);
+      }
       const beginAnswer = () => {
         if (prefix === 'request_stream_events') pending.history = { before: payload.before_daemon_seq ?? Infinity,
           generation: payload.generation, answer: { frames: 0, generation: null, seen: new Map() } };
@@ -1864,6 +1869,11 @@ try {
         return;
       }
       if (this._handleCommandResponse(msg)) {
+        return;
+      }
+      // A later result for a send still belongs to the page that sent it.
+      if ((msg.type === 'send.result' || msg.type === 'send.indeterminate') && this._sendPages.has(msg.request_id)) {
+        this._forwardFrame(msg, this._sendPages.get(msg.request_id));
         return;
       }
       // An answer nobody waits for any more goes nowhere: forwarded, every open page would get it.

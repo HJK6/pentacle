@@ -94,6 +94,24 @@ test('a send result reaches only the browser that sent', async t => {
   assert.deepEqual(guest.frames, []);
 });
 
+test('a later result for a settled send still reaches the sending browser alone', async t => {
+  const { bridge, answer, asked, owner, guest } = host(t);
+  const sending = owner.invoke('chat-stream:send', ...sendArgs('send-3'));
+  assert.ok(await asked('send'));
+  answer(sendResult('send-3'));
+  await sending;
+  owner.clear();
+  answer({ ...sendResult('send-3'), delivery: 'not_landed', state: 'not_landed' });
+  assert.deepEqual(owner.pushed().map(frame => frame.delivery), ['not_landed']);
+  assert.deepEqual(guest.frames, []);
+
+  bridge.removeSocket(owner);
+  owner.clear();
+  answer(sendResult('send-3'));
+  assert.deepEqual(owner.frames, []);
+  assert.deepEqual(guest.frames, []);
+});
+
 test('after the sending browser is gone its result reaches nobody, and the new page fetches it', async t => {
   const { bridge, answer, asked, browser, owner, guest } = host(t);
   const sending = owner.invoke('chat-stream:send', ...sendArgs('send-2'));
