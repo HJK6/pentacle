@@ -205,6 +205,7 @@ class ChatStreamClient {
     // request stays retryable. Overridable in tests.
     this._spawnCatalogRpcTimeoutMs = 15000;
     this._pending = new Map();
+    this._sendPages = new Map(); // request id -> the page that sent, for results that follow the first.
     this._streamEventChunks = new Map();
     this._unnamedRows = new Set(); // Chats whose history held a row that names none, logged once each.
     this._livenessProbeInFlight = false;
@@ -610,7 +611,7 @@ try {
     if (isError && upload) upload.error = msg;
     if (!pending) return false;
     if (pending.prefix === 'send.receipt.get' && !['send.receipt.get.ok', 'send.receipt.get.error'].includes(type)) {
-      if (isSendReceipt) { this._forwardFrame(msg); return true; }
+      if (isSendReceipt) { this._forwardFrame(msg, pending.deliver); return true; }
       return false;
     }
     if (isError && pending.retry?.(msg)) return true;
@@ -632,7 +633,7 @@ try {
         if (!msg.size_bytes && Number.isFinite(chunks.size_bytes)) msg.size_bytes = chunks.size_bytes;
       }
     }
-    if (isSendReceipt) this._forwardFrame(msg);
+    if (isSendReceipt) this._forwardFrame(msg, pending.deliver);
     if (isError) {
       this._streamEventChunks.delete(msg.request_id);
       this._fetchBlobChunks.delete(msg.request_id);
@@ -698,7 +699,12 @@ try {
       const pending = {
         prefix, resolve: settleResolve, reject: settleReject, expired: false, stream_id: payload.stream_id,
         rawResponse: options?.rawResponse === true,
+        deliver: options?.deliver,
       };
+      if (prefix === 'send' && options?.deliver) {
+        this._sendPages.set(request_id, options.deliver);
+        if (this._sendPages.size > this._recentLimit) this._sendPages.delete(this._sendPages.keys().next().value);
+      }
       const beginAnswer = () => {
         if (prefix === 'request_stream_events') pending.history = { before: payload.before_daemon_seq ?? Infinity,
           generation: payload.generation, answer: { frames: 0, generation: null, seen: new Map() } };
@@ -819,7 +825,7 @@ try {
     return this.sendCommand({ type: 'account', action: 'status' }, 'account');
   }
 
-  sendMessage({ host, sessionName, streamId, text, requestId, optimisticId, attachments, meta, replyToMessageId, replyToQuestionId, expectedChat, urgent } = {}) {
+  sendMessage({ host, sessionName, streamId, text, requestId, optimisticId, attachments, meta, replyToMessageId, replyToQuestionId, expectedChat, urgent } = {}, deliver = undefined) {
     // requestId (optional) flows through to sendCommand so a renderer-owned
     // optimistic send_id is used on the wire. Absent → legacy main-generated id.
     const targetId = streamId || `${host}:${sessionName}`;
@@ -854,18 +860,21 @@ try {
     return this.sendCommand(
       payload,
       'send',
-      { requestId },
+      { requestId, deliver },
     );
   }
 
-  getSendReceipt({ streamId, requestId, originalRequest } = {}) {
+  getSendReceipt({ streamId, requestId, originalRequest } = {}, deliver = undefined) {
     return this.sendCommand({ type: 'send.receipt.get', to_stream_id: streamId,
       ...(originalRequest ? { original_request: originalRequest } : {}) },
-    'send.receipt.get', { requestId, rawResponse: true });
+    'send.receipt.get', { requestId, rawResponse: true, deliver });
   }
 
-  transcribeBlob({ request_id, blob_sha, mime } = {}) {
-    return this.sendCommand({ type: 'transcribe_blob', blob_sha, mime }, 'transcribe_blob', { requestId: request_id, timeoutMs: 120000 });
+  // The wire id is the host's own: a page's id could let a late answer settle another page's request.
+  // A retry stays cheap because the service caches transcripts by audio.
+  async transcribeBlob({ request_id, blob_sha, mime } = {}) {
+    const reply = await this.sendCommand({ type: 'transcribe_blob', blob_sha, mime }, 'transcribe_blob', { timeoutMs: 120000 });
+    return request_id ? { ...reply, request_id } : reply;
   }
 
   // Committed outbound send (docs/committed-outbound-send.md). A daemon that
@@ -1860,6 +1869,15 @@ try {
         return;
       }
       if (this._handleCommandResponse(msg)) {
+        return;
+      }
+      // A later result for a send still belongs to the page that sent it.
+      if ((msg.type === 'send.result' || msg.type === 'send.indeterminate') && this._sendPages.has(msg.request_id)) {
+        this._forwardFrame(msg, this._sendPages.get(msg.request_id));
+        return;
+      }
+      // An answer nobody waits for any more goes nowhere: forwarded, every open page would get it.
+      if (typeof msg.request_id === 'string' && /\.(ok|error|failed|already_closed|chunk)$|^send\.(result|indeterminate)$|^work_lanes\.show\.delta$/.test(msg.type)) {
         return;
       }
       if (msg.type === 'pong' && !msg.request_id) {

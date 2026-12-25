@@ -27,7 +27,8 @@ test('shared host handler and client pass voice metadata to ordinary and composi
 test('transcription bridge preserves request identity and reports backend errors', async () => {
   const fake = Object.create(client); fake.sendCommand = async (p, type, options) => ({ p, type, options });
   const result = await fake.transcribeBlob({ request_id: 'take', blob_sha: 'a'.repeat(64), mime: 'audio/wav' });
-  assert.equal(result.type, 'transcribe_blob'); assert.equal(result.options.requestId, 'take'); assert.equal(result.p.mime, 'audio/wav');
+  assert.equal(result.type, 'transcribe_blob'); assert.equal(result.p.mime, 'audio/wav');
+  assert.equal(result.request_id, 'take', 'the page gets its own id back'); assert.equal(result.options.requestId, undefined, 'the wire id is the host\'s own');
   const collector = createCollector();
   createCcHandlers({ CONFIG: { chatStream: {} }, chatStreamClient: { transcribeBlob: async () => { throw { error_code: 'backend_unavailable' }; } } }).register(collector);
   const reply = await collector.table['chat-stream:transcribe-blob'].handler({}, {});
