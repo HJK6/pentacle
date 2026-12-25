@@ -66,14 +66,14 @@ async def join(h, stream):
     await h.sessions.refresh()
 
 
-async def bart(h, action, **fields):
+async def acting_agent(h, action, **fields):
     result = await rpc(h, action, seat(h, SEAT_A), **fields)
     h.decisions.append({"at": tags.timestamp(), "by": SEAT_A, "request": {"type": action, **fields}, "reply": result})
     return result
 
 
 async def assign(h, thread, stream):
-    """The operator sets the agent. When Bart does it, the agent's own chat also joins the thread."""
+    """The operator sets the agent. When the acting agent does it, the agent's own chat also joins the thread."""
     fields = dict(thread_id=thread, stream=stream)
     result = await rpc(h, "thread.lead.set", **fields)
     h.decisions.append({"at": tags.timestamp(), "by": "operator", "request": {"type": "thread.lead.set", **fields}, "reply": result})
@@ -111,11 +111,11 @@ async def plan(h, action="thread.merge", **owners):
 
 
 async def combine(h):
-    return await bart(h, "thread.merge", **await plan(h))
+    return await acting_agent(h, "thread.merge", **await plan(h))
 
 
 async def undo(h, **owners):
-    return await bart(h, "thread.merge.undo", **await plan(h, "thread.merge.undo", **owners))
+    return await acting_agent(h, "thread.merge.undo", **await plan(h, "thread.merge.undo", **owners))
 
 
 async def merged_into(h):
@@ -168,7 +168,7 @@ def journey(tmp_path, monkeypatch, body):
     _run(tmp_path, run, front_desk=True)
 
 
-def test_each_open_item_has_one_thread_and_only_bart_or_the_operator_decides(tmp_path, monkeypatch):
+def test_each_open_item_has_one_thread_and_only_acting_agent_or_the_operator_decides(tmp_path, monkeypatch):
     async def body(h):
         await prepare_specialists(h)
         for thread, key in ((A, "a-1"), (A, "a-2"), (B, "b-1")):
@@ -249,7 +249,7 @@ def test_a_final_answer_counts_once_on_either_side_of_the_decision(tmp_path, mon
                 await reply(h, A, "a-2", before, old, dispatch)
             assert await owners(h) == {"a-2": [B if action == "merge" else A]}
             if action == "undo":
-                # Nobody is assigned until Bart decides.
+                # Nobody is assigned until the acting agent decides.
                 assert await reference(h, A, "a-2") is None
                 await assign(h, A, ONE)
             after = TWO if action == "merge" else ONE
@@ -310,18 +310,18 @@ def test_a_change_of_the_agent_and_the_decision_keep_their_order(tmp_path, monke
             await combine(h)
         ready, before = await plan(h, action, **{"a-2": B}), await merged_into(h)
         if lead_first:
-            await bart(h, "thread.lead.set", thread_id=B, stream=THREE)
+            await acting_agent(h, "thread.lead.set", thread_id=B, stream=THREE)
             with pytest.raises(VerbError, match="thread_revision_conflict"):
-                await bart(h, action, **ready)
+                await acting_agent(h, action, **ready)
             assert await merged_into(h) == before
             ready = await plan(h, action, **{"a-2": B})
-        await bart(h, action, **ready)
+        await acting_agent(h, action, **ready)
         if action == "thread.merge":
             with pytest.raises(VerbError, match="thread_merged"):
-                await bart(h, "thread.lead.set", thread_id=A, stream=ONE)
+                await acting_agent(h, "thread.lead.set", thread_id=A, stream=ONE)
         earlier = await reference(h, A, "a-2")
         if not lead_first:
-            await bart(h, "thread.lead.set", thread_id=B, stream=THREE)
+            await acting_agent(h, "thread.lead.set", thread_id=B, stream=THREE)
             with pytest.raises(VerbError, match="thread_lead_unverified"):
                 await rpc(h, READ, seat(h, TWO), request_id="late", **earlier)
         assert await owners(h) == {"a-2": [B]}
@@ -388,11 +388,11 @@ def test_a_lost_reply_and_its_repeat_have_one_effect(tmp_path, monkeypatch):
             with monkeypatch.context() as patch:
                 patch.setattr(h.ledger, "_notify_origins", lost)
                 with pytest.raises(ConnectionError):
-                    await bart(h, action, **decision)
+                    await acting_agent(h, action, **decision)
             shown = await show(h, A)
-            assert (await bart(h, action, **decision))["revision"] == shown["revision"] == (await show(h, A))["revision"]
+            assert (await acting_agent(h, action, **decision))["revision"] == shown["revision"] == (await show(h, A))["revision"]
             with pytest.raises(VerbError, match="thread_request_conflict"):
-                await bart(h, action, **dict(decision, reason="Another reason"))
+                await acting_agent(h, action, **dict(decision, reason="Another reason"))
 
         await lose(await plan(h), "thread.merge")
         # The message itself was saved before, and its repeat finds the same record.
@@ -633,7 +633,7 @@ def test_each_state_on_an_operators_device(tmp_path, monkeypatch):
         await said(B, "b-1", TWO)
         await said(A, "a-2")
         await prepare_specialists(h)
-        await bart(h, "tag.add", subject="question:q-colour", tag="thread:" + A)
+        await acting_agent(h, "tag.add", subject="question:q-colour", tag="thread:" + A)
         async with clients(h, tmp_path) as (_, (credential, envelope)), _connection(h.server) as wire:
             device = Device(wire, credential)
             await device.hello(envelope)
