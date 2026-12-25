@@ -32,8 +32,20 @@ def _call(args: argparse.Namespace, payload: dict[str, Any]) -> dict[str, Any]:
                                           timeout=float(getattr(args, "timeout", 30.0) or 30.0)))
 
 
+# Only these refusals are also printed as their sentence, on stderr. Every other one is the JSON reply alone.
+_SENTENCE_REFUSALS = ("work_lane_icon_required", "work_lane_icon_invalid", "work_project_icon_invalid",
+                      "work_project_needs_two_lanes")
+
+
+def _print_refusal(response: dict[str, Any]) -> None:
+    code, error = response.get("error_code"), response.get("error")
+    if code in _SENTENCE_REFUSALS and isinstance(error, str) and error != code:
+        print(error, file=sys.stderr)
+
+
 def _finish(response: dict[str, Any]) -> int:
     print(json.dumps(response, separators=(",", ":"), default=str))
+    _print_refusal(response)
     return 0 if str(response.get("type") or "").endswith(".ok") else 1
 
 
@@ -507,12 +519,31 @@ def cmd_set_chat(args: argparse.Namespace) -> int:
 
 def cmd_set_text(args: argparse.Namespace) -> int:
     payload = {k: getattr(args, k) for k in ("title", "summary", "icon") if getattr(args, k, None) is not None}
-    if getattr(args, "clear_icon", False):
-        payload["icon"] = None
     if not payload:
-        print("agent-orch work-lane set-text: give --title, --summary, --icon or --clear-icon", file=sys.stderr)
+        print("agent-orch work-lane set-text: give --title, --summary or --icon", file=sys.stderr)
         return 2
     return _operation(args, "set_text", payload)
+
+
+def cmd_icons(args: argparse.Namespace) -> int:
+    """List the lane symbols from the shared table; no daemon."""
+    from _shared.lane_icons import TABLE, match_icons
+    rows = {row["key"]: row for row in TABLE["icons"]}
+    if args.match is not None:
+        rows = {key: rows[key] for key in match_icons(args.match)}
+    if args.json:
+        print(json.dumps({"icons": [{key: row[key] for key in ("key", "label", "group", "keywords")}
+                                    for row in rows.values()]}, separators=(",", ":")))
+        return 0
+    for group in TABLE["groups"]:
+        members = [row for row in rows.values() if row["group"] == group]
+        if members:
+            print(group)
+            for row in members:
+                print(f"  {row['key']:<12}{row['label']}: {', '.join(row['keywords'])}")
+    if not rows:
+        print("No symbol matches. See all with: agent-orch work-lane icons")
+    return 0
 
 
 def cmd_set_members(args: argparse.Namespace) -> int:
@@ -587,7 +618,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     # `new_lane_id` is display-only in a preview candidate and is dropped here.
     allowed = {"adoption_key", "title", "summary", "owner_kind", "work_state", "blocker", "lead",
                "visible_chat", "lane_id", "emit_started", "members", "no_spec_reason", "goals",
-               "accountable_thread_id"}
+               "accountable_thread_id", "icon"}
     failures = 0
     for entry in entries:
         if not isinstance(entry, dict):
@@ -607,6 +638,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
             response = {"type": "error", "error": str(exc)}
         print(json.dumps({"adoption_key": entry.get("adoption_key"), "response": response},
                          separators=(",", ":"), default=str))
+        _print_refusal(response)
         if not str(response.get("type") or "").endswith(".ok"):
             failures += 1
     return 0 if failures == 0 else 1
@@ -801,10 +833,13 @@ def add_parser(subparsers: Any) -> None:
     p = mutator("set-text", "FD: lane title/summary/icon")
     p.add_argument("--title")
     p.add_argument("--summary")
-    icons = p.add_mutually_exclusive_group()
-    icons.add_argument("--icon", help="lane icon key")
-    icons.add_argument("--clear-icon", action="store_true", help="return to title fallback")
+    p.add_argument("--icon", help="symbol key; list them with `agent-orch work-lane icons`")
     p.set_defaults(func=cmd_set_text)
+
+    p = sub.add_parser("icons", help="list the lane symbols by group; reads the shared table, no daemon")
+    p.add_argument("--match", metavar="WORDS", help="only the symbols these words match (grouped; --json lists them best first)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_icons)
 
     p = sub.add_parser("add-member", help="FD: append one resolved spec, retrying one version conflict")
     p.add_argument("lane_id")

@@ -138,7 +138,7 @@ async def seed(memory: Path, db: Path) -> dict:
         for key, title, name, lane_id in lanes:
             lead = await store.open_session('local', 'web-gate-lead-' + name.replace('_', '-'), provider='claude', role='lead',
                                             parent_stream_id=root_id, visibility='hidden')
-            reply = await op('adopt', {'adoption_key': key, 'title': title, 'summary': 'A synthetic gate lane.', 'owner_kind': 'fd',
+            reply = await op('adopt', {'adoption_key': key, 'title': title, 'icon': 'flask', 'summary': 'A synthetic gate lane.', 'owner_kind': 'fd',
                                        'work_state': 'active', 'visible_chat': {'stream_id': ASSISTANT}, 'goals': [f'epic_{name}'],
                                        'no_spec_reason': None,
                                        'lead': {'stream_id': 'local:web-gate-lead-' + name.replace('_', '-'), 'generation': lead['session_generation']}})

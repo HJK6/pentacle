@@ -85,7 +85,7 @@ import store_consent as consent
 from store_qa import QaStoreMixin, SpecInputsUnavailable, spec_binding_source
 from store_exchange import ExchangeStoreMixin
 
-from store_work_lanes import _WorkLanesStoreMixin, ensure_work_lane_schema
+from store_work_lanes import _WorkLanesStoreMixin, backfill_lane_icons, ensure_work_lane_schema
 from store_work_index import WorkIndexStoreMixin
 from store_work_lane_episodes import WorkLaneEpisodesStoreMixin
 from store_screen_lease import SCREEN_LEASE_DDL, ScreenLeaseStoreMixin, release_holder_conn
@@ -3941,6 +3941,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     conn.execute("RELEASE assistant_operation_constraint")
                     raise
             ensure_work_lane_schema(conn)
+            backfill_lane_icons(conn)
             from work_item_tracking import retire_lane_alerts
             retire_lane_alerts(conn, _routing_iso_now())
             from store_work_lanes import repair_duplicate_lane_leads

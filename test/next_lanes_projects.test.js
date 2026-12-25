@@ -219,6 +219,23 @@ const roadLane = (extra = {}) => ({ lane_id: 'wl-road', title: 'Road lane', stat
     { goal_id: GID.f, title: 'Done goal', rank: 6, pos: 5, state: 'done', done: 2, total: 2, moving: 0, blocked: 0, working: false }], goals_total: 6, ...extra });
 const roadInventory = extra => normalizeWorkLanesInventory({ type: 'work_lanes.inventory', counts: { open: 1 }, projects: [{ project_id: 'p9', title: 'Nine', icon: 'pentacle', version: 1, lanes: ['wl-road'] }], lanes: [roadLane(extra)] });
 
+test('project mark: a project whose symbol this build does not know keeps its group and draws the fallback, never letters', () => {
+  const inventory = normalizeWorkLanesInventory({ type: 'work_lanes.inventory', counts: { open: 1 }, lanes: [roadLane()],
+    projects: [{ project_id: 'p9', title: 'Nine', icon: 'newer-than-this-build', version: 1, lanes: ['wl-road'] }] });
+  const item = rig({ inventory });
+  assert.equal(item.root.querySelector('.next-lanes-ptitle').textContent, 'Nine');
+  const heading = byId(item.root, 'next-lanes-project-mark-p9');
+  assert.equal(heading.querySelector('.gly').dataset.icon, 'unknown');
+  const marks = [...item.root.querySelectorAll('.next-lanes-mk, .next-lanes-pmark, .next-lanes-badge .gly, .next-lanes-qring')];
+  assert.ok(marks.length >= 3, 'the map, the heading and the card draw marks');
+  for (const node of marks) {
+    assert.equal(node.textContent, '');
+    assert.ok(node.querySelector('svg'));
+  }
+  assert.equal(item.root.querySelector('.monogram'), null);
+  done(item);
+});
+
 const heldRoad = (goals = roadLane().goals, members = []) => {
   const reply = { type: 'work_lanes.show.ok', lane: { lane_id: 'wl-road' }, projection: { lane_id: 'wl-road', goals, members, members_total: members.length, goal_classes: 'wmbqqd-', goal_road: 'wmbqqd', goal_counts: [2, 1, 2, 1] }, members, members_total: members.length, detail_revision: 'rev' };
   return { subscribe: () => () => {}, getRead: () => ({ status: 'held', reply }), requestMembers() {} };

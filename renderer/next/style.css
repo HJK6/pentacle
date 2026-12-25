@@ -824,7 +824,6 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-lanes-mk .gly{position:relative;display:grid;place-items:center;width:48%;height:48%;color:var(--dim)}
 .next-lanes-mk.on .gly{color:var(--text)}
 .next-lanes-mk .gly svg{width:100%;height:100%}
-.next-lanes-mk .gly.monogram{width:auto;height:auto;font-family:var(--display);font-weight:700;font-size:12px;line-height:1}
 /* A busy lane on the map shows its lead goals' rings and its icon at 42%; a quiet one a hairline and its icon at 50%. A project is a thin round in its tone. */
 .next-lanes-mk.map .gly{width:42%;height:42%;color:var(--text)}.next-lanes-mk.map.quiet .gly{width:50%;height:50%;color:var(--dim)}
 .next-lanes-mk.map.quiet{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dim) 33%,var(--clear))}
@@ -909,7 +908,6 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-lanes-badge .gly{position:relative;display:grid;place-items:center;width:50%;height:50%;color:var(--text)}
 .next-lanes-badge.muted .gly{color:var(--faint)}
 .next-lanes-badge .gly svg{width:100%;height:100%}
-.next-lanes-badge .gly.monogram,.next-lanes-qring .gly.monogram,.next-lanes-pmark .gly.monogram{width:auto;height:auto;font:700 12px/1 var(--display)}
 .next-lanes-badge.plain{box-shadow:inset 0 0 0 1.5px currentColor}
 .next-lanes-badge.plain>.gly{width:17px;height:17px;color:var(--text)}
 .next-lanes-target{position:relative;display:grid;place-items:center;width:46%;height:46%;color:var(--text)}.next-lanes-target.muted{color:var(--faint)}

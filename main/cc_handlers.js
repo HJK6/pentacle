@@ -92,6 +92,11 @@ function householdErrorCode(error) {
   return 'unknown_outcome';
 }
 
+// Frames that answer one renderer's request go to that renderer alone, and to nobody once it is gone.
+const answerTo = event => (event?.sender
+  ? frame => { if (!event.sender.isDestroyed?.()) event.sender.send('chat-stream:frame', frame); }
+  : undefined);
+
 async function command(action, passThrough = []) {
   try { return { ok: true, ...await action() }; }
   catch (error) {
@@ -274,7 +279,7 @@ function createCcHandlers({
           actualLaunch: session?.actual_launch_tuple };
       }, ['action_committed']); // a committed start keeps its key, whatever the code
     }
-    target.handle('chat-stream:send', (_event, host, sessionName, text, requestId, optimisticId, attachments, reply = {}) =>
+    target.handle('chat-stream:send', (event, host, sessionName, text, requestId, optimisticId, attachments, reply = {}) =>
       command(async () => {
         // Operator IPC always uses ordinary intake, including requests from stale tabs.
         // Intentional agent/CLI/wake urgency remains below this producer boundary.
@@ -283,15 +288,15 @@ function createCcHandlers({
           origin: 'operator_ipc', action: 'drop_urgency', route: 'ordinary_intake', cancel_dispatches: 0,
           request_hash: require('node:crypto').createHash('sha256').update(String(requestId || '')).digest('hex').slice(0, 16),
         });
-        const receipt = await chatStreamClient.sendMessage({ host, sessionName, streamId: reply?.stream_id, text, requestId, optimisticId, attachments, meta: reply?.meta, replyToMessageId: reply?.reply_to_message_id, replyToQuestionId: reply?.reply_to_question_id, expectedChat: reply?.expected_chat });
+        const receipt = await chatStreamClient.sendMessage({ host, sessionName, streamId: reply?.stream_id, text, requestId, optimisticId, attachments, meta: reply?.meta, replyToMessageId: reply?.reply_to_message_id, replyToQuestionId: reply?.reply_to_question_id, expectedChat: reply?.expected_chat }, answerTo(event));
         return { ...receipt, ok: receipt.delivery === 'landed' || receipt.action_committed === true,
           ...(receipt.delivery === 'not_landed' && !receipt.action_committed ? { error: receipt.reason || 'Message was not delivered' } : {}) };
       }));
-    target.handle('chat-stream:send-receipt', (_event, streamId, requestId, originalRequest) =>
-      command(() => chatStreamClient.getSendReceipt({ streamId, requestId, originalRequest })));
+    target.handle('chat-stream:send-receipt', (event, streamId, requestId, originalRequest) =>
+      command(() => chatStreamClient.getSendReceipt({ streamId, requestId, originalRequest }, answerTo(event))));
     // A history page can be large: it goes to the renderer that asked, not to every open one.
     target.handle('chat-stream:request-stream-events', (event, args) => command(() => chatStreamClient.requestStreamEvents(
-      args, event?.sender ? frame => { if (!event.sender.isDestroyed?.()) event.sender.send('chat-stream:frame', frame); } : undefined)));
+      args, answerTo(event))));
     target.handle('chat-stream:work-lanes-show', (event, laneId, options = {}) => {
       const page = options || {};
       const sender = event?.sender;

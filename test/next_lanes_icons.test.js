@@ -2,33 +2,48 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { keywordIcon, monogram, resolveLaneIcon } = require('../renderer/next/lane_icon_words');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+const { laneMarkNode, renderLaneIcon } = require('../renderer/next/lanes');
+const table = require('../pentacle-chat-core/lane_icons.json');
 
-// Expected values recorded from the phone at 74380661 (`resolveLaneIcon`, `src/services/workLanes.ts` and the core's
-// `laneIcons.ts`) with the same known set. They are literal on purpose: a change to the rows is a change to the phone's rule.
-const KNOWN = new Set(['phone', 'flask', 'bug', 'cube', 'bot', 'truck', 'columns', 'rocket', 'hammer', 'eye', 'camera', 'cursor', 'home', 'book', 'chart', 'shield', 'key', 'leaf', 'wrench', 'pentacle']);
+const { document } = new JSDOM('<!doctype html><body></body>').window;
+// What a mark draws, as the table writes it: `[type, d]` or `[type, attributes]`.
+const drawn = svg => [...svg.children].map(node => [node.localName, node.localName === 'path' ? node.getAttribute('d')
+  : Object.fromEntries([...node.attributes].map(attribute => [attribute.name, Number(attribute.value)]))]);
+const mark = (field, subject) => laneMarkNode(document, { [field]: subject, size: 26 });
 
-test('icons: a lane with no stored icon draws the icon of its first matching keyword row, otherwise its two initials', () => {
-  const cases = [
-    [{ title: 'Server' }, null, 'SE'],
-    [{ title: 'Mobile polish' }, 'phone', 'MP'],
-    [{ title: 'Alpha Beta Gamma' }, null, 'AB'],
-    [{ title: 'x' }, null, 'X'],
-    [{ title: '   ' }, null, '?'],
-  ];
-  for (const [lane, key, initials] of cases) assert.deepEqual(resolveLaneIcon(lane, KNOWN), { key, monogram: initials }, lane.title);
+test('icons: a lane or project without a symbol the card knows draws the fallback and no letters', () => {
+  for (const icon of [undefined, null, '', 'newer-than-this-build', 'constructor']) {
+    const subject = { title: 'Silver orchard', icon };
+    for (const node of [renderLaneIcon(subject, document), mark('lane', subject), mark('project', subject)]) {
+      assert.equal(node.textContent, '', `${icon}: no letters`);
+      assert.equal(node.dataset.icon, 'unknown', String(icon));
+      assert.equal(node.querySelector('.monogram'), null);
+      assert.deepEqual(drawn([...node.querySelectorAll('svg')].at(-1)), table.fallback.glyph);
+    }
+  }
+  assert.equal(mark('lane', undefined).dataset.icon, 'unknown');
 });
 
-test('icons: a stored icon the card can draw wins over the title, an unknown one falls back to the title', () => {
-  assert.equal(resolveLaneIcon({ title: 'Zzz', icon: 'flask' }, KNOWN).key, 'flask');
-  assert.equal(resolveLaneIcon({ title: 'Security audit', icon: 'key' }, KNOWN).key, 'key');
-  assert.deepEqual(resolveLaneIcon({ title: 'Release notes', icon: 'bogus' }, KNOWN), { key: 'rocket', monogram: 'RN' });
+test('icons: every key of the table draws its own row, in a heading and in a mark', () => {
+  assert.equal(table.icons.length, 104);
+  for (const { key, glyph } of table.icons) {
+    for (const node of [renderLaneIcon({ icon: key }, document), mark('lane', { icon: key }), mark('project', { icon: key })]) {
+      assert.equal(node.dataset.icon, key);
+      assert.equal(node.textContent, '');
+      const svg = [...node.querySelectorAll('svg')].at(-1);
+      assert.deepEqual(drawn(svg), glyph, key);
+      assert.deepEqual([svg.getAttribute('viewBox'), svg.getAttribute('stroke-width'), svg.getAttribute('fill')], ['0 0 24 24', '1.7', 'none']);
+    }
+  }
 });
 
-test('icons: the first row in order wins, matching is case-blind, and a key the card cannot draw is not returned', () => {
-  assert.equal(keywordIcon('Mobile test harness'), 'phone');
-  assert.equal(keywordIcon('SECURITY AUDIT'), 'shield');
-  assert.equal(keywordIcon('nothing here'), null);
-  assert.equal(resolveLaneIcon({ title: 'Mobile' }, new Set(['flask'])).key, null);
-  assert.equal(monogram('élan vital'), 'ÉV');
+test('icons: the web keeps no table, keyword list or letter style of its own', () => {
+  const folder = path.join(__dirname, '..', 'renderer', 'next');
+  assert.equal(fs.existsSync(path.join(folder, 'lane_icon_words.js')), false);
+  for (const name of ['lanes.js', 'lanes_card.js', 'lanes_map.js', 'lane_glyph.js', 'questions.js', 'style.css']) {
+    assert.doesNotMatch(fs.readFileSync(path.join(folder, name), 'utf8'), /monogram|◈/, name);
+  }
 });

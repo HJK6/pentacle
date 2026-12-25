@@ -31,6 +31,11 @@ def _visible(kind, stream, key):
                         for query in (_PROTECTED_TAG, _PROTECTED_OCCURRENCE, _PROTECTED_EVENT))
 
 
+# A publication, aliased p, whose immutable destination proves home membership.
+HOME_PUBLICATION = """(EXISTS (SELECT 1 FROM v2_assistant_home_threads h WHERE h.stream_id=p.stream_id
+                       AND h.thread_id=json_extract(p.canonical_payload_json,'$.thread_id'))
+            OR EXISTS (SELECT 1 FROM v2_assistant_home_occurrences m WHERE m.stream_id=p.stream_id
+                       AND m.kind='publication' AND m.occurrence_id=p.publication_key))"""
 VISIBLE_SUBJECT = _visible("e.subject_kind", "e.subject_stream", "e.subject_id")
 
 
@@ -316,11 +321,7 @@ def history_publications(conn, stream, message_ids):
     return dict(conn.execute(f"""SELECT 'publication:' || p.publication_key,p.event_id
         FROM (SELECT DISTINCT value FROM json_each(?2)) k CROSS JOIN {tags.PUBLICATION_TABLE} p
         WHERE p.stream_id=?1 AND p.publication_key=k.value
-          AND p.merged_into_event_id IS NULL
-          AND (EXISTS (SELECT 1 FROM v2_assistant_home_threads h WHERE h.stream_id=p.stream_id
-                       AND h.thread_id=json_extract(p.canonical_payload_json,'$.thread_id'))
-            OR EXISTS (SELECT 1 FROM v2_assistant_home_occurrences m WHERE m.stream_id=p.stream_id
-                       AND m.kind='publication' AND m.occurrence_id=p.publication_key))""",
+          AND p.merged_into_event_id IS NULL AND {HOME_PUBLICATION}""",
                              (stream, json.dumps(keys))))
 
 

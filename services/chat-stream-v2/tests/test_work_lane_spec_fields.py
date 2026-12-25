@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from _shared.lane_icons import LANE_ICON_KEYS, _warn_unknown, resolve_icon
+from _shared.lane_icons import _warn_unknown
 from work_lane_worked import WorkedCache, read_worked, worked_from_time
 from work_lanes_projection import attribute_members, build_frame, project_lane
 from test_work_lanes import run
@@ -29,30 +29,30 @@ def member(**extra):
             "transitions": [{"status": "in_progress", "at": "2026-01-01"}], **extra}
 
 
-def test_icons_explicit_order_fallback_unknown_once(caplog):
-    assert len(LANE_ICON_KEYS) == 24
-    assert resolve_icon("cube", "Mobile release") == "cube"
-    assert resolve_icon(None, "Mobile release") == "phone"
-    assert resolve_icon(None, "Unmatched project") is None
+def test_icons_read_the_stored_key_or_null_without_a_title_fallback(caplog):
     _warn_unknown.cache_clear()
-    for _ in range(3):
-        assert resolve_icon("legacy-value", "Mobile") is None
+    for stored, shown in (("cube", "cube"), ("spark", "spark"), (None, None), ("legacy-value", None),
+                          ("legacy-value", None)):
+        assert project_lane(lane(icon=stored), None, "2026-01-02T00:00:00Z")["icon"] == shown
     assert sum("unknown legacy work lane icon" in record.message for record in caplog.records) == 1
+
+
+def test_a_disposable_title_no_longer_reads_as_a_truck():
+    assert project_lane(lane(title="Disposable start proof"), None, "2026-01-02T00:00:00Z")["icon"] != "truck"
 
 
 def test_icon_set_text_validates_and_persists_in_existing_operation():
     async def body(env):
         stored = (await env.adopt(state="paused", owner="operator"))["lane"]
         for invalid in ("no-such-icon", "", 7, {}, ["phone"]):
-            with pytest.raises(ValueError, match="work_lane_icon_invalid"):
+            with pytest.raises(ValueError) as refused:
                 await env.op("set_text", {"icon": invalid}, lane=stored["lane_id"], version=stored["version"])
-        changed = await env.op("set_text", {"icon": "cube"}, lane=stored["lane_id"], version=stored["version"])
-        assert changed["lane"]["icon"] == "cube"
+            assert refused.value.code == ("work_lane_icon_required" if invalid == "" else "work_lane_icon_invalid")
+        changed = await env.op("set_text", {"icon": "spark"}, lane=stored["lane_id"], version=stored["version"])
+        assert changed["lane"]["icon"] == "spark"
         shown = await env.store.get_work_lane(stored["lane_id"])
         assert shown["events"][0]["operation"] == "adopt"
         assert shown["events"][-1]["operation"] == "set_text"
-        cleared = await env.op("set_text", {"icon": None}, lane=stored["lane_id"], version=changed["lane"]["version"])
-        assert cleared["lane"]["icon"] is None
     run(body)
 
 
@@ -98,7 +98,7 @@ def test_lead_selection_uses_role_order_and_status_card(roles, expected):
 
 
 def test_inventory_omits_detail_arrays_but_show_keeps_all_members():
-    raw = lane([member(spec_id=f"spec_demo__detail{i}") for i in range(27)])
+    raw = lane([member(spec_id=f"spec_demo__detail{i}") for i in range(27)], icon="phone")
     inventory = build_frame([raw], {}, now_iso="2026-01-02T00:00:00Z")["lanes"][0]
     shown = project_lane(raw, None, "2026-01-02T00:00:00Z", all_members=True)
     assert inventory["icon"] == "phone" and len(inventory["members"]) == 8 and len(shown["members"]) == 27
@@ -386,14 +386,3 @@ def test_cache_ttl_off_loop_timeout_and_missing_ledger(tmp_path):
         assert missing.values == {SPEC: None}
         await missing.stop()
     asyncio.run(body())
-
-
-def test_appended_lane_icons_preserve_existing_keyword_precedence():
-    from _shared.lane_icons import validate_icon, resolve_icon
-    for key in ('briefcase', 'headset', 'film', 'server'):
-        assert validate_icon(key) == key
-    for title, expected in [('Business acquisition', 'briefcase'), ('Customer support', 'headset'),
-                            ('Animation', 'film'), ('Hosts and accounts', 'server'),
-                            ('Pentacle mobile', 'phone'), ('Altum CRM and phone', 'phone'),
-                            ('Government contracts', 'columns')]:
-        assert resolve_icon(None, title) == expected

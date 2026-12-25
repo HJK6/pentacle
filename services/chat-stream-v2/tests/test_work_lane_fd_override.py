@@ -37,7 +37,7 @@ def test_fd_done_with_reason_real_cli(tmp_path):
                 await seed_pending_goal(store, epic, derive_lane_id(ASSISTANT, "stream:override"))
                 lane = (await composite.operation({"type": "assistant.operation", "request_id": "adopt:override",
                     "composite_stream_id": ASSISTANT, "dispatch_id": "none", "operation": "work_lane.adopt",
-                    "payload": {"adoption_key": "stream:override", "title": "Override lane", "owner_kind": "operator",
+                    "payload": {"adoption_key": "stream:override", "title": "Override lane", "icon": "cube", "owner_kind": "operator",
                                 "work_state": "paused", "visible_chat": {"stream_id": ASSISTANT},
                                 "goals": [epic], "no_spec_reason": "Disposable override fixture."},
                     "_auth_context": {"token_verified": True, "stream_id": actor,

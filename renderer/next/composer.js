@@ -924,6 +924,12 @@ function mountComposer({
       renderAttachments(); updateControls();
     },
     setText(value) { input.value = String(value ?? ''); setDraftText(input.value); },
+    setPlaceholder(value) {
+      if (input.placeholder === value) return;
+      input.placeholder = value;
+      // The words can wrap in an empty box. While a recording or another view covers it, it has no height to measure.
+      if (!input.value && input.scrollHeight) fitInput();
+    },
     isClear,
     // 'running' until its Stop, 'stopped' while it is saved, sent or kept for Retry.
     recording: () => ['idle', 'cancelling'].includes(voicePhase) ? '' : ['starting', 'recording'].includes(voicePhase) ? 'running' : 'stopped',

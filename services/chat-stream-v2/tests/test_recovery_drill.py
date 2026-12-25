@@ -67,7 +67,7 @@ def _seed(state: Path, *, populated=False):
                     await seed_pending_goal(store, epic, derive_lane_id(CHAT, "request:captured-fixture"))
                     await composite.operation({"composite_stream_id": CHAT, "operation": "work_lane.adopt",
                         "request_id": "captured-fixture-lane", "payload": {"adoption_key": "request:captured-fixture",
-                            "title": "Private fixture lane", "summary": "Fixture", "work_state": "paused",
+                            "title": "Private fixture lane", "icon": "flask", "summary": "Fixture", "work_state": "paused",
                             "owner_kind": "operator", "visible_chat": {"stream_id": CHAT}, "goals": [epic],
                             "no_spec_reason": "Isolated copied-state fixture"},
                         "_auth_context": {"token_verified": True, "stream_id": "fixture-a:assistant",

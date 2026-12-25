@@ -16,6 +16,13 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- Codex chats can resume after a restart that changes the device number of the account volume. The chat file must still have its original inode and be on the same volume as the account sessions folder.
+- A message you write in the assistant chat about one thread now also shows in that thread, together with the assistant's answer. Before, it left the thread when its lead handed it back, and it never showed there when the assistant answered it alone. An answer that also covers another subject stays in the assistant chat only.
+- Every lane and project has a symbol, and there are 104 to choose from instead of 24. The web no longer draws letters in place of a symbol: a lane or project whose symbol the app does not know gets one neutral symbol. Saving a lane or project without a valid symbol is refused with a sentence that names close matches; `agent-orch work-lane icons` lists them all. A lane that had no symbol gets one from its title when the service starts.
+- A project is shown only while at least two of its lanes are not finished; a parked lane counts. With fewer it is hidden, not removed, and its lanes stand alone until a second one is open again. Creating a project with a single lane is refused.
+- A thread you have open on the web shows its new name after someone renames it, at the top and in the empty message box. The old name stayed until the page was loaded again.
+- On the Web, an answer to one browser's request goes only to that browser: send results and replies that arrive after their request was given up no longer reach every open page. A voice transcription is sent to the service under the host's own id, so a late answer cannot settle another browser's request.
+
 ## 2026-12-25
 
 - Publish a design again after a tool update: Chrome and WebKit are compared only for screens whose prepared page, viewport or ready selector changed, so an older unchanged screen no longer stops a publication. `design-library.cjs parity` lists every screen of a revision that the two engines place differently. See [Design library](docs/design-library.md#prepare-and-publish).

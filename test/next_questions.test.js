@@ -269,6 +269,25 @@ test('failed placement reads expose only their matching Retry and a complete no-
   dom.window.close();
 });
 
+test('a question heading draws its lane\'s symbol, or the fallback symbol when the lane has none', () => {
+  for (const [icon, shown] of [['flask', 'flask'], [null, 'unknown'], ['newer-than-this-build', 'unknown']]) {
+    const data = inventory([lane('lane-a', [member('spec-a')], [], { icon })]);
+    // Without the page's own drawer, and with one that fails.
+    for (const renderLaneIcon of [undefined, () => { throw new Error('no drawer'); }]) {
+      const { document, dom } = docWithMounts();
+      const questions = createQuestions({ document, inventory: data, notifications: [openItem()], renderLaneIcon });
+      questions.mountList(document.getElementById('list'));
+      const heading = document.querySelector('.next-question-heading-link');
+      const mark = heading.querySelector('[data-icon]');
+      assert.equal(mark.dataset.icon, shown);
+      assert.ok(mark.querySelector('svg path, svg rect, svg circle'));
+      assert.equal(mark.textContent, '');
+      questions.dispose();
+      dom.window.close();
+    }
+  }
+});
+
 test('lane and goal headings open the spec, and the same projection feeds lane, goal, and spec cards', () => {
   const q = openItem();
   const data = inventory([lane('lane-a', [member('spec-a', 'goal-a')], [{ goal_id: 'goal-a', title: 'Goal A' }])]);

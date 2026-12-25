@@ -632,7 +632,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       else {
         composer = { async dispose() { actions.invalidate(); await mounted.dispose(); },
           async refreshStatuses() { await mounted.refreshStatuses(); },
-          recording: mounted.recording, cancelRecording: mounted.cancelRecording,
+          setPlaceholder: mounted.setPlaceholder, recording: mounted.recording, cancelRecording: mounted.cancelRecording,
           historyRendered(node) { mounted.historyRendered(node, session.snapshot().latestAccepted); } };
         if (host.ownerDocument.activeElement === host.ownerDocument.body && !host.closest('[hidden]'))
           hostNode.querySelector('[data-next-message]')?.focus();
@@ -644,6 +644,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     reveal();
     const control = { reveal, async dispose() { closed = true; if (activeComposer === control) activeComposer = null; await composer?.dispose(); },
       async refreshStatuses() { await composer?.refreshStatuses?.(); },
+      setPlaceholder(value) { composer?.setPlaceholder?.(value); },
       recording() { return composer?.recording?.(); },
       cancelRecording() { return composer?.cancelRecording?.(); },
       historyRendered(node) { composer?.historyRendered?.(node); } };

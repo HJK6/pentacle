@@ -258,7 +258,8 @@ function createFixtureReadAdapter({ request, requestList, onChange = () => {}, g
       if (!shown || shown.detail.mergedInto || (shown.detail.canonicalThreadId && shown.detail.canonicalThreadId !== threadId)
         || shown.detail.state === 'unregistered') invalidateSelection(false, ticket, true);
       else {
-        contextSource = shown.reply; context = shown.detail;
+        // A newer reading that came first keeps the name it brought.
+        contextSource = shown.reply; context = shown.late && context ? { ...shown.detail, title: context.title } : shown.detail;
         acceptFacts(shown.reply, factsTicket); error = '';
       }
       notify();
@@ -268,23 +269,25 @@ function createFixtureReadAdapter({ request, requestList, onChange = () => {}, g
   async function show(threadId, filingOnly = false) {
     const ticket = filings.begin(), epoch = selectionEpoch;
     const current = () => epoch === selectionEpoch && selected === threadId && !denied;
+    let late = false;
     try {
       const reply = await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true }, false, filingOnly);
       const detail = { ...readThreadContext(reply, threadId, getInventory()), state: reply.state ?? null,
         canonicalThreadId: reply.canonical_thread_id ?? null, mergedInto: reply.merged_into ?? null };
       if (current()) {
         const reading = filings.observe(threadId, detail.filing, ticket, filingShow);
-        if (reading !== filingShow) {
+        late = reading === filingShow;
+        if (!late) {
           filingShow = reading;
           contextSource = reply;
           if (context) {
-            const { lane, laneState, homeLaneId, filing } = detail;
-            context = { ...context, lane, laneState, homeLaneId, filing };
+            const { title, lane, laneState, homeLaneId, filing } = detail;
+            context = { ...context, title, lane, laneState, homeLaneId, filing };
           }
         }
         filings.publish();
       }
-      return { reply, detail };
+      return { reply, detail, late };
     } catch (error) {
       if (current()) {
         filingShow = filings.observe(threadId, null, ticket, filingShow);

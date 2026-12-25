@@ -10,7 +10,7 @@ const css = read('style.css');
 
 // The screen stack and the lane icon ring are drawn by script; a class with no rule draws nothing, which unit tests on a bare document cannot see.
 test('every class the lanes script draws for the screen stack and the icon ring has a style rule', () => {
-  const motion = read('lanes_motion.js'), lanes = read('lanes.js');
+  const motion = read('lanes_motion.js'), lanes = read('lanes.js') + read('lane_glyph.js');
   const classes = new Set();
   // next-lanes-flying is a marker only; the flying mark is styled inline.
   for (const match of motion.matchAll(/(?:className = |classList\.add\()'(next-lanes-(?:stack|screen))'/g)) classes.add(match[1]);

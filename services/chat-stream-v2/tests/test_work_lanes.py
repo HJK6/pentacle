@@ -89,7 +89,7 @@ class Env:
         self.broadcasts.append(frame)
 
     async def op(self, operation, payload, *, lane=None, version=None, request_id=None, actor=FD, gen=None,
-                 inject_goals=True):
+                 inject_goals=True, inject_icon=True):
         # Every lane now needs an observed goal that names it. Seed one synthetic
         # empty goal for any adopt that does not set `goals`, so fixtures that
         # exercise other adoption rules still create their lane. A test of the
@@ -101,6 +101,9 @@ class Env:
             epic = synthetic_epic(key)
             await seed_pending_goal(self.store, epic, target)
             payload = {**payload, "goals": [epic]}
+        # Every adopt also needs a symbol; a test of that rule passes inject_icon=False.
+        if operation == "adopt" and inject_icon and isinstance(payload, dict) and "icon" not in payload:
+            payload = {**payload, "icon": "cube"}
         self.seq += 1
         msg = {"type": "assistant.operation", "request_id": request_id or f"req-{self.seq}",
                "composite_stream_id": ASSISTANT, "dispatch_id": "none", "operation": "work_lane." + operation,
@@ -757,15 +760,15 @@ def test_parking_done_lane_preserves_reopen_member_conflict_guard():
     run(body)
 
 
-def test_set_text_new_icon_and_clear_restores_fallback():
+def test_set_text_icon_reaches_the_projection():
     from work_lanes_projection import project_lane
     async def body(env):
         lane = (await env.adopt(title="Business acquisition"))["lane"]
-        for version, icon, expected in [(1, "headset", "headset"), (2, None, "briefcase")]:
+        for version, icon in [(1, "headset"), (2, "spark")]:
             result = await env.op("set_text", {"icon": icon}, lane=lane["lane_id"], version=version)
             assert result["lane"]["icon"] == icon
             shown = await env.store.get_work_lane(lane["lane_id"])
-            assert project_lane(shown["_projection_row"], None, "2026-01-01T00:00:00Z")["icon"] == expected
+            assert project_lane(shown["_projection_row"], None, "2026-01-01T00:00:00Z")["icon"] == icon
     run(body)
 
 
