@@ -65,11 +65,12 @@ import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import websockets
 import chat_recovery
+import push_keys
 
 from claude_jsonl_norm import normalize_claude_jsonl_records_grouped
 from codex_rollout_norm import codex_is_guardian_review, codex_is_native_worker, codex_session_identity, normalize_codex_rollout_records_grouped
@@ -188,8 +189,10 @@ def _repo_root() -> str:
 class SatelliteConfig:
     coordinator_ws: str = DEFAULT_COORDINATOR_WS
     host: str = ""                      # this machine's fleet name; MUST match registry host
-    push_secret: str = ""
+    push_secret: str = ""               # values: loaded in process by load_keys(), never from env
     host_secret: str = ""               # per-host HMAC proof for usage/event.push
+    push_secret_ref: str = ""           # push_keys reference (ssm:<name>:<version> or file:<path>), not a value
+    host_secret_ref: str = ""
     checkout: str = ""                  # git checkout root for auto-update
     session_glob: str = "v2-*"          # tmux session-name filter (pentacle sessions)
     claude_projects_root: str = DEFAULT_CLAUDE_PROJECTS_ROOT
@@ -232,9 +235,8 @@ class SatelliteConfig:
         return cls(
             coordinator_ws=e.get(ENV_PREFIX + "WS") or DEFAULT_COORDINATOR_WS,
             host=(e.get(ENV_PREFIX + "HOST") or socket.gethostname().split(".")[0]).strip().lower(),
-            # The shared bearer secret is intentionally the same env name coordinator reads.
-            push_secret=e.get("PENTACLE_EVENT_PUSH_SECRET") or "",
-            host_secret=e.get("PENTACLE_EVENT_PUSH_HOST_SECRET") or "",
+            push_secret_ref=e.get("PENTACLE_EVENT_PUSH_SECRET_REF") or "",
+            host_secret_ref=e.get("PENTACLE_EVENT_PUSH_HOST_SECRET_REF") or "",
             checkout=e.get(ENV_PREFIX + "CHECKOUT") or _repo_root(),
             session_glob=e.get(ENV_PREFIX + "SESSION_GLOB") or "v2-*",
             claude_projects_root=e.get(ENV_PREFIX + "CLAUDE_PROJECTS_ROOT") or DEFAULT_CLAUDE_PROJECTS_ROOT,
@@ -249,6 +251,27 @@ class SatelliteConfig:
             held_span_path=e.get(ENV_PREFIX + "HELD_SPAN_PATH") or DEFAULT_HELD_SPAN_PATH,
             chat_checkpoint_path=e.get(ENV_PREFIX + "CHAT_CHECKPOINT_PATH") or "",
             update_origin=e.get(ENV_PREFIX + "UPDATE_ORIGIN") or "https://github.com/HJK6/pentacle.git",
+        )
+
+    def load_keys(self, env: dict | None = None, *, ssm=None) -> "SatelliteConfig":
+        """This config with both keys loaded in process from their references.
+
+        Refuses (PushKeyError, fixed message) a retired value variable in the
+        environment, a missing or malformed reference, or an unreadable key.
+        """
+        retired = push_keys.literal_env_names(os.environ if env is None else env)
+        if retired:
+            raise push_keys.PushKeyError(
+                "retired key variable present (%s): remove it and set PENTACLE_EVENT_PUSH_SECRET_REF "
+                "and PENTACLE_EVENT_PUSH_HOST_SECRET_REF" % ", ".join(retired))
+        for ref, role in ((self.push_secret_ref, "bearer"), (self.host_secret_ref, "host proof")):
+            if push_keys.is_reference(ref) and not push_keys.is_pinned(ref):
+                raise push_keys.PushKeyError(
+                    f"{role}: the SSM reference must name a version (ssm:<name>:<version>), as staged")
+        return replace(
+            self,
+            push_secret=push_keys.load(self.push_secret_ref, role="bearer", ssm=ssm),
+            host_secret=push_keys.load(self.host_secret_ref, role="host proof", ssm=ssm),
         )
 
 
@@ -2580,6 +2603,11 @@ def main(argv: list[str] | None = None) -> int:
     cfg = SatelliteConfig.from_env()
     if not cfg.host:
         log.error("no host configured (set PENTACLE_SATELLITE_HOST)")
+        return 2
+    try:
+        cfg = cfg.load_keys()
+    except push_keys.PushKeyError as exc:
+        log.error("refusing to start: %s", exc)
         return 2
     sat = Satellite(cfg)
     if args.backfill:

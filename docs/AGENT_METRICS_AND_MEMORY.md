@@ -137,14 +137,17 @@ Mobile Settings preserves distinct configured host
 names and offline entries.
 
 For another computer, install the Python dependencies and run its satellite.
-Choose a unique host key and configure it in the clients. Set the same strong
-`PENTACLE_EVENT_PUSH_SECRET` in the coordinator and satellite's private service
-environments. On the satellite:
+Choose a unique host key and configure it in the clients. Store the shared push
+bearer and this host's proof key in SSM and name them by reference, never by
+value, pinned to the staged versions (`tools/event_push_keys.py launcher`), as in
+`services/chat-stream-v2/deploy/satellite/README.md` §0. On the satellite:
 
 ```sh
 export PENTACLE_SATELLITE_WS="ws://<coordinator-private-address>:7791"
 export PENTACLE_SATELLITE_HOST="build-server"
 export PENTACLE_SATELLITE_NO_AUTOUPDATE=1
+export PENTACLE_EVENT_PUSH_SECRET_REF="ssm:/pentacle/event_push/secret:<version>"
+export PENTACLE_EVENT_PUSH_HOST_SECRET_REF="ssm:/pentacle/event_push/host_secret/build-server:<version>"
 .venv/bin/python services/chat-stream-v2/satellite.py
 ```
 

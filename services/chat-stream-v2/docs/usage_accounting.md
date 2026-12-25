@@ -14,8 +14,8 @@ lowercase HMAC-SHA256 proof over the exact UTF-8 message
 event.push.v1\0<host-claim>\0<satellite-sha>\0<satellite-pid>
 ```
 
-The coordinator resolves `event_push.host_secret.<host-claim>` from its
-existing key/value store (with the configured host-secret fallback), verifies
+The coordinator loads the proof key for `<host-claim>` in process from the
+reference kv `event_push.key_refs` names (deploy/satellite/README.md §0), verifies
 the proof constant-time, and derives the authenticated source host from that
 verified identity. A caller cannot provide `collection_host`; the existing
 `record_usage` host-equality predicate remains the final write fence.

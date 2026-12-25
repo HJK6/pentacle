@@ -3,14 +3,15 @@
 <!--
   launchd agent for the chat_streamd v2 per-host ingest satellite (workstation/macOS).
 
-  Install (per README.md in this dir): substitute the <...> placeholders, then
+  Install (per README.md in this dir): replace the __CHECKOUT__, __HOST__, __COORDINATOR_WS__, __PUSH_SECRET_REF__ and __HOST_SECRET_REF__ placeholders (the two refs come from tools/event_push_keys.py launcher, given the staged refs file and this host), then
     cp com.pentacle.satellite.plist ~/Library/LaunchAgents/
     launchctl unload  ~/Library/LaunchAgents/com.pentacle.satellite.plist 2>/dev/null || true
     launchctl load -w ~/Library/LaunchAgents/com.pentacle.satellite.plist
 
-  The shared bearer and per-host proof secrets are NOT committed: the bash wrapper sources them from
-  ~/.config/pentacle/satellite.env (see README). WorkingDirectory is a DEDICATED
-  checkout (auto-update git-checkouts there); it must not be a dev worktree.
+  No key value is in this file, its environment or its arguments: the satellite
+  loads both keys itself, in process, from the references below (see README §0).
+  Do not wrap the program in a shell or source an env file. WorkingDirectory is a
+  DEDICATED checkout (auto-update git-checkouts there); it must not be a dev worktree.
 -->
 <plist version="1.0">
 <dict>
@@ -19,9 +20,8 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>-lc</string>
-    <string>set -a; . "$HOME/.config/pentacle/satellite.env"; exec __CHECKOUT__/.venv/bin/python __CHECKOUT__/services/chat-stream-v2/satellite.py</string>
+    <string>__CHECKOUT__/.venv/bin/python</string>
+    <string>__CHECKOUT__/services/chat-stream-v2/satellite.py</string>
   </array>
 
   <key>WorkingDirectory</key>
@@ -29,15 +29,22 @@
 
   <key>EnvironmentVariables</key>
   <dict>
-    <!-- PATH MUST include the tmux dir. `bash -lc` runs path_helper, which drops
-         Homebrew's /opt/homebrew/bin unless it is pinned here (path_helper keeps
-         pre-existing entries) — without it `tmux` is unresolvable and discovery
-         silently ingests nothing (the workstation outage). Apple Silicon: /opt/homebrew;
-         Intel: /usr/local. Reconciled with workstation's live plist so redeploy is a no-op. -->
+    <!-- PATH MUST include the tmux dir: launchd starts jobs with a minimal PATH, and
+         without Homebrew's bin `tmux` is unresolvable and discovery silently ingests
+         nothing (the workstation outage). Apple Silicon: /opt/homebrew; Intel: /usr/local. -->
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>PENTACLE_SATELLITE_CHECKOUT</key>
     <string>__CHECKOUT__</string>
+    <key>PENTACLE_SATELLITE_HOST</key>
+    <string>__HOST__</string>
+    <key>PENTACLE_SATELLITE_WS</key>
+    <string>__COORDINATOR_WS__</string>
+    <!-- References (names), never values, pinned to the staged version: ssm:<name>:<version> or file:<0600 file in a 0700 folder>. -->
+    <key>PENTACLE_EVENT_PUSH_SECRET_REF</key>
+    <string>__PUSH_SECRET_REF__</string>
+    <key>PENTACLE_EVENT_PUSH_HOST_SECRET_REF</key>
+    <string>__HOST_SECRET_REF__</string>
   </dict>
 
   <key>RunAtLoad</key>

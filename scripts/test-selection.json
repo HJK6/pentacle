@@ -214,6 +214,9 @@
         "services/chat-stream-v2/tests/test_account_satellite_roots.py",
         "services/chat-stream-v2/chat_recovery.py",
         "services/chat-stream-v2/tools/event_push_pin.py",
+        "services/chat-stream-v2/tools/event_push_keys.py",
+        "services/chat-stream-v2/push_keys.py",
+        "services/_shared/secret_entry_store.py",
         "services/chat-stream-v2/tests/pin_fixtures.py"
       ],
       "targets": [
@@ -224,14 +227,16 @@
             "tests/test_event_push.py",
             "tests/test_satellite_recovery.py",
             "tests/test_event_push_pin.py",
-            "tests/test_event_push_pin_cli.py"
+            "tests/test_event_push_pin_cli.py",
+            "tests/test_event_push_keys.py"
           ],
           "files": [
             "services/chat-stream-v2/tests/test_satellite_ack_backoff.py",
             "services/chat-stream-v2/tests/test_event_push.py",
             "services/chat-stream-v2/tests/test_satellite_recovery.py",
             "services/chat-stream-v2/tests/test_event_push_pin.py",
-            "services/chat-stream-v2/tests/test_event_push_pin_cli.py"
+            "services/chat-stream-v2/tests/test_event_push_pin_cli.py",
+            "services/chat-stream-v2/tests/test_event_push_keys.py"
           ]
         }
       ],

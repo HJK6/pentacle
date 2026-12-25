@@ -73,6 +73,7 @@ from outbound_notices import (
 from presence import PresenceConfig, RemotePresence
 from reconciler import ReconcileConfig, SessionReconciler
 from event_push import EventPush
+import push_keys
 from usage_history import HISTORY_FILENAME, HistoryLog
 from usage_provenance import ProvenanceSink
 from retention import RetentionConfig, RetentionJob
@@ -1289,6 +1290,7 @@ async def run(args: argparse.Namespace) -> int:
         inventory_emitter=inventory_emitter,
         host_stats_handler=server.merge_host_stats,
         provenance=provenance_sink,
+        keys=push_keys,
     )
     attach_event_push_reactions(event_push)
     from usage_child_remote import RemoteChildUsage
@@ -1471,6 +1473,11 @@ async def run(args: argparse.Namespace) -> int:
         except Exception:  # noqa: BLE001 - stay closed rather than stop the daemon
             log.exception("retro guidance tables could not be initialised; its verbs stay unavailable")
     log.info("startup phase=store_start duration_s=%.6f", time.monotonic() - startup_phase_started)
+    # Load every referenced push key now, so a refusal is logged at start rather than on first traffic.
+    key_state_task = asyncio.create_task(event_push.report_key_state())
+    key_state_task.add_done_callback(
+        lambda task: task.cancelled() or task.exception() is None
+        or log.error("event.push keys: start check failed (%s)", type(task.exception()).__name__))
     if server.authority_restore is not None:
         await server.authority_restore.initialize()
     await store.mark_work_index_pending()

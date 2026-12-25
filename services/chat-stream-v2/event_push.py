@@ -25,12 +25,15 @@ match ingests, while any unequal SHA is told to update to the target. coordinato
 names a SHA; code only ever comes from git origin (the satellite never runs
 coordinator-supplied code).
 
-AUTH: a bearer push-secret (env `PENTACLE_EVENT_PUSH_SECRET`, kv fallback
-`event_push.secret`) verified constant-time BEFORE any insert/broadcast — the
+AUTH: a bearer push-secret, loaded in process (`push_keys.py`) from the SSM
+parameter or owner-only file that kv `event_push.key_refs` names (references
+only, never values), verified constant-time BEFORE any insert/broadcast — the
 same authenticate-before-side-effect ordering as the fleet stream_token verbs
 (`ledger.ingest`), adapted for a host-level, multi-session agent that is not
 itself a registered session. Fail-closed: with no secret configured coordinator refuses
 every push (`event_push_unconfigured`) rather than accept unauthenticated bytes.
+While kv `event_push.hold` exists (the key switch), every push is refused
+(`event_push_held`) before any key load or side effect.
 
 LOOP RULE / kill switch: `--disable-event-push-ingest` (main.py) makes this verb
 return `event.push.error` `ingest_disabled`; the satellite backs off and keeps
@@ -58,7 +61,8 @@ from ingest import (_identity_key, broadcast_assistant_mirror, codex_source_pane
                     report_broadcast_failure, validate_event_payload)
 from machine_stats import WIRE_VERSION as STATS_WIRE_VERSION, validate_machine_stats
 from message_envelopes import annotate_message_envelope
-from store import ENTRY_DROPPED
+from store import (ENTRY_DROPPED, EVENT_PUSH_HOLD_KEY, EVENT_PUSH_KEY_REFS_KEY,
+                   EVENT_PUSH_LITERAL_HOST_PREFIX, EVENT_PUSH_LITERAL_SECRET_KEY)
 from tell_proof import is_native_input_event
 
 log = logging.getLogger("chat_streamd_v2.event_push")
@@ -77,6 +81,12 @@ WIRE_VERSION = 2
 MAX_BATCH = 2000
 
 _FULL_GIT_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
+#: After a key fails to load, wait this long before asking its store again.
+KEY_RETRY_S = 30.0
+#: How long a checked reference row (and the absence of retired sources) is reused.
+KEY_STATE_TTL_S = 5.0
+
+
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _USAGE_REQUIRED_FIELDS = frozenset({
     "stream_id", "provider", "session_generation", "source_pane_pid",
@@ -131,6 +141,7 @@ class EventPush:
         host_stats_handler: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
         host_secrets: Mapping[str, str] | None = None,
         provenance: Any = None,
+        keys: Any = None,
     ) -> None:
         self.store = store
         self.broadcast = broadcast
@@ -143,10 +154,23 @@ class EventPush:
         self.inventory_emitter = inventory_emitter
         self.daemon_sha = daemon_sha.strip()
         self.host_stats_handler = host_stats_handler
+        #: In-process injection for tests and embedders; production names keys in kv.
         self.host_secrets = {
             str(host): str(secret) for host, secret in (host_secrets or {}).items()
             if str(host) and str(secret)
         }
+        #: The key loader, wired by main (`push_keys`); without it every push is refused.
+        self.keys = keys
+        self._key_state: tuple[float, dict[str, Any] | None] | None = None
+        self._key_refs_row: str | None = None
+        self._resolved_keys: dict[str, str] = {}
+        self._key_failures: dict[str, float] = {}
+        self._key_problem_logged: str | None = None
+        self._key_held = False
+        self._key_row_seen: str | None = None
+        self._key_reported: tuple[Any, ...] | None = None
+        #: The last key-state line's facts (names and booleans only).
+        self.key_report: dict[str, Any] = {}
         #: `usage_provenance.ProvenanceSink`; metadata only, never token admission.
         self.provenance = provenance
         self.hooks = EventPushHooks()
@@ -181,6 +205,8 @@ class EventPush:
 
         if not self.enabled:
             return err("ingest_disabled")
+        if await self._held():
+            return err("event_push_held")
         secret = await self._secret()
         if not secret:
             return err("event_push_unconfigured")
@@ -222,23 +248,119 @@ class EventPush:
     # -- config -------------------------------------------------------------
 
     async def _secret(self) -> str | None:
-        env = os.environ.get("PENTACLE_EVENT_PUSH_SECRET")
-        if env:
-            return env
-        return await self.store.get("event_push.secret")
+        refs = await self._key_refs()
+        return None if refs is None else await self._resolve_key(refs["secret"], "bearer")
 
     async def _host_secret(self, host: str) -> str | None:
         """Resolve the per-host proof secret without accepting a caller secret."""
-        value = await self.store.get(f"event_push.host_secret.{host}")
-        if value:
-            return str(value)
         value = self.host_secrets.get(host)
         if value:
             return value
-        # A single-host test/deployment can use the satellite's documented
-        # environment value; durable per-host keys take precedence above.
-        value = os.environ.get("PENTACLE_EVENT_PUSH_HOST_SECRET")
-        return value or None
+        refs = await self._key_refs()
+        ref = None if refs is None else refs["host_secret"].get(host)
+        return None if ref is None else await self._resolve_key(ref, f"host proof ({host})")
+
+    async def _key_refs(self) -> dict[str, Any] | None:
+        """The current reference row, or None (admission refused) with one clear log line.
+
+        Retired sources are refused, never used: a value variable in this process's
+        environment or a literal kv row. The message names the source, never a value.
+        """
+        now = time.monotonic()
+        if self._key_state is not None and now - self._key_state[0] < KEY_STATE_TTL_S:
+            return self._key_state[1]
+        refs = await self._check_key_state()
+        self._key_state = (now, refs)
+        fingerprint = (self._key_row_seen, self._key_held, refs is not None)
+        if fingerprint != self._key_reported:
+            self._key_reported = fingerprint
+            await self._report_key_state(refs)
+        return refs
+
+    async def _held(self) -> bool:
+        """Read on every push, never from the key-state cache: a hold set now refuses the next push."""
+        held = await self.store.get(EVENT_PUSH_HOLD_KEY) is not None
+        if held != self._key_held:
+            self._key_state = None  # report the change through the key-state line
+        await self._key_refs()
+        return held
+
+    async def report_key_state(self) -> dict[str, Any]:
+        """Check now (start, or on demand) and log the key-state line; see `_report_key_state`."""
+        self._key_state = None
+        self._key_reported = None
+        await self._key_refs()
+        return self.key_report
+
+    async def _report_key_state(self, refs: dict[str, Any] | None) -> None:
+        """One log line, names and booleans only, whenever the row, hold or validity changes:
+        each referenced key loaded or unreadable here, through the admission path. The key
+        switch's `open` reads it as this daemon's own proof before it lifts the hold."""
+        status: dict[str, str] = {"bearer": "unconfigured"}
+        if refs is not None:
+            status["bearer"] = "loaded" if await self._resolve_key(refs["secret"], "bearer") else "unreadable"
+            for host, ref in sorted(refs["host_secret"].items()):
+                loaded = await self._resolve_key(ref, f"host proof ({host})")
+                status[f"host.{host}"] = "loaded" if loaded else "unreadable"
+        digest = self.keys.refs_digest(self._key_row_seen) if self.keys is not None else "none"
+        ok = refs is not None and all(v == "loaded" for v in status.values())
+        self.key_report = {"pid": os.getpid(), "refs": digest, "held": self._key_held, **status}
+        (log.info if ok else log.error)(
+            "event.push keys: pid=%d refs=%s held=%s %s", os.getpid(), digest,
+            "yes" if self._key_held else "no", " ".join(f"{k}={v}" for k, v in status.items()))
+
+    async def _check_key_state(self) -> dict[str, Any] | None:
+        self._key_held = await self.store.get(EVENT_PUSH_HOLD_KEY) is not None
+        if self.keys is None:
+            self._key_problem("event.push refused: no key loader wired")
+            return None
+        row = await self.store.get(EVENT_PUSH_KEY_REFS_KEY)
+        self._key_row_seen = row
+        refs = self.keys.parse_refs_row(row)
+        names = [EVENT_PUSH_LITERAL_SECRET_KEY,
+                 *(EVENT_PUSH_LITERAL_HOST_PREFIX + h for h in sorted((refs or {}).get("host_secret", {})))]
+        literals = [k for k in names if await self.store.get(k) is not None]
+        env = self.keys.literal_env_names()
+        if env or literals:
+            self._key_problem(
+                "event.push refused: retired key source present (%s); remove it and name the keys "
+                "in kv %s" % (", ".join([f"env {n}" for n in env] + [f"kv {k}" for k in literals]),
+                              EVENT_PUSH_KEY_REFS_KEY))
+            return None
+        if refs is None:
+            self._key_problem(
+                "event.push refused: no valid key reference row (kv %s)" % EVENT_PUSH_KEY_REFS_KEY)
+            return None
+        if row != self._key_refs_row:
+            # A switched row retires the values it no longer names from this process.
+            named = {refs["secret"], *refs["host_secret"].values()}
+            self._resolved_keys = {r: v for r, v in self._resolved_keys.items() if r in named}
+            self._key_failures.clear()
+            self._key_refs_row = row
+        self._key_problem(None)
+        return refs
+
+    async def _resolve_key(self, ref: str, role: str) -> str | None:
+        value = self._resolved_keys.get(ref)
+        if value:
+            return value
+        failed_at = self._key_failures.get(ref)
+        if failed_at is not None and time.monotonic() - failed_at < KEY_RETRY_S:
+            return None
+        try:
+            value = await asyncio.to_thread(self.keys.load, ref, role=role)
+        except self.keys.PushKeyError as exc:
+            self._key_failures[ref] = time.monotonic()
+            log.error("event.push refused: %s", exc)
+            return None
+        self._key_failures.pop(ref, None)
+        self._resolved_keys[ref] = value
+        return value
+
+    def _key_problem(self, message: str | None) -> None:
+        if message is not None and message != self._key_problem_logged:
+            log.error("%s", message)
+        self._key_problem_logged = message
 
     @staticmethod
     def _host_proof_message(host: str, satellite_sha: str, satellite_pid: int) -> bytes:
@@ -516,13 +638,16 @@ class EventPush:
             # Kill switch: refuse without side effects. The satellite keeps its
             # in-memory offsets and backs off, so nothing is lost or duplicated.
             return err("ingest_disabled")
+        if await self._held():
+            # Key switch in progress: refuse before any key load or side effect.
+            return err("event_push_held")
 
         # AUTH before any side effect (fleet authenticate-before-write order).
         secret = await self._secret()
         if not secret:
             log.error(
-                "event.push refused: no push secret configured "
-                "(set PENTACLE_EVENT_PUSH_SECRET or kv event_push.secret)"
+                "event.push refused: no push secret loaded "
+                "(name the keys in kv %s)" % EVENT_PUSH_KEY_REFS_KEY
             )
             return err("event_push_unconfigured")
         presented = str(msg.get("push_secret") or "")
