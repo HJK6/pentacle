@@ -238,9 +238,11 @@ def test_work_reads_keep_their_rows(tmp_path, monkeypatch):
     async def body(h, client):
         filing, now = ThreadLedgerFiling(h.ledger), datetime.now(timezone.utc) + timedelta(hours=4)
         await hand_over(h, client, "held")
-        await reply(h, "final", "held")
+        done = await reply(h, "final", "held")
         await filing.tick()
-        await rpc(h, "thread.update", h.lead, thread_id=h.thread, key="seen", changes=[{"kind": "progress", "outcome": "Seen"}])
+        source = dict(subject_kind="publication", subject_stream=COMPOSITE_CHAT, subject_id=done["publication_key"])
+        await rpc(h, "thread.update", h.lead, thread_id=h.thread, key="seen", changes=[
+            {"kind": "objective", "text": "Goal", "source": source}, {"kind": "progress", "outcome": "Seen"}])
         frontier = await h.store.submit(thread_status._frontier)
         claimed = datetime.now(timezone.utc).timestamp()
 
@@ -275,7 +277,7 @@ def test_work_reads_keep_their_rows(tmp_path, monkeypatch):
 def test_a_read_sends_and_stores_nothing(tmp_path, monkeypatch):
     async def body(h, client):
         await desk_answer(h, await ask(h, client, "one", h.thread))
-        await hand_over(h, client)
+        await hand_over(h, client, "held")
         frames, stored = [], []
 
         async def record(frame, **_):
