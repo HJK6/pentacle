@@ -846,6 +846,7 @@ class AssistantComposite:
                         expected_route_target_generation=generation, require_direct_user_proof=True,
                     )
                     changed |= applied is not None
+                    await self._home_reply_landed(applied)
             except (TimeoutError, sqlite3.Error, ValueError, AttributeError, TypeError):
                 log.warning("Direct delivery row unavailable stream=%s dispatch=%s",
                             self.config.stream_id, route["dispatch_id"])
@@ -930,7 +931,12 @@ class AssistantComposite:
                 **timing, "assistant_activity": self.activity_snapshot()}
 
     async def bound_turn_observed(self, stream_id: str) -> None:
-        """Presence emitted for a stream; follow it only for the bound seat."""
+        """Presence emitted for a stream; follow it for the bound seat and for leads that owe an answer."""
+        holders = getattr(self.thread_ledger, "duty_holders", {})
+        if stream_id in holders:
+            import thread_home_route
+            if await thread_home_route.holder_turn(self.thread_ledger, stream_id):
+                await self.publish_duties()
         if self.enabled and stream_id and stream_id == self.config.direct_primary_stream_id:
             await self.publish_turn()
 
@@ -989,7 +995,14 @@ class AssistantComposite:
     async def _update_route(self, *args, **kwargs):
         result = await self.store.update_assistant_composite_route(*args, **kwargs)
         await self.refresh_activity()
+        await self._home_reply_landed(result)
         return result
+
+    async def _home_reply_landed(self, route):
+        """A reply that took its mark as it landed gets its label and state without waiting for the desk."""
+        if route and route.pop("home_reply_marked", False):
+            await self.notify_thread_origins_changed()
+            await self.publish_duties([route["input_identity"]])
 
     def project_session(self, row: dict[str, Any]) -> dict[str, Any]:
         projected = dict(row)
@@ -1021,6 +1034,11 @@ class AssistantComposite:
             projected["capabilities"][CAPABILITY] = True
             if self.thread_ledger.shared_home_history:
                 projected["capabilities"][SHARED_HISTORY_CAPABILITY] = True
+        if (self.config.name == primary_assistant_name() and getattr(self.thread_ledger, "available", False)
+                and self.thread_ledger.home_direct_reply):
+            from thread_home_route import DIRECT_REPLY
+
+            projected["capabilities"][DIRECT_REPLY] = True
         # Store owns composite lifecycle generations too. A projection must
         # never invent a generation when no authoritative row supplied one.
         if not isinstance(row.get("session_generation"), str) or not row["session_generation"]:
@@ -1291,6 +1309,23 @@ class AssistantComposite:
         except Exception:  # noqa: BLE001 - retro tables not initialised or a reader error: nothing is admitted
             return False
 
+    async def _home_routing(self) -> bool:
+        """Whether Home replies join the desk's pass and may reach a lead."""
+        import thread_home_route
+        return (self.config.name == primary_assistant_name() and self.config.direct_primary
+                and getattr(self.thread_ledger, "available", False)
+                and await self.store.read_feature(thread_home_route.mode) != "off")
+
+    async def _home_reply(self, route: dict[str, Any], admission: dict[str, Any]) -> bool:
+        """An operator's reply or voice message in Home joins the desk's pass.
+
+        A reply to a reminder or a retro report keeps its own path."""
+        parent = str(route.get("reply_to_message_id") or "")
+        return bool((parent or voice_context_from_route(route)) and admission.get("home_thread_id")
+                    and not route.get("reply_to_question_id") and await self._home_routing()
+                    and not (parent and (await self._retro_reply_recorded(parent)
+                                         or await self.owed.nudge_receipt(parent.removeprefix("publication:")))))
+
     async def _explicit_reply_target(self, route: dict[str, Any]) -> tuple[str, str, str | None] | None:
         """Use an explicit current correlation without spending a router turn."""
         reply_id = _optional_id(route.get("reply_to_message_id"))
@@ -1333,7 +1368,9 @@ class AssistantComposite:
                             input_identity=str(publication["reply_to_message_id"]),
                         )
                         # A reminder nudge is a proactive note with no source route; its receipt row is the correlation.
-                        if prior is None and await self.owed.nudge_receipt(reply_id[len("publication:"):]):
+                        # With Home routing any line in this chat is a valid parent, a lead's own post included.
+                        if prior is None and (await self.owed.nudge_receipt(reply_id[len("publication:"):])
+                                              or await self._home_routing()):
                             prior = publication
                 if prior is None:
                     raise ValueError("assistant_explicit_reply_unresolved")
@@ -1589,11 +1626,13 @@ class AssistantComposite:
                     strict_publication = (await self.store.strict_publication_state(self.config.stream_id))["enabled"]
                     reminder_ref = await self.owed.reminder_for(str(route.get("input_identity") or ""))
 
+                    home_reply = await self._home_reply(route, admission)
+
                     def _direct_payload(open_dispatches: list[dict[str, Any]], enforcing: bool):
-                        ordinary = (batchable and not route.get("reply_to_message_id")
-                                    and str(route.get("actor_stream_id") or "").startswith("operator:")
-                                    and voice_context_from_route(route) is None)
-                        join = ordinary if enforcing else batchable
+                        voice = voice_context_from_route(route) is not None
+                        ordinary = (batchable and (home_reply or not route.get("reply_to_message_id") and not voice)
+                                    and str(route.get("actor_stream_id") or "").startswith("operator:"))
+                        join = ordinary and not voice if enforcing else batchable
                         batch = _dispatch_batch(open_dispatches, dispatch_id, route["input_identity"]) if join else None
                         direct_envelope = direct_dispatch_envelope(
                             self.config, route, dispatch_id=dispatch_id,
@@ -1606,6 +1645,7 @@ class AssistantComposite:
                         return ({"schema_version": "assistant-direct/v1", "admission_mode": "direct_primary",
                                  "disposition": "conversation", "lane_id": None,
                                  "depends_on_message_id": None, "reason": "configured_direct_primary",
+                                 **({"home_reply": True} if home_reply else {}),
                                  "direct_envelope": direct_envelope},
                                 batch["batch_head_dispatch_id"] if batch else None)
 
@@ -2353,6 +2393,13 @@ class AssistantComposite:
                if field in stored},
         }
 
+    async def publish_duties(self, admitted=()):
+        import thread_home_route
+        try:
+            await thread_home_route.publish_states(self.thread_ledger, admitted=admitted)
+        except Exception:
+            log.exception("message duty publication failed stream=%s", self.config.stream_id)
+
     async def notify_thread_origins_changed(self):
         """Invalidate operator history decoration after a committed association change."""
         if self.config.name != primary_assistant_name() or self.broadcast is None:
@@ -2402,6 +2449,7 @@ class AssistantComposite:
                 stream_id=self.config.stream_id, request_id=request_id, inputs=inputs,
                 expected_revision=msg.get("expected_revision"), actor=actor, generation=actor_generation)
             await self.notify_thread_origins_changed()
+            await self.publish_duties([result["message_id"]])
             return {"type": "assistant.classify.ok", **result}
         if msg.get("correct") is not True and "expected_revision" in msg:
             raise ValueError("assistant_classify_revision_invalid")
@@ -2422,6 +2470,8 @@ class AssistantComposite:
                 defer_tag_filing=not ready, desk_binding=self.owed.binding)
         if result.get("status") in {"committed", "corrected", "replayed"}:
             await self.notify_thread_origins_changed()
+            if result["status"] == "committed" and result.get("delegated"):
+                await self.publish_duties([item["message_id"] for item in result["delegated"]])
         from store_routing import pending_replies_command
         return {"type": "assistant.classify.ok", **result,
                 "recovery_command": pending_replies_command(self.config.stream_id, dispatch_id)}

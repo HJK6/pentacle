@@ -408,6 +408,9 @@ an unpaged list. Each authorized ordinary row includes `filing.home_lane`
 and `last_visible_at`. The optional `waiting` flag is true for a proven
 open operator question and false when the question store proves none.
 If the store is unavailable, omit the flag and preserve the selectable list.
+`qualified_lead` holds the `stream_id` and `generation` of the lead for which
+`thread.show` now gives `lead_qualifies: true`, and is absent otherwise. It
+does not say that the lead is working.
 Open `thread.show` for the revision.
 Keep the selected ID separate from its canonical ID and merge link.
 
@@ -519,10 +522,13 @@ redirect a missing or merged selection to a different conversation.
 
 ### Closed messages in V2
 
-A contextual public `thread.show` does not advertise `closed_protocol` while
-`thread.evolution.writes` is retired at `off`; it still returns the source
-revision. Keep the draft on the originating device. A refusal alone grants no routing
-permission. Refresh the source before presenting the choices.
+With V2 writes enabled, a contextual public
+`thread.show` that opted into `composite_v2` can return
+`closed_protocol: "composite_v2"` and the source revision. Keep the
+draft on the originating device. The apps show the ordinary composer
+and offer no destination. A fresh show behind an explicit Send supplies
+the revision, and the message continues its own thread through `reopen`.
+Without `closed_protocol` the draft stays on the device.
 
 For an explicit operator Send, use `thread.append.v2` with the source
 `thread_id`, original `request_id`, exact `input` and a `closed_decision`
@@ -544,7 +550,17 @@ using a fresh lookup ID. Recovery continues with writes disabled.
 A missing or malformed reply permits only a fresh status lookup.
 For repeated matching unknown results on a writable V2 client, back off
 and replay only the saved request with the identical ID, input and
-decision. A changed source revision blocks replay. Never send through
+decision. A changed source revision blocks replay, and the service no
+longer takes the old frame. On the web, a lookup made after the read that
+showed the change and still unknown returns the words with Resume under
+the same request ID. Nothing is submitted by itself. A lookup made before
+that read is no proof. After
+`thread_revision_conflict` nothing was saved. The app reads the source
+again and submits the same request ID once more, without a decision if the
+thread is now open. It does this once per request and stores that with the
+request, also across a restart. A later refusal leaves the words with
+Resume, and an explicit Send then makes one append. Saved requests that
+carry `new` or `existing` keep that destination. Never send through
 V1 or the blank composer to recover a Closed submission.
 
 ### Lead-bound V1 messages
@@ -766,9 +782,17 @@ older daemon ignores `v2_thread_title_origins` and the `lane_declined` and
 `plus_provisional` markers. After an upgrade, the retired notice ids keep
 each reminder from being sent again.
 
-To open an existing visible Chat from an ordinary thread on request, the
-current desk opens the thread and assigns the existing seat with
-`thread.lead.set`. Check the exact stream and generation against the
+With V2 append enabled, the desk's `thread lead set` also registers the
+lead's visible Chat on the thread, whether or not the thread is filed. A
+hidden or private lead leads without a Chat. Repeat the command once the seat
+is visible. When the desk replaces a lead, the new lead's Chat takes over in
+the same step. The former Chat keeps the messages it received before that:
+they are filed on the thread, stay in its history and hold it open until they
+are answered. An operator's Plus Chat keeps its registration.
+
+An assignment by the operator registers nothing. In that case, to open an
+existing visible Chat from an ordinary thread on request, the current desk
+opens the thread and assigns the existing seat with `thread.lead.set`. Check the exact stream and generation against the
 qualifying lead in `thread.show`. Include that pair as
 `register_chat: {stream_id, generation}` in `thread_ledger.thread.file` with
 the home lane and `expected_filing: 0`. The same request works on an exact
@@ -1007,7 +1031,8 @@ leads and independent spawn commands alone.
 3. Read the setting and pass its fields explicitly to
    `agent-orch spawn --role planner --no-self-close-on-completion` with
    `--provider`, `--model`, `--effort` and optional `--account`. Keep the
-   seat parented. Include the full idea, title and thread ID in the brief.
+   seat parented. Name the thread with `--thread <thread-id>` and include the
+   full idea, title and thread ID in the brief.
    Ask the planner to signal readiness and wait for confirmation before
    reading or posting. Reconcile a held spawn using its original key.
 4. Verify the active seat, assign it as lead and confirm success to the
@@ -1017,6 +1042,57 @@ leads and independent spawn commands alone.
 5. Classify later inputs by subject. Leave delegated inputs to their lead
    and answer every other reply set. For a message about two threads, use
    both tags, answer it and inform both leads.
+
+### Name the thread of a front desk start
+
+```sh
+agent-orch spawn --thread <thread-id> ...
+agent-orch spawn --no-thread "<reason>" ...
+agent-orch thread-ledger setting set thread.start.require.mode on
+agent-orch thread-ledger audit --since <timestamp>
+```
+
+A start can name the thread it belongs to, or say why it belongs to none. The
+daemon checks a given choice for every caller and stores it with the start:
+
+- `--thread` takes the id of an existing ordinary thread, open, parked or
+  finished. The Home thread, the thread of a direct chat and an unknown id are
+  refused.
+- `--no-thread` takes a reason that is not blank and has at most 1024
+  characters. The daemon does not judge it.
+
+A wrong choice, or both together, returns `spawn_thread_invalid`. When the
+ledger cannot be read, a start with `--thread` returns the retryable
+`thread_ledger_unavailable`. A start with `--no-thread` needs no read.
+
+`thread.start.require.mode` is `off` or `on` and defaults to `off`, where a
+start needs neither argument. With `on`, a new start by the bound front desk
+must carry one. Otherwise it returns `spawn_thread_required` with both forms,
+before anything is launched, reserved, scheduled or held for a ruling. This
+includes a planner, a start without a prompt and a start on another host.
+Other callers, handoffs, resumed seats, host transfers and recovery are not
+asked. If the ledger failed to start, the switch counts as `off`.
+
+`schedule reschedule` and `schedule recurring add` and `set` take the same two
+arguments. The choice is stored with the schedule, and every fire carries it
+without being asked. An edit keeps the stored choice unless it gives a new
+one. With `on`, a front desk edit of its own schedule without a stored choice
+must give one. Pausing, resuming, running or deleting a schedule, and
+switching the provider or account of another creator's rule, are not edits in
+this sense.
+
+The audit lists front desk starts with `--no-thread` for its period, in either
+mode, each with its launch time, seat and reason. A start counts once, when
+its seat launches: a held start after its release, a recurring one at every
+fire. Refused, held and failed starts and a repeated request do not count. A
+repeated request with the same key and another choice is a conflict. The list
+is there to be read. A start in it is not by itself a miss.
+
+`v2_start_threads` holds one row for each launched seat with a choice. A
+failed write is logged as `subsystem=start_threads action=count_failed` and
+never fails the start. An older daemon ignores this table, the setting and the
+nullable `start_thread_json` column of both schedule tables. Set the switch to
+`off` before restoring an older CLI, which cannot send either argument.
 
 ### Assign a lead and read the conversation
 
@@ -1081,6 +1157,144 @@ disabled, check `show` after reenabling and assign the successor explicitly.
 | `thread_lead_successor_conflict` | Handoff stopped because the successor holds another thread. The earlier seat keeps its lead. |
 | `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park` and `finish` on that thread, because the daemon cannot identify the seat it named. No thread command repairs it. Turn off the `thread` kind to let handoffs and transfers run again, and report the damaged thread. |
 | `thread_target_invalid` | Select just one timeline target and use `--full` only with `--thread`. |
+
+### Hand a Home message to its thread's lead
+
+`thread.home.route.mode` decides what a mark on a protected Home message
+does. It defaults to `off`. A write of `observe` or `on` by the desk or the
+operator names the operator's ruling message. The daemon checks that source.
+
+```sh
+agent-orch thread-ledger setting set thread.home.route.mode observe --ruling-message-id MESSAGE_ID
+agent-orch thread-ledger setting set thread.home.route.mode on --ruling-message-id MESSAGE_ID
+agent-orch thread-ledger setting set thread.home.route.mode off
+```
+
+| Mode | Marks | Who answers | Lead's copy |
+| --- | --- | --- | --- |
+| `off` | Optional labels | The desk | None |
+| `observe` | Required and stored | The desk. The lead for a [direct reply](#reply-to-a-line-in-home) | For information, or with the duty for a direct reply |
+| `on` | Required and stored | The lead when a duty is admitted, otherwise the desk | With the duty, or for information |
+
+A mark is two fields on a Home member of the desk's `assistant classify` map.
+`about_thread_ids` lists the threads the message is about and may be empty.
+`answer` is `leads`, or `desk` with an `answer_reason` of `operations`,
+`cross_lane_ruling` or `lead_unreachable`. The Home tag stays the only thread
+tag.
+
+```json
+{"MESSAGE": {"tags": ["thread:HOME"], "about_thread_ids": ["THREAD"], "answer": "leads"}}
+```
+
+Without both fields a classification in `observe` or `on` fails with
+`assistant_mark_required`. After a desk change the former seat marks the
+messages it still owns. A voice message is marked like any other unless it
+answers questions. During a ledger outage leave marks out. The desk
+answers those messages.
+
+In `on` the lead gets the duty when the mark names one thread with `leads`,
+the thread is open with a qualifying lead, lead delivery is `on` and none of
+`mode`, `not_enforced` or `already_handled` applies. There is no landing age
+limit. The receipt lists the message under `delegated`. The desk's attempt to
+answer it fails with `thread_lead_holds_reply`, also after the lead's final.
+In every other case the desk answers and the ledger stores one reason: `none`,
+`several`, `thread_not_open`, `no_lead`, the desk's own reason or one of the
+three above. `observe` stores the same decision and admits nothing for a mark
+the desk set.
+
+The first mark decides who answers, also the one the service sets for a direct
+reply. A later correction on a message no lead holds changes only the stored
+mark.
+
+The copy carries the message's files, staged on the lead's host and listed as
+`Files:`, and a voice message's context. The thread's timeline shows the
+message while the lead holds it and after the answer, with its files or voice
+length. A returned message leaves the timeline.
+
+The duty ends only as follows. Silence alone never returns it.
+
+| Event | Result |
+| --- | --- |
+| Lead's `thread reply MESSAGE --final` | Answered |
+| Lead's `thread reply MESSAGE --return --reason TEXT` | Returned to the desk (`handed_back`) |
+| Desk's `thread take-back MESSAGE --reason wrong_mark\|lead_unreachable\|cross_lane_ruling` | Returned |
+| Desk's `assistant classify --correct-about` before an acknowledgement | Moves to the new thread's lead with a new copy, or returned (`wrong_mark`) |
+| The same after an acknowledgement | Refused with `thread_duty_acknowledged` |
+| Another lead is set, or a handoff or host transfer | Moves with a new copy and keeps its acknowledgement |
+| The periodic check finds the kind, strict publication or `reply` mode off, the thread not open or no qualifying lead | Returned |
+| The route mode changes to `observe` | A direct reply's duty stays. Every other one is returned (`route_off`) |
+| The route mode changes to `off` | Returned (`route_off`) |
+
+Finishing and parking the thread fail with `thread_pending_reply` until then.
+Closing the desk's seat does not end the duty. A returned message goes to the
+desk seat bound now, never to a former one. While that seat is not live, the
+lead's `--return` fails with `thread_desk_unavailable` and the periodic check
+waits.
+A return is permanent and uses the notice described under
+[Return a message](#return-a-message-to-the-assistant). The desk can leave
+the mark out when it classifies a returned message. A Home message keeps its
+Home tag and can be answered even while the thread kind is off.
+
+A case opens for an open duty at the first of these causes and wakes the desk
+once. Without a live desk the wake waits for the next one. Later causes are
+only recorded, also after the duty moved. Closing the
+duty closes the case. Until then `pending-replies` lists it under
+`open_cases`, and the desk's digest carries it when one is due anyway.
+
+| Cause | Opens when |
+| --- | --- |
+| `not_landed` | The current copy has not landed five minutes after it was sent |
+| `idle` | Five minutes after landing nobody acknowledged and the holder is not working |
+| `stopped` | A turn of the holder that began after the copy landed ended without an answer, also when the next turn began at once |
+| `limit` | 30 minutes have passed since the duty was first admitted |
+
+The chat writes no late-reply marker for a message a lead holds.
+
+`agent-orch thread-ledger home-routes --since UTC_TIME [--until UTC_TIME]`
+lists every operator message in the period with its mark and who set it, who
+answered, the time to the first reply, the stored reason, each copy with its
+holder, host and landing receipt, and its case. `--json` returns the records.
+Before switching from `observe` to `on`, check that every copy on every host
+in use shows a landing receipt.
+
+An authorized operator sees the state on the message. History with
+`include_thread_origins` adds `duty: {state, revision}` to the input's
+`thread_origin` next to its thread. A change sends one frame.
+
+```json
+{"type": "message.duty", "stream_id": "example-host:chat", "message_id": "example-message",
+ "duty": {"thread_id": "thr-0123456789abcdef0123456789abcdef", "state": "working", "revision": 2}}
+```
+
+`state` is `waiting`, `working`, `acknowledged` or `answered`. It is null once
+the message returned to the desk. Ignore a lower `revision`. No client reloads
+its history for this frame.
+
+Before starting an older daemon, set the mode to `off`. That returns every
+open duty. The older daemon ignores the `v2_home_route_*` tables.
+
+#### Reply to a line in Home
+
+A reply to a Home line that shows exactly one thread gets its mark from the
+daemon as it lands, whether the lead or the desk wrote the line. In `observe`
+and `on` the lead then gets the duty under the same conditions as above.
+`pending-replies` shows the message under `delegated`. When a condition fails,
+for example without a qualifying lead, it stays under `marks` with its label
+and the desk answers. Leave the mark out to keep it. In `observe` a mark the
+desk corrects before the lead acknowledges returns the message to the desk.
+A reply to any other line is an ordinary message for the desk to mark.
+Reminders and retro reports keep their own reply paths.
+
+The chat's session row has the capability `home_direct_reply_v1` only while
+such a reply can reach a lead: the route mode is `observe` or `on`, protected
+Home, V2 append, the `thread` kind, lead delivery, enforcement and strict publication are
+on, and the lead publish mode is `reply`. A change of a ledger setting updates
+it at once, any other change with the next periodic check. With it, send the
+reply as a Home message with `reply_to_message_id`. For a voice operation use
+`reply_to_message_id` in its `send_mandate`. Do not combine it with
+`reply_to_question_id`. In `off` replies keep their previous path, and a reply
+to a line without an input of its own fails with
+`assistant_explicit_reply_unresolved`.
 
 ### Deliver messages to a thread lead
 
@@ -1266,6 +1480,9 @@ calls the reply push hook when one is configured.
 On each periodic check with the ledger available, unfinished landed
 messages return for the first applicable reason in this order.
 
+A [marked duty](#hand-a-home-message-to-its-threads-lead) skips the last
+reason, and its mark takes the place of the tag.
+
 1. The thread kind is disabled (`kind_off`).
 2. The publication mode has left `reply` (`mode_off`).
 3. Strict publication is disabled (`strict_off`).
@@ -1376,7 +1593,8 @@ The exact current lead of an open ordinary thread can save changed authored
 facts without sending a chat message or changing Recent, attention or the
 thread's lifecycle revision. Use the current status read before saving and at
 handoff. A save requires the same lead generation, ordinary public provenance
-and standing-source checks as home-lane filing, and a singleton thread.
+and standing-source checks as home-lane filing. The survivor of a merge keeps
+saving under its current lead.
 The desk and operator may read status but cannot write lead-authored facts.
 
 ```sh
@@ -1393,8 +1611,10 @@ The first save must contain an objective. Include only facts that changed.
 | Kind | Fields |
 | --- | --- |
 | `objective` | `text`, `source` |
-| `check` | stable `check_id`, `text`, `state` of `open` or `met`, `source` |
-| `decision` | `choice`, optional `reason`, optional `supersedes` sequence, `source` |
+| `check` | stable `check_id`, `text`, `state` of `open` or `met`, optional `supersedes` point, `source` |
+| `decision` | `choice`, optional `reason`, optional `supersedes` point, `source` |
+| `idea` | `text`, optional `supersedes` point, `source` |
+| `filing` | `point`, `home`. See [Points](#points-and-where-they-were-filed). |
 | `progress` | `result`, `next`, `owner`, or `outcome`. Optional `source`. |
 
 A source has the exact `subject_kind`, `subject_stream` and `subject_id`
@@ -1403,7 +1623,7 @@ its time and verifies live membership and original provenance, including
 operator admission for routed operator messages. A status fact cannot create
 an approval or stand in for checking a source. A check marked met needs its
 own evidence. Progress from tool work can omit its source. Keep the text
-public-safe. Each decision in a batch uses a distinct source. A reversal
+public-safe. One source can support several facts in a batch. A reversal
 supersedes one live decision by sequence. The original decision stays in
 history.
 
@@ -1448,12 +1668,166 @@ native Chat input occurrences are filed after the landed receipt and can
 be referenced before a final reply, once the source is visible. The exact
 read preserves the existing full-text audience checks.
 
+### Points and where they were filed
+
+A point is a decision, a requirement (a `check`) or an idea saved from an
+operator message. Its ID is the thread and the fact's sequence there, shown
+as `P12`. Numbers have gaps because other facts share the sequence. Only
+messages admitted after coverage first started make points. A decision from
+an answered question, an approved Design or a report stays an ordinary fact.
+
+Say where each point was filed in the same `thread update` call. A new point
+takes an inline `home`. A point saved earlier takes a `filing` change with its
+number:
+
+```json
+[
+  {"kind": "decision", "choice": "Use one list", "home": {"kind": "spec", "id": "spec_demo__list"},
+   "source": {"subject_kind": "direct_message", "subject_stream": "host:seat", "subject_id": "request-id"}},
+  {"kind": "filing", "point": 12, "home": {"kind": "goal", "id": "epic_demo"}},
+  {"kind": "filing", "point": 14, "home": {"kind": "dropped",
+   "source": {"subject_kind": "direct_message", "subject_stream": "host:seat", "subject_id": "later-request"}}}
+]
+```
+
+A home is a `spec`, `goal`, `lane`, `rule` or `contact` with an `id` of at
+most 200 characters, or `dropped`. The daemon makes two checks. A named spec
+or goal must be in the current work index, which can take a minute to show a
+new one. A drop needs an operator message in this thread as its source. The
+statement records its author and time. It is not proof that the home covers
+the point. A later statement replaces an earlier one, and an identical one
+changes nothing.
+
+The receipt's `points` array gives the index of each point change with its
+`id` and `point`, for new and unchanged facts. A retry with the same key
+returns the same array.
+
+Correct or split a point with `supersedes`. All children of a split name the
+parent in one batch. A replaced point is no longer open and cannot be split
+again. A requirement keeps its number while its text stays the same. New text
+under the same `check_id` makes a new point that needs its own statement.
+A fact from a message that does not count, such as one from before the start,
+never replaces a point or takes its number. A replaced point holds again while
+none of its successors has a visible message. After a merge the survivor's
+lead can cite only the survivor's own messages in a save.
+
+For the current lead and the desk, the first status page has `open_points`,
+which lists every point without a statement, and `filing_position`, which
+moves with each saved point or statement. The thread revision does not move
+with them. Ideas appear only in point reads, because released clients refuse
+a status page with an unknown kind. A daemon that predates ideas shows one as
+an open check and keeps its number.
+
+Read points by their home or by their message:
+
+```sh
+agent-orch thread-ledger thread points --spec spec_demo__list --json
+agent-orch thread-ledger thread points --goal epic_demo --json
+agent-orch thread-ledger thread points --message '{"subject_kind":"direct_message","subject_stream":"host:seat","subject_id":"request-id"}' --json
+```
+
+The wire operation is `thread_ledger.thread.points` with exactly one of
+`spec`, `goal` or `source`. It returns up to 100 `points` and `next`,
+which is null on the last page. Pass it as `after` (`--after`) for the
+next page. A marker from which the reader may read nothing is refused as
+`thread_point_invalid`, whether its thread is unknown or hidden. Each
+point has its thread, number, kind, text, source, the message's opening
+words, its home and who filed it. A read by message also returns
+replaced points with `replaced_by`. Every read checks access to the
+thread and that the exact message is still visible to the reader, and
+omits the rest. The checks run again before the page is returned, and
+`next` follows from what is left. A point from several messages stays
+while one of them is visible. A drop whose message is gone shows a null
+`source`. Points of a merged thread keep their original thread and
+number, and the survivor's lead can read them.
+
+### The desk's review and the close check
+
+The bound desk keeps one record per thread. Read the status as desk first. It
+adds `revision`, `filing_position`, `placed`, `unplaced` and the current
+`review`. After setting the priorities with the usual tools, record the review:
+
+```sh
+agent-orch thread-ledger thread status THREAD_ID --json
+agent-orch thread-ledger thread place THREAD_ID --expected-revision REVISION \
+  --filing-position POSITION --place spec:spec_demo__list=now,host:lead \
+  --place goal:epic_demo=later --next-check UTC_TIME --json
+```
+
+A place is `now` with its lead's stream, `next`, `later` or `parked`. The
+daemon refuses the call with `thread_revision_conflict` if the revision or the
+filing position has moved since the read. Each call replaces the record,
+except the keep-open flag. Set that on the operator's word with `--keep-open`
+or `--keep-open-until UTC_TIME`, and clear it with `--clear-keep-open`.
+
+A thread is placed when no filing statement is newer than the desk's last call
+and that call gives a place to every spec and goal the current statements
+name. Only points with a visible message take part. A thread without
+statements is placed. Rules, contacts, lanes and drops
+need no place, only a call after them. Messages and lifecycle events do not
+undo it. A new desk keeps the record. `review` shows the desk's own places as
+it saved them, also when a point behind one can no longer be seen.
+
+The setting `thread.close.check` is `off` by default. Set it to `on`, or to
+one or more thread IDs separated by commas for a trial. For a checked thread
+the daemon refuses every finish and retire with `thread_close_unsettled` while
+a point has no statement, a counted message is pending, the thread is not
+placed or it is kept open. The message names what is missing. The check runs
+in the finishing transaction, after the existing refusals. A merge is refused
+the same way for each side that is checked, because the merged thread's
+statements are frozen from then on. If a source cannot be read, both are
+refused with `thread_ledger_source_unavailable`. The same holds while a
+current counted message has lost its delivery record. A retired or untagged
+message is not current. An operator tell counts only while its delivery row
+exists, and retention deletes delivered rows beyond the newest 1000. With
+coverage off nothing is refused.
+Turn the check off before turning coverage off.
+
+```sh
+agent-orch thread-ledger thread due --json
+```
+
+This desk read returns `threads`, `missed` and `unknown`. A thread is due when
+its next check has passed, or when it changed since the desk's last call and
+the operator left it for 3 hours while writing elsewhere. A thread without a
+review counts from its opening. The change is a new revision or filing
+position, so the desk's own call is none. Only proven operator messages count.
+Without proof that all admitted messages are filed, or when a source cannot be
+read, a thread is `unknown`. A kept-open thread is never due. `missed` lists
+each message still pending after its one reminder reached the lead and that
+same lead finished a turn that began after the reminder. The desk digest
+names this command in `due_threads` and copies nothing from it.
+
+With `thread.close.notice` on, a finish by the desk with a reason also
+records one `milestone` update on the home lane. It reads `Thread closed:` and
+the reason, cut at 280 characters, and carries the `thread_id`. Its source ID
+is `thread-finish:<thread ID>:<request ID>`, and a second update with that ID
+returns the first. The daemon then sends one notification with the thread
+title and the same line to the phones in the `PushTokens` table. A row counts
+while it is active, unexpired and registered with a current operator credential
+of the phone app. Each phone is checked again right before its request and
+skipped in doubt. Rows from an earlier daemon have no credential, so a phone
+must connect once after the upgrade. A thread
+without a home lane gets only the notification. A retry, a new request on a
+finished thread, an operator's own
+finish, a park and a reopen send nothing. A failed update or notification
+leaves the finish as it is and is not retried. The setting is `off` by
+default.
+
+The operator can change both settings directly. The bound desk can change them
+with `--ruling-message-id` and `--reason`, as for coverage. Each message is
+used once, so two settings need two messages. To switch either
+one `off` the desk needs only `--reason`, which is recorded.
+
 ### Message coverage and reminders
 
 The operator setting `thread.status.enforcement.enabled` defaults to `off`.
-When enabled, coverage begins at the original input admission boundary, so
-filing an older message later creates no obligation. Coverage applies to
-open ordinary singleton threads with verified public sources. It includes
+Coverage begins at the input admission boundary of the first enable, so
+filing an older message later creates no obligation. Disabling and enabling
+again keeps that boundary, also when an earlier daemon ran in between. A
+message admitted while it was off counts once it is on again. The survivor of
+a merge counts only its own messages. Coverage applies to
+open ordinary threads with verified public sources. It includes
 operator inputs, verified approved Designs and linked completed reports.
 
 Each source has one effective classification for its thread. A sourced
@@ -1499,9 +1873,8 @@ Definitely unsent coverage reminders are retired in the same transaction.
 Existing uncertain sends settle from their retained proof. The ordinary card
 policy resumes, and new classification hints are refused while disabled.
 Before rolling back to a daemon that predates the optional classification
-field, stop emitting that field and drain passes using it. A later enable
-establishes a new admission boundary. Previously claimed sources keep their
-claim.
+field, stop emitting that field and drain passes using it. Previously claimed
+sources keep their claim.
 
 ## Read the ledger
 
@@ -1571,7 +1944,10 @@ Only the exact live front desk can supply `about_thread_ids` on an existing
 `assistant publish` Home publication. Inputs accept an ordered distinct array,
 publications accept one ordinary ID. Home's existing sole thread tag, delivery,
 classification pass and reply obligations continue to use their existing
-contracts. Association values participate in request idempotency. Pre-launch
+contracts. Association values participate in request idempotency. With
+[Home routing](#hand-a-home-message-to-its-threads-lead) on or observing, the
+label is also the message's mark, and `--correct-about` accepts `answer` and
+`answer_reason` beside it. Pre-launch
 Home history stays plain and an omitted association never implies a label.
 
 The desk can read the exact saved input or `publication:KEY` including after
@@ -1592,6 +1968,52 @@ invalidate loaded origins on these signals, access/inventory change and
 reconnect. Re-read exact loaded history windows using the existing exclusive
 `before_daemon_seq` and limit. A fresh accepted event replaces its optional
 origin entirely, including omission after clearance or access loss.
+The signal also follows a rename and a move to another home lane, but not a
+write that changes neither. Finishing, parking, reopening, a lane's color and
+a new lead send none. Neither does a publication whose tags also file the
+message it answers, nor a closed seat whose unanswered messages lose their
+label.
+A name that a Plus thread copies from its session later sends none either, so
+the old name can stay until the client's regular refresh after 60 seconds.
+
+To refresh labels without reading those windows again, use
+`thread_ledger.labels.read` when the snapshot offers `thread_labels_v1`:
+
+```json
+{"type":"thread_ledger.labels.read","request_id":"labels-1","stream_id":"assistant:assistant","rows":[4101,4102]}
+{"type":"thread_ledger.labels.read.ok","request_id":"labels-1","threads":{"thr-0123456789abcdef0123456789abcdef":{"title":"Example","home_lane":null,"color_key":"gray","state":"open","merged_into":null,"can_reply":true}},"rows":{"4101":{"message_id":"question","thread_origin":{"direction":"for","thread_ids":["thr-0123456789abcdef0123456789abcdef"]}},"4102":{"message_id":"publication:answer","thread_origin":{"direction":"from","thread_id":"thr-0123456789abcdef0123456789abcdef","parent":{"stream_id":"assistant:assistant","message_id":"question","daemon_seq":4101}}}}}
+```
+
+`rows` takes 1 to 500 different daemon sequences, and `request_id` at most 200
+printable characters. The rights and the proof of each row are those of the
+history page, and neither quoted text nor the scalar `thread_id` of an input is
+repeated. The answer never carries `duty`. Keep the one you hold from the
+history page or from `message.duty`. After a reconnect take the duty from the
+history page again. A row that is missing has no label for this reader: no
+thread, not filed, merged away, not in this history or not accessible.
+An answer with labels is never longer than 65,536 bytes as sent. `next_row`
+then names the first row that did not fit, and a missing row says something
+only before it.
+Read on from there. An absent `home_lane` is unknown and `null` is no lane.
+`can_reply` tells whether an operator's reply has a destination now, as
+`thread.show` with `append_protocol: "composite_v2"` would advertise it. Read
+the thread before sending.
+
+Before it answers, the service proves the labelled rows once more. If the
+label of one of them is different or gone, nothing is sent. A changed title,
+color, state or `can_reply` is no reason to refuse. An error holds no labels:
+
+- `thread_labels_unauthorized`: this reader lost the history. Remove every
+  label. The right is checked again directly before the send.
+- `unknown_session`: this connection is not shown the chat, and its history is
+  refused too. It is not offered `thread_labels_v1`.
+- `thread_ledger_source_unavailable`: a label changed during the read or a
+  source failed. It says nothing about any row. Keep the labels and read again
+  at the next signal or regular check, not sooner.
+- `thread_labels_too_large`: the label of the first listed row does not fit into
+  an answer together with its `next_row` pointer. Keep its label and read on
+  from the next row.
+- `thread_labels_invalid`: the request is malformed.
 
 ### Availability
 
@@ -2251,23 +2673,57 @@ empty before restoring a release that does not accept the `tags` field. A
 dispatch stays open until its final publication. A classified first response cancels any queued no-reply notice for each covered dispatch.
 The old daemon leaves the additive tables and all source records intact.
 
+### Message box on Web
+
+Home, agent chats, registered threads and saved threads use the same message
+box, with the same picture button and the microphone chosen in Settings. Each
+conversation has one box and one place for a pending recording. The Chat pane
+owns both and refuses a second box. The first message of a new thread uses the
+same box. An exact earlier source is read-only and has none.
+
+The words stay in the box until the message is accepted. A saved thread or a
+first message is accepted once this device has stored it. An agent chat or a
+registered thread is accepted once its message row has taken the text. Then the
+box clears, unless it holds a newer edit. One draft gives up one message at a
+time, also after going back and reopening the conversation. Another Send in the
+meantime says "A message is already sending. Please wait." A second browser tab
+shares the stored draft of a saved thread, and only one tab can claim a stored
+revision. Drafts of agent chats and registered threads live in the open page.
+
+Immediately before a message goes to a registered thread, a fresh contextual
+`thread.show` must name the original stream and generation as both chat and
+lead. Otherwise nothing is sent and the draft stays:
+
+| Reading | Message |
+| --- | --- |
+| Another agent, or no longer an open registered thread | The thread’s agent changed. |
+| No valid reading, or another account or connection | Couldn’t verify the thread’s agent. Your draft is saved. |
+
+A saved thread message that never left this device offers Retry and discard.
+Retry keeps its request ID. With an uncertain receipt neither is offered. The
+client looks up the original request, and after repeated matching unknown
+results it may replay that saved frame under the same ID, as described in
+[Start and settle a V2 request](#start-and-settle-a-v2-request).
+
 ### Ordinary thread detail on Web
 
-The registered Chat and ledger transcript detail share Thread, Status and
-Event log tabs. The conversation and its draft stay mounted when reading the
-other tabs. Status reads use `thread_ledger.thread.status` with a correlated
-request and the selected ordinary thread ID. The current objective, checks,
-result and freshness are independent of the descending authored event page.
-The decisions filter and authored event log have independent exclusive
-`before` cursors; the ordinary timeline still uses its own `after_key`.
-Unknown freshness and denied optional reads have explicit display states.
-Neither opening a tab nor reading a source initiates a turn.
+The registered Chat and ledger transcript detail show one conversation. The
+**Status** button in its header opens one panel beside the conversation with
+the objective, checks, result, decisions and event log. The conversation and
+its draft stay mounted while the panel is open. Status reads use
+`thread_ledger.thread.status` with a correlated request and the selected
+ordinary thread ID. The current objective, checks, result and freshness are
+independent of the descending authored event page. The decisions filter and
+authored event log have independent exclusive `before` cursors; the ordinary
+timeline still uses its own `after_key`. Unknown freshness and denied optional
+reads have explicit display states. Neither opening the panel nor reading a
+source initiates a turn.
 
 A source link matches the original rendered occurrence by its verified
 identity. A missing or unpositionable row requests a single full ordinary
 `thread_ledger.timeline` entry with `anchor_key` and `limit: 1`. The response
 must echo the correlation and exact tuple with a visible full body. Back
-returns to the preceding tab, filter and reading position. For registered
+returns to the preceding filter and reading position in the panel. For registered
 Chat, original saved USER request identities and daemon reply sequences bind
 the rendered rows within their verified stream and generation.
 

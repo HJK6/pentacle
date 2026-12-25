@@ -8,17 +8,18 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
     "request", "rows.list", "rows.set", "rows.remove",
     "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list", "thread.file",
-    "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply",
-    "thread.read.v2", "thread.answer.v2", "thread.pending-replies", "thread.reconcile-replies", "thread.update", "thread.status",
+    "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply", "thread.take-back", "home.routes",
+    "thread.read.v2", "thread.answer.v2", "thread.pending-replies", "thread.reconcile-replies", "thread.update", "thread.status", "thread.points", "thread.place", "thread.due",
     "thread.merge.preview", "thread.merge", "thread.merge.undo.preview", "thread.merge.undo",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
-          "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
+          "since", "until", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
           "manifest", "mode", "journal_id", "cursor",
           "reply_set", "reply_subset", "next_final", "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
           "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
           "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags", "ruling_message_id", "due_at",
-          "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions")
+          "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions", "spec", "source", "after",
+          "filing_position", "places", "next_check", "keep_open", "keep_open_until")
 
 
 def _filing_sequence(value):
@@ -41,6 +42,25 @@ def _json_list(message):
             raise argparse.ArgumentTypeError(message)
         return key
     return parse
+
+
+def _source(value):
+    try:
+        source = json.loads(value)
+    except ValueError:
+        source = None
+    if not isinstance(source, dict) or not {"subject_kind", "subject_stream", "subject_id"} <= set(source):
+        raise argparse.ArgumentTypeError("expected a JSON object with subject_kind, subject_stream and subject_id")
+    return {key: source[key] for key in ("subject_kind", "subject_stream", "subject_id")}
+
+
+def _place(value):
+    target, equals, choice = value.partition("=")
+    kind, colon, identity = target.partition(":")
+    place, _, lead = choice.partition(",")
+    if not equals or not colon or not identity or not place:
+        raise argparse.ArgumentTypeError("expected KIND:ID=PLACE or KIND:ID=now,LEAD_STREAM")
+    return {"kind": kind, "id": identity, "place": place, **({"lead": lead} if lead else {})}
 
 
 _after_key = _json_list("expected the JSON next_key list from a --json timeline page")
@@ -133,6 +153,24 @@ def register(subparsers, handler):
     status.add_argument("thread_id")
     status.add_argument("--decisions", action="store_true", default=None)
     status.add_argument("--before", type=int, help="Exclusive sequence cursor from next_before")
+    points = verb(threads, "points", "List points by where they were filed or by their message", "thread.points")
+    chosen = points.add_mutually_exclusive_group(required=True)
+    chosen.add_argument("--spec", help="Spec ID named by a filing statement")
+    chosen.add_argument("--goal", help="Goal ID named by a filing statement")
+    chosen.add_argument("--message", dest="source", type=_source, help="JSON source object from a status or points read")
+    points.add_argument("--after", help="Continue from the next value of the page before")
+    place = verb(threads, "place", "Record the desk's review and where the filed work was placed", "thread.place")
+    place.add_argument("thread_id")
+    place.add_argument("--expected-revision", required=True, help="revision from the status read you reviewed")
+    place.add_argument("--filing-position", required=True, help="filing_position from the same status read")
+    place.add_argument("--place", dest="places", type=_place, action="append", default=[], metavar="KIND:ID=PLACE",
+                       help="Place of a named spec or goal: now,LEAD_STREAM or next, later, parked. Repeat for each")
+    place.add_argument("--next-check", help="UTC time to look at the thread again")
+    pin = place.add_mutually_exclusive_group()
+    pin.add_argument("--keep-open", action="store_true", default=None, help="Keep the thread open until cleared")
+    pin.add_argument("--keep-open-until", help="Keep the thread open until this UTC time")
+    pin.add_argument("--clear-keep-open", dest="keep_open", action="store_false", default=None)
+    verb(threads, "due", "List threads due for review and items left after a reminder", "thread.due")
     repair = verb(threads, "reconcile-replies", "Inspect or repair registered Chat receipts as desk",
                   "thread.reconcile-replies")
     repair.add_argument("--mode", choices=("preview", "apply", "reverse", "hold", "restore"), default="preview")
@@ -160,11 +198,17 @@ def register(subparsers, handler):
     state = reply.add_mutually_exclusive_group(required=True)
     state.add_argument("--ack", dest="state", action="store_const", const="acknowledged")
     state.add_argument("--final", dest="state", action="store_const", const="final")
+    state.add_argument("--return", dest="state", action="store_const", const="returned",
+                       help="Hand a marked message back to the desk with --reason")
     state.add_argument("--next-final", action="store_true", default=None, help="Bind the next native final")
     reply.add_argument("--message")
+    reply.add_argument("--reason", help="Why this message is not for you, with --return")
     reply.add_argument("--reply-subset", action="append", help="Include a native input ID, repeat for each")
     for command in (answer, reply):
         command.add_argument("--reply-set", help="Frozen digest from thread pending-replies")
+    taking = verb(threads, "take-back", "Take an unanswered message back from its lead as the desk", "thread.take-back")
+    taking.add_argument("message_id")
+    taking.add_argument("--reason", required=True, choices=("wrong_mark", "lead_unreachable", "cross_lane_ruling"))
     post = verb(threads, "post", "Post to the assistant chat as this thread's lead", "thread.post")
     post.add_argument("thread_id")
     post.add_argument("--key", required=True, help="Retry key for this thread, 1 to 120 characters without whitespace")
@@ -183,6 +227,10 @@ def register(subparsers, handler):
     audit.add_argument("--since")
     audit.add_argument("--outbox", action="store_true", default=None,
                        help="List terminal outbox rows since --since and pending rows past their deadline")
+    routes = verb(actions, "home-routes", "List who answered each assistant chat message in a period", "home.routes")
+    routes.add_argument("--since", required=True, help="UTC start of the period")
+    routes.add_argument("--until", help="UTC end of the period. Defaults to now")
+    routes.add_argument("--limit", type=int, help="Messages to list, 1 to 500")
     verb(actions, "rebuild", "Reconstruct the timeline from its source records")
     brief = verb(actions, "brief", "Read a goal or lane briefing").add_mutually_exclusive_group(required=True)
     brief.add_argument("--goal")
@@ -192,8 +240,8 @@ def register(subparsers, handler):
     setter = verb(settings, "set", "Change a setting", "setting.set")
     setter.add_argument("name")
     setter.add_argument("value")
-    setter.add_argument("--ruling-message-id", help="Original registered operator ruling for the bound desk's status enforcement change (one use per ruling)")
-    setter.add_argument("--reason", help="Required with a ruling for the bound desk's status enforcement change")
+    setter.add_argument("--ruling-message-id", help="Original registered operator ruling for the bound desk's change of status enforcement, the close check or the close notice (one use per ruling). Not needed to switch the last two off")
+    setter.add_argument("--reason", help="Required for every such change by the bound desk")
 
     subscriptions = actions.add_parser("subscription", help="Manage the primary desk's lane subscriptions")
     commands = subscriptions.add_subparsers(required=True)

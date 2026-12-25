@@ -845,6 +845,12 @@ class Sessions:
                 result["agents"] = next(r["agents"] for r in self.list_open() if r["stream_id"] == stream_id)
             return result
 
+    def live_row(self, stream_id: str) -> dict[str, Any] | None:
+        """A live seat's own row from memory, without the wire projection of `get`."""
+        with self._inventory_context():
+            row = self._inv.get(stream_id)
+            return dict(row) if row else None
+
     def chat_message_time(self, stream_id: str, generation: str) -> str | None:
         """Read the Chat preview clock without projecting or returning its content."""
         with self._inventory_context():
@@ -1046,7 +1052,7 @@ class Sessions:
 
     _RECONCILED_RESTORE_FIELDS = (
         "visibility", "parent_stream_id", "role", "phase", "handoff_from_stream_id",
-        "spec_id", "spec_resolution", "offline_since_ts", "self_close_on_completion", "no_watch",
+        "spec_id", "spec_resolution", "offline_since_ts", "self_close_on_completion", "no_watch", "no_connectors",
         "token_hash", "token_hash_version", "harness_run_id", "opened_by_host_id",
         "observer_binding", "jsonl_path", "claude_session_id", "claude_session_lineage", "spec_ids", "status_card", "context_tokens",
         "model_context_window", "context_updated_at", "context_level", "requested_model",

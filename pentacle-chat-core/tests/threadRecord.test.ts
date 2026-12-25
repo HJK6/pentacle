@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  createThreadReplayBackoff, canWriteThreadRecord, threadRecordAppend, threadRecordLookup, decodeThreadRecord, matchesRecordTarget,
+  createThreadReplayBackoff, canWriteThreadRecord, closedDecision, threadRecordAppend, threadRecordLookup, decodeThreadRecord, matchesRecordTarget,
   threadRecordPresentation, threadPendingLookup, decodeThreadPending, createThreadOpening, type ThreadOpening,
 } from '../src/services/threadRecord';
 import { hasThreadAppendTarget } from '../src/services/threadTimeline';
@@ -34,6 +34,18 @@ const show: ThreadShow = {
   append_protocol: 'composite_v2', lead_qualifies: false, append_target: null,
 };
 const original = { thread_id: 't', request_id: 'a', input: 'Two\nlines' };
+
+test('a finished thread continues itself and an older saved choice keeps its destination', () => {
+  const closed = {...show, state:'finished', revision:'r', closed_protocol:'composite_v2'};
+  assert.deepEqual(closedDecision(closed, 't'), {route:'reopen', expected_revision:'r'});
+  assert.deepEqual(closedDecision(closed, 't', {route:'reopen', expected_revision:'old'}), {route:'reopen', expected_revision:'r'});
+  assert.equal(closedDecision(show, 't'), undefined);
+  assert.equal(closedDecision(show, 't', {route:'reopen', expected_revision:'old'}), undefined);
+  assert.equal(closedDecision({...closed, merged_into:'other'}, 't'), undefined);
+  const existing = {route:'existing', destination_id:'d', expected_revision:'old'} as const;
+  assert.deepEqual(closedDecision(closed, 't', existing), {...existing, expected_revision:'r'});
+  assert.deepEqual(closedDecision(show, 't', existing), existing);
+});
 
 test('closed decisions bind the original source, revision and destination through recovery', () => {
   const closed = {...show, state:'finished', revision:'r', closed_protocol:'composite_v2'};

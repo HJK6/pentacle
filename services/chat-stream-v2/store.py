@@ -129,7 +129,7 @@ from store_specs import (
 )
 from claude_jsonl_norm import strip_peer_delivery_envelope
 from submission_events import COMMITTED_PENDING_PROOF, COMMITTED_PENDING_PROOF_STATUSES, provider_text_digest
-from receipt_proof import SWEPT_REASON
+from receipt_proof import STALE_RECIPIENT, SWEPT_REASON
 from v2_runtime import iso_now, primary_assistant_name
 
 
@@ -1309,6 +1309,19 @@ def _unconfirmed_send_projection(result):
     result.update(state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False)
     result.pop("attempts", None)
     return result
+
+
+def _replayed_thread_send(conn, target, history, identity, thread_id):
+    """The receipt of the same message already sent in the same thread, whoever leads it now."""
+    if not history or _send_logical_identity(history[0]) != identity:
+        return None
+    chat = (_send_metadata(history[0]) or {}).get("_registered_chat")
+    if not chat or thread_id not in (None, chat["thread_id"]):
+        return None
+    exact = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
+    if exact is None or "not_landed" in (exact["state"], exact["delivery"]):
+        return None
+    return _coalesced_winner(conn, exact)
 
 
 def _coalesced_winner(conn, row):
@@ -2978,6 +2991,20 @@ SCHEDULE_DDL = (
        ON v2_recurring_schedules(state,next_fire_at_utc)""",
 )
 
+# `spawn --no-connectors`. A seat's native session id can change while it runs
+# and its row can be archived, so every id the seat ever had is kept on its own:
+# resuming one of them must not bring the connectors back. Triggers, because an
+# id is stored in three places (open, update, event ingest) and one missed write
+# would open the way back unseen; an ordinary row only evaluates the WHEN.
+NO_CONNECTORS_DDL = (
+    "CREATE TABLE IF NOT EXISTS v2_no_connectors_transcripts (claude_session_id TEXT PRIMARY KEY)",
+    *(f"CREATE TRIGGER IF NOT EXISTS v2_no_connectors_transcript_{name} AFTER {event} ON sessions "
+      "WHEN NEW.no_connectors<>0 AND NEW.claude_session_id IS NOT NULL "
+      "BEGIN INSERT INTO v2_no_connectors_transcripts VALUES (NEW.claude_session_id) "
+      "ON CONFLICT(claude_session_id) DO NOTHING; END"  # an outer upsert overrides OR IGNORE
+      for name, event in (("ai", "INSERT"), ("au", "UPDATE OF claude_session_id, no_connectors"))),
+)
+
 #: v1 `STREAM_TOKEN_HASH_VERSION`. grant_token persists only the hash.
 STREAM_TOKEN_HASH_VERSION = "sha256:v1"
 SELF_CLOSE_INTENT_PREFIX = "self_close_intent:"
@@ -3408,6 +3435,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self.report_accepted_projection = None
         self.attachment_intent_check = None
         self.subscriber_role_binding = None
+        self.on_spawn_delivered = None
         # One policy shared by authenticated ingress, reservation and physical input.
         self.registered_chat = None
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
@@ -4037,6 +4065,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                          " AND json_array_length(spec_ids)=1")
             if "usage_snapshot" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_reports)")}:
                 conn.execute("ALTER TABLE v2_reports ADD COLUMN usage_snapshot TEXT")
+            if "no_connectors" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
+                conn.execute("ALTER TABLE sessions ADD COLUMN no_connectors INTEGER NOT NULL DEFAULT 0")
+            for ddl in NO_CONNECTORS_DDL:
+                conn.execute(ddl)
             store_exchange.repair(conn)
             history_path = None if self._path in (':memory:', '') else default_archive_path(Path(self._path).absolute())
             prepare_history_schema(conn, fresh=fresh_history, archive_path=history_path)
@@ -6116,15 +6148,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         and descriptive metadata when retention still has them. An empty result
         is not an error because the provider transcript can outlive row
         retention; the caller then uses the normal authorized spawn lifecycle.
+
+        A row whose id once belonged to a seat without connectors says so itself.
         """
         def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             rows = conn.execute(
-                "SELECT * FROM sessions WHERE claude_session_id=? "
+                "SELECT *, EXISTS (SELECT 1 FROM v2_no_connectors_transcripts AS known "
+                "WHERE known.claude_session_id=sessions.claude_session_id) AS known_no_connectors "
+                "FROM sessions WHERE claude_session_id=? "
                 "ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, "
                 "created_at DESC, host, session_name",
                 (claude_session_id,),
             ).fetchall()
-            return [_session_row(conn, row) for row in rows]
+            found = [_session_row(conn, row) for row in rows]
+            for row in found:
+                if row.pop("known_no_connectors") and row["no_connectors"] is False:
+                    row["no_connectors"] = True
+            return found
 
         return await self.submit(_op)
 
@@ -6746,7 +6786,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         raise VerbError("work_lane_provisioning_forbidden", "The current FD binding changed before provisioning")
             existing = json.loads(res.get("payload") or "{}")
             prior_intent = dict(payload)
-            for key in ("exchange_binding", spawn_creation.KEY):
+            for key in ("exchange_binding", "start_thread", spawn_creation.KEY):
                 if key in existing:
                     prior_intent[key] = existing[key]
                 elif res.get("payload") is not None and key == spawn_creation.KEY:
@@ -7296,6 +7336,27 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                    or promise_check is not None or thread_work_check is not None)
         return await self.submit(prepare_guarded if guarded else _op)
 
+    async def settle_unsent_tell(self, tell_id: str, envelope: dict[str, Any] | None, *, prepared: bool) -> None:
+        """Record the refusal of a tell that reached nobody, or free its ID with None.
+
+        Only the call that `prepared` the row may replace it; any other row stays."""
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                if prepared:
+                    conn.execute(
+                        "DELETE FROM v2_tell_deliveries WHERE tell_id=? "
+                        "AND json_extract(reply,'$.delivery.delivery_status')='proof_unavailable' "
+                        "AND json_extract(reply,'$.delivery.submission_attempts')=0 "
+                        "AND json_extract(reply,'$.delivery.front_desk_attachment') IS NULL "
+                        "AND json_extract(reply,'$.advisor_rule_intent') IS NULL", (tell_id,))
+                if envelope is not None:
+                    conn.execute(
+                        "INSERT INTO v2_tell_deliveries (tell_id, reply, created_at) VALUES (?,?,?)"
+                        " ON CONFLICT(tell_id) DO NOTHING",
+                        (tell_id, json.dumps(envelope, separators=(",", ":")), time.time()))
+
+        await self.submit(_op)
+
     async def promote_tell_delivery(
         self, tell_id: str, payload_digest: str, *, proof: dict[str, Any] | None = None,
         reconcile: bool = False,
@@ -7519,6 +7580,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 store_exchange.append(conn, (source_fields.get("delivery_receipt") or {}).get("exchange"))
                 if source_fields.get("delivery_receipt"):
                     conn.execute("UPDATE v2_spawn_outcomes SET delivery_receipt=? WHERE host=? AND session_name=?", (json.dumps(source_fields["delivery_receipt"]), host, session_name))
+                if state == "delivered" and fields.get("start_thread") and self.on_spawn_delivered is not None:
+                    self.on_spawn_delivered(conn, host, session_name, str(fields.get("request_id") or ""), fields["start_thread"])
             conn.commit()
             return written
 
@@ -9392,6 +9455,17 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
+    async def replayed_send(
+        self, to_stream_id: str, request_id: str, *, display_text: str, attachments: list[dict[str, Any]],
+        optimistic_id: str | None, actor_stream_id: str | None, actor_trusted: bool, thread_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Read-only: `_replayed_thread_send` for a message whose assignment check failed."""
+        identity = (to_stream_id, _safe_provenance_id(actor_stream_id), actor_trusted, optimistic_id, display_text,
+                    json.dumps(attachments, separators=(",", ":"), sort_keys=True))
+        return await self.submit(lambda conn: _replayed_thread_send(
+            conn, to_stream_id, _send_receipt_history(conn, to_stream_id, request_id, receipt_stream=to_stream_id),
+            identity, thread_id))
+
     async def reconcile_send_receipt(
         self, to_stream_id: str, request_id: str, *, original_generation: str | None = None,
         allow_bound_tell: bool = False, settle_unproved_before: float | None = None,
@@ -9725,7 +9799,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         raise ValueError("thread_chat_request_conflict")
 
             history = _send_receipt_history(conn, target, request, receipt_stream=target)
+            refused = next((row for row in history if row["reason"] == STALE_RECIPIENT
+                            and row["delivery"] == "not_landed"), None)
+            if refused is not None:
+                # The name may belong to another session by now; this ID was not meant for it.
+                return {"coalesced": True, "winner": _send_receipt_row(refused, include_rowid=True)}
             if history:
+                if (history[0]["wire_digest"] == wire_digest and (winner := _replayed_thread_send(
+                        conn, target, history, identity, chat["thread_id"] if chat else None)) is not None):
+                    return {"coalesced": True, "winner": winner}
                 require_same_chat(history[0])
             exact = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
             prior_delivery = None

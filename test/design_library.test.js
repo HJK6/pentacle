@@ -834,7 +834,7 @@ test('publish refuses a screen whose browser content edges disagree without chan
   assert.equal(x.reader().selected('example').manifest.revision_id, first.revision_id);
 });
 
-test('parity compares screen IDs, capture keys and viewports to the selected revision', async t => {
+test('parity compares screen IDs, prepared pages and viewports to the selected revision', async t => {
   const x = lab(t), checked = [];
   fixture.pages(x.drop, { views: { a: fixture.page('A'), b: fixture.page('B') } });
   x.fake.hooks.checkParity = async screens => { checked.push(screens.map(s => s.id)); };
@@ -852,6 +852,81 @@ test('parity compares screen IDs, capture keys and viewports to the selected rev
   x.edit(d => { d.views[1].viewport.width = 810; });
   assert.deepEqual((await x.publish()).parity, { checked: 1, reused: 1 });
   assert.deepEqual(checked, [['a', 'b'], ['a'], ['renamed'], ['b']]);
+});
+
+test('a new capture profile takes every picture again but compares only changed pages', async t => {
+  const x = lab(t), checked = [];
+  fixture.pages(x.drop, { views: { a: fixture.page('A'), b: fixture.page('B') } });
+  x.fake.hooks.checkParity = async screens => { checked.push(screens.map(s => s.id)); };
+  const profile = browser_sha256 => { x.fake.hooks.captureProfile = async () => ({ ...fixture.PROFILE, browser_sha256 }); };
+  await x.publish();
+  profile('d'.repeat(64));
+  const second = await x.publish();
+  assert.deepEqual(second.counts, { captured: 2, reused: 0 });
+  assert.deepEqual(second.parity, { checked: 0, reused: 2 });
+  profile('e'.repeat(64));
+  await x.write('a.html', fixture.page('Changed'));
+  const third = await x.publish();
+  assert.deepEqual(third.counts, { captured: 2, reused: 0 });
+  assert.deepEqual(third.parity, { checked: 1, reused: 1 });
+  assert.deepEqual(checked, [['a', 'b'], ['a']]);
+});
+
+test('parity lists every differing screen of a revision and changes nothing', async t => {
+  const x = lab(t);
+  fixture.pages(x.drop, { views: { a: fixture.page('A'), b: fixture.page('B'), c: fixture.page('C') } });
+  const first = await x.publish();
+  await x.write('a.html', fixture.page('Changed'));
+  const second = await x.publish();
+  const chrome = { a: [['0', 0, 800], ['0.0', 84, 536], ['0.1', 10, 310]], b: [['0', 0, 800], ['0.0', 10, 310]], c: [['0', 0, 800], ['0.0', 0, 300]] };
+  const webkit = { a: [['0', 0, 800], ['0.0', 70, 522], ['0.1', 10, 290]], b: [['0', 0, 802], ['0.0', 10, 310]], c: [['0', 0, 800]] };
+  x.fake.hooks.parityEngines = { launch: async () => {}, chrome: async ({ id }) => chrome[id], wk: async () => webkit };
+  const before = L.inventory(x.library), size = { width: 800, height: 600 };
+  const expected = { views: 3, measured: 3, differing: [
+    { id: 'a', viewport: size, first: 'a: content edges differ between Chrome and WKWebView at 0.0 (84,536 vs 70,522)', edges: 2, max_px: 20 },
+    { id: 'c', viewport: size, first: 'c: content edge correspondence differs between Chrome and WKWebView', edges: 1, max_px: null },
+  ], failed: [] };
+  assert.deepEqual(await x.cli('parity'), { revision_id: second.revision_id, ...expected });
+  assert.deepEqual(await x.cli('parity', '--revision', first.revision_id), { revision_id: first.revision_id, ...expected });
+  assert.deepEqual(L.inventory(x.library), before);
+  const staged = path.join(x.root, 'staged');
+  fs.cpSync(x.revision(second.revision_id).dir, staged, { recursive: true });
+  const manifest = L.readJson(path.join(staged, 'manifest.json'));
+  delete manifest.revision_id; delete manifest.files;
+  L.atomicJson(path.join(staged, 'manifest.json'), manifest);
+  assert.deepEqual(await run(['parity', '--dir', staged], x.fake.hooks), { revision_id: null, ...expected });
+  assert.deepEqual(L.readJson(path.join(staged, 'manifest.json')), manifest);
+  await assert.rejects(run(['parity', '--library', x.library], x.fake.hooks), /--project is required/);
+  await assert.rejects(run(['parity', '--library', x.library, '--project', 'unknown'], x.fake.hooks), /has not fully arrived/);
+});
+
+test('parity names the screens it could not measure and fails only when an engine cannot run', async t => {
+  const x = lab(t), runs = [];
+  fixture.pages(x.drop, { views: { a: fixture.page('A'), b: fixture.page('B'), c: fixture.page('C'), d: fixture.page('D'), e: fixture.page('E') } });
+  await x.publish();
+  const edges = [['0', 0, 800]];
+  // The real bridge: one unmeasurable screen ends the whole run without results.
+  const bridge = bad => async screens => {
+    runs.push(screens.map(s => s.id).join(''));
+    const at = screens.find(({ id }) => bad[id]);
+    if (at) throw new Error('WKWebView parity check failed: ' + bad[at.id]);
+    return Object.fromEntries(screens.map(({ id }) => [id, edges]));
+  };
+  const chrome = async ({ id }) => { if (id === 'a') throw new Error('a: ready selector not visible'); return edges; };
+  x.fake.hooks.parityEngines = { launch: async () => {}, chrome, wk: bridge({ c: 'WKWebView timed out: c', d: 'WKWebView d: Error: hidden' }) };
+  const result = await x.cli('parity');
+  assert.equal(result.measured, 2); assert.deepEqual(result.differing, []);
+  assert.deepEqual(result.failed, [
+    { id: 'a', error: 'a: ready selector not visible' },
+    { id: 'c', error: 'WKWebView parity check failed: WKWebView timed out: c' },
+    { id: 'd', error: 'WKWebView parity check failed: WKWebView d: Error: hidden' },
+  ]);
+  assert.deepEqual(runs, ['bcde', 'b', 'de', 'e']);
+  x.fake.hooks.parityEngines.wk = async () => { throw new Error('spawn /usr/bin/swift ENOENT'); };
+  await assert.rejects(x.cli('parity'), /ENOENT/);
+  // Without injected engines the lab's missing browser is met first.
+  delete x.fake.hooks.parityEngines;
+  await assert.rejects(x.cli('parity'), /nonexistent/);
 });
 
 test('reselecting an older retained revision checks changed screens before selection', async t => {

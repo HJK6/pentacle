@@ -387,6 +387,7 @@ class AssistantLaneRulings:
         generation = str((seat or {}).get("session_generation") or "")
         available = bool(seat and seat.get("status") == "open"
                          and seat.get("pane_status") == "pane_alive"
+                         and seat.get("no_connectors", 0) == 0
                          and generation)
         return {"state": "ready" if available else "unavailable", "source": source,
                 "stream_id": selected, "generation": generation}
@@ -402,6 +403,8 @@ class AssistantLaneRulings:
                 current = _seat_conn(conn, stream)
                 if current is None:
                     raise ValueError('shape_row_unavailable')
+                if current.get('no_connectors', 0) != 0:
+                    raise ValueError('assistant_authority_target_no_connectors')
                 if current.get('session_generation') != generation or self._authority_loss_evidence(current) is None:
                     raise ValueError('shape_generation_conflict')
                 account = current.get('account_binding')
@@ -491,6 +494,9 @@ class AssistantLaneRulings:
                         if (authority is None or authority.get("status") != "open"
                                 or authority.get("pane_status") != "pane_alive" or not authority.get("session_generation")):
                             raise ValueError("assistant_authority_target_unavailable")
+                        if authority.get("no_connectors", 0) != 0:
+                            # The saved replacement shape would start with the account's tools.
+                            raise ValueError("assistant_authority_target_no_connectors")
                         generation = authority["session_generation"]
                         if is_service and generation != actor_generation:
                             raise ValueError('assistant_authority_target_generation_changed')
@@ -897,6 +903,9 @@ class AssistantLaneRulings:
         # R4: item (1)'s task link is checked when a new ruling request is admitted, not at release.
         if binding["state"] == "disabled" and not known:
             return None
+        starts = getattr(self.server.spawnctl, "start_threads", None)
+        if not known and starts is not None and (refusal := await starts.refusal(msg)):
+            raise refusal
         decision = auth.get("wip_decision")
         if decision and (not known or prior["state"] not in ("release_blocked", "approved", "done")):
             raise VerbError("wip_override_not_blocked", "Retry the approved WIP refusal with the original key.")
@@ -2082,12 +2091,13 @@ class AssistantLaneRulings:
                 if session is None:
                     return []
                 from store_routing import pending_input
+                from thread_home_route import exclude_open
                 rows = conn.execute(
                     "SELECT r.* FROM v2_assistant_composite_routes r WHERE r.stream_id=? "
                     "AND r.routing_state='resolved' AND r.delivery_state='landed' "
                     "AND json_extract(r.route_json,'$.admission_mode')='direct_primary' "
                     "AND COALESCE(json_extract(r.route_json,'$.desk_dispatch'),0)=0 "
-                    f"AND {pending_input(first=True)} "
+                    f"AND {pending_input(first=True)} {exclude_open(conn)}"
                     "AND json_extract(r.route_json,'$.unanswered_marker_recorded') IS NULL",
                     (stream_id,)).fetchall()
                 inserted = []

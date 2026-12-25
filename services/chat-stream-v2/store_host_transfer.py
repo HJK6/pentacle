@@ -109,6 +109,13 @@ def authority_state(conn, sid, generation):
     return 'retired' if row['source']==sid else 'prepared'
 
 
+def transferred_seats(conn):
+    """Every seat a transfer names. Any other has no `authority_state`."""
+    return {row[0] for row in conn.execute('''SELECT stream_id FROM v2_host_transfer_retirements
+        UNION SELECT source FROM v2_host_transfer_seats UNION SELECT target FROM v2_host_transfer_seats
+        UNION SELECT json_extract(s.value,'$.target') FROM v2_host_transfer_attempts a, json_each(a.data,'$.seats') s''')}
+
+
 def require_active(conn, sid, generation):
     state = authority_state(conn,sid,generation)
     if state:
@@ -239,6 +246,9 @@ def claim(conn,msg,auth,*,name,composite,env_binding,advisor,helpers,trusted_hos
             raise TransferError('transfer_member_unowned')
         if not all(source.get(k) for k in ('provider','effective_model','effective_effort','role')):
             raise TransferError('transfer_member_authority_unknown')
+        if source.get('no_connectors') != 0:
+            # The option belongs to the start: start the seat there with --no-connectors.
+            raise TransferError('transfer_seat_no_connectors')
         if conn.execute('SELECT 1 FROM v2_qa_commissions WHERE reviewer=? AND generation=? AND report_id IS NULL',
                         (sid,source['session_generation'])).fetchone():
             raise TransferError('transfer_member_authority_unknown')

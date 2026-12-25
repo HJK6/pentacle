@@ -80,8 +80,8 @@ function createQuestionLater({ document, cc, threadHome = () => false, openThrea
     const home = protectedHome() && item.notification?.question?.assistant_home === true;
     const openDiscussion = () => {
       if (state.sendId) return;
+      if (openHomeDiscussion?.(questionLaterDraft(item.id, state.draft)) === false) return;
       state.mode = null;
-      openHomeDiscussion?.(questionLaterDraft(item.id, state.draft));
       state.draft = '';
       redraw();
     };

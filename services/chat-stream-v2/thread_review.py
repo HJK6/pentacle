@@ -1,0 +1,310 @@
+"""The desk's one current record per thread, the close check and the list of due threads."""
+
+from datetime import datetime, timedelta, timezone
+import json
+import re
+import sqlite3
+
+from retention import RetentionError
+import thread_home
+import thread_points as points
+import thread_registry as registry
+import thread_status_enforcement as enforcement
+import thread_tags as tags
+
+PLACE = "thread.place"
+DUE = "thread.due"
+PLACES = frozenset({"now", "next", "later", "parked"})
+QUIET = timedelta(hours=3)
+INVALID = "thread_place_invalid"
+UNSETTLED = "thread_close_unsettled"
+UNAUTHORIZED = "thread_ledger_unauthorized"
+STREAM = re.compile(r"[^\s:]+:[^\s]+")
+# Seats the release checks spawn. Sends to them are not the operator's attention.
+TEST_CHAT = re.compile(r"[^:]+:(?:v2-)?fleet-smoke-")
+
+
+def initialize(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_reviews (
+        thread_id TEXT PRIMARY KEY, revision TEXT NOT NULL, filing_position TEXT NOT NULL,
+        next_check TEXT, places_json TEXT NOT NULL, keep_open INTEGER NOT NULL DEFAULT 0, keep_open_until TEXT,
+        actor TEXT NOT NULL, generation TEXT NOT NULL, saved_at TEXT NOT NULL)""")
+
+
+def _record(conn, identity):
+    return conn.execute("SELECT * FROM v2_thread_reviews WHERE thread_id=?", (identity,)).fetchone()
+
+
+def _position(conn, identity):
+    from thread_status import _history
+
+    return points.filing_position(conn, identity, _history(conn, identity)[0])
+
+
+def _kept_open(record, now=None):
+    if record is None or not record["keep_open"]:
+        return False
+    until = record["keep_open_until"]
+    return until is None or tags.instant(until) > (now or datetime.now(timezone.utc))
+
+
+def _unplaced(record, seen):
+    """None when every statement was there to see at the desk's last call and each spec and goal has a place."""
+    filed = [point for point in seen if point["home"]]
+    if not filed:
+        return None
+    last = int(record["filing_position"].partition(".")[2]) if record else 0
+    places = {(item["kind"], item["id"]) for item in json.loads(record["places_json"])} if record else set()
+    named = {(point["home"]["kind"], point["home"]["id"]) for point in filed
+             if "replaced_by" not in point and point["home"]["kind"] in ("spec", "goal")}
+    missing = sorted(f"{kind}:{identity}" for kind, identity in named - places)
+    return missing if missing or max(point["statement"] for point in filed) > last else None
+
+
+def status(conn, ledger, identity, role, seen):
+    """`seen` holds the points this reader may see, so no other home is named."""
+    record = _record(conn, identity)
+    unplaced = _unplaced(record, seen)
+    result = {"placed": unplaced is None, "unplaced": unplaced or []}
+    if role == "desk":
+        result["revision"] = registry.revision(conn, identity, ledger.questions_path)
+        result["review"] = record and {
+            "revision": record["revision"], "filing_position": record["filing_position"],
+            "next_check": record["next_check"], "places": json.loads(record["places_json"]),
+            "keep_open": bool(record["keep_open"]), "keep_open_until": record["keep_open_until"],
+            "saved_at": record["saved_at"]}
+    return result
+
+
+def _time(value):
+    if not isinstance(value, str):
+        raise ValueError(INVALID)
+    try:
+        return tags.timestamp(tags.instant(value))
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(INVALID) from exc
+
+
+def _places(value):
+    if not isinstance(value, list):
+        raise ValueError(INVALID)
+    seen = set()
+    for item in value:
+        if (not isinstance(item, dict) or not {"kind", "id", "place"} <= set(item) <= {"kind", "id", "place", "lead"}
+                or item["kind"] not in ("spec", "goal") or item["place"] not in PLACES
+                or (item["place"] == "now") != ("lead" in item)
+                or "lead" in item and not (isinstance(item["lead"], str) and STREAM.fullmatch(item["lead"]))):
+            raise ValueError(INVALID)
+        points.validate_home({"kind": item["kind"], "id": item["id"]})
+        if (item["kind"], item["id"]) in seen:
+            raise ValueError(INVALID)
+        seen.add((item["kind"], item["id"]))
+    return value
+
+
+def place(conn, ledger, args, role, actor, generation):
+    """Only the bound desk at its current generation reaches the desk role."""
+    from thread_status import TRANSPORT_FIELDS, _authorize_read_scope, _history
+
+    if role != "desk":
+        raise ValueError(UNAUTHORIZED)
+    fields = set(args) - TRANSPORT_FIELDS
+    required = {"thread_id", "expected_revision", "filing_position", "places"}
+    if not required <= fields <= required | {"next_check", "keep_open", "keep_open_until"}:
+        raise ValueError(INVALID)
+    identity = args["thread_id"]
+    registry.require_enabled(conn)
+    _authorize_read_scope(conn, identity)
+    current = registry._show(conn, ledger.composite_stream, identity, questions_path=ledger.questions_path)
+    if current["state"] not in ("open", "parked") or current["canonical_thread_id"] != identity:
+        raise ValueError("thread_not_open")
+    places = _places(args["places"])
+    next_check = _time(args["next_check"]) if "next_check" in args else None
+    # An unclean read cannot bless a statement corrected since.
+    if args["expected_revision"] != current["revision"] or args["filing_position"] != _position(conn, identity):
+        raise ValueError("thread_revision_conflict")
+    prior = _record(conn, identity)
+    keep_open, until = (prior["keep_open"], prior["keep_open_until"]) if prior else (0, None)
+    if "keep_open" in args or "keep_open_until" in args:
+        keep_open = args.get("keep_open", True)
+        until = _time(args["keep_open_until"]) if "keep_open_until" in args else None
+        if type(keep_open) is not bool or until and not keep_open:
+            raise ValueError(INVALID)
+    conn.execute("INSERT OR REPLACE INTO v2_thread_reviews VALUES (?,?,?,?,?,?,?,?,?,?)",
+                 (identity, args["expected_revision"], args["filing_position"], next_check,
+                  json.dumps(places, sort_keys=True), int(keep_open), until, actor, generation, tags.timestamp()))
+    seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0], strict=True)
+    result = {"thread_id": identity, **status(conn, ledger, identity, role, seen)}
+    result["text"] = f"{identity} " + ("placed" if result["placed"] else "not placed: " + ", ".join(result["unplaced"]))
+    return result
+
+
+def _checked(conn, identity):
+    value = tags.setting(conn, tags.CLOSE_CHECK)
+    return value == "on" or identity in value.split(",")
+
+
+def guard_close(conn, ledger, identity, actor):
+    """Refuse a finish or merge while the thread's points are unsettled. Runs inside that transaction."""
+    # Without counting nothing can be told, so nothing is refused.
+    if not _checked(conn, identity) or not enforcement.enabled(conn):
+        return
+    try:
+        missing = _missing(conn, ledger, identity, actor)
+    except (RetentionError, sqlite3.Error, OSError, KeyError, TypeError) as exc:
+        raise ValueError(enforcement.UNAVAILABLE) from exc
+    if missing:
+        raise ValueError(f"{UNSETTLED}: {identity} " + "; ".join(missing))
+
+
+def _missing(conn, ledger, identity, actor):
+    """What is unsettled. A record that cannot be read would look settled, so each lookup is strict."""
+    from thread_status import _history, _rows
+
+    try:
+        if not enforcement.scoped(conn, ledger, identity, ("open", "parked")):
+            return []
+    except ValueError as exc:
+        if str(exc).endswith("unavailable"):
+            raise
+        return []  # Protected and private threads are not counted.
+    tags.archived_event_table(conn)
+    enforcement.require_records(conn, identity, actor, _rows(
+        conn, identity, actor, kinds=enforcement.INPUT_KINDS, own=True))
+    records, _ = _history(conn, identity)
+    seen = points.visible(conn, ledger, identity, actor, records, strict=True)
+    missing = []
+    if unfiled := points.open_points(seen):
+        missing.append("not filed " + ", ".join(point["id"] for point in unfiled))
+    if pending := enforcement.pending(conn, ledger, identity, actor, records, states=("open", "parked"), strict=True):
+        missing.append("messages not saved " + ", ".join(item["source"]["subject_id"] for item in pending))
+    record = _record(conn, identity)
+    if (unplaced := _unplaced(record, seen)) is not None:
+        missing.append("not placed by the desk" + (" " + ", ".join(unplaced) if unplaced else ""))
+    if _kept_open(record):
+        missing.append("kept open" + (" until " + record["keep_open_until"] if record["keep_open_until"] else ""))
+    return missing
+
+
+def quiet_since(last, elsewhere, now):
+    """When the operator had left a thread for the quiet time while writing elsewhere, or None."""
+    later = [at for at in elsewhere if at > last]
+    if not later:
+        return None
+    since = max(last + QUIET, min(later))
+    return since if since <= now else None
+
+
+def _coverage(conn):
+    """Whether every admitted operator input has been filed. Without that, silence is not proven."""
+    from thread_status import _frontier
+
+    if tags.setting(conn, tags.FILING) != "on" or (current := _frontier(conn)) is None:
+        return False
+    positions = dict(conn.execute("""SELECT source,position FROM v2_thread_filing_state
+        WHERE subject_stream='' AND subject_id=''"""))
+    return all(positions.get(source, 0) >= position for source, position in current.items())
+
+
+def _proven(conn, ledger, rows, *, skip_unread=False):
+    """When the operator is proven to have written the first of these. Relays and test chats do not count."""
+    from thread_ledger import _entry_out
+    from thread_status import _resolve_visible_row
+
+    unread = None
+    for raw in rows:
+        row = raw if isinstance(raw, dict) else _entry_out(raw)
+        if row["author"] != "operator" or TEST_CHAT.match(row["subject_stream"]):
+            continue
+        try:
+            if _resolve_visible_row(conn, ledger, row, strict=True):
+                return tags.instant(row["happened_at"])
+        except ValueError as exc:
+            if not skip_unread:
+                raise
+            unread = exc
+    if unread is not None:
+        raise unread
+
+
+def _elsewhere(conn, ledger, last):
+    """The operator's first message after `last`. The thread has none later, so it was sent elsewhere."""
+    kinds = ",".join("?" for _ in enforcement.INPUT_KINDS)
+    # Any later message proves it, so one that cannot be read matters only when there is no other.
+    found = _proven(conn, ledger, conn.execute(f"""SELECT * FROM v2_thread_entries
+        WHERE happened_at>? AND entry_kind IN ({kinds}) ORDER BY happened_at""",
+        (tags.timestamp(last), *enforcement.INPUT_KINDS)), skip_unread=True)
+    return [found] if found else []
+
+
+def _left(conn, ledger, identity, actor, record, started, now):
+    """The operator's last message, whether that is known, and why the thread is due by silence."""
+    from thread_status import _rows
+
+    rows = _rows(conn, identity, actor, kinds=enforcement.INPUT_KINDS)
+    enforcement.require_records(conn, identity, actor, rows)
+    written = _proven(conn, ledger, rows)
+    opened = tags.instant(conn.execute("""SELECT created_at FROM v2_thread_events WHERE thread_id=? AND operation='opened'
+        ORDER BY sequence LIMIT 1""", (identity,)).fetchone()[0])
+    if not written and not (started and tags.instant(started[0]) <= opened):
+        return None, False, None
+    last, reason = written or opened, None
+    if quiet_since(last, _elsewhere(conn, ledger, last), now):
+        if record is None:
+            reason = "first_review"
+        elif (record["revision"], record["filing_position"]) != (
+                registry.revision(conn, identity, ledger.questions_path), _position(conn, identity)):
+            reason = "changed"
+    return written and tags.timestamp(written), True, reason
+
+
+def due(conn, ledger, args, role, actor, now=None):
+    """Computed from the desk's record, the operator's message times and the coverage rows."""
+    from thread_direct import audience
+    from thread_status import TRANSPORT_FIELDS, _history
+
+    if role != "desk":
+        raise ValueError(UNAUTHORIZED)
+    if set(args) - TRANSPORT_FIELDS:
+        raise ValueError(INVALID)
+    registry.require_enabled(conn)
+    now = now or datetime.now(timezone.utc)
+    covered = _coverage(conn)
+    started = conn.execute("""SELECT happened_at FROM v2_thread_filing_state
+        WHERE source='started' AND subject_stream='' AND subject_id=''""").fetchone()
+    threads, unknown, missed = [], [], []
+    for row in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.rowid",
+                            (ledger.composite_stream,)).fetchall():
+        identity = row["thread_id"]
+        if row["state"] != "open" or audience(conn, identity) is not None:
+            continue
+        try:
+            thread_home.require_ordinary(conn, identity)
+        except ValueError:
+            continue
+        flagged = {tuple(item) for item in conn.execute(f"""SELECT subject_kind,subject_stream,subject_id
+            FROM {enforcement.TABLE} WHERE thread_id=? AND missed_at IS NOT NULL""", (identity,))}
+        record = _record(conn, identity)
+        kept = _kept_open(record, now)
+        item = {"thread_id": identity, "title": row["title"], "reason": None, "operator_last_at": None,
+                "next_check": record and record["next_check"]}
+        known = kept or covered
+        try:
+            if flagged:
+                missed.extend({"thread_id": identity, "title": row["title"], **found} for found in enforcement.pending(
+                    conn, ledger, identity, actor, _history(conn, identity)[0], subjects=flagged, limit=None, strict=True))
+            if known and not kept:
+                item["operator_last_at"], known, item["reason"] = _left(
+                    conn, ledger, identity, actor, record, started, now)
+        except enforcement.SOURCE_ERRORS:
+            known = False
+        if not kept and record and record["next_check"] and tags.instant(record["next_check"]) <= now:
+            item["reason"] = "next_check"
+        if item["reason"]:
+            threads.append(item)
+        elif not known:
+            unknown.append(item)
+    lines = [f"{item['thread_id']} {item['reason']} {item['title']}" for item in threads]
+    lines += [f"{item['thread_id']} missed {item['missing_action']} {item['source']['subject_id']}" for item in missed]
+    lines += [f"{item['thread_id']} unknown {item['title']}" for item in unknown]
+    return {"threads": threads, "missed": missed, "unknown": unknown, "text": "\n".join(lines) or "No threads are due."}

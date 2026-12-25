@@ -8,10 +8,10 @@ from test_qa_dispatch_counter import LEAD, SPEC, state, send_msg, report_msg, is
 
 
 def test_send_commission_binds_generation_current_at_commission(monkeypatch):
-    """A lifecycle change before qa_admit must not persist the stale generation."""
+    """A reviewer reopened before qa_admit gets nothing meant for its predecessor; a new send reaches and binds it."""
 
     async def run():
-        store, sessions, _, comms, ledger, server = await state()
+        store, sessions, tmux, comms, ledger, server = await state()
         original = qa_dispatch.admit
         raced = False
 
@@ -35,7 +35,10 @@ def test_send_commission_binds_generation_current_at_commission(monkeypatch):
 
         monkeypatch.setattr(qa_dispatch, "admit", reopen_before_admit)
         try:
-            delivered = await comms.send(send_msg("qa1"))
+            refused = await comms.send(send_msg("qa1"))
+            assert (refused["delivery"], refused["reason"]) == ("not_landed", "stale_session_generation"), refused
+            assert not tmux.pastes
+            delivered = await comms.send(send_msg("qa1", request_id="send-qa1-again"))
             assert delivered["delivery"] == "landed"
             current = await store.fetch_session("localhost", "qa1")
             commission = (await issue(server, "show"))["commissions"][0]

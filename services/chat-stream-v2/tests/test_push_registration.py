@@ -33,3 +33,6 @@ def test_register_push_writes_v1_dynamo_shape_off_loop(monkeypatch) -> None:
         "device_name": "Example Device", "registered_at": "2026-09-02T15:00:00Z",
         "active": True, "ttl": 1_700_000_000 + PUSH_TTL_SECONDS,
     }}
+    asyncio.run(UIVerbs(None, None, None).register_push({"push_token": "TEST", "_auth_context": {
+        "operator_authenticated": True, "credential_id": "operator-phone"}}))
+    assert table.put_item.call_args.kwargs["Item"]["credential_id"] == "operator-phone"

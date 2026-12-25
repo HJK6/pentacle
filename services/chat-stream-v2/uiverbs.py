@@ -191,6 +191,9 @@ class UIVerbs:
             "active": True,
             "ttl": int(time.time()) + PUSH_TTL_SECONDS,
         }
+        if auth.get("operator_authenticated") and auth.get("credential_id"):
+            # Proves later that this phone belongs to the operator.
+            item["credential_id"] = str(auth["credential_id"])
         await asyncio.to_thread(
             lambda: boto3.resource("dynamodb", region_name=AWS_REGION)
             .Table(PUSH_TOKENS_TABLE).put_item(Item=item)

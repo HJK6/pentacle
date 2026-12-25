@@ -492,11 +492,17 @@ before publishing. For [a new idea](thread-ledger.md#start-a-new-idea-with-a-pla
 the assistant replies first and then assigns a planner. Acknowledge or answer
 each input the assistant owns within 60 seconds of landing.
 
+With `thread.home.route.mode` at `observe` or `on`, give every Home member
+[its mark](thread-ledger.md#hand-a-home-message-to-its-threads-lead). In `on`
+a message about one thread goes to that thread's lead. In both modes
+[a reply to a thread's line](thread-ledger.md#reply-to-a-line-in-home) does.
+
 Skip every input listed under `delegated`, including on a mixed pass.
 The [thread lead](thread-ledger.md#answer-a-delegated-message) posts and
 replies in the same chat and should acknowledge or answer within 60 seconds
 of receiving the copy. After 300 seconds of silence from the original
-landing, the next eligible check returns the duty to the assistant. Follow
+landing, the next eligible check returns the duty to the assistant. A duty
+from a mark has no such limit. Follow
 the [return notice](thread-ledger.md#return-a-message-to-the-assistant)
 before answering. An acknowledgment removes the silence deadline.
 

@@ -86,7 +86,7 @@ function createReportReview({ doc, host, asset, author, authorName, composer, wr
     function send() {
       if (!current.voice.submit()) void add(field.value.trim());
     }
-    current.voice = composer(form, { field, submit, send: add });
+    current.voice = composer(form, { box: current, field, submit, send: add });
     field.onkeydown = event => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();

@@ -91,3 +91,44 @@ def test_managed_claude_launch_turns_own_memory_off(tmp_path, provider, resume):
     else:
         assert "AUTO_MEMORY" not in command and "autoMemoryEnabled" not in command
         assert "--dangerously-bypass-approvals-and-sandbox" in command
+
+
+FILE_MENTIONS_OFF = " CLAUDE_CODE_DISABLE_FILE_MENTIONS=1"
+
+
+def _launch_command(tmp_path, machine, provider, *, platform="macos", resume=False, named=True):
+    home = tmp_path / "home"
+    account = Binding(provider, "primary", machine.name, str(home), "login-a", "browser-a", "/bin/echo", "fixture", platform)
+    extra = dict(resume_session_id="fixture-id", resume_jsonl_path=str(home / "projects" / "x.jsonl")) if resume else {}
+    return launch.build_launch(machine, provider=provider, tmux_session="mentions", launch_model="fixture-model",
+        launch_effort="high", account_binding=account if named else None, **extra).command
+
+
+@pytest.mark.parametrize("platform", ["macos", "wsl"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_managed_claude_launch_attaches_no_file_for_a_pasted_path(tmp_path, platform, resume):
+    machine = launch.local_machine("host-a", cwd=str(tmp_path), claude_bin="/bin/echo")
+    command = _launch_command(tmp_path, machine, "claude", platform=platform, resume=resume)
+    assert command.count(FILE_MENTIONS_OFF) == 1
+    assert FILE_MENTIONS_OFF in command.split(" /bin/sh -c ", 1)[0]
+
+
+def test_file_mention_switch_is_for_claude_seats_with_an_account_folder(tmp_path):
+    machine = launch.local_machine("host-a", cwd=str(tmp_path), codex_bin="/bin/echo", claude_bin="/bin/echo")
+    assert "FILE_MENTIONS" not in _launch_command(tmp_path, machine, "codex")
+    assert "FILE_MENTIONS" not in _launch_command(tmp_path, machine, "claude", named=False)
+
+
+@pytest.mark.parametrize("ssh_target", [None, "peer.example"])
+def test_machine_config_can_keep_file_mentions(tmp_path, monkeypatch, ssh_target):
+    from machines import _machine_from_dict
+    monkeypatch.setattr(launch.uuid, "uuid4", lambda: "fixture-session")
+    raw = {"name": "host-a", "ssh_target": ssh_target, "claude_bin": "/bin/echo", "cwd": str(tmp_path),
+           "projects_root": str(tmp_path / "projects")}
+    build = launch.machine_from_config if ssh_target else launch.local_machine_from_config
+    default, kept = (_launch_command(tmp_path, build(_machine_from_dict({**raw, **extra})), "claude")
+                     for extra in ({}, {"claude_file_mentions": True}))
+    # The variable is the only difference between the two commands.
+    assert default.count(FILE_MENTIONS_OFF) == 1 and default.replace(FILE_MENTIONS_OFF, "") == kept
+    with pytest.raises(ValueError, match="claude_file_mentions must be a boolean"):
+        _machine_from_dict({**raw, "claude_file_mentions": "yes"})

@@ -25,9 +25,19 @@ machine whose daemon starts it. On a machine with a paid Cursor plan:
    `agent status --format json`, which must show `"isAuthenticated": true`.
 3. Copy the complete installed release folder to
    `~/.local/share/pentacle/cursor/releases/<release>/` and record a tree digest.
-4. In that machine's entry in `~/.config/pentacle-stream/machines.json`, set
-   `cursor_agent_bin` to the absolute `cursor-agent` launcher inside the copy.
-5. Set `cursor_version` in the same entry to the copy's `--version` output.
+4. In the daemon's own machine entry (named as its `--local-host`, without
+   `ssh_target`), set `cursor_agent_bin` to the absolute `cursor-agent` launcher
+   inside the copy. The entries come from the first of these that is set for the
+   daemon: `PENTACLE_MACHINES_JSON` (the entries themselves), the file named by
+   `PENTACLE_MACHINES_FILE`, or `~/.config/pentacle-stream/machines.json`.
+5. Set `cursor_version` in the same entry to the copy's `--version` output. A
+   misspelled key is ignored without a message, so check both. Use the daemon's
+   Python and the same two settings, in `services/chat-stream-v2`:
+
+   ```sh
+   python -c 'import machines; print({m.name: (m.cursor_agent_bin, m.cursor_version) for m in machines.load_machines()})'
+   ```
+
 6. Optional: list the plan's models in `spawn_defaults.local.json` (see
    [Models](#models)).
 7. Restart the daemon.
@@ -132,7 +142,9 @@ paste. The provider comes from the live session registry, or from the stored
 row while boot adoption is still rebuilding the registry. Ctrl-C ends the
 running child's process group (TERM, then KILL after five seconds), records one
 interruption notice, and continues queued turns in order. Ctrl-C at idle keeps
-the seat open. `/exit` and EOF stop the child and close the REPL; other
+the seat open. An urgent message arrives whole but does not interrupt a running
+Cursor turn: it waits in the queue like any other, so press Stop first when it
+cannot wait. `/exit` and EOF stop the child and close the REPL; other
 slash-prefixed text is an ordinary prompt. Each turn has a 20-minute bound. The
 fixed turn command includes `--trust --force --workspace`, the chat's
 `--resume`, stream JSON, partial output, the launch model, and disabled

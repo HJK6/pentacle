@@ -150,7 +150,7 @@ def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(
         await native_event(h, SEAT_B, "Prior response", "assistant", "prior-final")
         prior = await h.store.fetch_session_event_tail(SEAT_B, limit=10)
         assert len(prior) == 1
-        await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+        await rpc(h, "thread.lead.set", thread_id=identity, stream=SEAT_B)
 
         async def register():
             await rpc(h, "thread.file", desk, thread_id=identity, home_lane=LANE,
@@ -269,7 +269,7 @@ def test_plus_chat_transport(tmp_path, monkeypatch, host, case):
         echo "$1" >> calls
         case "$1" in
           capture-pane) if test -f entered; then cat screen; else echo '❯ '; fi ;;
-          display-message) if test -f stuck; then echo '1 copy-mode'; fi ;;
+          display-message) if test -f stuck; then echo '1 copy-mode %1'; else echo '0 %1'; fi ;;
           load-buffer) cp "$4" staged ;;
           paste-buffer) cp staged pasted; test ! -f refuse-paste ;;
           send-keys) test "$4" = Enter; touch entered ;;

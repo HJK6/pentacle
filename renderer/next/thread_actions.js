@@ -2,7 +2,7 @@
 
 // Explicitly injected capability only. This module neither creates a bridge
 // nor establishes a principal. The owner must invalidate it on reconnect.
-const { createThreadReplayBackoff, decodeThreadRecord, threadRecordLookup, threadPendingLookup, decodeThreadPending } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
+const { createThreadReplayBackoff, decodeThreadRecord, threadRecordLookup, threadPendingLookup, decodeThreadPending, closedDecision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { prepareThreadAppend, createThreadStatusPreparer } = require('./thread_commands');
 
 function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRead = isCurrent,
@@ -58,33 +58,46 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
     check(saved, guard); onStarted(saved);
     return await deliver(command, saved, guard, onHandoff);
   }
-  async function startRecord(command, guard, onStarted, onHandoff) {
+  async function startRecord(command, guard, onStarted, onHandoff, claim = () => outbox.records.start(command.payload)) {
     check(command.payload, guard);
     if (!online()) return { state: 'not_submitted' };
-    const saved = await outbox.records.start(command.payload);
+    const saved = await claim();
     check(saved, guard); onStarted(saved);
     return deliver(command, saved, guard, onHandoff);
   }
   async function retryRecord({ intent, show, fresh, confirmed, onStarted = () => {}, onHandoff = () => {} }) {
     const guard = captureWrite(); check(intent, guard);
     if (confirmed !== true || intent.type !== 'thread_ledger.thread.append.v2') throw new Error('Explicit retry required');
-    return startRecord(prepareThreadAppend(intent, show, fresh), guard, onStarted, onHandoff);
+    const decision = closedDecision(show, intent.thread_id, intent.closed_decision);
+    const command = prepareThreadAppend({ ...intent, closed_decision: decision }, show, fresh);
+    return startRecord(command, guard, onStarted, onHandoff, () => outbox.records.reclaim(intent, decision));
   }
   const replayDue = createThreadReplayBackoff();
+  async function readRecord({ intent, state }) {
+    const request = threadRecordLookup(intent, nextId());
+    const response = await transport(request.type, request);
+    checkRead(intent);
+    const receiptRead = latestRead();
+    const result = await outbox.records.accept(request, response);
+    if (state === 'unknown' && ['saved', 'answered', 'dropped'].includes(result.state)) onConfirmed(intent.request_id, receiptRead);
+    checkRead(intent);
+    const missing = result.state === 'unknown' && decodeThreadRecord(response, request)?.state === 'unknown';
+    return { request, response, result, missing };
+  }
   async function lookupRecord(item, getShow) {
     checkRead(item.intent);
     if (!['unknown', 'saved'].includes(item.state)) throw new Error('Thread record lookup unavailable');
-    const request = threadRecordLookup(item.intent, nextId());
-    const response = await transport(request.type, request);
-    checkRead(item.intent);
-    const receiptRead = latestRead();
-    const result = await outbox.records.accept(request, response);
-    if (item.state === 'unknown' && ['saved', 'answered', 'dropped'].includes(result.state)) onConfirmed(item.intent.request_id, receiptRead);
-    checkRead(item.intent);
-    const missing = result.state === 'unknown' && decodeThreadRecord(response, request)?.state === 'unknown';
+    const { request, response, result, missing } = await readRecord(item);
     if (replayDue(request.original_request_id, missing) && getShow && online() && isCurrent(result.intent)) {
       const show = await getShow(item.intent.thread_id);
       const guard = captureWrite();
+      const decision = result.intent.closed_decision;
+      if (decision && show.revision && show.revision !== decision.expected_revision) {
+        // The service refuses the old revision from here on. The message can
+        // have caused the change, so only a miss read after it is proof.
+        const latest = await readRecord(result);
+        return latest.missing ? outbox.records.restoreUnsaved(result.intent) : latest.result;
+      }
       const current = await outbox.records.accept(request, response);
       if (current.state !== 'unknown' || !online()) return current;
       const command = prepareThreadAppend(current.intent, show, true);

@@ -28,6 +28,7 @@ import outcome_custody
 import question_guard
 import recurrence
 import review_runs as reviews
+import start_threads
 from cursor_admission import REFUSALS
 from message_envelopes import build_notice_body
 from sessions import VerbError
@@ -211,6 +212,7 @@ def _project_schedule(row: dict[str, Any] | None, *, include_prompt: bool = Fals
     value = dict(row)
     value.pop("account_owner_json", None)
     routing_schedule.project(value)
+    start_threads.project(value)
     value["owner_spec_ids"] = _decode(value.pop("owner_spec_ids_json", "[]"), [])
     value["owner_spec_provenance"] = _decode(
         value.pop("owner_spec_provenance_json", "[]"), []
@@ -251,6 +253,7 @@ def _project_recurring(row: dict[str, Any] | None, *, include_prompt: bool = Fal
     value = dict(row)
     value.pop("account_owner_json", None)
     routing_schedule.project(value)
+    start_threads.project(value)
     rule = _decode(value.pop("recurrence_json", "{}"), {})
     value["recurrence"] = rule
     value["tz"] = rule.get("tz")
@@ -332,6 +335,21 @@ def due_schedules(conn, now):
     return ready, changed
 
 
+def _refuse_without_connectors(msg: dict[str, Any], seat: dict[str, Any] | None) -> None:
+    """Schedules and seats without account tools do not mix; refused before anything is stored.
+
+    A schedule another seat made can still fire on such a seat: that start goes
+    through `SpawnCtl._connectors_off` like any other and never gets the tools."""
+    if msg.get("no_connectors") not in (None, False):
+        raise VerbError("no_connectors_schedule_unsupported",
+                        "a seat without account tools cannot be started by a schedule or a recurring rule; "
+                        "nothing was stored. Start it now instead, without a time")
+    if (seat or {}).get("no_connectors") not in (None, False):
+        raise VerbError("no_connectors_schedule_unsupported",
+                        "this seat runs without account tools, so it cannot create or change a schedule or a "
+                        "recurring rule; nothing was stored. Ask the seat that started it to do this")
+
+
 class WindowSchedule:
     def __init__(
         self,
@@ -399,6 +417,16 @@ class WindowSchedule:
         rows = await self.store.submit(op)
         projected = await asyncio.gather(*(self._schedule_transport_row(row) for row in rows))
         return [row for row in projected if row is not None]
+
+    async def _start_thread(self, msg: dict[str, Any], row: dict[str, Any] | None = None) -> str | None:
+        """The thread choice this request stores with its schedule. An edit without one keeps the row's."""
+        starts = getattr(self.spawnctl, "start_threads", None)
+        if starts is None:
+            return None
+        if refusal := await starts.refusal(msg, row):
+            raise refusal
+        kept = starts.record(msg, row)
+        return _compact(kept) if kept else None
 
     async def _broadcast_schedule_lifecycle(self, event: str, schedule_id: str) -> None:
         if self.broadcast is None:
@@ -774,6 +802,7 @@ class WindowSchedule:
         # Objective resolution is lineage-aware and needs the parent, computed below.
         request_id = _valid_uuid(msg.get("request_id"))
         kind, actor, seat = await self._actor(msg)
+        _refuse_without_connectors(msg, seat)
         auth = msg.get("_auth_context") or {}
         owner_generation = str(auth.get("session_generation") or "")
         if kind != "seat" or owner_generation != str((seat or {}).get("session_generation") or ""):
@@ -834,6 +863,7 @@ class WindowSchedule:
         )
         if replay is not None:
             return replay
+        start_thread = await self._start_thread(msg)
         routing_schedule.validate_request(msg)
         guard_template = (await self.question_guard.prepare_binding(
             msg, actor=actor, generation=str(auth.get("session_generation") or ""))
@@ -1002,6 +1032,9 @@ class WindowSchedule:
                         routing_schedule.verify_template(conn, routing)
                         conn.execute("UPDATE v2_schedules SET routing_template_json=? WHERE schedule_id=?",
                                      (_compact(routing), schedule_id))
+                    if start_thread is not None:
+                        conn.execute("UPDATE v2_schedules SET start_thread_json=? WHERE schedule_id=?",
+                                     (start_thread, schedule_id))
                     if guard_template is not None:
                         # Schedule and binding commit together or not at all. The row
                         # starts held on its question, so a poll has nothing to announce.
@@ -1176,13 +1209,15 @@ class WindowSchedule:
         pause = row.get("routing_pause_code")
         if row.get("state") != "pending" and not (pause and row.get("state") == "retry_pending"):
             raise VerbError("invalid_transition", "reschedule requires pending")
+        start_thread = await self._start_thread(msg, row)
         fires_at = _parse_time(msg.get("fires_at_utc"))
         timestamp = _now()
         result = await self._schedule_mutation(
             msg, row, phase="row_committed", kind=kind, actor=actor,
             update="fires_at_utc=?,generation=generation+1,updated_at=?" + (
                 ",state='pending',routing_pause_code=NULL,last_error_code=NULL" if pause else ""
-            ), values=(fires_at, timestamp),
+            ) + (",start_thread_json=?" if start_thread else ""),
+            values=(fires_at, timestamp, *([start_thread] if start_thread else [])),
             result_type="schedule.reschedule.ok",
             expected_states=(str(row["state"]),),
         )
@@ -1443,6 +1478,8 @@ class WindowSchedule:
         else:
             spawn_msg.update(provider=schedule["resolved_provider"], model=schedule["resolved_model"],
                              effort=schedule["resolved_effort"])
+        if schedule.get("start_thread_json"):
+            spawn_msg["_start_thread"] = json.loads(schedule["start_thread_json"])
         spawn_msg = {key: value for key, value in spawn_msg.items() if value is not None}
         if not oracle_error and self.reviews_ready and schedule.get("owner_service_actor") == RECURRING_OWNER:
             oracle_error = await self.store.submit(lambda c: reviews.dispatch_error(c, schedule, _now()))
@@ -2288,6 +2325,7 @@ class WindowSchedule:
     async def recurring_create(self, msg: dict[str, Any]) -> dict[str, Any]:
         request_id = _valid_uuid(msg.get("request_id"))
         kind, actor, seat = await self._actor(msg)
+        _refuse_without_connectors(msg, seat)
         if kind not in {"seat", "service"}:
             raise VerbError("not_authorized", "recurring owner must be a seat or service actor")
         replay = await self._mutation_replay(
@@ -2295,6 +2333,7 @@ class WindowSchedule:
         )
         if replay is not None:
             return replay
+        start_thread = await self._start_thread(msg)
         name = self._recurring_name(msg.get("name"))
         rule = self._recurring_rule(msg)
         creator = actor if kind == "seat" else None
@@ -2312,6 +2351,7 @@ class WindowSchedule:
             "recurrence_json": _compact(rule), "next_fire_at_utc": next_fire,
             "created_by_stream_id": creator, "generation": 1,
             "created_at": timestamp, "updated_at": timestamp, **template,
+            **({"start_thread_json": start_thread} if start_thread else {}),
         }
         recovery_subset = self._explicit_recovery_selection(
             normalize_spec_ids(msg.get("spec_ids"), msg.get("spec_id")),
@@ -2481,6 +2521,7 @@ class WindowSchedule:
 
     async def recurring_update(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, seat = await self._actor(msg)
+        _refuse_without_connectors(msg, seat)
         if msg.get("request_id"):
             replay = await self._mutation_replay(
                 msg, phase="routing_update", surface="schedule", actor_kind=kind, actor_id=actor,
@@ -2498,6 +2539,8 @@ class WindowSchedule:
         assignments: dict[str, Any] = {}
         recovery_proof = None
         recompute = None
+        if start_thread := await self._start_thread(msg, row):
+            assignments["start_thread_json"] = start_thread
         if "name" in msg:
             assignments["name"] = self._recurring_name(msg.get("name"))
         if any(key in msg for key in RECURRING_SCHEDULE_KEYS):
@@ -3071,6 +3114,9 @@ class WindowSchedule:
                         (rule["routing_template_json"], qa.get("qa_spec_id"), qa.get("qa_surface"),
                          qa.get("qa_cycle"), qa.get("qa_owner_generation"), schedule_id),
                     )
+                if rule.get("start_thread_json"):
+                    conn.execute("UPDATE v2_schedules SET start_thread_json=? WHERE schedule_id=?",
+                                 (rule["start_thread_json"], schedule_id))
                 self._insert_receipt_tx(
                     conn, request_id=request_id, phase="row_committed", surface="schedule",
                     verb="schedule.recurring.materialise", actor_kind="service", actor_id=RECURRING_OWNER,

@@ -14,7 +14,8 @@ LIMIT = "account_control_limit_reached"
 PARENT = "account_control_parent"
 CHILD = "account_control_child"
 SUMMARY = "account_control_summary"
-PRIMARY_KINDS = frozenset({EXEMPT, SPAWN_REFUSED, INPUT_REFUSED, CLOSED_INPUT, LIMIT, SUMMARY})
+SHARED_RULES = "account_shared_rules_missing"
+PRIMARY_KINDS = frozenset({EXEMPT, SPAWN_REFUSED, INPUT_REFUSED, CLOSED_INPUT, LIMIT, SUMMARY, SHARED_RULES})
 NOTICE_KINDS = PRIMARY_KINDS | {PARENT, CHILD}
 
 
@@ -46,6 +47,14 @@ def exempt(conn, recipient, seat, provider, pool, revision, *, pending_recipient
     enqueue(conn, EXEMPT, (stream, generation, provider, pool, revision), recipient,
             f"{stream} is exempt on the restricted {provider} account {pool}. Plan its move to an allowed account.",
             source=stream, pending_recipient=pending_recipient)
+
+
+def shared_rules(conn, recipient, binding, finding):
+    """One notice per account folder, however many seats start on it."""
+    state = "has no CLAUDE.md" if finding == "missing" else "has a CLAUDE.md link that leads nowhere"
+    enqueue(conn, SHARED_RULES, (binding.host, binding.home), recipient,
+            f"Claude seats on {binding.host} start without the shared rules: the account folder {binding.home} {state}. "
+            "Link it to the CLAUDE.md of the normal Claude folder on that machine. This folder is reported once.")
 
 
 def recipient_launch_pending(conn, stream, generation):

@@ -15,7 +15,7 @@ async function setup(t, data = publication(), dictation) {
   const host = $('aside');
   let shown;
   data.notice.question.spec_id = 'spec-a';
-  const control = createQuestions({ document, notifications: [data.notice], storage: null, cc, dictation, buildId: 'build-17',
+  const control = createQuestions({ document, notifications: [data.notice], storage: null, cc, dictation: dictation && { ...dictation, take: () => dictation }, buildId: 'build-17',
     inventory: { lanes: [{ lane_id: 'lane-a', title: 'Fleet', members_total: 1, progress: { members: [{ spec_id: 'spec-a', title: 'Rollout' }] } }] },
     report: { open(key) { shown = key; return host; }, showing: () => shown, close() { shown = null; host.replaceChildren(); } } });
   t.after(() => { control.dispose(); window.close(); });

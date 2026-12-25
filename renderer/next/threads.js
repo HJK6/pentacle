@@ -15,7 +15,6 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
   const rowIds = new WeakMap(), groupKeys = new WeakMap();
   const expanded = browseState.expanded ??= new Set();
   const listScroll = browseState.scroll ??= { recent: 0, lane: 0 };
-  const drafts = new Map();
   const composerDrafts = new Map();
   let threads = [], selected = null, order = switchFrom ? 'recent' : (browseState.order || 'recent'), maximized = false;
   let listBody = null, tabButtons = new Map();
@@ -230,15 +229,14 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
     summaryView.setEnabled(!thread.historyRevoked);
     if (thread.historyRevoked) { compose.hidden = true; return; }
     if (typeof mountDraftComposer === 'function') {
-      composer = mountDraftComposer(compose, thread, composerDrafts);
+      composer = mountDraftComposer(compose, thread, composerDrafts, historyChat);
       const note = composerNote === undefined ? 'Sending is unavailable.' : composerNote;
       if (note) compose.append(el('span', 'threads-compose-note', note));
       return;
     }
-    const input = el('textarea', '', ''); input.placeholder = `Message ${thread.title}`;
-    input.setAttribute('aria-label', `Draft for ${thread.title}`); input.value = drafts.get(thread.id) || '';
-    input.addEventListener('input', () => drafts.set(thread.id, input.value));
-    compose.append(input, el('span', 'threads-compose-note', 'Sending is unavailable.'));
+    composer = historyChat.compose({ host: compose, streamId: '', draftKey: `thread:${thread.id}`, drafts: composerDrafts,
+      draftOnly: true, placeholder: `Message ${thread.title}`, env: doc.defaultView });
+    compose.append(el('span', 'threads-compose-note', 'Sending is unavailable.'));
   }
   function paint() {
     rememberScroll(); rememberHistoryPosition(); listBody = null; tabButtons = new Map();
@@ -291,7 +289,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
       summaryView?.destroy();
       historyChat?.destroy();
       const cleanup = composer?.dispose?.();
-      drafts.clear(); composerDrafts.clear(); threads = []; selected = null; root.replaceChildren();
+      composerDrafts.clear(); threads = []; selected = null; root.replaceChildren();
       return cleanup;
     },
   };

@@ -40,6 +40,17 @@ clients may ignore them:
   `status_card.updates`, oldest first. `status_card.updates_total` is present
   only when there are more. Read the whole log with `inspect_stream` and
   `event_tail: 0`. Other clients keep the complete log.
+- `no_connectors` on `spawn` starts a Claude seat without account tools; full
+  session rows show it. `schedule.insert`, `schedule.recurring.create` and
+  `schedule.recurring.update` refuse it; the other schedule verbs do not read it.
+  Old daemons ignore it and start the seat with every tool, so first offer
+  `seat_no_connectors_v1` in an RPC hello and send the start only when the `ready`
+  frame confirms it.
+  [What it does and refuses](../services/agent-orch/README.md#start-a-claude-seat-without-account-tools).
+- `thread_ledger.labels.read`, advertised by the snapshot capability
+  `thread_labels_v1` to an unscoped registered operator, reads the thread names
+  and colors of loaded history rows
+  ([Read the ledger](thread-ledger.md#read-the-ledger)).
 - `session_generation` on `request_stream_events` success frames
   ([Event backfill](#event-backfill)), advertised by the snapshot capability
   `history_session_generation: true`.
@@ -403,6 +414,42 @@ household store. The daemon keeps no household state, cache or broadcast.
   `unknown_outcome` the client reads back with `household.snapshot` instead of resending.
 - **Routines.** Additive `routines` rows come from `GET /routines` with the same neutral scope/author mapping; the read is required for a successful refresh. They carry the known `next_due`, `paused` and `item_id`, not a forecast series. Older clients ignore this field.
 - **Bounds.** Eight concurrent GETs per snapshot, 5 s per call, 8 s overall, all-or-nothing.
+
+## Message recipient
+
+A `send` or `tell` belongs to the session that holds the addressed name when the
+daemon takes the message. The daemon notes that session's creation time and
+generation itself and ignores such a value from a client. A verified handoff
+successor still gets the message. If another session has taken the name, the
+daemon answers `stale_session_generation` and sends nothing. This refusal is
+final for the message ID: a repeat gets the same answer, so write to the new
+session with a new message. A message to the front desk as a role keeps
+following the role; there the refusal is `assistant_binding_stale` with
+`retryable: true`, and the same ID may be used again.
+
+Input goes to one tmux pane ID inside the named session, not to the name alone.
+The daemon reads the pane ID, loads the text, looks at the session once more and
+only then pastes and presses Enter in that pane. An urgent message's Escape has
+the same look before it. When tmux answers that the pane or the session is gone,
+nothing was sent and the refusal above applies; an empty answer to the pane query
+says the same. An unreachable tmux or host, or any other answer without a pane
+ID, proves nothing about the recipient: the message fails with `paste_failed`,
+and this is not final. Before the paste it also counts as not started. The same
+order applies on a remote host.
+
+An operator's `send` written in a thread can carry
+`expected_chat: {thread_id, generation}`. The daemon then takes it only while
+the addressed session, in that generation, is this thread's registered Chat.
+Otherwise it answers `thread_chat_stale` and sends nothing to anyone. A
+malformed field is a `bad_request`, and from any other caller the field is
+refused with `thread_chat_unauthorized`. The check runs again at the pane. A repeat
+with the same ID, text, files and thread returns the first receipt, also after
+the thread has another lead; a receipt that says `not_landed` is no such
+answer. Without the field a session that is no thread's Chat gets the message
+as ordinary input. An older daemon ignores the field, so a client keeps its own
+check before the send. A committed voice send carries the field in its
+`send_mandate`. A daemon that takes the field in both tells an authenticated
+operator so with the snapshot capability `expected_chat_v1: true`.
 
 ## Session interrupt
 

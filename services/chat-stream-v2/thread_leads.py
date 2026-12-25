@@ -1,7 +1,7 @@
 """Thread leads are derived from immutable events, including after a custody move."""
 
 from store_assistant_binding import _seat_conn
-from store_host_transfer import authority_state
+from store_host_transfer import authority_state, transferred_seats
 import store_work_lanes
 import thread_tags as tags
 from thread_lifecycle import LEAD_RELEASE_EVENTS, STATE_EVENTS, scheduled_deferral
@@ -75,16 +75,45 @@ def lead_thread_of(conn, stream_id):
     return found
 
 
-def seat_active(conn, stream_id, generation):
-    seat = _seat_conn(conn, stream_id)
+def _seat_open(seat, generation):
     return (seat is not None and seat["status"] == "open" and seat["closed_at"] is None
-            and generation is not None and seat["session_generation"] == generation
+            and generation is not None and seat["session_generation"] == generation)
+
+
+def seat_active(conn, stream_id, generation):
+    return (_seat_open(_seat_conn(conn, stream_id), generation)
             and authority_state(conn, stream_id, generation) is None)
 
 
 def qualifies(conn, thread_id):
     lead = current_lead(conn, thread_id)
     return lead is not None and lead_may_read(conn, lead["stream_id"], lead["generation"], thread_id)
+
+
+def qualified_leads(conn, stream):
+    """Every current lead that `qualifies` accepts, read together for a list.
+
+    Only a work lane and a seat that a host transfer names need their own check."""
+    seats = {row["stream_id"]: row for row in conn.execute("""SELECT s.host || ':' || s.session_name AS stream_id,
+        s.status,s.closed_at,g.generation AS session_generation FROM sessions s
+        LEFT JOIN v2_session_generations g USING(host,session_name) WHERE s.status='open'""")}
+    lanes = {row["accountable_thread_id"]: row for row in store_work_lanes.open_accountable_lanes_conn(conn)}
+    moved = transferred_seats(conn)
+    result = {}
+    for row in conn.execute(_CURRENT + " AND t.stream_id=?", (stream,)).fetchall():
+        try:
+            lead = _binding(row)
+        except ThreadLeadError:
+            continue
+        sid, generation = lead["stream_id"], lead["generation"]
+        if lane := lanes.get(row["thread_id"]):
+            accepted = store_work_lanes.lane_executor_conn(conn, lane) == lead
+        else:
+            accepted = _seat_open(seats.get(sid), generation) and (
+                sid not in moved or authority_state(conn, sid, generation) is None)
+        if accepted:
+            result[row["thread_id"]] = lead
+    return result
 
 
 def lead_may_read(conn, actor, generation, thread_id):
@@ -126,6 +155,8 @@ def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, acto
             WHERE source='desk_chat_started' AND subject_stream=? AND subject_id=?""",
             (tags.send_receipt_high_water(conn), stream_id, thread_id))
     sync_accountable_staffing_conn(conn, thread_id, sequence, actor, actor_generation, handoff=handoff)
+    from thread_home_route import follow_lead
+    follow_lead(conn, thread_id, stream_id, generation)
     return sequence
 
 

@@ -140,7 +140,8 @@ def test_plain_send_makes_the_counted_writer_round_trips(tmp_path):
 def test_urgent_send_adds_one_guard_for_the_escape(tmp_path):
     reply, names = run_send(tmp_path, FakeTmux(), urgent=True)
     assert reply["submission_confirmed"] is True, reply
-    assert len(names) == PLAIN + GUARD, "\n".join(names)
+    # Before the key, one look at the recipient; a file-backed Store reads it off the writer.
+    assert len(names) == PLAIN + GUARD + 1, "\n".join(names)
 
 
 #: An operator send through Comms (dispatch adds no actor reads for operators):

@@ -66,7 +66,9 @@ def hosted_dashboard_frame_policy():
     policy = hosted_dashboard_policy()
     return None if policy is None else {**policy, "dashboardEmbed": True}
 from _shared.report_payload_v1 import is_advisor_rule_report
-from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
+from comms import (
+    ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, note_recipient, validate_send_attachments,
+)
 from send_timing import send_counter
 from tmux_transport import sanitize_injectable
 from ingest import BROADCAST_FAILED
@@ -490,6 +492,8 @@ class ServerHooks:
     resolve_named_contact: Callable[[str, str, Any], Awaitable[str]] | None = None
 
 
+# Frames about threads in the assistant chat. Only an unscoped, registered operator receives them.
+ORIGIN_FRAMES = frozenset({"assistant.thread_origins.changed", "message.duty"})
 # Each client has a bounded broadcast queue drained by one writer task. Overflow
 # coalesces full state; append-only chat events on a stuck client disconnect it.
 CLIENT_SEND_QUEUE_MAX = int(os.environ.get("PENTACLE_CLIENT_SEND_QUEUE_MAX", "256"))
@@ -561,6 +565,8 @@ class _EncodedFrame:
     event_count: int = 0
     wire_bytes: int = 0
     origin_guard: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
+    # Sent instead when the guard refuses. Without it only the optional origins are taken out.
+    refusal: _EncodedFrame | None = field(default=None, compare=False, repr=False)
 
 
 def _strip_thread_origin_facts(event):
@@ -591,6 +597,8 @@ def _strip_unread_raw_copies(event):
 def _check_frame_origins(frame: _EncodedFrame) -> _EncodedFrame:
     if frame.origin_guard is None or frame.origin_guard():
         return frame
+    if frame.refusal is not None:
+        return frame.refusal
     # Preserve the encoded frame's events, order and cursor. Withdrawing only
     # optional metadata also keeps the original event/frame byte budget valid.
     value = json.loads(frame.payload)
@@ -2229,6 +2237,13 @@ class Server:
         return bool(credential and not credential.get("revoked_at") and not credential.get("scope")
                     and credential.get("client_kind") == trust.client_kind)
 
+    def _thread_labels_enabled(self, websocket):
+        composite = self.assistant_composite
+        return bool(getattr(self, "thread_ledger", None) is not None and getattr(composite, "enabled", False)
+                    and composite.config.name == primary_assistant_name() and composite.config.direct_primary
+                    and self._origin_invalidation_authorized(websocket)
+                    and self.shows_stream({"_client_websocket": websocket}, composite.config.stream_id))
+
     async def broadcast(self, frame: dict[str, Any]) -> None:
         """Project a top-level frame for each connected client before enqueue."""
         frame_type = str(frame.get("type") or "")
@@ -2257,7 +2272,7 @@ class Server:
             tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool], list[Any],
         ] = {}
         origin_credentials = None
-        if frame_type == "assistant.thread_origins.changed":
+        if frame_type in ORIGIN_FRAMES:
             try:
                 origin_credentials = (await asyncio.to_thread(self.operator_credential_registry.load)).credentials
             except (OSError, ValueError):
@@ -2465,7 +2480,7 @@ class Server:
                             # Projection may predate a proof rejection while
                             # this queued frame waits for the send lock.
                             if (websocket in self._operator_rejected or
-                                    (_frame_type == "assistant.thread_origins.changed"
+                                    (_frame_type in ORIGIN_FRAMES
                                      and not self._origin_invalidation_authorized(websocket))):
                                 continue
                             with self._diag_send(websocket, frame, _frame_type, broadcast=True):
@@ -3018,6 +3033,7 @@ class Server:
                 dispatch_msg["_client_websocket"] = websocket
             if verb in {
                 "hello", "ping", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
+                "thread_ledger.labels.read",
                 "work.item.seats", "work.lane.state",
                 "work_lanes.updates", "work_lanes.updates.seen",
                 # Upload verbs carry the owning connection so an interrupted
@@ -3783,6 +3799,14 @@ class Server:
             session, include_subagents, opened_by_host_ids, include_assistant_composite,
         )
 
+    def shows_stream(self, msg: dict[str, Any], stream_id: str) -> bool:
+        """Whether the requesting connection is shown this stream, for its history and what belongs to it."""
+        include_subagents, opened_by_host_ids, _excluded, _events_mode = self._subscription_for_message(msg)
+        return self._stream_is_visible_to_client(
+            stream_id, include_subagents, opened_by_host_ids,
+            self._assistant_composite_capable_for_message(msg),
+        )
+
     def _filter_sessions_for_client(
         self,
         sessions: list[dict[str, Any]],
@@ -4104,7 +4128,7 @@ class Server:
             ):
                 return None
         if frame_type in {"working.state", "completion.report", "session.died", "send.receipt.get.ok",
-                          "assistant.thread_origins.changed"}:
+                          *ORIGIN_FRAMES}:
             stream_id = str(payload.get("stream_id") or payload.get("from_stream_id") or "")
             if stream_id and not self._stream_is_visible_to_client(
                 stream_id, include_subagents, opened_by_host_ids,
@@ -4440,6 +4464,11 @@ class Server:
                 frames[0]["capabilities"] = {"assistant_composite_v1": True}
             if self._lane_updates_enabled(msg):
                 frames[0].setdefault("capabilities", {}).update(work_lanes_v1=True, work_lane_updates_v1=True)
+            asked = msg.get("capabilities")
+            if self.spawnctl is not None and isinstance(asked, dict) and asked.get("seat_no_connectors_v1") is True:
+                # Answered only when asked: an older daemon ignores `no_connectors`,
+                # so the CLI sends such a start only after this answer.
+                frames[0].setdefault("capabilities", {})["seat_no_connectors_v1"] = True
             if str(subscribe.get("mode") or "").lower() != "rpc" and "hosts.stats" not in exclude_event_types:
                 frames.append(self.hosts_stats_frame())
             return frames
@@ -4495,6 +4524,12 @@ class Server:
             "capabilities": {
                 "close_expected_generation": True,
                 "history_session_generation": True,
+                # Only to a caller whose send may carry the field, typed or spoken.
+                **({"expected_chat_v1": True} if (
+                    getattr(self.store, "registered_chat", None) is not None
+                    and self._operator_authenticated(websocket)
+                    and not (msg.get("_auth_context") or {}).get("token_verified")
+                ) else {}),
                 **({} if mobile_summary else {"summary_source_event": True}),
                 **({"error_alerts_v1": True,
                     **({"outbound_commit_v1": True} if self.error_alerts.finisher is not None else {})}
@@ -4511,6 +4546,7 @@ class Server:
                 **({"assistant_composite_v1": True} if self._any_composite_enabled() else {}),
                 **({"work_lanes_v1": True} if self.work_lanes is not None else {}),
                 **({"work_lane_updates_v1": True} if self._lane_updates_enabled(msg) else {}),
+                **({"thread_labels_v1": True} if self._thread_labels_enabled(websocket) else {}),
             },
             "error_reporting_credential_id": (msg.get("_auth_context") or {}).get("credential_id") if self.error_alerts is not None and self._operator_authenticated(websocket) and not (msg.get("_auth_context") or {}).get("token_verified") else None,
             "sessions": snapshot_sessions,
@@ -5066,6 +5102,7 @@ class Server:
         if "advisor_rule_message_id" in msg:
             return await self.comms.tell_advisor_rule(
                 msg, composite=self._front_desk_composite(), lane_rulings=self.lane_rulings)
+        msg = note_recipient(self.sessions, msg)
         if _is_primary_alias(msg.get("to_stream_id")):
             return await self._alias_tell(msg)
         host, name = await self.sessions.resolve(msg)
@@ -5394,6 +5431,9 @@ class Server:
         from provider_accounts import AccountError, reject_overrides
         try: reject_overrides(msg)
         except AccountError as exc: raise VerbError(str(exc), str(exc), **exc.context) from None
+        from thread_chat import expected_chat as read_expected_chat
+        expected_chat = read_expected_chat(msg)
+        msg = note_recipient(self.sessions, msg)
         msg, desk_label, desk_map_ok = desk_stamp.stamp_with_label(msg)
         desk_dispatch = desk_label is not None
         # Desk credentials are identified by the map. Before rollout, verify
@@ -5411,6 +5451,8 @@ class Server:
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         composite = self._composite_for(stream_id)
         if composite is not None:
+            if expected_chat is not None:
+                raise VerbError("thread_chat_stale", "The assistant is no thread's Chat", phase="not_started")
             if auth.get("dot_principal"):
                 # Attributed external handoff to the CURRENT assistant binding, not an
                 # operator grant; bypasses the operator-only composite intake.
@@ -5497,9 +5539,20 @@ class Server:
         direct_msg.pop("_assistant_composite_backend_dispatch", None)
         direct_msg.pop("_thread_public_delivery", None)
         direct_msg.pop("_registered_chat", None)
-        if auth.get("operator_authenticated") and auth.get("operator_principal") and self.store.registered_chat is not None:
-            direct_msg["_registered_chat"] = await self.store.registered_chat.ingress(
-                self.store, stream_id, auth["operator_principal"], msg.get("expected_session_generation"))
+        operator = auth.get("operator_principal") if auth.get("operator_authenticated") else None
+        if expected_chat is not None and self.store.registered_chat is None:
+            raise VerbError("thread_chat_stale", "Chat registration unavailable", phase="not_started")
+        if operator and self.store.registered_chat is not None:
+            try:
+                binding = await self.store.registered_chat.ingress(
+                    self.store, stream_id, operator, msg.get("expected_session_generation"), expected_chat)
+            except VerbError:
+                # A repeated message gets its first receipt, also after its thread changed the lead.
+                replay = await self.comms.replayed_send(msg, stream_id, expected_chat)
+                if replay is None:
+                    raise
+                return replay
+            direct_msg["_registered_chat"] = binding
         direct_msg[_INGRESS_ROUTE] = True
         # Routine backend-ingress suppression applies to a composite's hidden
         # backend seats (the primary's astra/luna); resolve the owning composite for the
@@ -6656,11 +6709,7 @@ class Server:
             recovered_history = await self.store.chat_history_readable(stream_id, history_generation)
             if not recovered_history and not await self._work_lane_history_readable(msg, stream_id, auth):
                 raise VerbError("unknown_session", "Unknown transcript generation")
-        include_subagents, opened_by_host_ids, _excluded, _events_mode = self._subscription_for_message(msg)
-        if not private and not self._stream_is_visible_to_client(
-            stream_id, include_subagents, opened_by_host_ids,
-            self._assistant_composite_capable_for_message(msg),
-        ) and not recovered_history and not await self._work_lane_history_readable(msg, stream_id, auth):
+        if not private and not self.shows_stream(msg, stream_id) and not recovered_history and not await self._work_lane_history_readable(msg, stream_id, auth):
             raise VerbError("unknown_session", "Unknown or inactive session")
         raw_limit = msg.get("limit")
         try:

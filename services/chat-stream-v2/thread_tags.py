@@ -27,11 +27,17 @@ APPEND_V2 = "thread.append.v2.enabled"
 ASSET_WRITES = "thread.assets.writes"
 EVOLUTION = "thread.evolution.writes"
 LANE_OWNERSHIP = "thread.lane.ownership"
+START_REQUIRE = "thread.start.require.mode"
 PLANNER = "thread.new_idea.planner"
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
 LEAD_PUBLISH_MODE = "thread.lead.publish.mode"
+# Whether a marked Home message goes to its thread's lead. A write of observe or on names a ruling.
+HOME_ROUTE = "thread.home.route.mode"
 STATUS_ENFORCEMENT = "thread.status.enforcement.enabled"
+# off, on, or the thread IDs of a trial.
+CLOSE_CHECK = "thread.close.check"
+CLOSE_NOTICE = "thread.close.notice"
 # Turning this off drains frozen passes and restores compatibility for new input.
 ENFORCE = "thread.first_reply_enforcement"
 FILING = "thread.filing.enabled"
@@ -65,9 +71,12 @@ DEFAULTS = {
     ASSET_WRITES: "off",
     EVOLUTION: "off",
     LANE_OWNERSHIP: "off",
+    START_REQUIRE: "off",
     PLANNER: "claude/claude-fable-5-2/high",
-    LEAD_PUBLISH_MODE: "off",
+    LEAD_PUBLISH_MODE: "off", HOME_ROUTE: "off",
     STATUS_ENFORCEMENT: "off",
+    CLOSE_CHECK: "off",
+    CLOSE_NOTICE: "off",
     REQUIRED: "off", KINDS: "goal,lane", ENFORCE: "off", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
@@ -224,6 +233,11 @@ def setting_value(name, value):
         if value in {"off", "enforce"}:
             return value
         raise ValueError("thread_setting_invalid")
+    if name == CLOSE_CHECK and value not in {"on", "off"}:
+        threads = value.split(",")
+        if len(set(threads)) == len(threads) and all(THREAD_ID.fullmatch(thread) for thread in threads):
+            return value
+        raise ValueError("thread_setting_invalid")
     if name == PLANNER:
         parts = value.split("/")
         if len(parts) in (3, 4) and all(part.strip() for part in parts):
@@ -244,7 +258,7 @@ def setting_value(name, value):
         elif re.fullmatch(r"[1-9][0-9]{0,5}", value) and CHECK_INTERVAL_RANGE[0] <= int(value) <= CHECK_INTERVAL_RANGE[1]:
             return value
         raise ValueError("thread_setting_invalid")
-    if (name == LEAD_MODE and value == "observe" or name == LANE_OWNERSHIP and value == "prepare"
+    if (name in (LEAD_MODE, HOME_ROUTE) and value == "observe" or name == LANE_OWNERSHIP and value == "prepare"
             or name == PROTECTED_HOME and value == "paused"):
         return value
     if name != KINDS:
@@ -301,6 +315,9 @@ def set_setting(conn, name, value, *, host=None):
             name in {ENFORCE, PROTECTED_HOME, APPEND_V2, FILING} and value != "on"
             or name == KINDS and not {"thread", "idea"} <= set(value.split(","))):
         raise ValueError("home_discussion_disable_first")
+    if name == STATUS_ENFORCEMENT and value == "off" and setting(conn, CLOSE_CHECK) != "off":
+        # The close check reads the counted messages.
+        raise ValueError("thread_close_check_disable_first")
     if name == LANE_OWNERSHIP and value == "on":
         from store_work_lanes import require_accountable_lane_census
         require_accountable_lane_census(conn)
@@ -1103,7 +1120,7 @@ def classified_sets(conn, stream_id, inputs):
 
 
 def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_present,
-                        none_reason=None, none_reason_present=False, deferred_at=None, derived_none=False):
+                        none_reason=None, none_reason_present=False, deferred_at=None, derived_none=False, accepted=False):
     subject = ("publication", stored["stream_id"], stored["publication_key"])
     required = setting(conn, REQUIRED) == "on"
     if not stored["duplicate"]:
@@ -1111,7 +1128,7 @@ def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_p
         targets, reason = validate_publication_tags(
             conn, tags, tags_present=tags_present, none_reason=none_reason,
             none_reason_present=none_reason_present, required=required and not deferred_at and not derived_none,
-            accepted=bool(deferred_at or payload.get("classified_set")))
+            accepted=bool(accepted or deferred_at or payload.get("classified_set")))
         if targets is not None:
             add_tags(conn, publication_entry(conn, stored, event=stored["event"]), targets,
                      origin="publish", actor=actor, generation=generation, none_reason=None if derived_none else reason)

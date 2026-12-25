@@ -337,6 +337,9 @@ def _live_seat(row: dict[str, Any] | None, *, target: bool = False) -> None:
         raise ValueError("assistant_rebind_target_closed" if target else "assistant_rebind_actor_closed")
     if not row["session_generation"]:
         raise ValueError("assistant_rebind_generation_unavailable")
+    if target and row.get("no_connectors", 0) != 0:
+        # Its replacement would start with the account's tools.
+        raise ValueError("assistant_rebind_target_no_connectors")
 
 
 def _configured_spec_authorized(
@@ -1117,18 +1120,21 @@ class AssistantBindingStoreMixin:
 
     async def fail_closed_assistant_routes(self, *, stream_id: str, target_stream_id: str,
                                            target_generation: str) -> int:
+        from thread_home_route import exclude_open
+
         def _op(conn: sqlite3.Connection) -> int:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                # A message its thread's lead still answers does not depend on the desk's seat.
                 changed = conn.execute(
-                    "UPDATE v2_assistant_composite_routes SET delivery_state='failed',"
+                    "UPDATE v2_assistant_composite_routes AS r SET delivery_state='failed',"
                     "error_code='assistant_target_closed',updated_at=? "
                     "WHERE stream_id=? AND route_target=? AND route_target_generation=? "
                     "AND routing_state='resolved' AND COALESCE(delivery_state,'')!='failed' "
                     "AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p "
-                    "WHERE p.stream_id=v2_assistant_composite_routes.stream_id "
-                    "AND p.reply_to_message_id=v2_assistant_composite_routes.input_identity "
-                    "AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final'))",
+                    "WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity "
+                    "AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final'))"
+                    + exclude_open(conn),
                     (_stamp(), stream_id, target_stream_id, target_generation),
                 ).rowcount
                 if changed:

@@ -41,7 +41,29 @@ def test_rollup_is_identical_with_a_cursor_stream(tmp_path):
     assert spec_mixed['codex'] == spec_plain['codex']
     assert spec_mixed['completeness'] == spec_plain['completeness']
     assert mixed['fleet_totals'] == plain['fleet_totals']
-    assert json.dumps(mixed.get('calibration'), sort_keys=True) == json.dumps(plain.get('calibration'), sort_keys=True)
+
+
+def test_calibration_is_identical_with_a_cursor_stream(tmp_path):
+    from test_usage_rollup import _method_a_ledger, entry
+    results = []
+    for case, cursor in (('plain', False), ('mixed', True)):
+        root = tmp_path / case
+        root.mkdir()
+        fx = Fx(root)
+        _method_a_ledger(fx)
+        if cursor:
+            fx.seat(f'{HOST}:cu', created='2026-09-01T00:00:00Z', provider='cursor')
+            fx.rec(f'{HOST}:cu', {'input': 900_000, 'output': 900_000, 'cache_read': 0, 'cache_write': 0},
+                   native=CURSOR_SID, host=HOST, provider='cursor')
+            # Timed and placed like a Claude row, so only the provider keeps it out of the fit.
+            fx.ident(CURSOR_SID, FLEET, host=HOST, provider='cursor')
+            fx.conn.execute('INSERT INTO v2_usage_provenance VALUES (?,?,?,?,?,?)',
+                            (HOST, 'cursor', CURSOR_SID, f'msg_{fx.n:06d}', '2026-09-19T02:00:00Z', 'auto'))
+        fx.config(excluded=('2026-09-02T16:00:00Z',))
+        results.append(entry(fx.run('--calibrate'), FLEET))
+    plain, mixed = results
+    assert plain['coefficient'] == 0.675, 'the control fits a figure'
+    assert mixed == plain
 
 
 def test_store_snapshots_of_claude_and_codex_are_unchanged_by_cursor(tmp_path):

@@ -1492,6 +1492,10 @@ async def _connect_ready(config: Config, timeout: float, from_stream_id: str | N
         raise
 
 
+class ConnectorsOptionUnsupported(Exception):
+    """The daemon did not answer that it knows `--no-connectors`; nothing was sent."""
+
+
 async def _connect_rpc_ready(
     config: Config,
     from_stream_id: str | None = None,
@@ -1501,6 +1505,7 @@ async def _connect_rpc_ready(
     infer_identity_token: bool = True,
     require_seat_token: bool = False,
     lane_updates: bool = False,
+    no_connectors: bool = False,
 ):
     keepalive = _websocket_keepalive_from_env()
     ws = await websockets.connect(
@@ -1516,8 +1521,17 @@ async def _connect_rpc_ready(
     hello.require_seat_token = require_seat_token
     if lane_updates:
         hello["capabilities"] = {"work_lanes_v1": True, "work_lane_updates_v1": True}
+    if no_connectors:
+        hello["capabilities"] = {"seat_no_connectors_v1": True}
     try:
         await send_frame(ws, hello, config=config)
+        if no_connectors:
+            # An older daemon ignores the field and would start the seat with connectors.
+            ready = await _read_rpc_frame(ws, None, deadline=time.monotonic() + 10,
+                                          matches=lambda frame: frame.get("type") == "ready",
+                                          timeout_message="no-connectors handshake timed out")
+            if (ready.get("capabilities") or {}).get("seat_no_connectors_v1") is not True:
+                raise ConnectorsOptionUnsupported()
         if lane_updates:
             ready = await _read_rpc_frame(ws, None, deadline=time.monotonic() + 10,
                                           matches=lambda frame: frame.get("type") == "ready",
@@ -1692,6 +1706,7 @@ async def _one_shot_rpc(
     refusal: dict[str, Any] | None = None  # the last definite daemon_stopping refusal
     last_message: str | None = None
     transport_loss = False
+    no_connectors = {"no_connectors": True} if payload.get("no_connectors") else {}
     while True:
         attempts += 1
         transmitted = [False]  # this attempt's frame may have reached the daemon
@@ -1707,11 +1722,13 @@ async def _one_shot_rpc(
                                               require_seat_token=payload.require_seat_token)
             elif payload.require_seat_token:
                 ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id,
-                                              infer_from_env=infer_from_env, require_seat_token=True)
+                                              infer_from_env=infer_from_env, require_seat_token=True,
+                                              **no_connectors)
             elif infer_from_env:
-                ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id)
+                ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id, **no_connectors)
             else:
-                ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id, infer_from_env=False)
+                ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id, infer_from_env=False,
+                                              **no_connectors)
             await send_frame(ws, payload, config=config, explicit_from_stream_id=from_stream_id,
                              on_handoff=lambda: transmitted.__setitem__(0, True))
             response_deadline = time.monotonic() + wait_timeout + response_timeout_extra
@@ -1726,6 +1743,11 @@ async def _one_shot_rpc(
             return response
         except (PermissionError, ServiceCredentialUnavailable, SeatCredentialUnavailable):
             raise
+        except ConnectorsOptionUnsupported:
+            return {"type": f"{prefix}.error", "ok": False, "request_id": request_id,
+                    "error_code": "no_connectors_unsupported_daemon",
+                    "error": "this chat_streamd does not know --no-connectors and would start the seat with "
+                             "connectors; the request was not sent"}
         except TimeoutError as exc:
             retry_reason = "rpc_timeout"
             last_message = str(exc)

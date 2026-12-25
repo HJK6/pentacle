@@ -92,8 +92,8 @@ def texts(cell, name, kind=None):
     return [e['text'] for _, e in events(cell, name) if kind is None or e.get('kind') == kind]
 
 
-def send(cell, name, text):
-    reply = rm.rpc(cell.daemon.url, {'type': 'send', 'host': rm.LOCAL_HOST, 'session_name': name, 'text': text},
+def send(cell, name, text, **fields):
+    reply = rm.rpc(cell.daemon.url, {'type': 'send', 'host': rm.LOCAL_HOST, 'session_name': name, 'text': text, **fields},
                    timeout=60)
     assert reply.get('type', '').endswith('.ok') or reply.get('ok') or reply.get('delivery') == 'landed', reply
     return reply
@@ -320,3 +320,13 @@ def test_resume_reopens_the_original_stream_and_chat(cell):
         rc, out, err = resume(cell, b['claude_session_id'])
         assert rc != 0 and 'No closed Cursor chat with that id is known here.' in out + err, (stored, out, err)
         assert 'cursor_resume_not_found' in out + err, (stored, out, err)
+
+
+def test_urgent_message_arrives_whole(cell):
+    assert spawn(cell, 'cj-urgent')['type'] == 'spawn.ok'
+    message = 'urgent alpha\nsecond line'
+    send(cell, 'cj-urgent', message, urgent=True)
+    wait(cell.stub.prompts, what='first turn')
+    send(cell, 'cj-urgent', 'after it')
+    wait(lambda: 'after it' in cell.stub.prompts(), what='next turn')
+    assert cell.stub.prompts() == [message, 'after it']

@@ -74,7 +74,7 @@ class FakeTmux:
     async def run(self, *args: str, **_kwargs) -> tuple[int, str]:
         if args[:1] == ("send-keys",) and "Escape" in args:
             self.escapes += 1
-        return 0, ""
+        return 0, "%1" if args[:1] == ("display-message",) else ""
 
     async def stage_text(self, path: str, data: bytes) -> None:
         self.staged.append((path, data))

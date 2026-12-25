@@ -6,6 +6,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { JSDOM } = require('jsdom');
+const { fakeDictation, setHidden } = require('./helpers/fake_microphone');
 const { createDesignViewer } = require('../renderer/next/design_viewer');
 const { createQuestions } = require('../renderer/next/questions');
 
@@ -789,7 +790,8 @@ test('the bar sits under the canvas, outside the board that holds the pager and 
 // ---------------------------------------------------------------- Independent QA, cycle 1: the findings
 // A recording fake: it logs start and cancel, and hears nothing.
 function fakeMic(log) {
-  return { supported: () => true, start: async () => { log.push('start'); }, cancel: async () => { log.push('cancel'); }, poll: () => ({}) };
+  const take = { start: async () => { log.push('start'); }, cancel: async () => { log.push('cancel'); }, poll: () => ({}) };
+  return { ...take, supported: () => true, take: () => take };
 }
 
 test('a card step never rebinds another review\'s set: card A, Back, tile B on the same board, Next on A', async t => {
@@ -927,6 +929,42 @@ test('Show on a newer board refreshes the bar: a later date stops the approval, 
   await sleep(RECEIPT + 30);
   await flush();
   assert.equal(home.ui.$('.design-home').hidden, false);
+});
+
+test('hiding the page while the bar records keeps the words in the bar and answers nothing', async t => {
+  const voice = fakeDictation();
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])], { mic: voice });
+  voice.watch(w.document);
+  w.respond();
+  await w.ui.open();
+  w.ui.$('.design-review-tile').click();
+  await flush(12);
+  w.bar('.design-answer-rest .design-answer-button').click();
+  w.type(w.bar('.design-answer-text'), 'Typed first');
+  w.bar('.design-answer-mic').click(); await flush();
+  setHidden(w.document, true); await flush();
+  assert.equal(voice.microphone.opened[0].stopped, true);
+  voice.say('said aloud'); await flush();
+  setHidden(w.document, false); await flush();
+  assert.equal(w.bar('.design-answer-text').value, 'Typed first\nsaid aloud');
+  assert.equal(w.bar('.nq-voice-panel').hidden, true);
+  assert.equal(w.calls.length, 0); assert.equal(voice.listeners(), 0);
+});
+
+test('Cancel in the bar ends its recording at once and keeps the typed words', async t => {
+  const log = [];
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])], { mic: fakeMic(log) });
+  w.respond();
+  await w.ui.open();
+  w.ui.$('.design-review-tile').click();
+  await flush(12);
+  w.bar('.design-answer-rest .design-answer-button').click();
+  w.type(w.bar('.design-answer-text'), 'Typed first');
+  w.bar('.design-answer-mic').click(); await flush();
+  w.bar('.design-answer-foot .design-answer-button').click(); await flush();
+  assert.deepEqual(log, ['start', 'cancel']);
+  w.bar('.design-answer-rest .design-answer-button').click();
+  assert.equal(w.bar('.design-answer-text').value, 'Typed first');
 });
 
 test('Back while the bar records: the recording is cancelled and the typed words stay', async t => {

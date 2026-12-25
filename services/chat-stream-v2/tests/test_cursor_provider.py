@@ -24,6 +24,7 @@ import uuid
 
 import launch
 import cursor_admission
+import cursor_repl
 from boot_ready import (cursor_prompt_ready, cursor_prompt_submitted,
                         cursor_prompt_in_active_draft, submission_proven_after)
 from cursor_receipts import high_water, receipt_key
@@ -341,6 +342,59 @@ def test_tmux_busy_queue_receipt_and_ctrl_c_cleanup(pane):
     for pid in [pane.receipts()[0]['pgid'],stub_calls(pane.calls.parent,'turn_child')[0]['child_pid']]:
         with pytest.raises(ProcessLookupError):os.kill(pid,0)
     pane.paste('after interrupt');pane.wait(lambda:len(pane.receipts())==3 and cursor_prompt_ready(pane.capture()))
+
+
+def test_escape_before_a_paste_or_control_key_in_any_split():
+    keys='\x1b\x1b[200~a\tb\rc\x1b[201~\r'
+    for cut in range(len(keys)+1):
+        repl=cursor_repl.Repl(None)
+        repl.input(keys[:cut]);repl.input(keys[cut:])
+        assert list(repl.queue)==[(1,'a\tb\nc')],cut
+    repl=cursor_repl.Repl(None)
+    repl.input('typed\x1b');repl.input('\r')
+    assert list(repl.queue)==[(1,'typed')]
+    repl.input('\x1b');repl.input('\x04')
+    assert repl.stopping
+
+
+@pytest.mark.parametrize('shown,code,accepted',[
+    (f'{CHAT}\r\n\x1b[?25h',0,True),(f'\x1b[?25l{CHAT}\r\n',0,True),(f'{CHAT}\r\n',0,True),
+    (f'A notice\r\n{CHAT}\r\n',0,False),(f'{CHAT}\r\n{CHAT}\r\n',0,False),('\x1b[?25h',0,False),
+    (f'{CHAT}\r\n\x1b[?25h',1,False)])
+def test_create_chat_reads_the_id_beside_control_sequences(tmp_path,shown,code,accepted):
+    # Release 2026.12.15 shows the text cursor again when it ends, after the id.
+    agent=tmp_path/'agent'
+    agent.write_text(f'#!{sys.executable}\nimport sys\nsys.stdout.write({shown!r})\nsys.stdout.flush()\nsys.exit({code})\n')
+    agent.chmod(0o700)
+    if accepted:
+        assert cursor_admission._create_chat(str(agent),str(tmp_path))==CHAT
+    else:
+        with pytest.raises(ValueError,match='cursor_chat_create_failed'):
+            cursor_admission._create_chat(str(agent),str(tmp_path))
+
+
+@pytest.mark.parametrize('busy',[False,True])
+def test_tmux_escape_before_a_paste_keeps_the_message_whole(pane,busy):
+    # An urgent message is one Escape, then the paste.
+    message='urgent first line\nsecond line'
+    if busy:
+        pane.paste('slow first [stub:slow]')
+        pane.wait(lambda:len(pane.receipts())==1)
+    pane.run('send-keys','-t','cursor','Escape')
+    pane.paste(message)
+    pane.wait(lambda:high_water(pane.capture())==1+busy)
+    if busy:pane.run('send-keys','-t','cursor','C-c')
+    pane.wait(lambda:len(pane.receipts())==1+busy and cursor_prompt_ready(pane.capture()))
+    assert high_water(pane.capture())==1+busy
+    assert pane.receipts()[-1]['prompt']==message
+
+
+def test_tmux_ctrl_c_after_a_lone_escape_still_interrupts(pane):
+    pane.paste('slow first [stub:slow]')
+    pane.wait(lambda:len(pane.receipts())==1)
+    pane.run('send-keys','-t','cursor','Escape')
+    pane.run('send-keys','-t','cursor','C-c')
+    pane.wait(lambda:any(d.get('event')=='interrupted' for d in pane.records()))
 
 
 @pytest.mark.parametrize('control',['/exit','EOF'])

@@ -17,10 +17,12 @@ import thread_record
 import thread_registry as registry
 import thread_tags as tags
 import thread_status_enforcement as enforcement
+import thread_points as points
+import thread_review as review
 
 READ = "thread.status"
 UPDATE = "thread.update"
-ACTIONS = frozenset({READ, UPDATE})
+ACTIONS = frozenset({READ, UPDATE, points.READ})
 MAX_BATCH_BYTES = 16 * 1024
 MAX_TEXT = 500
 PAGE_SIZE = 25
@@ -78,28 +80,39 @@ def _validate(changes):
     if not isinstance(changes, list) or not changes or len(encoded) > MAX_BATCH_BYTES:
         raise ValueError(INVALID)
     singleton = set()
-    decision_sources = set()
     mark_sources = {}
     for change in changes:
         if not isinstance(change, dict):
             raise ValueError(INVALID)
         kind = change.get("kind")
         fields = set(change) - {"kind", "source"}
+        if "home" in fields and isinstance(kind, str) and kind in points.CHANGES:
+            points.validate_home(change["home"])
+            fields -= {"home"}
+        if "supersedes" in fields and (type(change["supersedes"]) is not int
+                                       or not 0 < change["supersedes"] < 2**63):
+            raise ValueError(INVALID)
         if kind == "objective" and fields == {"text"}:
             key = ("objective",)
             texts = fields
-        elif kind == "check" and fields == {"check_id", "text", "state"}:
+        elif kind == "check" and {"check_id", "text", "state"} <= fields <= {"check_id", "text", "state", "supersedes"}:
             if (not isinstance(change["check_id"], str) or not tags.GENERIC_ID.fullmatch(change["check_id"])
                     or change["state"] not in ("open", "met")):
                 raise ValueError(INVALID)
             key = ("check", change["check_id"])
             texts = {"text"}
         elif kind == "decision" and {"choice"} <= fields <= {"choice", "reason", "supersedes"}:
-            if "supersedes" in fields and (type(change["supersedes"]) is not int
-                                           or not 0 < change["supersedes"] < 2**63):
-                raise ValueError(INVALID)
             key = None
             texts = fields - {"supersedes"}
+        elif kind == "idea" and {"text"} <= fields <= {"text", "supersedes"}:
+            key = None
+            texts = {"text"}
+        elif kind == "filing" and set(change) == {"kind", "point", "home"}:
+            if type(change["point"]) is not int or not 0 < change["point"] < 2**63:
+                raise ValueError(INVALID)
+            points.validate_home(change["home"])
+            key = ("filing", change["point"])
+            texts = ()
         elif kind == "mark" and fields == {"classification"}:
             if not isinstance(change["classification"], str) or change["classification"] not in enforcement.LABELS:
                 raise ValueError(INVALID)
@@ -117,12 +130,8 @@ def _validate(changes):
                 raise ValueError(INVALID)
             singleton.add(key)
         source = change.get("source")
-        if kind != "progress" or source is not None:
+        if kind != "filing" and (kind != "progress" or source is not None):
             identity = _source_identity(source)
-            if kind == "decision":
-                if identity in decision_sources:
-                    raise ValueError(INVALID)
-                decision_sources.add(identity)
             if kind == "mark":
                 label = change["classification"]
                 if identity in mark_sources and mark_sources[identity] != label:
@@ -170,21 +179,21 @@ def authorize_write(conn, ledger, identity, role, actor, generation):
     if role != "seat":
         raise ValueError(UNAUTHORIZED)
     _require_current_lead(conn, identity, actor, generation)
-    if organization.require_home_filing_scope(conn, ledger, identity, actor, generation, role=role) != [identity]:
+    if organization.require_home_filing_scope(conn, ledger, identity, actor, generation, role=role)[0] != identity:
         raise ValueError(UNAUTHORIZED)
 
 
-def _rows(conn, identity, actor, *, subjects=None, kinds=None):
+def _rows(conn, identity, actor, *, subjects=None, kinds=None, own=False):
     from thread_ledger import timeline_rows
 
     if subjects is not None and not subjects:
         return []
     return timeline_rows(conn, ("thread", identity), actor=actor, subjects=subjects, work=True,
-                         kinds=kinds, limit=len(subjects) if subjects is not None else 2**63 - 1)
+                         own=own, kinds=kinds, limit=len(subjects) if subjects is not None else 2**63 - 1)
 
 
-def resolve_source(conn, ledger, identity, actor, subject):
-    rows = _rows(conn, identity, actor, subjects=[subject])
+def resolve_source(conn, ledger, identity, actor, subject, *, own=False):
+    rows = _rows(conn, identity, actor, subjects=[subject], own=own)
     return _resolve_row(conn, ledger, actor, rows[0]) if rows else None
 
 
@@ -193,15 +202,16 @@ def _resolve_sources(conn, ledger, identity, actor, subjects):
             for row in _rows(conn, identity, actor, subjects=list(subjects))}
 
 
-def _resolve_row(conn, ledger, actor, row):
+def _resolve_row(conn, ledger, actor, row, *, strict=False):
     from thread_milestones import _visible
 
     if not _visible(conn, row, actor):
         return None
-    return _resolve_visible_row(conn, ledger, row)
+    return _resolve_visible_row(conn, ledger, row, strict=strict)
 
 
-def _resolve_visible_row(conn, ledger, row):
+def _resolve_visible_row(conn, ledger, row, *, strict=False):
+    """The source as it stands now, or None. With `strict`, evidence that cannot be read is an error, not an absence."""
     subject = tuple(row[field] for field in SOURCE_FIELDS)
     kind, stream, key = subject
     try:
@@ -217,7 +227,9 @@ def _resolve_visible_row(conn, ledger, row):
             else:
                 entry = tags.resolve(conn, kind, key, stream, question_db=question_db, memory_root=ledger.memory_root)
         return _matched_source(row, entry)
-    except SOURCE_ERRORS:
+    except SOURCE_ERRORS as exc:
+        if strict:
+            raise ValueError(enforcement.UNAVAILABLE) from exc
         return None
 
 
@@ -248,19 +260,18 @@ def _fold(records):
     objective = progress = None
     checks = {}
     decisions = {}
-    superseded = set()
+    _, latest, superseded, _ = points.fold(records)
     for record in records:
         kind = record["kind"]
         if kind == "objective":
             objective = record
         elif kind == "check":
-            checks[record["check_id"]] = record
+            if not record.get("idea") and latest[record["check_id"]]["point"] not in superseded:
+                checks[record["check_id"]] = record
         elif kind == "progress":
             progress = record
         else:
             decisions[record["sequence"]] = record
-            if "supersedes" in record:
-                superseded.add(record["supersedes"])
     return objective, checks, decisions, superseded, progress
 
 
@@ -525,10 +536,10 @@ def _frontier(conn):
         return None
 
 
-def _receipt(identity, row):
+def _receipt(identity, row, filed):
     first, last = row["first_sequence"], row["last_sequence"]
     return {"thread_id": identity, "first_sequence": first, "last_sequence": last,
-            "changed": last - first + 1 if first is not None else 0}
+            "changed": last - first + 1 if first is not None else 0, "points": filed}
 
 
 def update(conn, ledger, args, role, actor, generation):
@@ -545,10 +556,14 @@ def update(conn, ledger, args, role, actor, generation):
     if prior:
         if (prior["writer"], prior["generation"], prior["digest"]) != (actor, generation, digest):
             raise ValueError("thread_status_key_conflict")
-        return _receipt(identity, prior)
+        return _receipt(identity, prior, points.receipt(conn, identity, key))
     records, _ = _history(conn, identity)
-    objective, checks, decisions, superseded, progress = _fold(records)
-    if (objective is None and any(change["kind"] != "mark" for change in args["changes"])
+    objective, checks, decisions, _, progress = _fold(records)
+    folded = [points.fold(records)]
+    if any("supersedes" in change for change in args["changes"]):
+        folded.append(points.fold_counted(conn, records))
+    ideas = [record for record in records if record.get("idea")]
+    if (objective is None and any(change["kind"] not in {"mark", "filing"} for change in args["changes"])
             and not any(change["kind"] == "objective" for change in args["changes"])):
         raise ValueError("thread_status_objective_required")
     saved_at = tags.timestamp()
@@ -556,37 +571,50 @@ def update(conn, ledger, args, role, actor, generation):
     previous = records[-1]["sequence"] if records else 0
     changes = []
     marks = {}
-    for change in args["changes"]:
+    facts = {}
+    for index, change in enumerate(args["changes"]):
         if change["kind"] == "mark":
             marks[_source_identity(change["source"])] = change["classification"]
             continue
-        fact = dict(change)
+        if change["kind"] == "filing":
+            continue
+        fact = {key: value for key, value in change.items() if key != "home"}
         source = fact.get("source")
         if source is not None:
-            fact["source"] = resolve_source(conn, ledger, identity, actor, _source_identity(source))
+            # A thread merged into this one keeps its own facts. Nothing is written across.
+            fact["source"] = resolve_source(conn, ledger, identity, actor, _source_identity(source), own=True)
             if fact["source"] is None:
                 raise ValueError("thread_status_source_unavailable")
         else:
             fact["source"] = None
         kind = fact["kind"]
+        sequence = previous + len(changes) + 1
         if kind == "decision":
-            if any(_fact(record) == fact for record in decisions.values()):
-                continue
-            if "supersedes" in fact:
-                target = fact["supersedes"]
-                if target not in decisions or target in superseded:
-                    raise ValueError("thread_status_decision_invalid")
-                replaced = decisions[target]["source"]
-                subject = tuple(replaced[field] for field in SOURCE_FIELDS)
-                if resolve_source(conn, ledger, identity, actor, subject) != replaced:
-                    raise ValueError("thread_status_source_unavailable")
-                superseded.add(target)
+            prior = next((record for record in (*decisions.values(), *changes) if _fact(record) == fact), None)
+        elif kind == "idea":
+            prior = next((record for record in (*ideas, *changes) if record.get("idea")
+                          and _fact(record) == points.idea(fact, record["sequence"])), None)
         else:
-            current = (objective if kind == "objective" else progress if kind == "progress"
-                       else checks.get(fact["check_id"]))
-            if current is not None and _fact(current) == fact:
-                continue
-        changes.append(dict(fact, sequence=previous + len(changes) + 1, saved_at=saved_at))
+            prior = (objective if kind == "objective" else progress if kind == "progress"
+                     else checks.get(fact["check_id"]))
+            prior = prior if prior is not None and _fact(prior) == fact else None
+        if prior is None:
+            if "supersedes" in fact:
+                # Every child of a split names the parent that was current before this batch.
+                target = fact["supersedes"]
+                parents = [items[owner[target]] for items, _, replaced, owner in folded
+                           if target in owner and owner[target] not in replaced]
+                if not parents:
+                    raise ValueError("thread_status_decision_invalid")
+                if not any(resolve_source(conn, ledger, identity, actor, tuple(parent[field] for field in SOURCE_FIELDS),
+                                          own=True) == parent for item in parents for parent in item["sources"]):
+                    raise ValueError("thread_status_source_unavailable")
+            if kind == "idea":
+                fact = points.idea(fact, sequence)
+            prior = dict(fact, sequence=sequence, saved_at=saved_at)
+            changes.append(prior)
+        if kind in points.CHANGES:
+            facts[index] = prior
     authorize_write(conn, ledger, identity, role, actor, generation)
     enforcement.record_lead(conn, ledger, identity, actor, generation, marks, changes, records)
     first = previous + 1 if changes else None
@@ -594,7 +622,9 @@ def update(conn, ledger, args, role, actor, generation):
     conn.execute("""INSERT INTO v2_thread_status_batches VALUES (?,?,?,?,?,?,?,?,?,?)""",
                  (identity, key, actor, generation, digest, first, last, saved_at,
                   _json(frontier), _json(changes)))
-    return _receipt(identity, {"first_sequence": first, "last_sequence": last})
+    filed = points.save(conn, ledger, identity, key, actor, generation, args["changes"], facts,
+                        [*records, *changes], saved_at)
+    return _receipt(identity, {"first_sequence": first, "last_sequence": last}, filed)
 
 
 def _operator_route(conn, row):
@@ -704,11 +734,17 @@ def read(conn, ledger, args, role, actor, generation, auth):
                  "progress_at": current["progress"]["saved_at"] if current["progress"] else None,
                  "operator_messages_since_save": count}
     candidates = [item for seq, item in reversed(visible.items())
-                  if (before is None or seq < before) and (not args.get("decisions") or item["kind"] == "decision")]
+                  if not item.get("idea") and (before is None or seq < before)
+                  and (not args.get("decisions") or item["kind"] == "decision")]
     result = {"thread_id": identity, "current": current, "freshness": freshness,
               "events": [], "next_before": None}
     if role in {"desk", "seat"} and before is None and enforcement.enabled(conn):
         result["pending"] = enforcement.pending(conn, ledger, identity, actor, records)
+    if role in {"desk", "seat"} and before is None and enforcement.cutoff(conn) is not None:
+        seen = points.visible(conn, ledger, identity, actor, records)
+        result["open_points"] = points.open_points(seen)
+        result["filing_position"] = points.filing_position(conn, identity, records)
+        result.update(review.status(conn, ledger, identity, role, seen))
 
     def frame_size():
         envelope = {"type": "thread_ledger.thread.status.ok", **result}
@@ -754,4 +790,9 @@ def confirm(conn, ledger, identity, role, actor, generation, auth, result):
     if result.get("pending"):
         fresh = enforcement.pending(conn, ledger, identity, actor, _history(conn, identity)[0])
         result["pending"] = [item for item in result["pending"] if item in fresh]
+    if result.get("open_points") or result.get("unplaced"):
+        seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0])
+        for field, fresh in (("open_points", points.open_points(seen)),
+                             ("unplaced", review.status(conn, ledger, identity, role, seen)["unplaced"])):
+            result[field] = [item for item in result[field] if item in fresh]
     authorize_read(conn, ledger, identity, role, actor, generation, auth)

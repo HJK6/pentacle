@@ -55,6 +55,8 @@ class MachineConfig:
     # profiles only; absent or invalid leaves the peer ineligible.
     gate_runner_profiles: tuple[str, ...] = ()
     gate_runner_hostname: str | None = None
+    # True keeps Claude Code attaching a file for a typed "@path" on this machine.
+    claude_file_mentions: bool = False
 
     @property
     def is_local(self) -> bool:
@@ -121,6 +123,8 @@ def _machine_from_dict(raw: dict) -> MachineConfig:
         raise ValueError("machine entry missing required field: name")
     if not isinstance(raw.get("smoke_optional", False), bool):
         raise ValueError("smoke_optional must be a boolean")
+    if not isinstance(raw.get("claude_file_mentions", False), bool):
+        raise ValueError("claude_file_mentions must be a boolean")
     defaults = _default_local_machine()
     raw_target = raw.get("ssh_target")
     if raw_target is None:
@@ -170,6 +174,7 @@ def _machine_from_dict(raw: dict) -> MachineConfig:
             raw.get("queued_send_now_qualifications")),
         gate_runner_profiles=_gate_runner(raw.get("gate_runner"), is_remote)[0],
         gate_runner_hostname=_gate_runner(raw.get("gate_runner"), is_remote)[1],
+        claude_file_mentions=raw.get("claude_file_mentions", False),
     )
 
 

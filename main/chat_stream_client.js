@@ -819,7 +819,7 @@ try {
     return this.sendCommand({ type: 'account', action: 'status' }, 'account');
   }
 
-  sendMessage({ host, sessionName, streamId, text, requestId, optimisticId, attachments, meta, replyToMessageId, replyToQuestionId, urgent } = {}) {
+  sendMessage({ host, sessionName, streamId, text, requestId, optimisticId, attachments, meta, replyToMessageId, replyToQuestionId, expectedChat, urgent } = {}) {
     // requestId (optional) flows through to sendCommand so a renderer-owned
     // optimistic send_id is used on the wire. Absent → legacy main-generated id.
     const targetId = streamId || `${host}:${sessionName}`;
@@ -837,6 +837,8 @@ try {
     // Intentional lower-level agent callers may request one guarded Escape.
     // Operator IPC drops urgency; the composite branch never carries it.
     if (!composite && urgent === true) payload.urgent = true;
+    // The daemon refuses the message unless this session still is the thread's Chat.
+    if (!composite && expectedChat) payload.expected_chat = { thread_id: expectedChat.thread_id, generation: expectedChat.generation };
     if (Array.isArray(attachments) && attachments.length > 0) payload.attachments = attachments;
     if (typeof replyToMessageId === 'string' && replyToMessageId) payload.reply_to_message_id = replyToMessageId;
     if (typeof replyToQuestionId === 'string' && replyToQuestionId) payload.reply_to_question_id = replyToQuestionId;

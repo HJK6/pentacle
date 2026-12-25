@@ -268,6 +268,9 @@
     function wrapAdapter(catalog, entry) {
       const board = { ...entry, actions: Object.freeze([...(entry.actions || [])]), catalog: true };
       board.mount = (container, ctx) => {
+        // Styles follow the mounted board: one that is still open keeps its own when a newer catalog is read.
+        activeVersion = catalog.catalog_version;
+        host.document?.querySelectorAll('link[data-catalog-version]').forEach(tag => { tag.disabled = tag.dataset.catalogVersion !== activeVersion; });
         container.dataset.boardState = 'loading';
         const refs = { disposed: false, adapter: null, inner: null, container };
         refs.ready = loadAdapter(catalog, entry).then(adapter => {
@@ -282,10 +285,12 @@
       board.unmount = refs => { if (!refs) return; refs.disposed = true; try { refs.adapter?.unmount?.(refs.inner); } catch (e) { console.warn('[dashboards] unmount failed', e); } };
       if (entry.poll_interval_ms) {
         board.pollInterval = entry.poll_interval_ms;
-        board.pollFn = async refs => {
+        // Without `card` a failed request is the caller's to report, and the board keeps what it shows.
+        board.pollFn = async (refs, { card = true } = {}) => {
           await refs.ready; if (refs.disposed) return {};
           if (!refs.adapter) return { error: 'Dashboard failed to load' };
           if (!refs.adapter.pollFn) return {};
+          if (!card) return refs.adapter.pollFn(refs.inner);
           try { const reply = await refs.adapter.pollFn(refs.inner); if (!refs.disposed && reply?.error) errorCard(refs.container, `Board failed to load: ${reply.error}`); return reply; }
           catch (error) { if (!refs.disposed) errorCard(refs.container, `Board failed to load: ${error.message || error}`); throw error; }
         };
@@ -295,8 +300,6 @@
     }
     function merge(result, builtins, dependencies = {}) {
       const boards = [], errors = [];
-      activeVersion = result.catalog?.catalog_version || null;
-      host.document?.querySelectorAll('link[data-catalog-version]').forEach(tag => { tag.disabled = tag.dataset.catalogVersion !== activeVersion; });
       if (!result.catalog) return { boards, errors };
       for (const entry of result.catalog.boards) {
         if (entry.visible === false) continue;

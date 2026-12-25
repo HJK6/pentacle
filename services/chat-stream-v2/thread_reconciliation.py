@@ -6,6 +6,7 @@ import json
 import sqlite3
 
 import store_routing as routing
+import thread_chat
 import thread_native as native
 import thread_registry as registry
 import thread_tags as tags
@@ -88,7 +89,7 @@ def _reviewed(conn, ledger, manifest):
     if (not 1 <= len(members) <= 100
             or len(set(m["request_id"] for m in members)) != len(members)):
         raise ValueError("thread_reply_manifest_invalid")
-    chat = conn.execute("""SELECT c.* FROM v2_thread_chats c JOIN v2_threads t USING(thread_id)
+    chat = conn.execute(f"""SELECT c.* FROM {thread_chat.SERVED} c JOIN v2_threads t USING(thread_id)
         WHERE c.stream_id=? AND c.thread_id=? AND c.generation=? AND t.stream_id=?""",
         (stream, thread, generation, ledger.composite_stream)).fetchone()
     # Every member must still prove the assignment at its own first claim.
@@ -178,7 +179,7 @@ def _pending(conn, composite, cursor, limit):
         WHERE f.rowid>? AND source='reply' AND ({routing.DIRECT_PENDING} OR
             (f.reply_state='filed' AND NOT EXISTS (SELECT 1 FROM v2_thread_native_members m
                 WHERE m.stream=f.subject_stream AND m.request_id=f.subject_id)))
-        AND EXISTS(SELECT 1 FROM v2_thread_chats c JOIN v2_threads t USING(thread_id)
+        AND EXISTS(SELECT 1 FROM {thread_chat.SERVED} c JOIN v2_threads t USING(thread_id)
                    WHERE c.stream_id=f.subject_stream AND t.stream_id=?)
         AND NOT EXISTS(SELECT 1 FROM v2_thread_public_appends p WHERE p.lead_stream_id=f.subject_stream
                        AND p.request_id=f.subject_id) ORDER BY f.rowid LIMIT ?""", (cursor, composite, limit)).fetchall()
@@ -207,7 +208,7 @@ def request(conn, ledger, args, desk):
                     AND reversed_at IS NULL ORDER BY id LIMIT ?""", (cursor, limit)).fetchall()
             for row in rows:
                 stream = json.loads(row["before_json"])["stream"]
-                if not conn.execute("""SELECT 1 FROM v2_thread_chats c JOIN v2_threads t USING(thread_id)
+                if not conn.execute(f"""SELECT 1 FROM {thread_chat.SERVED} c JOIN v2_threads t USING(thread_id)
                         WHERE c.stream_id=? AND t.stream_id=?""", (stream, ledger.composite_stream)).fetchone():
                     raise ValueError("thread_reply_manifest_scope")
                 (changed if _reverse(conn, row) else skipped).append(row["id"])

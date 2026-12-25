@@ -139,6 +139,7 @@ GROUPS = (
 FEATURE_GROUPS = (
     ("model_routing", ("ModelRoutingHooks.",)),
     ("thread_ledger", ("ThreadLedger",)),
+    ("start_threads", ("StartThreads.",)),
     ("desk_heartbeat", ("DeskHeartbeat.",)),
     ("retro_guidance", ("RetroGuidance.",)),
     ("mirror_lookup", ("Store.assistant_mirror_event",)),

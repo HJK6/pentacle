@@ -69,7 +69,7 @@ function createThreadPopover(cc) {
     const handle = { destroy, moveTo(destination) {
       host = destination;
       host.replaceChildren(root);
-    }, cancelRecording() { return control?.cancelRecording?.(); }, invalidateFiling(id) { control?.invalidateFiling(id); }, getNamespace: () => boundary.current().scope };
+    }, recording() { return control?.recording?.(); }, cancelRecording() { return control?.cancelRecording?.(); }, invalidateFiling(id) { control?.invalidateFiling(id); }, getNamespace: () => boundary.current().scope };
     const boundary = createThreadShellBoundary({ readScope: () => readScope(current) });
     function message(text) {
       const line = doc.createElement('p');

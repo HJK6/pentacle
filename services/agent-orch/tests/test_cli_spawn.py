@@ -119,6 +119,23 @@ def test_spawn_success_ack_includes_schemas_from_schema_constants(monkeypatch, t
     assert printed["schemas"] == _expected_schemas()
 
 
+def test_spawn_repeats_each_warning_on_stderr(monkeypatch, tmp_path: Path, capsys) -> None:
+    reply = {"type": "spawn.ok", "session": {"stream_id": "hostc:codex-child"}}
+    _install_spawn_fakes(monkeypatch, tmp_path, response=reply)
+    assert cli.spawn(_spawn_args(tmp_path)) == 0
+    plain = capsys.readouterr()
+    assert "warning" not in plain.err
+
+    _install_spawn_fakes(monkeypatch, tmp_path, response={**reply, "warnings": ["First text.", "Second text."]})
+    assert cli.spawn(_spawn_args(tmp_path)) == 0
+    warned = capsys.readouterr()
+    assert [line for line in warned.err.splitlines() if "warning" in line] == [
+        "agent-orch spawn: warning: First text.", "agent-orch spawn: warning: Second text."]
+    # Stdout stays the one JSON line of the whole answer.
+    expected = {**json.loads(plain.out), "warnings": ["First text.", "Second text."]}
+    assert warned.out.count("\n") == 1 and json.loads(warned.out) == expected
+
+
 def test_default_spawn_rpc_timeout_covers_daemon_proof_budget(
     monkeypatch, tmp_path: Path, capsys,
 ) -> None:

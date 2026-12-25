@@ -1258,13 +1258,14 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
     const states = lanesMapStates(entries, drawn.width);
     const plan = states.plans[open], want = states.at[open];
     const rel = id => ({ x: Math.round(want[id].x * 1000) / 1000, y: Math.round(want[id].y * 1000) / 1000 });
-    // Option A: the outer places the plan steps back while an inner project is open fade out and, at rest, are not drawn.
+    // Option A: on a map narrower than 440 the outer places the plan steps back while an inner project is open fade out and, at
+    // rest, are not drawn. At 440 nothing steps back: the outer ring stays whole.
     const back = (states.back && states.back[open]) || [];
     const ids = Object.keys(want).filter(id => !back.includes(id)).sort();
     const same = JSON.stringify(Object.keys(drawn.nodes).sort()) === JSON.stringify(ids)
       && ids.every(id => Math.abs(drawn.nodes[id].x - rel(id).x) <= 1.5 && Math.abs(drawn.nodes[id].y - rel(id).y) <= 1.5);
     check(ctx, `${label}: every drawn place is where the shared plan puts it, the places it steps back are not drawn, with the map's height`,
-      same && back.every(id => !drawn.nodes[id]) && drawn.open === open && Math.abs(drawn.height - plan.height) <= 1,
+      same && back.every(id => !drawn.nodes[id]) && (drawn.width < 440 || back.length === 0) && drawn.open === open && Math.abs(drawn.height - plan.height) <= 1,
       { drawn, height: plan.height, back, want: Object.fromEntries(ids.map(id => [id, rel(id)])) });
   };
   for (const theme of ['dark', 'light', 'cosmic']) {

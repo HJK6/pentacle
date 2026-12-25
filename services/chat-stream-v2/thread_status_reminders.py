@@ -392,6 +392,28 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final
     return notice_id
 
 
+def _mark_missed(conn, ledger, identity, stream, generation, birth, source, history):
+    """Flag an item once if it is still pending after this lead got its reminder and finished a turn that began later."""
+    flagged = set()
+    for row in conn.execute(f"""SELECT c.*,t.reply,n.metadata FROM {coverage.TABLE} c
+            JOIN v2_outbound_notices n ON n.notice_id=c.reminder_claim AND n.delivered_at IS NOT NULL
+            JOIN v2_tell_deliveries t ON t.tell_id=n.tell_id
+            WHERE c.thread_id=? AND c.missed_at IS NULL AND n.recipient_stream_id=?""", (identity, stream)):
+        delivery = json.loads(row["reply"]).get("delivery") or {}
+        proof = delivery.get("proof_event_id")
+        if (json.loads(row["metadata"]).get("lead_generation") != generation or delivery.get("to_stream_id") != stream
+                or delivery.get("proof_state") != "proven" or type(proof) is not int or source["event_id"] <= proof):
+            continue
+        event = tags.bound_event(conn, proof)
+        if event and (event["stream_id"], event["session_created_at"]) == (stream, birth):
+            flagged.add(tuple(row[field] for field in status.SOURCE_FIELDS))
+    if not flagged:
+        return
+    for item in coverage.pending(conn, ledger, identity, stream, history, subjects=flagged, limit=None):
+        conn.execute(f"UPDATE {coverage.TABLE} SET missed_at=? WHERE thread_id=? AND {tags.SUBJECT_MATCH}",
+                     (tags.timestamp(), identity, *(item["source"][field] for field in status.SOURCE_FIELDS)))
+
+
 async def turn_ended(ledger, stream, generation, observed_start, observed_end):
     if not ledger or not ledger.available:
         return
@@ -419,6 +441,7 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end):
                 VALUES (?,?,?,?) ON CONFLICT(source,subject_stream,subject_id) DO UPDATE SET position=excluded.position""",
                 (CURSOR, stream, generation, final["event_id"]))
             history, _ = status._history(conn, identity)
+            _mark_missed(conn, ledger, identity, stream, generation, seat["created_at"], source, history)
             items = _available(conn, ledger, identity, stream, generation, source, final, previous, history)
             if not items or not _native_final_current(conn, identity, stream, generation, final):
                 return
@@ -514,6 +537,12 @@ def retire_unsent(conn):
         WHERE kind=? AND delivered_at IS NULL AND terminal_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=v2_outbound_notices.tell_id)""",
         (tags.timestamp(), "thread_status_reminder_disabled", KIND))
+
+
+def desk_pointer(conn, ledger):
+    """The digest names the read. Due threads and missed items are never copied into it."""
+    if ledger and ledger.available and coverage.enabled(conn):
+        return "agent-orch thread-ledger thread due"
 
 
 def desk_references(conn, ledger, binding):

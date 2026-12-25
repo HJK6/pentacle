@@ -784,8 +784,10 @@ _ORDINARY_INPUT = """
     r.routing_state='resolved' AND r.dispatch_id IS NOT NULL AND r.delivery_state='landed'
     AND json_extract(r.route_json,'$.admission_mode')='direct_primary'
     AND COALESCE(json_extract(r.route_json,'$.desk_dispatch'),0)=0
-    AND r.reply_to_message_id IS NULL AND r.reply_to_question_id IS NULL
-    AND json_extract(r.route_json,'$.input_meta.voice.context_v1') IS NULL
+    AND (r.reply_to_message_id IS NULL OR json_extract(r.route_json,'$.home_reply')=1)
+    AND r.reply_to_question_id IS NULL
+    AND (json_extract(r.route_json,'$.input_meta.voice.context_v1') IS NULL
+         OR json_extract(r.route_json,'$.home_reply')=1)
     AND COALESCE(r.actor_stream_id,'') LIKE 'operator:%'
     AND NOT EXISTS (SELECT 1 FROM v2_voice_answer_bindings v
                     WHERE v.stream_id=r.stream_id AND v.input_identity=r.input_identity)
@@ -976,10 +978,16 @@ def correct_about(conn, ledger, stream, request, inputs, expected, actor, genera
     if type(expected) is not int or expected < 0 or len(inputs) != 1:
         raise ValueError("assistant_about_invalid")
     message, spec = next(iter(inputs.items()))
-    if not isinstance(message, str) or not message or not isinstance(spec, dict) or set(spec) != {"about_thread_ids"}:
+    if (not isinstance(message, str) or not message or not isinstance(spec, dict) or "about_thread_ids" not in spec
+            or set(spec) - {"about_thread_ids", "answer", "answer_reason"}):
         raise ValueError("assistant_about_invalid")
+    import thread_home_route
     ids = about_ids(spec["about_thread_ids"], answer=message.startswith("publication:"))
-    digest = hashlib.sha256(json.dumps([message, ids, expected], separators=(",", ":")).encode()).hexdigest()
+    answer = thread_home_route.answer_fields(spec) if len(spec) > 1 else None
+    if answer and message.startswith("publication:"):
+        raise ValueError("assistant_about_invalid")
+    digest = hashlib.sha256(json.dumps([message, ids, expected, *([answer] if answer else [])], separators=(",", ":"),
+                                       sort_keys=True).encode()).hexdigest()
     prior = conn.execute("""SELECT digest,response_json FROM v2_assistant_thread_link_updates
         WHERE stream_id=? AND request_id=?""", (stream, request)).fetchone()
     if prior:
@@ -991,6 +999,7 @@ def correct_about(conn, ledger, stream, request, inputs, expected, actor, genera
     if expected != revision:
         raise ValueError("assistant_about_revision_conflict")
     _save_about(conn, stream, message, sequence, ids, revision + 1)
+    thread_home_route.correct(conn, ledger, stream, message, ids, spec)
     response = {"status": "corrected", "message_id": message, "daemon_seq": sequence,
                 "revision": revision + 1, "about_thread_ids": ids}
     conn.execute("INSERT INTO v2_assistant_thread_link_updates VALUES (?,?,?,?)",
@@ -999,7 +1008,8 @@ def correct_about(conn, ledger, stream, request, inputs, expected, actor, genera
 
 
 def _without_about(classification):
-    return {key: {field: value for field, value in spec.items() if field != "about_thread_ids"}
+    return {key: {field: value for field, value in spec.items()
+                  if field not in {"about_thread_ids", "answer", "answer_reason"}}
             for key, spec in classification.items()}
 
 
@@ -1010,11 +1020,12 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     invalid member so a classify request validates atomically. A correction passes the
     saved entries as ``previous`` so a tag-only edit keeps its Home decision."""
     import home_discussion
+    import thread_home_route
     import thread_tags
     from thread_status_enforcement import enabled
     fields = {"tags", "none_reason"}
     if not correction:
-        fields.add("about_thread_ids")
+        fields.update(("about_thread_ids", "answer", "answer_reason"))
     if replay or enabled(conn):
         fields.add("status_by_thread")
     discussions = not replay and home_discussion.enabled(conn)
@@ -1032,8 +1043,10 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             raise ValueError("assistant_classify_tags_invalid")
         if replay:
             kinds = [tag.partition(":")[0] for tag in spec["tags"] if isinstance(tag, str)]
+        # A Home message keeps its Home tag, the only thread tag it may have, also after the thread kind went off.
+        accepted = [*kinds, "thread"] if input_id in required else kinds
         try:
-            targets = list(dict.fromkeys(thread_tags.parse_tag(v, kinds) for v in spec["tags"]))
+            targets = list(dict.fromkeys(thread_tags.parse_tag(v, accepted) for v in spec["tags"]))
             thread_tags.assert_tag_set(targets)
         except ValueError as exc:
             raise ValueError("assistant_classify_tags_invalid") from exc
@@ -1073,6 +1086,10 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             entry["status_by_thread"] = hints
         if "about_thread_ids" in spec:
             entry["about_thread_ids"] = about_ids(spec["about_thread_ids"])
+        if "answer" in spec or "answer_reason" in spec:
+            entry.update(thread_home_route.answer_fields(spec))
+        if input_id in required and not correction:
+            thread_home_route.require_mark(conn, stream, input_id, spec, unavailable=unavailable)
         prior = (previous or {}).get(input_id)
         if replay:
             if "home_decision" in spec:
@@ -1101,7 +1118,8 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
     classification = _without_about(classification)
     if deferred is None:
         file_tags(classification)
-    delegated = thread_reply_duty.delegated(conn, stream_id, members)
+    import thread_home_route
+    delegated = thread_reply_duty.delegated(conn, stream_id, [*members, *thread_home_route.preset(conn, stream_id)])
     removed = {item["message_id"] for item in delegated}
     remaining = [member for member in members if member not in removed]
     decisions = {member: classification[member] for member in remaining}
@@ -1125,7 +1143,10 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
 def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str, request_id: str,
                    inputs: dict, actor_stream_id: str, actor_generation: str, file_tags, unavailable=False, ledger=None) -> dict[str, Any]:
     """Verify the owner and recover earlier decisions before checking new arrivals."""
-    if any(isinstance(spec, dict) and "about_thread_ids" in spec for spec in inputs.values()):
+    import thread_home_route
+    # A required mark belongs to the pass, so its owner sets it also after the desk moved to another seat.
+    if (thread_home_route.mode(conn) == "off"
+            and any(isinstance(spec, dict) and "about_thread_ids" in spec for spec in inputs.values())):
         require_about_desk(conn, ledger, actor_stream_id, actor_generation)
     owner_stream_id, owner_generation = _classification_owner_conn(
         conn, stream_id, dispatch_id, actor_stream_id, actor_generation)
@@ -1151,8 +1172,12 @@ def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str
     pending_ids = {row["input_identity"]
                    for row in _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_generation)}
     if set(inputs) == pending_ids:
+        import thread_home_route
+        homes = {} if unavailable else _home_thread_tags(conn, stream_id, inputs)
         for message, spec in classification.items():
-            if "about_thread_ids" in spec:
+            if message in homes:
+                thread_home_route.classify(conn, ledger.store, stream_id, message, spec)
+            elif "about_thread_ids" in spec:
                 initial_about(conn, stream_id, message, spec["about_thread_ids"])
     return _record_classification_pass_conn(
         conn, stream_id=stream_id, owner_stream_id=owner_stream_id, owner_generation=owner_generation,
@@ -3148,6 +3173,10 @@ class _RoutingStoreMixin:
                                                        route_target_generation)
                 if existing.get("dispatch_id") and dispatch_id and existing["dispatch_id"] != dispatch_id:
                     raise ValueError("assistant_dispatch_id_conflict")
+                if delivery_state == "landed" and row["delivery_state"] != "landed":
+                    import thread_home_route
+                    if thread_home_route.landed(conn, self, updated):
+                        updated["home_reply_marked"] = True
                 conn.commit()
                 return updated
             except BaseException:
@@ -3188,10 +3217,13 @@ class _RoutingStoreMixin:
                     "finals_open_passes": finals_open,
                     **_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing)}
             required = _home_thread_tags(conn, stream_id, pending_ids)
+            classified = set(json.loads(unfinished["member_ids_json"])) if unfinished else set()
+            if not defer_tag_filing:
+                import thread_home_route
+                base.update(thread_home_route.pending_view(conn, stream_id, sorted(required.keys() - classified)))
             if required:
                 base["required_thread_tags"] = required
                 import home_discussion
-                classified = set(json.loads(unfinished["member_ids_json"])) if unfinished else set()
                 if home_discussion.enabled(conn) and (needed := sorted(required.keys() - classified)):
                     base["home_decisions_required"] = needed
             if unfinished is None:
@@ -3411,6 +3443,7 @@ class _RoutingStoreMixin:
                 publication_tags = derived_tags or tags
                 filing_tags_present = tags_present or bool(derived_tags)
                 derived_none = derived_tags == ["none"]
+                home_tag = False
                 strip_fields = (prior_payload is not None and not ({"note_type", "ref"} & prior_payload.keys())) if prior else not strict
                 if proactive_binding_name is not None and strip_fields:
                     from strict_publication import NOTE_FIELDS
@@ -3433,6 +3466,7 @@ class _RoutingStoreMixin:
                         if not filing_tags_present:
                             publication_tags = ["thread:" + target]
                             filing_tags_present = True
+                            home_tag = "thread:" + target in _home_thread_tags(conn, stream_id, members).values()
                 if prior is None and publication_key.startswith("loop-review:"):
                     guard = getattr(self, "review_publication_guard", None)
                     if guard is None or dispatch_id or not thread_tags_enabled or defer_tag_filing:
@@ -3496,6 +3530,7 @@ class _RoutingStoreMixin:
                                 direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id),
                             tags_present=filing_tags_present, none_reason=none_reason,
                             none_reason_present=none_reason_present, derived_none=derived_none,
+                            accepted=home_tag,
                         ))
                 elif defer_tag_filing and not stored["duplicate"]:
                     _defer_publication_tags_conn(

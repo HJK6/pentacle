@@ -27,6 +27,8 @@ def install(conn: sqlite3.Connection) -> None:
                          "CHECK(json_valid(routing_template_json))")
         if "routing_pause_code" not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN routing_pause_code TEXT")
+        if "start_thread_json" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN start_thread_json TEXT")
 
 
 def seat_binding(auth: dict, seat: dict, actor: str) -> dict:

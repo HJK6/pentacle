@@ -277,6 +277,7 @@ def test_b7_prior_birth_copy_cannot_prove_new_send(ledger):
         await ledger.archive(earlier)
         await ledger.store.open_session(HOST, NAME, provider="claude", created_at="2026-12-07T09:00:00Z",
                                         session_generation="replacement-lifecycle")
+        await ledger.sessions.refresh()
         receipt = await ledger.pending()
         await ledger.ingest(native(receipt))
         await ledger.receipt(receipt, False)

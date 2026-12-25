@@ -7,6 +7,7 @@ import thread_reply_duty as duty
 
 import thread_composite as composite
 import thread_direct
+import thread_home_route
 import thread_lead_publish as publish
 import thread_leads
 import thread_lifecycle
@@ -185,7 +186,7 @@ def _delegated(conn, ledger, writer, message_id):
     if not route:
         raise ValueError("thread_reply_route_failed")
     targets = tags.live_tags(conn, ("operator_message", stream, message_id))
-    if not duty.matches(targets, thread):
+    if not duty.selects(conn, stream, message_id, thread):
         raise ValueError("thread_reply_retagged")
     return route, thread, targets
 
@@ -259,6 +260,10 @@ def answer(conn, ledger, args, auth, *, delegated=False):
         if args.get("next_final") is True:
             import thread_native
             return thread_native.declare(conn, ledger, fields, writer)
+        if state == "returned":
+            if extra := fields.keys() - {"message_id", "state", "reason"}:
+                raise ValueError("thread_reply_invalid: " + min(extra))
+            return thread_home_route.hand_back(conn, ledger, writer, fields.get("message_id"), fields.get("reason"))
         _require_reply_mode(conn, ledger)
         for name in ("message_id", "state", "message"):
             if not isinstance(fields.get(name), str) or (name == "message" and not fields[name]):
@@ -337,6 +342,9 @@ def answer(conn, ledger, args, auth, *, delegated=False):
         entry = tags.publication_entry(conn, stored, event=stored["event"])
         actor, generation = writer["stream_id"], writer["generation"]
         if delegated:
+            if thread_home_route.marked(conn, stream, anchor):
+                # The answer belongs to the marked thread. Its input keeps the Home tag.
+                targets = [("thread", identity)]
             tags.add_tags(conn, entry, targets, origin="publish", actor=actor, generation=generation)
         else:
             tags.apply_tag(conn, entry, ("thread", identity), "add", origin="publish", actor=actor,
@@ -346,6 +354,8 @@ def answer(conn, ledger, args, auth, *, delegated=False):
         if not ack:
             from thread_status_reminders import explicit_final
             for member in members:
+                if delegated and thread_home_route.marked(conn, stream, member):
+                    thread_home_route.settle(conn, stream, member)
                 explicit_final(conn, ledger, effective, actor, generation,
                                ("operator_message", stream, member), stored["event_id"])
     return stored if delegated else dict(result, state="answered", **publish.receipt(stored))

@@ -334,6 +334,31 @@ test('passive contextual show cannot extend media, closed revisions or a reconne
   await assert.rejects(rpc.append({ sender }, scope, closedInput), /authority/);
 });
 
+test('only a changed revision is marked as a conflict', async () => {
+  const sender = {}, scope = 'scope', id = wire.show.thread_id;
+  let code = 'thread_revision_conflict';
+  const finished = { ...wire.show, state: 'finished', append_protocol: undefined, append_target: null,
+    closed_protocol: 'composite_v2', revision: 'one' };
+  const client = { _ws: {}, _socketGeneration: 1, async sendCommand(payload, prefix, options) {
+    options.beforeSend();
+    if (payload.type === 'thread_ledger.thread.show') return finished;
+    throw { type: prefix + '.error', thread_id: id, request_id: payload.request_id, error_code: code, error: 'internal detail' };
+  } };
+  const rpc = createThreadRpc({ client, authority: { isCurrent: () => true } });
+  const frame = request_id => ({ type: 'thread_ledger.thread.append.v2', thread_id: id, request_id, input: 'Words',
+    closed_decision: { route: 'reopen', expected_revision: 'one' } });
+  const append = async request_id => {
+    await rpc.show({ sender }, scope, id, 'composite_v2');
+    return rpc.append({ sender }, scope, frame(request_id));
+  };
+  await assert.rejects(rpc.append({}, scope, frame('first')), /authority/);
+  await assert.rejects(rpc.append({ sender }, scope, frame('first')), /authority/);
+  const refusal = request_id => ({ type: 'thread_ledger.thread.append.v2.error', thread_id: id, request_id, refused: true });
+  assert.deepEqual(await append('first'), { ...refusal('first'), conflict: true });
+  for (code of ['thread_evolution_disabled', 'thread_transition_invalid', 'thread_not_found'])
+    assert.deepEqual(await append(code), refusal(code));
+});
+
 test('supplemental status, exact source and question reads are scoped, bounded and leave append lookups separate', async () => {
   const sender = {}, other = {}, scope = 'a'.repeat(64), frames = [];
   const client = { sendCommand(payload, prefix, options) { options.beforeSend(); frames.push({ payload, prefix, requestId: options.requestId }); return Promise.resolve({}); } };

@@ -406,6 +406,35 @@ class _SpecBinding(dict):
     grant_reads = None
 
 
+def _stored_option(conn: sqlite3.Connection, host: str, name: str) -> Any:
+    row = conn.execute("SELECT no_connectors FROM sessions WHERE host=? AND session_name=?", (host, name)).fetchone()
+    return row[0] if row is not None else 0
+
+
+def _option_on(value: Any, stream_id: str) -> bool:
+    """A stored `no_connectors` counts only as exactly 0 or 1 (or its decoded boolean)."""
+    if type(value) in (bool, int) and value in (0, 1):
+        return bool(value)
+    raise VerbError("no_connectors_unreadable",
+                    f"the stored no_connectors value of {stream_id} cannot be read; the start is refused")
+
+
+def _one_spelling(msg: dict[str, Any]) -> dict[str, Any]:
+    """The checked session id and the trimmed predecessor id, for every later reader of the request."""
+    changed: dict[str, Any] = {}
+    source = msg.get("handoff_from_stream_id")
+    if isinstance(source, str) and source != source.strip():
+        changed["handoff_from_stream_id"] = source.strip()
+    if msg.get("resume_session_id") is not None:
+        try:
+            resumed = SpawnCtl._canonical_resume_id(msg["resume_session_id"])
+        except VerbError:
+            resumed = msg["resume_session_id"]  # refused at the resume, as before
+        if resumed != msg["resume_session_id"]:
+            changed["resume_session_id"] = resumed
+    return {**msg, **changed} if changed else msg
+
+
 def _ignore(*_args: Any, **_kwargs: Any) -> None:
     return None
 
@@ -443,6 +472,8 @@ class SpawnCtl:
         self.window_schedule = None
         #: QuestionGuard (question_guard.py), wired by main.
         self.question_guard = None
+        #: StartThreads (start_threads.py), wired by main.
+        self.start_threads = None
         self.tmux = tmux or tmux_transport.Tmux()
         self.default_command = default_command
         #: Durable ownership token (spec §D3/INV-2): this daemon instance's
@@ -1557,6 +1588,95 @@ class SpawnCtl:
         receipt["pointer"] = pointer
         return pointer, delivery_receipt
 
+    async def _connectors_off(
+        self, msg: dict[str, Any], host: str, name: str, fields: dict[str, Any],
+        *, rows: tuple[dict[str, Any] | None, ...] = (), own: Any = 0,
+    ) -> bool:
+        """The one rule for `--no-connectors`: on when the request asks for it or
+        any source has it (the seat's own row, its parent, its predecessor, the
+        calling seat, the resumed native session). `rows` are the sources this
+        start already read, `own` is the stored value of its own name, and a live
+        seat's row is in memory, so an ordinary start reads nothing more. An unreadable value refuses the start,
+        and so does a seat that cannot run with the option. Runs before the
+        claim, so a refusal leaves nothing behind."""
+        requested = msg.get("no_connectors")
+        if requested is not None and not isinstance(requested, bool):
+            raise VerbError("no_connectors_unreadable", "no_connectors must be true or false")
+        auth = msg.get("_auth_context") or {}
+        known = {str(row["stream_id"]): row for row in rows if row and row.get("stream_id")}
+        named = (str(value or "").strip() for value in (
+            fields.get("parent_stream_id"), msg.get("parent_stream_id"), msg.get("handoff_from_stream_id"),
+            auth.get("stream_id") if auth.get("token_verified") or auth.get("service_authenticated") else None))
+        off = _option_on(own, f"{host}:{name}") or requested is True
+        for stream_id in sorted({*known, *(value for value in named if ":" in value)}):
+            row = (known.get(stream_id) or self.sessions.live_row(stream_id)
+                   or await self.store.fetch_session(*stream_id.split(":", 1)))
+            if row is not None:
+                off = _option_on(row.get("no_connectors"), stream_id) or off
+        resumed = msg.get("resume_session_id")
+        if resumed is not None and not off and not known:
+            # A retained row carries this answer (`sessions_for_claude_session_id`).
+            try:
+                off = await self.store.read_feature(lambda conn: conn.execute(
+                    "SELECT 1 FROM v2_no_connectors_transcripts WHERE claude_session_id=?", (resumed,),
+                ).fetchone() is not None)
+            except Exception as exc:  # noqa: BLE001 - an unanswered read never means "with connectors"
+                raise VerbError("no_connectors_unreadable",
+                                "could not read whether this session started without connectors; the start is refused") from exc
+        if not off:
+            return False
+        policy = getattr(self.sessions, "assistant", None)
+        seat = {**fields, "host": host}
+        if (msg.get("_advisor_session") or authority_restore_request(msg)
+                or str(fields.get("role") or "").lower() == "advisor"
+                or (policy is not None and (policy.protects(seat) or policy.is_daff_backend(seat)
+                                            or policy.is_front_desk_seat(f"{host}:{name}", seat)))):
+            raise VerbError("no_connectors_protected_seat",
+                            "the assistant seat, the front desk and advisors cannot start without connectors")
+        if str(msg.get("command") or "").strip():
+            raise VerbError("no_connectors_requires_native_launch",
+                            "a raw command cannot start without connectors; name provider claude")
+        self._require_claude_without_connectors(msg.get("provider"), routed="routing" in msg or bool(msg.get("handoff")))
+        return True
+
+    @staticmethod
+    def _require_claude_without_connectors(provider: Any, *, routed: bool = False) -> None:
+        if str(provider or "").strip() == "claude" or (routed and not provider):
+            return
+        raise VerbError("no_connectors_unsupported_provider",
+                        f"only Claude seats can start without connectors, not {provider or 'a raw command'}; "
+                        "a seat without connectors can start only Claude seats")
+
+    async def _require_connector_locks(self, host: str, account_binding: Any) -> None:
+        """Refuse a Claude Code older than the one the locks were measured on."""
+        observed = getattr(account_binding, "version", None)
+        if account_binding is None:
+            machine = self._launch_machine(host, "claude")
+            if machine is None:
+                raise VerbError("spawn_launch_unavailable", "no target-host Claude launch profile")
+            parts = [launch._resolve_local_executable(launch._shell_executable(machine.claude_bin)), "--version"]
+            rc, output = await (tmux_transport._exec(*parts, timeout=15.0) if self.hosts is None
+                                else self.hosts.run_command(host, *parts, timeout=15.0))
+            observed = output.strip() if rc == 0 else None
+        found = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?: \(Claude Code\))?", str(observed or ""), re.ASCII)
+        if found is None or tuple(map(int, found.groups())) < launch.NO_CONNECTORS_MIN_VERSION:
+            needed = ".".join(map(str, launch.NO_CONNECTORS_MIN_VERSION))
+            raise VerbError("no_connectors_claude_too_old",
+                            f"starting without connectors needs Claude Code {needed} or newer on {host}; "
+                            f"found {observed if found else 'an unreadable version'}")
+
+    @staticmethod
+    def _name_still_ordinary(check: Any, host: str, name: str) -> Any:
+        """The step before the claim's insert, for a start under a given name: a seat
+        without connectors may have used the name since the decision."""
+        def checked(conn: sqlite3.Connection, now: float) -> Any:
+            if _stored_option(conn, host, name) != 0:
+                raise VerbError("stream_id_unavailable",
+                                f"{host}:{name} was used by a seat without connectors meanwhile; "
+                                "nothing was started, try again")
+            return check(conn, now) if check is not None else None
+        return checked
+
     def _launch_machine(self, host: str, provider: str | None = None) -> "launch.LocalMachine | None":
         """Resolve the PATH-bearing profile for the actual target host."""
         machine = self.machine
@@ -2143,6 +2263,7 @@ class SpawnCtl:
     async def spawn(self, msg: dict[str, Any], local_host: str, *, continuation: tuple[str, str, str] | None = None) -> dict[str, Any]:
         """Keep the durable spawn obligation running after request cancellation."""
         from provider_accounts import AccountError, reject_overrides
+        msg = _one_spelling(msg)
         try:
             reject_overrides(msg, allow_account=True)
         except AccountError as exc:
@@ -2457,7 +2578,8 @@ class SpawnCtl:
         rpc_delivery_determinism lane."""
         # Capability/provenance metadata must not break a pre-hotfix explicit retry.
         msg = msg.get("_routing_wire", msg)
-        volatile = {"request_id", "idempotency_key", "objective_supported", "objective_source", "_verified_continuation"}
+        volatile = {"request_id", "idempotency_key", "objective_supported", "objective_source", "_verified_continuation",
+                    "_start_thread"}
         canonical = {k: msg[k] for k in sorted(msg) if k not in volatile}
         if isinstance(canonical.get("_auth_context"), dict):
             canonical["_auth_context"] = {key: value for key, value in canonical["_auth_context"].items()
@@ -2646,14 +2768,18 @@ class SpawnCtl:
     ) -> dict[str, Any]:
         host = str(msg.get("host") or local_host).strip()
         raw_resume_session_id = msg.get("resume_session_id")
+        own_option: Any = 0
         if raw_resume_session_id is None:
-            name = str(msg.get("session_name") or "").strip() or f"v2-{uuid.uuid4().hex[:8]}"
+            given_name = str(msg.get("session_name") or "").strip()
+            name = given_name or f"v2-{uuid.uuid4().hex[:8]}"
             # Preserve the fresh-spawn rejection point: reserved actors fail
             # before transport or controller state is consulted.
             if f"{host}:{name}" in RESERVED_LIFECYCLE_ACTORS:
                 raise VerbError("reserved_actor", "daemon lifecycle actor ids cannot be registered")
             from store_host_transfer import reserved_target
-            reserved = await self.store.submit(lambda c: reserved_target(c, f'{host}:{name}'))
+            # Only a given name can have a row already.
+            reserved, own_option = await self.store.submit(lambda c: (
+                reserved_target(c, f'{host}:{name}'), _stored_option(c, host, name) if given_name else 0))
             if reserved and (msg.get('_auth_context') or {}).get('service_actor') != 'daemon:host-transfer':
                 raise VerbError('transfer_target_reserved', 'migration owns this destination identity')
         # Remote spawn is fenced BEFORE anything is reserved or created: an
@@ -2793,6 +2919,8 @@ class SpawnCtl:
             effective_visibility = "hidden"
         if policy is not None and policy.is_daff_backend({"host": host, **visibility_fields}):
             effective_visibility = "hidden"
+        connectors_off = await self._connectors_off(
+            msg, host, name, visibility_fields, rows=(resume_prior_row, predecessor), own=own_option)
 
         # Resolve provider tuples before reservation; explicit commands still win.
         # The deterministic staged path is safe to put in a launcher command
@@ -2846,6 +2974,7 @@ class SpawnCtl:
             **_launch_payload(msg),
             "visibility": effective_visibility,
             **({"_native_initial_prompt_path": native_prompt_path} if native_prompt_path else {}),
+            **({"_connectors_off": True} if connectors_off else {}),
             **({"_resume_jsonl_path": resume_jsonl_path} if resume_jsonl_path else {}),
             **({"_resume_cwd": resume_cwd} if resume_cwd else {}),
             "_defer_launch_token_stage": True,
@@ -2897,6 +3026,11 @@ class SpawnCtl:
 
         if replay := await recorded_reply():
             return replay
+        if self.start_threads is not None:
+            if refusal := await self.start_threads.refusal(msg):
+                raise refusal
+            if start_thread := self.start_threads.record(msg):
+                msg = {**msg, "_start_thread": start_thread}
         if msg.get("handoff") and (msg.get("_auth_context") or {}).get("token_verified"):
             refusal = await self.sessions.may_mutate_seat(msg["_auth_context"], predecessor)
             if refusal:
@@ -2951,6 +3085,9 @@ class SpawnCtl:
                 msg, restore_generation=restore_generation,
                 target_role=visibility_fields.get("role"),
             )
+        if raw_resume_session_id is None and given_name and not connectors_off:
+            commissioner_options["commissioner_check"] = self._name_still_ordinary(
+                commissioner_options.get("commissioner_check"), host, name)
         # A claim interrupted after its commit and before it returns may hold
         # this fresh nonce's row. The settle matches that nonce, so a refused or
         # replayed claim, which wrote no row with it, is never touched.
@@ -3045,6 +3182,8 @@ class SpawnCtl:
                                                           spec_ids=resume_prior_row.get("spec_ids")),
                         resume_prior_row.get("role")))
         open_flds["visibility"] = effective_visibility
+        if connectors_off:
+            open_flds["no_connectors"] = True
         # Fence this spawn's lifecycle to a generation IT owns. Both boot-failure
         # cleanup closes below pass it as `expected_generation`, so a cleanup can
         # only ever close the row THIS spawn created — never a newer same-name
@@ -3147,6 +3286,7 @@ class SpawnCtl:
                         "brief": brief,
                         "lane_provisioning": bool(lane_provisioning),
                         "delivery_receipt": delivery_receipt,
+                        **({"start_thread": msg["_start_thread"]} if msg.get("_start_thread") else {}),
                         **({spawn_creation.KEY: spawn_creation.initial()}
                            if host != self.sessions.local_host else {}),
                         "operator_initiated_top_level": (
@@ -3907,6 +4047,7 @@ class SpawnCtl:
             # An explicitly reused name is a fresh pane, with its own Enter budget.
             self._native_trust_entered.discard(f"{host}:{name}")
         account_runtime = getattr(self, "account_runtime", None)
+        rules_warning = None
         if account_runtime is not None and not open_flds.get("account_binding"):
             if (msg.get("command") or not provider) and await account_runtime.enrolled(host):
                 raise VerbError("managed_command_forbidden","retained managed enrollment forbids raw commands")
@@ -3922,7 +4063,7 @@ class SpawnCtl:
                     **_launch_payload(msg), **({"_pool_spawn_override": override} if override else {}),
                     **({"_account_resume_source": resume_source} if resume_source else {}),
                 }
-                await account_runtime.admit_launch({**open_flds, "host":host, "stream_id":f"{host}:{name}"},
+                rules_warning = await account_runtime.admit_launch({**open_flds, "host":host, "stream_id":f"{host}:{name}"},
                     message=admission_message, new_effect=True)
             except AccountError as exc:
                 raise VerbError(str(exc), exc.detail, **exc.context) from None
@@ -4030,6 +4171,8 @@ class SpawnCtl:
         if admission is not None and msg.get("schema") == "SpawnRequestV2" and not admission.done():
             accepted = self._starting_spawn_reply(host, name, request_id, "admitted", delivery_receipt)
             accepted["session"].update(session | resolution)
+            if rules_warning:
+                accepted["warnings"] = [rules_warning]
             idempotency_key = str(msg.get("idempotency_key") or request_id).strip()
             if idempotency_key:
                 accepted.update(await self._admitted_for_key(host, idempotency_key))
@@ -4292,6 +4435,7 @@ class SpawnCtl:
             effective_effort=open_flds.get("effective_effort"),
             idempotency_key=_idem_key or None,
             request_payload_hash=(self._spawn_payload_hash(msg) if _idem_key else None),
+            start_thread=msg.get("_start_thread"),
         )
         # `resolution` carries the byte-parity launch-tuple fields (v1
         # daemon_worker_boot: spawn_profile / catalog_version / resolution_source
@@ -4314,6 +4458,7 @@ class SpawnCtl:
             **({"model_routing": decision} if decision else {}),
             "session": {**session, **resolution, "state": "ready", "bootstrap_state": "ready"},
             "initial_prompt_delivery": receipt,
+            **({"warnings": [rules_warning]} if rules_warning else {}),
         }
         # AC9 truthful reconcile: enumerate every session admitted for this key so
         # a success can never under-report duplicates. The atomic claim guarantees
@@ -4350,6 +4495,8 @@ class SpawnCtl:
         requested_effort = msg.get("effort")
 
         if not provider and not handoff:
+            if msg.get("_connectors_off") is True:
+                self._require_claude_without_connectors(provider)  # a raw command carries no lock
             if account_runtime is not None:
                 managed = await account_runtime.run(lambda ledger: ledger.conn.execute(
                     "SELECT 1 FROM v2_account_bindings WHERE host=? LIMIT 1", (host,)).fetchone() is not None)
@@ -4388,6 +4535,9 @@ class SpawnCtl:
         provider = resolved["provider"]
         model = resolved["model"]
         effort = resolved["effort"]
+        connectors_off = msg.get("_connectors_off") is True
+        if connectors_off:
+            self._require_claude_without_connectors(provider)
         account_binding = None
         selection_request = msg
         msg = await self._retain_handoff_account(msg)
@@ -4412,6 +4562,8 @@ class SpawnCtl:
                 selection_request["_pool_spawn_override"] = override
         if account_binding is not None and handoff and not self._prompt_requested(msg):
             raise VerbError("account_handoff_checkpoint_required", "Prepare the conversation checkpoint before the requested handoff")
+        if connectors_off:
+            await self._require_connector_locks(host, account_binding)
         role = resolved.get("role", msg.get("role"))
         # Explicit-only flags (v1 `launch_model = model if requested_model is not
         # None`): a profile-default spawn passes no flag and the CLI uses its own
@@ -4471,6 +4623,12 @@ class SpawnCtl:
                     ),
                     account_binding=account_binding,
                     **({"cursor_resume": cursor_resume} if cursor_resume else {}),
+                    peer_helper=(
+                        executors.get(host)
+                        if account_binding is not None and host != self.sessions.local_host
+                        and isinstance(executors := account_runtime.policy.get("executors"), dict) else None
+                    ),
+                    no_connectors=connectors_off,
                 )
                 plan = await asyncio.to_thread(build_plan) if provider == "cursor" else build_plan()
             except ValueError as exc:
@@ -5499,6 +5657,7 @@ class SpawnCtl:
             idempotency_key=idempotency_key,
             request_payload_hash=request_payload_hash,
             **({"delivery_receipt": receipt} if isinstance(receipt, dict) else {}),
+            start_thread=intent.get("start_thread"),
         )
         return "adopted"
 

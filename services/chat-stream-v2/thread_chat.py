@@ -24,11 +24,24 @@ CHOICES = {"host", "provider", "model", "effort", "catalog_version", "resolution
 PLUS_TITLE = "thread_plus_title"
 
 
+# Every Chat a thread's inputs can come from, with the receipts it may claim. A replaced lead's Chat
+# keeps the ones that came before its replacement.
+SERVED = """(SELECT c.*,f.position AS floor,NULL AS ceiling FROM v2_thread_chats c
+        JOIN v2_thread_filing_state f ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
+        AND f.source IN ('desk_chat_started','plus_started')
+    UNION ALL SELECT * FROM v2_thread_former_chats)"""
+
+
 def initialize(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_chats (
         thread_id TEXT PRIMARY KEY REFERENCES v2_threads(thread_id),
         spawn_key TEXT NOT NULL UNIQUE, stream_id TEXT NOT NULL, generation TEXT NOT NULL,
         UNIQUE(stream_id, generation))""")
+    # Each time a lead's Chat gave way, with the receipts from that time. Its turns stay in the thread's history.
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_former_chats (
+        thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id), spawn_key TEXT NOT NULL,
+        stream_id TEXT NOT NULL, generation TEXT NOT NULL, floor INTEGER NOT NULL, ceiling INTEGER NOT NULL,
+        PRIMARY KEY(thread_id,stream_id,generation,ceiling))""")
     # A tracked Plus thread's first-message title digest. Without a row (older threads) a copy stays provisional.
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_title_origins (
         thread_id TEXT PRIMARY KEY REFERENCES v2_threads(thread_id),
@@ -101,13 +114,17 @@ def plus_operator(conn, identity, actor) -> bool | None:
     return _human_operator(actor) and _plus(conn, identity) is not None
 
 
-def history_chat(conn, identity):
+def history_chat(conn, identity, stream):
     """The Chat whose filed turns a thread shows, opened by the operator or registered by the desk.
 
     The filer alone decides which turns belong to a registered Chat. Its intake position moves
     when a lead returns, so it says nothing about turns filed before."""
-    return _plus(conn, identity) or conn.execute("""SELECT * FROM v2_thread_chats
+    chat = _plus(conn, identity) or conn.execute("""SELECT * FROM v2_thread_chats
         WHERE thread_id=? AND spawn_key=?""", (identity, DESK_CHAT + identity)).fetchone()
+    if chat and chat["stream_id"] == stream:
+        return chat
+    return conn.execute("""SELECT * FROM v2_thread_former_chats
+        WHERE thread_id=? AND stream_id=? ORDER BY rowid DESC LIMIT 1""", (identity, stream)).fetchone()
 
 
 def session_row(conn, stream):
@@ -386,7 +403,31 @@ def register_existing(conn, item, binding):
     # Start after all prior receipts, even those the asynchronous filer has not read.
     # An exact registration retry returns above and leaves this position unchanged.
     conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
-        VALUES ('desk_chat_started',?,?,?)""", (sid, identity, tags.send_receipt_high_water(conn)))
+        VALUES ('desk_chat_started',?,?,?) ON CONFLICT(source,subject_stream,subject_id)
+        DO UPDATE SET position=excluded.position""", (sid, identity, tags.send_receipt_high_water(conn)))
+
+
+def register_lead(conn, item):
+    """Give the desk's lead its Chat on the thread in the step that sets the lead.
+
+    Best effort: a hidden, private or otherwise registered lead leads without one. A former lead's
+    Chat gives way at once and keeps the messages it has already received."""
+    identity, lead = item["thread_id"], item["lead"]
+    if (item["state"] != "open" or tags.setting(conn, tags.APPEND_V2) != "on"
+            or not _visible_lead(conn, item["stream_id"], identity, lead)):
+        return
+    if conn.execute("SELECT 1 FROM v2_thread_chats WHERE stream_id=? AND generation=?",
+                    (lead["stream_id"], lead["generation"])).fetchone():
+        return
+    prior = conn.execute("SELECT * FROM v2_thread_chats WHERE thread_id=?", (identity,)).fetchone()
+    if prior:
+        if prior["spawn_key"] != DESK_CHAT + identity:
+            return
+        conn.execute(f"""INSERT OR IGNORE INTO v2_thread_former_chats
+            SELECT thread_id,spawn_key,stream_id,generation,floor,? FROM {SERVED} WHERE thread_id=? AND ceiling IS NULL""",
+            (tags.send_receipt_high_water(conn), identity))
+        conn.execute("DELETE FROM v2_thread_chats WHERE thread_id=?", (identity,))
+    register_existing(conn, item, lead)
 
 
 def receipt_target(conn, stream, generation, *, request_id=None):
@@ -569,11 +610,32 @@ def verify_binding(conn, stream, original, actor):
         raise ValueError("thread_chat_stale")
 
 
-async def ingress(store, stream, actor, generation=None):
+def expected_chat(msg):
+    """The thread and agent generation the operator wrote a message for; None without the field."""
+    from sessions import VerbError
+
+    if "expected_chat" not in msg:
+        return None
+    auth = msg.get("_auth_context") or {}
+    if not (auth.get("operator_authenticated") and auth.get("operator_principal")):
+        raise VerbError("thread_chat_unauthorized", "Only the operator's message can name its thread", phase="not_started")
+    value = msg["expected_chat"]
+    if (not isinstance(value, dict) or set(value) != {"thread_id", "generation"}
+            or any(not isinstance(part, str) or not part.strip() for part in value.values())):
+        raise VerbError("bad_request", "expected_chat must name one thread_id and generation", phase="not_started")
+    return value
+
+
+async def ingress(store, stream, actor, generation=None, expected=None):
     from sessions import VerbError
 
     try:
-        return await store.read_feature(lambda c: send_binding(c, stream, generation, actor=actor))
+        binding = await store.read_feature(
+            lambda c: send_binding(c, stream, generation or (expected or {}).get("generation"), actor=actor))
+        # Without a registration the session is an ordinary Chat, which this message was not written for.
+        if expected and (binding is None or any(binding[key] != value for key, value in expected.items())):
+            raise ValueError("thread_chat_stale")
+        return binding
     except ValueError as exc:
         raise VerbError(str(exc), "The registered Chat assignment changed", phase="not_started") from exc
 

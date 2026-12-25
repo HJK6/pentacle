@@ -59,6 +59,12 @@ then `~/.config/pentacle-stream/machines.json`, then a synthesized `local` entry
 to `--local-host coordinator` for this example. Unknown hosts return the typed
 `unsupported_host` response.
 
+Claude seats with their own account folder start with
+`CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`: an at sign and a path in a message no
+longer attach that file. Set `"claude_file_mentions": true` on a machine's entry
+to keep the attachment there. The daemon reads it when it starts. A value other
+than true or false stops the start.
+
 ## Install and configure the CLI
 
 The editable pip install above installs the CLI in `.venv-dev/bin`. Activate that

@@ -106,7 +106,7 @@ const settle = async () => { for (let i = 0; i < 40; i += 1) await new Promise(r
 function dictation() {
   const log = [];
   let resolveStop;
-  return {
+  const controller = {
     log,
     supported: () => true,
     start: async () => { log.push('start'); },
@@ -114,7 +114,9 @@ function dictation() {
     cancel: async () => { log.push('cancel'); },
     poll: () => ({ level: 0.5, durationMs: 1500 }),
     finish: () => resolveStop(),
+    take: () => controller,
   };
+  return controller;
 }
 
 /**
@@ -288,9 +290,10 @@ test('a drawn lane page keeps its goals, its open card, the typed words, the rec
 
   page.root.querySelector('.nq-feedback-send').click();
   await settle();
+  assert.deepEqual(page.voice.log, ['start', 'stop']);
   page.voice.finish();
   await settle();
-  assert.deepEqual(page.voice.log, ['start', 'stop']);
+  assert.deepEqual(page.voice.log, ['start', 'stop', 'cancel'], 'the finished take is let go once');
   assert.equal(page.sent.length, 1, 'the feedback is sent');
   assert.deepEqual(page.sent[0][2], { custom_text: `${TYPED}\n${SAID}`, submit: true }, 'with the typed and the spoken words');
 });

@@ -211,6 +211,32 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread take-back",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "take-back",
+      "message-id",
+      "--reason",
+      "wrong_mark"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger home-routes",
+    "argv": [
+      "thread-ledger",
+      "home-routes",
+      "--since",
+      "2026-12-01T00:00:00Z"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread post",
     "argv": [
       "thread-ledger",
@@ -3493,6 +3519,51 @@
     "handler": "agent_orch.cli.secret_list_command",
     "network_entry": null,
     "not_applicable": "reads the secret store, not the daemon"
+  },
+  {
+    "command": "thread-ledger thread points",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "points",
+      "--spec",
+      "spec_fixture__points",
+      "--json"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread due",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "due",
+      "--json"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread place",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "place",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--expected-revision",
+      "fixture",
+      "--filing-position",
+      "1.1",
+      "--place",
+      "spec:spec_fixture__points=now,node:lead",
+      "--json"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
   },
   {
     "command": "thread-ledger thread status",

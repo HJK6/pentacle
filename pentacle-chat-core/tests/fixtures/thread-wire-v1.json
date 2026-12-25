@@ -24,7 +24,11 @@
           "sequence": 0
         },
         "last_visible_at": "2026-12-20T03:00:06Z",
-        "waiting": false
+        "waiting": false,
+        "qualified_lead": {
+          "generation": "d4b4fce95c0147e190837d3c4621fe56",
+          "stream_id": "localhost:seat-b"
+        }
       },
       {
         "thread_id": "thr-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",

@@ -233,7 +233,7 @@ def _set_lead(conn, current, sid, actor, generation, front_desk):
 
 
 def request(conn, stream, action, args, actor, generation, *, front_desk=None, questions_path=None, report_error=None,
-            desk_merge=False, desk_cleanup=False, validate_split=None, register_detached=None):
+            desk_merge=False, desk_cleanup=False, validate_split=None, register_detached=None, guard=None):
     require_enabled(conn)
     if not stream:
         raise ValueError("thread_composite_unavailable")
@@ -281,7 +281,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
                                      questions_path=questions_path, report_error=report_error,
                                      desk_merge=desk_merge, desk_cleanup=desk_cleanup,
                                      validate_split=validate_split if owner is None else None,
-                                     register_detached=register_detached if owner is None else None)
+                                     register_detached=register_detached if owner is None else None, guard=guard)
         if action == "thread.finish":
             from thread_promises import guard_close
             guard_close(conn, stream, identity)
@@ -310,11 +310,17 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
                 return current
             if current["state"] not in allowed:
                 raise ValueError("thread_transition_invalid")
+            if action in {"thread.finish", "thread.park"}:
+                from thread_home_route import open_duties
+                if any(row["thread_id"] == identity for row in open_duties(conn, stream)):
+                    raise ValueError("thread_pending_reply")
 
             if action == "thread.finish":
                 from store_work_lanes import require_accountable_source_retained
                 require_accountable_source_retained(conn, identity)
                 lifecycle.check_close(conn, identity, questions_path, report_error, return_delegations=True)
+                if guard:
+                    guard(conn, identity)
 
     event = conn.execute("""INSERT INTO v2_thread_events
         (thread_id,operation,title,actor,actor_generation,created_at) VALUES (?,?,?,?,?,?)""",

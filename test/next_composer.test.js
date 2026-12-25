@@ -12,8 +12,8 @@ const {
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered } = {}) {
-  const dom = new JSDOM('<!doctype html><body><div id="host"></div><div id="thread"></div></body>');
+function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered, replyTarget } = {}) {
+  const dom = new JSDOM('<!doctype html><body><div id="host"></div><div id="thread"></div></body>', { pretendToBeVisual: true });
   const document = dom.window.document;
   const timers = new Map();
   const calls = [];
@@ -67,7 +67,7 @@ function fixture(t, { streamId = 'fixture:chat', upload, sessions, registered } 
   };
   const controller = mountComposer({
     host: document.querySelector('#host'), transcript: document.querySelector('#thread'),
-    streamId, drafts, cc, chatStore, env, recorder, registered,
+    streamId, drafts, cc, chatStore, env, recorder, registered, replyTarget,
   });
   t.after(async () => { await controller.dispose(); dom.window.close(); });
   return {
@@ -392,6 +392,20 @@ for (const committed of [false, true]) test(`ordinary Chat discards a failed voi
 });
 
 
+test('a voice reply discarded while it waits for the connection is never sent', async t => {
+  let back;
+  const reply = { messageId: 'line', connected: () => true, verify: () => new Promise(resolve => { back = resolve; }) };
+  const u = fixture(t, { replyTarget: () => reply });
+  await startRecording(u);
+  u.setSample(0.5, 1000);
+  u.document.querySelector('[data-next-voice-send]').click();
+  await waitFor(() => back, 'the wait');
+  await u.controller.cancelRecording();
+  back(); await flush(); await flush();
+  assert.equal(u.calls.filter(call => ['chatUploadBlob', 'sendTurn'].includes(call.type)).length, 0);
+  assert.equal(u.thread.querySelector('[data-next-voice-pending]'), null);
+});
+
 test('registered draft refusal keeps the input and sends no ordinary turn', async t => {
   const u = fixture(t, { registered: { verify: async () => { throw new Error('The thread’s agent changed.'); } } });
   u.input.value = 'stay in this thread'; u.input.dispatchEvent(new u.dom.window.Event('input')); u.send.click();
@@ -419,4 +433,86 @@ test('one registered draft claim survives Back and reopen until admission, witho
   admitted[0].args[3].registered.onAdmitted();
   assert.equal(u.input.value, 'newer');
   assert.equal(u.drafts.get('fixture:chat').text, 'newer');
+});
+
+async function heldPhoto(t) {
+  let finish;
+  const u = fixture(t, { upload: () => new Promise(resolve => { finish = () => resolve({ ok: true, blob_sha: 'a'.repeat(64) }); }) });
+  u.env.Image = class { naturalWidth = 12; naturalHeight = 10; set src(_) { queueMicrotask(() => this.onload()); } };
+  const picker = u.document.querySelector('[data-next-file-input]');
+  Object.defineProperty(picker, 'files', { configurable: true, value: [new u.dom.window.File(['test'], 'picture.png', { type: 'image/png' })] });
+  picker.dispatchEvent(new u.dom.window.Event('change'));
+  await waitFor(() => u.document.querySelector('[data-attachment-id]'), 'selected photo');
+  const type = text => { u.input.value = text; u.input.dispatchEvent(new u.dom.window.Event('input')); };
+  type('with a photo'); u.send.click();
+  await waitFor(() => finish, 'held upload');
+  await u.controller.dispose();
+  const reopened = mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread, streamId: 'fixture:chat',
+    drafts: u.drafts, cc: u.cc, chatStore: u.chatStore, env: u.env, recorder: u.recorder });
+  t.after(() => reopened.dispose());
+  assert.equal(u.input.value, 'with a photo', 'the words stay until the message is accepted');
+  return { ...u, get input() { return u.input; }, get send() { return u.send; }, type, finish: () => finish(),
+    sent: () => u.calls.filter(row => row.type === 'sendTurn'), photos: () => u.document.querySelectorAll('.next-composer-attachment').length };
+}
+
+test('an ordinary Chat draft sends once when Send is pressed again after Back and reopen', async t => {
+  const u = await heldPhoto(t);
+  u.send.click(); await flush();
+  const notice = u.document.querySelector('[role="alert"]').textContent;
+  u.finish(); await waitFor(() => u.sent().length, 'admission');
+  await flush(); await flush();
+  assert.equal(u.sent().length, 1);
+  assert.deepEqual(u.sent()[0].args.slice(0, 2), ['fixture:chat', 'with a photo']);
+  assert.equal(u.calls.filter(row => row.type === 'chatUploadBlob').length, 1, 'the second press starts no second upload');
+  assert.equal(notice, 'A message is already sending. Please wait.');
+  assert.equal(u.input.value, ''); assert.equal(u.photos(), 0);
+  assert.equal(u.document.querySelector('[role="alert"]').hidden, true, 'the notice ends with the send');
+});
+
+test('a newer ordinary Chat edit after Back stays while the first message takes only its own photo', async t => {
+  const u = await heldPhoto(t);
+  u.type('newer words'); u.finish();
+  await waitFor(() => u.sent().length, 'admission'); await flush();
+  assert.equal(u.input.value, 'newer words'); assert.equal(u.drafts.get('fixture:chat').text, 'newer words');
+  assert.equal(u.photos(), 0, 'the reopened box no longer shows the sent photo');
+});
+
+test('a stored voice take keeps the registration of its own thread message', async t => {
+  const { registeredSendGuard } = require('../renderer/next/thread_chat');
+  const { registration } = registeredSendGuard({ cc: {}, namespace: 'n', threadId: 'thr-one', streamId: 'fixture:chat', generation: 'first' });
+  const u = fixture(t, { registered: { verify: Object.assign(async () => {}, { registration }) },
+    sessions: [{ stream_id: 'fixture:chat', session_kind: 'agent', session_generation: 'first' }] });
+  u.env.crypto.randomUUID = () => '0d5e8c52-6a0e-4f0e-9a43-2b1f5d0c7e11';
+  u.cc.chatOutboundGet = async () => ({ ok: true, state: 'committed' });
+  await startRecording(u);
+  u.setSample(0.5, 3000); u.tick();
+  const committed = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for the voice commit')), 10000);
+    t.after(() => clearTimeout(timer));
+    u.cc.chatOutboundCommit = async unit => {
+      clearTimeout(timer);
+      resolve(unit);
+      return { ok: true, server_send: true };
+    };
+  });
+  u.panel.querySelector('[data-next-voice-send]').click();
+  const unit = await committed;
+  assert.deepEqual(unit.send_mandate.expected_chat, { thread_id: 'thr-one', generation: 'first' });
+});
+
+test('a refusal after admission says why and does not release a newer send', async t => {
+  let verified = 0, hold;
+  const u = fixture(t, { registered: { verify: async () => { if (++verified === 2) await new Promise(resolve => { hold = resolve; }); } } });
+  const write = text => { u.input.value = text; u.input.dispatchEvent(new u.dom.window.Event('input', { bubbles: true })); u.send.click(); };
+  const turns = () => u.calls.filter(call => call.type === 'sendTurn');
+  write('first'); await waitFor(() => turns().length === 1, 'the first send');
+  const { registered } = turns()[0].args[3];
+  registered.onAdmitted();
+  write('second'); await waitFor(() => hold, 'the second verification');
+  registered.onRefused(new Error('The thread’s agent changed.'));
+  assert.match(u.document.querySelector('#host').textContent, /The thread’s agent changed\./);
+  u.send.click(); await flush(); await flush();
+  assert.equal(verified, 2, 'the second send is still the only one under way');
+  hold(); await waitFor(() => turns().length === 2, 'the second send');
+  assert.equal(turns()[1].args[1], 'second');
 });

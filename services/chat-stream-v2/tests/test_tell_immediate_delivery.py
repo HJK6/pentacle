@@ -72,7 +72,7 @@ class ScriptedClaude:
     async def run(self, *args: str, **kw) -> tuple[int, str]:
         if args[:1] == ("send-keys",) and "Escape" in args:
             self.escapes += 1
-        return 0, ""
+        return 0, "%1" if args[:1] == ("display-message",) else ""
 
 
 class ScriptedCodex:

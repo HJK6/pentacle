@@ -24,12 +24,12 @@ const REPORT = {
   }],
 };
 
-function mount({ mode = 'card', comments = [], composer } = {}) {
+function mount({ mode = 'card', comments = [], composer, saved } = {}) {
   const doc = new JSDOM('<!doctype html><html><body></body></html>').window.document;
   const calls = [];
   const actions = {
-    addComment: async (comment) => { calls.push(['add', comment]); },
-    editComment: async (id, body) => { calls.push(['edit', id, body]); },
+    addComment: async (comment) => { calls.push(['add', comment]); await saved; },
+    editComment: async (id, body) => { calls.push(['edit', id, body]); await saved; },
     deleteComment: async (id) => { calls.push(['delete', id]); },
     sendToChat: async () => { calls.push(['send']); },
   };
@@ -134,4 +134,37 @@ test('the composer hook dresses the box and can send a comment for the open part
   await settle();
   assert.deepEqual(calls.at(-1), ['add', { section_id: 'checks', block_id: 'b2', run_index: null, excerpt: 'Nothing blocks the launch.', body: 'What was said.' }]);
   assert.equal(open(root), false);
+});
+
+for (const mode of ['card', null]) for (const late of ['Add', 'Edit']) test(`a late ${late} leaves a newer edit's text and comment alone (${mode || 'outside a card'})`, async () => {
+  let release;
+  const saved = new Promise(resolve => { release = resolve; });
+  const { doc, root, calls } = mount({ mode, saved, comments: [comment('first', 'b1', 'First'), comment('second', 'b1', 'Second')] });
+  const field = () => root.querySelector('.slot-asset-report-comment-input');
+  const type = value => { field().value = value; field().dispatchEvent(new doc.defaultView.Event('input', { bubbles: true })); };
+  const save = () => root.querySelector('.slot-asset-report-comment-submit').click();
+  const edit = at => root.querySelectorAll('.slot-asset-report-comment-card [aria-label="Edit"]')[at].click();
+  block(root, 'b1').querySelector('.slot-asset-report-comment-pin').click();
+  if (late === 'Edit') edit(0);
+  type('Older');
+  save(); await settle();
+  edit(1); type('Newer');
+  release(); await settle();
+  assert.equal(field()?.value, 'Newer');
+  save(); await settle();
+  assert.deepEqual(calls.at(-1), ['edit', 'second', 'Newer']);
+  assert.equal(calls.length, 2);
+});
+
+test('outside a card the box of a saved edit stays open for a new comment', async () => {
+  const { doc, root, calls } = mount({ mode: null, comments: [comment('first', 'b1', 'First')] });
+  const field = () => root.querySelector('.slot-asset-report-comment-input');
+  const save = () => root.querySelector('.slot-asset-report-comment-submit').click();
+  block(root, 'b1').querySelector('.slot-asset-report-comment-pin').click();
+  root.querySelector('.slot-asset-report-comment-card [aria-label="Edit"]').click();
+  save(); await settle();
+  assert.deepEqual([field().value, field().placeholder], ['', 'Add a comment…']);
+  field().value = 'Next'; field().dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
+  save(); await settle();
+  assert.deepEqual(calls.map(([name, what]) => [name, what.body ?? what]), [['edit', 'first'], ['add', 'Next']]);
 });

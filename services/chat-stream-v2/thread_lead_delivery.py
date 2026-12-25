@@ -58,12 +58,12 @@ def first_tags(conn, stream_id, *, classified=False, store=None):
         admit(conn, stream_id, message_id, thread_id, tags.timestamp(), classified=classified, store=store)
 
 
-def copy_text(route, thread, who):
+def copy_text(route, thread, who, *, marked=False):
     count = len(json.loads(route["attachments_json"]))
     ending = f"{duty.assistant_title()} answers this message."
     if who == "lead":
         start = duty.landed_at(json.loads(route["route_json"]))
-        ending = duty.instruction_text(duty.instructions(route["input_identity"], start))
+        ending = duty.instruction_text(duty.instructions(route["input_identity"], start, marked=marked))
     return (f"Thread {thread['thread_id']} · {thread['title']}\n"
             f"Operator message {route['input_identity']} sent {route['created_at']} · "
             f"{count} attachment{'' if count == 1 else 's'}\n"
@@ -190,9 +190,16 @@ def may_move(conn, notice, metadata, generation, target, target_generation):
     else:
         row = conn.execute("SELECT thread_id FROM v2_thread_lead_deliveries WHERE notice_id=?",
                            (identity,)).fetchone()
-        if row and "thread" in tags.routing_kinds(conn) and leads.current_lead(conn, row[0]) == {
-                "stream_id": target, "generation": target_generation}:
-            return True
+        from thread_home_route import copy_of, follow_copy
+        copy = copy_of(conn, identity)
+        row = row or copy and (copy["thread_id"],)
+        lead = {"stream_id": target, "generation": target_generation}
+        if row and "thread" in tags.routing_kinds(conn) and leads.current_lead(conn, row[0]) == lead:
+            if not copy:
+                return True
+            # Every Home copy names its seat and host, so the next seat gets its own.
+            follow_copy(conn, copy, lead)
+            return False
         reason = "lead_did_not_follow"
     conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason=?,last_error=?
         WHERE notice_id=? AND delivered_at IS NULL AND terminal_at IS NULL""",

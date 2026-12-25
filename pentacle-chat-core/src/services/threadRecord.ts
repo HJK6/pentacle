@@ -49,6 +49,15 @@ export function closedRevision(show: ThreadShow | null, id: string): string | un
     && row.canonical_thread_id === id && row.merged_into === null && valid(row.revision) ? row.revision : undefined;
 }
 
+const chosen = (decision?: ClosedDecision) => decision?.route === 'new' || decision?.route === 'existing';
+
+/** A message sent in a finished thread continues it. An older saved choice keeps its own destination. */
+export function closedDecision(show: ThreadShow | null, id: string, saved?: ClosedDecision): ClosedDecision | undefined {
+  const revision = closedRevision(show, id);
+  if (saved && chosen(saved)) return revision === undefined ? saved : {...saved, expected_revision: revision};
+  return revision === undefined ? undefined : {route: 'reopen', expected_revision: revision};
+}
+
 export function validDecision(value: unknown, source: string): value is ClosedDecision {
   if (!value || typeof value !== 'object') return false;
   const d = value as ClosedDecision;

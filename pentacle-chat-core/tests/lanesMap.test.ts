@@ -277,6 +277,8 @@ const RING_FLEETS: [string, ReturnType<typeof fleetOf>][] = [
     { id: 'po', title: 'Orchard cooperative planning', lanes: [solo('o0', 'idle', 5, 'Orchard north field survey'), solo('o1', 'idle', 6, 'Orchard south field survey')] }])],
 ];
 const RING_WIDTHS = [375, 390, 393, 402, 430, 440];
+/** From this width up an open inner project hides, fades or moves nothing on the outer ring. */
+const OUTER_STAYS = 440;
 /** A seeded set of random fleets. */
 const randomFleets = (count: number, seed = 20261223) => {
   let x = seed;
@@ -328,17 +330,21 @@ const ringRules = (entries: ReturnType<typeof readableLaneEntries>, width: numbe
     const universe = entries.flatMap(e => e.id === key ? members : [e.id]);
     assert.deepEqual([...shown, ...chips, ...stepped, ...steppedChips, ...leftOut].sort(), [...universe].sort(), `${tag}: every lane once`);
     // No shown outer place touches the edge, an inner name (3 here, 5 where the circle was searched) or another shown one.
+    // From OUTER_STAYS wide an open inner project keeps every outer place, also those whose box comes within 3 of an inner box
+    // (the drawn rings and names do not meet there); only for those the gap to the inner names is not claimed.
     const visible = plan.outer.filter(o => !back.includes(placeId(o))), gap = ring === 'in' ? 3 : 5;
+    const stays = (o: typeof plan.outer[number]) => ring === 'in' && width >= OUTER_STAYS && (plan.innerBoxes ?? []).some(b => near(o.box, b, 3));
     visible.forEach((o, i) => {
       assert.ok(o.box[0] >= 3 - 1e-6 && o.box[2] <= width - 3 + 1e-6, `${tag}: edge`);
       assert.ok(Math.abs(Math.hypot(o.x - plan.cx, o.y - plan.cy) - plan.outerRadius) < 1e-6, `${tag}: on the circle`);
-      for (const b of plan.innerBoxes ?? []) assert.ok(!near(o.box, b, gap), `${tag}: ${placeId(o)} clear of the inner names`);
+      if (!stays(o)) for (const b of plan.innerBoxes ?? []) assert.ok(!near(o.box, b, gap), `${tag}: ${placeId(o)} clear of the inner names`);
       for (const other of visible.slice(i + 1)) assert.ok(!near(o.box, other.box, 3), `${tag}: ${placeId(o)} clear of ${placeId(other)}`);
     });
   }
-  // Rule 3: each state's stepped-back list is exactly the closed outer places within 3 of an inner box of that state.
+  // Rule 3: under OUTER_STAYS wide each state's stepped-back list is exactly the closed outer places within 3 of an inner box of
+  // that state; from OUTER_STAYS wide nothing steps back.
   for (const [key, plan] of Object.entries(s.plans)) {
-    const want = key && C[key].ring === 'in' ? closed.outer.filter(o => plan.innerBoxes!.some(b => near(o.box, b, 3))).map(placeId) : [];
+    const want = key && width < OUTER_STAYS && C[key].ring === 'in' ? closed.outer.filter(o => plan.innerBoxes!.some(b => near(o.box, b, 3))).map(placeId) : [];
     assert.ok(s.back, `${label}: the plan names stepped-back places`);
     assert.deepEqual([...s.back[key]].sort(), want.sort(), `${label} ${width} ${key || 'closed'}: stepped back`);
   }
@@ -371,6 +377,26 @@ const outerProjectRules = (entries: ReturnType<typeof readableLaneEntries>, s: R
 };
 test('rings: membership, stillness and stepping back hold for every committed fleet at every width', () => {
   for (const [label, entries] of RING_FLEETS) for (const width of RING_WIDTHS) outerProjectRules(entries, ringRules(entries, width, label), width, label);
+});
+test('rings: at 440 opening any inner project of a committed fleet steps nothing back and leaves every outer place and +N where the closed map has it; at 439 the stepping back is as before', () => {
+  let steppedAt439 = 0, chipWithInner = 0;
+  for (const [label, entries] of RING_FLEETS) {
+    const wide = lanesMapStates(entries, 440), closed = wide.plans[''];
+    for (const key of Object.keys(wide.plans).filter(k => k && wide.at[''][k].ring === 'in')) {
+      if (closed.outer.some(o => o.kind === 'more')) chipWithInner += 1;
+      assert.deepEqual(wide.back[key], [], `${label} 440 ${key}: nothing steps back`);
+      assert.deepEqual(wide.plans[key].outer.map(o => [placeId(o), o.x, o.y]), closed.outer.map(o => [placeId(o), o.x, o.y]), `${label} 440 ${key}: the outer ring as closed`);
+      for (const id of ringIds(wide.at[''], 'out')) assert.deepEqual([wide.at[key][id].x, wide.at[key][id].y], [wide.at[''][id].x, wide.at[''][id].y], `${label} 440 ${key}: ${id} stays`);
+    }
+    const narrow = lanesMapStates(entries, 439), shut = narrow.plans[''];
+    for (const [key, plan] of Object.entries(narrow.plans)) {
+      const want = key && narrow.at[''][key].ring === 'in' ? shut.outer.filter(o => plan.innerBoxes!.some(b => near(o.box, b, 3))).map(placeId) : [];
+      assert.deepEqual([...narrow.back[key]].sort(), want.sort(), `${label} 439 ${key || 'closed'}: stepped back as before`);
+      steppedAt439 += want.length;
+    }
+  }
+  assert.ok(steppedAt439 > 0, 'at 439 some outer place still steps back');
+  assert.ok(chipWithInner > 0, 'at 440 some fleet has a +N on the outer ring while an inner project is open');
 });
 test('rings: membership, stillness and stepping back hold for seeded random fleets', () => {
   for (const [label, entries, width] of randomFleets(60)) outerProjectRules(entries, ringRules(entries, width, label), width, label);
