@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
 const { readTimelinePage } = require('../renderer/next/threads_read_model');
-const { mountChat } = require('../renderer/next/chat');
+const { mountChat, createChatWindow } = require('../renderer/next/chat');
 const { renderThreadStatusContent } = require('../renderer/next/thread_status_content');
 const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
 
@@ -149,4 +149,220 @@ test('a check that moves or is withdrawn keeps the message being read in place, 
   view.chat.updateSummary(held({ checks: [check(11, 1)] }));
   assert.equal(top, 250, 'the next good read restores it');
   assert.equal(view.lines().length, 1);
+});
+
+// Where a reader is held. Messages are 100 high, fact lines 40, the viewport 200.
+function measured(t) {
+  const view = mounted(t);
+  const scroller = view.host.parentElement;
+  let top = 0, resized = () => {}, anchorOnce = null;
+  // Only messages and fact lines take room, for heights and for positions alike.
+  const drawn = node => node.classList.contains('thread-event-line') ? 40 : node.hasAttribute('data-transcript-key') ? 100 : 0;
+  const height = () => [...view.host.children].reduce((sum, node) => sum + drawn(node), 0);
+  view.env.ResizeObserver = class { constructor(callback) { resized = callback; } observe() {} disconnect() {} };
+  Object.defineProperties(scroller, {
+    clientHeight: { get: () => { if (anchorOnce?.()) { anchorOnce = null; top -= 40; } return 200; } },
+    scrollHeight: { get: height },
+    scrollTop: { get: () => top, set: value => { top = Math.max(0, Math.min(value, height() - 200)); } },
+  });
+  view.env.HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this === scroller) return { top: 0, bottom: 200, width: 600, height: 200 };
+    let y = 0;
+    for (let node = this.previousElementSibling; node; node = node.previousElementSibling) y += drawn(node);
+    return { top: y - top, bottom: y - top + drawn(this), width: 600, height: drawn(this) };
+  };
+  const scrolled = () => scroller.dispatchEvent(new view.env.Event('scroll'));
+  // The first message in view and where its top is.
+  const reading = () => {
+    const row = [...view.host.querySelectorAll('[data-transcript-key]')].find(item => item.getBoundingClientRect().bottom > 0);
+    return { message: row.textContent.match(/message \d|Row \d/)[0], offset: row.getBoundingClientRect().top };
+  };
+  return { ...view, scroller, scrolled, reading, resize: () => resized(), top: () => top, end: () => height() - 200,
+    read: value => { scroller.scrollTop = value; scrolled(); }, anchorWhen: condition => { anchorOnce = condition; } };
+}
+const four = [message(1), message(2), message(3), message(4)];
+// A thread pane with its real newest-follower.
+function following(t) {
+  const view = measured(t);
+  const windowed = createChatWindow({ source: {}, actions: {}, extras: {}, env: view.env });
+  view.chat.setScroll(windowed.attachTranscriptScroll(view.host));
+  let summary = held();
+  view.chat.ledger({ history: history(...four), summary }, false);
+  assert.deepEqual(view.reading(), { message: 'message 1', offset: 0 }, 'the fixture starts at message 1');
+  const paint = rows => view.chat.ledger({ history: history(...rows), summary });
+  const status = next => { summary = next; view.chat.updateSummary(next); };
+  // Everything the page does after a change: the scroll event, the resize and a repaint.
+  const settle = () => { view.scrolled(); view.resize(); paint(four); view.scrolled(); view.resize(); };
+  return { ...view, paint, status, settle };
+}
+const above = () => held({ checks: [check(6, 1)] });
+const around = () => held({ checks: [check(6, 1), { ...check(7, 4), check_id: 'second' }] });
+
+test('a status that answers late does not move a reader who is a little above the newest message', t => {
+  const view = following(t);
+  view.read(160); // 40 above the end
+  const before = view.reading();
+  assert.equal(before.message, 'message 2');
+  view.status(held({ checks: [check(6, 4)] }));
+  view.settle();
+  assert.equal(view.top(), 160);
+  assert.deepEqual(view.reading(), before);
+  view.paint([...four, message(5)]);
+  assert.equal(view.top(), 160, 'the new line left them 80 above the end, where a new message does not take them, as before');
+});
+
+test('a failed read does not send a reader to the newest message when the shorter chat puts them near it', t => {
+  const view = following(t);
+  view.status(around());
+  view.read(190); // 90 above the end
+  const before = view.reading();
+  assert.equal(before.message, 'message 2');
+  view.status(held());
+  view.settle();
+  assert.equal(view.top(), 150);
+  assert.deepEqual(view.reading(), before);
+});
+
+test('a reader at the newest message stays there when a check moves to it and the height stays', t => {
+  const view = following(t);
+  view.status(above());
+  view.read(240);
+  // What the browser's own scroll anchoring does when a line above the view is removed.
+  view.anchorWhen(() => view.under(view.lines()[0]) === 'message 4');
+  view.status(held({ checks: [check(9, 4)] }));
+  assert.equal(view.top(), 240, 'at once, before any resize or repaint');
+  view.settle();
+  assert.equal(view.top(), 240);
+});
+
+for (const [distance, newest] of [[2, true], [3, false], [79, false], [80, false]]) {
+  test(`a late status ${distance} px above the end ${newest ? 'keeps the reader at the newest message' : 'keeps the reader in place'}`, t => {
+    const view = following(t);
+    view.read(200 - distance);
+    const before = view.reading();
+    assert.equal(before.message, 'message 2');
+    view.status(held({ checks: [check(6, 4)] }));
+    view.settle();
+    assert.equal(view.top(), newest ? 240 : 200 - distance);
+    if (!newest) assert.deepEqual(view.reading(), before);
+  });
+}
+
+for (const distance of [3, 79]) {
+  test(`a failed read keeps a reader ${distance} px above the end on the same message`, t => {
+    const view = following(t);
+    view.status(above());
+    view.read(240 - distance);
+    const before = view.reading();
+    assert.equal(before.message, 'message 2');
+    view.status(held());
+    view.settle();
+    assert.equal(view.top(), 200 - distance);
+    assert.deepEqual(view.reading(), before);
+    assert.equal(view.lines().length, 0);
+  });
+  test(`recovery keeps a reader ${distance} px above the end on the same message and draws one line`, t => {
+    const view = following(t);
+    view.read(200 - distance);
+    const before = view.reading();
+    assert.equal(before.message, 'message 2');
+    view.status(above());
+    view.settle();
+    assert.equal(view.top(), 240 - distance);
+    assert.deepEqual(view.reading(), before);
+    assert.equal(view.lines().length, 1);
+  });
+}
+
+for (const distance of [0, 2]) {
+  test(`a failed read ${distance} px above the end stays at the newest message`, t => {
+    const view = following(t);
+    view.status(around());
+    view.read(280 - distance);
+    view.status(held());
+    view.settle();
+    assert.equal(view.top(), 200);
+    assert.equal(view.lines().length, 0);
+  });
+  test(`recovery ${distance} px above the end stays at the newest message and draws each line once`, t => {
+    const view = following(t);
+    view.read(200 - distance);
+    view.status(around());
+    view.settle();
+    assert.equal(view.top(), 280);
+    assert.equal(view.lines().length, 2);
+  });
+}
+
+for (const [distance, follows] of [[79, true], [80, false]]) {
+  test(`after a status change a new message ${follows ? 'takes' : 'leaves'} a reader ${distance} px above the end`, t => {
+    const view = following(t);
+    view.status(above());
+    view.read(240 - distance);
+    view.status(held({ checks: [check(6, 1, 'open')] }));
+    view.settle();
+    assert.equal(view.top(), 240 - distance);
+    view.paint([...four, message(5)]);
+    assert.equal(view.top(), follows ? 340 : 240 - distance);
+  });
+}
+
+test('a reader who scrolls after a status change is where they put themselves', t => {
+  const view = following(t);
+  view.read(160);
+  view.status(held({ checks: [check(6, 4)] }));
+  view.settle();
+  view.read(100);
+  view.settle();
+  assert.equal(view.top(), 100);
+  view.read(view.end());
+  view.status(held());
+  view.settle();
+  assert.equal(view.top(), view.end());
+});
+
+test('a live chat repaint keeps a reader who was held, and a new message still takes them', t => {
+  const view = measured(t);
+  const item = seq => ({ id: `r${seq}`, eventKey: `fixture:chat:${seq}`, daemonSeq: seq, text: `Row ${seq}`, kind: 'USER', tone: 'user',
+    isUser: true, displayRule: 'bubble:user', eventCase: '', provider: '', source: '', label: '' });
+  let items = [1, 2, 3, 4].map(item);
+  const windowed = createChatWindow({ env: view.env, actions: { cc: {} }, extras: { laneTargets: () => [], paintMedia() {} }, source: {
+    layingOut: () => false, context: () => ({}),
+    historyReads: { status: () => ({ message: '', retry: false }), hasOlder: () => false, loadingOlder: () => false, canFill: () => false },
+    store: { getState: () => ({}), selectSessionDetail: (_, { visibleCount }) => {
+      const shown = visibleCount === 'all' ? items : items.slice(-visibleCount);
+      return { streamId: 'fixture:chat', transcriptItems: shown, remainingCount: items.length - shown.length };
+    } },
+  } });
+  windowed.attachTranscriptScroll(view.host);
+  windowed.paintTranscript(view.host, 'fixture:chat');
+  view.read(160);
+  windowed.updateNativeSummary(view.host, 'fixture:chat', held(), null);
+  view.scrolled();
+  windowed.paintTranscript(view.host, 'fixture:chat');
+  view.resize();
+  assert.equal(view.top(), 160);
+  items = [...items, item(5)];
+  windowed.paintTranscript(view.host, 'fixture:chat');
+  assert.equal(view.top(), view.end());
+});
+
+test('an older page after a hold near the end keeps the same reader, and a new message still takes them', t => {
+  const view = following(t);
+  view.status(above());
+  view.read(200); // 40 above the end
+  view.status(held({ checks: [check(6, 1, 'open')] }));
+  view.settle();
+  const before = view.reading();
+  assert.equal(before.message, 'message 2');
+  const older = [message(0), ...four];
+  for (let repaint = 0; repaint < 2; repaint++) {
+    view.paint(older);
+    view.scrolled();
+    view.resize();
+    assert.equal(view.top(), 300, 'the same message, under the older one');
+    assert.deepEqual(view.reading(), before);
+  }
+  view.paint([...older, message(5)]);
+  assert.equal(view.top(), view.end());
 });
