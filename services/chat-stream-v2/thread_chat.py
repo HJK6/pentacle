@@ -12,6 +12,7 @@ from store_work_lanes import _validate_chat_pointer_conn
 import thread_direct
 import thread_leads
 import thread_record
+import thread_resume
 import thread_registry as registry
 import thread_start
 import thread_tags as tags
@@ -88,7 +89,8 @@ def visible_seat(conn, parent, binding):
 
 def _plus(conn, identity):
     # Plus is the operator's atomic open + initial lead, never a desk registration.
-    return conn.execute("""SELECT c.*, o.sequence, o.created_at, o.actor FROM v2_thread_chats c
+    row = conn.execute("""SELECT c.*, o.sequence, o.created_at, o.actor,
+        l.lead_generation AS initial_generation FROM v2_thread_chats c
         JOIN v2_thread_events o ON o.thread_id=c.thread_id AND o.operation='opened'
         JOIN v2_thread_events a ON a.thread_id=c.thread_id AND a.sequence=o.sequence+1
         JOIN v2_thread_lead_events l ON l.sequence=a.sequence
@@ -97,7 +99,10 @@ def _plus(conn, identity):
           AND o.actor GLOB 'operator:?*' AND o.actor_generation IS NULL
           AND a.operation='lead_set' AND a.actor=o.actor AND a.actor_generation IS NULL
           AND l.previous_stream_id IS NULL AND l.previous_generation IS NULL
-          AND l.lead_stream_id=c.stream_id AND l.lead_generation=c.generation""", (identity,)).fetchone()
+          AND l.lead_stream_id=c.stream_id""", (identity,)).fetchone()
+    if row and thread_resume.continues(conn, identity, row["stream_id"], row["sequence"] + 1,
+                                       row["initial_generation"], row["generation"]):
+        return row
 
 
 def _human_operator(actor) -> bool | None:
@@ -345,19 +350,21 @@ def _live_lead(conn, parent, identity, binding):
 def record_manual_change(conn, item, previous, *, sequence=None, probe=False):
     """Record the exact desk transfer once the original generation has confirmed closure."""
     tid, lead = item["thread_id"], item["lead"]
+    if sequence is not None:
+        lead = thread_resume.successor(conn, tid, sequence, lead)
     chat = _plus(conn, tid)
     if (not chat or previous != dict(stream_id=chat["stream_id"], generation=chat["generation"])
             or not lead or lead["stream_id"] == previous["stream_id"] or not _live_lead(conn, item["stream_id"], tid, lead)
             or not (old := _closed(conn, chat))):
         return
     assignment = thread_leads.current_assignment(conn, tid)
-    if not assignment or (sequence is not None and assignment != dict(lead, assignment_sequence=sequence)):
+    if not assignment:
         return
     if probe:
         return True
     conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state
         (source,subject_stream,subject_id,position,happened_at) VALUES ('plus_change',?,?,?,?)""",
-        (chat["stream_id"], tid, assignment["assignment_sequence"], old["closed_at"]))
+        (chat["stream_id"], tid, sequence or assignment["assignment_sequence"], old["closed_at"]))
     from thread_filing import file_interrupted
     file_interrupted(conn, chat, old)
 
@@ -372,6 +379,9 @@ def reconcile_manual_change(conn, parent, after, through, limit, *, probe):
         WHERE sequence>? AND sequence<=? ORDER BY sequence LIMIT ?)""", (after, through, limit)).fetchone()[0]
     if end is None:
         return 0, False
+    resumed = thread_resume.reconcile(conn, parent, after, end, probe=probe)
+    if resumed:
+        return resumed, True
     row = conn.execute("""SELECT l.sequence,c.thread_id,c.stream_id,c.generation,l.lead_stream_id,l.lead_generation
         FROM v2_thread_lead_events l JOIN v2_thread_events e USING(sequence)
         JOIN v2_threads t USING(thread_id) JOIN v2_thread_chats c USING(thread_id)
@@ -412,10 +422,9 @@ def manual_source(conn, parent, identity, *, history=False):
         WHERE g.host=? AND g.session_name=? AND g.generation=? AND h.closed_at IS NOT NULL
           AND (s.host IS NULL OR (s.status='closed' AND s.closed_at=? AND s.visibility IN ('default','visible')))""",
         (*chat["stream_id"].split(":", 1), chat["generation"], proof["happened_at"])).fetchone()
-    lead = dict(stream_id=proof["lead_stream_id"], generation=proof["lead_generation"])
-    return (closed
-            and thread_leads.current_assignment(conn, identity) == dict(lead, assignment_sequence=proof["position"])
-            and _live_lead(conn, parent, identity, lead))
+    original = dict(stream_id=proof["lead_stream_id"], generation=proof["lead_generation"])
+    lead = thread_resume.successor(conn, identity, proof["position"], original)
+    return closed and lead and _live_lead(conn, parent, identity, lead)
 
 
 def register_existing(conn, item, binding):
