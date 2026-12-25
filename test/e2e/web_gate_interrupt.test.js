@@ -17,7 +17,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const { resolveChrome, freePort, stopOwnedGroup } = require('./web_gate');
 const cdp = require('./lib/cdp');
 const os = require('node:os');
-const { headlessChromeArgs } = require('./lib/chrome_launch.cjs');
+const { headlessChromeArgs, localChromeEnv } = require('./lib/local_chrome.cjs');
 
 const ROOT = path.join(__dirname, '..', '..');
 const GATE = path.join(__dirname, 'web_gate.js');
@@ -135,7 +135,7 @@ for (const failPage of [false, true]) {
     const sentinelDir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-gate-sentinel-'));
     const sentinelPort = await freePort();
     const sentinel = spawn(resolveChrome(), [...headlessChromeArgs(), `--remote-debugging-port=${sentinelPort}`,
-      `--user-data-dir=${sentinelDir}`, 'about:blank'], { stdio: 'ignore', detached: true });
+      `--user-data-dir=${sentinelDir}`, 'about:blank'], { stdio: 'ignore', detached: true, env: localChromeEnv(sentinelDir) });
     let sentinelPage, page, marker, gate, primaryError;
     let output = '';
     try {
@@ -163,6 +163,7 @@ for (const failPage of [false, true]) {
       assert.deepEqual(survivors, [], 'run-owned Chrome and descendants must be absent even with --keep');
       assert.equal(verdict.chrome_cleanup.exited, true);
       assert.equal(verdict.chrome_cleanup.pid, marker.chromePid);
+      assert.equal(verdict.chrome_cleanup.normal_close?.closed, true, 'Chrome closed itself on Browser.close');
       for (const dir of [marker.userDataDir, marker.scratch]) assert.ok(fs.existsSync(dir), `debug files retained: ${dir}`);
       assert.equal(alive(marker.daemonPid), false);
       assert.ok(alive(sentinel.pid), 'foreign Chrome sentinel remains alive');
