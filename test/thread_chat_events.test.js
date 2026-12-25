@@ -159,11 +159,13 @@ function measured(t) {
   // Only messages and fact lines take room, for heights and for positions alike.
   const drawn = node => node.classList.contains('thread-event-line') ? 40 : node.hasAttribute('data-transcript-key') ? 100 : 0;
   const height = () => [...view.host.children].reduce((sum, node) => sum + drawn(node), 0);
+  const clamp = value => Math.max(0, Math.min(value, height() - 200));
   view.env.ResizeObserver = class { constructor(callback) { resized = callback; } observe() {} disconnect() {} };
   Object.defineProperties(scroller, {
     clientHeight: { get: () => { if (anchorOnce?.()) { anchorOnce = null; top -= 40; } return 200; } },
     scrollHeight: { get: height },
-    scrollTop: { get: () => top, set: value => { top = Math.max(0, Math.min(value, height() - 200)); } },
+    // Removing lines can clamp the viewport before the next scroll event.
+    scrollTop: { get: () => (top = clamp(top)), set: value => { top = clamp(value); } },
   });
   view.env.HTMLElement.prototype.getBoundingClientRect = function () {
     if (this === scroller) return { top: 0, bottom: 200, width: 600, height: 200 };
@@ -321,31 +323,75 @@ test('a reader who scrolls after a status change is where they put themselves', 
   assert.equal(view.top(), view.end());
 });
 
-test('a live chat repaint keeps a reader who was held, and a new message still takes them', t => {
-  const view = measured(t);
-  const item = seq => ({ id: `r${seq}`, eventKey: `fixture:chat:${seq}`, daemonSeq: seq, text: `Row ${seq}`, kind: 'USER', tone: 'user',
+function leadChat(t) {
+  const view = measured(t), stream = 'thread:alpha';
+  let summary = held();
+  const item = seq => ({ id: `r${seq}`, eventKey: `${stream}:${seq}`, messageId: `message-${seq}`, daemonSeq: seq, text: `Row ${seq}`, kind: 'USER', tone: 'user',
     isUser: true, displayRule: 'bubble:user', eventCase: '', provider: '', source: '', label: '' });
-  let items = [1, 2, 3, 4].map(item);
+  const items = [1, 2, 3, 4].map(item);
   const windowed = createChatWindow({ env: view.env, actions: { cc: {} }, extras: { laneTargets: () => [], paintMedia() {} }, source: {
-    layingOut: () => false, context: () => ({}),
+    layingOut: () => false, context: () => ({ thread: { id: 'alpha', summary } }),
     historyReads: { status: () => ({ message: '', retry: false }), hasOlder: () => false, loadingOlder: () => false, canFill: () => false },
     store: { getState: () => ({}), selectSessionDetail: (_, { visibleCount }) => {
       const shown = visibleCount === 'all' ? items : items.slice(-visibleCount);
-      return { streamId: 'fixture:chat', transcriptItems: shown, remainingCount: items.length - shown.length };
+      return { streamId: stream, transcriptItems: shown, remainingCount: items.length - shown.length };
     } },
   } });
   windowed.attachTranscriptScroll(view.host);
-  windowed.paintTranscript(view.host, 'fixture:chat');
-  view.read(160);
-  windowed.updateNativeSummary(view.host, 'fixture:chat', held(), null);
-  view.scrolled();
-  windowed.paintTranscript(view.host, 'fixture:chat');
-  view.resize();
-  assert.equal(view.top(), 160);
-  items = [...items, item(5)];
-  windowed.paintTranscript(view.host, 'fixture:chat');
-  assert.equal(view.top(), view.end());
-});
+  const paint = () => {
+    summary = { ...summary };
+    windowed.paintTranscript(view.host, stream);
+  };
+  // The card renders with the fresh snapshot before the explicit summary update.
+  const status = next => {
+    summary = next;
+    paint();
+    windowed.updateNativeSummary(view.host, stream, summary, null);
+    view.scrolled();
+    view.resize();
+    paint();
+    view.resize();
+  };
+  paint();
+  return { ...view, status, add() { items.push(item(5)); paint(); } };
+}
+
+for (const distance of [40, 120]) {
+  test(`lead chat recovers after a moved check and failed read starting ${distance} px from newest`, t => {
+    const view = leadChat(t);
+    const facts = number => held({ checks: [check(6, number)], events: [decision(7, 4), decision(8, 4)] });
+    view.status(facts(1));
+    assert.equal(view.lines().length, 3);
+    view.read(view.end() - distance);
+    const before = view.reading();
+    // The browser anchors the message when the check moves below it.
+    view.anchorWhen(() => view.lines()[0]?.previousElementSibling.textContent.includes('Row 4'));
+    view.status(facts(4));
+    assert.deepEqual(view.reading(), before);
+    view.status(held());
+    assert.equal(view.lines().length, 0);
+    assert.equal(view.end() - view.top(), distance === 40 ? 0 : 40);
+    view.status(facts(4));
+    assert.equal(view.lines().length, 3);
+    if (distance === 40) assert.equal(view.top(), view.end(), 'recovery follows the clamped reader');
+    else assert.deepEqual(view.reading(), before);
+    const top = view.top();
+    view.add();
+    assert.equal(view.top(), distance === 40 ? view.end() : top);
+  });
+}
+
+for (const distance of [2, 3, 40, 79, 80]) {
+  test(`a lead chat repaint and a new message respect a reader ${distance} px from newest`, t => {
+    const view = leadChat(t);
+    view.read(view.end() - distance);
+    view.status(above());
+    assert.equal(view.top(), distance <= 2 ? view.end() : view.end() - distance);
+    const top = view.top();
+    view.add();
+    assert.equal(view.top(), distance < 80 ? view.end() : top);
+  });
+}
 
 test('an older page after a hold near the end keeps the same reader, and a new message still takes them', t => {
   const view = following(t);
