@@ -281,11 +281,28 @@ async function activeFrame(ctx) {
 }
 
 async function usePrototype(ctx, exercise) {
-  const { button } = await activeFrame(ctx);
+  const { button, state } = await activeFrame(ctx);
+  assert.equal(state, 'Chats', 'fresh prototype before the click');
   await ctx.cdp.sleep(330);
-  await hit(ctx, await point(ctx, '.design-live', ...button));
+  // liveInput is a zoom threshold. The camera can still be moving when
+  // the iframe accepts input. Require a stationary, unobstructed hit point.
+  const { waitForValue } = require('./web_scenarios');
+  const position = await waitForValue(ctx.session, ctx.cdp, `(async () => {
+    const frame = document.querySelector('.design-screen.is-current iframe.design-live');
+    if (frame?.dataset.liveInput !== 'true') return null;
+    const [u, v] = ${JSON.stringify(button)};
+    const start = frame.getBoundingClientRect();
+    for (let i = 0; i < 3; i++) {
+      await new Promise(requestAnimationFrame);
+      const rect = frame.getBoundingClientRect();
+      if (['x', 'y', 'width', 'height'].some(key => start[key] !== rect[key])) return null;
+    }
+    const x = start.left + u * start.width, y = start.top + v * start.height;
+    return document.elementFromPoint(x, y) === frame ? { x, y } : null;
+  })()`, Boolean, { timeoutMs: ctx.timeoutMs, intervalMs: 25, label: 'stationary prototype button' });
+  await hit(ctx, position);
   const current = await readFrame(ctx);
-  ctx.report.ok('prototype runs in the current screen', current?.state === 'Session');
+  ctx.report.ok('prototype runs in the current screen', current?.state === 'Session', current);
   if (exercise) await exercise(button);
 }
 
@@ -328,6 +345,7 @@ async function prototypes(ctx) {
   await click(ctx, nextButton);
   await atPath(ctx, old + '/detail');
   await click(ctx, '[aria-label="Previous screen"]');
+  await atPath(ctx, old + '/home');
   await usePrototype(ctx);
   await hit(ctx, await point(ctx, stage, 0.015, 0.15));
   await key(ctx, 'ArrowRight');
