@@ -342,8 +342,8 @@ def _live_lead(conn, parent, identity, binding):
             and _visible_lead(conn, parent, identity, binding))
 
 
-def record_manual_change(conn, item, previous):
-    """Only the authenticated desk writer can witness the order of death and assignment."""
+def record_manual_change(conn, item, previous, *, sequence=None, probe=False):
+    """Record the exact desk transfer once the original generation has confirmed closure."""
     tid, lead = item["thread_id"], item["lead"]
     chat = _plus(conn, tid)
     if (not chat or previous != dict(stream_id=chat["stream_id"], generation=chat["generation"])
@@ -351,13 +351,45 @@ def record_manual_change(conn, item, previous):
             or not (old := _closed(conn, chat))):
         return
     assignment = thread_leads.current_assignment(conn, tid)
-    if not assignment:
+    if not assignment or (sequence is not None and assignment != dict(lead, assignment_sequence=sequence)):
         return
+    if probe:
+        return True
     conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state
         (source,subject_stream,subject_id,position,happened_at) VALUES ('plus_change',?,?,?,?)""",
         (chat["stream_id"], tid, assignment["assignment_sequence"], old["closed_at"]))
     from thread_filing import file_interrupted
     file_interrupted(conn, chat, old)
+
+
+def reconcile_manual_change(conn, parent, after, through, limit, *, probe):
+    """Revisit one page of assignments, including transfers from before an upgrade.
+
+    Only the desk writes a lead_set with an actor generation. Operator assignments
+    and automatic handoffs have none. Never carry a grant from the probe to the writer.
+    """
+    end = conn.execute("""SELECT max(sequence) FROM (SELECT sequence FROM v2_thread_lead_events
+        WHERE sequence>? AND sequence<=? ORDER BY sequence LIMIT ?)""", (after, through, limit)).fetchone()[0]
+    if end is None:
+        return 0, False
+    row = conn.execute("""SELECT l.sequence,c.thread_id,c.stream_id,c.generation,l.lead_stream_id,l.lead_generation
+        FROM v2_thread_lead_events l JOIN v2_thread_events e USING(sequence)
+        JOIN v2_threads t USING(thread_id) JOIN v2_thread_chats c USING(thread_id)
+        WHERE l.sequence>? AND l.sequence<=? AND t.stream_id=? AND c.spawn_key GLOB 'thread-chat-*'
+          AND e.operation='lead_set' AND e.actor_generation<>''
+          AND l.previous_stream_id=c.stream_id AND l.previous_generation=c.generation
+          AND l.lead_stream_id<>c.stream_id
+          AND NOT EXISTS (SELECT 1 FROM v2_thread_filing_state WHERE source='plus_change'
+                          AND subject_stream=c.stream_id AND subject_id=c.thread_id)
+        ORDER BY l.sequence LIMIT 1""", (after, end, parent)).fetchone()
+    if not row:
+        return end, False
+    sequence, tid, sid, generation, stream, successor = row
+    if thread_direct.membership(conn, sid) or thread_direct.audience(conn, tid) is not None:
+        return sequence, False
+    item = dict(thread_id=tid, stream_id=parent, lead=dict(stream_id=stream, generation=successor))
+    return sequence, record_manual_change(conn, item, dict(stream_id=sid, generation=generation),
+                                          sequence=sequence, probe=probe)
 
 
 def manual_source(conn, parent, identity, *, history=False):

@@ -1,4 +1,4 @@
-"""A desk decision, following confirmed death, may reopen only the ordinary thread composer."""
+"""A desk decision and confirmed death may reopen only the ordinary thread composer."""
 import asyncio
 import json
 import time
@@ -252,7 +252,8 @@ async def send_and_answer(h, client, tid, lead, filing, args):
 
 
 @pytest.mark.parametrize("case", [
-    "unsent", "retry-claim", "confirmed", "live", "unknown", "closed", "operator", "before", "claimed", "landed",
+    "unsent", "retry-claim", "confirmed", "live", "unknown", "closed", "operator", "claimed", "landed",
+    "before-claim", "before-reassigned",
     "revived", "lost-b", "stale-b", "detached", "late", "offline-b", "other-origin",
     "protected", "unlinked", "moved", "hidden", "generation", "pointer", "reply-pointer",
     "resume", "resume-claim", "resume-missing", "resume-reply", "resume-protected",
@@ -265,11 +266,25 @@ async def send_and_answer(h, client, tid, lead, filing, args):
     "archive", "archived-first", "legacy", "old-key", "denied", "native-answer",
 ])
 def test_manual_plus(tmp_path, monkeypatch, case):
+    _manual_plus(tmp_path, monkeypatch, case)
+
+
+def test_close_after_desk_assignment(tmp_path, monkeypatch):
+    """A desk assignment alone cannot enable replies. Confirmed closure completes the transfer."""
+    _manual_plus(tmp_path, monkeypatch, "before")
+
+
+def test_close_while_assignments_keep_arriving(tmp_path, monkeypatch):
+    _manual_plus(tmp_path, monkeypatch, "before-growth")
+
+
+def _manual_plus(tmp_path, monkeypatch, case):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "manual.db")))
 
     async def journey(h):
         ledger, filing = await prepare(h)
+        h.composite.thread_ledger = ledger
         pane = Pane()
         machine = _native_machine(tmp_path)
         monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(h.store, h.sessions, tmux=pane,
@@ -301,7 +316,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                     staging.setattr(h.tmux, "paste", fail)
                     failed = await send("unanswered")
                 assert not failed["submission_confirmed"] and h.inputs_at(sid) == 1
-            interrupted = case in {"retry-claim", "claimed", "late", "resume-claim"}
+            interrupted = case in {"retry-claim", "claimed", "late", "resume-claim", "before-claim"}
             if interrupted:
                 submitted, resume = asyncio.Event(), asyncio.Event()
                 original = h.comms._submit_send_plan
@@ -317,7 +332,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 claim = await h.store.get_send_receipt(sid, "unanswered")
                 assert claim["state"] == "accepted" and not claim["submission_confirmed"]
 
-            if case in {"claimed", "resume-claim"}:
+            if case in {"claimed", "resume-claim", "before-claim"}:
                 # Fail with unknown submission while A is still assigned. Once
                 # dead, the delivery fence proves non-submission before paste.
                 async def missing(name, text, **kwargs):
@@ -336,7 +351,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 await h.store.update_session(*sid.split(":"), pane_status="pane_dead")
             elif case == "closed":
                 await close_lead(h, old)
-            elif case not in {"live", "before"}:
+            elif case != "live" and not case.startswith("before"):
                 await die(h, pane, old)
             async def archive():
                 from retention import RetentionJob, Schema, ensure_archive
@@ -359,14 +374,36 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 resume.set()
                 outcome = await send_task
                 assert not outcome["submission_confirmed"] and outcome["receipt_id"] == claim["receipt_id"]
-            if case == "before":
+            if case.startswith("before"):
+                if case in {"before-claim", "before-growth"}:
+                    await filing.tick()
+                await assert_closed(client, tid)
+                if case == "before-reassigned":
+                    # Even the same successor under a later decision cannot inherit the first grant.
+                    await command(h, "lead.clear", tid, caller=desk)
+                    await command(h, "lead.set", tid, stream=SEAT_B, caller=desk)
                 await die(h, pane, old)
-            if case in {"before", "unknown", "live", "operator", "closed", "other-origin"}:
+            if case == "before-growth":
+                from test_assistant_composite_addressing import SENDER
+                other = await opened(h, "Another thread")
+                for _ in range(3):
+                    await command(h, "lead.set", other, stream=SENDER)
+                    await command(h, "lead.clear", other)
+                    await filing.tick()
+                assert (await show(client, tid)).get("append_protocol") == "composite_v2"
+                return
+            if case in {"unknown", "live", "operator", "closed", "other-origin", "before-reassigned"}:
+                for _ in range(3):
+                    await filing.tick()
                 await assert_closed(client, tid)
                 return
-            ledger, filing = await restart(h, ledger)
-            h.composite.thread_ledger = ledger
-            h.server.handlers.update(ledger.wire_handlers())
+            if case != "before-claim":
+                ledger, filing = await restart(h, ledger)
+                h.composite.thread_ledger = ledger
+                h.server.handlers.update(ledger.wire_handlers())
+            else:
+                # The previous pass reached the transfer while the old session was live.
+                await filing.tick()
             await filing.tick()
             page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
             assert {" ".join(body.split())[:160] for body in (FIRST, REPLY)} <= {
@@ -402,7 +439,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 await archive()
             current = await show(client, tid)
             assert current.get("lead") == lead and "chat" not in current, current
-            assert current["append_protocol"] == "composite_v2" and current["append_target"] is None
+            assert current.get("append_protocol") == "composite_v2" and current["append_target"] is None
             assert (await show(client, tid, legacy=True))["append_target"] == lead
             args = dict(thread_id=tid, request_id="followup", input="Next question")
             if case == "old-key":
