@@ -266,6 +266,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
         detailMark?.replaceChildren(...mark(current).childNodes);
         setLaneHue(detailMark, current.hue);
         if (detailTitle) detailTitle.textContent = current.title || '';
+        if (current.title) composer?.setPlaceholder?.(`Message ${current.title}`);
         if (detailSubtitle) {
           detailSubtitle.textContent = current.subtitle || current.lane || '';
           detailSubtitle.hidden = !detailSubtitle.textContent;
