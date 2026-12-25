@@ -78,10 +78,13 @@ def test_resume_after_restart(tmp_path, monkeypatch, case):
                     middle = await h.sessions.open(host, name, provider="codex", pane_status="pane_alive")
                     await close_lead(h, dict(stream_id=target, generation=middle["session_generation"]))
                 generation = uuid.uuid4().hex
-                await h.sessions.open(host, name, provider="codex", pane_status="pane_alive",
-                                      session_generation=generation)
-                await h.store.update_session(host, name, expected_generation=generation, observer_binding={
-                    "generation": generation, "transcript": {"session_id": str(uuid.uuid4())}})
+                opened = await h.sessions.open(host, name, provider="codex", pane_status="pane_alive",
+                                               session_generation=generation)
+                binding = {"generation": generation, "transcript": {"session_id": str(uuid.uuid4())}}
+                # Store.update_session fences the write with the exact session birth.
+                bound = await h.store.update_session(host, name, expected_generation=opened["created_at"],
+                                                     observer_binding=binding)
+                assert bound and bound["observer_binding"] == binding
                 await h.store.set_spawn_outcome(host, name, "failed" if case == "not-delivered" else "delivered",
                     request_id="prior-upgrade", delivery_receipt={
                         "resume_generation": previous if case == "wrong-receipt" else generation})
