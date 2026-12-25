@@ -90,7 +90,7 @@ function storeFixture() {
 const outbox = store => createThreadOutbox({ store, scope: namespace, clientId: 'web-profile' });
 
 // The page, its bridge and the thread routes of the Web host are real; the service behind them answers from a recording.
-async function openPage(t, { state, store = storeFixture(), link, shared, split, staleHistory, ordinary, gap, source, assigned, denied } = {}) {
+async function openPage(t, { state, store = storeFixture(), link, shared, split, staleHistory, ordinary, gap, source, assigned, denied, privateOverview } = {}) {
   const dom = new JSDOM('<div id="host"></div>', { runScripts: 'outside-only' }), env = dom.window, doc = env.document;
   installSharedChatView(env);
   // jsdom calls every page hidden, and a hidden one never asks for the list again.
@@ -152,6 +152,12 @@ async function openPage(t, { state, store = storeFixture(), link, shared, split,
     if (reply.type.endsWith('.error')) {
       refusals.push([frame.type, frame.thread, reply.error_code]);
       throw { ...reply, request_id: requestId };
+    }
+    if (frame.type === show && frame.thread_id === privateOverview) {
+      // thread_registry.shared_view keeps the merge pointer but omits protected detail.
+      const { type, thread_id, state, canonical_thread_id, merged_into } = reply;
+      return { type, thread_id, state, canonical_thread_id, merged_into, title: 'Private thread',
+        text: thread_id + ' ' + state + ' Private thread', request_id: requestId };
     }
     if (held?.type === frame.type && (!held.id || held.id === frame.thread_id)) {
       const { wait } = held; held = null; await wait;
@@ -400,6 +406,39 @@ test('an open combined source resumes A with its draft when undo is observed', a
   assert.ok(!page.about(B).some(f => f.type === timeline));
   page.quiet();
 });
+
+for (const [which, id] of [['source', A], ['destination', B]]) {
+  test('old link guard refuses a private overview for the ' + which, async t => {
+    const page = await openPage(t, { state: 'merged', link: A, privateOverview: id });
+    assert.equal(page.host.querySelector('.threads-links button'), null, 'private overview offered a link');
+    unavailable(page);
+    if (id === A) assert.deepEqual(page.about(B), []);
+  });
+  test('old link guard clears displayed permission on sibling denial of the ' + which, async t => {
+    const shared = sharedReads(), page = await openPage(t, { state: 'merged', link: A, shared });
+    const old = offered(page);
+    shared.cache.deny(id, shared.filings.begin());
+    assert.equal(targetButton(page), undefined, 'sibling denial left the action visible');
+    unavailable(page);
+    old.click(); await settle();
+    unavailable(page);
+  });
+}
+
+for (const tap of [false, true]) {
+  test('old link guard fences a delayed confirmation after sibling denial during ' + (tap ? 'tap' : 'refresh'), async t => {
+    const shared = sharedReads(), page = await openPage(t, { state: 'merged', link: A, shared });
+    const old = offered(page), target = page.holdNext(show, B);
+    if (tap) { old.click(); await settle(); } else await page.wait();
+    const confirm = page.holdNext(show, A);
+    target(); await settle();
+    assert.equal(page.about(A).length, 4);
+    shared.cache.deny(B, shared.filings.begin());
+    confirm(); await settle();
+    assert.ok(!targetButton(page) && !page.about(B).some(f => f.type === timeline), 'late answer outran denial');
+    unavailable(page);
+  });
+}
 
 test('after undo both threads are back with their own messages, later ones and the draft in their place', async t => {
   const store = storeFixture(), page = await openPage(t, { state: 'before', store });
