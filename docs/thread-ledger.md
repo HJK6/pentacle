@@ -1209,7 +1209,15 @@ mark.
 The copy carries the message's files, staged on the lead's host and listed as
 `Files:`, and a voice message's context. The thread's timeline shows the
 message while the lead holds it and after the answer, with its files or voice
-length. A returned message leaves the timeline.
+length.
+
+The operator and the desk also see every Home message whose saved link names
+only this thread, in every mode and without a lead. A returned message stays,
+except after `wrong_mark`, and a corrected link moves it. A message another
+thread's lead holds or answered stays in that thread. The desk's answer shows
+in the thread its own label names. Without a label it shows when every
+message it answers shows there. Otherwise the answer stays in Home. A lead's
+own reads and the status, reminder and review checks do not include these rows.
 
 The duty ends only as follows. Silence alone never returns it.
 
