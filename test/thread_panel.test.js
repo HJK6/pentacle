@@ -2570,6 +2570,66 @@ test('a rename made elsewhere shows at the top of the open thread and in its emp
   assert.equal(page.calls('thread_ledger.timeline').length, 2);
 });
 
+test('an older answer that arrives after the new name does not bring the old name back', async t => {
+  let title = wire.show.title, hold = false, answerOld;
+  const page = await recordPanel(t, { show: () => {
+    const reply = { ...noLead, title };
+    return hold ? new Promise(resolve => { answerOld = () => resolve(reply); }) : reply;
+  } });
+  Object.defineProperty(page.doc, 'hidden', { configurable: true, value: false });
+  hold = true;
+  page.doc.defaultView.dispatchEvent(new page.doc.defaultView.Event('focus')); await flush();
+  assert.equal(typeof answerOld, 'function', 'the older read is on its way');
+  hold = false; title = 'Renamed elsewhere';
+  await page.refresh();
+  assert.equal(threadName(page), 'Renamed elsewhere');
+  answerOld(); await flush(); await flush();
+  assert.equal(threadName(page), 'Renamed elsewhere');
+  assert.equal(page.input.placeholder, 'Message Renamed elsewhere');
+});
+
+test('a rename made elsewhere leaves the draft, the cursor and the reading position alone', async t => {
+  let title = wire.show.title;
+  const page = await recordPanel(t, { show: () => ({ ...noLead, title }) });
+  const env = page.doc.defaultView, history = page.doc.querySelector('.threads-history');
+  Object.defineProperty(history, 'scrollHeight', { configurable: true, value: 500 });
+  Object.defineProperty(history, 'clientHeight', { configurable: true, value: 100 });
+  history.scrollTop = 40;
+  page.input.focus();
+  page.input.value = 'Keep this draft';
+  page.input.dispatchEvent(new env.Event('input', { bubbles: true })); await flush();
+  page.input.setSelectionRange(2, 5);
+  title = 'Renamed elsewhere';
+  await page.refresh();
+  assert.equal(threadName(page), 'Renamed elsewhere');
+  assert.equal(page.doc.querySelector('[data-next-message]'), page.input);
+  assert.equal(page.doc.activeElement, page.input);
+  assert.equal(page.input.value, 'Keep this draft');
+  assert.deepEqual([page.input.selectionStart, page.input.selectionEnd], [2, 5]);
+  assert.equal(history.scrollTop, 40);
+  assert.equal(page.input.placeholder, 'Message Renamed elsewhere', 'the words are right once the box is empty again');
+});
+
+test('a rename made elsewhere leaves a running recording alone and its words are still sent', async t => {
+  let title = wire.show.title;
+  const page = await recordPanel(t, { show: () => ({ ...withMedia(), title }), reply: savedMedia, media: {
+    chatUploadBlob: async () => uploaded, chatTranscribeBlob: async () => ({ ok: true, text: 'Spoken words' }) } });
+  const env = installVoiceCapture(page); page.input.dispatchEvent(new env.Event('input')); await flush();
+  page.doc.querySelector('[data-next-mic]').click(); await flush();
+  const stop = page.doc.querySelector('[data-next-voice-send]');
+  assert.ok(stop, 'the recording runs');
+  title = 'Renamed elsewhere';
+  await page.refresh();
+  assert.equal(threadName(page), 'Renamed elsewhere');
+  assert.equal(page.doc.querySelector('[data-next-voice-send]'), stop);
+  assert.equal(page.doc.querySelector('[data-next-voice-panel]').hidden, false);
+  assert.equal(page.calls(appendV2).length, 0);
+  stop.click(); for (let i = 0; i < 5; i++) await flush();
+  assert.deepEqual(page.calls(appendV2).map(frame => frame.input), ['Spoken words']);
+  assert.equal(page.doc.querySelector('[data-next-message]'), page.input);
+  assert.equal(page.input.placeholder, 'Message Renamed elsewhere');
+});
+
 test('published thread Design renders the shared button, exact screen and PNG fallback on reopen', async () => {
   const { readTimelinePage } = require('../renderer/next/threads_read_model');
   const { renderLedgerHistory, chatFor } = require('../renderer/next/chat');

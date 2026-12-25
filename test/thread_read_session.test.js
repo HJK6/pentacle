@@ -133,6 +133,26 @@ test('open_attention refresh revalidates a filtered selection by ID without losi
   assert.deepEqual(adapter.snapshot().history, []);
 });
 
+test('a late revalidation of a filtered thread keeps the name of a newer reading', async () => {
+  let visible = true, hold = false, answerOld;
+  const show = title => ({ type: 'thread_ledger.thread.show.ok', ...row, title, state: visible ? 'open' : 'finished' });
+  const adapter = createFixtureReadAdapter({ request: async payload => {
+    if (payload.type === 'thread_ledger.thread.list') return { ...list(visible ? [row] : []), view: payload.view };
+    if (payload.type === 'thread_ledger.timeline') return page;
+    return hold ? new Promise(resolve => { answerOld = () => resolve(show('Thread A')); }) : show(visible ? 'Thread A' : 'New name');
+  } });
+  await adapter.loadList(); await adapter.select('a');
+  visible = false; hold = true;
+  const filtered = adapter.loadList(); await flush();
+  assert.equal(typeof answerOld, 'function', 'the older read is on its way');
+  hold = false;
+  await adapter.refreshLatest({ refreshFiling: true });
+  assert.equal(adapter.snapshot().context.title, 'New name');
+  answerOld(); await filtered;
+  assert.equal(adapter.snapshot().context.title, 'New name');
+  assert.equal(adapter.snapshot().context.threadState, 'finished', 'the revalidation still brings its state');
+});
+
 test('inventory refresh reprojects only the last accepted rows with stable group identities', async () => {
   let inventory = { inventory: { lanes: [{ lane_id: 'x', title: 'Old' }] }, inventoryCurrent: true };
   const filed = { ...row, filing: { home_lane: 'x', color_key: 'gray' } }, requests = [];
