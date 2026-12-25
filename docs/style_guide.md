@@ -11,7 +11,7 @@ The phone app is a separate repository. Its own rules and its full colour table 
 | Colours | The token block at the start of `renderer/next/style.css` | `constants/themes/{cosmic,dark,light}.ts` |
 | Type, spacing | The same block (`--font`, `--display`, `--label`, `--mono`, `--radius`); faces in `renderer/next/fonts/` | `constants/themes/shared.ts` (`Fonts`, `TypeScale`, `Spacing`); faces in `assets/fonts/` |
 | Navigation and control icons | `icons` in `renderer/next/entry.js`; a control's own icon sits in the view that owns it | Tab icons in `app/(tabs)/_layout.tsx`; a control's own icon sits in its component |
-| Lane icons | `ICONS` in `renderer/next/lanes.js` | `GLYPHS` in `src/components/lanes/LaneIcon.tsx` |
+| Lane icons | Rows of `pentacle-chat-core/lane_icons.json`, drawn by `renderer/next/lane_glyph.js` | Rows of the same table, drawn by `src/components/lanes/LaneIcon.tsx` |
 | Lane symbols: keys, drawings, groups and keywords | `pentacle-chat-core/lane_icons.json` | The same table through `pentacle-chat-core` |
 | Lane colours | `pentacle-chat-core/lane_hues.json`; the daemon stores one swatch on each lane | No copy yet; add the same table when the phone first draws a lane's colour |
 | Host sigils, including the assistant's lamp | `renderer/src/cosmic_components.ts`; the lanes map draws the lamp from `LAMP_PATH` in `renderer/next/lanes_map.js` | `src/components/MachineSigil.tsx` |

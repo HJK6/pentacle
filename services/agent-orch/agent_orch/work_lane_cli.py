@@ -833,7 +833,7 @@ def add_parser(subparsers: Any) -> None:
     p.set_defaults(func=cmd_set_text)
 
     p = sub.add_parser("icons", help="list the lane symbols by group; reads the shared table, no daemon")
-    p.add_argument("--match", metavar="WORDS", help="only the symbols these words match, best first")
+    p.add_argument("--match", metavar="WORDS", help="only the symbols these words match (grouped; --json lists them best first)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_icons)
 
