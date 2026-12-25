@@ -248,7 +248,10 @@ else:
                         else:
                             raise ValueError('unknown client seam action')
                         await emitter.emit_if_changed(immediate=True)
-                        scratch.joinpath('client-seam-command.done').write_text(action)
+                        # The browser reads the marker as soon as it exists.
+                        pending = scratch / 'client-seam-command.done.tmp'
+                        pending.write_text(action)
+                        pending.replace(scratch / 'client-seam-command.done')
                     await asyncio.sleep(0.05)
             finally:
                 if emitter._flush_task is not None:
