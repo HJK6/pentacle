@@ -11,6 +11,7 @@ export * from './services/pentacleHosts';
 export * from './services/pentacleEventFlowDiagnostics';
 export * from './services/optimisticMatch';
 export * from './services/pentacleStreamReducer';
+export * from './services/threadFactLabels';
 export * from './services/pentacleChatModel';
 export { decodeThreadOrigin, type ThreadOrigin } from './services/threadOrigins';
 export * from './services/markdown';

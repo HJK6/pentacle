@@ -934,3 +934,131 @@ def test_startup_queue_without_the_nudge_job_never_pastes_a_covered_title(tmp_pa
             assert h.inputs_at(sid) == inputs and not await h.store.get_tell_delivery("persisted")
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@asynccontextmanager
+async def unanswered_turn(h, tmp_path, monkeypatch, kind):
+    from test_shared_answering import plus_chat as native_chat
+    from test_thread_status_enforcement import enable as enable_status
+
+    monkeypatch.setattr(h.server, "_bootstrap_visible_session_metadata", AsyncMock())
+    async with native_chat(h, tmp_path, monkeypatch) as c:
+        await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
+        if kind == "thread_status_reminder":
+            await enable_status(h)
+        if kind == "thread_lane":
+            await h.server._on_rename({"stream_id": c.sid, "display_name": "Orchard sketches"})
+        assert (await c.send("first"))["submission_confirmed"]
+        first = await c.final("first-final")
+        await c.filing.tick()
+        assert await c.links() == {"first": first}
+        assert (await c.send("second"))["submission_confirmed"]
+        await c.filing.tick()
+        assert await c.states() == {"first": "filed", "second": "waiting"}
+        assert await c.blocked()
+        yield c, first
+
+
+async def deliver_in_turn(h, c, first, kind):
+    from ledger import NUDGE_TITLE_TEXT
+    from test_thread_status_enforcement import notice_rows
+    from thread_status_reminders import explicit_final
+
+    job, queue, _ = job_for(h, c.chat)
+    generation = c.chat["generation"]
+    if kind in {"thread_plus_title", "thread_lane"}:
+        # The card has its own reminder. Keep this pass to the title or lane alone.
+        job.config.engaged_window_s = 0
+        await job.run_pass()
+        row, = (await notices(h, c.chat)).values()
+        assert row["kind"] == kind and row["delivered_at"], row
+    else:
+        if kind == "thread_status_reminder":
+            # Check coverage for the first answer with the second input already present.
+            await c.ledger.write(lambda conn: explicit_final(
+                conn, c.ledger, c.tid, c.sid, generation, ("direct_message", c.sid, "first"), first))
+            row, = await notice_rows(h)
+        elif kind == "title_nudge":
+            row = await queue.enqueue(kind=kind, dedupe_key="ordinary-title", tell_id="ordinary-title",
+                                      recipient_stream_id=c.sid, body=NUDGE_TITLE_TEXT,
+                                      metadata={"recipient_generation": generation})
+        else:
+            assert kind == "thread_delivery"
+            row = await queue.enqueue(kind=kind, dedupe_key="orchard-copy", tell_id="orchard-copy",
+                                      recipient_stream_id=c.sid, body="Draw the pear trees as well.",
+                                      metadata={"root_generation": generation})
+        assert await queue.deliver_now(row["notice_id"]), row
+    assert h.inputs_at(c.sid) == 3
+    delivery = (await h.store.get_tell_delivery(row["tell_id"]))["delivery"]
+    assert delivery["text"] == row["body"] == h.tmux.inputs[-1][1]
+    assert delivery["notification_answer_generation"] == generation and "proof_generation" not in delivery
+    assert delivery["proof_state"] == "proven" and delivery["proof_event_id"] > first
+    return row
+
+
+@pytest.mark.parametrize("case", ["thread_plus_title", "thread_lane", "title_nudge",
+                                  "thread_status_reminder", "another-message"])
+def test_reminder_during_answer_allows_finish(tmp_path, monkeypatch, case):
+    from test_shared_answering import file_store
+
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        kind = "thread_plus_title" if case == "another-message" else case
+        async with unanswered_turn(h, tmp_path, monkeypatch, kind) as (c, first):
+            await deliver_in_turn(h, c, first, kind)
+            keys = ["second"]
+            if case == "another-message":
+                assert (await c.send("third"))["submission_confirmed"]
+                keys.append("third")
+            final = await c.final("orchard-final")
+            for _ in range(2):
+                await c.filing.tick()
+            assert await c.states() == {"first": "filed", **dict.fromkeys(keys, "filed")}
+            assert await c.links() == {"first": first, **dict.fromkeys(keys, final)}
+            assert not await c.blocked()
+            assert (await rpc(h, "thread.finish", thread_id=c.tid))["state"] == "finished"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("case", ["unstamped", "pasted", "repeated", "older", "duplicate", "thread_delivery"])
+def test_unproved_reminder_or_operator_words_keep_turn_open(tmp_path, monkeypatch, case):
+    from outbound_notices import ensure_notice_marker
+    from test_shared_answering import file_store
+    from thread_chat import title_text
+
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        kind = "thread_delivery" if case == "thread_delivery" else "thread_plus_title"
+        async with unanswered_turn(h, tmp_path, monkeypatch, kind) as (c, first):
+            if case == "pasted":
+                key = f"plus-title-{c.tid}:{c.chat['generation']}"
+                assert await h.store.get_tell_delivery(key) is None
+                assert await c.ingest(ensure_notice_marker(key, title_text(c.tid)), "pasted-title")
+            else:
+                row = await deliver_in_turn(h, c, first, kind)
+                if case == "unstamped":
+                    assert await c.ingest("Include the stone wall.", "unclaimed")
+                elif case == "repeated":
+                    assert await c.ingest(row["body"], "pasted-again")
+                elif case == "older":
+                    def change_generation(conn):
+                        with conn:
+                            assert conn.execute("""UPDATE v2_tell_deliveries SET reply=json_set(
+                                reply,'$.delivery.notification_answer_generation','prior-seat')
+                                WHERE tell_id=?""", (row["tell_id"],)).rowcount == 1
+                    await h.store.submit(change_generation)
+                elif case == "duplicate":
+                    other = await h.store.get_tell_delivery(row["tell_id"])
+                    other["delivery"]["tell_id"] = other["reply"]["tell_id"] = "second-record"
+                    await h.store.put_tell_delivery("second-record", other)
+            await c.final("orchard-final")
+            for _ in range(2):
+                await c.filing.tick()
+            assert await c.states() == {"first": "filed", "second": "waiting"}
+            assert await c.links() == {"first": first}
+            assert await c.blocked()
+
+    _run(tmp_path, journey, front_desk=True)

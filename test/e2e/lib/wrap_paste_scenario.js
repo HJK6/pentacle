@@ -35,7 +35,7 @@ async function waitForWrapLayout(ctx, theme, width, height) {
 async function wrapPasteProof(ctx) {
   const { session, report, cdp, fixture, wrapProof, timeoutMs, url } = ctx;
   if (!fixture && !wrapProof) { report.note('wrap/paste needs its seeded fixture or an explicit served proof identity'); return; }
-  const baseline = await readViewport(session);
+  let baseline = await readViewport(session);
   const identity = wrapProof || seeded;
   const streamId = identity.streamId;
   const input = '#cell-0 .slot-chat-compose-input';
@@ -93,6 +93,23 @@ async function wrapPasteProof(ctx) {
     }
     result.source = source;
     await session.waitFor(`document.querySelector('#cell-0 .slot-chat-list')?.textContent.includes(${JSON.stringify(source.word)})`, { timeoutMs });
+    // The served run starts a new browser. Its first measurement precedes
+    // navigation and the native window can still change height during startup.
+    // Fix the reference before emulation, never from the result of a reset.
+    if (wrapProof) {
+      await session.waitFor('document.readyState === "complete"', { timeoutMs });
+      const { waitForValue } = require('./web_scenarios');
+      let last, since;
+      const natural = await waitForValue(session, cdp, '({width:innerWidth,height:innerHeight})', size => {
+        if (!size || !(size.width > 0 && size.height > 0)) { last = null; return false; }
+        if (size.width !== last?.width || size.height !== last?.height) since = Date.now();
+        last = size;
+        return Date.now() - since >= 2000;
+      }, { timeoutMs, intervalMs: 50, label: 'stable native served viewport before emulation' });
+      result.viewport = { launch: baseline, beforeEmulation: natural };
+      if (natural.width !== baseline.width) throw new Error('served viewport width changed during startup');
+      baseline = natural;
+    }
     for (const theme of ['default', 'chat-first']) for (const [width, height] of [[1440, 900], [390, 844]]) {
       await session.eval(`document.documentElement.classList.toggle('chat-first-style', ${theme === 'chat-first'})`);
       await session.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });

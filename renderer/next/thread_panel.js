@@ -91,7 +91,9 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     return { generation: summaryGeneration, designs, mark, hue: state.context?.hue ?? overview?.hue, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'), hasOlder: state.started && state.nextKey !== null,
       timelineStarted: state.started, timelineLoading: state.loading, timelineError: !!state.error,
       waiting: overview?.waiting === true || ids.length > 0,
-      questions: questionRows.filter(row => ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1).map(row => ({ id: row.question_id, title: row.envelope?.title || row.title, notificationId: row.notification_id, revisionId: questionRevision(row) })),
+      questions: questionRows.filter(row => (!state.historyHidden || row.origin_thread_id === state.selected)
+        && ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1)
+        .map(row => ({ id: row.question_id, title: row.envelope?.title || row.title, notificationId: row.notification_id, revisionId: questionRevision(row) })),
       title: state.context?.title, lane: state.context?.lane, threadState: state.context?.threadState };
   }
   function publishSummary() {
@@ -142,7 +144,10 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         } catch (_) { return null; }
       }));
       await checkScope();
-      if (ticket === questionEpoch && selectedAuthorized(id) && questionMembership(shown) === questionMembership(questionShow)) questionRows = verified.filter(Boolean);
+      if (ticket === questionEpoch && selectedAuthorized(id) && questionMembership(shown) === questionMembership(questionShow)) {
+        questionRows = verified.filter(Boolean);
+        session.rememberSources();
+      }
     } catch (_) { if (ticket === questionEpoch) questionRows = []; }
     if (ticket === questionEpoch) publishSummary();
   }
@@ -156,14 +161,15 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     return valid();
   }
   async function verifyQuestion(target, id) {
-    const captured = boundary.captureRead();
-    const valid = () => captured() && selectedAuthorized(id);
+    const captured = boundary.captureRead(), ticket = actionEpoch;
+    const valid = () => ticket === actionEpoch && captured() && selectedAuthorized(id);
     if (!valid()) return false;
     try {
       const candidate = questionRows.find(q => q.question_id === target.id && q.notification_id === target.notificationId
         && questionRevision(q) === target.revisionId);
       const shown = await session.readShow(id, true);
-      if (!candidate || !valid() || !shown?.waiting_for_operator?.includes(candidate.question_id)) return false;
+      if (!candidate || !valid() || !shown?.waiting_for_operator?.includes(candidate.question_id)
+        || (session.snapshot().historyHidden && candidate.origin_thread_id !== id)) return false;
       const requestId = env.crypto.randomUUID();
       const reply = await cc.threadQuestion(namespace, candidate.question_id, requestId);
       await checkScope();
@@ -198,7 +204,8 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       const current = boundary.current().threadId, ticket = ++actionEpoch;
       const valid = () => ticket === actionEpoch && selectedAuthorized(current);
       try { questionEpoch++; questionPending = null; await refreshQuestions(true); } catch (_) { return false; }
-      if (!valid() || !questionRows.some(q => q.question_id === id)) return false;
+      const hidden = session.snapshot().historyHidden;
+      if (!valid() || !questionRows.some(q => q.question_id === id && (!hidden || q.origin_thread_id === current))) return false;
       if (!native && control && await view.jumpQuestion?.(id, control, valid)) return true;
       if (valid()) return onQuestion?.(id, control, valid);
       return false;
@@ -539,8 +546,16 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     }), { filingOnly });
     if (state.selected && selectedAuthorized(state.selected)) onSummary?.(state.selected, summaryModel(state), summaryActions);
   }
-  session = createFixtureReadAdapter({ request, onChange: refresh, getInventory, filings: filingsFor?.(initial),
+  session = createFixtureReadAdapter({ request, env, onChange: refresh, getInventory, filings: filingsFor?.(initial),
     cache: cacheFor?.(initial), ownsCache,
+    currentQuestions: () => questionRows.filter(q => questionShow?.waiting_for_operator?.includes(q.question_id)),
+    onHistoryHidden() { actionEpoch++; },
+    onSourceDenied(id, separate = false) {
+      const reread = questionPending || (separate && questionRows.some(q => q.origin_thread_id === id));
+      questionEpoch++; questionPending = null; actionEpoch++;
+      questionRows = questionRows.filter(question => question.origin_thread_id !== id);
+      if (reread) void refreshQuestions(true);
+    },
     onScopeLost: loseScope, onSelectionLost(id) { if (boundary.current().threadId === id) revokeHistory(id); },
     requestList: readList && ((ticket, passive) => request({ type: 'thread_ledger.thread.list', view: 'open_attention' }, passive, false, ticket)),
     factsCurrent(reply, threadId) {

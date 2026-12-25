@@ -671,9 +671,13 @@ _INPUT_EVENT = ("CASE WHEN json_valid(event_json) AND json_type(event_json)='obj
                 "OR json_type(event_json,'$.kind') IN ('array','object') ELSE 1 END")
 
 
-def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests, generation):
-    """Identities of every input after the watermark that carries this wire, or None if one is ambiguous."""
-    identities = set()
+def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests, generation, owns=None):
+    """Identities of every input after the watermark that carries this wire, or None if one is ambiguous.
+
+    An input that contains the wire, or a piece cut out of one, may be this send merged with others. After a
+    whole row that `owns` accepts it is a quotation. Before one it counts: a stamp needs no more than equal text."""
+    identities, pieces = set(), []
+    own = containing = float("inf")  # the first event of each
     where = "WHERE stream_id=? AND session_created_at=? AND event_id>?"
     for table, limit in tables:
         after = (target, birth, watermark)
@@ -682,7 +686,7 @@ def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests
                         (*after, limit + 1)).fetchone()[0] > limit:
             return None
         for row in conn.execute(
-                f"SELECT event_json,identity FROM {table} {where} AND {_INPUT_EVENT} ORDER BY event_id",
+                f"SELECT event_id,event_json,identity FROM {table} {where} AND {_INPUT_EVENT} ORDER BY event_id",
                 after).fetchall():
             event = json.loads(row["event_json"])
             if event.get("kind") not in {"USER", "TELL"}:
@@ -691,11 +695,18 @@ def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests
             if _send_user_candidate(event, wire, digests):
                 if event.get("kind") != "USER" or not row["identity"]:
                     return None
+                if isinstance(event.get("raw"), dict) and "native_segment_span" in event["raw"]:
+                    pieces.append((row["event_id"], row["identity"]))
+                    continue
                 identities.add(row["identity"])
-            elif (isinstance(candidate_wire, str) and wire in candidate_wire
+                if row["event_id"] < own and owns is not None and owns(event):
+                    own = row["event_id"]
+            elif (row["event_id"] < containing and isinstance(candidate_wire, str) and wire in candidate_wire
                   and not operator_dispatch(conn, target, candidate_wire, generation)):
-                return None  # Preserve the unsplit ambiguous-span barrier.
-    return identities
+                containing = row["event_id"]
+    if containing < own:
+        return None  # Preserve the unsplit ambiguous-span barrier.
+    return identities.union(identity for event_id, identity in pieces if event_id < own)
 
 
 def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=False, direct_dispatch_id=None,
@@ -742,7 +753,7 @@ def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=Fa
             scan = {} if scan is None else scan
             if "identities" not in scan:
                 scan["identities"] = _unanchored_identities(
-                    conn, tables, target, birth, watermark, wire, digests, generation)
+                    conn, tables, target, birth, watermark, wire, digests, generation, owns)
             identities = scan["identities"]
             if identities is None:
                 return None

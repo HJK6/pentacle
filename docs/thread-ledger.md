@@ -260,6 +260,9 @@ Without a declaration, one final settles every proven operator input since
 the previous final of the same transcript. Inputs whose own delivery record
 names a verified peer or service neither join nor prevent this. A queue
 receipt needs the corresponding stamped USER in the same generation.
+If that USER is a whole input of its own, a later input that contains its words
+among others leaves its proof as it is. A second input with exactly the same
+words still leaves it unproven. Part of a merged input has no such protection.
 An input without such a record, a changed assignment, another sender or an
 uncertain turn leaves all of them open for desk review. A tell ID in the
 text is not a record.
@@ -2728,6 +2731,24 @@ authored event log have independent exclusive `before` cursors; the ordinary
 timeline still uses its own `after_key`. Unknown freshness and denied optional
 reads have explicit display states. Neither opening the panel nor reading a
 source initiates a turn.
+
+A saved objective, decision or check also reads as one line in the
+conversation, right after its source message: `Objective set`, `Decision`,
+`Superseded`, or for a check `Met` with a tick or `Open` with a ring, then the
+full saved text, and for a decision `P<sequence>`. Lines under one message run
+in sequence order. Opening a line shows the source message's full text; a
+preview row's line does not open. Lines come only from facts the client already
+holds (the current values and the status pages it has loaded). The conversation
+sends no status request for them, so an older fact has no line until it is held.
+A check line comes only from the current values, under the message of its latest
+revision; while that message is not loaded there is no line, and an older
+revision never stands in for it. The Event log keeps every revision. Objective
+and decision labels come from `threadFactLabels` in pentacle-chat-core. An
+objective carries the same target mark on the line and in the Event log.
+
+A saved rename reads `Renamed to <title>` with that event's own title, also in
+a read-only thread. Without a usable title, or when its source is missing, it
+reads `Thread renamed`.
 
 A source link matches the original rendered occurrence by its verified
 identity. A missing or unpositionable row requests a single full ordinary

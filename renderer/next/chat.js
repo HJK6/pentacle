@@ -14,7 +14,11 @@ function threadChatEntries(history) {
       continue;
     }
     const source = entry.pointer?.thread_id;
-    if (entry.detail === 'opened') {
+    if (entry.detail === 'renamed') {
+      // A missing source never shows the title it was saved with.
+      const title = entry.sourceMissing ? '' : (entry.text || '').trim();
+      visible.push({ ...entry, text: title ? `Renamed to ${title}` : 'Thread renamed' });
+    } else if (entry.detail === 'opened') {
       if (entry.sourceMissing) visible.push({ ...entry, text: 'Thread opened' });
     } else if (entry.detail === 'lead_set') {
       // The frozen registry event carries a prior binding in its own formatted
@@ -87,7 +91,7 @@ const { decorateSendLines, decorateAgentRows } = require('./chat_status');
 const { linkAssistantNames } = require('./lane_links');
 const { promiseMarkers, withPromiseReceipts } = require('./promise_markers');
 const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, rowsFrom } = require('./chat_history');
-const { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceMarkers } = require('./thread_sources');
+const { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceLines, repaintKeepingLines } = require('./thread_sources');
 
 // Chat views resolve the same bundled renderer from their document. No
 // conversation adapter supplies a renderer or alternate DOM representation.
@@ -116,7 +120,7 @@ const panes = new WeakMap();
 function paneFor(element) {
   let pane = panes.get(element);
   if (!pane) {
-    pane = { rows: FIRST_ROWS, top: null, tail: null, anchor: null, loading: false, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0 };
+    pane = { rows: FIRST_ROWS, top: null, tail: null, anchor: null, loading: false, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, heldTop: null, tailText: null, summary: null };
     panes.set(element, pane);
   }
   return pane;
@@ -169,6 +173,24 @@ async function revealChatRow(body, findRow, current) {
   return bounds && bounds.height > 0 && viewport.height > 0 && bounds.bottom > viewport.top && bounds.top < viewport.bottom ? row : null;
 }
 
+// Lines from a status change must not move the reader.
+function holdingPlace(scroller, host, change) {
+  const top = scroller.getBoundingClientRect().top, height = scroller.scrollHeight;
+  const pinned = height - scroller.clientHeight - scroller.scrollTop <= 2;
+  const anchor = [...host.querySelectorAll('[data-transcript-key]')].find(row => row.getBoundingClientRect().bottom > top);
+  const before = anchor?.getBoundingClientRect().top;
+  change();
+  if (!scroller.clientHeight) return;
+  const pane = paneFor(host), end = () => Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  pane.heldTop = null;
+  // A line can move from above the reader to below, so an unchanged height still needs checking, at the end too.
+  if (pinned) scroller.scrollTop = end();
+  else if (anchor) {
+    scroller.scrollTop += anchor.getBoundingClientRect().top - before;
+    // Still above the end: nothing moves this reader until they scroll or the chat itself changes.
+    if (end() - scroller.scrollTop > 2) pane.heldTop = scroller.scrollTop;
+  }
+}
 // The page's catalog boards (renderer/next/hosted_dashboards.js entries) a typed link to
 // a catalog board may draw as a card. Thread histories repaint when they change; the
 // page repaints its transcripts.
@@ -185,7 +207,7 @@ function setDashboardBoards(boards) {
 const chatMounts = new WeakMap();
 function mountChat(host, conversation = {}) {
   if (chatMounts.has(host)) throw new Error('Chat is already mounted in this pane');
-  let current = conversation, pending = null, paintedHistory = [], paintedSummary = null, pendingPosition = null, restoredPosition = false;
+  let current = conversation, pending = null, paintedHistory = [], paintedSummary = null, paintedHue = null, pendingPosition = null, restoredPosition = false;
   let activeEditor = null, scroll = null, destroyed = false, questionHost = null, questionUnmount = null, questionContext = null, questionController = null, questionKey = null;
   const doc = host.ownerDocument, scroller = host.parentElement;
   const view = () => sharedView(host);
@@ -195,9 +217,15 @@ function mountChat(host, conversation = {}) {
     }) || source.empty || '');
   }
   function replace(html) {
-    view().replaceTranscriptHtml(host, html);
+    repaintKeepingLines(host, () => view().replaceTranscriptHtml(host, html));
   }
   function ledgerRow(source) { return renderedSourceRow(host, '', ledgerSourceId(paintedHistory, source)); }
+  function ledgerWords(source) {
+    const key = ledgerSourceId(paintedHistory, source);
+    const entry = key && paintedHistory.find(row => threadChatEntryKey(row) === key);
+    return entry && !entry.preview ? entry.text : null;
+  }
+  const paintFacts = () => paintSourceLines(host, paintedSummary, ledgerRow, ledgerWords, paintedHue);
   function ledgerNote(thread) {
     const error = thread.historyError ? '<div class="next-history-note threads-entry-label" role="status">History unavailable.</div>' : '';
     const older = '<button type="button" class="next-history-earlier threads-older" data-chat-control-key="older"' + (!thread.hasOlder ? ' hidden' : '') + (thread.loadingOlder ? ' disabled' : '') + '>Show earlier messages</button>';
@@ -213,15 +241,27 @@ function mountChat(host, conversation = {}) {
     if (destroyed) return;
     ledgerThread = thread;
     ledgerChats.add(repaintLedger);
-    if (!thread.historyRevoked && (!reveal && scroller.hidden || selecting(host))) { pending = thread; return; }
+    if (!thread.historyRevoked && (!reveal && scroller.hidden || selecting(host))) {
+      // Selection can defer additions, never the withdrawal of a row or its controls.
+      const retained = new Set((thread.history || []).map(row => JSON.stringify(row.identity)));
+      if (paintedHistory.every(row => row.local || retained.has(JSON.stringify(row.identity)))) {
+        pending = thread; return;
+      }
+    }
     pending = null;
     const savedPosition = thread.historyRevoked ? null : pendingPosition;
     pendingPosition = null;
     const previousTop = scroller.scrollTop, previousHeight = scroller.scrollHeight;
-    const pinned = scroll?.atLatest() ?? previousHeight - scroller.clientHeight - previousTop <= 2;
     const history = thread.historyRevoked ? [] : withThreadSends(threadChatEntries(thread.history || []), thread.sends || new Map(), thread.latestAccepted);
     const oldKeys = paintedHistory.map(threadChatEntryKey), oldIds = paintedHistory.map(row => JSON.stringify(row.identity));
     const newIds = history.map(row => JSON.stringify(row.identity));
+    // With nothing new said, a status change or a held place keeps a reader who is above the end.
+    // An older page lands before the first row shown, so it is not something new said.
+    const existing = new Set(oldIds), from = newIds.findIndex(row => existing.has(row));
+    const keep = from >= 0 && newIds.slice(from).every(row => existing.has(row)) && history.at(-1)?.text === paintedHistory.at(-1)?.text
+      && previousHeight - scroller.clientHeight - previousTop > 2
+      && (paneFor(host).heldTop === previousTop || (thread.summary ?? null) !== (paintedSummary ?? null));
+    const pinned = !keep && (scroll?.atLatest() ?? previousHeight - scroller.clientHeight - previousTop <= 2);
     const viewportTop = scroller.getBoundingClientRect().top;
     const anchor = [...host.querySelectorAll('[data-transcript-key]')].find(row => row.getBoundingClientRect().bottom > viewportTop);
     const anchorKey = anchor?.getAttribute('data-transcript-key'), anchorTop = anchor?.getBoundingClientRect().top;
@@ -232,7 +272,8 @@ function mountChat(host, conversation = {}) {
     decorateSendLines(host);
     paintedHistory = history;
     paintedSummary = thread.summary;
-    paintSourceMarkers(host, paintedSummary, ledgerRow);
+    paintedHue = thread.hue ?? paintedHue;
+    paintFacts();
     current.actions?.historyRendered?.(host, history);
     current.extras?.paintMedia?.(host, history);
     if (savedPosition) {
@@ -250,8 +291,9 @@ function mountChat(host, conversation = {}) {
         scroller.scrollTop = previousTop + (first > 0 && last === newIds.length - 1 ? scroller.scrollHeight - previousHeight : 0);
       }
     }
+    paneFor(host).heldTop = keep && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 2 ? scroller.scrollTop : null;
     if (scroll) {
-      const existing = new Set(oldIds), shown = new Set(oldKeys);
+      const shown = new Set(oldKeys);
       const added = pinned ? 0 : history.filter((entry, index) => entry.arrived && !entry.sourceMissing
         && (entry.kind === 'input' || entry.kind === 'reply') && !existing.has(newIds[index])
         && !shown.has(threadChatEntryKey(entry))).length;
@@ -314,7 +356,7 @@ function mountChat(host, conversation = {}) {
     compose,
     composeLedger: (host, options) => mountLedgerComposer(host, { ...options, compose }),
     clear(message = '') {
-      pending = null; paintedHistory = []; paintedSummary = null; clearQuestions();
+      pending = null; paintedHistory = []; paintedSummary = null; paintedHue = null; clearQuestions();
       host.textContent = message;
     },
     setScroll(control) { scroll = control; },
@@ -325,12 +367,16 @@ function mountChat(host, conversation = {}) {
     position() {
       const top = scroller.getBoundingClientRect().top;
       const anchor = [...host.querySelectorAll('[data-transcript-key]')].find(row => row.getBoundingClientRect().bottom > top);
-      return { top: scroller.scrollTop, pinned: scroll?.atLatest() ?? (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2),
+      return { top: scroller.scrollTop, pinned: paneFor(host).heldTop !== scroller.scrollTop
+          && (scroll?.atLatest() ?? (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2)),
         key: anchor?.getAttribute('data-transcript-key'), offset: anchor && anchor.getBoundingClientRect().top - top };
     },
     resume,
     prepare() { if (pending && !selecting(host)) paintLedger(pending, false, true); },
-    updateSummary(summary) { paintedSummary = summary; paintSourceMarkers(host, paintedSummary, ledgerRow); },
+    updateSummary(summary, hue = paintedHue) {
+      paintedSummary = summary; paintedHue = hue;
+      holdingPlace(scroller, host, paintFacts);
+    },
     findSource: ledgerRow,
     setQuestions, clearQuestions, findQuestion, openQuestion,
     destroy() {
@@ -410,8 +456,16 @@ function createChatWindow({ source, actions, extras, env }) {
       return matches.length === 1 ? matches[0].id : null;
     }, current);
   }
-  function updateNativeSummary(host, stream, summary) {
-    paintSourceMarkers(host, summary, source => nativeRow(host, stream, source));
+  function nativeWords(host, stream, source) {
+    const items = nativeSourceItems.get(host) || [];
+    const id = nativeSourceId(items, stream, source);
+    return id == null ? null : items.find(item => item.id === id)?.text;
+  }
+  function paintNativeFacts(host, stream, summary, hue) {
+    paintSourceLines(host, summary, source => nativeRow(host, stream, source), source => nativeWords(host, stream, source), hue);
+  }
+  function updateNativeSummary(host, stream, summary, hue) {
+    holdingPlace(host.parentElement, host, () => paintNativeFacts(host, stream, summary, hue));
   }
   function node(tag, cls, parent) {
     const el = env.document.createElement(tag); el.className = cls; parent?.append(el); return el;
@@ -528,7 +582,7 @@ function createChatWindow({ source, actions, extras, env }) {
     if (element.dataset.streamId !== (id || '')) {
       nativeSourceItems.delete(element);
       delete element.dataset.rendered;
-      Object.assign(pane, { rows: FIRST_ROWS, top: null, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
+      Object.assign(pane, { rows: FIRST_ROWS, top: null, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, heldTop: null, tailText: null, summary: null, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
     }
     element.dataset.streamId = id || '';
     if (!id) {
@@ -545,6 +599,14 @@ function createChatWindow({ source, actions, extras, env }) {
     // its scroll event arrives. Respect that upward move before choosing to stick.
     if (element.dataset.rendered !== undefined && pane.pinned && scroller.clientHeight > 0 && scroller.getBoundingClientRect().width > 0
         && scroller.scrollTop < pane.lastTop && !atLatest(scroller)) pane.pinned = false;
+    const summaryChanged = (context.thread?.summary ?? null) !== pane.summary;
+    if (element.dataset.rendered !== undefined && scroller.clientHeight) {
+      const latest = store.selectSessionDetail(id, { visibleCount: 1, includeDraft: false })?.transcriptItems?.at(-1);
+      const settled = latest?.id === pane.tail && latest?.text === pane.tailText;
+      const marked = pane.heldTop === scroller.scrollTop;
+      if (settled && (marked || summaryChanged)) pane.pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2;
+      else if (!settled && marked) { pane.pinned = atLatest(scroller); pane.heldTop = null; }
+    }
     const stick = !element.dataset.rendered || pane.pinned;
     if (!flushOrigins && pane.holding && !stick) return;
     if (pane.holding && !flushOrigins) { pane.holding = false; pane.rows = FIRST_ROWS; }
@@ -559,14 +621,15 @@ function createChatWindow({ source, actions, extras, env }) {
     if (wanted > pane.rows) { pane.rows = wanted; detail = select(); }
     pane.top = detail?.transcriptItems?.[0]?.id ?? null;
     pane.tail = detail?.transcriptItems?.at(-1)?.id ?? null;
+    pane.tailText = detail?.transcriptItems?.at(-1)?.text;
+    pane.summary = context.thread?.summary ?? null;
     const bound = context.thread;
     if (bound) {
       detail = withPromiseReceipts(detail, bound.id, bound.receipts);
       nativeSourceItems.set(element, detail?.transcriptItems || []);
     } else { nativeSourceItems.delete(element); chatFor(element).clearQuestions(); }
-    const paintThreadMarkers = () => {
-      if (bound) paintSourceMarkers(element, bound.summary, source => nativeRow(element, id, source));
-    };
+    // Always painted, so a line cannot outlive the thread binding that drew it.
+    const paintThreadMarkers = () => paintNativeFacts(element, id, bound?.summary, bound?.hue);
     const markers = context.home ? homeMarkers : bound ? boundMarkers : null;
     if (markers) {
       const publications = (detail?.transcriptItems || []).filter(item => item.messageId?.startsWith('publication:'));
@@ -581,7 +644,10 @@ function createChatWindow({ source, actions, extras, env }) {
     const targets = context.home ? extras.laneTargets() : [];
     const linkVersion = JSON.stringify(targets);
     if (element.dataset.rendered === html && element.dataset.linkVersion === linkVersion) {
-      decorateSendLines(element, store); paintThreadMarkers();
+      decorateSendLines(element, store);
+      // The card renders before updateNativeSummary, so measure before the first change to the lines.
+      if (summaryChanged) holdingPlace(scroller, element, paintThreadMarkers);
+      else paintThreadMarkers();
       pane.anchor = null;
       updateBottom(element);
       scheduleFill(element, id);
@@ -615,7 +681,7 @@ function createChatWindow({ source, actions, extras, env }) {
         // Preserve the reader if trimming removes the row or makes its offset unreachable.
         chat.replace(oldHtml);
         element.dataset.rendered = oldHtml; pane.rows = oldRows; pane.top = oldTop; pane.tail = oldTail; pane.holding = true;
-        decorateSendLines(element, store); decorateAgentRows(element);
+        decorateSendLines(element, store); decorateAgentRows(element); paintThreadMarkers();
         if (context.home) linkAssistantNames(element, targets);
         extras.paintMedia(element);
         moveTo(scroller, pane, restoreTranscriptPlace(element, place));
@@ -702,6 +768,7 @@ function createChatWindow({ source, actions, extras, env }) {
       if (!scroller.clientHeight) return;
       const top = scroller.scrollTop, up = top < pane.lastTop, down = top > pane.lastTop;
       pane.lastTop = top;
+      if (top !== pane.heldTop) pane.heldTop = null;
       if (up || down) pane.fillDone = true;
       if (atLatest(scroller)) {
         pane.pinned = true;
@@ -722,7 +789,7 @@ function createChatWindow({ source, actions, extras, env }) {
     const observer = env.ResizeObserver && new env.ResizeObserver(() => {
       syncBottom();
       if (!pane.fillDone && !pane.fillPending) scheduleFill(transcript, transcript.dataset.streamId);
-      if (!pane.pinned || pane.anchor || !scroller.clientHeight) return;
+      if (!pane.pinned || pane.anchor || !scroller.clientHeight || scroller.scrollTop === pane.heldTop) return;
       if (Date.now() - pane.touched < 500) pane.pinned = atLatest(scroller);
       else moveTo(scroller, pane, scroller.scrollHeight);
     });

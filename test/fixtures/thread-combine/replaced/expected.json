@@ -1,0 +1,62 @@
+{
+  "state": "replaced",
+  "A": "thr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "B": "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "titles": {
+    "thr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "Paper for the cards",
+    "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": "Printing the cards"
+  },
+  "source": "thr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "target": "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "item": "a-2",
+  "question": "q-colour",
+  "report": {
+    "stream_id": "localhost:seat-s",
+    "asset_id": "findings",
+    "revision": 1
+  },
+  "handlers": {
+    "item": {
+      "thread_id": "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "stream_id": "localhost:seat-c"
+    },
+    "question": {
+      "thread_id": "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "stream_id": "localhost:seat-c"
+    },
+    "report": {
+      "thread_id": "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "stream_id": "localhost:seat-c"
+    }
+  },
+  "threads": {
+    "thr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "merged_into": "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "canonical_thread_id": "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "merged_into": null,
+      "canonical_thread_id": "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "pages": {
+    "thr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": [
+      "Which paper is thicker?",
+      "The matte paper is thicker.",
+      "How many cards fit on a sheet?",
+      "Eight cards fit on a sheet.",
+      "Please order a sample sheet.",
+      "Print two extra sheets.",
+      "Two extra sheets are planned."
+    ],
+    "thr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": [
+      "Which paper is thicker?",
+      "The matte paper is thicker.",
+      "How many cards fit on a sheet?",
+      "Eight cards fit on a sheet.",
+      "Please order a sample sheet.",
+      "Print two extra sheets.",
+      "Two extra sheets are planned."
+    ]
+  }
+}

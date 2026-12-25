@@ -12,7 +12,7 @@ from outbound_notices import OutboundNoticeQueue, ensure_notice_marker
 from sessions import VerbError
 from store import Store
 from store_lifecycle_authority import front_desk_spec
-from test_front_desk_digest import HOST, _context_harness, _desk, _iso
+from test_front_desk_digest import HOST, _context_harness, _desk, _iso, service_origin
 from test_thread_brief import OPERATOR
 from test_thread_filing import insert_lane_event
 from test_work_observation_apply_bounds import fresh, scan
@@ -425,6 +425,8 @@ def test_subscription_retry_uses_unique_native_claude_proof(tmp_path, proof_case
             saved = await store.get_tell_delivery(notice["tell_id"])
             assert saved["reply"]["submission_confirmed"] is expected
             assert saved["delivery"]["proof_generation"] == generation
+            if proof_case == "original":
+                await service_origin(store, saved["delivery"]["proof_event_id"])
             notice_ids = await store.list_outbound_notice_ids(kinds={NOTICE_KIND}, force=True)
             assert notice_ids == ([] if expected else [notice["notice_id"]])
             assert provider.pastes == []

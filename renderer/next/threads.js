@@ -250,7 +250,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
   }
   return {
     rememberHistoryPosition,
-    updateSummary(model) { summaryView?.update(model); historyChat?.updateSummary(model.summary); historyChat?.setQuestions(questionController?.(), { threadId: selected, questions: model.questions, verify: summaryActions.verifyQuestion }); },
+    updateSummary(model) { summaryView?.update(model); historyChat?.updateSummary(model.summary, model.hue); historyChat?.setQuestions(questionController?.(), { threadId: selected, questions: model.questions, verify: summaryActions.verifyQuestion }); },
     jumpSource(source, control, valid) { const id = selected; if (valid()) historyChat?.prepare(); return control.jump(() => historyChat?.findSource(source), () => !!id && selected === id && valid()); },
     jumpQuestion(id, control, valid) {
       if (!historyChat?.openQuestion(id)) return false;
