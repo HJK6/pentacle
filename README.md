@@ -97,7 +97,8 @@ python services/chat-stream-v2/tools/operator_auth_cli.py issue --client-kind pe
 **3. Start the daemon** in one terminal. `local` is the host identity in the
 example config; provider binaries come from your PATH and transcripts stay in
 each provider's native directory. Pick another port here and in the config if
-7791 is taken.
+7791 is taken. Run `claude` once in your workspace folder (`$HOME/workspace`)
+and accept its trust question, before the first chat.
 
 ```sh
 python services/chat-stream-v2/main.py --host 127.0.0.1 --port 7791 \

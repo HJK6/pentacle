@@ -12,7 +12,7 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 Stable versions, newest first, and the dated section each one cut (the manifest
 stays authoritative; see [releasing](docs/releasing.md)):
 
-- None yet.
+- 2.0.0: 2026-12-25
 
 ## Unreleased
 
@@ -20,11 +20,14 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - A message you write in the assistant chat about one thread now also shows in that thread, together with the assistant's answer. Before, it left the thread when its lead handed it back, and it never showed there when the assistant answered it alone. An answer that also covers another subject stays in the assistant chat only.
 - Every lane and project has a symbol, and there are 104 to choose from instead of 24. The web no longer draws letters in place of a symbol: a lane or project whose symbol the app does not know gets one neutral symbol. Saving a lane or project without a valid symbol is refused with a sentence that names close matches; `agent-orch work-lane icons` lists them all. A lane that had no symbol gets one from its title when the service starts.
 - A project is shown only while at least two of its lanes are not finished; a parked lane counts. With fewer it is hidden, not removed, and its lanes stand alone until a second one is open again. Creating a project with a single lane is refused.
+- A thread you have open on the web shows its new name after someone renames it, at the top and in the empty message box. The old name stayed until the page was loaded again.
+- On the Web, an answer to one browser's request goes only to that browser: send results and replies that arrive after their request was given up no longer reach every open page. A voice transcription is sent to the service under the host's own id, so a late answer cannot settle another browser's request.
+
+## 2026-12-25
 
 - Publish a design again after a tool update: Chrome and WebKit are compared only for screens whose prepared page, viewport or ready selector changed, so an older unchanged screen no longer stops a publication. `design-library.cjs parity` lists every screen of a revision that the two engines place differently. See [Design library](docs/design-library.md#prepare-and-publish).
 - Home, agent chats, registered threads and saved threads on the web use the same message box, with the same picture button and the microphone chosen in Settings. The words stay in the box until the message is accepted, and one draft sends one message at a time, also after you go back. Before a message goes to a registered thread, the page checks that the thread still has the same agent. If not, nothing is sent and the draft stays.
 - Write in a finished thread on the web as in any other: Send continues that thread and opens it again. If the thread just changed, the message is submitted once more by itself and still taken once. If that fails too, or the answer was lost and nothing was saved, the words come back with Resume if you can write there. Older phone apps still ask for a destination.
-- A thread you have open on the web shows its new name after someone renames it, at the top and in the empty message box. The old name stayed until the page was loaded again.
 - Tapping a thread label in the assistant chat on the web, or Open Threads on a question, opens the thread list again. The same tap closed it at once.
 - A voice message on the web no longer starts in a page nobody sees. If the page is hidden, or the message box closed, while the microphone is still starting, the microphone closes at once and nothing is recorded. The box says so when you come back.
 - Feedback, a rejection's reason and a report comment spoken on the web follow the same rule. Hiding the page while you speak ends the recording and puts your words behind the typed text. Nothing is sent until you send it.
@@ -36,7 +39,6 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Close the reply label in the assistant chat on the web once its message is on its way. The assistant composer comes back with its own draft, and a second tap on Send does not reach it. Words or pictures added after the tap keep the label open. If the reply fails or stays unclear, a line at the assistant composer says to check delivery in the thread until it gets through.
 - Open the web page faster on a slow connection: a first visit downloads about a third less, because the scripts are minified and the terminal's code loads when a terminal is first opened. See [the workspace](docs/WEB_NEXT.md#chat-history-and-message-formatting).
 - An open dashboard board on the web stays up to date. A board with a refresh interval gets its data when it opens and again at that interval, counted from the last answer, and keeps what it shows when an update fails. A newly published version replaces the open one without opening the menu, and waits while you type in the board or have just used it. After two failed updates in a row a line above the board says it was not updated. See [Runtime catalog](docs/dashboards_view.md#runtime-catalog).
-- On the Web, an answer to one browser's request goes only to that browser: send results and replies that arrive after their request was given up no longer reach every open page. A voice transcription is sent to the service under the host's own id, so a late answer cannot settle another browser's request.
 
 - Remove the progress ring from the thread Status button and Status view. An event row shows its kind and time on one line, an objective has a target mark, and an unknown message count is no longer printed.
 
