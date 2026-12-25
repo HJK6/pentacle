@@ -3,6 +3,8 @@ import type {
   AssistantInputActivity,
   ChatAttachment,
   PentacleEvent,
+  PentacleMessageDutyState,
+  PentacleMessageSummary,
   PentacleHostStatus,
   PentacleMachineStats,
   PentacleSendState,
@@ -14,6 +16,8 @@ import type {
 } from '../types/pentacle';
 import { getHostOrder, getHostTheme } from './hostConfig';
 import { compareTranscriptTimes } from './transcriptTime';
+import { resolveMessageSummary } from './messageSummary';
+import { resolveMessageDuty } from './messageDuty';
 import { logTelemetry } from '../utils/telemetry';
 import { TELEMETRY_EVENTS } from '../utils/telemetryEvents';
 import { normalizePentacleHost } from './pentacleHosts';
@@ -188,6 +192,10 @@ export type PentacleTranscriptItem = {
   voiceAnswersStatus?: { state: 'bound' | 'dropped'; reason?: string; staleKeys: string[] };
   voiceAnswersItemCount?: number;
   voiceAnswersInvalid?: boolean;
+  /** Present on an operator row only while the agent's summary of it is saved. */
+  summary?: PentacleMessageSummary;
+  /** Present on an operator row only while a thread lead holds or has answered it. */
+  duty?: { threadId: string; state: PentacleMessageDutyState };
 };
 
 /** A summary-only row that is safe to paint before transcript derivation. */
@@ -824,7 +832,11 @@ function sameTranscriptItem(a: PentacleTranscriptItem, b: PentacleTranscriptItem
     a.voiceAnswersInvalid === b.voiceAnswersInvalid &&
     a.voiceAnswersStatus?.state === b.voiceAnswersStatus?.state &&
     a.voiceAnswersStatus?.reason === b.voiceAnswersStatus?.reason &&
-    JSON.stringify(a.voiceAnswersStatus?.staleKeys) === JSON.stringify(b.voiceAnswersStatus?.staleKeys)
+    JSON.stringify(a.voiceAnswersStatus?.staleKeys) === JSON.stringify(b.voiceAnswersStatus?.staleKeys) &&
+    a.summary?.revision === b.summary?.revision &&
+    a.summary?.text === b.summary?.text &&
+    a.duty?.state === b.duty?.state &&
+    a.duty?.threadId === b.duty?.threadId
   );
 }
 
@@ -1676,6 +1688,8 @@ function sessionDetailInputSignature(
     .join('|');
   return JSON.stringify({
     contentVersion: currentContentVersion,
+    summaries: Object.entries(state.messageSummaries?.[streamId] ?? {}).map(([id, summary]) => [id, summary.revision]),
+    duties: Object.entries(state.messageDuties?.[streamId] ?? {}).map(([id, duty]) => [id, duty.revision]),
     session: {
       stream_id: session.stream_id,
       host: session.host,
@@ -1911,6 +1925,12 @@ function buildSessionTranscriptRows(
       }
       const answerItems = event.meta?.voice_answers?.items;
       if (Array.isArray(answerItems) && answerItems.length > 0) nextItem.voiceAnswersItemCount = answerItems.length;
+      // The assistant composite names a message by its message ID, an ordinary chat by its request ID.
+      const id = isPentacleAssistantCompositeSession(session) ? event.message_id : request;
+      const summary = resolveMessageSummary(state.messageSummaries, streamId, [id], event.summary);
+      if (summary) nextItem.summary = summary;
+      const duty = resolveMessageDuty(state.messageDuties, streamId, event.message_id, threadOrigin);
+      if (duty) nextItem.duty = duty;
     }
     if (send?.queued_at !== undefined || event.queued_at !== undefined) {
       nextItem.queuedWhileWorking = true;

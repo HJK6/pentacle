@@ -589,6 +589,15 @@ body :where(*:not(.terminal,.terminal *))::-webkit-scrollbar-thumb:active{
 .thread-inner>*,.slot-chat-v3-turn>*{min-width:0;max-width:100%}
 .slot-chat-v3-turn{display:flex;flex-direction:column;gap:16px}
 .slot-chat-user-bubble{white-space:pre-wrap}
+/* A summarized message: the bubble holds the text, the icon and the word sit outside it. */
+.slot-chat-row.is-user.is-summarized{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:6px;row-gap:5px;align-items:end;max-width:calc(78% + 34px);padding:0;border-radius:0;background:none}
+.slot-chat-summary-bubble{grid-column:2;grid-row:1;justify-self:end;min-width:0;padding:9px 16px;border-radius:20px 20px 6px 20px;background:var(--raised)}
+/* A message taller than the screen keeps its icon in view at the lower edge. */
+.slot-chat-summary-flip{grid-column:1;grid-row:1;position:sticky;bottom:6px;width:28px;height:28px;padding:0;display:grid;place-items:center;border-radius:8px;color:var(--dim)}
+.slot-chat-summary-flip:hover{background:var(--hover);color:var(--text)}
+.slot-chat-summary-flip[aria-pressed="true"]{color:var(--accent)}
+.slot-chat-summary-points{margin:0;padding-left:18px}.slot-chat-summary-points li{margin:0 0 5px}.slot-chat-summary-points li:last-child{margin-bottom:0}
+.slot-chat-summary-tag{grid-column:2;grid-row:2;justify-self:end;font:11px var(--mono);color:var(--dim)}
 .slot-chat-assistant-card{line-height:1.6}
 .slot-chat-assistant-card>:not(:first-child){margin-top:10px}
 .slot-chat-assistant-card strong{font-weight:650}
@@ -1218,6 +1227,7 @@ summary.thread-event-head::-webkit-details-marker{display:none}
 .thread-event-line.is-objective .thread-event-mark{color:var(--thread-hue,var(--dim))}
 .thread-event-line.is-check .thread-event-mark{color:var(--faint);font-size:14px;line-height:1}
 .thread-event-line.is-check.met .thread-event-mark{color:var(--accent)}
+.thread-event-line.is-scope .thread-event-mark{color:var(--thread-hue,var(--dim))}
 .thread-event-copy{min-width:0;font-size:14px}
 .thread-event-copy small{display:block;color:var(--faint);font-size:11.5px;line-height:1;margin-bottom:4px}
 .thread-event-copy b{display:block;font-weight:600}
@@ -1225,6 +1235,17 @@ summary.thread-event-head::-webkit-details-marker{display:none}
 .thread-event-line.superseded .thread-event-mark{color:var(--faint)}
 .thread-event-line.superseded .thread-event-mark:before{background:var(--clear);box-shadow:inset 0 0 0 1px currentColor}
 .thread-event-line.superseded b{color:var(--faint);text-decoration:line-through}
+.thread-filing-card{align-self:flex-start;max-width:100%;margin-top:-6px;display:grid;grid-template-columns:16px minmax(0,1fr);column-gap:12px;line-height:1.35}
+.thread-event-line+.thread-filing-card,.thread-filing-card+.thread-filing-card{margin-top:-10px}
+.thread-filing-mark{width:16px;height:24px;display:grid;place-items:center;color:var(--faint)}
+.thread-filing-mark:before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}
+.thread-filing-rows{display:grid;grid-template-columns:max-content minmax(0,1fr);column-gap:14px}
+.thread-filing-row{grid-column:1/-1;display:grid;grid-template-columns:subgrid;align-items:baseline;min-height:24px;padding:2px 0;border:0;background:none;color:inherit;font:inherit;text-align:left}
+button.thread-filing-row{cursor:pointer}
+.thread-filing-row small{color:var(--faint);font-size:11.5px}
+.thread-filing-name{min-width:0;font-size:14px;overflow-wrap:anywhere}
+.thread-filing-name b{font-weight:600}
+.thread-filing-arrow{margin-left:8px;color:var(--faint)}
 .thread-event-words{margin:8px 0 0 28px;padding:9px 13px;border-radius:13px 13px 4px 13px;background:var(--raised);font-size:13.5px;line-height:1.45;white-space:pre-wrap}
 
 .chat-inline-questions{width:min(100% - 32px,var(--read,720px));margin:0 auto 12px}
@@ -1268,6 +1289,9 @@ summary.thread-event-head::-webkit-details-marker{display:none}
 .thread-status-event.key-event .thread-status-dot{color:var(--accent)}
 .thread-status-event.question-event .thread-status-dot{color:var(--amber)}
 .thread-status-event.key-event .thread-status-dot:before,.thread-status-event.question-event .thread-status-dot:before{width:8px;height:8px}
+.thread-objective-mark,.thread-scope-mark{width:16px;height:16px}
+.thread-status-dot.is-objective{color:var(--thread-hue,var(--dim))}.thread-status-dot.is-objective:before{content:none}
+.thread-status-dot.is-scope{color:var(--thread-hue,var(--dim))}.thread-status-dot.is-scope:before{content:none}
 .thread-status-event.superseded .thread-status-dot:before{border:1px solid currentColor;background:var(--surface)}
 .thread-status-event.superseded b{color:var(--faint);text-decoration:line-through}
 .thread-status-event-copy{width:100%;min-width:0;color:inherit;padding:0}
@@ -1286,6 +1310,7 @@ summary.thread-event-head::-webkit-details-marker{display:none}
 .assistant-thread-input-labels{display:flex;align-self:flex-end;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:5px;margin-top:-15px;max-width:78%}
 .assistant-thread-open,.assistant-thread-quote,.assistant-thread-reply-action{display:inline-flex;align-items:center;gap:6px;min-width:0;color:var(--dim);font-size:12.5px;font-weight:600;line-height:1.4}
 .assistant-thread-open{padding:3px 0}
+.assistant-thread-state{flex:none;color:var(--dim);font-size:12.5px;line-height:1.4}
 .assistant-thread-open span,.assistant-thread-quote{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .assistant-thread-mark{flex:none;width:14px;height:14px;color:var(--assistant-thread-lane)}
 .assistant-thread-input-labels.multiple .assistant-thread-open{justify-content:center;min-width:26px;padding:5px}

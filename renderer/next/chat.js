@@ -3,6 +3,7 @@
 const { mountComposer } = require('./composer');
 const { mountLedgerComposer } = require('./chat_delivery');
 const { compareTranscriptTimes } = require('../../pentacle-chat-core/src/services/transcriptTime.ts');
+const { resolveMessageSummary } = require('../../pentacle-chat-core/src/services/messageSummary.ts');
 
 // Project registry facts in the Chat face only. Keep the ledger identities and
 // raw source rows for paging and audit, including rows with no visible bubble.
@@ -91,7 +92,7 @@ const { decorateSendLines, decorateAgentRows } = require('./chat_status');
 const { linkAssistantNames } = require('./lane_links');
 const { promiseMarkers, withPromiseReceipts } = require('./promise_markers');
 const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, rowsFrom } = require('./chat_history');
-const { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceLines, repaintKeepingLines } = require('./thread_sources');
+const { ledgerSourceId, nativeSourceId, renderedSourceRow, renderedSourceRows, paintSourceLines, repaintKeepingLines } = require('./thread_sources');
 
 // Chat views resolve the same bundled renderer from their document. No
 // conversation adapter supplies a renderer or alternate DOM representation.
@@ -102,8 +103,11 @@ function sharedView(host) {
   return renderer;
 }
 
-function ledgerDetail(entries) {
+function ledgerDetail(entries, summaries) {
   return { transcriptItems: entries.map(entry => ({
+    // A summary needs his full words behind it, so a preview or missing source shows none.
+    summary: entry.kind === 'input' && !entry.preview && !entry.sourceMissing
+      ? resolveMessageSummary(summaries, entry.subjectStream, [entry.subjectId], entry.summary) : undefined,
     id: threadChatEntryKey(entry),
     timestamp: entry.happenedAt, timestampLabel: '',
     attachments: entry.attachments, voice: entry.voice, dashboardLink: entry.dashboardLink,
@@ -203,8 +207,17 @@ function mountChat(host, conversation = {}) {
   if (chatMounts.has(host)) throw new Error('Chat is already mounted in this pane');
   let current = conversation, pending = null, paintedHistory = [], paintedSummary = null, paintedHue = null, pendingPosition = null, restoredPosition = false;
   let activeEditor = null, scroll = null, destroyed = false, questionHost = null, questionUnmount = null, questionContext = null, questionController = null, questionKey = null;
+  let paintedThread = null, unwatch = null, paintedSummaries;
   const doc = host.ownerDocument, scroller = host.parentElement;
   const view = () => sharedView(host);
+  const messageSummaries = () => doc.defaultView?.PentacleChatStore?.getState?.().messageSummaries;
+  // A pushed message summary redraws a saved thread without waiting for its next read.
+  function watchSummaries() {
+    unwatch ??= doc.defaultView?.PentacleChatStore?.subscribe?.(() => {
+      // A read still waiting to draw is newer than what is painted.
+      if (paintedThread && messageSummaries() !== paintedSummaries) paintLedger(pending || { ...paintedThread, summary: paintedSummary }, true);
+    });
+  }
   function markup({ source, extras = {} } = current) {
     return (source.note || '') + (view().renderTranscriptTimelineHtml(source.detail, undefined, {
       showDashboardLinks: true, dashboardBoards, pictureCards: true, ...extras.renderOptions,
@@ -219,7 +232,12 @@ function mountChat(host, conversation = {}) {
     const entry = key && paintedHistory.find(row => threadChatEntryKey(row) === key);
     return entry && !entry.preview ? entry.text : null;
   }
-  const paintFacts = () => paintSourceLines(host, paintedSummary, ledgerRow, ledgerWords, paintedHue);
+  const ledgerTimeline = () => {
+    const rendered = renderedSourceRows(host);
+    return { exhausted: !!paintedThread && !paintedThread.hasOlder && !paintedThread.historyRevoked,
+      rows: paintedHistory.map(entry => ({ at: entry.happenedAt, row: rendered('', threadChatEntryKey(entry)) })).filter(item => item.row) };
+  };
+  const paintFacts = () => paintSourceLines(host, paintedSummary, ledgerRow, ledgerWords, paintedHue, ledgerTimeline);
   function ledgerNote(thread) {
     const error = thread.historyError ? '<div class="next-history-note threads-entry-label" role="status">History unavailable.</div>' : '';
     const older = '<button type="button" class="next-history-earlier threads-older" data-chat-control-key="older"' + (!thread.hasOlder ? ' hidden' : '') + (thread.loadingOlder ? ' disabled' : '') + '>Show earlier messages</button>';
@@ -249,7 +267,8 @@ function mountChat(host, conversation = {}) {
     const anchorKey = anchor?.getAttribute('data-transcript-key'), anchorTop = anchor?.getBoundingClientRect().top;
     const anchorIndex = anchorKey ? oldKeys.findIndex(key => JSON.stringify(['', key]) === anchorKey) : -1;
     const anchorEntry = anchorIndex >= 0 ? history[newIds.indexOf(oldIds[anchorIndex])] : null;
-    const detail = ledgerDetail(history);
+    paintedThread = thread; paintedSummaries = messageSummaries(); watchSummaries();
+    const detail = ledgerDetail(history, paintedSummaries);
     replace(markup({ source: { detail, note: ledgerNote(thread) }, extras: { renderOptions: { allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: true } } }));
     decorateSendLines(host);
     paintedHistory = history;
@@ -337,7 +356,7 @@ function mountChat(host, conversation = {}) {
     compose,
     composeLedger: (host, options) => mountLedgerComposer(host, { ...options, compose }),
     clear(message = '') {
-      pending = null; paintedHistory = []; paintedSummary = null; paintedHue = null; clearQuestions();
+      pending = null; paintedHistory = []; paintedSummary = null; paintedHue = null; paintedThread = null; clearQuestions();
       host.textContent = message;
     },
     setScroll(control) { scroll = control; },
@@ -361,7 +380,8 @@ function mountChat(host, conversation = {}) {
     setQuestions, clearQuestions, findQuestion, openQuestion,
     destroy() {
       if (destroyed) return;
-      destroyed = true; pending = null; paintedHistory = []; paintedSummary = null; clearQuestions();
+      destroyed = true; pending = null; paintedHistory = []; paintedSummary = null; paintedThread = null; clearQuestions();
+      unwatch?.();
       ledgerChats.delete(repaintLedger); ledgerThread = null;
       doc.removeEventListener('selectionchange', resume); host.removeEventListener('click', click);
       void activeEditor?.dispose(); scroll?.dispose(); chatMounts.delete(host);
@@ -384,7 +404,8 @@ function renderLedgerDelivery(host, history, sends, latestAccepted) {
 }
 function renderLedgerHistory(host, entries, { exactSource = false } = {}) {
   const chat = chatFor(host);
-  chat.replace(chat.markup({ source: { detail: ledgerDetail(exactSource ? entries : entries.filter(meaningfulChatEntry)) },
+  const summaries = host.ownerDocument.defaultView?.PentacleChatStore?.getState?.().messageSummaries;
+  chat.replace(chat.markup({ source: { detail: ledgerDetail(exactSource ? entries : entries.filter(meaningfulChatEntry), summaries) },
     extras: { renderOptions: { allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: true } } }));
   decorateSendLines(host);
 }
@@ -393,7 +414,7 @@ function renderLedgerHistory(host, entries, { exactSource = false } = {}) {
 // The Chat surface owns rendering, selection, viewport and counted navigation.
 function createChatWindow({ source, actions, extras, env }) {
   const { store, historyReads } = source;
-  const nativeSourceItems = new WeakMap();
+  const nativeSourceItems = new WeakMap(), nativeHidden = new WeakMap();
   function nativeRow(host, stream, item) {
     return renderedSourceRow(host, stream, nativeSourceId(nativeSourceItems.get(host) || [], stream, item));
   }
@@ -442,7 +463,13 @@ function createChatWindow({ source, actions, extras, env }) {
     return id == null ? null : items.find(item => item.id === id)?.text;
   }
   function paintNativeFacts(host, stream, summary, hue) {
-    paintSourceLines(host, summary, source => nativeRow(host, stream, source), source => nativeWords(host, stream, source), hue);
+    paintSourceLines(host, summary, source => nativeRow(host, stream, source), source => nativeWords(host, stream, source), hue,
+      () => nativeTimeline(host, stream));
+  }
+  function nativeTimeline(host, stream) {
+    const items = nativeSourceItems.get(host) || [], rendered = renderedSourceRows(host);
+    return { exhausted: !(nativeHidden.get(host) > 0) && !historyReads.hasOlder(stream),
+      rows: items.map(item => ({ at: item.timestamp, row: rendered(stream, item.id) })).filter(item => item.row) };
   }
   function updateNativeSummary(host, stream, summary, hue) {
     holdingPlace(host.parentElement, host, () => paintNativeFacts(host, stream, summary, hue));
@@ -597,6 +624,7 @@ function createChatWindow({ source, actions, extras, env }) {
     if (bound) {
       detail = withPromiseReceipts(detail, bound.id, bound.receipts);
       nativeSourceItems.set(element, detail?.transcriptItems || []);
+      nativeHidden.set(element, detail?.remainingCount || 0);
     } else { nativeSourceItems.delete(element); chatFor(element).clearQuestions(); }
     // Always painted, so a line cannot outlive the thread binding that drew it.
     const paintThreadMarkers = () => paintNativeFacts(element, id, bound?.summary, bound?.hue);
@@ -762,7 +790,7 @@ function createChatWindow({ source, actions, extras, env }) {
     observer?.observe(transcript);
     observer?.observe(scroller);
     transcript.addEventListener('click', event => {
-      if (event.target.closest('summary')) pane.touched = Date.now();
+      if (event.target.closest('summary, [data-summary-flip]')) pane.touched = Date.now();
     });
     return {
       atLatest: () => scroller.clientHeight ? atLatest(scroller) : pane.pinned,

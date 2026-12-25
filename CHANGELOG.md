@@ -31,6 +31,13 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Open the web page faster on a slow connection: a first visit downloads about a third less, because the scripts are minified and the terminal's code loads when a terminal is first opened. See [the workspace](docs/WEB_NEXT.md#chat-history-and-message-formatting).
 - An open dashboard board on the web stays up to date. A board with a refresh interval gets its data when it opens and again at that interval, counted from the last answer, and keeps what it shows when an update fails. A newly published version replaces the open one without opening the menu, and waits while you type in the board or have just used it. After two failed updates in a row a line above the board says it was not updated. See [Runtime catalog](docs/dashboards_view.md#runtime-catalog).
 
+- Show the scope a thread's lead saved as a Scope set line after its message and in the Status event log. It appears once a scope is saved. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
+- Show in a thread's conversation which specs, goals and lanes were created or updated for the points filed there, one line each, opening the home. It shows once the service's filing lines setting is on. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
+
+- Show on a message that a thread lead answers whether it is waiting, working, acknowledged or answered, next to the thread's name. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
+
+- Show the answering agent's summary on a long or spoken message once one is saved, with the exact sent text one click away. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
+
 - Remove the progress ring from the thread Status button and Status view. An event row shows its kind and time on one line, an objective has a target mark, and an unknown message count is no longer printed.
 
 - Start a Claude seat without its account's connectors with `agent-orch spawn --no-connectors`: no mail, chat, files, calendar or other connector, and no web search or fetch. The option stays through resumes, handoffs and child seats. Such a seat can start only Claude seats, cannot create a schedule, cannot create or edit a recurring rule and cannot become the front desk or the ruling authority; the option does not work with `--at`, `--delay` or recurring rules. It is not a sandbox: the seat still runs commands. It needs Claude Code 2.1.321 or newer on the target. Close these seats before going back to an older daemon. See [seats without account tools](services/agent-orch/README.md#start-a-claude-seat-without-account-tools).

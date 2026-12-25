@@ -45,7 +45,8 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
   const activity = {};
   const elapsed = {};
   const wireDrafts = {};
-  let notify = () => {}, frame = () => {};
+  const listeners = new Set(), notify = () => { for (const fn of listeners) fn(); };
+  let frame = () => {};
   let sendNowAllowed = false, sendStage = '';
   let onData;
   let ptyData = null;
@@ -74,7 +75,8 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
     hydrateFileAttachments: async () => {},
   };
   window.PentacleChatStore = {
-    getState: () => ({ sessions: rows, drafts: wireDrafts }), getLimits: () => [], subscribe(fn) { notify = fn; },
+    getState: () => ({ sessions: rows, drafts: wireDrafts }), getLimits: () => [],
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     getTurnPhase: id => activity[id] ?? 'idle',
     getTurnState: id => ({ phase: activity[id] ?? 'idle' }),
     getWorkingElapsedMs: id => elapsed[id] ?? null,
@@ -2544,7 +2546,8 @@ function filingShell(t, native, link = false) {
   const s = openShell(t, 1440, null, false, window => {
     useRealChatView(window);
     if (native) {
-      const nativeRows = [{ id: 'opening', kind: 'ASSIST_TEXT', tone: 'assistant', displayRule: 'bubble:assistant', text: 'Synthetic native opening' }];
+      const nativeRows = [{ id: 'opening', kind: 'ASSIST_TEXT', tone: 'assistant', displayRule: 'bubble:assistant', text: 'Synthetic native opening',
+        timestamp: '2026-12-20T00:00:00Z' }];
       const select = window.PentacleChatStore.selectSessionDetail, send = window.PentacleChatStore.sendTurn;
       window.PentacleChatStore.selectSessionDetail = stream => stream === binding.stream_id
         ? { streamId: stream, transcriptItems: nativeRows } : select(stream);
@@ -2610,6 +2613,31 @@ function filingShell(t, native, link = false) {
     disconnect() { open = false; disconnect({ epoch }); epoch++; },
     otherAccount() { namespace = 'b'.repeat(64); open = true; },
   };
+}
+
+for (const native of [false, true]) {
+  test(`${native ? 'registered Chat' : 'ledger detail'} draws the filing lines of three homes under one mark and opens each in Lanes`, async t => {
+    const s = filingShell(t, native);
+    const home = (kind, created) => ({ kind, id: kind === 'lane' ? 'lane-one' : `${kind}-1`, name: `The ${kind}`, created, points: [1],
+      ...(kind !== 'lane' && { lane_id: 'lane-one', goal_id: 'g_1' }) });
+    const card = (order, created) => ({ saved_at: '2026-12-22T00:00:00Z', order, items: ['spec', 'goal', 'lane'].map(kind => home(kind, created)) });
+    s.window.cc.threadSummary = async (_scope, thread_id, request_id) => ({ type: 'thread_ledger.thread.status.ok', request_id, thread_id,
+      current: { objective: null, checks: [], decisions: [], progress: null }, events: [], next_before: null,
+      freshness: { objective_present: false, last_visible_save_at: null, progress_at: null, operator_messages_since_save: 0 },
+      filings: [card(1, true), card(2, false)] });
+    // The Lanes transition ends by the frame's time, which the shell's stand-in does not pass.
+    s.window.requestAnimationFrame = fn => setImmediate(() => fn(s.window.performance.now()));
+    await s.select();
+    const cards = () => [...s.window.document.querySelectorAll('.chat-card:not([hidden]) .thread-filing-card')];
+    await eventually(() => cards().length === 2);
+    assert.deepEqual(cards().map(element => element.querySelectorAll('.thread-filing-mark').length), [1, 1]);
+    assert.deepEqual(cards().map(element => [...element.querySelectorAll('small')].map(label => label.textContent)),
+      [['Spec created', 'Goal created', 'Lane created'], ['Spec updated', 'Goal updated', 'Lane updated']]);
+    for (const [index, level] of [[0, 'spec'], [1, 'goal'], [2, 'lane']]) {
+      cards()[1].querySelectorAll('button.thread-filing-row')[index].click();
+      await eventually(() => s.$(`[data-level=${level}]`));
+    }
+  });
 }
 
 for (const native of [false, true]) {
@@ -3403,6 +3431,57 @@ test('an exact earlier source is read-only and leaves the only composer outside 
   assert.equal(source.querySelector('[data-next-composer],[data-next-message],[data-next-mic],[data-next-send],textarea,.voice-host,.thread-recovery'), null);
   assert.equal(shell.window.document.querySelectorAll('[data-pane=assistant] [data-next-message]').length, 1);
 });
+
+test('the bound Chat draws a saved decision after its source message and opens to his words', async t => {
+  const s = filingShell(t, true);
+  const said = { id: 'said', kind: 'USER', isUser: true, tone: 'user', displayRule: 'bubble:user',
+    text: 'Use one shared tempo for the whole set.', messageId: 'send-7', daemonSeq: 7 };
+  const select = s.window.PentacleChatStore.selectSessionDetail;
+  s.window.PentacleChatStore.selectSessionDetail = (stream, ...args) => stream === binding.stream_id
+    ? { streamId: stream, transcriptItems: [said] } : select(stream, ...args);
+  const decision = { kind: 'decision', sequence: 4, saved_at: '2026-12-23T12:00:00Z', choice: 'One shared tempo', active: true,
+    source: { happened_at: '2026-12-23T11:59:00Z', subject_kind: 'operator_message', subject_stream: binding.stream_id, subject_id: 'send-7' } };
+  const scope = { kind: 'scope', sequence: 5, saved_at: decision.saved_at, text: 'Web only', source: decision.source };
+  s.window.cc.threadSummary = async (_scope, threadId, requestId) => ({ type: 'thread_ledger.thread.status.ok', thread_id: threadId,
+    request_id: requestId, current: { objective: null, scope, checks: [], decisions: [decision], progress: null },
+    freshness: { objective_present: false, last_visible_save_at: null, progress_at: null, operator_messages_since_save: null },
+    events: [scope, decision], next_before: null });
+  await s.select();
+  const line = await eventually(() => s.canvas().querySelector('.thread-event-line.is-decision'));
+  assert.equal(line.querySelector('small').textContent, 'Decision');
+  assert.equal(line.querySelector('.thread-event-number').textContent, 'P4');
+  assert.match(line.previousElementSibling.textContent, /Use one shared tempo for the whole set/);
+  assert.equal(line.querySelector('.thread-event-words').textContent, said.text);
+  assert.equal(line.getAttribute('data-hue'), 'cyan', "the thread's lane colour reaches the line in the bound Chat");
+  const ring = s.canvas().querySelector('.thread-event-line.is-scope');
+  assert.deepEqual([ring.querySelector('small').textContent, ring.querySelector('b').textContent, ring.querySelector('.thread-event-number').textContent,
+    ring.querySelector('circle').getAttribute('r'), ring.getAttribute('data-hue')], ['Scope set', 'Web only', '', '3.5', 'cyan']);
+});
+
+for (const bound of [true, false]) {
+  test(`showing earlier messages in ${bound ? 'the bound' : 'an ordinary'} Chat sends no status request`, async t => {
+    let summaries = 0, shown = 0;
+    const s = bound ? filingShell(t, true) : openShell(t, 1440, null, false, useRealChatView);
+    const select = s.window.PentacleChatStore.selectSessionDetail;
+    const stream = bound ? binding.stream_id : 'fixture:a';
+    const row = { id: 'held', kind: 'USER', isUser: true, tone: 'user', displayRule: 'bubble:user', text: 'A held message.' };
+    s.window.PentacleChatStore.selectSessionDetail = (id, options) => {
+      if (id !== stream) return select(id, options);
+      if (options?.visibleCount > 120) shown++;
+      return { streamId: id, transcriptItems: [row], remainingCount: shown ? 0 : 60 };
+    };
+    const read = s.window.cc.threadSummary;
+    s.window.cc.threadSummary = (...args) => { summaries++; return read?.(...args); };
+    if (bound) await s.select(); else s.choose('a');
+    const older = await eventually(() => s.$('.chat-card:not([hidden]) .next-history-earlier'));
+    await flush();
+    const before = summaries;
+    older.click();
+    await eventually(() => shown);
+    await flush();
+    assert.equal(summaries, before);
+  });
+}
 
 // ---- F3: a lanes line counts as shown only while the seat is open with Lanes as its face (ReadableLanes.tsx `active`)
 async function openFeedShell(t) {

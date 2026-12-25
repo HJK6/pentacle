@@ -1,7 +1,8 @@
 'use strict';
 const { setLaneHue } = require('./thread_filing');
 const { threadFactLabel } = require('../../pentacle-chat-core/src/services/threadFactLabels.ts');
-const { objectiveMark } = require('./objective_mark');
+const { objectiveMark, scopeMark } = require('./objective_mark');
+const { paintFilingCards } = require('./thread_filing_cards');
 
 function ledgerSourceId(entries, source) {
   const { threadChatEntryKey } = require('./chat');
@@ -23,16 +24,20 @@ function nativeSourceId(items, stream, source) {
   });
   return matches.length === 1 ? matches[0].id : null;
 }
-function renderedSourceRow(host, stream, id) {
-  if (id == null) return null;
-  const key = JSON.stringify([stream, id]);
-  const matches = [...(host.querySelectorAll?.('[data-transcript-key]') || [])].filter(row => row.getAttribute('data-transcript-key') === key);
-  return matches.length === 1 ? matches[0] : null;
+// One pass over the rendered rows, for a caller that looks up many. A key on two rows names neither.
+function renderedSourceRows(host) {
+  const rows = new Map();
+  for (const row of host.querySelectorAll?.('[data-transcript-key]') || []) {
+    const key = row.getAttribute('data-transcript-key');
+    rows.set(key, rows.has(key) ? null : row);
+  }
+  return (stream, id) => id == null ? null : rows.get(JSON.stringify([stream, id])) || null;
 }
+function renderedSourceRow(host, stream, id) { return renderedSourceRows(host)(stream, id); }
 // The facts the client already holds. A replaced decision stays replaced in every held copy.
 function sourceRecords(summary) {
   const current = summary?.current;
-  const rows = [current?.objective, ...(current?.decisions || []), ...(summary?.events || []), ...(summary?.decisions || [])];
+  const rows = [current?.objective, current?.scope, ...(current?.decisions || []), ...(summary?.events || []), ...(summary?.decisions || [])];
   const held = new Map();
   for (const row of rows) {
     if (!row?.source || !threadFactLabel(row)) continue;
@@ -61,10 +66,11 @@ function outermostRow(host, row) {
   for (let node = row?.parentElement; node && node !== host; node = node.parentElement) if (node.hasAttribute('data-transcript-key')) row = node;
   return row;
 }
-// An objective takes its target mark, a check the criteria tick or ring; a decision's dot is drawn by the stylesheet.
+// An objective takes its target mark, a scope its ring and a check the criteria tick or ring; a decision's dot is drawn by the stylesheet.
 function eventMark(doc, record) {
   const mark = doc.createElement('span'); mark.className = 'thread-event-mark'; mark.setAttribute('aria-hidden', 'true');
   if (record.kind === 'objective') mark.append(objectiveMark(doc));
+  else if (record.kind === 'scope') mark.append(scopeMark(doc));
   else if (record.kind === 'check') mark.textContent = record.state === 'met' ? '✓' : '○';
   return mark;
 }
@@ -118,13 +124,20 @@ function paintEventLines(host, records, findRow, sourceWords, hue) {
 }
 
 // Saved facts read as lines after their source message.
-function paintSourceLines(host, summary, findRow, sourceWords = () => null, hue = null) {
+// `timeline` names the loaded messages, so that filing cards can be placed among them by time.
+function paintSourceLines(host, summary, findRow, sourceWords = () => null, hue = null, timeline = null) {
   paintEventLines(host, chatFacts(summary), source => outermostRow(host, findRow(source)), sourceWords, hue);
+  // Without cards only the old ones are removed, so the loaded messages are not walked.
+  const loaded = summary?.filings?.length ? timeline?.() : null;
+  paintFilingCards(host, summary?.filings || [], (loaded?.rows || []).map(({ at, row }) => ({ at, row: outermostRow(host, row) })),
+    !!loaded?.exhausted);
 }
 
 // Lines are not part of the rendered transcript, so it is repainted without them
 // and no message row has to move around one.
 function repaintKeepingLines(host, repaint) {
+  // A card holds no open state, so it is dropped here and painted again.
+  for (const card of [...host.querySelectorAll?.('.thread-filing-card') || []]) card.remove();
   const lines = [...host.querySelectorAll?.('.thread-event-line') || []];
   for (const line of lines) line.remove();
   repaint();
@@ -137,4 +150,4 @@ function repaintKeepingLines(host, repaint) {
     last.set(line.dataset.after, line);
   }
 }
-module.exports = { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceLines, repaintKeepingLines };
+module.exports = { ledgerSourceId, nativeSourceId, renderedSourceRow, renderedSourceRows, paintSourceLines, repaintKeepingLines };

@@ -6,6 +6,7 @@ const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
 const { readTimelinePage } = require('../renderer/next/threads_read_model');
 const { mountChat } = require('../renderer/next/chat');
 const { renderThreadStatusContent } = require('../renderer/next/thread_status_content');
+const { mountThreadStatus } = require('../renderer/next/thread_summary_view');
 const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
 
 const at = minute => `2026-12-23T12:${String(minute).padStart(2, '0')}:00Z`;
@@ -54,6 +55,41 @@ test('a saved decision and objective each make one line after their source messa
     { label: 'Decision', title: 'Choice 7', number: 'P7' },
   ]);
   assert.deepEqual(view.lines().map(line => view.after(line).textContent.match(/message \d/)[0]), ['message 1', 'message 2']);
+});
+
+test('a saved scope is one line with its ring and no number, and a replaced scope keeps its line', t => {
+  const view = mounted(t);
+  const scope = (sequence, number) => fact('scope', sequence, number, { text: `Scope ${sequence}` });
+  const facts = [scope(6, 2), scope(3, 1)];
+  view.chat.ledger({ history: history(message(1), message(2)),
+    summary: { current: { objective: null, scope: facts[0], checks: [], decisions: [], progress: null }, events: facts, decisions: [] } });
+  assert.deepEqual(view.lines().map(view.read), [
+    { label: 'Scope set', title: 'Scope 3', number: '' }, { label: 'Scope set', title: 'Scope 6', number: '' },
+  ]);
+  assert.deepEqual(view.lines().map(line => view.after(line).textContent.match(/message \d/)[0]), ['message 1', 'message 2']);
+  const [line] = view.lines();
+  const ring = line.querySelector('.thread-event-mark svg circle');
+  assert.deepEqual([ring.getAttribute('r'), ring.parentElement.getAttribute('stroke-width'), ring.parentElement.getAttribute('viewBox')], ['3.5', '1.8', '0 0 24 24']);
+  assert.equal(line.open, false);
+  line.querySelector('summary').click();
+  assert.equal(line.open, true);
+  assert.equal(line.querySelector('.thread-event-words').textContent, 'The whole of message 1, in his words.');
+  line.querySelector('summary').click();
+  assert.equal(line.open, false);
+
+  const root = view.env.document.createElement('div');
+  renderThreadStatusContent(root, { summary: { ...held({ events: facts }), eventsLoaded: true } });
+  const rows = [...root.querySelectorAll('.thread-status-event')];
+  assert.deepEqual(rows.map(row => [row.querySelector('small').textContent, row.querySelector('b').textContent,
+    row.querySelector('.thread-status-dot.is-scope circle')?.getAttribute('r'), row.classList.contains('key-event')]).sort(),
+  [['Scope set', 'Scope 3', '3.5', false], ['Scope set', 'Scope 6', '3.5', false]]);
+});
+
+test('a scope held only as the current value still draws its line', t => {
+  const view = mounted(t);
+  view.chat.ledger({ history: history(message(1)),
+    summary: { current: { objective: null, scope: fact('scope', 3, 1, { text: 'Web only' }), checks: [], decisions: [], progress: null }, events: [], decisions: [] } });
+  assert.deepEqual(view.lines().map(view.read), [{ label: 'Scope set', title: 'Web only', number: '' }]);
 });
 
 test('a superseded decision is labelled Superseded and two facts from one message run in sequence order', t => {
@@ -191,6 +227,15 @@ test('a source message inside a collapsed group gets its line after the group, w
   assert.equal(view.lines()[1].querySelector('.thread-event-words').textContent, 'Operator answered: choice 1');
 });
 
+test('on a summarized message the line follows the bubble and opens to the sent words', t => {
+  const view = mounted(t);
+  view.chat.ledger({ history: history(message(1, { summary: { text: 'one short point', revision: 1 } })),
+    summary: held({ events: [decision(2, 1)] }) });
+  const [line] = view.lines();
+  assert.ok(line.previousElementSibling.classList.contains('is-summarized'));
+  assert.equal(line.querySelector('.thread-event-words').textContent, 'The whole of message 1, in his words.');
+});
+
 test('markup in a title or in the source words is shown as text', t => {
   const view = mounted(t);
   const markup = '<img src=x onerror=alert(1)>';
@@ -202,7 +247,7 @@ test('markup in a title or in the source words is shown as text', t => {
   assert.equal(line.querySelector('img'), null);
 });
 
-test('the objective line and its log row draw one target mark', t => {
+test('the objective line and its log row draw one target mark, and the Status button and sheet draw no ring', t => {
   const view = mounted(t);
   const aim = objective(2, 1), facts = [decision(9, 1), aim];
   view.chat.ledger({ history: history(message(1)), summary: held({ events: facts }) });
@@ -218,8 +263,15 @@ test('the objective line and its log row draw one target mark', t => {
   assert.deepEqual([...target.children].map(circle => ['cx', 'cy', 'r', 'fill', 'stroke'].map(name => circle.getAttribute(name))),
     [['12', '12', '9', null, null], ['12', '12', '5', null, null], ['12', '12', '1.6', 'currentColor', 'none']]);
   assert.equal(rowOf('Objective set').querySelector('.thread-status-dot').innerHTML, target.outerHTML);
+  assert.equal(view.host.querySelector('.thread-event-mark [class*=ring]'), null);
   assert.equal(lineOf('Decision').querySelector('.thread-event-mark svg'), null);
   assert.equal(rowOf('Decision').querySelector('.thread-status-dot svg'), null);
+  assert.equal(root.querySelector('.thread-status-seal, .thread-status-ring'), null, 'the sheet draws no ring');
+
+  const panel = view.env.document.createElement('div');
+  const status = mountThreadStatus(panel, { body: view.env.document.createElement('div') });
+  t.after(() => status.destroy?.());
+  assert.equal(panel.querySelector('.thread-status-chip [class*=ring]'), null, 'the Status button draws no ring');
 });
 
 test('the thread\'s lane colour reaches the target mark on the line and on the log row, and follows a change', t => {

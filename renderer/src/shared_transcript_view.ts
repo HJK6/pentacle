@@ -40,7 +40,7 @@ import type {
   ChatAttachment,
   DesignLink,
 } from 'pentacle-chat-core';
-import { splitFencedText, buildDesignPath, isDesignLink, buildWebTranscriptDisplayBody, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
+import { splitFencedText, buildDesignPath, isDesignLink, buildWebTranscriptDisplayBody, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parsePentacleQuestionAnswerText, interpretPentacleEvent, MESSAGE_DUTY_LABELS } from 'pentacle-chat-core';
 import { validVoiceMetadata } from './voice_metadata';
 
 // Chrome colors are a DESKTOP concern (legacy `chat_ui_state.js#hostChrome`),
@@ -190,9 +190,9 @@ function assistantThreadOpen(label: AssistantThreadLabel, text = '') {
   return `<button type="button" class="assistant-thread-open" data-assistant-thread-open="${escapeHtml(label.id)}" aria-label="${escapeHtml('Open thread ' + label.title)}" title="${escapeHtml(label.title)}" style="--assistant-thread-lane:${assistantThreadColor(label.hue)}">${assistantThreadMark(label)}${text ? `<span>${escapeHtml(text)}</span>` : ''}</button>`;
 }
 
-export function renderAssistantInputLabels(labels: readonly AssistantThreadLabel[], multiple = labels.length > 1, key?: string): string {
+export function renderAssistantInputLabels(labels: readonly AssistantThreadLabel[], multiple = labels.length > 1, key?: string, state?: string): string {
   if (!labels.length) return '';
-  return `<div class="assistant-thread-input-labels${multiple ? ' multiple' : ''}"${key ? ` data-chat-control-key="${escapeHtml(key)}"` : ''}>${labels.map(label => assistantThreadOpen(label, multiple ? '' : label.title)).join('')}</div>`;
+  return `<div class="assistant-thread-input-labels${multiple ? ' multiple' : ''}"${key ? ` data-chat-control-key="${escapeHtml(key)}"` : ''}>${labels.map(label => assistantThreadOpen(label, multiple ? '' : label.title)).join('')}${state ? `<span class="assistant-thread-state">· ${state}</span>` : ''}</div>`;
 }
 
 export function renderAssistantThreadReply(label: AssistantThreadLabel, quote: AssistantThreadQuote | null, bodyHtml: string, messageId = ''): string {
@@ -595,6 +595,61 @@ function reconcileTranscriptChildren(host: Node & ParentNode, next: Node & Paren
   }
 }
 
+// The Web client's `full` and `unfull` control icons (renderer/next/entry.js).
+const summaryIcon = (name: string, path: string, hidden = '') => `<svg class="is-${name}" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"${hidden}><path d="${path}"/></svg>`;
+const summaryIcons = summaryIcon('full', 'M4 9V4h5m6 0h5v5M20 15v5h-5M9 20H4v-5')
+  + summaryIcon('unfull', 'M9 4v5H4m11-5v5h5M9 20v-5H4m11 5v-5h5', ' hidden=""');
+
+function showOriginal(row: Element, original: boolean): void {
+  row.classList.toggle('is-original', original);
+  const flip = row.querySelector('[data-summary-flip]');
+  flip?.setAttribute('aria-pressed', String(original));
+  flip?.querySelector('.is-full')?.toggleAttribute('hidden', original);
+  flip?.querySelector('.is-unfull')?.toggleAttribute('hidden', !original);
+  row.querySelector('.slot-chat-summary-original')?.toggleAttribute('hidden', !original);
+  row.querySelector('.slot-chat-summary-points')?.toggleAttribute('hidden', original);
+  row.querySelector('.slot-chat-summary-tag')?.toggleAttribute('hidden', original);
+}
+
+function releaseHold(container: HTMLElement): void {
+  if (!container.dataset.summaryHeld || container.querySelector('.slot-chat-row.is-original')) return;
+  delete container.dataset.summaryHeld;
+  container.style.justifyContent = '';
+  container.style.paddingTop = '';
+}
+
+// The top of the pressed bubble stays where it is. A transcript shorter than
+// its pane is aligned to the bottom, so it is held from the top while open.
+function flipSummary(container: HTMLElement, row: HTMLElement, original: boolean): void {
+  const scroller = container.parentElement;
+  const top = () => row.getBoundingClientRect().top;
+  const before = top();
+  // A hidden control has no box, so measure from the first child that is drawn.
+  const first = [...container.children].find(child => child.getClientRects().length) ?? row;
+  const free = first.getBoundingClientRect().top - container.getBoundingClientRect().top;
+  showOriginal(row, original);
+  releaseHold(container);
+  if (!scroller) return;
+  scroller.scrollTop += top() - before;
+  if (original && before - top() > 0.5) {
+    container.dataset.summaryHeld = 'true';
+    container.style.justifyContent = 'flex-start';
+    container.style.paddingTop = `${free}px`;
+    scroller.scrollTop += top() - before;
+  }
+}
+
+const flipContainers = new WeakSet<HTMLElement>();
+function bindSummaryFlips(container: HTMLElement): void {
+  if (flipContainers.has(container)) return;
+  flipContainers.add(container);
+  container.addEventListener('click', event => {
+    const flip = (event.target as Element).closest?.('[data-summary-flip]');
+    const row = flip?.closest<HTMLElement>('.slot-chat-row');
+    if (flip && row) flipSummary(container, row, flip.getAttribute('aria-pressed') !== 'true');
+  });
+}
+
 // Keys survive same-stream HTML refreshes; a different stream has a separate namespace.
 // A group is a run of consecutive items, so it also stays open while it shares a
 // member with an open group, as items join at either end. A row opened on its own
@@ -604,9 +659,13 @@ export function replaceTranscriptHtml(container: HTMLElement, html: string): voi
   const open = new Set(opened.map(el => el.dataset.disclosureKey));
   const alone = new Set(opened.filter(el => !el.parentElement?.closest('details')).map(el => el.dataset.disclosureKey));
   const members = new Set(opened.flatMap(groupMembers));
+  const originals = new Set([...container.querySelectorAll<HTMLElement>('.slot-chat-row.is-original')].map(el => el.dataset.transcriptKey));
+  bindSummaryFlips(container);
   const template = container.ownerDocument.createElement('template');
   template.innerHTML = html;
   reconcileTranscriptChildren(container, template.content);
+  for (const row of container.querySelectorAll<HTMLElement>('.slot-chat-row.is-summarized')) showOriginal(row, originals.has(row.dataset.transcriptKey));
+  releaseHold(container);
   for (const el of container.querySelectorAll<HTMLDetailsElement>('details[data-disclosure-key]')) {
     el.open = open.has(el.dataset.disclosureKey) || groupMembers(el).some(member => members.has(member));
   }
@@ -735,6 +794,11 @@ function renderTranscriptItemBodyHtml(
     const seconds = voice ? Math.floor(voice.duration_s) : 0;
     const duration = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
     const voiceCaption = voice && item.text.trim() ? `<div class="slot-chat-voice-caption" aria-label="Transcribed from voice, ${duration}"><svg class="voice-mic-glyph" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg><span>${duration}</span></div>` : '';
+    if (item.summary && item.text.trim()) {
+      const points = item.summary.text.split('\n').filter(line => line.trim())
+        .map(line => `<li>${escapeHtml(localizeUtcInText(line, item.timestamp))}</li>`).join('');
+      return `<article class="slot-chat-row is-user is-summarized${rowClass}" aria-label="User message" data-copy-kind="message"><button type="button" class="slot-chat-summary-flip" data-summary-flip="" aria-pressed="false" aria-label="Show original message" title="Show original message">${summaryIcons}</button><div class="slot-chat-summary-bubble">${attachments}<ul class="slot-chat-summary-points">${points}</ul><div class="slot-chat-user-bubble slot-chat-summary-original" hidden="">${renderAnswerBody(item.text, item.timestamp)}</div>${voiceCaption}${status}${voiceAnswersStatus}${activityStatus}</div><div class="slot-chat-summary-tag">Summarized</div>${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}</article>`;
+    }
     return `<article class="slot-chat-row is-user${rowClass}" aria-label="User message" data-copy-kind="message">${attachments}${item.text.trim() ? `<div class="slot-chat-user-bubble">${renderAnswerBody(item.text, item.timestamp)}</div>${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}` : voiceAnswersCount}${voiceCaption}${status}${voiceAnswersStatus}${activityStatus}</article>`;
   }
   if (rule === 'terminal:divider' || rule === 'activity:turn-summary') {
@@ -822,7 +886,8 @@ export function renderTranscriptItemHtml(
   const labels = item.isUser && origin?.direction === 'for' && options.assistantThreadLabels
     ? renderAssistantInputLabels(origin.threadIds.flatMap(id => {
       const label = options.assistantThreadLabels?.get(id); return label ? [label] : [];
-    }), origin.threadIds.length > 1, JSON.stringify([options.streamId, item.id, 'assistant-labels'])) : '';
+    }), origin.threadIds.length > 1, JSON.stringify([options.streamId, item.id, 'assistant-labels']),
+      item.duty && MESSAGE_DUTY_LABELS[item.duty.state]) : '';
   const note = item.threadSourceMissing ? 'Source unavailable' : item.threadPreview ? 'Preview' : '';
   return rendered + labels + (note ? `<div class="threads-entry-label">${note}</div>` : '');
 }
