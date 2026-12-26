@@ -1,0 +1,433 @@
+{
+  "schema_version": 1,
+  "contract": "videos in chat, contract 1",
+  "valid": [
+    {
+      "name": "wide film",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      },
+      "expect_filename": "pentacle-wide.mp4",
+      "expect_labels": [
+        "1:00",
+        "33 MB"
+      ]
+    },
+    {
+      "name": "tall film with a path in its name",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 27000000,
+        "filename": "C:\\films\\pentacle-phone.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1080,
+        "height": 1920,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1080,
+          "height": 1920
+        }
+      },
+      "expect_filename": "pentacle-phone.mp4",
+      "expect_labels": [
+        "1:00",
+        "27 MB"
+      ]
+    },
+    {
+      "name": "no name",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      },
+      "expect_filename": "Video",
+      "expect_labels": [
+        "1:00",
+        "33 MB"
+      ]
+    }
+  ],
+  "invalid": [
+    {
+      "name": "not a video mime",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/quicktime",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "key not a hash",
+      "attachment": {
+        "key": "attachments/x.mp4",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "id without prefix",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "id upper case",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789ABCDEF0123456789ABCDEF",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "id too short",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-abc",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "size zero",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 0,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "size fraction",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 1.5,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "size as text",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": "32104577",
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "size missing",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "duration negative",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": -1,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "duration over a day",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 86400001,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "width too large",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 16385,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "height missing",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "still missing",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080
+      }
+    },
+    {
+      "name": "still png",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/png",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "still key bad",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "../x",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "still bytes too large",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 26214401,
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    },
+    {
+      "name": "still width zero",
+      "attachment": {
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "mime": "video/mp4",
+        "size": 32104577,
+        "filename": "pentacle-wide.mp4",
+        "upload_id": "vid-0123456789abcdef0123456789abcdef",
+        "duration_ms": 60000,
+        "width": 1920,
+        "height": 1080,
+        "still": {
+          "key": "2222222222222222222222222222222222222222222222222222222222222222",
+          "mime": "image/jpeg",
+          "bytes": 81234,
+          "width": 0,
+          "height": 1080
+        }
+      }
+    }
+  ]
+}

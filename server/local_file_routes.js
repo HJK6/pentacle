@@ -490,6 +490,6 @@ function createLocalFileRoute({ CONFIG, chatStreamClient, authorize = () => fals
 }
 
 module.exports = {
-  ROUTE, createLocalFileRoute, parseCsv, readDisplayedEvent,
+  ROUTE, createLocalFileRoute, fileNameHeader, parseCsv, readDisplayedEvent,
   renderCsvPreview, renderXlsxPreview, MAX_CSV_PREVIEW_BYTES, MAX_XLSX_PREVIEW_BYTES,
 };

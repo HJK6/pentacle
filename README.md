@@ -115,6 +115,14 @@ npm run build:web
 PENTACLE_CONFIG="$HOME/.config/pentacle/pentacle.config.js" node server --port 7795
 ```
 
+To use **Threads**, keep that terminal open on the local machine. In your
+browser at `http://127.0.0.1:7795`, select **Threads**. Type the full
+`pair` command shown by your own browser into the terminal running Web
+within two minutes. When the terminal confirms pairing, reopen **Threads**
+and select **+** to start a conversation. Reuse the same browser profile
+after restarting. [Local pairing](server/README.md#local-threads) explains
+how to change browsers and what happens to private drafts.
+
 Open **Chats → New chat**, pick a provider and model, choose `local` if asked for a machine, then select **Start chat**. Keep the daemon
 running while any client is open. To reach Pentacle Web from other devices,
 put it behind `tailscale serve` with Tailscale identity; [web host

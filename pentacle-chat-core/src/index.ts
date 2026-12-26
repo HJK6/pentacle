@@ -4,6 +4,7 @@
 // surface; a collision check confirmed there are no duplicate export names
 // across these modules.
 export * from './types/pentacle';
+export * from './services/chatVideo';
 export * from './services/pentacleEventUtils';
 export * from './services/pentacleEventBuckets';
 export * from './services/pentacleEventInterpreter';
@@ -11,9 +12,11 @@ export * from './services/pentacleHosts';
 export * from './services/pentacleEventFlowDiagnostics';
 export * from './services/optimisticMatch';
 export * from './services/pentacleStreamReducer';
+export * from './services/messageSummary';
 export * from './services/threadFactLabels';
 export * from './services/pentacleChatModel';
 export { decodeThreadOrigin, type ThreadOrigin } from './services/threadOrigins';
+export { MESSAGE_DUTY_LABELS, applyPentacleMessageDuty, resolveMessageDuty } from './services/messageDuty';
 export * from './services/markdown';
 export * from './services/utcProse';
 export { buildWebTranscriptDisplayBody } from './services/webTranscriptDisplay.cjs';

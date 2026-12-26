@@ -47,4 +47,6 @@ function createThreadDraftQueue({ namespace, outbox } = {}) {
   async function close() { await Promise.allSettled([...own]); outbox.invalidate(); }
   return { save, load, claim, close };
 }
-module.exports = { createThreadDraftQueue };
+// Detach revoked edits without cancelling an already accepted store write.
+function discardThreadDrafts(namespace) { queues.delete(namespace); }
+module.exports = { createThreadDraftQueue, discardThreadDrafts };

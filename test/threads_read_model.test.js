@@ -141,3 +141,84 @@ test('authorized list marks are distinct and independent of activity order, lane
   assert.ok(first.every(row => typeof row.mark === 'string' && row.mark.startsWith('M')));
   assert.deepEqual(new Map(second.map(row => [row.id, row.mark])), new Map(first.map(row => [row.id, row.mark])));
 });
+
+const { createFixtureReadAdapter } = require('../renderer/next/thread_read_session');
+
+function exchangeReader(t, timeline) {
+  const show = { ...wire.show, chat: wire.show.lead, append_protocol: 'composite_v2', append_target: null };
+  const reader = createFixtureReadAdapter({ request: async payload => {
+    if (payload.type === 'thread_ledger.thread.show') return show;
+    const entries = await timeline(payload.after_key?.[1]);
+    const last = entries.at(-1);
+    return { ...wire.timeline, entries, next_key: last
+      ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
+  } });
+  t.after(() => reader.destroy());
+  return reader;
+}
+
+test('a Home correction below an unchanged first page withdraws the older exchange without a thread revision', async t => {
+  const [recent, , input, answer] = wire.timeline.entries.slice(2);
+  let linked = true;
+  const reader = exchangeReader(t, after => !after ? [recent] : linked && after === recent.subject_id ? [input, answer] : []);
+  await reader.select(wire.show.thread_id);
+  await reader.loadOlder();
+  const ids = () => reader.snapshot().history.map(row => row.subjectId);
+  assert.deepEqual(ids(), ['1', '2', '4']);
+  linked = false;
+  await reader.refreshLatest({ refreshShow: true });
+  assert.deepEqual(ids(), ['4']);
+  await reader.loadOlder();
+  assert.deepEqual(ids(), ['4']);
+});
+
+test('a late continuation cannot put a corrected Home input back after refresh', async t => {
+  const [, , recent, , input] = wire.timeline.entries;
+  let release;
+  const reader = exchangeReader(t, after => {
+    if (!after) return [recent];
+    if (release) return [];
+    return new Promise(resolve => { release = () => resolve([input]); });
+  });
+  await reader.select(wire.show.thread_id);
+  const older = reader.loadOlder();
+  await reader.refreshLatest({ refreshShow: true });
+  release();
+  await older;
+  assert.deepEqual(reader.snapshot().history.map(row => row.subjectId), ['4']);
+});
+
+test('a registered conversation never reopens linked content from a cached page while offline', async t => {
+  let offline = false;
+  const reader = exchangeReader(t, () => {
+    if (offline) throw new Error('offline');
+    return wire.timeline.entries.slice(4);
+  });
+  await reader.select(wire.show.thread_id);
+  assert.equal(reader.snapshot().history.length, 2);
+  reader.deselect();
+  offline = true;
+  const reopening = reader.select(wire.show.thread_id);
+  assert.deepEqual(reader.snapshot().history, []);
+  await reopening;
+  assert.deepEqual(reader.snapshot().history, []);
+});
+
+test('a failed reread of an older page withdraws the entire registered exchange until it is verified again', async t => {
+  let failed = false;
+  const reader = exchangeReader(t, after => {
+    if (!after) return [wire.timeline.entries[4]];
+    if (failed) throw new Error('unavailable');
+    return after === '2' ? [wire.timeline.entries[5]] : [];
+  });
+  await reader.select(wire.show.thread_id);
+  await reader.loadOlder();
+  const ids = () => reader.snapshot().history.map(row => row.subjectId);
+  assert.deepEqual(ids(), ['1', '2']);
+  failed = true;
+  await reader.refreshLatest({ refreshShow: true });
+  assert.deepEqual(ids(), []);
+  failed = false;
+  await reader.refreshLatest({ refreshShow: true });
+  assert.deepEqual(ids(), ['1', '2']);
+});

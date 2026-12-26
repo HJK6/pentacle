@@ -5,6 +5,22 @@ const present = value => typeof value === 'string' && !!value.trim();
 const same = (a, b) => present(a?.stream_id) && present(a.generation)
   && a.stream_id === b?.stream_id && a.generation === b?.generation;
 
+// Only the service can attest every hop since the saved registration.
+// A prior receipt may predate several uninterrupted native resumes.
+function resumes(id, prior, chat, proof) {
+  if (!proof || typeof proof !== 'object' || Array.isArray(proof)) return false;
+  const multiple = Object.hasOwn(proof, 'earlier_generations');
+  if (Object.keys(proof).length !== (multiple ? 5 : 4)
+    || !['thread_id', 'stream_id', 'previous_generation', 'generation'].every(key =>
+      Object.hasOwn(proof, key) && present(proof[key]))
+    || proof.thread_id !== id || !same(chat, proof) || prior.stream_id !== chat.stream_id) return false;
+  const earlier = multiple ? proof.earlier_generations : [];
+  if (!Array.isArray(earlier) || (multiple && !earlier.length)) return false;
+  const history = [...earlier, proof.previous_generation];
+  return history.every(present) && history.includes(prior.generation)
+    && new Set([...history, proof.generation]).size === history.length + 1;
+}
+
 // The Chat form holds the key during a submit. Keep the same choice across
 // lost connections, when the form and its socket have both been destroyed.
 function createThreadChat({ namespace, store, cc }) {
@@ -36,7 +52,7 @@ function createThreadChat({ namespace, store, cc }) {
 
   // A receipt can constrain a fresh show, never grant access by itself.
   // Keep the native receipt even when a different lead accepts ledger replies.
-  async function resolve(id, reply) {
+  async function resolve(id, reply, currentShow) {
     const show = decodeThreadShow(reply, id);
     return store.transact(async tx => {
       const prior = await tx.get(bindingKey(id));
@@ -54,8 +70,14 @@ function createThreadChat({ namespace, store, cc }) {
         return { native, chat: null };
       }
       const valid = show.state === 'open' && show.canonical_thread_id === id && show.merged_into === null
-        && show.lead_qualifies === true && same(show.chat, show.lead)
-        && (!prior || same(show.chat, prior));
+        && show.lead_qualifies === true && same(show.chat, show.lead);
+      if (valid && prior && !same(show.chat, prior)) {
+        if (!resumes(id, prior, show.chat, show.chat_resume) || currentShow?.() !== true)
+          return { native: true, chat: null };
+        await tx.put(bindingKey(id), show.chat);
+        // Throw inside the transaction to abort the write on a late disconnect.
+        if (currentShow() !== true) throw new Error('Thread binding changed');
+      }
       // A thread created on another device has no local start receipt. Keep
       // its verified binding so loss of show.chat cannot enable scoped sends.
       if (valid && !prior) await tx.put(bindingKey(id), show.chat);

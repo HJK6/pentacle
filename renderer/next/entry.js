@@ -209,8 +209,12 @@ const chatWindow = createChatWindow({
     context(element, id) {
       const seat = threadSeat();
       const bound = seat && element === cards[seat].transcript && threadContext?.id && threadStream() === id;
+      const model = bound && threadContext.summaryModel, actions = bound && threadContext.summaryActions;
+      const linked = model?.homeStream && listCurrent && model.homeStream === assistantSession()?.stream_id;
       return { home: element === assistantInner,
-        thread: bound ? { id: threadContext.id, receipts: threadContext.receipts, summary: threadContext.summaryModel?.summary, hue: threadContext.summaryModel?.hue } : null };
+        thread: bound ? { id: threadContext.id, receipts: threadContext.receipts, summary: model?.summary, hue: model?.hue,
+          ...(linked && { exchanges: model.exchanges, exchangeVersion: threadContext.exchangeVersion,
+            hasOlder: model.hasOlder, loadingOlder: model.timelineLoading, coverNative: actions.coverNative, onOlder: actions.onOlder }) } : null };
     },
   },
   actions: { cc },
@@ -220,6 +224,8 @@ const chatWindow = createChatWindow({
     paintMedia(element) {
       markLinks(element);
       pictures.markPictures(element, pictureCard.hidden ? null : currentPicture?.id);
+      for (const row of element.querySelectorAll('[data-home-exchange]'))
+        threadContext.summaryActions.paintExchangeMedia(row);
       hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
       imageAttachments.hydrate(element);
       void view.hydrateFileAttachments(element);
@@ -230,7 +236,7 @@ const chatWindow = createChatWindow({
 const terminalLibrary = createTerminalLibrary(window, { onFailure: () => checkForUpdate() });
 const cards = Object.fromEntries(['chat', 'chat2'].map((key, slot) => [key, mountChatCard(stage, {
   key, slot, icons, node, button, sessions, store, cc, config, drafts, history: chatHistory,
-  paintTranscript, attachTranscript, transcriptPlace, catalogLoader, hostPresentation,
+  paintTranscript, attachTranscript, transcriptPlace: element => transcriptPlace(element, true), catalogLoader, hostPresentation,
   loadTerminal: terminalLibrary.load,
   onClose: closeCard, onFullScreen: toggleChatFullScreen, onStarted: admitChat, onUse: usePane,
   // The header offers only what renameChat and deleteChat will act on.
@@ -432,6 +438,10 @@ function leadChange(id, { prior, lead }) {
 function bindThread(control, id, chat, receipts) {
   if (control !== activeThread || id !== threadContext?.id) return;
   const prior = threadContext.receipts;
+  if (threadContext.chat?.stream_id !== chat?.stream_id || threadContext.chat?.generation !== chat?.generation) {
+    threadContext.summaryModel = null;
+    threadContext.exchangeVersion = undefined;
+  }
   threadContext.chat = chat;
   threadContext.receipts = chat ? receipts : null;
   const seat = threadSeat();
@@ -440,6 +450,8 @@ function bindThread(control, id, chat, receipts) {
 }
 function updateThreadSummary(control, id, model, actions) {
   if (control !== activeThread || id !== threadContext?.id) return;
+  if (JSON.stringify(threadContext.summaryModel?.exchanges) !== JSON.stringify(model.exchanges))
+    threadContext.exchangeVersion = model.exchanges?.length ? {} : undefined;
   threadContext.summaryModel = model;
   threadContext.summaryActions = actions;
   const seat = threadSeat(), stream = threadStream();
@@ -447,6 +459,8 @@ function updateThreadSummary(control, id, model, actions) {
     const card = cards[seat]; card.updateThreadSummary(model, actions);
     chatFor(card.transcript).setQuestions(questionsControl, { threadId: id, questions: model.questions, verify: actions.verifyQuestion });
     chatWindow.updateNativeSummary(card.transcript, stream, model.summary, model.hue);
+    if (currentPicture?.exchange === threadContext && ![...card.transcript.querySelectorAll(pictures.selector)]
+      .some(button => pictures.pictureFrom(card.transcript, button).id === currentPicture.id)) closeDashboard();
   }
 }
 function colorThreadMark(control, id, hue) {
@@ -482,10 +496,31 @@ function navigateThread(control, id, picker, browseChoice = false) {
     openThreads();
   }
 }
-function openThreads() {
+let pairingRequested = false;
+function openThreads(allowPairing = false) {
   reconnectThread = null;
-  showPopover('threads');
+  pairingRequested = allowPairing;
+  try { showPopover('threads'); } finally { pairingRequested = false; }
   threadsButton.setAttribute('aria-expanded', 'true');
+}
+function disconnectLocalThreads(namespace, revoked) {
+  const replyStream = addressedThread?.messageId && addressedThread.home;
+  drafts.suspendThreads(namespace, revoked, (stream, draft) => {
+    const edit = threadEdits.get(draft);
+    return stream === replyStream || (edit && edit.version === draft.version)
+      || (stream === threadContext?.chat?.stream_id && draft.pictures?.items.length);
+  });
+  clearAddress();
+  releaseReplies(reply => reply.scope.namespace === namespace);
+  if (revoked) {
+    for (const [key, records] of addressedDrafts) {
+      if (JSON.parse(key)[0] !== namespace) continue;
+      addressedDrafts.delete(key);
+      for (const record of records.values()) record.pictures?.drop(record.pictures.items);
+    }
+  }
+  assistantLabels.clear();
+  clearAssistantQuote();
 }
 const addressedDrafts = new Map();
 const addressNotice = node('div', 'assistant-thread-address-error', assistantComposer);
@@ -616,11 +651,16 @@ function addressHeading(label) {
 // here and stays with the message, also for Retry.
 const homeReplies = () => assistantSession()?.capabilities?.home_direct_reply_v1 === true;
 const NOT_CONNECTED = 'Not connected. Try again when the connection is back.';
-// Whether the session list came over the present connection. Only these replies ask.
+// Home replies and linked history need the list from the present connection.
 let listCurrent = false;
 const listWaiters = [];
 function setListCurrent(current) {
+  const reconnecting = !listCurrent && current;
   listCurrent = current;
+  if (threadContext?.chat) {
+    if (!current || reconnecting) threadContext.summaryActions?.clearExchanges?.();
+    if (reconnecting) void threadContext.summaryActions?.refreshExchanges?.();
+  }
   if (!current) return;
   for (const resolve of listWaiters.splice(0)) resolve();
   if (addressText === NOT_CONNECTED) showAddressNotice(addressedThread?.refused ? ADDRESS_LOST : '');
@@ -938,8 +978,10 @@ function openPicture(transcript, thumbnail, source, addressed) {
   const picture = pictures.pictureFrom(transcript, thumbnail);
   state.layout = layout.follow(state.layout, source, picture.id, innerWidth);
   if (state.layout.dash === picture.id) {
-    currentPicture = { ...picture, thread: transcript === threadCard, addressed };
-    void pictureViewer.open(picture, () => imageAttachments.source(thumbnail));
+    const exchange = thumbnail.closest('[data-home-exchange]') ? threadContext : null;
+    currentPicture = { ...picture, thread: transcript === threadCard || !!exchange, exchange, addressed };
+    void pictureViewer.open(picture, () => exchange
+      ? exchange.summaryActions.exchangePicture(thumbnail) : imageAttachments.source(thumbnail));
   }
   syncLayout();
 }
@@ -1041,6 +1083,7 @@ function renderPopover() {
   if (state.popover === 'threads') {
     popover.classList.toggle('next-chat-list-popover', !!threadSwitch);
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
+      allowPairing: pairingRequested,
       initialThreadId: ordinaryThreadLink,  env: window, recorderOptions: microphone.recorderOptions, onClose: closeThread, onReady: anchorPopover,
       onNavigate: navigateThread, onBinding: bindThread, onSummary: updateThreadSummary, jumpNativeSource, markLinks,
       questionController: () => questionsControl, onDeliveryStates: followRecords,
@@ -1191,6 +1234,7 @@ function syncLayout(admitted = null) {
   const stream = seat && threadStream();
   if (seat && !stream && threadContext?.chat && cards[seat].id === threadContext.chat.stream_id) {
     threadContext.hue = 'neutral';
+    threadContext.summaryActions?.clearExchanges?.();
     activeThread?.invalidateFiling(threadContext.id);
   }
   if (!stream || stream === NEW_CHAT || cards[seat].id !== stream) chatWindow.clearBoundMarkers();
@@ -1198,7 +1242,8 @@ function syncLayout(admitted = null) {
     const other = seat === 'chat' ? 'chat2' : 'chat';
     if (state.layout[other] === stream) state.layout = layout.shut(state.layout, other, innerWidth);
   }
-  if (!seat && currentPicture?.thread && state.layout.dash === currentPicture.id)
+  if (currentPicture?.thread && state.layout.dash === currentPicture.id
+      && (!seat || (currentPicture.exchange && (!stream || currentPicture.exchange !== threadContext))))
     state.layout = pictures.leavePicture(state.layout, innerWidth);
   document.documentElement.dataset.rail = state.layout.rail;
   const visible = layout.fits(state.layout, innerWidth);
@@ -1681,7 +1726,7 @@ function showShellView(destination) {
   }
 }
 threadsButton.setAttribute('aria-controls', popover.id); threadsButton.setAttribute('aria-expanded', 'false');
-threadsButton.onclick = () => { togglePopover('threads'); threadsButton.setAttribute('aria-expanded', String(state.popover === 'threads')); };
+threadsButton.onclick = () => { if (state.popover === 'threads') closePopover(); else openThreads(true); };
 questionsButton.onclick = () => seatButton('questions');
 limitsButton.onclick = () => togglePopover('limits');
 settingsButton.onclick = () => togglePopover('settings');
@@ -1892,15 +1937,17 @@ async function loadSnapshot() {
     render();
   } finally { recoveryPending = false; if (recoveryEpoch !== null && readySignals !== signal && cc.webConnectionState?.()?.open) void loadSnapshot().catch(() => {}); }
 }
-cc.onDisconnect?.(({ epoch }) => {
+cc.onDisconnect?.(({ epoch, localNamespace, revoked }) => {
   chatWindow.clearMarkers();
+  if (localNamespace) disconnectLocalThreads(localNamespace, revoked);
   // A label over the assistant composer waits for the reconnect: only another account ends it.
   if (addressedThread && !addressedThread.messageId) refuseAddress(addressedThread);
   earlierAssistantReader?.close();
   if (state.popover === 'threads') closePopover();
   const id = threadContext?.id, namespace = activeThread?.getNamespace?.();
   closeThread();
-  reconnectThread = id && namespace ? { id, namespace, layout: state.layout } : null;
+  if (localNamespace) mountThreadPopover.disconnect(window, localNamespace, revoked);
+  reconnectThread = !revoked && id && namespace ? { id, namespace, layout: state.layout } : null;
   recoveryEpoch = null;
   // The session list stops being current before the cards hear of the drop.
   inventoryIds = null;

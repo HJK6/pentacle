@@ -1705,3 +1705,198 @@ test('flag: a reply whose upload ends under another account stays with its own a
   await eventually(() => s.left() === 1, 'sent as an ordinary message');
   assert.equal(s.sends[0].options.reply_to_message_id, undefined);
 });
+
+const exchangeTime = n => new Date(Date.UTC(2026, 11, 23, 7, 1, n)).toISOString();
+const exchangeRow = (n, text, fields = {}, template = wire.timeline.entries[5]) => ({
+  ...template, happened_at: exchangeTime(n), subject_id: 'home-' + n,
+  opening_words: text, text, ...fields,
+});
+const linkedInput = exchangeRow(2, 'Which colour?', {
+  voice: { duration_s: 7 }, attachments: [{ key: 'b'.repeat(64), mime: 'image/png' }],
+}, wire.timeline.entries[4]);
+const linkedAnswer = exchangeRow(5, 'Navy.', { author: LEAD.stream_id });
+const chatPane = '[data-pane=chat]';
+const nativeTranscript = s => s.$(chatPane + ' .thread-inner');
+const chatWords = s => [...nativeTranscript(s).querySelectorAll('.slot-chat-message-copy')].map(node => node.dataset.copyText);
+
+async function openExchange(t, timeline) {
+  const s = await shell(t);
+  // Drive the existing panel poll, without waiting five seconds or speeding up unrelated timers.
+  const later = s.window.setTimeout, polls = [];
+  s.window.setTimeout = (fn, ms, ...args) => {
+    if (ms !== 5000) return later(fn, ms, ...args);
+    polls.push(fn);
+    return -polls.length;
+  };
+  s.poll = async () => { for (const run of polls.splice(0)) await run(); await settle(); };
+  s.window.cc.chatFetchBlob = async () => ({ ok: true, content_b64: 'YWJj' });
+  s.window.cc.threadTimeline = async (_, id, after) => {
+    const entries = id === THREAD ? timeline(after?.[1]) : [];
+    const last = entries.at(-1);
+    return { ...wire.timeline, entries, next_key: last
+      ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
+  };
+  s.$(`[data-assistant-thread-open="${THREAD}"]`).click();
+  await eventually(() => nativeTranscript(s)?.dataset.streamId === LEAD.stream_id, 'registered chat');
+  await settle();
+  return s;
+}
+
+test('registered chat interleaves Home messages, acknowledgments and finals once and still sends to the lead', async t => {
+  const ack = exchangeRow(3, 'Checking.', { author: 'local:desk' });
+  const rows = [linkedAnswer, ack, linkedInput,
+    exchangeRow(1, 'Unavailable', { source_missing: true }),
+    exchangeRow(0, 'Other stream', { subject_stream: 'assistant:other' }), ...wire.timeline.entries.slice(0, 2)];
+  const s = await openExchange(t, after => after ? [] : rows);
+  const event = (n, kind, text, extra) => ({ stream_id: LEAD.stream_id, daemon_seq: n + 10, kind, text,
+    provider: 'codex', timestamp: exchangeTime(n), ...extra });
+  s.frame({ type: 'stream_events', stream_id: LEAD.stream_id, events: [
+    event(1, 'USER', 'Which colour?'),
+    event(2, 'USER', 'Which colour?', { message_envelope: { kind: 'notice_marker', id: 'notice-1', schema_version: 1 } }),
+    event(3, 'TELL', 'Which colour?', { raw: { sender: 'daemon', peer_payload: 'Which colour?' } }),
+    event(4, 'ASSIST_TEXT', 'Native update.'),
+  ] });
+  await settle();
+  const expected = ['Which colour?', 'Which colour?', 'Checking.', 'Native update.', 'Navy.'];
+  assert.deepEqual(chatWords(s), expected, 'same words from another source stay visible');
+  const transcript = nativeTranscript(s);
+  assert.equal(transcript.querySelectorAll('.slot-chat-voice-caption').length, 1);
+  assert.equal(transcript.querySelectorAll('[data-attachment-key]').length, 1);
+  assert.deepEqual([...transcript.querySelectorAll('[data-home-exchange]')].map(node => node.dataset.homeExchange),
+    ['operator', 'local:desk', LEAD.stream_id]);
+  assert.equal(transcript.querySelector('[data-home-exchange] button[data-reply-message-id], [data-home-exchange] [data-assistant-thread-reply]'), null);
+  const detail = s.store.selectSessionDetail(LEAD.stream_id, { visibleCount: 'all', includeDraft: false });
+  assert.deepEqual(Array.from(detail.transcriptItems, item => item.text), ['Which colour?', 'Native update.']);
+  const keys = () => [...transcript.querySelectorAll('[data-transcript-key]')].map(row => row.dataset.transcriptKey);
+  const before = keys();
+  assert.equal(new Set(before).size, expected.length);
+  await s.poll();
+  assert.deepEqual(keys(), before);
+  assert.deepEqual(chatWords(s), expected);
+  rows.length = 0;
+  await s.poll();
+  assert.deepEqual(chatWords(s), ['Which colour?', 'Native update.'], 'lead notices stay hidden after withdrawal');
+  assert.equal(s.left(), 0);
+  assert.doesNotMatch(homeText(s), /Native update/);
+  const box = s.$(chatPane + ' [data-next-message]');
+  box.value = 'Keep this local'; box.dispatchEvent(new s.window.Event('input', { bubbles: true }));
+  s.$(chatPane + ' [data-next-send]').click();
+  await eventually(() => s.left(), 'native send');
+  assert.deepEqual(s.sends.map(call => [call.stream, call.text]), [[LEAD.stream_id, 'Keep this local']]);
+  assert.equal(s.appends.length, 0);
+});
+
+test('registered chat pages Home history and removes a selected correction and its open picture', async t => {
+  let linked = true;
+  const recent = exchangeRow(8, 'Later answer.');
+  const s = await openExchange(t, after => !after ? [recent] : linked && after === recent.subject_id ? [linkedAnswer, linkedInput] : []);
+  const transcript = nativeTranscript(s);
+  const earlier = transcript.querySelector('.next-history-earlier');
+  assert.ok(earlier, 'the scoped timeline has an earlier page even when the native chat is exhausted');
+  earlier.click(); await settle();
+  assert.deepEqual(chatWords(s), ['Which colour?', 'Navy.', 'Later answer.']);
+  transcript.querySelector('.slot-chat-media-button').click();
+  await eventually(() => !s.$('.picture-card').hidden, 'linked picture');
+  const range = s.window.document.createRange();
+  range.selectNodeContents(transcript.querySelector('.slot-chat-user-bubble'));
+  s.window.getSelection().addRange(range);
+  linked = false;
+  await s.poll();
+  assert.deepEqual(chatWords(s), ['Later answer.']);
+  assert.doesNotMatch(transcript.dataset.rendered, /Which colour|Navy/);
+  assert.equal(s.$('.picture-card').hidden, true);
+});
+
+test('registered chat drops a withdrawn exchange on reconnect and clears a denied timeline', async t => {
+  let rows = [linkedAnswer, linkedInput];
+  const s = await openExchange(t, after => after ? [] : rows);
+  assert.deepEqual(chatWords(s), ['Which colour?', 'Navy.']);
+  rows = [exchangeRow(6, 'Desk response.')];
+  s.disconnect(); s.reconnect();
+  await eventually(() => nativeTranscript(s)?.textContent.includes('Desk response.'), 'new scoped timeline');
+  assert.deepEqual(chatWords(s), ['Desk response.']);
+  s.window.cc.threadTimeline = async () => ({ type: 'thread_ledger.error', error_code: 'thread_unavailable' });
+  await s.poll();
+  assert.doesNotMatch(s.window.document.body.textContent, /Desk response/);
+  assert.equal(s.left(), 0);
+});
+
+test('registered chat covers the native time boundary and preserves the reading position on a foreground correction', async t => {
+  const tied = exchangeRow(2, 'Second at the boundary.', { subject_id: 'home-2b' });
+  const pages = new Map([[undefined, [linkedAnswer]], ['home-5', [linkedInput]], ['home-2', [tied]]]);
+  const s = await openExchange(t, after => pages.get(after) || []);
+  const native = Array.from({ length: 7 }, (_, i) => ({ stream_id: LEAD.stream_id, daemon_seq: 21 + i, provider: 'codex',
+    timestamp: exchangeTime(i + 2), kind: 'USER', text: 'Native ' + i }));
+  s.frame({ type: 'stream_events', stream_id: LEAD.stream_id, events: native });
+  await settle();
+  assert.deepEqual(chatWords(s).slice(0, 4), ['Native 0', 'Which colour?', 'Second at the boundary.', 'Native 1']);
+  const transcript = nativeTranscript(s), body = transcript.parentElement;
+  const rows = () => [...transcript.querySelectorAll('[data-transcript-key]')];
+  const rect = top => ({ top, bottom: top + 100, width: 400, height: 100 });
+  body.getBoundingClientRect = () => rect(0);
+  Object.defineProperties(body, { clientHeight: { value: 100 }, scrollHeight: { get: () => rows().length * 100 } });
+  for (const row of rows()) row.getBoundingClientRect = () => rect(rows().indexOf(row) * 100 - body.scrollTop);
+  const scroll = top => { body.scrollTop = top; body.dispatchEvent(new s.window.Event('scroll')); };
+  scroll(body.scrollHeight - 100); scroll(300);
+  const anchor = rows()[3].dataset.transcriptKey;
+  pages.clear();
+  s.window.dispatchEvent(new s.window.Event('focus'));
+  await settle();
+  assert.deepEqual(chatWords(s), native.map(item => item.text));
+  assert.equal(rows()[1].dataset.transcriptKey, anchor);
+  assert.equal(body.scrollTop, 100);
+});
+
+test('registered chat fails closed on unsupported history and across a daemon reconnect', async t => {
+  const s = await openExchange(t, after => after ? [] : [linkedAnswer, linkedInput]);
+  const read = s.window.cc.threadTimeline;
+  assert.deepEqual(chatWords(s), ['Which colour?', 'Navy.']);
+  s.window.cc.threadTimeline = async () => ({ type: 'thread_ledger.error', error_code: 'unsupported' });
+  await s.poll();
+  assert.deepEqual(chatWords(s), []);
+  s.window.cc.threadTimeline = read;
+  await s.poll();
+  assert.deepEqual(chatWords(s), ['Which colour?', 'Navy.']);
+  s.daemonAway(); await settle();
+  assert.doesNotMatch(s.window.document.body.textContent, /Which colour|Navy/);
+  let release;
+  s.window.cc.threadTimeline = () => new Promise(resolve => { release = () => resolve({ ...wire.timeline, entries: [], next_key: null }); });
+  s.daemonBack()();
+  await eventually(() => release, 'fresh history requested');
+  assert.deepEqual(chatWords(s), []);
+  release(); await settle();
+  assert.deepEqual(chatWords(s), []);
+});
+
+test('each registered reader follows grouped publication membership on its own next read', async t => {
+  const second = { ...linkedInput, subject_id: 'home-3', happened_at: exchangeTime(3), text: 'Another question.' };
+  let rows = [linkedAnswer, second, linkedInput];
+  const timeline = after => after ? [] : rows;
+  const one = await openExchange(t, timeline), two = await openExchange(t, timeline);
+  const all = ['Which colour?', 'Another question.', 'Navy.'];
+  for (const s of [one, two]) assert.deepEqual(chatWords(s), all);
+  rows = [linkedInput];
+  await one.poll();
+  assert.deepEqual(chatWords(one), ['Which colour?']);
+  assert.deepEqual(chatWords(two), all);
+  await two.poll();
+  assert.deepEqual(chatWords(two), ['Which colour?']);
+  two.state.namespace = TWO;
+  await two.poll();
+  assert.doesNotMatch(two.window.document.body.textContent, /Which colour/);
+  assert.deepEqual(chatWords(one), ['Which colour?']);
+  assert.equal(one.left() + two.left(), 0);
+});
+
+test('registered chat loses its linked media and words when the session generation changes', async t => {
+  const s = await openExchange(t, after => after ? [] : [linkedAnswer, linkedInput]);
+  const transcript = nativeTranscript(s);
+  transcript.querySelector('.slot-chat-media-button').click();
+  await eventually(() => !s.$('.picture-card').hidden, 'linked picture');
+  s.sessions[1].session_generation = 'replacement';
+  s.inventory(); await settle();
+  assert.equal(s.$('.picture-card').hidden, true);
+  assert.equal(s.$('.picture-image').hasAttribute('src'), false);
+  assert.doesNotMatch(s.window.document.body.textContent, /Which colour|Navy/);
+  assert.equal(s.left(), 0);
+});

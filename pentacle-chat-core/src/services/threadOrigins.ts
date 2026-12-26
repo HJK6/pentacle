@@ -1,7 +1,8 @@
-import type { PentacleEvent } from '../types/pentacle';
+import type { PentacleEvent, PentacleMessageDutyState } from '../types/pentacle';
+import { decodeMessageDuty } from './messageDuty';
 
 export type ThreadOrigin =
-  | { direction: 'for'; threadIds: readonly string[] }
+  | { direction: 'for'; threadIds: readonly string[]; duty?: { state: PentacleMessageDutyState | null; revision: number } }
   | { direction: 'from'; threadId: string; parent?: {
       streamId: string; messageId: string; daemonSeq: number; preview: string;
     } };
@@ -23,7 +24,8 @@ export function decodeThreadOrigin(event: PentacleEvent): ThreadOrigin | undefin
     const ids = origin.thread_ids === undefined ? [origin.thread_id] : origin.thread_ids;
     if (!Array.isArray(ids) || !ids.length || !ids.every(validId) || new Set(ids).size !== ids.length ||
         (origin.thread_id !== undefined && (ids.length !== 1 || origin.thread_id !== ids[0]))) return;
-    return { direction: 'for', threadIds: [...ids] };
+    const duty = ids.length === 1 ? decodeMessageDuty(origin.duty) : undefined;
+    return { direction: 'for', threadIds: [...ids], ...(duty && { duty }) };
   }
   if (event.kind !== 'ASSIST_TEXT' || origin.direction !== 'from' ||
       !validId(origin.thread_id) || origin.thread_ids !== undefined) return;

@@ -16,6 +16,7 @@
 // the SERVER's clipboard, not the viewer's.
 
 const { createSessionListDecoder } = require('../main/session_list_changes');
+const { createLocalThreadPair } = require('./local_thread_pair');
 
 const RECONNECT_MIN_MS = 250;
 const RECONNECT_MAX_MS = 5000;
@@ -119,7 +120,7 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
       if (message.ok) entry.resolve(message.result);
       else entry.reject(Object.assign(new Error(message.error?.message || 'request failed'), { code: message.error?.code }));
     });
-    current.addEventListener('close', () => {
+    current.addEventListener('close', event => {
       if (socket !== current) return;
       // A dropped socket can never answer; failing fast beats a hung promise.
       if (typeof window !== 'undefined') {
@@ -128,7 +129,8 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
         window.dispatchEvent(new window.Event('pentacle:hosted-dashboard-invalidate'));
       }
       rejectAllPending('pentacle web host connection lost');
-      try { disconnectHandler?.({ epoch }); } catch (e) { logger.warn('[web] disconnect handler threw:', e); }
+      try { disconnectHandler?.(event?.code === 4003 ? { epoch, code: 4003 } : { epoch }); }
+      catch (e) { logger.warn('[web] disconnect handler threw:', e); }
       if (closed) return;
       const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** attempt++);
       reconnectTimer = setTimeout(connect, delay);
@@ -145,13 +147,14 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
     call(method, ...args) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
-        if ((method === 'chat-stream:household' || method === 'thread-scope:get' || method.startsWith('thread-ledger:'))
-          && (!socket || socket.readyState !== WebSocket.OPEN)) {
+        const thread = method === 'thread-scope:get' || method.startsWith('thread-ledger:') || method.startsWith('thread-pair:');
+        if ((method === 'chat-stream:household' || thread)
+          && (closed || !socket || socket.readyState !== WebSocket.OPEN)) {
           reject(Object.assign(new Error('Household connection is unavailable'), { code: 'disconnected' }));
           return;
         }
         const entry = { resolve, reject, timer: null };
-        if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
+        if (thread) {
           const append = method === 'thread-ledger:append';
           entry.timer = setTimer(() => {
             if (pending.get(id) !== entry) return;
@@ -312,12 +315,14 @@ function renderWebContextMenu(items, { document: doc = (typeof document !== 'und
   return menu;
 }
 
-function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext = null,
+function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext = null, env = globalThis.window,
   popouts = null, reload = () => window.location.reload(), config = {} }) {
   const call = transport.call.bind(transport);
   const fire = transport.fire.bind(transport);
   const on = transport.on.bind(transport);
   const emit = transport.emit ? transport.emit.bind(transport) : () => {};
+  const pair = createLocalThreadPair(transport, env);
+  let localScope = null;
   const threadCall = async (method, namespace, ...args) => {
     const before = transport.connectionState;
     if (!before?.open || typeof namespace !== 'string' || !/^[0-9a-f]{64}$/.test(namespace)) throw new Error('Thread scope unavailable');
@@ -411,7 +416,12 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     // a web host restart). app.js uses it to re-pull chat-stream state so the
     // input re-enables and inventory re-syncs without a manual reload.
     onReconnect: (callback) => transport.onReconnect(callback),
-    onDisconnect: (callback) => transport.onDisconnect?.(callback),
+    onDisconnect: (callback) => transport.onDisconnect?.(({ epoch, code }) => {
+      if (!localScope?.namespace || localScope.epoch !== epoch) return callback({ epoch });
+      const { namespace } = localScope;
+      localScope = null;
+      callback({ epoch, localNamespace: namespace, revoked: code === 4003 });
+    }),
     webConnectionState: () => transport.connectionState,
     chatClose: (hostId, sessionName, options) => call('chat-stream:close', hostId || 'local', sessionName, options || null),
 
@@ -438,16 +448,27 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     workLanesShow: (laneId, options) => call('chat-stream:work-lanes-show', laneId, options || {}),
     workLanesUpdates: (request) => call('chat-stream:work-lanes-updates', request || {}),
     workLanesUpdatesSeen: (request) => call('chat-stream:work-lanes-updates-seen', request || {}),
-    threadScopeGet: async () => {
-      const before = transport.connectionState;
-      if (!before?.open) return null;
+    threadScopeGet: async opening => {
+      const { open, epoch } = transport.connectionState || {};
+      if (!open) return null;
+      const current = () => {
+        const state = transport.connectionState;
+        return state?.open && state.epoch === epoch;
+      };
       let result;
-      try { result = await call('thread-scope:get'); } catch (_) { return null; }
-      const after = transport.connectionState;
-      if (!after?.open || before.epoch !== after.epoch || !result || typeof result !== 'object'
+      try {
+        result = await call('thread-scope:get');
+        if (result === null && current()) {
+          if (!(await pair(epoch, opening)) || !current()) return null;
+          localScope = { epoch };
+          result = await call('thread-scope:get');
+        }
+      } catch (_) { return null; }
+      if (!current() || !result || typeof result !== 'object' || Array.isArray(result)
         || Object.keys(result).length !== 1 || typeof result.namespace !== 'string'
         || !/^[0-9a-f]{64}$/.test(result.namespace)) return null;
-      return { namespace: result.namespace, connectionGeneration: String(after.epoch) };
+      if (localScope?.epoch === epoch) localScope.namespace = result.namespace;
+      return { namespace: result.namespace, connectionGeneration: String(epoch) };
     },
     threadList: (namespace, view, mode) => threadCall('thread-ledger:list', namespace,
       ...(view === 'open_attention' ? [view, ...(mode === 'refresh' ? [mode] : [])] : [])),

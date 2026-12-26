@@ -7,7 +7,7 @@ const BYPASS = new Set(['send', 'notification.resolve', 'notification.resolve_by
 const BACKGROUND = new Set(['asset.list', 'asset.get', 'asset.comments.list',
   'prompt.list', 'assistant.binding', 'request_stream_events', 'spawn_catalog_get',
   'specs.list', 'specs.get', 'specs.capabilities', 'notification.list', 'household.snapshot',
-  'consent.status', 'send.receipt.get']);
+  'consent.status', 'send.receipt.get', 'chat_video.read', 'chat_video.limits']);
 const MiB = 1024 * 1024;
 
 class OrdinaryRequestQueue {

@@ -11,6 +11,7 @@ const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMar
 const { threadListStatusFacts, threadDetailStatusFacts } = require('../../pentacle-chat-core/src/services/threadStatusFacts.ts');
 const { localizeUtcInText } = require('../../pentacle-chat-core/src/services/utcProse.ts');
 const { readFiling, filingHue } = require('./thread_filing');
+const { decodeMessageSummary } = require('../../pentacle-chat-core/src/services/messageSummary.ts');
 const { parseDashboardLinkEvent } = require('../../pentacle-chat-core/src/services/dashboardLinks.ts');
 
 function lanePresentation(filing, group) {
@@ -74,13 +75,21 @@ function presentTimelinePage(page, threadMedia = false) {
       const milestone = threadMedia && !body.sourceMissing ? decodeThreadMilestone(row.milestone) : null;
       const dashboardLink = presentation === 'reply' && body.full && !body.sourceMissing
         ? parseDashboardLinkEvent({ raw: { dashboard_link: row.dashboard_link } }) : null;
+      const summary = presentation === 'input' && body.full && !body.sourceMissing ? decodeMessageSummary(row.summary) : undefined;
       return {
+        ...(summary && { summary }),
         identity: [row.subject_kind, row.subject_stream, row.subject_id],
         kind: presentation === 'activity' ? 'event' : presentation,
         ...(threadMedia && presentation === 'input' && body.full && !body.sourceMissing && {
           ...(row.attachments && { attachments: row.attachments }), ...(row.voice && { voice: row.voice }),
           ...(row.subject_kind === 'operator_message' && row.delivery === 'not_delivered' && { delivery: row.delivery }),
         }),
+        // Only a full, visible thread publication can carry a film. The
+        // shared transcript checks the video facts before drawing the card.
+        ...(threadMedia && row.subject_kind === 'publication' && presentation === 'reply'
+          && body.full && !body.sourceMissing && !dashboardLink && Array.isArray(row.attachments)
+          && row.attachments.length === 1 && row.attachments[0]?.mime === 'video/mp4'
+          && { attachments: row.attachments }),
         ...(dashboardLink && { dashboardLink, attachments: Array.isArray(row.attachments)
           ? row.attachments.filter(item => item?.mime === 'image/png' && /^[0-9a-f]{64}$/.test(item.key)) : undefined }),
         text: body.text, fullText: body.full, preview: presentation !== 'activity' && !body.full,
