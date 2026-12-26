@@ -614,27 +614,12 @@ class Operation:
             }
 
 
-async def ledger_blocks_handoff(ctl):
-    """A failed boot cannot verify or transfer thread leads, even if old tables survived."""
-    if ctl.start_threads is None or ctl.start_threads.ledger.init_error is None:
-        return False
-    # The routing choice is in core kv and survives a failed ledger transaction.
-    from thread_tags import routing_kinds
-    try:
-        return await ctl.store.submit(lambda conn: "thread" in routing_kinds(conn))
-    except sqlite3.Error:
-        return True  # Cannot establish that this installation excludes threads.
-
-
 async def recover(ctl, receipt, *, caller=False):
     """Claim only in this daemon. A crash leaves the durable revision resumable."""
     key = receipt["host"], receipt["key"]
     if key in ctl._handoffs or not unfinished(receipt):
         return receipt
     if receipt["daemon"] != ctl.sessions.local_host:
-        return receipt
-    # Leave the durable revision and retry count untouched for a healthy boot.
-    if await ledger_blocks_handoff(ctl) or key in ctl._handoffs:
         return receipt
     if caller:
         # An unchanged hash authenticates the original request. It does

@@ -3036,9 +3036,6 @@ class SpawnCtl:
             refusal = await self.sessions.may_mutate_seat(msg["_auth_context"], predecessor)
             if refusal:
                 raise VerbError(refusal, "Handoff requires the current owner, parent or lifecycle manager")
-        if msg.get("handoff") and await handoffs.ledger_blocks_handoff(self):
-            raise VerbError("thread_ledger_unavailable",
-                            "Handoff needs the thread ledger. Retry after a healthy restart.", retryable=True)
         commissioner_options = {}
         if (open_overrides.get("role", msg.get("role")) == "lead" and spec_binding.get("spec_id")
                 and not authority_restore_request(msg)):
