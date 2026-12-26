@@ -797,6 +797,63 @@ def test_interrupted_recovery_waits_for_its_own_hold_before_any_cell_mutation(st
     asyncio.run(run())
 
 
+def test_named_rehearsal_waits_for_its_cell_then_cancels_without_fallback():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            before = await pin(runtime)
+            target = "host-b:primary"
+            request = {"action": "provider-upgrade", "_auth_context": AUTH, "provider": "codex",
+                       "version": NEW["codex"], "canary_only": True, "canary_cell": target}
+            effects.seat_map[("host-b", "codex", "primary")] = ["host-b:worker"]
+            blocked = (await runtime._operation(request))["operation"]
+            assert blocked["state"] == "drain_required" and blocked["seats"] == {target: ["host-b:worker"]}
+            assert await upgrades.load("codex") is None and not effects.calls
+            request["allow_waiting"] = True
+            started = (await runtime._operation(request))["operation"]
+            assert list(started["cells"]) == [target]
+            for _ in range(200):
+                value = await upgrades.load("codex")
+                if value["cells"][target]["state"] == "waiting_for_drain":
+                    break
+                await asyncio.sleep(0)
+            assert value["cells"][target]["state"] == "waiting_for_drain"
+            assert {d["host"] for action, d in effects.calls if action == "stage"} == set(HOSTS)
+            assert not effects.canaries and not await holds(store)
+            for conflict in ({**request, "canary_cell": "host-a:spare"},
+                             {k: v for k, v in request.items() if k != "canary_cell"}):
+                with pytest.raises(AccountError, match="provider_upgrade_open"):
+                    await runtime._operation(conflict)
+            resumed = (await runtime._operation(request))["operation"]
+            assert resumed["operation_id"] == started["operation_id"]
+            effects.seat_map.clear()
+            value = await settle(upgrades)
+            assert value["rehearsal_complete"] and value["cells"][target]["state"] == "rolled"
+            assert [c[:2] for c in effects.canaries] == [("host-b", "primary")]
+            await upgrades.cancel("codex", AUTH)
+            final = await settle(upgrades)
+            assert final["state"] == "rolled_back" and await pin(runtime) == before and not await holds(store)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cell,only", [("host-a:primary", False), ("host-b:primary", True),
+                                       ("host-x:missing", True), ("", True), ([], True)])
+def test_named_rehearsal_refuses_invalid_or_offline_target_before_staging(cell, only):
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            effects.online["host-b"] = False
+            with pytest.raises(AccountError, match="provider_upgrade_request_invalid"):
+                await runtime._operation({"action": "provider-upgrade", "_auth_context": AUTH, "provider": "codex",
+                                          "version": NEW["codex"], "canary_only": only, "canary_cell": cell})
+            assert await upgrades.load("codex") is None and not effects.calls
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
 def test_rehearsal_stops_after_one_cell_survives_restart_and_cancel_reverses_it():
     async def run():
         store, runtime, upgrades, effects = await fleet()

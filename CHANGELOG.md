@@ -16,11 +16,21 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- When the assistant takes over a reply from the thread lead, the question and answer stay in the same thread. Correcting a mistaken link still removes them from the wrong thread.
+- The front desk can turn on Home idea discussions with a recorded operator approval and a reason. It can pause discussions with a reason. Each change is recorded.
+- A thread lead who receives a Home question can save a summary after answering. People who get a copy receive no summary request. Returning or transferring the reply ends the previous lead’s access.
+- Verified agents can attach one video to a message. The service prepares a preview and a copy for streaming.
+- Thread summaries now check access again before delivery. A timeline preview or unavailable original message no longer includes its summary.
+- You can choose a host and account for an upgrade rehearsal with `--canary-only --canary-cell HOST:ACCOUNT`. If that account is busy, the rehearsal can wait for it without switching another host. Claude upgrades can recover when a usage check is temporarily rate limited.
+- Closing a long chat on another machine no longer holds up the other chats there: only what the service has not proven yet is sent again, and unchanged transcripts are not read in full in every pass. A chat that was open before this version is still sent in full once when it closes.
+
+- New installations can start a thread without setting up an assistant. Upgrades keep your saved thread settings.
 - On the web, an old link to a combined thread lets you open the remaining thread if you can still read both. Your unsent words stay with the original thread.
 - When your agent resumes the same conversation after a restart, you can reply in its thread again. A different conversation using the same seat name cannot take its place.
 
 - A message you sent while an agent was busy stays confirmed when a later message contains its words among others, as long as it reached the agent as an input of its own. Before, one such quote left the message waiting for good. A second message with exactly the same words still does.
 - On the web, when two combined threads are separated again, the open thread stops showing the other thread’s messages. Losing access to the other thread also removes its messages. Your draft stays in place.
+- Let the answering agent save a short summary of a long operator message with `agent-orch summary <reference>`. The message itself stays unchanged. The setting `message.summary.enabled` defaults to off. See [Summaries of long messages](docs/thread-ledger.md#summaries-of-long-messages).
 - Doctor's live reply check now explains how to accept Claude's folder trust question when it blocks the session.
 - A reminder to name a chat, choose a lane or update a thread’s status no longer keeps the thread open after the agent answers.
 - Show a thread's saved objective, decisions and success checks as small lines after the messages they came from, written out in full with the source words one click away. A check reads Met or Open with its mark, and a rename says what the thread was renamed to. The Status event log now says Objective set and Superseded, and an objective has a target mark there and on its line. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).

@@ -5,6 +5,7 @@ import json
 import time
 
 import pytest
+import pytest_asyncio
 
 from _shared.spawn_profiles import catalog, resolve_spawn
 from main import assemble_sessions
@@ -33,10 +34,12 @@ def draft(effort="medium"):
                 roles={r: deepcopy(row) for r in ROLES}, elevated_minimum="high", qa_mode="off")
 
 
-@pytest.fixture
-def instance(tmp_path):
+@pytest_asyncio.fixture
+async def instance(tmp_path):
     store = Store(str(tmp_path / "fixture.db"))
     store.start()
+    import thread_registry
+    await store.submit(thread_registry.initialize)
     tmux = _TokenTmux()
     try:
         sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)

@@ -761,6 +761,30 @@ alone cannot confirm an image prompt. Ingress discards producer-supplied digests
 and malformed proof metadata cannot fall back to caption equality. Existing
 stream, generation, event-kind and post-watermark proof fences still apply.
 
+## Videos in chat
+
+`features/client/chat_videos.py` keeps the films of chat messages in the folder `videos` beside the blob
+root. A film is checked with `ffprobe`, copied into an MP4 that starts playing at once, or made anew
+from its tracks when it has to be, and stored under its own id. Each setting has one reader,
+`chat_video_settings.py`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `PENTACLE_CHAT_VIDEOS` | off | take new films; stored films play either way |
+| `PENTACLE_CHAT_VIDEO_MAX_BYTES` | 200000000 | the largest film |
+| `PENTACLE_CHAT_VIDEO_FREE_FLOOR_BYTES` | 25000000000 | free space of the disk that a new film must leave |
+| `PENTACLE_CHAT_VIDEO_NOTICE_BYTES` | 20000000000 | room of all films at which the front desk is told once |
+| `PENTACLE_CHAT_VIDEO_PREPARE_SECONDS` | 120 | time limit of one preparation |
+| `PENTACLE_CHAT_VIDEO_FFMPEG`, `PENTACLE_CHAT_VIDEO_FFPROBE` | from `PATH` | the tools; without both, no new film is taken |
+
+Only verified agents can upload. Completed films and their stills have no expiry, including films
+that have not been posted. The service removes temporary files from interrupted uploads and
+failed preparations. It never modifies the sender's original. When storage is unavailable the
+player shows "Not available right now". The regular storage notice runs with retention.
+
+No part of the path to the folder may be a symbolic link. The service follows none, so behind a linked home
+or data folder every film looks away.
+
 ### Observer start presentation and rollout recovery
 
 The public `prockill.canonical_start` helper collapses only whitespace in printed

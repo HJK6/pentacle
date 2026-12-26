@@ -26,6 +26,8 @@ pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 async def setup_filing(h, *, enabled=True):
     h.store.lifecycle_front_desk = store_lifecycle_authority.front_desk_spec(h.composite)
     ledger = h.server.thread_ledger
+    if not enabled:
+        await h.store.put(tags.FILING, "off")
     await ledger.initialize()
     await h.store.submit(seed_brief)
     def assign(conn):

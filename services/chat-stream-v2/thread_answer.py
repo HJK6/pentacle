@@ -3,6 +3,7 @@
 import json
 
 import store_routing as routing
+from message_summaries import work_request
 import thread_reply_duty as duty
 
 import thread_composite as composite
@@ -87,7 +88,7 @@ def read(conn, ledger, args, auth):
     enrich_timeline(conn, ledger, rows, assigned, "seat", auth, True, byte_budget=WS_MAX_SIZE)
     return dict(result, state="saved", input=saved["body"], entries=rows,
                 pending_replies=f"agent-orch thread-ledger thread pending-replies {assigned} --json",
-                **record.media(conn, saved),
+                **record.media(conn, saved), **work_request(conn, ledger.composite_stream, saved),
                 next_key=timeline_key(rows[-1]) if rows else None)
 
 

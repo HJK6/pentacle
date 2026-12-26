@@ -11,6 +11,7 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply", "thread.take-back", "home.routes",
     "thread.read.v2", "thread.answer.v2", "thread.pending-replies", "thread.reconcile-replies", "thread.update", "thread.status", "thread.points", "thread.place", "thread.due",
     "thread.merge.preview", "thread.merge", "thread.merge.undo.preview", "thread.merge.undo",
+    "message.summary.save", "message.summary.show",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
           "since", "until", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
@@ -19,7 +20,7 @@ FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "be
           "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
           "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags", "ruling_message_id", "due_at",
           "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions", "spec", "source", "after",
-          "filing_position", "places", "next_check", "keep_open", "keep_open_until")
+          "filing_position", "places", "next_check", "keep_open", "keep_open_until", "text", "replace", "reference")
 
 
 def _filing_sequence(value):
@@ -61,6 +62,18 @@ def _place(value):
     if not equals or not colon or not identity or not place:
         raise argparse.ArgumentTypeError("expected KIND:ID=PLACE or KIND:ID=now,LEAD_STREAM")
     return {"kind": kind, "id": identity, "place": place, **({"lead": lead} if lead else {})}
+
+
+def register_summary(subparsers, handler):
+    summary = subparsers.add_parser("summary", help="Save a short summary of a long operator message you received")
+    summary.add_argument("reference", help="Message reference, copied from the summary request")
+    summary.add_argument("text", nargs="?", help="Points, one per line; read from stdin when omitted")
+    summary.add_argument("--replace", action="store_true", default=None, help="Replace a summary another seat saved")
+    summary.add_argument("--show", action="store_const", const="message.summary.show", dest="ledger_action",
+                         default="message.summary.save", help="Print the saved summary and its earlier versions")
+    summary.add_argument("--json", action="store_true", help="Print the structured daemon response")
+    summary.add_argument("--timeout", type=float, default=30.0)
+    summary.set_defaults(func=handler)
 
 
 _after_key = _json_list("expected the JSON next_key list from a --json timeline page")
@@ -240,8 +253,13 @@ def register(subparsers, handler):
     setter = verb(settings, "set", "Change a setting", "setting.set")
     setter.add_argument("name")
     setter.add_argument("value")
-    setter.add_argument("--ruling-message-id", help="Original registered operator ruling for the bound desk's change of status enforcement, the close check or the close notice (one use per ruling). Not needed to switch the last two off")
-    setter.add_argument("--reason", help="Required for every such change by the bound desk")
+    setter.add_argument("--ruling-message-id", help=(
+        "Original registered operator message ID, one use per ruling. The bound desk needs it to change "
+        "status enforcement, enable the close check or notice, or set assistant.home.discussions to enforce. "
+        "Home enforcement also accepts answer:QUESTION_ID for a verified Home discussion approval"))
+    setter.add_argument("--reason", help=(
+        "Required for each of these desk changes. A reason alone can switch the close check, close notice "
+        "or Home discussions off"))
 
     subscriptions = actions.add_parser("subscription", help="Manage the primary desk's lane subscriptions")
     commands = subscriptions.add_subparsers(required=True)

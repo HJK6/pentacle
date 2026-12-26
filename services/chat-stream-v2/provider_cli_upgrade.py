@@ -569,12 +569,15 @@ class Upgrades:
         if provider not in PROVIDERS or not isinstance(version, str) or not SEMVER.fullmatch(version):
             raise Step("provider_upgrade_request_invalid")
         commissioner = await self.authorize(auth)
+        target = message.get("canary_cell")
+        if "canary_cell" in message and (message.get("canary_only") is not True or not isinstance(target, str) or not target):
+            raise Step("provider_upgrade_request_invalid")
         async with self.locks[provider]:
             existing = await self.load(provider)
             if is_open(existing):
-                mode = {k: bool(message.get(k)) for k in ("canary_only",)}
-                if existing["version"] != version or (mode["canary_only"] and not existing["mode"]["canary_only"]) \
-                        or (existing["mode"]["canary_only"] and not mode["canary_only"]):
+                if (existing["version"] != version
+                        or existing["mode"]["canary_only"] != bool(message.get("canary_only"))
+                        or existing["mode"].get("canary_cell") != target):
                     raise Step("provider_upgrade_open", operation_id=existing["operation_id"])
                 if existing["state"] == "parked":
                     # Resume from the recorded state with the same command.
@@ -590,6 +593,11 @@ class Upgrades:
                 # Catch-up rolls only eligible cells that are off the active entry.
                 cells = {k: c for k, c in cells.items()
                          if c["state"] == "skipped" or not on_entry(provider, c, active["providers"][provider])}
+            if target is not None:
+                # Bind the rehearsal before drain checks so waiting can never roll another cell.
+                if target not in cells or cells[target]["state"] != "pending":
+                    raise Step("provider_upgrade_request_invalid")
+                cells = {target: cells[target]}
             busy = {k: await self.effects.seats(c["host"], provider, c["account"])
                     for k, c in cells.items() if c["state"] == "pending"}
             busy = {k: v for k, v in busy.items() if v}
@@ -609,6 +617,8 @@ class Upgrades:
                               "canary_model": message.get("canary_model"), "catch_up": catch_up},
                      "commissioner": commissioner, "base": active["providers"][provider],
                      "candidate": None, "cells": cells, "order": [], "holds": {}, "staging": {}}
+            if target is not None:
+                value["mode"]["canary_cell"] = target
             value = await self.write(value, {"state": "staging", "commissioner": commissioner.get("stream_id")})
             self.launch(provider)
             return value

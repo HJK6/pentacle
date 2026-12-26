@@ -22,6 +22,8 @@ def scenario(fn):
     async def run():
         store = Store(":memory:")
         store.start()
+        import thread_registry
+        await store.submit(thread_registry.initialize)
         try:
             sessions = assemble_sessions(store, tmux=GoneTmux(), local_host=HOST)
             await fn(store, sessions)
@@ -325,6 +327,8 @@ def test_front_desk_handoff_persists_hidden_without_role_env(monkeypatch, tmp_pa
     async def run():
         store = Store(":memory:")
         store.start()
+        import thread_registry
+        await store.submit(thread_registry.initialize)
         try:
             old = await store.open_session("localhost", "old", provider="claude", role="lead",
                                            visibility="hidden", pane_status="pane_alive",

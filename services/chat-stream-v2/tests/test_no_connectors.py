@@ -147,6 +147,8 @@ class Env:
 def scenario(tmp_path, fn):
     async def run():
         env = Env(tmp_path)
+        import thread_registry
+        await env.store.submit(thread_registry.initialize)
         try:
             await fn(env)
         finally:

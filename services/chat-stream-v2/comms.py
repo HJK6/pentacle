@@ -48,7 +48,8 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
 from claude_jsonl_norm import strip_peer_delivery_envelope
-from send_metadata import normalize_send_meta, voice_context_dispatch_block
+from send_metadata import (message_reference, normalize_send_meta, summary_request_block,
+                           voice_context_dispatch_block)
 from send_timing import SendAttempt, request_timing, send_counter
 from boot_ready import (
     CODEX_RESET_BLOCKED,
@@ -2343,10 +2344,19 @@ class Comms:
             log.info("subsystem=voice bug_ref=voice_everywhere_context stage=send_prepared visits=%d truncated=%s",
                      len(context["visits"]), context.get("truncated", False))
         wire_body = body + voice_context_dispatch_block(context)
-        assert_injectable(wire_body)
         if auth.get("service_authenticated") and auth.get("home_opening"):
             meta["_home_opening"] = auth["home_opening"][1]
             display_text = body
+        _, actor, trusted = self._send_provenance(msg)
+        if trusted and str(actor).startswith("operator:") and not msg.get("_assistant_composite_backend_dispatch"):
+            # A thread's own message keeps its thread as its stream in the chat that receives it.
+            stream = msg.get("_message_stream") or str(route["final_target"])
+            if block := summary_request_block(display_text, message_reference(stream, send_anchor), self.store.summary_rule):
+                from store import _send_wire_digest
+                # A resend has its own request ID, so its claim compares the text without the block.
+                meta["_summary_request"] = {"block": block, "payload_digest": _send_wire_digest(wire_body), "stream": stream}
+                wire_body += block
+        assert_injectable(wire_body)
         ingress = self._operator_ingress(auth)
         if ingress is not None:
             # Server-derived proof that the operator sent this input; a relayed chat
@@ -2383,6 +2393,7 @@ class Comms:
         paths = await self.stage_attachments(str(plan.route["final_target"]), plan.attachments)
         wire_text = build_attachment_inject_text(paths, plan.display_text, exact="_home_opening" in plan.meta)
         wire_text += voice_context_dispatch_block(plan.meta.get("voice", {}).get("context_v1"))
+        wire_text += plan.meta.get("_summary_request", {}).get("block", "")
         send_anchor = str(plan.message.get("request_id") or plan.message.get("msg_id") or "send")
         wire_text = self._peer_delivery_wire(plan.message, "send", send_anchor, wire_text)
         assert_injectable(wire_text)

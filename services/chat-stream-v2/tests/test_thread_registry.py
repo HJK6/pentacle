@@ -380,6 +380,8 @@ def test_work_placement_briefs_and_required_reasons_across_switch(tmp_path):
                 views.append((rows, brief))
             return placement, views
 
+        # Hold the brief's filing status fixed while changing only tag kinds.
+        await h.ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
         await configure(h, BASE)
         for kind, key in work.items():
             await h.ledger.request("tag.add", message | {"tag": f"{kind}:{key}"}, OPERATOR)

@@ -233,6 +233,8 @@ def test_spawn_admission_delivers_composed_cli_bytes(provider, native, large, ha
     async def run():
         store = Store(':memory:')
         store.start()
+        import thread_registry
+        await store.submit(thread_registry.initialize)
         class Transport:
             stages = {}
             alive = set()

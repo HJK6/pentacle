@@ -21,6 +21,7 @@ UNCREDED = {
     ("wsclient", "_read_rpc_frame", "pong"), ("wsclient", "_operator_envelope_rpc", "pong"),
     ("wsclient", "upload_blob_once", "upload_blob_chunk"),
     ("wsclient", "upload_prompt_blob_once", "upload_prompt_blob_chunk"),
+    ("wsclient", "upload_video_once.call", "chat_video.append"),
     ("wsclient", "_fetch_blob_once_attempt", "fetch_blob"),
     ("wsclient", "heartbeat_ping_once", "heartbeat.ping"),
 }
@@ -53,6 +54,8 @@ PACKAGE_ROUTING = [
     ("wsclient", "upload_blob_once", "upload_blob_chunk", "upload"),
     ("wsclient", "upload_prompt_blob_once", "upload_prompt_blob_init", "upload-prompt"),
     ("wsclient", "upload_prompt_blob_once", "upload_prompt_blob_chunk", "upload-prompt"),
+    ("wsclient", "upload_video_once.call", "request", "upload-video"),
+    ("wsclient", "upload_video_once.call", "chat_video.append", "upload-video"),
     ("wsclient", "_fetch_blob_once_attempt", "fetch_blob", "fetch"),
     ("work_report_cli", "_read", "hello", "reader"),
     ("work_report_cli", "_read", "request", "reader"),
@@ -163,7 +166,7 @@ def test_package_egress_inventory():
     assert not errors, "\n".join(errors)
     assert Counter(sends) == Counter({(BOUNDARY, "send_frame"): 1, (BOUNDARY, "send_uncredentialed"): 1})
     assert Counter(connects) == Counter(CONNECTS)
-    assert len(PACKAGE_ROUTING) == len(set(row[:3] for row in PACKAGE_ROUTING)) == 31
+    assert len(PACKAGE_ROUTING) == len(set(row[:3] for row in PACKAGE_ROUTING)) == 33
     expected = Counter((module, function, "send_uncredentialed" if (module, function, kind) in UNCREDED else "send_frame") for module, function, kind, _ in PACKAGE_ROUTING)
     assert Counter(routes) == expected
 

@@ -6,6 +6,7 @@ Presence supplies evidence; this loop owns bounded lifecycle episodes and status
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import json
 import os
@@ -515,6 +516,8 @@ class SessionReconciler:
         completion: it is UNKNOWN, skipped and logged, retried next pass. It
         still terminalizes when it files a valid report or its pane dies (the
         dead-pane path), so no seat is immortal.
+        A seat is skipped while it leads, or has an open or starting child
+        (`Sessions.guard_automatic_close`).
 
         `rows` is the pass-start snapshot; every close decision is re-validated
         against the AUTHORITATIVE current row (fetched from the store) immediately
@@ -567,7 +570,10 @@ class SessionReconciler:
                 )
                 continue
             authorized_by = "report"
+            guard = functools.partial(self.sessions.guard_automatic_close, generation=generation)
             try:
+                # Asked here to spare the close preflight, and again under the locks.
+                await guard(row)
                 # Fence the close to the exact generation whose report authorized
                 # it: `_close_locked` re-reads the authoritative row and refuses
                 # (never kills) if a close/reopen produced a different generation,
@@ -584,14 +590,23 @@ class SessionReconciler:
                     # requires_idle beside defer: a running subagent's
                     # ambiguous screen defers too, never closes.
                     defer_if_working=True, requires_idle=True, operator_guard=True,
+                    admission_guard=guard, automatic=True,
                     attribution={
                         "closed_by": "self_close_sweep",
                         "auth_kind": authorized_by,
                         "defer_if_working": True,
                     },
                 )
-            except Exception:  # noqa: BLE001 - a failed close is retried next pass
-                log.exception("self-close sweep close failed stream=%s:%s", host, name)
+            except Exception as exc:  # noqa: BLE001 - a failed close is retried next pass
+                if getattr(exc, "code", None) in {"automatic_close_skipped", "work_state_unverified"}:
+                    cause = exc.extra["cause"]
+                    log.log(
+                        logging.WARNING if cause.startswith("children_unread") else logging.INFO,
+                        "self-close sweep skipped stream=%s:%s flagged=%s reason=%s",
+                        host, name, flagged, cause,
+                    )
+                else:
+                    log.exception("self-close sweep close failed stream=%s:%s", host, name)
                 continue
             if result.get("deferred"):
                 # A busy pane or an unanswered operator message spared it (audited as

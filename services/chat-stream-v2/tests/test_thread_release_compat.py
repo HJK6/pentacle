@@ -20,7 +20,7 @@ COMPOSITE = "fixture-host:assistant"
 SEAT = "fixture-host:v2-test"
 
 
-@pytest.mark.parametrize("mode", ["default", "enabled", "disabled"])
+@pytest.mark.parametrize("mode", ["default", "enabled", "enabled_default_kinds", "disabled"])
 def test_instruction_texts_track_switch_and_match_baseline(tmp_path, mode):
     async def body(h):
         from test_thread_publish_tags import prepare_ledger
@@ -28,6 +28,9 @@ def test_instruction_texts_track_switch_and_match_baseline(tmp_path, mode):
         if mode != "default":
             from test_thread_brief import OPERATOR
             ledger = h.ledger
+            if mode == "enabled":
+                await ledger.request("setting.set", {"name": "thread.tags.kinds", "value": "goal,lane"}, OPERATOR)
+
             async def set_required(value):
                 await ledger.request("setting.set", {"name": "thread.tags.required", "value": value}, OPERATOR)
             await set_required("on")
@@ -42,6 +45,9 @@ def test_instruction_texts_track_switch_and_match_baseline(tmp_path, mode):
         if mode == "enabled":
             assert "--tag <goal:id, lane:id or none>" in packet
             assert "--tag <goal:id, lane:id or none>" in notice.split("\nFinal: ", 1)[1]
+        elif mode == "enabled_default_kinds":
+            assert "--tag <goal:id, lane:id, thread:id or none>" in packet
+            assert "--tag <goal:id, lane:id, thread:id or none>" in notice.split("\nFinal: ", 1)[1]
         else:
             def digest(text):
                 stable = text.replace(route["dispatch_id"], "dispatch-key").replace(h.generation, "seat-generation")
@@ -53,7 +59,7 @@ def test_instruction_texts_track_switch_and_match_baseline(tmp_path, mode):
 
 
 @contextmanager
-def daemon(root):
+def daemon(root, *, filing_off=False):
     (root / "ready.json").unlink(missing_ok=True)
     env = {key: val for key, val in os.environ.items() if not key.startswith(("PENTACLE_", "AGENT_ORCH_"))
            and key not in {"TMUX", "TMUX_PANE"}}
@@ -61,8 +67,10 @@ def daemon(root):
                XDG_STATE_HOME=str(root / "state"), XDG_DATA_HOME=str(root / "data"),
                PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=os.pathsep.join(map(str, (SERVICE, SERVICE.parent, CLI))))
     with (root / "daemon.log").open("a") as log:
-        child = subprocess.Popen([sys.executable, str(SERVICE / "tests/helpers/owed_process.py"),
-                                  str(root), "--ledger"], env=env, stdout=log, stderr=subprocess.STDOUT)
+        args = [sys.executable, str(SERVICE / "tests/helpers/owed_process.py"), str(root), "--ledger"]
+        if filing_off:
+            args.append("--filing-off")
+        child = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
             def ready():
                 assert child.poll() is None, (root / "daemon.log").read_text()
@@ -110,7 +118,7 @@ def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
         wire = wait_for_packet(tmp_path, identity)
         return wire, wire.split("dispatch_id: ", 1)[1].splitlines()[0]
 
-    with daemon(tmp_path) as (state, cli):
+    with daemon(tmp_path, filing_off=True) as (state, cli):
         wire, first = dispatch(state, "legacy")
         assert "--tag" not in wire
         assert cli(*publish_args(first, "legacy", "Legacy final"))["tags"] == []

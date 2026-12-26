@@ -159,6 +159,31 @@ ends with `request_stream_events.error` rather than a `complete` reply, so one
 request never mixes generations. Errors carry no generation, and the field is
 absent when no generation is known. It counts toward the 900 KiB frame budget.
 
+## Message summaries
+
+With `message.summary.enabled` on, a long operator message can carry
+`summary: {"text", "revision"}`. `text` has one point per line, without list
+marks. The field is absent when there is no summary. It appears on:
+
+- `USER` events in `request_stream_events` pages;
+- operator messages in the thread `timeline`;
+- `turns[].input` in the private thread view.
+
+A saved or corrected summary is pushed to open clients:
+
+```json
+{"type": "message.summary", "stream_id": "example-host:chat", "message_id": "example-message",
+ "summary": {"text": "Move the visit\nTell the driver", "revision": 1}}
+```
+
+Match `message_id` to the event's `message_id`, or to its `request_id` when it
+has none. Ignore a lower `revision` than the one shown. A message sent in a
+thread produces a frame for `thread:<thread-id>`, sent to operator connections
+only, and one for the chat that received it, if one did. A lead woken by
+reference has no such chat. Private threads produce no frame. A page omits a
+summary that would push its message over the frame limit.
+The message's own `text` never changes. Older clients ignore the frame.
+
 ## Session message previews
 
 `list_sessions`, summary-mode hello snapshots and `session.inventory` carry
@@ -367,6 +392,39 @@ Each implementation must document the exact fields and error codes it registers.
 Image attachments (both operator→agent and agent→operator) reuse one content-addressed blob path: the client uploads bytes with the chunked `upload_blob_init` / `upload_blob_chunk` verbs, then references the blob by its sha256 in an attachment descriptor `{key, mime, bytes, width?, height?}` (supported mime: `image/jpeg`, `image/png`; per-attachment and per-message size/count limits apply). `send_image` is the agent-authored form: the daemon authorizes the destination from the caller's verified stream token — a seat may attach only to its OWN conversation — confirms the referenced blob is present, and emits exactly one agent-authored transcript event carrying the attachment (no pane injection). It is idempotent by `request_id`, so a retry adds no second transcript row. Clients fetch the bytes for display through the existing blob-read path and render the same image bubble/viewer regardless of author. Agent-side usage: `agent-orch send-image` (see the agent-orch README "Send an image").
 
 Attachment captions in the provider-facing image instruction use NFC Unicode composition so native echoes match their durable send receipts. The original caption and validated image metadata remain in the receipt and projected history. This applies to new image sends; it does not re-stamp old stored events. Attachment paths, appended voice context and ordinary text sends keep their existing bytes and matching behavior.
+
+## Videos in chat
+
+A verified agent uploads a film. The daemon prepares it once and serves it in ranges. The daemon advertises
+`chat_videos_v1` while it takes films. Every refusal carries `error_code` and, in `error`, the
+sentence to show.
+
+| Verb | Fields | Answer |
+|---|---|---|
+| `chat_video.limits` | | `upload`, `max_bytes` |
+| `chat_video.begin` | `name` (.mp4 or .mov), `size_bytes`, optional `request_key` with `sha256` | `video_id`, `state: "receiving"` |
+| `chat_video.append` | `video_id`, `offset`, `data_b64` (at most 1 MiB decoded) | `next_offset` |
+| `chat_video.finish` | `video_id` | `state: "preparing"` |
+| `chat_video.get` | `video_id` | `state`; once `ready`, `video` with the facts |
+| `chat_video.cancel` | `video_id` | |
+| `chat_video.read` | `video_id`, `offset`, `length` (at most 1 MiB, 0 for the facts alone) | `size_bytes`, `file_sha256`, `data_b64` |
+| `chat_video.post` | `video_id`, `caption` | `event_id`, `duplicate` |
+
+Check the caller-specific `upload` flag before sending. Only verified agents can start uploads.
+Send the next piece after the last was acknowledged. An upload belongs to its connection and ends with
+it, a preparation included. A `begin` that repeats the `request_key`, `sha256` and name of a finished
+film answers `ready` with that film.
+
+`chat_video.post` puts the film in the verified seat's own chat, once per `request_id`.
+`assistant.publish` and `thread_ledger.thread.post` take the film's id as the only entry of
+`attachment_ids`. The post needs no text and then shows the film's name. The attachment is
+`{key, mime: "video/mp4", size, filename, upload_id, duration_ms, width, height,
+still: {key, mime, bytes, width, height}}`. `upload_id` is the film's id and `still` a picture for the
+blob path.
+
+The operator reads every film, an agent the films it uploaded. `chat_video_away` means the film cannot
+be read right now. `chat_video_gone` means it is no longer stored. The message, its still and the facts
+stay either way, and the facts say `stored: false` for a film that is gone.
 
 ## Household (Cosmo) adapter
 

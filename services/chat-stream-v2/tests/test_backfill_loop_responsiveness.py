@@ -43,6 +43,8 @@ class _Sessions:
 
 
 class _Store(SubmissionReadStoreStub):
+    summary_rule = None
+
     def __init__(self, events: list[dict]) -> None:
         self.events = events
 

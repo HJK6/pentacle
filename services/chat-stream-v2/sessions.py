@@ -447,6 +447,33 @@ class Sessions:
                      extra={"subsystem": "lifecycle", "bug_ref": "close_child_preservation_guard_2026_09"})
             raise VerbError(code, message, live_children=children, pending_spawns=pending)
 
+    async def guard_automatic_close(self, row: dict[str, Any] | None, *, generation: str | None = None) -> None:
+        """Refuse an automatic close of a seat that leads, or has an open or starting child.
+
+        Shared by the self-close sweep and the self-close at report time. As
+        `admission_guard` it runs under the graph lock, so a child that started
+        after an earlier look still counts. Unread children are not absent ones.
+        A missing, closed or replaced row passes: `close` has its own answer."""
+        if (row is None or row.get("status") != "open"
+                or generation is not None and self._row_generation(row) != generation):
+            return
+        sid = f"{row['host']}:{row['session_name']}"
+        cause = None
+        if row.get("role") in {"lead", "nexus", "planner"}:
+            cause = "leads_work"
+        else:
+            try:
+                # Starts first: one may become an open child between the two reads.
+                if await self._pending_child_spawns(sid):
+                    cause = "pending_child_start"
+                elif await self._live_children(sid):
+                    cause = "open_children"
+            except Exception as exc:  # noqa: BLE001 - retried by the next pass
+                cause = f"children_unread:{type(exc).__name__}"
+        if cause:
+            raise VerbError("automatic_close_skipped", f"The seat stays open: {cause}. Close it when its work is done.",
+                            cause=cause)
+
     def _capture_liveness(self, stream_id: str, row: dict[str, Any] | None) -> str | None:
         """Prefer the live observer overlay over the durable session copy."""
         for candidate in (self._inv.get(stream_id), row):
@@ -1869,6 +1896,7 @@ class Sessions:
         front_desk_override: bool = False,
         guarded: bool = False,
         operator_guard: bool = False,
+        automatic: bool = False,
     ) -> dict[str, Any]:
         """Serialize one lifecycle operation for this host/session name.
 
@@ -1885,6 +1913,9 @@ class Sessions:
 
         `admission_guard(row)`, when given, runs under the lifecycle lock after
         the authoritative re-read and before any kill; raising refuses the close.
+
+        `automatic` marks a close nobody asked for. It only tells the attendance
+        check to put the close off when the state of an item is unread.
 
         A caller that validated a specific generation (e.g. the reconciler
         self-close sweep, which authorizes a close from a generation-scoped
@@ -2001,7 +2032,8 @@ class Sessions:
                             with conn:
                                 return departure_conn(conn, sid, self._row_generation(row), None, close_kind,
                                     observation_available=observation_available, recovery=recovery, deadline=deadline,
-                                    allow_last_owner=close_kind == "manager_close" and self.assistant.front_desk_mode)
+                                    allow_last_owner=close_kind == "manager_close" and self.assistant.front_desk_mode,
+                                    automatic=automatic)
                         warnings.extend(await self.store.submit(check))
 
                     if attribution and attribution.get("request_id"):

@@ -30,7 +30,7 @@ class AttachmentError(ValueError):
         super().__init__(code)
 
 
-def sanitized_filename(value: object) -> str:
+def clean_filename(value: object) -> str:
     if not isinstance(value, str) or not value or len(value) > 4096:
         raise AttachmentError("unsupported_type")
     name = unicodedata.normalize("NFKC", value).replace("\\", "/").rsplit("/", 1)[-1]
@@ -38,6 +38,11 @@ def sanitized_filename(value: object) -> str:
     name = re.sub(r'[<>:"|?*]', "_", name).strip(" .")
     if not name or len(name.encode("utf-8")) > 255:
         raise AttachmentError("attachment_filename_invalid")
+    return name
+
+
+def sanitized_filename(value: object) -> str:
+    name = clean_filename(value)
     extension = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
     if extension not in MEDIA_TYPES:
         raise AttachmentError("unsupported_type")

@@ -43,6 +43,7 @@ def test_agentless_admission(tmp_path, monkeypatch):
 
     async def journey(h):
         ledger, _ = await prepare(h)
+        await enable(h, "off")
         identity = await opened(h)
         args = dict(thread_id=identity, request_id="first", input="  Original\n" + "full text " * 64)
         lookup = dict(thread_id=identity, original_request_id="first", request_id="lookup")
@@ -129,7 +130,8 @@ def test_immutable_request_and_current_access(tmp_path, monkeypatch):
         ledger.public_append_standing_checker = None
         from types import SimpleNamespace
         with monkeypatch.context() as patch:
-            patch.setattr(ledger, "_composite", SimpleNamespace(config=SimpleNamespace(stream_id="other:assistant")))
+            patch.setattr(ledger, "_composite", SimpleNamespace(enabled=True,
+                                                               config=SimpleNamespace(stream_id="other:assistant")))
             for action, fields in ((APPEND, args), (STATUS, check),
                                    (PENDING, dict(thread_id=identity, request_id="read")),
                                    ("timeline", dict(thread=identity, full=True))):

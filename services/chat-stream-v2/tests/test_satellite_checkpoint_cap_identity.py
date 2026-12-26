@@ -134,9 +134,10 @@ def _reboot(monkeypatch, path, *, dev=3, ino=0, birth=0.0, linux=False):
         fields = list(result)
         fields[1] += ino
         fields[2] += dev
+        times = {'st_mtime_ns': result.st_mtime_ns, 'st_ctime_ns': result.st_ctime_ns}
         if linux:
-            return os.stat_result(fields)  # Linux os.stat carries no birth time
-        return os.stat_result(fields, {'st_birthtime': result.st_birthtime + birth})
+            return os.stat_result(fields, times)  # Linux os.stat carries no birth time
+        return os.stat_result(fields, {**times, 'st_birthtime': result.st_birthtime + birth})
 
     monkeypatch.setattr(os, 'stat', fake)
 

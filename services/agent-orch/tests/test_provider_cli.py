@@ -35,6 +35,12 @@ def test_upgrade_sends_one_account_rpc_with_its_flags(monkeypatch, capsys):
     assert "codex 0.180.0: staging" in capsys.readouterr().out
 
 
+def test_named_rehearsal_forwards_target(monkeypatch):
+    code, seen = run(monkeypatch, ["provider", "upgrade", "codex", "0.180.0", "--canary-only",
+                                   "--canary-cell", "host-b:primary"], operation("staging"))
+    assert code == 0 and seen[0]["canary_cell"] == "host-b:primary" and seen[0]["canary_only"]
+
+
 @pytest.mark.parametrize("state,code", [("done", 0), ("rolling", 0), ("staging", 0), ("rolled_back", 1),
                                         ("failed_before_mutation", 1), ("drain_required", 1), ("parked", 1),
                                         ("abandoned", 1)])

@@ -52,6 +52,19 @@ async def prepare_design(ledger, args, auth):
     return link, attachments
 
 
+async def prepare_video(ledger, args, auth):
+    """Check a film the lead uploaded itself. It is posted like a design's picture, without a link."""
+    publisher, ids = writer(auth), args["attachment_ids"]
+    videos = ledger.server.chat_videos
+    if videos is None or not videos.names(ids):
+        raise ValueError("thread_post_invalid:attachment_ids")
+    film, = await videos.for_message(ids, ledger.composite_stream, uploader=publisher["stream_id"])
+    if film["uploader"]["generation"] != publisher["generation"]:
+        raise ValueError("assistant_publish_attachment_unverified")
+    film["publisher"] = publisher
+    return None, [film]
+
+
 @dataclass(frozen=True)
 class DesignPostDestination:
     composite: str
@@ -119,8 +132,9 @@ def record(conn, *, stream, thread, writer, key, message, dispatch_id=None, mess
     if design is not None:
         link, attachments = design
         attachment_ids = [item["upload_id"] for item in attachments]
-        payload.update(dashboard_link=link, attachment_ids=attachment_ids)
-        raw.update(dashboard_link=link, attachment_ids=attachment_ids)
+        carried = {"attachment_ids": attachment_ids, **({} if link is None else {"dashboard_link": link})}
+        payload.update(carried)
+        raw.update(carried)
         event.update(attachments=attachments)
         if destination is not None:
             event["provider"] = destination.provider
@@ -156,6 +170,9 @@ def post(conn, stream, args, auth, *, ledger=None, design=None):
         raise ValueError("thread_post_invalid:key")
     if not isinstance(message, str) or (not message and design is None):
         raise ValueError("thread_post_invalid:message")
+    if design is not None and design[0] is None and not message.strip():
+        # A thread page that does not know films shows the text alone.
+        message = design[1][0]["filename"]
     if not isinstance(status, bool):
         raise ValueError("thread_post_invalid:status")
     for field in fields:
@@ -176,7 +193,7 @@ def post(conn, stream, args, auth, *, ledger=None, design=None):
         import thread_home
         thread_home.require_ordinary(conn, identity)
         if status or flags:
-            raise ValueError("thread_post_invalid:dashboard_link")
+            raise ValueError("thread_post_invalid:" + ("attachment_ids" if design[0] is None else "dashboard_link"))
         binding = ledger.composite.owed.binding(conn)
         desk = (binding.get("stream_id"), binding.get("generation")) == (lead["stream_id"], lead["generation"])
         if (not thread_leads.seat_active(conn, lead["stream_id"], lead["generation"])

@@ -616,6 +616,8 @@ def test_third_verified_spawn_refusal_alerts_once(daemon, tmp_path, provider, ca
 @pytest.mark.parametrize("at_ceiling", [False, True], ids=["blocked", "ceiling"])
 def test_bound_seat_handoff_keeps_account_and_alerts(daemon, tmp_path, provider, source_role, at_ceiling):
     async def run():
+        import thread_registry
+        await daemon.store.submit(thread_registry.initialize)
         async with account_daemon(daemon, tmp_path) as (runtime, native), operator(daemon) as socket:
             primary, primary_token = await bound_seat(
                 daemon, runtime, "front-desk", provider, "restricted" if source_role == "primary" else "primary",

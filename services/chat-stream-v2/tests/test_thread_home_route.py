@@ -16,7 +16,7 @@ from test_assistant_composite_addressing import ALIAS, COMPOSITE_CHAT, SEAT_A, S
 from test_assistant_home_protection import seat
 from test_assistant_thread_origins import direction, history
 from test_thread_cutover import cutoff
-from test_thread_direct import prepare
+from test_thread_direct import OPERATOR, prepare
 from test_thread_record import enable, opened, rpc
 from test_thread_start import clients
 from thread_reply_duty import return_due
@@ -242,6 +242,22 @@ async def desk_line(h, client, key, *threads):
     return "publication:publish:" + row["dispatch_id"]
 
 
+async def check_exchange(h, client, other, key, publication, author=None):
+    expected = [(key, "operator")]
+    if author:
+        expected.append((publication, author))
+    for reader in (OPERATOR, h.desk):
+        for thread in [h.thread, other]:
+            view = await rpc(h, "timeline", reader, thread=thread, full=True)
+            rows = [(e["subject_id"], e["author"]) for e in reversed(view["entries"])
+                    if e["subject_id"] in {key, publication}]
+            assert rows == (expected if thread == h.thread else [])
+    ids = [key, "publication:" + publication]
+    events = await history(client, include_thread_origins=True)
+    assert [e["message_id"] for e in events if e.get("message_id") in ids] == ids[:len(expected)]
+    assert direction(events)[key]["thread_id"] == h.thread
+
+
 @pytest.mark.parametrize("mode", ["observe", "on"])
 def test_direct_reply_parents(tmp_path, monkeypatch, mode):
     async def body(h, client):
@@ -251,7 +267,9 @@ def test_direct_reply_parents(tmp_path, monkeypatch, mode):
             row, _ = await say(h, client, key, reply_to_message_id=parent)
             assert [d["message_id"] for d in (await pending(h, row))["delegated"]] == [key]
             await desk_answer(h, row, error="thread_lead_holds_reply")
-            await reply(h, "final", key)
+            done = await reply(h, "final", key)
+            await desk_answer(h, row, error="thread_lead_holds_reply")
+            await check_exchange(h, client, other, key, done["publication_key"], SEAT_B)
         # A line without one proven thread, and the operator's own message, leave the choice to the desk.
         for key, parent in {"none": await desk_line(h, client, "b"), "several": await desk_line(h, client, "c", h.thread, other),
                             "own": "a"}.items():
@@ -804,6 +822,53 @@ async def correct_mark(h, fields, key="one", revision=1):
                           request_id=f"correct-{key}-{revision}", expected_revision=revision, inputs={key: fields})
 
 
+@pytest.mark.parametrize("mode", ["on", "observe"])
+@pytest.mark.parametrize("reason", ["operations", "lead_unreachable", "cross_lane_ruling"])
+def test_changing_only_the_responder_keeps_the_exchange(tmp_path, monkeypatch, mode, reason):
+    async def body(h, client):
+        from sessions import VerbError
+        other = await opened(h, "Paper")
+        if mode == "observe":
+            row, own = await say(h, client, "one", reply_to_message_id=await lead_post(h))
+        else:
+            row = await hand_over(h, client)
+            own = json.loads(row["route_json"])["home_thread_id"]
+        publication = "publish:" + row["dispatch_id"]
+
+        assert (await copies(h))[0]["duty"] == 1
+        await check_exchange(h, client, other, "one", publication)
+        change = mark(h.thread, answer="desk", answer_reason=reason)
+        for _ in range(2):
+            result = await correct_mark(h, change)
+            assert result.get("revision") == 2 and result["about_thread_ids"] == [h.thread]
+        await check_exchange(h, client, other, "one", publication)
+        assert await returned(h) == reason
+        assert len(await copies(h)) == 1
+        assert len(await query(h, "SELECT * FROM v2_thread_lead_deliveries WHERE message_id='one'")) == 1
+        notice, = await query(h, "SELECT body FROM v2_outbound_notices WHERE kind='thread_lead_return'")
+        assert reason in notice["body"]
+        with pytest.raises(VerbError, match="thread_reply_returned"):
+            await reply(h, "final")
+        assert "delegated" not in await classify(h, row, own, {}, request="returned")
+        await desk_answer(h, row)
+        await check_exchange(h, client, other, "one", publication, SEAT_A)
+        work = await rpc(h, "timeline", h.lead, thread=h.thread)
+        assert not any(e["subject_id"] in {"one", publication} for e in work["entries"])
+        item, = (await rpc(h, "home.routes", h.desk, since="2020-01-01T00:00:00Z"))["messages"]
+        assert item["answered_by"] == "desk" and item["returned"]["reason"] == reason
+    journey_of(tmp_path, monkeypatch, body, mode)
+
+
+def test_a_desk_reason_does_not_preserve_a_cleared_link(tmp_path, monkeypatch):
+    async def body(h, client):
+        await hand_over(h, client)
+        await correct_mark(h, mark(answer="desk", answer_reason="operations"))
+        assert await returned(h) == "wrong_mark"
+        view = await rpc(h, "timeline", thread=h.thread)
+        assert "one" not in {row["subject_id"] for row in view["entries"]}
+    journey_of(tmp_path, monkeypatch, body)
+
+
 @both
 @pytest.mark.parametrize("passes", [False, True])
 def test_corrected_mark(tmp_path, monkeypatch, acknowledged, passes):
@@ -814,6 +879,11 @@ def test_corrected_mark(tmp_path, monkeypatch, acknowledged, passes):
         result = await correct_mark(h, {"about_thread_ids": [other]})
         if acknowledged:
             assert result["error_code"] == "thread_duty_acknowledged"
+            takeover = await correct_mark(h, mark(h.thread, answer="desk", answer_reason="operations"))
+            assert takeover["error_code"] == "thread_duty_acknowledged"
+            async with seat(h, SEAT_A) as desk:
+                link = await desk("assistant.pending-replies", composite_stream_id=COMPOSITE_CHAT, about_id="one")
+            assert link["revision"] == 1 and link["about_thread_ids"] == [h.thread]
             assert [c["thread_id"] for c in await copies(h)] == [h.thread] and await returned(h) is None
             return
         assert result.get("revision") == 2, result

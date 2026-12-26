@@ -30,6 +30,7 @@ def test_picker_waits_for_ready_binds_once_and_never_sends_input(tmp_path, monke
 
     async def journey(h):
         _, filing = await prepare(h)
+        await enable(h, "off")
         pane = NativePane()
         ctl = SpawnCtl(h.store, h.sessions, tmux=pane, machine=_native_machine(tmp_path))
         monkeypatch.setattr(h.server, "spawnctl", ctl)

@@ -13,6 +13,7 @@ import os
 import re
 import stat
 from pathlib import Path
+from typing import Any
 import uuid
 
 from attachment_locks import attachment_io, check_deadline, settle_future, with_digest_locks
@@ -116,6 +117,9 @@ def verify_publication_bytes(root, row, *, directory_fd=None):
 
 
 class AttachmentStoreMixin:
+    #: Set at wiring: the owner of upload ids that name a film.
+    chat_videos: Any = None
+
     def configure_attachment_root(self, root):
         root = Path(root).resolve()
         previous = getattr(self, '_attachment_root', None)
@@ -149,6 +153,9 @@ class AttachmentStoreMixin:
             return await self.submit(operation)
         if len(upload_ids) > 16:
             raise ValueError('assistant_publish_attachment_unverified')
+        if self.chat_videos is not None and self.chat_videos.names(upload_ids):
+            return await self._attachment_submit(
+                self.chat_videos.publishing(upload_ids, expected, publisher, operation))
         root = getattr(self, '_attachment_root', None)
         if root is None:
             raise ValueError('assistant_publish_attachment_validation_unavailable')

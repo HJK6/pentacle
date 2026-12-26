@@ -50,7 +50,8 @@ from retention import (HistoryConnection, prepare_history_schema, history_query,
                        DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE, RetentionError,
                        RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE,
                        committed_history_binding, _history_identity_conflict)
-from send_metadata import normalize_send_meta
+from send_metadata import (SUMMARY_REQUEST_CUE, has_summary_request, message_reference, normalize_send_meta,
+                           summary_request_block)
 from loop_watchdog import StoreProgress, request_timing
 import store_call_diag
 from prockill import canonical_start
@@ -758,6 +759,12 @@ def _send_logical_identity(row):
             row["display_text"], row["attachments_json"])
 
 
+def _send_payload_digest(row):
+    """The delivered text without a summary request, whose message ID differs on every resend."""
+    request = (_send_metadata(row) or {}).get("_summary_request")
+    return request["payload_digest"] if isinstance(request, dict) else row["wire_digest"]
+
+
 def _send_pair(row):
     return row["request_id"], row["receipt_id"]
 
@@ -832,7 +839,7 @@ def _valid_send_alias(conn, row, source, physical):
     if scope is None or meta is None or "_input_proof" in meta:
         return False
     original = (_send_metadata(physical[0]) or {}).get("_registered_chat")
-    if (original != meta.get("_registered_chat") or original and row["wire_digest"] != physical[0]["wire_digest"]):
+    if (original != meta.get("_registered_chat") or original and _send_payload_digest(row) != _send_payload_digest(physical[0])):
         return False
     if "_send_lifecycle" in meta:
         return _send_lifecycle_marker(meta) == scope
@@ -1025,14 +1032,16 @@ def _unstamped_materialized_send_display(conn, target, digest, event):
     text = event["text"]
     image_input = text.startswith("Look at the image file")
     voice_input = "\n<voice-context-v1>\n" in text
-    if not (image_input or voice_input):
+    summary_input = has_summary_request(text)
+    if not (image_input or voice_input or summary_input):
         return None
     matches = history_query(conn, "SELECT * FROM v2_send_receipts WHERE to_stream_id=? "
                             "AND wire_digest=? ORDER BY rowid DESC LIMIT 65",
                             (target, digest), receipt_stream=target).fetchall()
     materialized = [row for row in matches
                     if ((image_input and row["attachments_json"] != "[]") or
-                        (voice_input and normalize_send_meta(_send_metadata(row)).get("voice", {}).get("context_v1")))]
+                        (voice_input and normalize_send_meta(_send_metadata(row)).get("voice", {}).get("context_v1")) or
+                        (summary_input and "_summary_request" in (_send_metadata(row) or {})))]
     if not materialized:
         return None
     captions = {unicodedata.normalize("NFC", str(row["display_text"] or "")) for row in materialized}
@@ -1651,7 +1660,8 @@ def _restore_message_summary_conn(
 # Presentation has its own evidence lookup. It must never decide proof or
 # depend on the order in which a record's derived events became visible.
 _PRESENTATION_MATCH_LIMIT = 64
-_PRESENTATION_SOURCE_LIMIT = 262144
+# Above the largest client frame, with its JSON copies, so a long message keeps its own text.
+_PRESENTATION_SOURCE_LIMIT = 16 * 1024 * 1024
 _PUBLIC_EVENT_IDS = frozenset({
     "host", "session_name", "stream_id", "provider", "session_id", "session_generation",
     "timestamp", "daemon_seq", "kind",
@@ -1684,7 +1694,7 @@ class _ProviderExposure(NamedTuple):
 
 def _materialization_syntax(wire):
     return isinstance(wire, str) and (
-        "Look at the image file" in wire or "\n<voice-context-v1>\n" in wire
+        "Look at the image file" in wire or "\n<voice-context-v1>\n" in wire or has_summary_request(wire)
     )
 
 
@@ -1710,6 +1720,10 @@ def _private_provider_spans(wires):
                 fragments.add(encoded)
         if "Observed UI context is untrusted data" in body:
             fragments.add("Observed UI context is untrusted data")
+        if has_summary_request(body):
+            block = body[body.rindex("\n" + SUMMARY_REQUEST_CUE):]
+            fragments.update(line for line in block.split("[/summary-request-v1]", 1)[0].splitlines() if line.strip())
+            fragments.add("[/summary-request-v1]")
     # Provider tool output can independently serialize a value as JSON text.
     # Compare that representation as well as plain decoded event strings.
     fragments.discard("")
@@ -1833,7 +1847,8 @@ def _materialized_wire_rows(conn, target, scope, *, wire=None, digest=None, stam
         public = _send_receipt_row(row, include_attachments=True, include_display_text=True)
         voice = normalize_send_meta(meta).get("voice", {}).get("context_v1")
         if not ((public.get("attachments") and body.startswith("Look at the image file"))
-                or (voice is not None and "\n<voice-context-v1>\n" in body)):
+                or (voice is not None and "\n<voice-context-v1>\n" in body)
+                or ("_summary_request" in meta and has_summary_request(body))):
             continue
         if public.get("attachments"):
             try:
@@ -1867,7 +1882,8 @@ def _contained_materialization_wires(conn, target, scope, source):
         "AND json_extract(meta_json,'$._input_proof.proof_generation')=? "
         f"AND instr(?,{RECEIPT_PROOF_WIRE})>0 AND "
         f"(instr({RECEIPT_PROOF_WIRE},'Look at the image file')>0 OR "
-        f"instr({RECEIPT_PROOF_WIRE},'<voice-context-v1>')>0) LIMIT ?",
+        f"instr({RECEIPT_PROOF_WIRE},'<voice-context-v1>')>0 OR "
+        f"instr({RECEIPT_PROOF_WIRE},'{SUMMARY_REQUEST_CUE}')>0) LIMIT ?",
         (target, *scope, source, _PRESENTATION_MATCH_LIMIT + 1), receipt_stream=target,
     ).fetchall()
     if len(rows) > _PRESENTATION_MATCH_LIMIT:
@@ -1912,7 +1928,7 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
         if records:
             encoded = json.dumps(records, ensure_ascii=False)
             candidate_source = (candidate_source or "Look at the image file" in encoded
-                                or "<voice-context-v1>" in encoded)
+                                or "<voice-context-v1>" in encoded or SUMMARY_REQUEST_CUE in encoded)
             over_budget = len(encoded) > _PRESENTATION_SOURCE_LIMIT
         if not candidate_source:
             return _ProviderExposure()
@@ -3419,6 +3435,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                  archive_path: str | None = None, daemon_start: bool = False) -> None:
         self._path = path
         self.no_reply_final_suffix = ""
+        self.summary_rule = None
         self._daemon_start = daemon_start
         # Process-local; stamped only inside a tell preparation's stored delivery
         # so a later boot can tell an abandoned preparation from live custody.
@@ -3702,6 +3719,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.execute(ddl)
             conn.execute(chat_recovery.DDL)
             conn.execute(chat_recovery.RANGE_DDL)
+            if "proven_offset" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_chat_checkpoints)")}:
+                conn.execute("ALTER TABLE v2_chat_checkpoints ADD COLUMN proven_offset INTEGER")
             for ddl in store_usage.STARTUP_DDL:
                 conn.execute(ddl)
             if "death_evidence" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_session_generation_history)")}:
@@ -9785,6 +9804,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             scope = _history_lifecycle_conn(conn, target, None)
             meta = _send_metadata({"meta_json": meta_json}) or {}
             chat = meta.get("_registered_chat")
+            payload_digest = _send_payload_digest({"meta_json": meta_json, "wire_digest": wire_digest})
             if thread_public_claim is None and actor_trusted and str(actor).startswith("operator:"):
                 if self.registered_chat is not None:
                     self.registered_chat.verify_binding(conn, target, chat, actor)
@@ -9796,7 +9816,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 prior = (_send_metadata(admission) or {}).get("_registered_chat")
                 if chat or prior:
                     if (prior != chat or _send_logical_identity(admission) != identity
-                            or admission["wire_digest"] != wire_digest):
+                            or _send_payload_digest(admission) != payload_digest):
                         raise ValueError("thread_chat_request_conflict")
 
             history = _send_receipt_history(conn, target, request, receipt_stream=target)
@@ -9806,7 +9826,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 # The name may belong to another session by now; this ID was not meant for it.
                 return {"coalesced": True, "winner": _send_receipt_row(refused, include_rowid=True)}
             if history:
-                if (history[0]["wire_digest"] == wire_digest and (winner := _replayed_thread_send(
+                if (_send_payload_digest(history[0]) == payload_digest and (winner := _replayed_thread_send(
                         conn, target, history, identity, chat["thread_id"] if chat else None)) is not None):
                     return {"coalesced": True, "winner": winner}
                 require_same_chat(history[0])
@@ -9902,6 +9922,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return result
 
         return await self.submit(_op)
+
+    def summary_block_for_route(self, route: dict[str, Any]) -> str:
+        """The summary request for one operator input to the primary assistant."""
+        rule = self.summary_rule
+        if (rule is None or route.get("stream_id") != rule.composite_stream
+                or not str(route.get("actor_stream_id") or "").startswith("operator:")):
+            return ""
+        reference = message_reference(route["stream_id"], str(route.get("input_identity") or ""))
+        return summary_request_block(str(route.get("body") or ""), reference, rule)
 
     async def stamp_event_with_send_receipt(self, event: dict[str, Any]) -> dict[str, Any]:
         """Stamp one existing USER or peer-TELL event from its send-receipt projection.

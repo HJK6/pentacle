@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 
 import pytest
+import pytest_asyncio
 
 from sessions import VerbError
 from store import UNASSIGNED, Store, effective_assignment
@@ -65,14 +66,16 @@ async def refused(ctl, msg):
     return exc.value
 
 
-@pytest.fixture
-def env(tmp_path, monkeypatch):
+@pytest_asyncio.fixture
+async def env(tmp_path, monkeypatch):
     class Env:
         pass
     e = Env()
     e.root = tmp_path / "memory"
     e.store = Store(":memory:")
     e.store.start()
+    import thread_registry
+    await e.store.submit(thread_registry.initialize)
     e.monkeypatch = monkeypatch
     yield e
     e.store.stop()

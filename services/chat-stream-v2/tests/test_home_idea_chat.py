@@ -122,6 +122,192 @@ async def seeded_start(h, dispatch, classify, publish, *, count=1, selection=STA
     return open_one
 
 
+def test_desk_discussions_with_registered_planner_ruling(tmp_path, monkeypatch):
+    from thread_organization import _operator_reference
+
+    async def journey(h, desk, dispatch, classify, publish):
+        pane = planner(h, tmp_path, monkeypatch)
+        open_one = await seeded_start(h, dispatch, classify, publish)
+        target = (await open_one("original"))["chat"]["stream_id"]
+        verb = "thread_ledger.setting.set"
+        key = "planner-ruling"
+        registry = h.server.operator_credential_registry
+        credential, envelope = registry.issue("pentacle")
+        async with operator(h, envelope) as client:
+            assert (await client.rpc(verb, name=SWITCH, value="off"))["value"] == "off"
+            sent = await client.rpc("send", to_stream_id=target, request_id=key, optimistic_id="preview",
+                                    text="Enable Home discussions")
+            assert sent["submission_confirmed"]
+        await h.filing.tick()
+        assert not await input_row(h, key)
+        assert await h.store.read_history(lambda c: _operator_reference(c, h.ledger, key, SEAT_A, registered=True))
+
+        async def audit():
+            return await h.store.read_feature(lambda c: [tuple(r) for r in c.execute("""
+                SELECT actor,actor_generation,old_value,new_value,ruling_message_id,reason
+                FROM v2_thread_status_setting_audit WHERE setting=? ORDER BY audit_id""", (SWITCH,))])
+
+        ruling = dict(name=SWITCH, value="enforce", ruling_message_id=key, reason="Approved")
+        for bad in (dict(reason=" "), dict(ruling_message_id="preview"), dict(ruling_message_id=None),
+                    dict(name=thread_tags.PROTECTED_HOME, value="off")):
+            assert (await desk(verb, **(ruling | bad)))["error_code"] == "thread_ledger_unauthorized"
+        async with seat(h, SEAT_B) as other:
+            assert (await other(verb, **ruling))["error_code"] == "thread_ledger_unauthorized"
+            denied = await other(verb, name=SWITCH, value="off", reason="Pause")
+            assert denied["error_code"] == "thread_ledger_unauthorized"
+        before = await audit()
+        assert before[-1] == ("operator:" + credential, None, "enforce", "off", None, "Direct operator setting")
+        await rpc(h, "setting.set", name=thread_tags.ENFORCE, value="off")
+        assert (await desk(verb, **ruling))["error_code"] == "home_discussion_policy_required"
+        assert (await rpc(h, "setting.get", name=SWITCH))["value"] == "off"
+        assert await audit() == before
+        await rpc(h, "setting.set", name=thread_tags.ENFORCE, value="on")
+        assert (await desk(verb, **dict(ruling, value="automatic")))["error_code"] == "thread_setting_invalid"
+        for _ in range(2):
+            enabled = await desk(verb, **ruling)
+            assert enabled.get("value") == "enforce", enabled
+        for change in (dict(reason="Changed"), dict(name=thread_tags.CLOSE_NOTICE, value="on")):
+            assert (await desk(verb, **(ruling | change)))["error_code"] == "thread_status_setting_conflict"
+        pause = dict(name=SWITCH, value="off", reason="Pause")
+        for bad in (dict(reason=" "), dict(ruling_message_id="missing")):
+            assert (await desk(verb, **(pause | bad)))["error_code"] == "thread_ledger_unauthorized"
+        for _ in range(2):
+            assert (await desk(verb, **pause))["value"] == "off"
+        assert (await desk(verb, **ruling))["error_code"] == "thread_status_setting_conflict"
+        registry.revoke(credential)
+        assert (await desk(verb, **ruling))["error_code"] == "thread_ledger_unauthorized"
+        assert await audit() == before + [(SEAT_A, h.gen[SEAT_A], "off", "enforce", key, "Approved"),
+                                          (SEAT_A, h.gen[SEAT_A], "enforce", "off", None, "Pause")]
+        assert pane.created == 1 and h.inputs_at(target) == 2
+
+    home(tmp_path, monkeypatch, journey)
+
+
+@pytest.mark.parametrize("case", ["card", "prompt", "hold", "custom", "note", "contradiction", "relay",
+                                  "title", "request", "options", "default", "owner", "proxy", "anonymous"])
+def test_desk_discussions_with_approval_answer(tmp_path, monkeypatch, case):
+    import sqlite3
+    from contextlib import closing
+    from test_question_contract_d3 import _ask
+    from test_thread_assets import services
+    from test_thread_direct import install_transcript
+    from test_thread_record import opened
+
+    async def journey(h, desk, dispatch, classify, publish):
+        h.ledger.questions_path = str(tmp_path / "notifications.db")
+        await rpc(h, "setting.set", name=thread_tags.ASSET_WRITES, value="on")
+        async with services(h, tmp_path) as (notify, _), seat(h, SEAT_B) as lead, operator(h, h.reader) as client:
+            h.server.handlers.update(notify.wire_handlers())
+            thread = await opened(h)
+            await rpc(h, "thread.lead.set", thread_id=thread, stream=SEAT_B)
+            qid = "approval"
+            ask = _ask(qid, SEAT_B, body="Approve the reviewed plan and turn on Home idea discussions "
+                       "once the instructions are ready?\n\nThe desk will start each discussion manually.",
+                       options=[dict(label="Approve and enable", value="enable"),
+                                dict(label="Keep discussions off", value="hold")])
+            envelope = ask["envelope"]
+            envelope.update(title="Enable Home idea discussions", allow_custom=True,
+                            card=dict(v=1, kind="approval", subkind="permission", recommended="enable"))
+            if case == "card":
+                envelope["title"] += " with the team-reviewed rule"
+            elif case == "title":
+                envelope["title"] += " on a test server only"
+            elif case == "request":
+                envelope["body"] = "Do not turn on Home idea discussions."
+            elif case == "options":
+                envelope["options"][0]["label"] = "Keep discussions off"
+            elif case == "default":
+                envelope["default_action"] = "enable"
+            asked = await lead("prompt.ask", thread_id=thread, from_stream_id=SEAT_B,
+                               envelope=envelope, actions=ask["actions"])
+            assert asked["type"] == "prompt.ask.ok", asked
+            nid = asked["question"]["notification_id"]
+            verb = "thread_ledger.setting.set"
+            args = dict(name=SWITCH, value="enforce", ruling_message_id="answer:" + qid, reason="Instructions ready")
+
+            async def refused(**changes):
+                reply = await desk(verb, **(args | changes))
+                assert reply.get("error_code") == "thread_ledger_unauthorized", reply
+
+            await refused()  # A recommendation on an open card is never a ruling.
+            if case == "prompt":
+                install_transcript(h, monkeypatch)
+                result = await client.rpc("prompt.answer", question_id=qid, selections=["enable"])
+                assert result["type"] == "prompt.answer.ok", result
+                assert await h.queue.drain_once(force=True) == 1
+                assert (await notify._db.call("get_agent_question", qid))["state"] == "consumed"
+            else:
+                respond = desk if case == "relay" else client.rpc
+                extra = {"custom": dict(custom_text="Wait"), "note": dict(note="Wait"),
+                         "contradiction": dict(choice=False),
+                         "relay": dict(actor_verified=True, actor_class="direct_operator")}.get(case, {})
+                result = await respond("notification.resolve", notification_id=nid, action_kind="yes_no",
+                                       by="operator", selections=["hold" if case == "hold" else "enable"], **extra)
+                assert result["type"] == "notification.resolve.ok", result
+            if case in ("owner", "proxy", "anonymous"):
+                # The question still carries a good answer, but the linked proof no longer agrees.
+                path = {"owner": "$.v2_answer_delivery.question_id", "proxy": "$.source",
+                        "anonymous": "$.actor_client"}[case]
+                with closing(sqlite3.connect(h.ledger.questions_path)) as db, db:
+                    db.execute("UPDATE notifications SET resolution=json_set(resolution,?,?) WHERE notification_id=?",
+                               (path, None if case == "anonymous" else "other", nid))
+            if case not in ("card", "prompt"):
+                await refused()
+                assert (await rpc(h, "setting.get", name=SWITCH))["value"] == "off"
+                assert not await h.store.read_feature(lambda c: c.execute(
+                    "SELECT 1 FROM v2_thread_status_setting_audit WHERE setting=?", (SWITCH,)).fetchone())
+                return
+            await refused(reason=" ")
+            await refused(value="off")
+            await refused(name=thread_tags.CLOSE_CHECK, value="on")
+            assert (await lead(verb, **args))["error_code"] == "thread_ledger_unauthorized"
+            await rpc(h, "setting.set", name=thread_tags.ENFORCE, value="off")
+            assert (await desk(verb, **args))["error_code"] == "home_discussion_policy_required"
+            await rpc(h, "setting.set", name=thread_tags.ENFORCE, value="on")
+            for _ in range(2):
+                reply = await desk(verb, **args)
+                assert reply.get("value") == "enforce", reply
+            rows = await h.store.read_feature(lambda c: [tuple(r) for r in c.execute(
+                "SELECT ruling_message_id,reason FROM v2_thread_status_setting_audit WHERE setting=?", (SWITCH,))])
+            assert rows == [("answer:" + qid, "Instructions ready")]
+            await refused(name=thread_tags.CLOSE_NOTICE, value="on")
+            assert (await desk(verb, name=SWITCH, value="off", reason="Pause"))["value"] == "off"
+            for alias in (qid, nid, "question:" + qid, "answer:" + nid):
+                await refused(ruling_message_id=alias)
+            assert (await desk(verb, **args))["error_code"] == "thread_status_setting_conflict"
+
+    home(tmp_path, monkeypatch, journey, enabled=False)
+
+
+@pytest.mark.parametrize("mode", ["observe", "on"])
+def test_desk_off_retires_a_marked_home_decision(tmp_path, monkeypatch, mode):
+    from test_thread_home_route import mark, saved, switch
+
+    async def journey(h, desk, dispatch, classify, publish):
+        await switch(h, mode)
+        assert (await classify(START))["error_code"] == "assistant_mark_required"
+        route = await input_row(h, "m0")
+        home_id = json.loads(route["route_json"])["home_thread_id"]
+        fields = dict(tags=["thread:" + home_id, "idea"], **mark())
+
+        async def decide(**extra):
+            return await desk("assistant.classify", dispatch_id=dispatch, request_id="classify:" + dispatch,
+                              inputs={"m0": fields | extra})
+
+        assert (await decide())["error_code"] == "home_decision_required"
+        assert (await decide(home_decision=START))["status"] == "committed"
+        assert (await publish(True))["event_id"]
+        assert (await saved(h, "m0"))["outcome"] == "none"
+        off = await desk("thread_ledger.setting.set", name=SWITCH, value="off", reason="Pause")
+        assert off.get("value") == "off", off
+        await rpc(h, "setting.set", name=SWITCH, value="enforce")
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT stopped FROM v2_home_discussions WHERE dispatch_id=?", (dispatch,)).fetchone()[0]) == "disabled"
+        assert (await saved(h, "m0"))["mode"] == mode and not h.tmux.inputs
+
+    home(tmp_path, monkeypatch, journey)
+
+
 @pytest.mark.parametrize("route", [None, CODEX])
 def test_claim_race_and_delayed_filing(tmp_path, monkeypatch, route):
     """Exercise the launch boundary with the default Claude and a configured Codex planner."""
@@ -601,9 +787,19 @@ def test_shared_ack_keeps_two_independent_openings(tmp_path, monkeypatch):
     home(tmp_path, monkeypatch, journey, count=2)
 
 
-@pytest.mark.parametrize("media_kind", ["voice", "excerpt", "image"])
-def test_source_media_and_first_open(tmp_path, monkeypatch, media_kind):
+@pytest.mark.parametrize("media_kind,letters", [
+    pytest.param("voice", 0, id="voice"),
+    pytest.param("excerpt", 0, id="excerpt"),
+    pytest.param("image", 0, id="image"),
+    ("image", 398),
+    ("image", 399),
+])
+def test_source_media_and_first_open(tmp_path, monkeypatch, media_kind, letters):
+    """The space after a caption is delivered, so it counts toward the 400 characters of a summary request."""
+    import message_summaries as summaries
+    from test_message_summaries import reference_in
     from test_thread_direct import native_event
+    caption = "x" * letters + " " if letters else ""
     voice = {"duration_s": 2.5}
     image = {"key": test_send_semantics.SHA, "mime": "image/png"}
     photo = media_kind == "image"
@@ -613,6 +809,8 @@ def test_source_media_and_first_open(tmp_path, monkeypatch, media_kind):
 
     async def check(h, desk, dispatch, classify, publish):
         pane = planner(h, tmp_path, monkeypatch)
+        if letters:
+            await rpc(h, "setting.set", name=thread_tags.MESSAGE_SUMMARY, value="on")
         open_one = await seeded_start(h, dispatch, classify, publish, selection=selection)
         result = await open_one("media")
         assert result.get("receipt_id"), result
@@ -621,7 +819,7 @@ def test_source_media_and_first_open(tmp_path, monkeypatch, media_kind):
             "SELECT * FROM v2_send_receipts WHERE receipt_id=? ORDER BY rowid DESC", (result["receipt_id"],)).fetchone())
         assert json.loads(row["attachments_json"]) == ([image] if photo else [])
         assert json.loads(row["meta_json"]).get("voice") == (voice if media_kind == "voice" else None)
-        assert row["display_text"] == ("" if photo else "Blue 🌊\n\nGreen" if media_kind == "excerpt" else WORDS)
+        assert row["display_text"] == (caption if photo else "Blue 🌊\n\nGreen" if media_kind == "excerpt" else WORDS)
         await native_event(h, target, "Consider a blue background.", "assistant", "first-answer")
         await h.filing.tick()
         async with operator(h, h.reader) as reader:
@@ -629,8 +827,18 @@ def test_source_media_and_first_open(tmp_path, monkeypatch, media_kind):
             assert sorted(r["subject_kind"] for r in page["entries"] if r["subject_kind"].startswith("direct_")) == [
                 "direct_message", "direct_reply"], page
         assert pane.created == 1 and h.inputs_at(target) == 1
+        if letters:
+            wire, = [text for name, text in h.tmux.inputs if name == target.split(":")[1]]
+            assert f"message: {caption}" in wire and wire.count("[summary-request-v1 ") == (letters == 399)
+            shown = await h.store.fetch_session_event_tail(target, limit=10)
+            assert [e["text"] for e in shown if e["kind"] == "USER"] == [caption]
+            assert "summary-request" not in json.dumps(shown)
+        if letters == 399:
+            auth = {"token_verified": True, "stream_id": target, "session_generation": result["chat"]["generation"]}
+            saved = await h.ledger.request(summaries.SAVE, {"reference": reference_in(wire), "text": "One point"}, auth)
+            assert saved["summary"] == {"text": "One point", "revision": 1}
 
-    home(tmp_path, monkeypatch, check, words="" if photo else WORDS, media=media)
+    home(tmp_path, monkeypatch, check, words=caption if photo else WORDS, media=media)
 
 
 def test_switching_off_stops_the_start_and_reenable_starts_nothing(tmp_path, monkeypatch):

@@ -186,9 +186,24 @@ def test_pin_snapshot_and_repin_payloads_use_existing_authenticated_transport(tm
         "--expected-pin-revision","2","--expected-pin-digest","a"*64,"--reason","reviewed"]+(["--reconcile-of",reconcile_of] if reconcile_of else []))
     assert args.func(args)==0
     payload,options=seen.pop()
-    assert payload["action"]=="repin" and options["timeout"]==330
+    assert payload["action"]=="repin" and options["timeout"]==415
     assert payload.get("reconcile_of")==reconcile_of
     assert not {"home","executable","profile_ref"}&payload.keys()
+
+
+def test_relogin_waits_as_long_as_the_move_it_can_run(monkeypatch):
+    from agent_orch import config,stream_id,wsclient
+    monkeypatch.setattr(config,"load_config",lambda:object())
+    monkeypatch.setattr(stream_id,"discover_leader_stream_id_short",lambda _:"host-a:front-desk")
+    seen=[]
+    async def rpc(config,payload,**kwargs): seen.append((payload,kwargs));return {"type":"account.ok"}
+    monkeypatch.setattr(wsclient,"account_once",rpc)
+    args=cli.build_parser().parse_args(["account","relogin","--host","host-a","--provider","claude","--account","primary",
+        "--login-generation","old","--new-generation","new","--operation-id","fresh","--supersede-repin","a"*64])
+    assert args.func(args)==0
+    payload,options=seen.pop()
+    assert payload["action"]=="relogin" and payload["supersede_repin"]=="a"*64
+    assert options=={"timeout":415}
 
 
 def test_duplicate_pin_json_refuses_before_rpc(tmp_path,monkeypatch):
@@ -243,7 +258,7 @@ def test_initial_activation_pair_and_readiness_inputs_reach_existing_transport(t
     assert args.func(args)==0
     payload,options=calls[0]
     assert payload["target_pin" if action=="repin" else "pin"]=={"schema":1,"revision":1}
-    assert options["timeout"]==330
+    assert options["timeout"]==(415 if action=="repin" else 330)
     assert not {"home","executable","profile_ref","binding"}&payload.keys()
     if action!="repin":assert payload["initial_parked_cells"]==[] and payload["expected_readiness_digest"]=="a"*64
 

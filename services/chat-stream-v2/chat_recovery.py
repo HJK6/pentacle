@@ -19,7 +19,7 @@ DDL = '''CREATE TABLE IF NOT EXISTS v2_chat_checkpoints (
     generation TEXT NOT NULL, session_created_at TEXT NOT NULL, provider TEXT NOT NULL,
     pane_pid TEXT NOT NULL, native_session_id TEXT NOT NULL, file_digest TEXT NOT NULL,
     origin_offset INTEGER NOT NULL, ack_offset INTEGER NOT NULL,
-    recorded_at REAL NOT NULL, recovery_head TEXT)'''
+    recorded_at REAL NOT NULL, recovery_head TEXT, proven_offset INTEGER)'''
 SOURCE_FIELDS = ('stream_id', 'provider', 'generation', 'session_created_at',
                  'pane_pid', 'native_session_id', 'file_digest')
 RANGE_FIELDS = ('start', 'end', 'digest')
@@ -46,6 +46,9 @@ def source_valid(source, host):
 def bind_live_conn(conn, host, sources):
     """Issue/advance proof only after live appends have committed, before ACK.
 
+    `ack_offset` is the furthest place reported. `proven_offset` moves only when the
+    report begins at or before it: up to there nothing is missing. A row of a version
+    without it has none until its next resend is accepted.
     A crash between append and this update can only cause deduplicated replay.
     Generation, pane and native source are checked again at transaction time.
     """
@@ -110,19 +113,27 @@ def bind_live_conn(conn, host, sources):
                 if head is None or head['cursor'] != json.loads(head['fixed'])['end']:
                     result['status'] = 'recovery_pending'
                     continue
+            # `append_session_events_lifecycle_cas` in store.py leaves out a Claude record of a session the seat
+            # has left, by this same condition: such a report is bound but proves nothing.
+            native, current = source['native_session_id'], str(row['claude_session_id'] or '')
+            left = (source['provider'] == 'claude' and native != current
+                    and native in str(row['claude_session_lineage'] or '').split(','))
+            proven = source['start_offset'] if left else source['next_offset']
             if prior is None:
                 token = uuid.uuid4().hex
                 conn.execute('''INSERT INTO v2_chat_checkpoints
                     (checkpoint_id,host,session_name,generation,session_created_at,provider,pane_pid,
-                    native_session_id,file_digest,origin_offset,ack_offset,recorded_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''', (token, host, name, source['generation'],
+                    native_session_id,file_digest,origin_offset,ack_offset,recorded_at,proven_offset)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''', (token, host, name, source['generation'],
                     source['session_created_at'], source['provider'], source['pane_pid'],
                     source['native_session_id'], source['file_digest'], source['start_offset'],
-                    source['next_offset'], time.time()))
+                    source['next_offset'], time.time(), proven))
             else:
                 token = prior['checkpoint_id']
-                conn.execute('UPDATE v2_chat_checkpoints SET ack_offset=MAX(ack_offset,?) WHERE checkpoint_id=?',
-                             (source['next_offset'], token))
+                conn.execute('''UPDATE v2_chat_checkpoints SET ack_offset=MAX(ack_offset,:end), proven_offset=
+                    CASE WHEN :start<=proven_offset THEN MAX(proven_offset,:proven) ELSE proven_offset END
+                    WHERE checkpoint_id=:token''', {'start': source['start_offset'], 'end': source['next_offset'],
+                                                    'proven': proven, 'token': token})
             store_usage.history_bind_identity_conn(conn, host, name, source['generation'],
                 native_session_id=source['native_session_id'], digest=source['file_digest'])
             result.update(status='bound', checkpoint_id=token, **{k: source[k] for k in SOURCE_FIELDS})
@@ -209,7 +220,8 @@ def append_recovery_conn(conn, host, batches, insert):
                             or predecessor != {'range_id': head['range_id'], 'end': prior_fixed['end'],
                                                'digest': prior_fixed['digest']}):
                         continue
-                cursor = fixed['start']
+                # What is proven need not come again: the answer names this place, and the satellite goes on there.
+                cursor = max(fixed['start'], min(fixed['end'], row['proven_offset'] or 0))
             result['status'] = 'recovery_range_invalid'
             if lo > cursor:
                 continue
@@ -243,8 +255,10 @@ def append_recovery_conn(conn, host, batches, insert):
             cursor = max(cursor, hi)
             conn.execute('UPDATE v2_chat_recovery_ranges SET cursor=? WHERE checkpoint_id=? AND range_id=?',
                          (cursor, row['checkpoint_id'], range_id))
-            conn.execute('UPDATE v2_chat_checkpoints SET ack_offset=MAX(ack_offset,?) WHERE checkpoint_id=?',
-                         (cursor, row['checkpoint_id']))
+            # Ranges follow each other without a gap, so the cursor of an accepted one is proven too.
+            conn.execute('UPDATE v2_chat_checkpoints SET ack_offset=MAX(ack_offset,?), '
+                         'proven_offset=MAX(COALESCE(proven_offset,0),?) WHERE checkpoint_id=?',
+                         (cursor, cursor, row['checkpoint_id']))
             result.update(status='drained' if cursor == fixed['end'] else 'pending',
                           through=cursor, inserted=inserted)
     return results

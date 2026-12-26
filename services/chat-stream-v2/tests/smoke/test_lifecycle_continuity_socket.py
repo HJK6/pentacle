@@ -40,6 +40,8 @@ COMMAND = "echo READY; echo '⏵⏵ bypass permissions'; echo '❯'; exec sleep 
 async def daemon(tmp_path, *, with_reconciler=False, restart=False, keep_panes=False):
     store = Store(str(tmp_path / "sessions.db"))
     store.start()
+    import thread_registry
+    await store.submit(thread_registry.initialize)
     tmux = Tmux()
     sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux, specs=RouteProbeSpecs.rooted(tmp_path, SPEC))

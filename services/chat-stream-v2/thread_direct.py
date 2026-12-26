@@ -246,6 +246,10 @@ def _source(conn, ledger, thread_id, actor):
                 original = {"stream_id": attempt["stream_id"], "request_id": attempt["send_key"],
                             "receipt_id": receipt["receipt_id"], "text": receipt["display_text"],
                             "confirmed": bool(receipt["submission_confirmed"])}
+        if original:
+            from message_summaries import annotate_rows
+            from send_metadata import message_reference
+            annotate_rows(conn, ledger.store, [(message_reference(original["stream_id"], original["request_id"]), original)])
         if not views and original and original["confirmed"]:
             title = " ".join(original["text"].split())[:80]
         latest = attempts[-1]

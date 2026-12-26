@@ -71,6 +71,8 @@ def test_composed_visibility(monkeypatch, tmp_path, source_visibility, requested
     async def run():
         store = Store(":memory:")
         store.start()
+        import thread_registry
+        await store.submit(thread_registry.initialize)
         try:
             tmux = RecordingTmux()
             sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
@@ -180,6 +182,8 @@ async def scheduled_fixture(monkeypatch, tmp_path, *, recovery_spec=FD_SPEC, spe
 
     store = Store(":memory:")
     store.start()
+    import thread_registry
+    await store.submit(thread_registry.initialize)
     tmux = RecordingTmux()
     tmux.store = store
     sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
@@ -532,6 +536,8 @@ def test_genuine_daff_hides_without_rewriting_request_identity(monkeypatch, tmp_
     async def run():
         store = Store(":memory:")
         store.start()
+        import thread_registry
+        await store.submit(thread_registry.initialize)
         try:
             tmux = RecordingTmux()
             sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")

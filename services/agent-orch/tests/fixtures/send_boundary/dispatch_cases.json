@@ -79,6 +79,17 @@
     "not_applicable": null
   },
   {
+    "command": "summary",
+    "argv": [
+      "summary",
+      "message-fixture@node-a:chat",
+      "Fixture point"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger tag add",
     "argv": [
       "thread-ledger",

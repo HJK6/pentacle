@@ -45,6 +45,7 @@ def test_empty_overview_only_advertises_public_start_when_authorized(tmp_path, m
 
     async def journey(h):
         await prepare(h)
+        await enable(h, "off")
         async with clients(h, tmp_path) as ((_, sender), (_, phone)):
             for device in (sender, phone):
                 async with operator(h, device) as client:
@@ -72,6 +73,7 @@ def test_lost_first_reply_then_lookup_only(tmp_path, monkeypatch, mobile_first):
 
     async def journey(h):
         ledger, _ = await prepare(h)
+        await enable(h, "off")
         async with clients(h, tmp_path) as devices:
             actor, sender = devices[int(mobile_first)]
             _, reader = devices[int(not mobile_first)]
@@ -407,7 +409,8 @@ def test_current_audience_and_origin_proof(tmp_path, monkeypatch):
                 await hidden()
                 ledger.public_append_standing_checker = None
                 with monkeypatch.context() as patch:
-                    patch.setattr(ledger, "_composite", SimpleNamespace(config=SimpleNamespace(stream_id="else:home")))
+                    patch.setattr(ledger, "_composite", SimpleNamespace(enabled=True,
+                                                                       config=SimpleNamespace(stream_id="else:home")))
                     await hidden()
 
                 def damage(conn, kind):

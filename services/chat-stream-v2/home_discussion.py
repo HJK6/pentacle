@@ -2,7 +2,9 @@
 import asyncio
 import hashlib
 import json
+import re
 
+from _shared.operator_auth import CLIENT_KINDS
 import thread_chat
 import thread_direct
 import thread_home
@@ -16,6 +18,88 @@ from store_lifecycle_authority import configured, effective
 
 def enabled(conn):
     return tags.setting(conn, tags.HOME_DISCUSSIONS) != "off"
+
+
+_APPROVAL_TITLE = re.compile(r"Enable Home idea discussions(?: with the [A-Za-z0-9]+-reviewed rule)?")
+_APPROVAL_REQUEST = re.compile(r"Approve the reviewed plan and turn on Home idea discussions "
+                               r"once the instructions are ready\?(?:\s|$)")
+_APPROVAL_OPTIONS = [{"label": "Approve and enable", "value": "enable"},
+                     {"label": "Keep discussions off", "value": "hold"}]
+
+
+def approved_setting(conn, ledger, question_id):
+    """Check the immutable thread question and its resolution in one specialist snapshot."""
+    import thread_public_append
+
+    with tags.open_questions(ledger.questions_path) as db:
+        db.execute("BEGIN")
+        q = dict(tags.question_row(db, question_id) or {})
+        if q.get("state") not in ("answered", "consumed"):
+            return False
+        notice = dict(db.execute("SELECT * FROM notifications WHERE notification_id=?",
+                                 (q["notification_id"],)).fetchone() or {})
+    if notice.get("producer") != "agent_question.v1" or notice.get("state") != "answered":
+        return False
+    producer = q["producer_stream_id"]
+    if (not q["origin_thread_id"] or not q["producer_session_generation"]
+            or not producer or producer != notice["answer_to_stream_id"]
+            or thread_direct.reserved_name(producer) or thread_direct.membership(conn, producer)
+            or not q["answered_at"] or q["answered_at"] != notice["resolved_at"]
+            or not q["dedup_key"] or q["dedup_key"] != notice["dedup_key"]):
+        return False
+    thread_public_append.desk_cleanup_sources(conn, ledger, q["origin_thread_id"])
+    envelope = json.loads(q["envelope"])
+    answer = json.loads(q["answer"])
+    required = ("schema_version", "question_id", "created_at", "answered_at", "producer_stream_id",
+                "producer_session_generation", "dedup_key")
+    if (q["schema_version"] != 1 or any(envelope.get(k) != q[k] for k in required)
+            or any(k in envelope and envelope[k] != q[k] for k in ("origin_thread_id", "notification_id"))
+            or envelope.get("answer") != answer or envelope.get("_assistant_composite_question_proxy")):
+        return False
+    if (envelope.get("title") != notice["title"] or envelope.get("body") != notice["body"]
+            or not _APPROVAL_TITLE.fullmatch(notice["title"]) or not _APPROVAL_REQUEST.match(notice["body"])
+            or envelope.get("response_mode") != "single_choice" or envelope.get("allow_custom") is not True
+            or envelope.get("default_action") is not None or envelope.get("options") != _APPROVAL_OPTIONS
+            or envelope.get("card") != dict(v=1, kind="approval", subkind="permission", recommended="enable")):
+        return False
+    actions = [dict(kind="yes_no", action_id=f"a{i}", choice=i == 0, label=option["label"],
+                    value=dict(schema_version=1, question_id=question_id, answer=option["value"]))
+               for i, option in enumerate(_APPROVAL_OPTIONS)]
+    return (json.loads(notice["actions"]) == actions
+            and _approved_answer(q, answer, json.loads(notice["resolution"]), actions[0]))
+
+
+def _approved_answer(q, answer, resolution, action):
+    from _shared.notifications_store import _canonical_resolution_intent
+
+    # The v2 daemon stamps these fields from the authenticated connection. It
+    # records the operator's client kind, not a credential for later revalidation.
+    client = answer.get("actor_client")
+    if client not in CLIENT_KINDS or answer.get("claimed_by") != resolution.get("claimed_by"):
+        return False
+    for record in (answer, resolution):
+        if (record.get("actor_class") != "direct_operator" or record.get("actor_verified") is not True
+                or record.get("actor_stream_id") is not None or record.get("actor_client") != client
+                or record.get("by") != "operator" or record.get("at") != q["answered_at"]
+                or record.get("action_kind") != "yes_no" or record.get("action_id") != action["action_id"]
+                or record.get("choice") is not True or record.get("selections") != ["enable"]
+                or any(record.get(k) is not None for k in ("custom_text", "note", "text", "source"))):
+            return False
+    # notification.resolve stores the selection alone. prompt.answer also
+    # copies the action's value and label into the resolution.
+    value = resolution.get("value")
+    if (value not in (None, action["value"]) or answer.get("value") != value
+            or resolution.get("label") != (action["label"] if value else None)
+            or answer.get("label") != (action["label"] if value else "yes_no")
+            or answer.get("notification_id") != q["notification_id"]):
+        return False
+    intent = _canonical_resolution_intent(
+        notification_id=q["notification_id"], action_id=action["action_id"], action_kind="yes_no",
+        choice=True, value=value, selections=["enable"], text=None, custom_text=None, note=None)
+    owner = dict(schema="v2_notification_answer_v1", question_id=q["question_id"],
+                 notification_id=q["notification_id"], producer_stream_id=q["producer_stream_id"],
+                 producer_session_generation=q["producer_session_generation"], canonical_intent=intent)
+    return resolution.get("canonical_intent") == intent and resolution.get("v2_answer_delivery") == owner
 
 
 def _line(value):

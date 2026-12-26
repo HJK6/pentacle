@@ -249,14 +249,15 @@ def correct(conn, ledger, stream, message, ids, spec):
     if current is None:
         _store_answer(conn, stream, message, answer, reason)
         return
-    if ids == [current["thread_id"]] and answer == "leads":
+    same_thread = ids == [current["thread_id"]]
+    if same_thread and answer == "leads":
         return
     if _acknowledged(conn, stream, message):
         raise ValueError("thread_duty_acknowledged")
     route = _route(conn, stream, message)
     _store_answer(conn, stream, message, answer, reason)
     if not admits(mode(conn), "desk") or _select(conn, ledger.store, route, ids, answer, reason) is not None:
-        give_back(conn, ledger, stream, message, "wrong_mark")
+        give_back(conn, ledger, stream, message, reason if same_thread else "wrong_mark")
         return
     lead, _ = _eligible(conn, stream, ids[0])
     _move(conn, route, current, ids[0], lead)
@@ -304,7 +305,8 @@ def landed(conn, store, route):
 # --- copies and moves -------------------------------------------------------
 
 def _copy(conn, route, thread_id, lead, now, *, holds, acknowledged=False):
-    from send_metadata import voice_context_dispatch_block, voice_context_from_route
+    from message_summaries import rule
+    from send_metadata import message_reference, summary_request_block, voice_context_dispatch_block, voice_context_from_route
     from thread_lead_delivery import PREFIX, copy_text
 
     stream, message = route["stream_id"], route["input_identity"]
@@ -315,7 +317,8 @@ def _copy(conn, route, thread_id, lead, now, *, holds, acknowledged=False):
         (notice_id,stream_id,message_id,thread_id,lead_stream_id,lead_generation,duty,sent_at) VALUES (?,?,?,?,?,?,?,?)""",
         (notice, stream, message, thread_id, lead["stream_id"], lead["generation"], int(holds), now))
     thread = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?", (stream, thread_id)).fetchone()
-    text = copy_text(route, thread, "lead" if holds else "assistant", marked=True)
+    block = summary_request_block(route["body"], message_reference(stream, message), rule(conn, stream)) if holds else ""
+    text = copy_text(route, thread, "lead" if holds else "assistant", block, marked=True)
     if acknowledged:
         text += "\nAn earlier lead already acknowledged this message. Send only the final."
     text += voice_context_dispatch_block(voice_context_from_route(dict(route)))

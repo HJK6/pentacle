@@ -270,8 +270,10 @@ ASKER = 'fixture:v2-test'
 async def _question_handoff(tmp_path, body):
     from notification_answer_fixture import fixture
     from spawnctl import SpawnCtl
+    import thread_registry
     async with fixture(tmp_path, host='fixture') as env:
         notify, queue, comms, provider, sessions, store = env
+        await store.submit(thread_registry.initialize)
         # The answer fixture's pane fake only pastes; lend it the lifecycle fake's close-path verbs.
         from test_lifecycle_authority import IdleTmux
         panes = IdleTmux()

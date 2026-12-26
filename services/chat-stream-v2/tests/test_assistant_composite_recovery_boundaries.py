@@ -44,7 +44,7 @@ def test_real_ledger_report_completes_before_close_and_wakes_once(delegated, ter
             await sessions.refresh()
             ledger = Ledger(store, sessions=sessions)
             closed = []
-            async def close_after_completion(row):
+            async def close_after_completion(row, **_kwargs):
                 current = await store.get_assistant_composite_lane(stream_id=STREAM, lane_id=lane)
                 assert current['phase'] == 'completed'
                 closed.append(row['report_id'])

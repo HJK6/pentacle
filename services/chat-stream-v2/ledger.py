@@ -21,6 +21,7 @@ backoff on failure; kill switch `--disable-nudges`.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
@@ -554,14 +555,14 @@ class Ledger:
         if before_close is not None:
             await before_close(reply)
         auto_close = await self._self_close_on_completion(row)
-        close_requested = bool(msg.get("terminate") or msg.get("close_on_ingest") or auto_close)
-        if close_requested:
+        asked = bool(msg.get("terminate") or msg.get("close_on_ingest"))
+        if asked or auto_close:
             close_msg = msg if not auto_close else {**msg, "close_on_ingest": True}
             refusal = await self._terminate_refusal(row, close_msg)
             if refusal is not None:
                 reply.update(refusal)
             else:
-                reply.update(await self._terminate_after_report(row))
+                reply.update(await self._terminate_after_report(row, automatic=not asked))
         return reply
 
     async def _self_close_on_completion(self, row: dict[str, Any]) -> bool:
@@ -960,14 +961,20 @@ class Ledger:
         # v1's report.error shape: error_code + error_message (+ schema_violations).
         return VerbError(code, message, error_message=message, report_id=report_id, **extra)
 
-    async def _terminate_after_report(self, row: dict[str, Any]) -> dict[str, Any]:
-        """Close the reporting stream once its report is durable."""
+    async def _terminate_after_report(self, row: dict[str, Any], *, automatic: bool = False) -> dict[str, Any]:
+        """Close the reporting stream once its report is durable. An `automatic`
+        close, which the report did not ask for, spares leads and parents."""
         host, name = self.sessions.split(row["from_stream_id"])
+        generation = row.get("session_generation")
+        guard = functools.partial(self.sessions.guard_automatic_close, generation=generation) if automatic else None
         try:
             result = await self.sessions.close(host, name, "report_terminate",
-                                               expected_generation=row.get("session_generation"),
-                                               operator_guard=True)
+                                               expected_generation=generation,
+                                               operator_guard=True, admission_guard=guard, automatic=automatic)
         except VerbError as exc:
+            if automatic:
+                log.info("report-time self-close skipped stream=%s reason=%s",
+                         row["from_stream_id"], exc.extra.get("cause") or exc.code)
             return {"closed": False, "close_error": str(exc), "close_error_code": exc.code, **exc.extra}
         except Exception as exc:  # noqa: BLE001 - a failed close never voids the report
             log.exception("report --terminate close failed stream=%s", row["from_stream_id"])

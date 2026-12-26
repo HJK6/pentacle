@@ -88,6 +88,8 @@ async def fixture(tmp_path, *, tmux=None, authority=False, questions=False, bind
                   front_desk=False, account_alias=None):
     db = tmp_path / "sessions.db"
     store = Store(str(db)); store.start()
+    import thread_registry
+    await store.submit(thread_registry.initialize)
     if legacy_watch_custody:
         # Exercise manual restoration against a daemon predating custody transfer.
         update = store.update_session

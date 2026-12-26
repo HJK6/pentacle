@@ -131,6 +131,7 @@ def test_desk_initial_filing_on_v2_without_evolution(tmp_path):
 
     async def body(h):
         await configure(h)
+        await rpc(h, "setting.set", name="thread.append.v2.enabled", value="off")
         await h.store.submit(lanes)
         desk = auth(h)
         tid = (await command(h, "open", caller=desk, title="Release"))["thread_id"]

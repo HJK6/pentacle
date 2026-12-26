@@ -14,10 +14,11 @@ ACTOR = "thread-resume"
 log = logging.getLogger(__name__)
 
 
-def continues(conn, tid, stream, sequence, original, current, *, through=None):
+def predecessors(conn, tid, stream, sequence, original, current, *, through=None):
     """Only uninterrupted service resume events extend an opening or desk decision."""
+    previous = []
     if original == current:
-        return through is None or through == sequence
+        return previous if through is None or through == sequence else None
     for event in conn.execute(f"""SELECT b.sequence,b.operation,b.actor,b.actor_generation,l.*
             FROM v2_thread_events b LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
             LEFT JOIN v2_thread_lead_events l USING(sequence)
@@ -26,11 +27,16 @@ def continues(conn, tid, stream, sequence, original, current, *, through=None):
         if (event["operation"] != "lead_set" or event["actor"] != ACTOR or event["actor_generation"] is not None
                 or event["previous_stream_id"] != stream or event["lead_stream_id"] != stream
                 or event["previous_generation"] != original or not event["lead_generation"]):
-            return False
+            return None
+        previous.append(original)
         original = event["lead_generation"]
         if original == current:
-            return through is None or through == event["sequence"]
-    return False
+            return previous if through is None or through == event["sequence"] else None
+    return None
+
+
+def continues(conn, tid, stream, sequence, original, current, *, through=None):
+    return predecessors(conn, tid, stream, sequence, original, current, through=through) is not None
 
 
 def successor(conn, tid, sequence, lead):
@@ -56,6 +62,20 @@ def _verified(conn, stream, old, new, receipt):
                 return False
         elif seat["provider"] != "codex":
             return False
+    except (TypeError, ValueError):
+        return False
+    return same_session(conn, stream, [old, new], seat=seat)
+
+
+def same_session(conn, stream, generations, *, seat=None):
+    """Verify consecutive history, including any identity learned after a resume."""
+    if seat is None:
+        seat = _seat_conn(conn, stream)
+    if (not seat or seat["provider"] not in {"claude", "codex"} or len(generations) < 2
+            or seat["session_generation"] != generations[-1]):
+        return False
+    new = generations[-1]
+    try:
         # Older Codex receipts name only the new generation. The observer must
         # belong to it. No retained identity may contradict the current transcript.
         if seat["provider"] == "codex":
@@ -75,16 +95,13 @@ def _verified(conn, stream, old, new, receipt):
         return False
     rows = conn.execute("""SELECT generation,provider,created_at,closed_at,native_session_id
         FROM v2_session_generation_history WHERE host=? AND session_name=?
-        ORDER BY rowid DESC LIMIT 2""", stream.split(":", 1)).fetchall()
-    if len(rows) != 2:
-        return False
-    latest, prior = rows
-    return (latest["generation"] == new and prior["generation"] == old
-            and latest["provider"] == prior["provider"] == seat["provider"]
-            and latest["closed_at"] is None and prior["closed_at"]
-            and prior["created_at"] <= prior["closed_at"] <= latest["created_at"]
-            and prior["native_session_id"] in (None, native)
-            and latest["native_session_id"] in (None, native))
+        ORDER BY rowid DESC LIMIT ?""", (*stream.split(":", 1), len(generations))).fetchall()
+    rows.reverse()
+    return ([r["generation"] for r in rows] == generations and rows[-1]["closed_at"] is None
+            and all(r["provider"] == seat["provider"] and r["native_session_id"] in (None, native)
+                    for r in rows)
+            and all(a["closed_at"] and a["created_at"] <= a["closed_at"] <= b["created_at"]
+                    for a, b in zip(rows, rows[1:])))
 
 
 def reconcile(conn, parent, after, end, *, probe):

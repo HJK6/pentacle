@@ -98,7 +98,7 @@ class AccountExecutor:
             args += ["--reconcile-json",canonical(reconcile)]
         try:
             code, output = await self.hosts.run_command(account.host, *args,
-                timeout=320 if action in {"enroll","repin","repin-reconcile"} else 200 if action in {"observe","observe-lineage","observe-bound"} else 100)
+                timeout=405 if action in {"repin","repin-reconcile"} else 320 if action=="enroll" else 200 if action in {"observe","observe-lineage","observe-bound"} else 100)
             if len(output) > 65536: raise AccountError("account_host_response_invalid")
             result = json.loads(output)
         except AccountError: raise

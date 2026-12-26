@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 import json
 
+from send_metadata import message_reference, summary_request_block
 from store_routing import _member_finalized_conn, _ORDINARY_INPUT
 import thread_delivery_resolver as resolver
 import thread_leads as leads
@@ -58,7 +59,7 @@ def first_tags(conn, stream_id, *, classified=False, store=None):
         admit(conn, stream_id, message_id, thread_id, tags.timestamp(), classified=classified, store=store)
 
 
-def copy_text(route, thread, who, *, marked=False):
+def copy_text(route, thread, who, summary_block="", *, marked=False):
     count = len(json.loads(route["attachments_json"]))
     ending = f"{duty.assistant_title()} answers this message."
     if who == "lead":
@@ -67,7 +68,7 @@ def copy_text(route, thread, who, *, marked=False):
     return (f"Thread {thread['thread_id']} · {thread['title']}\n"
             f"Operator message {route['input_identity']} sent {route['created_at']} · "
             f"{count} attachment{'' if count == 1 else 's'}\n"
-            f"{route['body']}\n{ending}")
+            f"{route['body']}\n{ending}{summary_block}")
 
 
 def _resolve(conn, subject, thread_id, lead):
@@ -120,7 +121,9 @@ def admit(conn, stream_id, message_id, thread_id, now, *, classified=False, stor
     record(None, seat, notice, assignment)
     if assignment[0] == "lead":
         duty.project_turn(conn, route)
-    subscriptions.notify(conn, notice, subject, seat, copy_text(route, thread, assignment[0]),
+    from message_summaries import rule
+    block = summary_request_block(route["body"], message_reference(stream_id, message_id), rule(conn, stream_id))
+    subscriptions.notify(conn, notice, subject, seat, copy_text(route, thread, assignment[0], block),
                          kind="thread_delivery", event=("operator_message", ""), path="thread_lead")
 
 

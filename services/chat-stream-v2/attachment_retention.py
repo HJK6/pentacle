@@ -23,6 +23,7 @@ OWNER_COLUMNS = {
     'v2_assistant_composite_operations': ('payload_json', 'evidence_refs_json'),
     'v2_schedules': ('prompt_blob_id',),
     'v2_send_receipts': ('attachments_json',),
+    'v2_chat_videos': ('still_upload_id', 'still_sha256'),
     'v2_reports': None,
 }
 

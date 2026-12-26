@@ -22,6 +22,8 @@ async def activate(h, protection="on", append="on"):
                 thread_tags.set_setting(conn, name, value)
         await h.store.submit(update)
 
+    # Setting kinds can start filing before this fixture boots its ledger.
+    await h.store.submit(thread_tags.initialize)
     await setting(thread_tags.KINDS, "goal,lane,thread")
     await setting(thread_tags.APPEND_V2, append)
     await setting(thread_tags.LEGACY_CUTOFF, "on")

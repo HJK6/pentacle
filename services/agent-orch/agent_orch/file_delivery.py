@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -23,6 +24,7 @@ from _shared.chat_attachment_types import (
     ATTACHMENT_MAX_BYTES, CHAT_ATTACHMENT_PURPOSE, AttachmentError,
     sanitized_filename, validated_media_type,
 )
+from _shared.chat_video_types import PIECE_MAX_BYTES, is_video_id, is_video_name, video_filename
 
 _RECEIPT_FIELDS = ('upload_id', 'blob_sha', 'bytes', 'media_type', 'filename',
     'uploader', 'generation', 'uploaded_at', 'auth_kind', 'seat_stream_id',
@@ -31,6 +33,7 @@ _SECRET_DIRS = ('.ssh', '.aws', '.gnupg', '.azure', '.kube', '.agent-orch',
     '.config/pentacle-stream', '.config/pentacle', '.config/agent-orch',
     '.config/dot', '.config/gcloud', '.config/gh', '.config/op',
     'Library/Keychains')
+_SENTENCES = {'video_required': 'Only an MP4 or MOV video goes to --own or --thread.'}
 
 
 class _ShipmentSelection(argparse.Action):
@@ -76,6 +79,11 @@ def owed_targets(args):
     return payload
 
 
+#: What only a publication to the assistant chat can carry.
+_PUBLICATION_OPTIONS = ('note_type', 'ref', 'why', 'tags', 'none_reason', 'reply_to_question_id', 'response_state',
+    'evidence_refs_json', 'owes', 'owes_due', 'owes_lane', 'closes', 'updates', 'expected_revision')
+
+
 def _nonempty(value, limit=512):
     return isinstance(value, str) and 0 < len(value) <= limit and value == value.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in value)
 
@@ -112,7 +120,9 @@ def guarded_path(value):
     return canonical
 
 
-def bounded_read(value, limit):
+@contextmanager
+def guarded_open(value):
+    """The regular file at a checked path, open for reading."""
     path = guarded_path(value)
     # Walk resolved components using directory descriptors. Replacing a parent
     # with a symlink between validation and open fails closed.
@@ -126,18 +136,78 @@ def bounded_read(value, limit):
     finally:
         os.close(directory)
     with os.fdopen(fd, 'rb') as handle:
-        before = os.fstat(handle.fileno())
-        if not stat.S_ISREG(before.st_mode):
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise AttachmentError('file_not_regular')
-        if before.st_size > limit:
+        yield handle
+
+
+def _file_state(handle):
+    found = os.fstat(handle.fileno())
+    return found.st_size, found.st_mtime_ns, found.st_ctime_ns
+
+
+def bounded_read(value, limit):
+    with guarded_open(value) as handle:
+        before = _file_state(handle)
+        if before[0] > limit:
             raise AttachmentError('attachment_too_large')
         data = handle.read(limit + 1)
-        after = os.fstat(handle.fileno())
         if len(data) > limit:
             raise AttachmentError('attachment_too_large')
-        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        if _file_state(handle) != before:
             raise AttachmentError('file_changed')
     return data
+
+
+def _upload_video(args, filename, load_config, upload_video_once):
+    """Send a film from its one open file, a piece at a time. The daemon judges and prepares it."""
+    with guarded_open(args.path) as handle:
+        before = _file_state(handle)
+        if not before[0]:
+            raise AttachmentError('empty_file')
+
+        def pieces():
+            handle.seek(0)
+            while piece := handle.read(PIECE_MAX_BYTES):
+                yield piece
+            # Raised before the upload is finished, so a mixed film is never kept.
+            if _file_state(handle) != before:
+                raise AttachmentError('file_changed')
+
+        def digest():
+            handle.seek(0)
+            return hashlib.file_digest(handle, 'sha256').hexdigest()
+        # A retry with the same request ID finds the same film, so its message stays the same too.
+        return asyncio.run(upload_video_once(load_config(), pieces, size=before[0], filename=filename, digest=digest,
+            request_key=getattr(args, 'upload_request_id', None) or getattr(args, 'request_id', None),
+            timeout=args.timeout))
+
+
+def _refused(kind, response, **fields):
+    """A refusal line. The daemon's words about a video are made to be shown, others are not echoed."""
+    code = response.get('error_code') if isinstance(response, dict) else None
+    if not isinstance(code, str) or not re.fullmatch(r'[a-z_]{1,80}', code):
+        code = 'send_failed'
+    if code.startswith('chat_video_') and isinstance(response.get('error'), str):
+        fields['error'] = response['error'][:200]
+    _print({'type': kind, 'error_code': code, **fields})
+    return 1
+
+
+def _post_video(args, upload_id, config, assistant_once):
+    """A film in the seat's own chat, or in a thread it leads."""
+    request_id, caption = args.request_id or 'send-file:' + upload_id, args.caption.strip()
+    if args.own:
+        payload = {'type': 'chat_video.post', 'request_id': request_id, 'video_id': upload_id, 'caption': caption}
+    else:
+        payload = {'type': 'thread_ledger.thread.post', 'thread_id': args.thread, 'message': caption,
+                   'key': 'video:' + hashlib.sha256(request_id.encode()).hexdigest(), 'attachment_ids': [upload_id]}
+    response = asyncio.run(assistant_once(config, payload, timeout=args.timeout))
+    if not isinstance(response, dict) or response.get('type') != payload['type'] + '.ok':
+        return _refused(payload['type'] + '.error', response, upload_id=upload_id)
+    _print({'type': response['type'], 'upload_id': upload_id,
+            **{field: response[field] for field in ('event_id', 'duplicate', 'publication_key') if field in response}})
+    return 0
 
 
 def receipt_upload_id(value):
@@ -184,7 +254,7 @@ def _print(value):
     print(json.dumps(value, separators=(',', ':')))
 
 
-def run(args, *, load_config, upload_blob_once, assistant_once):
+def run(args, *, load_config, upload_blob_once, assistant_once, upload_video_once=None):
     try:
         sources = [getattr(args, k, None) for k in ('path', 'upload_id', 'from_receipt')]
         # A link to a catalog dashboard may be published with no file.
@@ -193,6 +263,8 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             raise AttachmentError('file_source_required')
         target = getattr(args, 'to', None)
         proactive = getattr(args, 'proactive', False)
+        thread = getattr(args, 'thread', None)
+        placed = getattr(args, 'own', False) or thread is not None
         correlation = {k: getattr(args, k, None) for k in
             ('dispatch_id', 'reply_to_message_id', 'publish_kind', 'request_id')}
         selector = getattr(args, 'reply_set', None)
@@ -224,6 +296,14 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
                 correlation['request_id'] = 'publish:' + correlation['dispatch_id']
             if not _nonempty(correlation['request_id'], 1024):
                 raise AttachmentError('publish_request_id_required')
+        elif placed:
+            if thread is not None and not re.fullmatch(r'thr-[0-9a-f]{32}', thread):
+                raise AttachmentError('thread_id_invalid')
+            if (any(correlation[k] for k in ('dispatch_id', 'reply_to_message_id', 'publish_kind')) or owed_targets(args)
+                    or any(getattr(args, k, None) is not None for k in _PUBLICATION_OPTIONS)):
+                raise AttachmentError('publish_options_invalid')
+            if correlation['request_id'] is not None and not _nonempty(correlation['request_id'], 256):
+                raise AttachmentError('publish_request_id_required')
         elif any(correlation.values()) or not args.path:
             raise AttachmentError('publish_target_required')
         evidence = None
@@ -233,8 +313,21 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
                 raise AttachmentError('publish_evidence_invalid')
             if not target:
                 raise AttachmentError('publish_target_required')
-        data = None
-        if args.path:
+        data = video = None
+        if args.path and is_video_name(args.path) and upload_video_once is not None:
+            video = video_filename(Path(args.path).name)
+        elif placed and (args.path or not is_video_id(
+                receipt_upload_id(args.from_receipt) if args.from_receipt else args.upload_id)):
+            raise AttachmentError('video_required')
+        if video:
+            response = _upload_video(args, video, load_config, upload_video_once)
+            film = response.get('video') if isinstance(response, dict) and response.get('state') == 'ready' else None
+            if not isinstance(film, dict):
+                return _refused('send_file.error', response)
+            upload_id = _upload_id(film.get('upload_id'))
+            # Like a file's receipt, it survives a later publish refusal.
+            _print({'upload_id': upload_id, **{k: film.get(k) for k in ('filename', 'mime', 'size', 'duration_ms', 'width', 'height')}})
+        elif args.path:
             filename = sanitized_filename(Path(args.path).name)
             data = bounded_read(args.path, ATTACHMENT_MAX_BYTES)
             if not data:
@@ -248,6 +341,8 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
         else:
             upload_id = receipt_upload_id(args.from_receipt) if args.from_receipt else _upload_id(args.upload_id)
         config = load_config()
+        if placed:
+            return _post_video(args, upload_id, config, assistant_once)
         if data is not None:
             response = asyncio.run(upload_blob_once(config, data, timeout=args.timeout,
                 purpose=CHAT_ATTACHMENT_PURPOSE, filename=filename,
@@ -350,6 +445,8 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
         if code in ('dashboard_link_invalid', 'dashboard_link_png_required'):
             # The daemon's own plain refusal for a link, including an older daemon's.
             safe = code
+        if isinstance(code, str) and code.startswith('chat_video_'):
+            return _refused('assistant.publish.error', response, upload_id=upload_id)
         result = {'type': 'assistant.publish.error', 'error_code': safe, 'upload_id': upload_id}
         if safe == code and code in ('dashboard_link_invalid', 'dashboard_link_png_required') \
                 and isinstance(response.get('error'), str):
@@ -369,7 +466,8 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
         _print(result)
         return 1
     except AttachmentError as exc:
-        _print({'type': 'send_file.error', 'error_code': exc.code})
+        _print({'type': 'send_file.error', 'error_code': exc.code,
+                **({'error': _SENTENCES[exc.code]} if exc.code in _SENTENCES else {})})
         return 2
     except (OSError, UnicodeError, ValueError):
         _print({'type': 'send_file.error', 'error_code': 'file_or_receipt_invalid'})

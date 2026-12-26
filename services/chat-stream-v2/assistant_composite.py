@@ -245,6 +245,7 @@ def direct_dispatch_envelope(
     target: str, generation: str, voice_answers: dict[str, Any] | None = None,
     batch: dict[str, Any] | None = None, strict_publication: bool | None = None,
     publication_suffix: str = "", reminder_ref: str | None = None, classify_first: bool = False,
+    summary_block: str = "",
 ) -> dict[str, Any]:
     """Freeze the trusted root instruction with its durable route intent."""
     if strict_publication is None:
@@ -311,6 +312,7 @@ def direct_dispatch_envelope(
         "</assistant-original-input-json>"
         f"{voice_answers_v1.dispatch_block(voice_answers)}"
         f"{voice_context_dispatch_block(context)}"
+        f"{summary_block}"
         f"{_dispatch_batch_block(batch) if not classify_first else ''}"
     )
     return {
@@ -1236,6 +1238,7 @@ class AssistantComposite:
                         self.config, record, dispatch_id=dispatch_id, target=target, generation=generation,
                         voice_answers=await self._voice_answers_for(record),
                         strict_publication=(await self.store.strict_publication_state(self.config.stream_id))["enabled"],
+                        summary_block=self.store.summary_block_for_route(record),
                     ) if self.config.direct_primary else None)
                     updated = await self._update_route(
                         str(record["route_id"]), routing_state="resolved", delivery_state="intent",
@@ -1641,6 +1644,7 @@ class AssistantComposite:
                             reminder_ref=reminder_ref, classify_first=enforcing and ordinary,
                             publication_suffix=(self.store.no_reply_final_suffix
                                                 if self.config.name == primary_assistant_name() else ""),
+                            summary_block=self.store.summary_block_for_route(route),
                         )
                         return ({"schema_version": "assistant-direct/v1", "admission_mode": "direct_primary",
                                  "disposition": "conversation", "lane_id": None,

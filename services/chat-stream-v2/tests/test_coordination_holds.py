@@ -211,9 +211,11 @@ def test_gate_owned_holds_untouched_on_close_handoff_transfer(tmp_path):
 
 def test_transfer_reassigns_advisory_holds(tmp_path, monkeypatch):
     import store_host_transfer
+    import thread_registry
     # Route carry needs a full transfer record; this test owns only the hold step.
     monkeypatch.setattr(store_host_transfer, '_carry_routes', lambda *a: None)
     async def body(h):
+        await h.store.submit(thread_registry.initialize)
         holds = Holds(h.store, h.composite)
         worker, gen = await _worker(h)
         target, tgen = await _worker(h, 'target', '4244')
