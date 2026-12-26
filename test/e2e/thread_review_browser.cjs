@@ -5,6 +5,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
+const { headlessChromeArgs } = require('./lib/chrome_launch.cjs');
 const { build } = require('esbuild');
 
 // All pending mounts the same decision editor inside a more compact row.
@@ -55,13 +56,13 @@ async function journey() {
   const root = path.resolve(__dirname, '../..');
   const script = await build({
     stdin: { contents: `
-      window.PentacleChatView = require('./renderer/src/shared_transcript_view.ts');
-      const { openReview } = require('./test/fixtures/thread_review.cjs');
+      window.PentacleChatView = require('../../renderer/src/shared_transcript_view.ts');
+      const { openReview } = require('../../test/fixtures/thread_review.cjs');
       openReview(window, document.querySelector('#threads')).then(state => { window.review = state; });
-    `, resolveDir: root },
+    `, resolveDir: __dirname },
     bundle: true, platform: 'browser', target: 'chrome134', format: 'iife', write: false,
   });
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.REVIEW_BROWSER });
+  const browser = await chromium.launch({ headless: true, args: headlessChromeArgs([], { playwright: true }), executablePath: process.env.REVIEW_BROWSER });
   const errors = [];
   try {
     const context = await browser.newContext({ viewport: { width: 1360, height: 900 }, serviceWorkers: 'block' });

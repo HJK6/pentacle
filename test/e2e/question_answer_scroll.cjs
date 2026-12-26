@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { build } = require('esbuild');
 const { chromium } = require('playwright');
+const { headlessChromeArgs } = require('./lib/chrome_launch.cjs');
 
 const root = path.resolve(__dirname, '../..');
 const text = Array.from({ length: 48 }, (_, i) => 'Line ' + (i + 1) + ' of a long answer').join('\n');
@@ -128,9 +129,9 @@ async function exercise(page, surface, typed) {
 }
 
 async function run() {
-  const script = await build({ stdin: { contents: 'window.createQuestions = require("./renderer/next/questions").createQuestions;', resolveDir: root },
+  const script = await build({ stdin: { contents: 'window.createQuestions = require("../../renderer/next/questions").createQuestions;', resolveDir: __dirname },
     bundle: true, platform: 'browser', target: 'chrome134', format: 'iife', write: false });
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.QUESTION_BROWSER });
+  const browser = await chromium.launch({ headless: true, args: headlessChromeArgs([], { playwright: true }), executablePath: process.env.QUESTION_BROWSER });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
     page.setDefaultTimeout(4000);
