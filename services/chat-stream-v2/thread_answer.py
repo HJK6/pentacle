@@ -242,11 +242,17 @@ def pending(conn, ledger, args, auth):
         add("delegated", origin, assignment, route, targets)
     sets = [freeze(conn, kind, origin, dict(writer, assignment_sequence=seq), stream, revisions, labels)
             for (kind, origin, seq, stream, actor, labels), revisions in groups.items()]
-    import thread_native
-    if args.get("cursor") is None and (group := thread_native.pending(conn, thread, writer)):
-        sets.append(group)
     after = [rows[-1]["event_id"] if len(rows) == PAGE else None, held[-1][1] if len(held) == PAGE else None]
-    return dict(thread_id=thread, reply_sets=sets, next_cursor=None if after == [None, None] else after)
+    result = dict(thread_id=thread, reply_sets=sets, next_cursor=None if after == [None, None] else after)
+    if args.get("cursor") is None:
+        import thread_native
+        import thread_reconciliation
+        group = thread_native.pending(conn, thread, writer)
+        if group:
+            sets.append(group)
+        if thread_reconciliation.needs_native_review(conn, ledger, thread, writer, group["members"] if group else ()):
+            result["native_review_required"] = True
+    return result
 
 
 def answer(conn, ledger, args, auth, *, delegated=False):

@@ -185,6 +185,75 @@ def _pending(conn, composite, cursor, limit):
                        AND p.request_id=f.subject_id) ORDER BY f.rowid LIMIT ?""", (cursor, composite, limit)).fetchall()
 
 
+def _review_reference(conn, ledger, chat, key):
+    """A transcript reference for inspection, never a proposed set of answers."""
+    stream = chat["stream_id"]
+    receipts, user = native._proof(conn, stream, key)
+    final = user and native.filing.first_native_final(conn, user, tags.archived_event_table(conn))
+    if not final:
+        return None
+    receipt = next((r for r in receipts if tags.proven_receipt(r)), None)
+    if not receipt:
+        return None
+    scope = dict(stream=stream, thread=chat["thread_id"], generation=chat["generation"],
+                 birth=user["session_created_at"])
+    item = dict(request_id=key, receipt_row=receipt["receipt_rowid"], receipt_id=receipt["receipt_id"],
+                user=dict(id=user["event_id"], body_sha256=native.body_hash(user)),
+                final=dict(id=final["event_id"], body_sha256=native.body_hash(final)))
+    # Reuse the same assignment, source, transcript and final checks as explicit review.
+    # The desk must still choose the members, prior links and exclusions together.
+    try:
+        next(_reviewed(conn, ledger, dict(scope, members=[item])))
+    except ValueError as exc:
+        if str(exc) not in {"thread_reply_manifest_scope", "thread_reply_manifest_mismatch"}:
+            raise
+        return None
+    return dict(scope, **item)
+
+
+def blocking_native_ids(conn, composite, actor, sources):
+    """Bounded diagnostics for an already refused, authorized desk finish."""
+    from thread_home import VISIBLE_SUBJECT
+    from thread_organization import VISIBLE_SOURCE
+
+    rows = conn.execute(f"""SELECT t.target_id,e.subject_stream,e.subject_id
+        FROM v2_thread_tags t JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
+        JOIN v2_thread_filing_state f ON f.source='reply' AND f.subject_stream=e.subject_stream
+             AND f.subject_id=e.subject_id
+        WHERE t.target_kind='thread' AND t.target_id IN (SELECT value FROM json_each(?))
+          AND t.retired_at IS NULL AND t.origin='default' AND e.subject_kind='direct_message'
+          AND {routing.DIRECT_PENDING} AND {VISIBLE_SOURCE} AND {VISIBLE_SUBJECT}
+          AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends p WHERE p.lead_stream_id=f.subject_stream
+                          AND p.request_id=f.subject_id)
+        ORDER BY f.rowid LIMIT 20""", (_encode(sources), actor)).fetchall()
+    ids = []
+    for thread, stream, key in rows:
+        receipts, user = native._proof(conn, stream, key)
+        chat = user and native.admission(conn, stream, receipts)
+        if (chat and chat["parent"] == composite and chat["thread_id"] == thread
+                and native._revision(conn, chat, key, user, receipts, historical=True)
+                and len(_encode(ids + [key])) <= 2048):
+            ids.append(key)
+    return ids
+
+
+def needs_native_review(conn, ledger, thread, writer, current):
+    """Only signal an earlier unresolved turn in the lead's own registered chat."""
+    stream = writer["stream_id"]
+    rows = conn.execute(f"""SELECT f.subject_id FROM v2_thread_filing_state f
+        WHERE f.source='reply' AND f.subject_stream=? AND {routing.DIRECT_PENDING}
+        AND f.subject_id NOT IN (SELECT value FROM json_each(?))
+        AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends p WHERE p.lead_stream_id=f.subject_stream
+                        AND p.request_id=f.subject_id)
+        ORDER BY f.rowid LIMIT 100""", (stream, _encode(current))).fetchall()
+    for key, in rows:
+        chat = native.registration(conn, stream, tags.receipt_rows(conn, key, stream).fetchall())
+        if (chat and chat["thread_id"] == thread and chat["generation"] == writer["generation"]
+                and chat["parent"] == ledger.composite_stream and _review_reference(conn, ledger, chat, key)):
+            return True
+    return False
+
+
 def request(conn, ledger, args, desk):
     mode, manifest = args.get("mode", "preview"), args.get("manifest")
     cursor, limit = args.get("cursor", 0), args.get("limit", 50)
@@ -193,7 +262,7 @@ def request(conn, ledger, args, desk):
             or "manifest" in args and (not isinstance(manifest, dict) or mode not in ("preview", "apply"))
             or "journal_id" in args and mode != "reverse"):
         raise ValueError("thread_reconciliation_invalid")
-    changed, skipped, next_cursor = [], [], None
+    changed, skipped, evidence, next_cursor = [], [], [], None
     conn.execute("SAVEPOINT reconciliation")
     try:
         if mode in ("reverse", "restore"):
@@ -254,12 +323,17 @@ def request(conn, ledger, args, desk):
                         covered.update((stream, member) for member in members)
                 else:
                     skipped.append(dict(stream=stream, request_id=key))
+                    if mode == "preview" and (ref := _review_reference(conn, ledger, chat, key)):
+                        evidence.append(ref)
             if len(rows) == limit:
                 next_cursor = rows[-1]["cursor"]
         if mode == "preview":
             conn.execute("ROLLBACK TO reconciliation")
             for item in changed:
                 item.pop("journal_id")
-        return dict(mode=mode, changed=changed, unresolved=skipped, next_cursor=next_cursor)
+        result = dict(mode=mode, changed=changed, unresolved=skipped, next_cursor=next_cursor)
+        if evidence:
+            result["review_evidence"] = evidence
+        return result
     finally:
         conn.execute("RELEASE reconciliation")
