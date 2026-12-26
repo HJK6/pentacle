@@ -58,6 +58,14 @@ async function shell(t, { route = 'native', capabilities = {}, send = () => ({ o
   const snapshot = () => ({ connected: true, sessions: structuredClone(sessions), ...(state.lanes && { work_lanes: { lanes: state.lanes } }) });
   let frame = () => {}, disconnect, reconnect;
   window.innerWidth = 1440;
+  // jsdom has no layout. Both synthetic posts are in the visible Home viewport.
+  const rect = window.Element.prototype.getBoundingClientRect;
+  window.Element.prototype.getBoundingClientRect = function () {
+    if (this.matches('[data-pane=assistant] .thread, [data-pane=assistant] [data-transcript-key]')) {
+      return new window.DOMRect(0, 0, 400, 100);
+    }
+    return rect.call(this);
+  };
   window.Map = Map;
   window.isSecureContext = true;
   window.requestAnimationFrame = fn => setImmediate(fn);
