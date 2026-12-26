@@ -220,11 +220,16 @@ def file_interrupted(conn, chat, old):
         _file_claim(conn, row, tid)
 
 
+def claim_entry(claim):
+    stream, key = claim["to_stream_id"], claim["request_id"]
+    return tags.Entry(("direct_message", stream, key), "direct_message", claim["created_at"], "operator",
+                      claim["display_text"], {"request_id": key, "receipt_rowid": claim["receipt_rowid"]}, "unanswered")
+
+
 def _file_claim(conn, claim, thread):
     """File the operator's claim itself. It has no landed receipt to point to."""
-    stream, key = claim["to_stream_id"], claim["request_id"]
-    entry = tags.Entry(("direct_message", stream, key), "direct_message", claim["created_at"], "operator",
-                       claim["display_text"], {"request_id": key, "receipt_rowid": claim["receipt_rowid"]}, "unanswered")
+    entry = claim_entry(claim)
+    _, stream, key = entry.subject
     if not tags.live_tags(conn, entry.subject):
         tags.add_tags(conn, entry, [("thread", thread)], origin="default")
     conn.execute("""INSERT INTO v2_thread_filing_state
@@ -1076,4 +1081,9 @@ class ThreadLedgerFiling:
                 await thread_composite.dispatch(self.ledger)
             except Exception:
                 log.exception("subsystem=thread_filing source=thread_dispatch action=sweep_failed")
+            try:
+                import thread_review_events
+                await thread_review_events.drain(self.ledger, now)
+            except Exception:
+                log.exception("subsystem=thread_review action=resume_failed")
             return checked

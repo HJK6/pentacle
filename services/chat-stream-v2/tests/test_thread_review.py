@@ -402,31 +402,77 @@ def reminder(h, notice, **fields):
     return deliver
 
 
+async def rolling_on(h, desk, tmp_path):
+    from contextlib import closing
+    from _shared.notifications_store import NotificationStore
+    from test_thread_rolling import enable
+
+    h.ledger.questions_path = str(tmp_path / "questions.db")
+    with closing(NotificationStore(h.ledger.questions_path)):
+        pass
+    await switch(h, tags.CLOSE_NOTICE, "on")
+    await switch(h, tags.CLOSE_CHECK, "on")
+    await enable(h, await command(h, "due", caller=desk, preview=True))
+
+
+async def trim_delivery(h, notice):
+    def write(conn):
+        with conn:
+            assert conn.execute("DELETE FROM v2_tell_deliveries WHERE tell_id=?", (notice["tell_id"],)).rowcount == 1
+    await h.store.submit(write)
+
+
 @pytest.mark.asyncio
-async def test_an_item_left_after_a_delivered_reminder_reaches_the_desk_once(tmp_path):
+@pytest.mark.parametrize("case", ["retained", "trimmed", "rolling-trimmed", "rolling-terminal"])
+async def test_an_item_left_after_a_delivered_reminder_reaches_the_desk_once(tmp_path, case):
+    import thread_review_events as events
+    from test_thread_rolling import review_notices
+
     async with daemon(tmp_path) as h:
         desk = await ready(h)
+        if case.startswith("rolling"):
+            await rolling_on(h, desk, tmp_path)
         await input_source(h, "ask", "One thing")
         await turn(h, "first")
         notice, = await notice_rows(h)
         # Claimed and never sent counts for nothing.
         await turn(h, "second")
         assert await missed_items(h, desk) == []
+        if case == "rolling-terminal":
+            def fail(conn):
+                with conn:
+                    conn.execute("UPDATE v2_outbound_notices SET terminal_at=? WHERE notice_id=?",
+                                 (tags.timestamp(), notice["notice_id"]))
+            await h.store.submit(fail)
+            await events.drain(h.ledger)
+            await events.drain(h.ledger)
+            assert not await missed_items(h, desk)
+            failed, = await review_notices(h)
+            assert json.loads(failed["metadata"])["review"] == "failed"
+            return
         # The turn that the reminder itself started is the lead's chance to act on it.
         await turn(h, "reminder", "TELL", reminder(h, notice))
+        if case != "retained":
+            await trim_delivery(h, notice)
         assert await missed_items(h, desk) == []
         await turn(h, "later")
         assert await missed_items(h, desk) == ["ask"]
         await turn(h, "last")
         assert await missed_items(h, desk) == ["ask"] and len(await notice_rows(h)) == 1
+        if case == "rolling-trimmed":
+            await events.drain(h.ledger)
+            await events.drain(h.ledger)
+            missed, = await review_notices(h)
+            assert json.loads(missed["metadata"])["review"] == "missed"
         source = {"subject_kind": "operator_message", "subject_stream": h.composite.config.stream_id, "subject_id": "ask"}
         await update(h, "settle", [{"kind": "mark", "source": source, "classification": "query"}])
         assert await missed_items(h, desk) == []
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trimmed", [False, True])
 @pytest.mark.parametrize("case", ["other-recipient", "other-generation", "other-event", "handoff"])
-async def test_a_reminder_counts_only_for_the_lead_that_got_it(tmp_path, case):
+async def test_a_reminder_counts_only_for_the_lead_that_got_it(tmp_path, case, trimmed):
     async with daemon(tmp_path) as h:
         desk = await ready(h)
         await input_source(h, "ask", "One thing")
@@ -446,11 +492,15 @@ async def test_a_reminder_counts_only_for_the_lead_that_got_it(tmp_path, case):
             await h.store.submit(predecessor)
         if case == "handoff":
             await reminder(h, notice)(await provider_event(h, "TELL", "reminder"))
+            if trimmed:
+                await trim_delivery(h, notice)
             h.source = await seat(h, "second")
             await command(h, "lead.set", h.thread, stream=h.source[0])
             await turn(h, "takes over")
         else:
             await turn(h, "reminder", "TELL", reminder(h, notice, **fields))
+            if trimmed:
+                await trim_delivery(h, notice)
             await turn(h, "later")
         assert await missed_items(h, desk) == []
         assert [item["source"]["subject_id"] for item in (await read(h, caller=auth(h.source)))["pending"]] == ["ask"]
@@ -512,26 +562,42 @@ async def test_evidence_that_cannot_be_read_refuses_and_is_unknown(tmp_path, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["saved", "pending", "untagged"])
+@pytest.mark.parametrize("case", ["saved", "pending", "untagged", "rebuilt", "rolling-rebuilt"])
 async def test_a_current_message_without_its_record_is_unknown(tmp_path, case):
     from thread_filing import ThreadLedgerFiling
+    import thread_review_events as events
 
     async with daemon(tmp_path) as h:
         desk = await checked(h)
         source = await input_source(h, "ask", "One thing")
-        if case == "saved":
+        if case in {"saved", "rebuilt"}:
             await update(h, "ask", [{"kind": "decision", "choice": "One", "source": source}])
+        elif case == "rolling-rebuilt":
+            await update(h, "ask", [{"kind": "mark", "classification": "query", "source": source}])
         elif case == "untagged":
             await untag(h, "ask")
         await answered(h)
         other = (await command(h, "open", caller=desk, title="Other"))["thread_id"]
         await ThreadLedgerFiling(h.ledger).tick()
+        rolling = case == "rolling-rebuilt"
+        if rolling:
+            await rolling_on(h, desk, tmp_path)
+            await reviewed(h, desk)
+            await events.drain(h.ledger)
+            due = await command(h, "due", caller=desk)
+            assert h.thread not in {item["thread_id"] for item in due["threads"] + due["unknown"]}
 
         def lose(conn):
             with conn:
                 conn.execute("PRAGMA foreign_keys=OFF")
                 assert conn.execute("DELETE FROM v2_assistant_composite_routes WHERE input_identity='ask'").rowcount == 1
         await h.store.submit(lose)
+        if case in {"rebuilt", "rolling-rebuilt"}:
+            for _ in range(2):
+                await h.ledger.request("rebuild", {}, OPERATOR)
+            if rolling:
+                await events.drain(h.ledger)
+            assert h.thread in {item["thread_id"] for item in (await command(h, "due", caller=desk))["unknown"]}
         if case == "untagged":
             # A message taken out of the thread is not current.
             assert (await command(h, "finish", h.thread))["state"] == "finished"
@@ -539,10 +605,15 @@ async def test_a_current_message_without_its_record_is_unknown(tmp_path, case):
         with pytest.raises(ValueError, match="thread_ledger_source_unavailable"):
             await command(h, "finish", h.thread)
         with pytest.raises(ValueError, match="thread_ledger_source_unavailable"):
-            await merge(h, desk, h.thread, other)
+            await merge(h, OPERATOR if rolling else desk, h.thread, other)
+        if case in {"rebuilt", "rolling-rebuilt"}:
+            with pytest.raises(ValueError, match="thread_ledger_source_unavailable"):
+                await merge(h, OPERATOR if rolling else desk, other, h.thread, key="reverse")
         assert h.thread in {item["thread_id"] for item in (await command(h, "due", caller=desk))["unknown"]}
         assert (await command(h, "show", h.thread))["state"] == "open"
         # The switch stays the way out.
+        if rolling:
+            await switch(h, tags.ROLLING, "off")
         await switch(h, tags.CLOSE_CHECK, "off")
         assert (await command(h, "finish", h.thread))["state"] == "finished"
 

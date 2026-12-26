@@ -49,6 +49,42 @@ def initialize(conn):
         conn.execute(f"""ALTER TABLE v2_thread_status_setting_audit
             ADD COLUMN setting TEXT NOT NULL DEFAULT '{tags.STATUS_ENFORCEMENT}'""")
     _pin(conn)
+    _retain_proofs(conn)
+
+
+def _retain_proofs(conn):
+    """At ordinary retention keep only the missing admission time or delivery event, never the envelope."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_tell_proofs (
+        tell_id TEXT NOT NULL, filing_rowid INTEGER NOT NULL, recipient TEXT NOT NULL,
+        generation TEXT NOT NULL, birth TEXT NOT NULL, happened_at TEXT NOT NULL, created_at REAL NOT NULL,
+        PRIMARY KEY(tell_id,filing_rowid,recipient,generation,birth,happened_at))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_reminder_proofs (
+        notice_id TEXT PRIMARY KEY, tell_id TEXT NOT NULL, recipient TEXT NOT NULL,
+        generation TEXT NOT NULL, event_id INTEGER NOT NULL)""")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS v2_thread_retain_proofs BEFORE DELETE ON v2_tell_deliveries
+        WHEN json_valid(OLD.reply)
+        BEGIN
+          INSERT OR IGNORE INTO v2_thread_tell_proofs
+          SELECT OLD.tell_id,OLD.rowid,e.subject_stream,json_extract(e.pointer_json,'$.recipient_generation'),
+                 json_extract(e.pointer_json,'$.recipient_birth'),e.happened_at,OLD.created_at
+          FROM v2_thread_entries e
+          WHERE e.subject_kind='direct_message' AND e.subject_id='tell:'||OLD.tell_id
+            AND e.subject_stream=json_extract(OLD.reply,'$.delivery.to_stream_id') AND e.author='operator'
+            AND json_extract(e.pointer_json,'$.tell_rowid')=OLD.rowid
+            AND json_extract(e.pointer_json,'$.tell_id')=OLD.tell_id
+            AND json_extract(e.pointer_json,'$.recipient_generation')=json_extract(OLD.reply,'$.delivery.proof_generation')
+            AND json_extract(e.pointer_json,'$.recipient_birth')=json_extract(OLD.reply,'$.delivery.proof_session_created_at')
+            AND json_extract(OLD.reply,'$.delivery.sender_kind')='operator'
+            AND json_extract(OLD.reply,'$.delivery.delivery_status')='delivered';
+          INSERT OR IGNORE INTO v2_thread_reminder_proofs
+          SELECT n.notice_id,OLD.tell_id,n.recipient_stream_id,json_extract(n.metadata,'$.lead_generation'),
+                 json_extract(OLD.reply,'$.delivery.proof_event_id')
+          FROM v2_outbound_notices n WHERE n.tell_id=OLD.tell_id AND n.kind='thread_status_reminder'
+            AND n.delivered_at IS NOT NULL AND n.terminal_at IS NULL
+            AND n.recipient_stream_id=json_extract(OLD.reply,'$.delivery.to_stream_id')
+            AND json_extract(OLD.reply,'$.delivery.proof_state')='proven'
+            AND json_type(OLD.reply,'$.delivery.proof_event_id')='integer';
+        END""")
 
 
 def record_setting(conn, name, actor, generation, value, reference=None, reason="Direct operator setting"):
@@ -62,7 +98,7 @@ def authorize_desk_setting(conn, ledger, args, actor, generation):
     """Record a new ruling, or recognize its exact current retry without mutation."""
     reference, reason = args.get("ruling_message_id"), args.get("reason")
     name = args["name"]
-    if (reference is None and name in (tags.CLOSE_CHECK, tags.CLOSE_NOTICE, tags.HOME_DISCUSSIONS)
+    if (reference is None and name in (tags.CLOSE_CHECK, tags.CLOSE_NOTICE, tags.ROLLING, tags.HOME_DISCUSSIONS)
             and args.get("value") == "off" and isinstance(reason, str) and reason.strip()):
         if tags.setting(conn, name) == "off":
             return False
@@ -155,7 +191,40 @@ def ordinary_scope(conn, ledger, identity, *, states=("open",)):
         return False
 
 
-def _after_start(conn, row, start):
+def _tell_after_start(conn, thread_id, row, start):
+    """True, false, or unknown. Never substitute a later delivery for the reservation."""
+    import thread_peer_ingress as peer
+    from thread_status import _matched_source
+
+    pointer = row["pointer"]
+    if pointer["tell_rowid"] <= start["frontier"][peer.TELL_CURSOR]:
+        return False
+    entry = peer.filed_operator_tell(row)
+    if not entry:
+        return None
+    native, origin = pointer["tell_id"], pointer.get("receipt_source")
+    receipt = peer.retained_tell(conn, native, origin)
+    if receipt:
+        if not _matched_source(row, peer.resolve_operator_tell(
+                conn, row["subject_id"], row["subject_stream"], receipt_source=origin)):
+            return None
+        return receipt["created_at"] > tags.instant(start["saved_at"]).timestamp()
+    saved = conn.execute("""SELECT created_at FROM v2_thread_tell_proofs
+        WHERE tell_id=? AND filing_rowid=? AND recipient=? AND generation=? AND birth=? AND happened_at=?""",
+        (native, pointer["tell_rowid"], row["subject_stream"], pointer["recipient_generation"],
+         pointer["recipient_birth"], row["happened_at"])).fetchone()
+    if saved:
+        return saved[0] > tags.instant(start["saved_at"]).timestamp()
+    # Before the retention trigger, a classification or claimed reminder was
+    # written only for an eligible message in this particular thread.
+    if conn.execute(f"""SELECT 1 FROM {TABLE} WHERE thread_id=? AND {tags.SUBJECT_MATCH}
+            AND (classification IS NOT NULL OR reminder_claim IS NOT NULL)""",
+            (thread_id, *entry.subject)).fetchone():
+        return True
+    return None
+
+
+def _after_start(conn, thread_id, row, start):
     """Whether an operator input was admitted after the pinned start. This never changes for a message."""
     from thread_status import _input_position
 
@@ -166,24 +235,24 @@ def _after_start(conn, row, start):
         from store import _send_is_alias
 
         receipts = tags.receipt_rows(conn, row["subject_id"], row["subject_stream"]).fetchall()
-        landed = next((receipt for receipt in receipts if receipt["receipt_rowid"] == position[1]), None)
-        if not landed or not tags.direct_receipt(landed) or not landed["receipt_id"] or _send_is_alias(landed):
+        selected = next((receipt for receipt in receipts if receipt["receipt_rowid"] == position[1]), None)
+        if not selected or not selected["receipt_id"] or _send_is_alias(selected):
             return False
+        if not tags.direct_receipt(selected):
+            from thread_native import late_claim_entry
+            from thread_status import _matched_source
+
+            if not _matched_source(row, late_claim_entry(conn, receipts, thread_id)):
+                return False
         claims = [receipt["receipt_rowid"] for receipt in receipts
-                  if receipt["actor_trusted"] == 1 and receipt["actor_stream_id"] == landed["actor_stream_id"]]
+                  if receipt["actor_trusted"] == 1 and receipt["actor_stream_id"] == selected["actor_stream_id"]]
         position = ("receipts", min(claims)) if claims else None
     elif position is not None and position[0] != "routes":
-        # A tell's earliest durable reservation, rather than its later
-        # landed timestamp, fixes which side of activation it belongs to.
-        from thread_peer_ingress import retained_tell
-        receipt = retained_tell(conn, row["pointer"]["tell_id"], row["pointer"].get("receipt_source"))
-        if (receipt is None or receipt["filing_rowid"] != position[1]
-                or receipt["created_at"] <= tags.instant(start["saved_at"]).timestamp()):
-            return False
+        return _tell_after_start(conn, thread_id, row, start) is True
     return position is not None and position[1] > start["frontier"][position[0]]
 
 
-def counted(conn, subjects):
+def counted(conn, thread_id, subjects):
     """The operator messages among these that count, also when a reader may no longer see them."""
     from thread_ledger import _entry_out
     from thread_status import SOURCE_FIELDS
@@ -196,7 +265,8 @@ def counted(conn, subjects):
         rows = map(_entry_out, conn.execute("""SELECT e.* FROM json_each(?) ids CROSS JOIN v2_thread_entries e
             ON e.subject_kind=json_extract(ids.value,'$[0]') AND e.subject_stream=json_extract(ids.value,'$[1]')
             AND e.subject_id=json_extract(ids.value,'$[2]')""", (json.dumps(subjects),)))
-        return frozenset(tuple(row[field] for field in SOURCE_FIELDS) for row in rows if _after_start(conn, row, start))
+        return frozenset(tuple(row[field] for field in SOURCE_FIELDS) for row in rows
+                         if _after_start(conn, thread_id, row, start))
     except SOURCE_ERRORS as exc:
         raise ValueError(UNAVAILABLE) from exc
 
@@ -204,7 +274,7 @@ def counted(conn, subjects):
 def require_records(conn, thread_id, actor, rows):
     """Refuse to judge a thread while a current operator message that may count has lost its delivery record.
 
-    A retired message is not current. Tells are left out, because retention deletes delivered ones."""
+    A retired message is not current. An expired tell needs proof of which side of activation it was on."""
     from thread_ledger import _entry_out
     from thread_milestones import _visible
     from thread_status import _operator_route
@@ -221,12 +291,14 @@ def require_records(conn, thread_id, actor, rows):
             continue
         if row["subject_kind"] == "operator_message":
             recorded = _operator_route(conn, row)
+        elif "tell_rowid" in row["pointer"]:
+            recorded = _tell_after_start(conn, thread_id, row, start) is not None
         elif "receipt_rowid" in row["pointer"]:
             recorded = any(receipt["receipt_rowid"] == row["pointer"]["receipt_rowid"]
                            for receipt in tags.receipt_rows(conn, row["subject_id"], row["subject_stream"]))
         else:
             continue
-        if not recorded and _visible(conn, row, actor):
+        if not recorded and _visible(conn, row, actor, status_thread=thread_id, allow_missing=True):
             raise ValueError(UNAVAILABLE)
 
 
@@ -235,14 +307,16 @@ def _eligible(conn, ledger, thread_id, actor, row, start, *, strict=False):
 
     if row["subject_kind"] in INPUT_KINDS:
         try:
-            return _resolve_row(conn, ledger, actor, row, strict=strict) if _after_start(conn, row, start) else None
+            if _after_start(conn, thread_id, row, start):
+                return _resolve_row(conn, ledger, thread_id, actor, row, strict=strict)
+            return None
         except SOURCE_ERRORS as exc:
             if strict:
                 raise ValueError(UNAVAILABLE) from exc
             return None
     if tags.instant(row["happened_at"]) <= tags.instant(start["saved_at"]):
         return None
-    source = _resolve_row(conn, ledger, actor, row, strict=strict)
+    source = _resolve_row(conn, ledger, thread_id, actor, row, strict=strict)
     if source is None:
         return None
     if row["subject_kind"] == "answer":

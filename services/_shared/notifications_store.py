@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .question_card import (QUESTION_SKIP_TEXT, SAVED_AS, SECRET_DECLINE_VALUE, is_secret_answer_text,
-                            is_secret_card)
+                            CardFormatError, is_secret_card, validate_question_card)
 from .notification_errors import ErrorNotificationMixin, init_schema as init_error_schema
 
 
@@ -659,6 +659,26 @@ def _normalize_secret_answer(question: dict, answer: dict[str, Any]) -> dict[str
     return {**kept, "selections": [SECRET_DECLINE_VALUE], "note": None, "value": canonical, "choice": True}
 
 
+def _legacy_choice_text(envelope: dict, text: str) -> bool:
+    """Allow words on ordinary choices saved before allow_custom was canonical."""
+    if (envelope.get("allow_custom", False) is not False or text.strip() == QUESTION_SKIP_TEXT
+            or envelope.get("response_mode") not in ("single_choice", "multi_choice")
+            or envelope.get("context") not in (None, "") or "approval_material_sha256" in envelope):
+        return False
+    options = envelope.get("options")
+    if not isinstance(options, list) or not options or not all(
+            isinstance(option, dict) and isinstance(option.get("value"), str) and option["value"].strip()
+            for option in options):
+        return False
+    if "card" not in envelope:
+        return True
+    try:
+        card = validate_question_card(envelope["card"], response_mode=envelope["response_mode"], options=options)
+    except CardFormatError:
+        return False
+    return card["kind"] in ("approval", "decision", "check", "action") and card.get("subkind") != "code"
+
+
 def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(answer, dict):
         raise InvalidNotification("answer must be an object")
@@ -686,7 +706,7 @@ def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> 
         raise InvalidNotification("text is only valid for free_text questions")
     if custom_text is not None:
         envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
-        if envelope.get("allow_custom") is not True:
+        if envelope.get("allow_custom") is not True and not _legacy_choice_text(envelope, custom_text):
             raise InvalidNotification("custom_text is not allowed for this question")
         if response_mode not in {"single_choice", "multi_choice"}:
             raise InvalidNotification("custom_text is only valid for choice questions")
@@ -1617,13 +1637,22 @@ class NotificationStore(ErrorNotificationMixin):
             params.append(QUESTION_STATE_OPEN)
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY created_at DESC, question_id DESC"
         if limit is not None:
-            sql += " LIMIT ?"
+            sql += " ORDER BY created_at DESC, question_id DESC LIMIT ?"
             params.append(int(limit))
         with self._lock:
             self._require_open()
             rows = self._conn.execute(sql, tuple(params)).fetchall()
+        if limit is None:
+            # Every matching row is already in this snapshot. Sort references by
+            # key so SQLite needn't spill the envelopes and answers to disk.
+            # Descending BINARY order on TEXT columns puts blobs first, NULL last.
+            def newest(row):
+                stamp, identity = row["created_at"], row["question_id"]
+                return (isinstance(stamp, bytes), stamp is not None, stamp,
+                        isinstance(identity, bytes), identity)
+
+            rows.sort(key=newest, reverse=True)
         return [_question_row_to_dict(row) for row in rows]
 
     def answer_agent_question_for_notification(

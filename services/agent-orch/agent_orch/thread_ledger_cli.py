@@ -20,7 +20,15 @@ FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "be
           "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
           "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags", "ruling_message_id", "due_at",
           "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions", "spec", "source", "after",
-          "filing_position", "places", "next_check", "keep_open", "keep_open_until", "text", "replace", "reference")
+          "filing_position", "places", "review", "show_first_message_id", "preview", "expected_review",
+          "next_check", "keep_open", "keep_open_until", "text", "replace", "reference")
+
+
+def _review(value):
+    parsed = json.loads(value)
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("Expected one review object")
+    return parsed
 
 
 def _filing_sequence(value):
@@ -179,11 +187,15 @@ def register(subparsers, handler):
     place.add_argument("--place", dest="places", type=_place, action="append", default=[], metavar="KIND:ID=PLACE",
                        help="Place of a named spec or goal: now,LEAD_STREAM or next, later, parked. Repeat for each")
     place.add_argument("--next-check", help="UTC time to look at the thread again")
+    place.add_argument("--review-json", dest="review", type=_review,
+                       help="Desk outcome with kind, reason and required evidence. See docs/thread-ledger.md")
+    place.add_argument("--show-first-message-id", help="Explicit operator requirement to review before finish")
     pin = place.add_mutually_exclusive_group()
     pin.add_argument("--keep-open", action="store_true", default=None, help="Keep the thread open until cleared")
     pin.add_argument("--keep-open-until", help="Keep the thread open until this UTC time")
     pin.add_argument("--clear-keep-open", dest="keep_open", action="store_false", default=None)
-    verb(threads, "due", "List threads due for review and items left after a reminder", "thread.due")
+    due = verb(threads, "due", "List threads due for review and items left after a reminder", "thread.due")
+    due.add_argument("--preview", action="store_true", default=None, help="Preview rolling cutover membership as desk")
     repair = verb(threads, "reconcile-replies", "Inspect or repair registered Chat receipts as desk",
                   "thread.reconcile-replies")
     repair.add_argument("--mode", choices=("preview", "apply", "reverse", "hold", "restore"), default="preview")
@@ -253,12 +265,13 @@ def register(subparsers, handler):
     setter = verb(settings, "set", "Change a setting", "setting.set")
     setter.add_argument("name")
     setter.add_argument("value")
+    setter.add_argument("--expected-review", help="Digest from thread due --preview for rolling activation")
     setter.add_argument("--ruling-message-id", help=(
         "Original registered operator message ID, one use per ruling. The bound desk needs it to change "
-        "status enforcement, enable the close check or notice, or set assistant.home.discussions to enforce. "
+        "status enforcement, enable rolling review, the close check or notice, or set assistant.home.discussions to enforce. "
         "Home enforcement also accepts answer:QUESTION_ID for a verified Home discussion approval"))
     setter.add_argument("--reason", help=(
-        "Required for each of these desk changes. A reason alone can switch the close check, close notice "
+        "Required for each of these desk changes. A reason alone can switch rolling review, the close check, close notice "
         "or Home discussions off"))
 
     subscriptions = actions.add_parser("subscription", help="Manage the primary desk's lane subscriptions")

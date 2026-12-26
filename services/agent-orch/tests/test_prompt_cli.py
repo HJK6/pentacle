@@ -1169,6 +1169,65 @@ def test_the_unreachable_fallback_leaves_the_card_and_option_extras_out(monkeypa
         assert fallback["envelope"]["options"] == [{"label": "Yes", "value": "yes"}, {"label": "No", "value": "no"}]
 
 
+_CODE_CARD = {"kind": "action", "subkind": "code", "input": {"type": "code"}}
+_DESIGN_CARD = {"kind": "review", "design": {
+    "project_id": "example", "design_id": "orders", "revision_id": "a" * 64, "label": "revision 1",
+    "screens": [{"view_id": "screen-01", "title": "Orders", "w": 800, "h": 600,
+                 "blob": {"sha": "b" * 64, "mime": "image/png", "bytes": 1}}]}}
+
+
+@pytest.mark.parametrize("card,option,needle", [
+    (_CODE_CARD, "It showed no code=no_code", "use the code field for a code and the separate answer field for a reply without a code"),
+    (_DESIGN_CARD, "Approve=approve", "--allow-custom has no effect: a review card has no own-answer field"),
+])
+def test_allow_custom_on_a_special_card_warns_and_asks_as_before(
+        monkeypatch, capsys, tmp_path, card, option, needle):
+    daemon = _Daemon(monkeypatch)
+    path = tmp_path / "card.json"
+    path.write_text(json.dumps(card))
+    flags = ["--option", option, "--card-file", str(path)]
+    assert daemon.run(*flags) == 0
+    assert capsys.readouterr().err == ""
+    assert daemon.run(*flags, "--allow-custom") == 0
+    captured = capsys.readouterr()
+    assert captured.err == f"agent-orch prompt ask: warning: {needle}\n"
+    assert json.loads(captured.out)["type"] == "prompt.ask.ok"
+    assert daemon.asked[1]["envelope"]["card"] == daemon.asked[0]["envelope"]["card"]
+    assert daemon.asked[1]["envelope"]["allow_custom"] is True
+
+
+# Temporary, with the routine branch of no_own_answer_warning: delete once every phone has the field.
+def test_allow_custom_on_a_routine_card_warns_about_older_phones(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    flags = ["--option", "Go=go", "--option", "Stop=stop", "--kind", "approval", "--subkind", "routine"]
+    assert daemon.run(*flags) == 0
+    assert capsys.readouterr().err == ""
+    assert daemon.run(*flags, "--allow-custom") == 0
+    captured = capsys.readouterr()
+    assert captured.err == ("agent-orch prompt ask: warning: older phones show no own-answer field on a routine card; "
+                            "drop --subkind routine if words may be needed\n")
+    assert json.loads(captured.out)["type"] == "prompt.ask.ok"
+    assert daemon.asked[1]["envelope"]["card"] == daemon.asked[0]["envelope"]["card"]
+
+
+@pytest.mark.parametrize("flags", [
+    ("--option", "Done=done", "--kind", "action"),
+    ("--option", "Yes=yes", "--kind", "check"),
+    ("--option", "Yes=yes"),
+])
+def test_allow_custom_is_quiet_where_the_field_is_drawn(monkeypatch, capsys, flags):
+    daemon = _Daemon(monkeypatch)
+    assert daemon.run(*flags, "--allow-custom") == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_a_refused_card_is_not_also_warned_about(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    assert daemon.run("--kind", "review", "--allow-custom") == 2
+    assert "warning" not in capsys.readouterr().err
+    assert daemon.asked == []
+
+
 def test_help_names_the_new_flags_and_the_body_rule(capsys):
     parser = cli.build_parser()
     with pytest.raises(SystemExit):
@@ -1380,6 +1439,14 @@ def test_a_report_review_is_filled_from_the_asker_s_own_row(monkeypatch, capsys)
         "asset_id": "host-migration-report", "stream_id": "hostb:codex-a", "revision": 3,
         "title": "Host migration report"}}
     assert envelope["options"] == _REPORT_OPTIONS
+
+
+def test_allow_custom_on_a_report_review_warns(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    _reports(monkeypatch, daemon)
+    assert _report(daemon, "--allow-custom") == 0
+    assert "a review card has no own-answer field" in capsys.readouterr().err
+    assert daemon.asked[0]["envelope"]["options"] == _REPORT_OPTIONS
 
 
 def test_report_session_names_a_spec_mate_s_row(monkeypatch, capsys):

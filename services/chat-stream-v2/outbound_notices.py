@@ -133,7 +133,7 @@ def recipient_generation_key(kind: str) -> str | None:
         return "recipient_generation"
     if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
                 "thread_delivery", "thread_lead_return", "error_alert", "thread_status_reminder",
-                "message_summary_reminder"}:
+                "message_summary_reminder", "thread_review_notice"}:
         return "root_generation"
     if kind == "spawn_delivery_failed":
         return "parent_generation"
@@ -163,7 +163,7 @@ _PRODUCER = ("producer_stream_id", "producer_session_generation")
 # lease are about that seat itself.
 HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder", "screen_lease_revoked",
                           "thread_lead_return", PROMISE_REFUSAL, "thread_status_reminder", "title_nudge",
-                          "message_summary_reminder"}) | THREAD_LEAD_PROMPTS
+                          "message_summary_reminder", "thread_review_notice"}) | THREAD_LEAD_PROMPTS
 # Delivery forwards these fences only when present (legacy rows lack them).
 _OPTIONAL_FENCES = frozenset({"spawn_delivery_failed", "gate_queue", "screen_lease_contended"})
 # Fences only the kind's registered guard checks; delivery forwards no wire field for them.
@@ -503,6 +503,15 @@ class OutboundNoticeQueue:
         import thread_status_reminders as status_reminders
 
         status_reminder = kind == status_reminders.KIND
+        if kind == "thread_review_notice":
+            if not self.thread_ledger or not self.thread_ledger.available:
+                await self.store.fail_outbound_notice(row["notice_id"], owner=self.owner,
+                    error="thread_review_not_ready", next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                    next_action="wait for the thread ledger", count_attempt=False)
+                return "retry"
+            if row["attempts"] > 1 and not await self.store.get_tell_delivery(row["tell_id"]):
+                await self._terminal(row, "thread_review_unconfirmed", "check the outstanding review")
+                return "terminal"
         if status_reminder:
             prior = await self.store.get_tell_delivery(row["tell_id"])
             if prior is None and row["attempts"] > 1:
@@ -712,10 +721,13 @@ class OutboundNoticeQueue:
                 if metadata.get("goal_tracking"):
                     message["_tracking_goal_notice"] = True
             if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
-                        "thread_delivery", "thread_lead_return", "message_summary_reminder"}:
+                        "thread_delivery", "thread_lead_return", "message_summary_reminder", "thread_review_notice"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
                 message["_notification_answer_generation"] = metadata["root_generation"]
+            if kind == "thread_review_notice":
+                from thread_review_events import check_input
+                message["_thread_work_check"] = partial(check_input, self.thread_ledger, self.owner)
             if kind in self._input_checks:
                 message["_thread_work_check"] = self._input_checks[kind]
             if kind in {"dispatch_no_reply", "assistant_filing_deferred"}:
@@ -873,7 +885,7 @@ class OutboundNoticeQueue:
             if code == "thread_reply_superseded":
                 await self._terminal(row, code, "check the current reply duty", failure_code=code)
                 return "terminal"
-            if kind in self._input_checks and code == kind + "_stale":
+            if (kind in self._input_checks or kind == "thread_review_notice") and code == kind + "_stale":
                 await self._terminal(row, code, "no longer due")
                 return "terminal"
             if status_reminder and code == status_reminders.STALE:

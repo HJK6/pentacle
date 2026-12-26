@@ -123,7 +123,7 @@ def answer_identity(question: dict[str, Any]) -> str:
 
 
 def _prose(answer: dict[str, Any]) -> str | None:
-    for key in ("text", "custom_text"):
+    for key in ("text", "custom_text", "note"):
         value = answer.get(key)
         if isinstance(value, str) and value.strip():
             return value

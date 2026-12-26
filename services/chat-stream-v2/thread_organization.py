@@ -120,20 +120,30 @@ def overview(conn, stream, state, actor, path, *, browse=False):
         elif row[3] == "goal":
             placement["goal"] = row[4]
 
+    # Group ordinary activity in target index order. Only questions need a
+    # second key, shared across streams. Sort the reduced groups for linking.
     for source, stamp, question in conn.execute(
         f"""
+            WITH visible AS NOT MATERIALIZED (
+                SELECT t.target_id,t.subject_kind,t.subject_id,e.happened_at
+                FROM v2_thread_tags t JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
+                WHERE t.target_kind='thread' AND t.retired_at IS NULL AND e.subject_kind!='thread_event'
+                  AND {VISIBLE_SOURCE} AND {thread_home.VISIBLE_SUBJECT}
+            )
             SELECT thread_id,max(created_at),NULL FROM v2_thread_events GROUP BY thread_id
             UNION ALL
             SELECT json_extract(route_json,'$.thread_id'),max(created_at),NULL
             FROM v2_assistant_composite_routes WHERE route_id GLOB 'thread-route-*'
               AND routing_state='queued' GROUP BY stream_id
             UNION ALL
-            SELECT t.target_id,max(e.happened_at),
-                CASE WHEN e.subject_kind='question' THEN e.subject_id END AS question
-            FROM v2_thread_tags t JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
-            WHERE t.target_kind='thread' AND t.retired_at IS NULL AND e.subject_kind!='thread_event'
-              AND {VISIBLE_SOURCE} AND {thread_home.VISIBLE_SUBJECT}
-            GROUP BY t.target_id,question""",
+            SELECT * FROM (
+                SELECT target_id,max(happened_at),NULL AS question
+                FROM visible WHERE subject_kind!='question' GROUP BY target_id
+                UNION ALL
+                SELECT target_id,max(happened_at),subject_id
+                FROM visible WHERE subject_kind='question' GROUP BY target_id,subject_id
+                ORDER BY target_id,question
+            )""",
         (actor,),
     ):
         if source in private:

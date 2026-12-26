@@ -338,6 +338,52 @@ def test_list_agent_questions_filters_multiple_producer_stream_ids(store):
     assert store.list_agent_questions(producer_stream_ids=[]) == []
 
 
+def test_unlimited_question_history_uses_one_read_without_a_payload_sort(store, monkeypatch):
+    db = store._conn
+    with db:
+        db.executemany(
+            """INSERT INTO agent_questions
+               (question_id, schema_version, created_at, producer_stream_id, spec_id, state, envelope, answer)
+               VALUES (?, 1, ?, ?, ?, ?, ?, ?)""",
+            [(key, stamp, producer, spec, state, json.dumps({"body": key * 1024}), answer)
+             for key, stamp, producer, spec, state, answer in [
+                 ("a", "2026-01-02", "first", "work", "open", None),
+                 ("z", None, "first", "work", "answered", '{"text":"done"}'),
+                 ("b", "2026-01-01", "other", "work", "open", None),
+                 ("é", "2026-01-02", "second", "work", "open", None),
+                 ("c", None, "second", "else", "open", None),
+                 ("d", "2026-01-03", "second", "else", "open", None),
+                 ("e", b"legacy", "other", "else", "open", None),
+             ]],
+        )
+
+    def original(where=""):
+        sql = f"SELECT * FROM agent_questions {where} ORDER BY created_at DESC, question_id DESC"
+        return [notifications_store._question_row_to_dict(row) for row in db.execute(sql)]
+
+    plans = []
+
+    class Reader:
+        def execute(self, sql, params):
+            plans.append([r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, params)])
+            return db.execute(sql, params)
+
+    monkeypatch.setattr(store, "_conn", Reader())
+    scope = dict(producer_stream_ids=[" first ", "second", "first", ""])
+    included = "WHERE producer_stream_id IN ('first','second')"
+    assert store.list_agent_questions() == original()
+    assert store.list_agent_questions(**scope) == original(included)
+    assert store.list_agent_questions(**scope, spec_id="work", open_only=True) == original(
+        included + " AND spec_id='work' AND state='open'")
+    assert store.list_agent_questions(producer_stream_ids=[]) == []
+    assert len(plans) == 4
+    assert not any("TEMP B-TREE FOR ORDER BY" in op for plan in plans for op in plan), plans
+    for limit in (0, 1, 3, 20):
+        assert store.list_agent_questions(**scope, limit=limit) == original(included)[:limit]
+    with pytest.raises(ValueError):
+        store.list_agent_questions(limit=-1)
+
+
 def _agent_question_envelope(
     question_id: str = "q-store",
     *,

@@ -1,0 +1,292 @@
+"""Private reminders use the ordinary rolling worker, authenticated reads and real filing evidence."""
+
+from datetime import datetime, timedelta, timezone
+import json
+
+import pytest
+
+from outbound_notices import ensure_notice_marker
+import thread_review_events as events
+import thread_tags as tags
+from test_thread_points import untag
+from test_thread_registry import OPERATOR, command, timeline
+from test_thread_review import answered, reviewed, turn
+from test_thread_rolling import enable, live, review_notices, show
+from test_thread_status import input_source, update
+from test_thread_status_enforcement import finish_turn, notice_rows
+
+pytestmark = pytest.mark.asyncio
+QUIET = timedelta(hours=3)
+TICK = timedelta(microseconds=1)
+FIELDS = ("subject_kind", "subject_stream", "subject_id", "happened_at")
+PROGRESS = {"kind": "progress", "result": "The trail map will use large labels.",
+            "owner": "Map editor", "next": "Export a proof when the survey arrives."}
+LEAD = (
+    "Check the request and decisions. Has every message from the operator been addressed? "
+    "Are all questions answered and promises delivered or handed off with dates? "
+    "If yes and no discussion remains, file decisions and lane work. Send the desk the closing list privately.\n\n"
+    "Otherwise record what remains, who acts next and by when or on what dependency. "
+    "Use a question card for any decision the operator owes. Link the full current plan for approval. "
+    "Keep builds, QA and releases in the lane."
+)
+
+
+async def decide(h, key="labels", *, progress=True):
+    source = await input_source(h, key, "Make the trail labels large.")
+    changes = [dict(kind="decision", choice="Large labels", source=source)]
+    if progress:
+        changes.append(dict(PROGRESS, source=source))
+    await update(h, key, changes)
+    await answered(h)
+    entry, = [item for item in await timeline(h, h.thread) if item["subject_id"] == key]
+    return {field: entry[field] for field in FIELDS}
+
+
+async def lead_messages(h):
+    return [row for row in await notice_rows(h) + await review_notices(h)
+            if row["recipient_stream_id"] == h.source[0]]
+
+
+def exact_ping(h, row):
+    assert json.loads(row["metadata"])["thread_id"] == h.thread
+    assert row["body"] == ensure_notice_marker(row["notice_id"], LEAD)
+
+
+async def test_cutover_and_restart_use_one_unresolved_change(tmp_path):
+    async with live(tmp_path, preview=False, active=False) as h:
+        source = await decide(h, progress=False)
+        due = tags.instant(source["happened_at"]) + QUIET
+        await events.drain(h.ledger, due)
+        assert not await lead_messages(h)
+        plan = await command(h, "due", caller=h.desk, preview=True)
+        assert not await lead_messages(h)
+        await enable(h, plan)
+        await events.drain(h.ledger, due)
+        pings = await lead_messages(h)
+        assert len(pings) == 1
+        exact_ping(h, pings[0])
+        await enable(h, plan)
+        await events.drain(h.ledger, due + timedelta(days=5))
+        assert await lead_messages(h) == pings
+        assert (await show(h))["state"] == "open" and not h.phones.sent
+        await update(h, "remaining", [dict(PROGRESS)])
+        await events.drain(h.ledger, due + timedelta(days=6))
+        assert await lead_messages(h) == pings
+
+
+async def test_changed_decision_invalidates_old_work_and_retry_does_not_ping_twice(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        await decide(h)
+        source = await input_source(h, "colour", "Make the labels blue.")
+        changes = [dict(kind="decision", choice="Blue", source=source)]
+        await update(h, "colour", changes)
+        await answered(h)
+        due = datetime.now(timezone.utc) + QUIET
+        await events.drain(h.ledger, due)
+        first = await lead_messages(h)
+        assert len(first) == 1
+        exact_ping(h, first[0])
+        await update(h, "colour", changes)
+        await events.drain(h.ledger, due + QUIET)
+        assert await lead_messages(h) == first
+        await update(h, "blue", [dict(PROGRESS, result="Large blue labels.", source=source)])
+        await events.drain(h.ledger, due + QUIET)
+        assert await lead_messages(h) == first
+
+
+async def test_processed_card_resets_quiet_time_without_exposing_card_contents(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        source = await decide(h)
+        card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+            "question_id": "format", "dedup_key": "format", "producer_stream_id": h.source[0],
+            "producer_session_generation": h.source[1], "title": "Which format?", "body": "Choose",
+            "response_mode": "free_text"})
+
+        async def file(kind):
+            await h.ledger.request("tag.add", {"subject": kind + ":format", "tag": "thread:" + h.thread}, OPERATOR)
+
+        await file("question")
+        at = datetime.now(timezone.utc)
+        h.db.answer_agent_question_for_notification(card["notification_id"], {
+            "actor_class": "direct_operator", "actor_verified": True, "actor_stream_id": None,
+            "text": "Use a small proof."}, now=tags.timestamp(at))
+        h.db.consume_answered_agent_question_for_notification(card["notification_id"])
+        await file("answer")
+        await events.drain(h.ledger, tags.instant(source["happened_at"]) + QUIET)
+        await events.drain(h.ledger, at + QUIET)
+        pings = await lead_messages(h)
+        assert len(pings) == 1
+        exact_ping(h, pings[0])
+        await update(h, "new-next", [dict(PROGRESS, next="Export a small PDF.")])
+        await events.drain(h.ledger, at + QUIET + TICK)
+        assert await lead_messages(h) == pings
+
+
+async def test_hold_blocks_even_a_real_unclassified_turn(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        await reviewed(h, h.desk, keep_open=True)
+        await input_source(h, "blocked", "Revise the map.")
+        await answered(h)
+        await turn(h, "Work on the question")
+        await events.drain(h.ledger, datetime.now(timezone.utc) + QUIET)
+        assert not await lead_messages(h)
+        assert "hold" in (await show(h))["rolling"]
+        assert not h.phones.sent
+
+
+async def test_silence_alone_and_unrelated_final_never_prompt_or_close(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        await turn(h, "Unrelated final")
+        await events.drain(h.ledger, datetime.now(timezone.utc) + timedelta(days=10))
+        assert not await lead_messages(h) and not await review_notices(h)
+        assert (await show(h))["state"] == "open" and not h.phones.sent
+
+
+async def test_active_lead_not_interrupted_and_operator_question_preserved(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        await decide(h, progress=False)
+        h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+            "question_id": "still-open", "dedup_key": "still-open", "producer_stream_id": h.source[0],
+            "producer_session_generation": h.source[1], "title": "Choose", "body": "Select a map",
+            "response_mode": "free_text"})
+        h.server.sessions.apply_live(h.source[0], working=True)
+        try:
+            await events.drain(h.ledger, datetime.now(timezone.utc) + QUIET)
+            assert not await lead_messages(h)
+            assert (await show(h))["rolling"]["question_ids"] == ["still-open"]
+            assert (await show(h))["state"] == "open" and not h.phones.sent
+        finally:
+            await finish_turn(h)
+
+
+@pytest.mark.parametrize("outcome", ["corrected", "delivery_failure", "no_lead"])
+async def test_private_exception_rechecks_at_delivery_and_escalates_only_to_desk(tmp_path, outcome):
+    from outbound_notices import OutboundNoticeQueue
+
+    async with live(tmp_path, preview=False) as h:
+        await decide(h, progress=False)
+        if outcome == "no_lead":
+            await command(h, "lead.clear", h.thread, caller=h.desk)
+        due = datetime.now(timezone.utc) + QUIET
+        await events.drain(h.ledger, due)
+        pings = await lead_messages(h)
+        if outcome == "no_lead":
+            assert not pings
+        else:
+            assert len(pings) == 1
+            ping, = pings
+            exact_ping(h, ping)
+            if outcome == "corrected":
+                await update(h, "settled", [dict(PROGRESS)])
+                queue = OutboundNoticeQueue(h.store, h.server.comms)
+                queue.thread_ledger = h.ledger
+                assert not await queue.deliver_now(ping["notice_id"])
+                assert not await h.store.get_tell_delivery(ping["tell_id"])
+            else:
+                def fail(conn):
+                    with conn:
+                        conn.execute("UPDATE v2_outbound_notices SET terminal_at=? WHERE notice_id=?",
+                                     (tags.timestamp(), ping["notice_id"]))
+                await h.store.submit(fail)
+        for _ in range(2):
+            await events.drain(h.ledger, due + QUIET)
+        desk = [row for row in await review_notices(h) if row["recipient_stream_id"] != h.source[0]]
+        expected = 0 if outcome == "corrected" else 1
+        assert len(desk) == expected
+        if desk:
+            assert desk[0]["recipient_stream_id"] == h.desk["stream_id"]
+        assert not h.phones.sent and (await show(h))["state"] == "open"
+
+
+async def test_genuine_turn_bundles_classification_and_missing_next_step_once(tmp_path):
+    from test_thread_lead_moves import auth
+
+    async with live(tmp_path, preview=False) as h:
+        chosen = await decide(h, progress=False)
+        await input_source(h, "more", "Which paper should we use?")
+        await answered(h)
+        await turn(h, "Answer the paper question")
+        first = await lead_messages(h)
+        assert len(first) == 1
+        exact_ping(h, first[0])
+        details = await command(h, "status", h.thread, caller=auth(h.source))
+        assert any(p["source"]["subject_id"] == "more" and p["missing_action"] == "classify"
+                   for p in details["pending"])
+        assert chosen in details["remaining_work_sources"]
+        assert "remaining_work_sources" not in await command(h, "status", h.thread)
+        await events.drain(h.ledger, datetime.now(timezone.utc) + QUIET)
+        assert len(await lead_messages(h)) == 1
+        assert not h.phones.sent
+
+
+async def test_missing_work_after_decision_needs_no_unclassified_message(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        await decide(h, progress=False)
+        await turn(h, "Record the decision")
+        await events.drain(h.ledger)
+        first = await lead_messages(h)
+        assert len(first) == 1
+        exact_ping(h, first[0])
+        await events.drain(h.ledger, datetime.now(timezone.utc) + QUIET)
+        assert await lead_messages(h) == first
+        assert (await show(h))["state"] == "open"
+
+
+async def test_late_answer_consumption_after_recovery_wakes_once_without_another_turn(tmp_path):
+    from thread_filing import ThreadLedgerFiling
+
+    async with live(tmp_path, preview=False) as h:
+        await decide(h)
+        card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+            "question_id": "late", "dedup_key": "late", "producer_stream_id": h.source[0],
+            "producer_session_generation": h.source[1], "title": "Format?", "body": "Choose",
+            "response_mode": "free_text"})
+        await h.ledger.request("tag.add", {"subject": "question:late", "tag": "thread:" + h.thread}, OPERATOR)
+
+        def waiting(conn):
+            with conn:
+                conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,subject_id,position)
+                    VALUES ('question_wait','late',1)""")
+        await h.store.submit(waiting)
+        at = datetime.now(timezone.utc)
+        h.db.answer_agent_question_for_notification(card["notification_id"], {
+            "actor_class": "direct_operator", "actor_verified": True, "actor_stream_id": None,
+            "text": "Use a folded map."}, now=tags.timestamp(at))
+        await ThreadLedgerFiling(h.ledger)._ask_answers()
+        assert any(row["subject_id"] == "late" for row in await timeline(h, h.thread, kind="answer"))
+        due = at + QUIET
+        await events.drain(h.ledger, due)
+        assert not await lead_messages(h)
+
+        # Delivery and startup recovery commit the same terminal transition
+        # in the other database. No tag, status save or lead turn follows.
+        consumed = h.db.consume_answered_agent_question_for_notification(
+            card["notification_id"], now=tags.timestamp(due + TICK))
+        assert consumed["state"] == "consumed"
+        for offset in (1, 2, 60):
+            await ThreadLedgerFiling(h.ledger)._ask_answers()
+            await events.drain(h.ledger, due + timedelta(minutes=offset))
+        pings = await lead_messages(h)
+        assert len(pings) == 1
+        exact_ping(h, pings[0])
+        assert not h.phones.sent
+
+
+async def test_visible_final_keeps_quiet_boundary_after_lead_clears(tmp_path):
+    from test_thread_status_enforcement import provider_event
+
+    async with live(tmp_path, preview=False) as h:
+        chosen = await decide(h, progress=False)
+        final = await provider_event(h, "ASSIST_TEXT", "The larger labels are on the map.")
+        await h.ledger.request("tag.add", {"subject": f"direct_reply:{final}", "tag": "thread:" + h.thread}, OPERATOR)
+        reply, = [row for row in await timeline(h, h.thread, kind="direct_reply") if row["subject_id"] == str(final)]
+        assert reply["author"] == h.source[0] and reply["happened_at"] > chosen["happened_at"]
+        await command(h, "lead.clear", h.thread, caller=h.desk)
+        due = tags.instant(reply["happened_at"]) + QUIET
+        await events.drain(h.ledger, due - TICK)
+        assert not await review_notices(h)
+        await events.drain(h.ledger, due)
+        await events.drain(h.ledger, due + QUIET)
+        desk, = await review_notices(h)
+        assert desk["recipient_stream_id"] == h.desk["stream_id"]
+        assert not await lead_messages(h) and not h.phones.sent

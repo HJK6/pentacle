@@ -102,7 +102,7 @@ def _places(value):
     return value
 
 
-def place(conn, ledger, args, role, actor, generation):
+def place(conn, ledger, args, role, actor, generation, *, check_only=False):
     """Only the bound desk at its current generation reaches the desk role."""
     from thread_status import TRANSPORT_FIELDS, _authorize_read_scope, _history
 
@@ -123,6 +123,8 @@ def place(conn, ledger, args, role, actor, generation):
     # An unclean read cannot bless a statement corrected since.
     if args["expected_revision"] != current["revision"] or args["filing_position"] != _position(conn, identity):
         raise ValueError("thread_revision_conflict")
+    if check_only:
+        return
     prior = _record(conn, identity)
     keep_open, until = (prior["keep_open"], prior["keep_open_until"]) if prior else (0, None)
     if "keep_open" in args or "keep_open_until" in args:
@@ -144,9 +146,32 @@ def _checked(conn, identity):
     return value == "on" or identity in value.split(",")
 
 
-def guard_close(conn, ledger, identity, actor):
+def guard_close(conn, ledger, identity, actor, *, consent=False):
     """Refuse a finish or merge while the thread's points are unsettled. Runs inside that transaction."""
-    # Without counting nothing can be told, so nothing is refused.
+    from thread_review_events import enabled, guard_home, job
+
+    row = job(conn, identity)
+    if row and row["show_first"] and not consent:
+        raise ValueError("thread_show_first")
+    if row and (row["question_needed"] or row["feedback"]):
+        raise ValueError("thread_question_required" if row["question_needed"] else "thread_feedback_pending")
+    if enabled(conn):
+        from thread_direct import audience
+        from thread_lifecycle import check_close, check_pending
+        from thread_organization import waiting
+
+        sources = registry.thread_source_ids(conn, identity)
+        guard_home(conn, ledger, sources)
+        if not _checked(conn, identity) or not enforcement.enabled(conn) or not enforcement.activation(conn):
+            raise ValueError(enforcement.UNAVAILABLE)
+        if audience(conn, identity) is None:
+            # Legacy unmanaged finish can otherwise release a delegated reply.
+            for source in sources:
+                check_pending(conn, ledger.composite_stream, source, preserve_owed=True)
+            check_close(conn, identity, ledger.questions_path, None)
+            if waiting(conn, identity, ledger.questions_path):
+                raise ValueError("thread_question_pending")
+    # Before cutover, keep the existing enforcement scope.
     if not _checked(conn, identity) or not enforcement.enabled(conn):
         return
     try:
@@ -160,12 +185,19 @@ def guard_close(conn, ledger, identity, actor):
 def _missing(conn, ledger, identity, actor):
     """What is unsettled. A record that cannot be read would look settled, so each lookup is strict."""
     from thread_status import _history, _rows
+    from thread_review_events import enabled
 
+    rolling = enabled(conn)
+    states = ("open", "parked", "finished") if rolling else ("open", "parked")
     try:
-        if not enforcement.scoped(conn, ledger, identity, ("open", "parked")):
+        if not enforcement.scoped(conn, ledger, identity, states):
+            if rolling:
+                from thread_direct import audience
+                if audience(conn, identity) is None:
+                    raise ValueError(enforcement.UNAVAILABLE)
             return []
     except ValueError as exc:
-        if str(exc).endswith("unavailable"):
+        if rolling or str(exc).endswith("unavailable"):
             raise
         return []  # Protected and private threads are not counted.
     tags.archived_event_table(conn)
@@ -176,7 +208,7 @@ def _missing(conn, ledger, identity, actor):
     missing = []
     if unfiled := points.open_points(seen):
         missing.append("not filed " + ", ".join(point["id"] for point in unfiled))
-    if pending := enforcement.pending(conn, ledger, identity, actor, records, states=("open", "parked"), strict=True):
+    if pending := enforcement.pending(conn, ledger, identity, actor, records, states=states, strict=True):
         missing.append("messages not saved " + ", ".join(item["source"]["subject_id"] for item in pending))
     record = _record(conn, identity)
     if (unplaced := _unplaced(record, seen)) is not None:
@@ -265,10 +297,15 @@ def due(conn, ledger, args, role, actor, now=None):
 
     if role != "desk":
         raise ValueError(UNAUTHORIZED)
+    import thread_review_events
+    registry.require_enabled(conn)
+    if set(args) - TRANSPORT_FIELDS == {"preview"} and args["preview"] is True:
+        return thread_review_events.preview(conn, ledger)
     if set(args) - TRANSPORT_FIELDS:
         raise ValueError(INVALID)
-    registry.require_enabled(conn)
     now = now or datetime.now(timezone.utc)
+    if thread_review_events.enabled(conn):
+        return thread_review_events.due(conn, ledger, actor, now)
     covered = _coverage(conn)
     started = conn.execute("""SELECT happened_at FROM v2_thread_filing_state
         WHERE source='started' AND subject_stream='' AND subject_id=''""").fetchone()

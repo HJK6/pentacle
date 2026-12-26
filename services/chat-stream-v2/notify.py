@@ -2842,6 +2842,13 @@ class Notify:
         text = msg.get("text") if isinstance(msg.get("text"), str) else None
         custom_text = msg.get("custom_text") if isinstance(msg.get("custom_text"), str) else None
         note = msg.get("note") if isinstance(msg.get("note"), str) else None
+        if question is not None and (question.get("envelope") or {}).get("response_mode") in _CHOICE_RESPONSE_MODES:
+            # Older clients put the words alongside a selection in note. Never
+            # discard a malformed or contradictory qualification and keep the choice.
+            if any(msg.get(key) is not None and not isinstance(msg[key], str) for key in ("note", "custom_text")):
+                raise InvalidNotification("note and custom_text must be strings")
+            if note and note.strip() and custom_text is not None and note != custom_text:
+                raise InvalidNotification("note and custom_text disagree")
 
         # The desktop and mobile question cards submit the selected option
         # value(s), while the stored ``yes_no`` action owns the corresponding
@@ -3407,6 +3414,8 @@ def _answer_back_text(answer: dict) -> str:
         parts.append(answer_field("text", answer["text"]))
     if isinstance(answer.get("custom_text"), str):
         parts.append(answer_field("custom_text", answer["custom_text"]))
+    elif answer.get("selections") and isinstance(answer.get("note"), str) and answer["note"].strip():
+        parts.append(answer_field("custom_text", answer["note"]))
     if "choice" in answer:
         parts.append(f"choice={answer['choice']}")
     parts.append(f"by={answer.get('by')}")

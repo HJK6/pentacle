@@ -41,6 +41,16 @@ def test_a_label_may_hold_a_colon_and_only_a_last_part_secret_marks_the_field(mo
         {"id": "token", "label": "Key: the long one", "secret": True}]
 
 
+def test_allow_custom_on_a_secret_card_warns_and_still_sends_no_text_box(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    assert daemon.run(*BASE, "--secret-field", "token:API token:secret", "--allow-custom") == 0
+    captured = capsys.readouterr()
+    assert captured.err == ("agent-orch prompt ask: warning: --allow-custom has no effect: "
+                            "a secret card has no own-answer field\n")
+    assert json.loads(captured.out)["type"] == "prompt.ask.ok"
+    assert "allow_custom" not in daemon.asked[0]["envelope"]
+
+
 @pytest.mark.parametrize("flags,needle", [
     ((*BASE,), "secret-field"),
     (("--kind", "input", "--subkind", "secret", "--secret-used-by", "x", "--secret-field", "t:T:secret"), "secret-name"),

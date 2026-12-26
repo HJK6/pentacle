@@ -8,12 +8,21 @@ import time
 from store_assistant_binding import _seat_conn
 import thread_leads
 import thread_registry
+import thread_remaining as remaining
 import thread_status as status
 import thread_status_enforcement as coverage
 import thread_tags as tags
 
 log = logging.getLogger(__name__)
 KIND = "thread_status_reminder"
+LEAD_MESSAGE = (
+    "Check the request and decisions. Has every message from the operator been addressed? "
+    "Are all questions answered and promises delivered or handed off with dates? "
+    "If yes and no discussion remains, file decisions and lane work. Send the desk the closing list privately.\n\n"
+    "Otherwise record what remains, who acts next and by when or on what dependency. "
+    "Use a question card for any decision the operator owes. Link the full current plan for approval. "
+    "Keep builds, QA and releases in the lane."
+)
 STALE = "thread_status_reminder_stale"
 CURSOR = "thread_status_checked_final"
 SOURCE_ERRORS = (TimeoutError, *coverage.SOURCE_ERRORS)
@@ -103,7 +112,11 @@ def _lead(conn, ledger, stream, generation):
     if (not seat or seat["pane_status"] != "pane_alive" or seat.get("presumed_dead_at")
             or seat.get("offline_since_ts")):
         return None
-    return thread_leads.lead_thread_of(conn, stream), seat
+    identity = thread_leads.lead_thread_of(conn, stream)
+    from thread_review_events import enabled, home_pending
+    if enabled(conn) and home_pending(conn, identity):
+        return None
+    return identity, seat
 
 
 def _tell_event(conn, tell_id, stream, generation):
@@ -215,7 +228,9 @@ def _available(conn, ledger, identity, stream, generation, source, final, previo
     event = json.loads(source["event_json"])
     event_id = source["event_id"]
     input_at, final_at = tags.instant(source["event_ts"]), tags.instant(final["event_ts"])
-    quiet_return = (previous is not None and
+    from thread_review_events import enabled
+    rolling = enabled(conn)
+    quiet_return = (not rolling and previous is not None and
                     (input_at - tags.instant(previous["event_ts"])).total_seconds() > NudgeConfig.from_env().engaged_window_s)
     marker = match_message_envelope(str(delivery_wire(event) or "").split("\n", 1)[0])
     copy_id = marker.get("id") if marker and marker.get("kind") == "notice_marker" else None
@@ -228,7 +243,7 @@ def _available(conn, ledger, identity, stream, generation, source, final, previo
     if not genuine and not copy_id:
         genuine = _verified_tell_input(conn, source, stream, generation)
     if not genuine:
-        return []
+        return None
 
     def available(row):
         subject = tuple(row[field] for field in status.SOURCE_FIELDS)
@@ -246,7 +261,8 @@ def _available(conn, ledger, identity, stream, generation, source, final, previo
             return not copy or copied_at is not None and copied_at < event_id
         return _direct_event(conn, row, stream, generation) == event_id and _filed_by(conn, identity, row, final_at)
 
-    return coverage.pending(conn, ledger, identity, stream, history, available=available, unclaimed=True)
+    return coverage.pending(conn, ledger, identity, stream, history, available=available, unclaimed=True,
+                            limit=None if rolling else 10, strict=rolling)
 
 
 def _save_position(conn, identity):
@@ -337,7 +353,16 @@ def _native_final_current(conn, identity, stream, generation, final):
 
 
 def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final_at=None):
-    if not items:
+    from thread_review_events import enabled
+    rolling = enabled(conn)
+    fresh = {}
+    if rolling:
+        if remaining.paused(conn, ledger, identity) or remaining.working(ledger, stream):
+            return
+        gaps = remaining.gaps(conn, ledger, identity, stream, status._history(conn, identity)[0])
+        claimed = remaining.claims(conn, identity)
+        fresh = {key: source for key, source in gaps.items() if key not in claimed}
+    if not items and not fresh:
         return
     from outbound_notices import ensure_notice_marker
     from store_routing import _insert_outbound_notice_conn, _outbound_notice_digest
@@ -350,9 +375,10 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final
         return
     freshness = {"frontier": frontier, "save_position": _save_position(conn, identity), "claimed_at": time.time() if final_at is None else final_at}
     keys = subjects(items)
-    notice_id = KIND + ":" + sha256(json.dumps([identity, stream, generation, keys, boundary], sort_keys=True).encode()).hexdigest()
+    cause = [identity, keys, sorted(fresh)] if rolling else [identity, stream, generation, keys, boundary]
+    notice_id = KIND + ":" + sha256(json.dumps(cause, sort_keys=True).encode()).hexdigest()
     existing = None
-    if boundary["input_event"] is not None:
+    if boundary["input_event"] is not None and not boundary.get("quiet"):
         existing = conn.execute("""SELECT * FROM v2_outbound_notices WHERE kind=? AND recipient_stream_id=?
             AND json_extract(metadata,'$.root_generation')=? AND json_extract(metadata,'$.thread_id')=?
             AND json_extract(metadata,'$.input_event')=? LIMIT 1""",
@@ -366,7 +392,10 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final
         previous = json.loads(existing["metadata"])
         freshness = {name: previous[name] for name in freshness}
         history, _ = status._history(conn, identity)
-        items = coverage.pending(conn, ledger, identity, stream, history, subjects=set(keys + subjects(previous["items"])))
+        if rolling:
+            fresh.update({key: gaps[key] for key in previous.get("remaining", {}) if key in gaps})
+        items = coverage.pending(conn, ledger, identity, stream, history,
+                                 subjects=set(keys + subjects(previous["items"])), limit=None if enabled(conn) else 10)
         keys = subjects(items)
         boundary = {**{name: previous[name] for name in ("input_event", "final_event", "publication_event") if name in previous}, **boundary}
     for subject in keys:
@@ -377,10 +406,17 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final
     metadata = {"thread_id": identity, "root_generation": generation, "items": items,
                 "lead_stream": stream, "lead_generation": generation,
                 "activation": coverage.activation(conn)["saved_at"], **freshness, **boundary}
-    lines = [f"{item['source']['subject_kind']} {item['source']['subject_stream']} {item['source']['subject_id']}: {item['missing_action']}"
-             for item in items]
-    body = ensure_notice_marker(notice_id, f"Thread {identity}: finish the missing status coverage.\n"
-        f"agent-orch thread-ledger thread status {identity} --json\n" + "\n".join(lines))
+    if rolling:
+        metadata["remaining"] = fresh
+        conn.executemany("""INSERT OR IGNORE INTO v2_thread_remaining_claims
+            (thread_id,change_key,notice_id) VALUES (?,?,?)""",
+            [(identity, key, notice_id) for key in fresh])
+        body = ensure_notice_marker(notice_id, LEAD_MESSAGE)
+    else:
+        lines = [f"{item['source']['subject_kind']} {item['source']['subject_stream']} "
+                 f"{item['source']['subject_id']}: {item['missing_action']}" for item in items]
+        body = ensure_notice_marker(notice_id, f"Thread {identity}: finish the missing status coverage.\n"
+            f"agent-orch thread-ledger thread status {identity} --json\n" + "\n".join(lines))
     if existing:
         encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
         digest = _outbound_notice_digest(KIND, notice_id, stream, notice_id, body, encoded, "", "")
@@ -395,14 +431,22 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final
 def _mark_missed(conn, ledger, identity, stream, generation, birth, source, history):
     """Flag an item once if it is still pending after this lead got its reminder and finished a turn that began later."""
     flagged = set()
-    for row in conn.execute(f"""SELECT c.*,t.reply,n.metadata FROM {coverage.TABLE} c
+    for row in conn.execute(f"""SELECT c.*,t.reply,n.metadata,p.event_id FROM {coverage.TABLE} c
             JOIN v2_outbound_notices n ON n.notice_id=c.reminder_claim AND n.delivered_at IS NOT NULL
-            JOIN v2_tell_deliveries t ON t.tell_id=n.tell_id
-            WHERE c.thread_id=? AND c.missed_at IS NULL AND n.recipient_stream_id=?""", (identity, stream)):
-        delivery = json.loads(row["reply"]).get("delivery") or {}
-        proof = delivery.get("proof_event_id")
-        if (json.loads(row["metadata"]).get("lead_generation") != generation or delivery.get("to_stream_id") != stream
-                or delivery.get("proof_state") != "proven" or type(proof) is not int or source["event_id"] <= proof):
+            LEFT JOIN v2_tell_deliveries t ON t.tell_id=n.tell_id
+            LEFT JOIN v2_thread_reminder_proofs p ON p.notice_id=n.notice_id AND p.tell_id=n.tell_id
+                AND p.recipient=n.recipient_stream_id AND p.generation=?
+            WHERE c.thread_id=? AND c.missed_at IS NULL AND n.recipient_stream_id=? AND n.terminal_at IS NULL""",
+            (generation, identity, stream)):
+        if json.loads(row["metadata"]).get("lead_generation") != generation:
+            continue
+        proof = row["event_id"]
+        if row["reply"] is not None:
+            delivery = json.loads(row["reply"]).get("delivery") or {}
+            if delivery.get("to_stream_id") != stream or delivery.get("proof_state") != "proven":
+                continue
+            proof = delivery.get("proof_event_id")
+        if type(proof) is not int or source["event_id"] <= proof:
             continue
         event = tags.bound_event(conn, proof)
         if event and (event["stream_id"], event["session_created_at"]) == (stream, birth):
@@ -414,13 +458,25 @@ def _mark_missed(conn, ledger, identity, stream, generation, birth, source, hist
                      (tags.timestamp(), identity, *(item["source"][field] for field in status.SOURCE_FIELDS)))
 
 
-async def turn_ended(ledger, stream, generation, observed_start, observed_end):
+async def turn_ended(ledger, stream, generation, observed_start, observed_end, *, resume=False):
     if not ledger or not ledger.available:
         return
+
+    from thread_review_events import enabled, changed
+
+    def remember(conn):
+        with conn:
+            if enabled(conn) and thread_leads.lead_thread_of(conn, stream):
+                conn.execute("INSERT OR IGNORE INTO v2_thread_review_turns(stream,generation,started,ended) VALUES (?,?,?,?)",
+                             (stream, generation, observed_start, observed_end))
 
     def visit(conn):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
+            rolling = enabled(conn)
+            if rolling:
+                conn.execute("DELETE FROM v2_thread_review_turns WHERE stream=? AND generation=? AND ended=?",
+                             (stream, generation, observed_end))
             lead = _lead(conn, ledger, stream, generation)
             if lead is None:
                 return
@@ -441,19 +497,40 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end):
                 VALUES (?,?,?,?) ON CONFLICT(source,subject_stream,subject_id) DO UPDATE SET position=excluded.position""",
                 (CURSOR, stream, generation, final["event_id"]))
             history, _ = status._history(conn, identity)
+            if rolling:
+                raw = json.loads(source["event_json"]).get("raw") or {}
+                if conn.execute("""SELECT 1 FROM v2_outbound_notices n LEFT JOIN v2_tell_deliveries t USING(tell_id)
+                        WHERE n.recipient_stream_id=? AND n.kind IN
+                            ('thread_status_reminder','thread_review_notice','message_summary_reminder')
+                        AND (n.tell_id=? OR CASE WHEN json_valid(t.reply) THEN
+                            json_extract(t.reply,'$.delivery.proof_event_id') END=?)""",
+                        (stream, raw.get("tell_id"), source["event_id"])).fetchone():
+                    return
             _mark_missed(conn, ledger, identity, stream, generation, seat["created_at"], source, history)
             items = _available(conn, ledger, identity, stream, generation, source, final, previous, history)
-            if not items or not _native_final_current(conn, identity, stream, generation, final):
+            if items is None or not (items or rolling):
                 return
+            if not _native_final_current(conn, identity, stream, generation, final):
+                return
+            if rolling and items:
+                changed(conn, identity, "final")
             return _claim(conn, ledger, identity, stream, generation, items,
                           {"input_event": source["event_id"], "final_event": final["event_id"]},
                           final_at=tags.instant(final["event_ts"]).timestamp())
     try:
         if not await ledger.store.read_feature(coverage.enabled):
             return
+        if not resume and await ledger.store.read_feature(enabled):
+            await ledger.write(remember, settle_on_cancel=True)
         return await ledger.write(visit)
     except Exception:
         log.warning("thread status turn check unavailable stream=%s", stream, exc_info=True)
+        if resume:
+            def backoff(conn):
+                with conn:
+                    conn.execute("""UPDATE v2_thread_review_turns SET retry_at=? WHERE stream=? AND generation=? AND ended=?""",
+                                 (time.time() + 60, stream, generation, observed_end))
+            await ledger.write(backoff)
 
 
 def explicit_final(conn, ledger, identity, stream, generation, subject, event_id):
@@ -465,6 +542,12 @@ def explicit_final(conn, ledger, identity, stream, generation, subject, event_id
         _explicit_final(conn, ledger, identity, stream, generation, subject, event_id)
     except Exception:
         conn.execute("ROLLBACK TO thread_status_final")
+        from thread_review_events import changed, enabled
+        if enabled(conn):
+            conn.execute("""INSERT OR IGNORE INTO v2_thread_review_finals
+                (thread_id,stream,generation,subject,event_id) VALUES (?,?,?,?,?)""",
+                (identity, stream, generation, status._json(subject), event_id))
+            changed(conn, identity, "final_unavailable")
         log.warning("thread status final check unavailable stream=%s", stream, exc_info=True)
     finally:
         conn.execute("RELEASE thread_status_final")
@@ -475,7 +558,9 @@ def _explicit_final(conn, ledger, identity, stream, generation, subject, event_i
     if lead is None or lead[0] != identity:
         return
     history, _ = status._history(conn, identity)
-    items = coverage.pending(conn, ledger, identity, stream, history, subjects={subject}, unclaimed=True)
+    from thread_review_events import enabled
+    items = coverage.pending(conn, ledger, identity, stream, history, subjects={subject}, unclaimed=True,
+                             strict=enabled(conn))
     inputs = _events(conn, stream, lead[1]["created_at"], INPUT, 1)
     return _claim(conn, ledger, identity, stream, generation, items,
                   {"input_event": inputs[0]["event_id"] if inputs else None, "publication_event": event_id})
@@ -517,8 +602,10 @@ def notice_current(conn, ledger, notice, stream, generation):
     claimed_at = meta.get("claimed_at")
     now = time.time()
     current_frontier = status._frontier(conn)
+    from thread_review_events import enabled
+    rolling = enabled(conn)
     if (not isinstance(frontier, dict) or not isinstance(claimed_at, (int, float))
-            or not 0 <= now - claimed_at <= NudgeConfig.from_env().engaged_window_s
+            or (not rolling and not 0 <= now - claimed_at <= NudgeConfig.from_env().engaged_window_s)
             or meta.get("save_position") != _save_position(conn, identity)
             or current_frontier is None
             or any(current_frontier[name] < frontier[name] for name in current_frontier)
@@ -528,8 +615,19 @@ def notice_current(conn, ledger, notice, stream, generation):
     claims = {tuple(row[field] for field in status.SOURCE_FIELDS) for row in conn.execute(
         f"SELECT * FROM {coverage.TABLE} WHERE thread_id=? AND reminder_claim=?", (identity, notice["notice_id"]))}
     history, _ = status._history(conn, identity)
-    items = coverage.pending(conn, ledger, identity, stream, history, subjects=subjects)
-    return bool(subjects) and subjects.issubset(claims) and items == meta["items"]
+    items = coverage.pending(conn, ledger, identity, stream, history, subjects=subjects,
+                             limit=None if rolling else 10, strict=rolling)
+    if ("remaining" in meta) != rolling:
+        return False
+    if rolling:
+        if remaining.paused(conn, ledger, identity) or remaining.working(ledger, stream):
+            return False
+        current = remaining.gaps(conn, ledger, identity, stream, history)
+        assigned = remaining.claims(conn, identity)
+        if any(current.get(key) != source or assigned.get(key) != notice["notice_id"]
+               for key, source in meta["remaining"].items()):
+            return False
+    return bool(subjects or meta.get("remaining")) and subjects.issubset(claims) and items == meta["items"]
 
 
 def retire_unsent(conn):
@@ -548,6 +646,10 @@ def desk_pointer(conn, ledger):
 def desk_references(conn, ledger, binding):
     """Only annotate a digest that already has another cause to exist."""
     if not ledger or not ledger.available or not coverage.enabled(conn):
+        return []
+    from thread_review_events import enabled
+    if enabled(conn):
+        # The durable per-thread queue is the desk's only omission source.
         return []
     try:
         desk = ledger.composite.owed.binding(conn)

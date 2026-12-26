@@ -35,6 +35,8 @@ import thread_lead_delivery
 import thread_reply_duty
 import thread_registry
 import thread_review
+import thread_review_events
+import thread_rolling
 import thread_finish_notice
 import thread_direct
 import thread_home
@@ -67,17 +69,17 @@ ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "bri
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
            | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS | thread_status.ACTIONS
            | {thread_review.PLACE, thread_review.DUE, thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
-               thread_home_route.READ, thread_home_route.TAKE_BACK,
+               thread_rolling.ANSWER, thread_home_route.READ, thread_home_route.TAKE_BACK,
                *message_summaries.ACTIONS, "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status", thread_labels.READ})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {thread_status.UPDATE}
           | {thread_review.PLACE, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
-              thread_home_route.TAKE_BACK,
+              thread_rolling.ANSWER, thread_home_route.TAKE_BACK,
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 RELABELS = frozenset({"thread.rename", "thread.file"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 # authorize_desk_setting checks the ruling and records the bound desk's change.
-DESK_SETTINGS = (tags.STATUS_ENFORCEMENT, tags.CLOSE_CHECK, tags.CLOSE_NOTICE, tags.HOME_DISCUSSIONS)
+DESK_SETTINGS = (tags.STATUS_ENFORCEMENT, tags.CLOSE_CHECK, tags.CLOSE_NOTICE, tags.ROLLING, tags.HOME_DISCUSSIONS)
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "thread.append.status", "subscription.get",
                              "subscription.list", "rebuild", "rows.list", *thread_registry.READS, *thread_record.READS,
@@ -1070,6 +1072,7 @@ class ThreadLedger:
                 delivery.initialize(conn)
                 start_threads.initialize(conn)
                 initialize_notice_cursor(conn)
+                thread_review_events.initialize(conn)
                 if tags.setting(conn, tags.FILING) == "on":
                     tags.ensure_filing_started(conn)
                 suffix = tags.tag_argument(conn)
@@ -1169,7 +1172,7 @@ class ThreadLedger:
     def wire_handlers(self):
         handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
         for action in ("thread.list", "thread.show", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
-                       *thread_home.READS, thread_status.READ, thread_points.READ):
+                       *thread_home.READS, thread_status.READ, thread_points.READ, thread_rolling.ANSWER):
             handlers["thread_ledger." + action] = self._handle_operator_record
         handlers["thread_ledger." + thread_labels.READ] = self._handle_labels
         handlers["thread_ledger.timeline"] = self._handle_milestone_timeline
@@ -1206,9 +1209,13 @@ class ThreadLedger:
         try:
             result = await self.request(action, msg, msg.get("_auth_context") or {})
         except ValueError as exc:
-            raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
+            code = str(exc).split(":", 1)[0]
+            if action == thread_rolling.ANSWER:
+                reason = "Thread changed. Refresh before deciding." if code == thread_rolling.STALE else str(exc)
+                raise VerbError(code, reason, thread_id=msg.get("thread_id")) from exc
+            raise VerbError(code, str(exc)) from exc
         if (action in {"tag.add", "tag.remove", "thread.merge", "thread.merge.undo", "rebuild"}
-                or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.KINDS}):
+                or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.KINDS, tags.ROLLING}):
             await self._notify_origins()
         return {"type": msg["type"] + ".ok", **result}
 
@@ -1269,6 +1276,9 @@ class ThreadLedger:
             raise ValueError("internal_error: thread ledger store unavailable")
         if not await self.wait_ready():
             raise ValueError("thread_ledger_unavailable")
+        if action == thread_rolling.ANSWER or (action == thread_review.PLACE and (
+                "review" in args or "show_first_message_id" in args)):
+            return await thread_rolling.request(self, action, args, auth)
         if action == thread_labels.READ:
             return await thread_labels.read(self, args, auth)
         if action in thread_direct.ACTIONS:
@@ -1427,6 +1437,8 @@ class ThreadLedger:
             if action.startswith("thread."):
                 thread_home.require_ordinary(conn, identity, args.get("survivor_id"))
             if action == thread_review.PLACE:
+                if role == "desk" and thread_review_events.enabled(conn):
+                    return thread_rolling.place(conn, self, args, (actor, generation), None, finished)
                 return thread_review.place(conn, self, args, role, actor, generation)
             if action == thread_work.PREVIEW:
                 if role not in {"desk", "operator"}:
@@ -1464,12 +1476,17 @@ class ThreadLedger:
                                                      self.questions_path, browse=args.get("view") == "open_attention")
                     if role == "operator":
                         thread_chat.include_recent_activity(conn, overview["threads"], getattr(self.server, "sessions", None))
+                        thread_rolling.project(conn, self, overview["threads"], auth)
                     if role == "operator" and thread_start.available(conn, self, auth):
                         overview["chat_spawn"] = True
                         if self.composite.enabled:
                             overview["start_protocol"] = thread_record.PROTOCOL
                             overview["media_protocol"] = thread_record.MEDIA_PROTOCOL
                     return overview
+                if ((releasing or action == "thread.merge.preview") and thread_review_events.enabled(conn)
+                        and isinstance(identity, str)):
+                    thread_review_events.guard_home(conn, self, [identity, args.get("survivor_id")],
+                                                    replacing=action == "thread.lead.set")
                 previous_open = None
                 if action == "thread.open" and isinstance(args.get("request_id"), str):
                     previous_open = conn.execute("SELECT thread_id FROM v2_threads WHERE stream_id=? AND request_id=?",
@@ -1484,6 +1501,10 @@ class ThreadLedger:
                 desk_merge = (role == "desk" and action in ("thread.merge", thread_work.UNDO)
                               and "ruling_id" not in args and (tags.setting(conn, tags.APPEND_V2) == "on"
                               or tags.setting(conn, tags.ASSET_WRITES) == "on"))
+                if action == "thread.merge" and thread_review_events.enabled(conn):
+                    # Merging requires a direct operator decision or an existing
+                    # exact legacy ruling. A desk preview cannot authorize it.
+                    desk_merge = False
                 cleanup = None
                 if "ruling_message_id" in args:
                     cleanup = organization.desk_cleanup(conn, self, action, args, role, actor, generation)
@@ -1567,6 +1588,8 @@ class ThreadLedger:
                             context = organization.question_context(conn, item["thread_id"], self.questions_path)
                             item["question_context"] = context["questions"]
                             item["waiting_for_operator"] = context["waiting"]
+                            if read_promises:
+                                thread_rolling.project(conn, self, [item], auth)
                 return result
             if action in thread_subscription.ACTIONS:
                 return thread_subscription.request(conn, self.composite, action, args, actor=actor)
@@ -1652,7 +1675,11 @@ class ThreadLedger:
                                      and not thread_status_enforcement.enabled(conn))
                 if name == tags.HOME_ROUTE:
                     thread_home_route.set_mode(conn, self, args, role, actor)
+                activating_review = name == tags.ROLLING and value == "on" and not thread_review_events.enabled(conn)
                 value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))
+                if activating_review:
+                    count = thread_review_events.activate(conn, self, args.get("expected_review"))
+                    return {"name": name, "value": value, "reconciled": count, "text": f"{name} {value}, {count} queued"}
                 if activating_status:
                     thread_status_enforcement.activate(conn)
                 elif name == tags.STATUS_ENFORCEMENT and value == "off":
@@ -1810,6 +1837,14 @@ class ThreadLedger:
                 try:
                     with ExitStack() as external, conn:
                         conn.execute("BEGIN IMMEDIATE")
+                        if (action in {"thread.finish", "thread.retire", "thread.merge"}
+                                and thread_review_events.enabled(conn)):
+                            if not self.questions_path:
+                                raise ValueError(thread_status_enforcement.UNAVAILABLE)
+                            try:
+                                thread_work._external(external, self.questions_path, True)
+                            except (sqlite3.Error, OSError) as exc:
+                                raise ValueError(thread_status_enforcement.UNAVAILABLE) from exc
                         before = _name_and_lane(conn, identity) if action in RELABELS else None
                         result = operation(conn, external)
                         relabelled = action in RELABELS and before != _name_and_lane(conn, identity)
@@ -1890,10 +1925,15 @@ class ThreadLedger:
                     await self.composite.sessions.emit_inventory(immediate=True)
             return result
         try:
+            # Merge checks and operator decision cards revalidate the same retained
+            # sources as close. Use the history reader for that snapshot.
+            decision_context = (auth.get("operator_authenticated") is True and args.get("include_context") is True
+                                and (action == "thread.show"
+                                     or action == "thread.list" and args.get("overview") is True))
             history = (action in {"tags", "audit", "thread.append.status", thread_record.STATUS,
                                   thread_start.STATUS, thread_answer.READ, thread_status.READ, thread_points.READ,
-                                  thread_review.DUE}
-                       or action in (thread_home.HISTORY, "thread.review")
+                                  thread_review.DUE, "thread.merge.preview"}
+                       or decision_context or action in (thread_home.HISTORY, "thread.review")
                        or (action == "thread.list" and args.get("view") == "open_attention"
                            and args.get("overview") is True and args.get("include_context") is True)
                        or (action == "timeline" and args.get("full") is True))
@@ -2006,6 +2046,7 @@ class ThreadLedger:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 self._authorize(conn, "rebuild", auth)
+                thread_review_events.rebuild_missing(conn, self, rows, cutoff)
                 conn.execute("DELETE FROM v2_thread_entries WHERE written_at<=?", (cutoff,))
                 conn.executemany(tags.INSERT_ENTRY + " ON CONFLICT DO NOTHING", rows)
                 entries = conn.execute(
