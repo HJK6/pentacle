@@ -935,13 +935,11 @@ function clampQuestionPageIndex(index, count) {
 function captureQuestionFocus(questionEl) {
   const active = document.activeElement;
   if (!questionEl || !active || !questionEl.contains(active)) return null;
-  if (!active.classList?.contains('slot-chat-question-freetext') && !active.classList?.contains('slot-chat-question-note')) {
-    return null;
-  }
+  const className = ['slot-chat-question-freetext', 'slot-chat-question-note', 'slot-chat-question-code']
+    .find(name => active.classList?.contains(name));
+  if (!className) return null;
   return {
-    className: active.classList.contains('slot-chat-question-note')
-      ? 'slot-chat-question-note'
-      : 'slot-chat-question-freetext',
+    className,
     questionIndex: active.dataset.questionIndex || '',
     questionKey: active.dataset.questionKey || '',
     selectionStart: active.selectionStart,
@@ -4384,8 +4382,11 @@ function renderSlotChat(slot) {
             const options = { submit: true };
             if (answer.customText?.trim()) options.custom_text = answer.customText.trim();
             else if (answer.text?.trim()) options.text = answer.text.trim();
-            else options.selections = answer.selectedOptionValues || [];
-            if (!options.custom_text && answer.note?.trim()) options.note = answer.note;
+            else {
+              options.selections = answer.selectedOptionValues || [];
+              // The requester and the approval guard both read the modifier from custom_text.
+              if (answer.note?.trim()) options.custom_text = answer.note.trim();
+            }
             const notificationId = durableQuestionNotificationId(entry.notification);
             if (!window.cc?.notificationResolve) throw new Error('Question answer is unavailable.');
             if (!assertAssistantDirectSlot(slot)) throw new Error('Direct assistant target is unavailable or changed.');

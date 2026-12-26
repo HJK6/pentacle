@@ -171,9 +171,21 @@ test('structured submit exposes option values and can require a selection withou
   assert.equal(container.querySelector('.slot-chat-question-freetext'), null);
   assert.equal(container.querySelector('.slot-chat-question-cancel'), null);
   const note = container.querySelector('.slot-chat-question-note');
+  assert.equal(note.hidden, false);
   note.value = 'context';
   note.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
   assert.equal(container.querySelector('.slot-chat-question-submit').disabled, true);
+  const first = container.querySelector('[data-option="1"]');
+  first.click();
+  assert.equal(note.value, 'context');
+  note.value = '';
+  note.dispatchEvent(new doc.defaultView.Event('input'));
+  assert.equal(container.querySelector('.slot-chat-question-submit').disabled, false);
+  note.value = 'context';
+  note.dispatchEvent(new doc.defaultView.Event('input'));
+  first.click();
+  assert.equal(container.querySelector('.slot-chat-question-submit').disabled, true);
+  assert.equal(note.value, 'context');
   container.querySelector('[data-option="2"]').click();
   container.querySelector('.slot-chat-question-submit').click();
   await new Promise((resolve) => setImmediate(resolve));
@@ -181,7 +193,26 @@ test('structured submit exposes option values and can require a selection withou
   assert.equal(submitted.answers[0].note, 'context');
 });
 
-test('custom text choice submit stands alone and replaces selections', async () => {
+test('choice and note: legacy answers keep words through selection changes and deselection', async () => {
+  const doc = freshDoc();
+  const submissions = [];
+  const container = renderInto(doc, { question: singleQuestion(), onSubmit: async text => submissions.push(text) });
+  const free = container.querySelector('.slot-chat-question-freetext');
+  const note = container.querySelector('.slot-chat-question-note');
+  free.value = 'only after review';
+  free.dispatchEvent(new doc.defaultView.Event('input'));
+  container.querySelector('[data-option="1"]').click();
+  assert.equal(note.value, 'only after review');
+  container.querySelector('[data-option="2"]').click();
+  container.querySelector('[data-option="2"]').click();
+  assert.equal(free.value, 'only after review');
+  container.querySelector('[data-option="2"]').click();
+  container.querySelector('.slot-chat-question-submit').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(submissions, ['Answering your question:\n\nQ1 (Pick): Two\nnote (Q1): only after review']);
+});
+
+test('choosing Custom answer deliberately switches from a selection to words alone', async () => {
   const doc = freshDoc();
   const submissions = [];
   const question = {
@@ -220,6 +251,7 @@ test('custom text choice submit stands alone and replaces selections', async () 
     onSubmit: async (_text, detail) => { submissions.push(detail); },
   });
   container2.querySelector('[data-option="1"]').click();
+  container2.querySelector('.slot-chat-question-custom').click();
   const free2 = container2.querySelector('.slot-chat-question-freetext');
   free2.value = 'custom with selection';
   free2.dispatchEvent(new doc2.defaultView.Event('input', { bubbles: true }));
@@ -319,7 +351,7 @@ test('pager controls render and call page handlers', () => {
 });
 
 
-test('mobile parity: custom answers replace selections and selection bounds gate submission', () => {
+test('mobile parity: switching to Custom answer clears selections and selection bounds gate submission', () => {
   const doc = freshDoc();
   const drafts = {};
   const question = { ...multiSelectQuestion(), customText: true, min_select: 2, max_select: 2 };
@@ -329,6 +361,7 @@ test('mobile parity: custom answers replace selections and selection bounds gate
   container.querySelector('[data-option="2"]').click();
   assert.equal(container.querySelector('.slot-chat-question-submit').disabled, false);
   const free = container.querySelector('.slot-chat-question-freetext');
+  container.querySelector('.slot-chat-question-custom').click();
   free.value = 'My custom choice';
   free.dispatchEvent(new doc.defaultView.Event('input'));
   assert.equal(container.querySelectorAll('.slot-chat-question-option.is-selected').length, 0, 'custom is exclusive');
@@ -338,12 +371,62 @@ test('mobile parity: custom answers replace selections and selection bounds gate
   assert.equal(answers[0].selectedOptionValues, undefined);
 });
 
-test('mobile parity: free_text false does not expose a custom answer control', () => {
+test('older free_text flags allow a reply but secret questions never expose text or notes', () => {
   const doc = freshDoc();
   const container = renderInto(doc, { question: { ...singleQuestion(), free_text: false } });
-  assert.equal(container.querySelector('.slot-chat-question-freetext'), null);
+  assert.ok(container.querySelector('.slot-chat-question-freetext'));
+  const secret = renderInto(freshDoc(), { question: { ...singleQuestion(), card: { subkind: 'secret' } } });
+  secret.querySelector('[data-option="1"]').click();
+  assert.equal(secret.querySelector('textarea'), null);
 });
 
+
+test('a legacy code is separate from the reply and choices even after a failed send', async () => {
+  const doc = freshDoc();
+  const question = { ...singleQuestion(), customText: true, card: { input: { type: 'code' } } };
+  const payloads = [];
+  const container = renderInto(doc, { question, onSubmit: async (_, { answers }) => {
+    payloads.push(answers);
+    throw new Error('offline');
+  } });
+  const code = container.querySelector('.slot-chat-question-code');
+  const free = container.querySelector('.slot-chat-question-freetext');
+  const choice = container.querySelector('[data-option="1"]');
+  code.value = 'example';
+  code.dispatchEvent(new doc.defaultView.Event('input'));
+  assert.equal(choice.disabled, true);
+  assert.equal(free.disabled, true);
+  choice.click();
+  assert.equal(container.querySelector('.slot-chat-question-note').value, '');
+  container.querySelector('.slot-chat-question-submit').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(payloads, [[{ customText: 'example' }]]);
+  assert.equal(choice.disabled, true);
+  assert.equal(free.disabled, true);
+  code.value = '';
+  code.dispatchEvent(new doc.defaultView.Event('input'));
+  assert.equal(choice.disabled, false);
+  choice.click();
+  assert.equal(code.disabled, true);
+});
+
+test('a legacy input code and an ordinary reply are exclusive, and each sends as text', async () => {
+  for (const useCode of [true, false]) {
+    const doc = freshDoc();
+    const submissions = [];
+    const question = { prompt: 'Code', options: [], response_mode: 'free_text', card: { input: { type: 'code' } } };
+    const container = renderInto(doc, { question, onSubmit: async (_, { answers }) => submissions.push(answers) });
+    const code = container.querySelector('.slot-chat-question-code');
+    const free = container.querySelector('.slot-chat-question-freetext');
+    const field = useCode ? code : free;
+    field.value = useCode ? 'example' : 'try later';
+    field.dispatchEvent(new doc.defaultView.Event('input'));
+    assert.equal((useCode ? free : code).disabled, true);
+    container.querySelector('.slot-chat-question-submit').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(submissions, [[{ text: field.value }]]);
+  }
+});
 
 test('zero-option custom-enabled free text is visible, labeled and submits once', async () => {
   const doc = freshDoc();

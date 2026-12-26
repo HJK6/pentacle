@@ -1,5 +1,6 @@
 'use strict';
 
+const { mountThreadDecision } = require('./thread_review_view');
 const { mountComposer } = require('./composer');
 const { mountLedgerComposer } = require('./chat_delivery');
 const { compareTranscriptTimes } = require('../../pentacle-chat-core/src/services/transcriptTime.ts');
@@ -367,23 +368,25 @@ function mountChat(host, conversation = {}) {
     questionUnmount = questionHost = questionContext = questionController = questionKey = null;
   }
   function setQuestions(controller, context) {
-    if (!controller || !context?.questions?.length || typeof context.verify !== 'function') {
+    if (!controller || (!context?.questions?.length && !context?.review) || typeof context.verify !== 'function') {
       clearQuestions();
       return;
     }
-    const key = JSON.stringify([context.threadId, context.questions]);
+    const key = JSON.stringify([context.threadId, context.questions, context.review]);
     if (questionController === controller && questionKey === key && questionContext?.verify === context.verify) return;
-    if (questionController === controller && questionContext?.threadId === context.threadId && questionUnmount?.update) {
+    if (questionController === controller && questionContext?.threadId === context.threadId && !context.review && questionUnmount?.update) {
       Object.assign(questionContext, context); questionKey = key;
       questionUnmount.update(questionContext); return;
     }
+    const pinned = context.review && scroller && atLatest(scroller) && !selecting(host);
     clearQuestions();
     questionController = controller; questionContext = { ...context, level: 'thread' }; questionKey = key;
     questionContext.threadScope = { active: true, context: questionContext };
     questionHost = doc.createElement('div');
     questionHost.className = 'chat-inline-questions';
     host.after(questionHost);
-    questionUnmount = controller.mountCards(questionHost, questionContext);
+    questionUnmount = mountThreadDecision(questionHost, controller, questionContext);
+    if (pinned) moveTo(scroller, paneFor(host), scroller.scrollHeight);
   }
   function findQuestion(id) {
     return [...(questionHost?.querySelectorAll('[data-question-id].next-question-card') || [])]

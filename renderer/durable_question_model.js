@@ -27,10 +27,14 @@ function durableQuestionOptionBModel(notification) {
   }
   // Only the drawn label and description are converted; each value, and the label a value falls back to, is as delivered.
   const drawn = localizeQuestionOptions(options, createdAt);
-  const allowCustom = question.allow_custom === true || question.allowCustom === true;
+  // Older payloads may omit the flag. Even an unreadable secret card must never fall back to a text field.
+  const allowCustom = question.card?.subkind !== 'secret';
   return {
     ...question,
-    free_text: question.response_mode === 'free_text' || allowCustom,
+    free_text: allowCustom,
+    // Legacy choices may accept words without accepting the reserved Skip answer.
+    canSkip: question.response_mode === 'free_text' || question.allow_custom === true ||
+      question.allowCustom === true || question.card?.subkind === 'secret',
     _unavailable: Array.isArray(question.questions) && question.questions.length > 0,
     question_key: question.question_id || durableQuestionNotificationId(notification),
     header: localize(notification?.title || 'Question'),

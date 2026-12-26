@@ -3,6 +3,7 @@
 const { icon, make } = require('./question_blocks');
 const model = require('./question_card_model');
 const voice = require('./question_voice');
+const { mountFeedbackChoice } = require('./question_review');
 
 // A design review answered where it is read: the bar under its set in Design. It offers what the review's
 // Questions card offers, the approval or feedback typed or spoken, through the card's own send, with the
@@ -45,6 +46,7 @@ function mountAnswerBar(api, host, item, { source = () => '', origin = 'address'
 
   // ---- feedback: the box, the mic, Cancel and Send feedback
   const write = make(doc, 'div', 'design-answer-write', bar);
+  const paintChoice = mountFeedbackChoice(api, write, item.id, draftOf, approval);
   const field = make(doc, 'div', 'design-answer-field', write);
   const box = make(doc, 'textarea', 'design-answer-text', field);
   box.rows = 3;
@@ -84,7 +86,7 @@ function mountAnswerBar(api, host, item, { source = () => '', origin = 'address'
     if (!rec) return;
     if (rec.phase === 'recording') { void sendSpoken(rec); return; }
     if (voice.live(rec)) return;
-    const prepared = model.feedbackAnswer(rec.text);
+    const prepared = model.feedbackAnswer(latest().shown, rec);
     if (prepared) answer('feedback', prepared);
   });
 
@@ -135,7 +137,7 @@ function mountAnswerBar(api, host, item, { source = () => '', origin = 'address'
     const words = await api.recordings.finish(rec);
     if (!words) return;
     rec.text = voice.joinWords(rec.text, words);
-    const prepared = model.feedbackAnswer(rec.text);
+    const prepared = model.feedbackAnswer(latest().shown, rec);
     if (prepared) answer('feedback', prepared);
     else api.syncForms(item.id);
   }
@@ -191,6 +193,7 @@ function mountAnswerBar(api, host, item, { source = () => '', origin = 'address'
     approve.hidden = changed;
     approve.disabled = !approvalReady();
     reopen.hidden = !changed;
+    paintChoice();
     const recording = voice.live(rec);
     if (box.value !== (rec?.text ?? '')) box.value = rec?.text ?? '';
     box.parentElement.hidden = recording;

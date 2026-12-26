@@ -16,6 +16,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- Web question cards let you type your own answer or add a note to your choices in either order. Routine approvals and actions wait for Send. Code entry stays separate. Pictures open large, and the prompt command explains special answer fields and warns about older phones.
 - You can play an agent’s video in a chat or thread on the web, skip to another part, or save a copy. You can see its length and file size before you play it.
 - On a local installation, pair the browser in the Web terminal to open Threads. A paired browser can reconnect without pairing again.
 - When a Home exchange is linked to a thread, you can see it alongside the lead’s chat on the web.

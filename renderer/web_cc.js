@@ -479,6 +479,7 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     threadSummary: (namespace, threadId, requestId, before, decisions) => threadCall('thread-ledger:threadSummary', namespace, threadId, requestId, before, decisions),
     threadSource: (namespace, threadId, requestId, key) => threadCall('thread-ledger:threadSource', namespace, threadId, requestId, key),
     threadQuestion: (namespace, questionId, requestId) => threadCall('thread-ledger:threadQuestion', namespace, questionId, requestId),
+    threadReviewAnswer: (namespace, payload) => threadCall('thread-ledger:reviewAnswer', namespace, payload),
     threadHomeResolve: (namespace, threadId, messageId, ...anchor) => threadCall('thread-ledger:homeResolve', namespace, threadId, messageId, ...anchor),
     threadHomeHistory: (namespace, threadId, afterKey, ...anchor) => threadCall('thread-ledger:homeHistory', namespace, threadId, afterKey, ...anchor),
     threadStatus: (namespace, threadId, originalRequestId, requestId) =>

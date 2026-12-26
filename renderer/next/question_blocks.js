@@ -119,7 +119,7 @@ const drawers = {
   },
   image(doc, block, parent, { pictures }) {
     const image = make(doc, 'div', 'nq-image', parent);
-    image.appendChild(pictures.frame(block.blob, block.alt, 'nq-pic'));
+    image.appendChild(pictures.frame(block.blob, block.alt, 'nq-pic', { large: true }));
     const words = make(doc, 'div', '', image);
     if (block.title) make(doc, 'b', '', words, block.title);
     for (const line of block.lines || []) make(doc, 'span', '', words, line);

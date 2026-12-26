@@ -39,8 +39,8 @@ const flush = async () => { for (let i = 0; i < 8; i += 1) await new Promise((re
 
 // One natural answer per card: the arguments `notification.resolve` must receive.
 const NATURAL = {
-  routine: { act: (document) => document.querySelector('.nq-routine-first').click(), expect: { selections: ['start'], submit: true } },
-  action: { act: (document) => document.querySelector('.next-question-send').click(), expect: { selections: ['done'], submit: true } },
+  routine: { act: (document) => { document.querySelector('.next-question-option').click(); document.querySelector('.next-question-send').click(); }, expect: { selections: ['start'], submit: true } },
+  action: { act: (document) => { document.querySelector('.next-question-option').click(); document.querySelector('.next-question-send').click(); }, expect: { selections: ['done'], submit: true } },
   'action-code': { act: (document, dom) => { const field = document.querySelector('.nq-input'); field.value = 'CODE-1'; field.dispatchEvent(new dom.window.Event('input', { bubbles: true })); document.querySelector('.next-question-send').click(); }, expect: { custom_text: 'CODE-1', submit: true } },
   input: { act: (document, dom) => { const field = document.querySelector('.nq-input'); field.value = '8'; field.dispatchEvent(new dom.window.Event('input', { bubbles: true })); document.querySelector('.next-question-send').click(); }, expect: { text: '8 mm', submit: true } },
   check: { act: (document) => { document.querySelector('.next-question-option').click(); document.querySelector('.next-question-send').click(); }, expect: (card) => ({ selections: [card.options[0].value], submit: true }) },

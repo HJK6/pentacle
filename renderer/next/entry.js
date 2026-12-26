@@ -477,7 +477,7 @@ function updateThreadSummary(control, id, model, actions) {
   const seat = threadSeat(), stream = threadStream();
   if (seat && stream && cards[seat].id === stream) {
     const card = cards[seat]; card.updateThreadSummary(model, actions);
-    chatFor(card.transcript).setQuestions(questionsControl, { threadId: id, questions: model.questions, verify: actions.verifyQuestion });
+    chatFor(card.transcript).setQuestions(questionsControl, { threadId: id, questions: model.questions, review: model.review, verify: actions.verifyQuestion });
     chatWindow.updateNativeSummary(card.transcript, stream, model.summary, model.hue);
     if (currentPicture?.exchange === threadContext && ![...card.transcript.querySelectorAll(pictures.selector)]
       .some(button => pictures.pictureFrom(card.transcript, button).id === currentPicture.id)) closeDashboard();
@@ -491,10 +491,10 @@ function colorThreadMark(control, id, hue) {
   if (seat && stream && cards[seat].id === stream) cards[seat].setThreadMarkHue(hue);
   return hue;
 }
-function navigateThread(control, id, picker, browseChoice = false) {
+function navigateThread(control, id, picker, browseChoice = false, pending = false) {
   if (control !== threadsControl && control !== activeThread) return;
   threadContext = { id, picker, chat: null, namespace: control.getNamespace() };
-  if ((id || picker) && control === threadsControl) {
+  if ((id || picker || pending) && control === threadsControl) {
     activeThread?.destroy();
     activeThread = control;
     threadsControl = null;
@@ -504,7 +504,7 @@ function navigateThread(control, id, picker, browseChoice = false) {
     const seat = threadSeat();
     if (browseChoice && seat && state.layout.solo !== seat) state.layout = layout.toggleFullScreen(state.layout, seat, innerWidth);
     syncLayout();
-  } else if (id && control === activeThread) {
+  } else if ((id || pending) && control === activeThread) {
     syncLayout();
   } else if (!id && control === activeThread) {
     // Keep the same draft and source when starting a linked thread.
@@ -1305,7 +1305,7 @@ function syncLayout(admitted = null) {
     const id = key === seat ? stream : state.layout[key];
     const bound = key === seat && stream ? threadContext : null;
     card.setStream(id, id && admitted?.stream_id === id ? admitted : null, bound);
-    if (bound) chatFor(card.transcript).setQuestions(questionsControl, { threadId: bound.id, questions: bound.summaryModel?.questions, verify: bound.summaryActions?.verifyQuestion });
+    if (bound) chatFor(card.transcript).setQuestions(questionsControl, { threadId: bound.id, questions: bound.summaryModel?.questions, review: bound.summaryModel?.review, verify: bound.summaryActions?.verifyQuestion });
     else chatFor(card.transcript).clearQuestions();
     card.setThreadMarkHue(key === seat && stream ? threadContext.hue : 'neutral');
     card.setVisible(!!id && visible.cards.includes(key), state.layout.solo === key, overlay);
@@ -1923,7 +1923,11 @@ cc.onChatStreamFrame(frame => {
   if (frame?.type === 'pong') void earlierAssistantReader?.checkScope();
   historyReads.setConnected(laneConnection.connected);
   if (reconnected) historyReads.reconnected();
-  if (frame?.type === 'assistant.thread_origins.changed') historyReads.invalidateOrigins(frame.stream_id, frame.refresh_only === true);
+  if (frame?.type === 'assistant.thread_origins.changed') {
+    historyReads.invalidateOrigins(frame.stream_id, frame.refresh_only === true);
+    threadsControl?.refreshReview?.();
+    activeThread?.refreshReview?.();
+  }
   if (frame?.type === 'session.inventory') void assistantLabels.sessionsChanged();
   if (frame?.type === 'pong' && assistantLabels.labels().size) {
     const scope = assistantLabels.scope();

@@ -27,7 +27,7 @@ function fullTable() {
   collector.handle('thread-scope:get', authority.get);
   registerThreadPairHandlers(collector, null);
   const rpc = createThreadRpc({ client: stubClient, authority });
-  for (const method of ['list', 'show', 'timeline', 'threadSummary', 'threadSource', 'threadQuestion', 'checkins', 'homeResolve', 'homeHistory', 'status', 'statusV2', 'pending', 'append', 'spawn', 'start', 'startStatus']) {
+  for (const method of ['list', 'show', 'timeline', 'threadSummary', 'threadSource', 'threadQuestion', 'reviewAnswer', 'checkins', 'homeResolve', 'homeHistory', 'status', 'statusV2', 'pending', 'append', 'spawn', 'start', 'startStatus']) {
     collector.handle(`thread-ledger:${method}`, rpc[method]);
   }
   return collector.table;
@@ -50,6 +50,7 @@ const threadCalls = new Map([
   ['threadSummary', ['thread-ledger:threadSummary', [scope, wire.show.thread_id, 'summary-read', null, false]]],
   ['threadSource', ['thread-ledger:threadSource', [scope, wire.show.thread_id, 'source-read', wire.timeline.next_key]]],
   ['threadQuestion', ['thread-ledger:threadQuestion', [scope, 'fixture-question', 'question-read']]],
+  ['threadReviewAnswer', ['thread-ledger:reviewAnswer', [scope, { type: 'thread_ledger.thread.review.answer' }]]],
   ['threadHomeResolve', ['thread-ledger:homeResolve', [scope, wire.show.thread_id, 'fixture-input']]],
   ['threadHomeHistory', ['thread-ledger:homeHistory', [scope, wire.show.thread_id, null]]],
   ['threadStatus', ['thread-ledger:status', [scope, wire.show.thread_id, wire.append_request.request_id, 'status-read']]],

@@ -621,6 +621,22 @@ test('the line names the source the card shows, and approval and feedback send e
   assert.deepEqual(w.calls.slice(2).map(call => call.slice(1)), [['yes_no', { custom_text: 'Move the filter', submit: true }], ['yes_no', { custom_text: 'Move the filter', submit: true }]]);
 });
 
+test('a choice with a feedback draft stays feedback in Design and on the question', async t => {
+  const w = workspace(t, [reviewNotice('q1', ['s1', 's2'])]);
+  w.card('.nq-row[data-question-id="q1"]').click();
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  w.bar('.design-answer-rest .design-answer-button').click();
+  w.bar('.design-answer-write .next-question-option').click();
+  assert.equal(w.bar('.design-answer-send').disabled, true);
+  assert.equal(w.card('.nq-feedback .next-question-option').getAttribute('aria-checked'), 'true');
+  w.type(w.card('.nq-feedback-text'), 'after one revision');
+  w.bar('.design-answer-send').click();
+  await flush();
+  assert.deepEqual(w.calls.map(call => call[2]), [{ selections: ['approve'], custom_text: 'after one revision', submit: true }]);
+  assert.equal(w.bar('.design-answer-receipt b').textContent, 'Feedback sent');
+});
+
 test('feedback: Send waits for text; Cancel and Escape keep it; the draft is shared with the card both ways; the card Cancel empties it', async t => {
   const w = workspace(t, [reviewNotice('q1', ['s1', 's2'])]);
   w.card('.nq-row[data-question-id="q1"]').click();

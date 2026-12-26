@@ -3079,6 +3079,27 @@ client looks up the original request, and after repeated matching unknown
 results it may replay that saved frame under the same ID, as described in
 [Start and settle a V2 request](#start-and-settle-a-v2-request).
 
+### All pending on Web
+
+Open **Threads → All pending** for every pending decision. **Needs you**
+counts unanswered questions. **Review** counts ready recommendations. The
+ordinary list previews two recommendations and keeps Recent and Lanes.
+Expand a row to answer, or open its chat for context. Both use the same
+question card and draft. Select an option, add any note, then press Send.
+
+A recommendation appears only when the service offers a close the operator
+asked to review first, a proposed return date or a merge. Check the survivor
+and linked work before choosing a merge. Any words on a recommendation go
+to the lead as feedback, together with the choice. They authorize no change.
+**Not now** dismisses that suggestion until the facts change. **View
+suggestion** reopens it in chat. **Keep open** puts the thread on hold.
+**Release hold** requests a fresh review. Questions remain available on hold.
+
+The scoped Web bridge sends one `thread_ledger.thread.review.answer` with
+the observed revision and a stable request ID. A changed thread requires a
+fresh decision. An unconfirmed answer can be retried explicitly. Suggestions
+come from the contextual thread read and create no extra notification.
+
 ### Ordinary thread detail on Web
 
 The registered Chat and ledger transcript detail show one conversation. The
@@ -3132,8 +3153,14 @@ returns to the preceding filter and reading position in the panel. For registere
 Chat, original saved USER request identities and daemon reply sequences bind
 the rendered rows within their verified stream and generation.
 
-Open questions require both a current contextual `waiting_for_operator` ID
-and an authorized open prompt row; tapping rechecks that question. Accepted
+An open conversation shows questions from its current contextual
+`waiting_for_operator` IDs and authorized open prompt rows. A finished
+thread can still have an unanswered question. It must be canonical and
+unmerged, and its live `rolling.question_ids` must include that question.
+Send checks the current thread and exact open `prompt.status` identity
+again. Answering a question grants no permission to send a chat message.
+
+Accepted
 designs require matching `design_review` and approved `design_result`
 milestones, and a unique verified catalog project retaining the revision.
 On tap, the original `prompt.status` review must identify the selected thread,

@@ -191,6 +191,32 @@ function createThreadRpc({ client, authority } = {}) {
     const type = 'prompt.status';
     return read(event.sender, scope, { type, question_id: questionId, request_id: requestId }, type, requestId);
   }
+  // The daemon compares the ruling with current obligations in the write
+  // transaction. A browse or review read never grants an append capability.
+  async function reviewAnswer(event, scope, payload) {
+    const type = 'thread_ledger.thread.review.answer';
+    const { thread_id, request_id, revision, question_id, notification_id, selections, text, release_hold } = payload || {};
+    const keys = ['type', 'thread_id', 'request_id', 'revision'];
+    if (release_hold === true) keys.push('release_hold');
+    else {
+      keys.push('question_id', 'notification_id', 'selections', 'text');
+      if (![question_id, notification_id].every(present) || (text !== undefined && !present(text))
+        || (selections !== undefined && (!Array.isArray(selections) || selections.length !== 1
+          || !['approve', 'not_now', 'keep_open'].includes(selections[0])))
+        || (!selections && !text?.trim())) throw new TypeError('Invalid review answer');
+    }
+    if (payload?.type !== type || ![thread_id, request_id, revision].every(present)
+      || Object.keys(payload).some(key => !keys.includes(key))) throw new TypeError('Invalid review answer');
+    try {
+      return await read(event.sender, scope, payload, type, request_id);
+    } catch (error) {
+      if (error?.type === type + '.error' && error.thread_id === thread_id && error.request_id === request_id
+        && error.error_code === 'thread_revision_conflict') {
+        return { type: error.type, request_id, thread_id, error_code: error.error_code };
+      }
+      throw error;
+    }
+  }
   function validTimelineKey(key) {
     return key == null || decodeThreadTimelineKey(key) !== null;
   }
@@ -257,6 +283,6 @@ function createThreadRpc({ client, authority } = {}) {
     });
   }
   function invalidate(sender) { openings.delete(sender); shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
-  return { list, show, timeline, threadSummary, threadSource, threadQuestion, checkins, homeResolve, homeHistory, status, statusV2, pending, append, spawn, start, startStatus, invalidate };
+  return { list, show, timeline, threadSummary, threadSource, threadQuestion, reviewAnswer, checkins, homeResolve, homeHistory, status, statusV2, pending, append, spawn, start, startStatus, invalidate };
 }
 module.exports = { createThreadRpc };

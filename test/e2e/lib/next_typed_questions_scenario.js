@@ -1,7 +1,8 @@
 'use strict';
 
 // The web gate scenario for typed question cards (spec_pentacle__web_question_card_types_2026_12): the twelve fixture
-// cards delivered as notification frames, drawn in the Questions card, screenshotted and answered once each.
+// cards delivered as notification frames, drawn in the Questions card, screenshotted and answered once each. Then the
+// routine card's own words and the pictures that open large, wide and at phone width, dark and light.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -34,10 +35,10 @@ const NATURAL = {
   send: { send: true, args: { selections: ['full'], submit: true } },
   limit: { send: true, args: { selections: ['raise_90'], submit: true } },
   permission: { send: true, args: { selections: ['read_once'], submit: true } },
-  routine: { click: '.nq-routine-first', args: { selections: ['start'], submit: true } },
+  routine: { click: '.next-question-option', send: true, args: { selections: ['start'], submit: true } },
   decision: { send: true, args: { selections: ['auto'], submit: true } },
   'decision-pictures': { send: true, args: { selections: ['steps'], submit: true } },
-  action: { send: true, args: { selections: ['done'], submit: true } },
+  action: { click: '.next-question-option', send: true, args: { selections: ['done'], submit: true } },
   'action-code': { type: ['.nq-input', 'CODE-1'], send: true, args: { custom_text: 'CODE-1', submit: true } },
   input: { type: ['.nq-input', '8'], send: true, args: { text: '8 mm', submit: true } },
   check: { click: '.next-question-option', send: true, args: { selections: ['yes'], submit: true } },
@@ -55,6 +56,165 @@ const SEAT_FITS = `(() => {
     && !/ellipsis/.test(getComputedStyle(node).textOverflow)).slice(0, 6).map(node => node.className || node.tagName);
   return { fits: !wide.length && !scrollers.length, wide, scrollers };
 })()`;
+
+const OWN_WORDS = 'Change the plate first';
+const FOOTER = `(() => {
+  const main = document.querySelector('.nq-footer-main');
+  return { buttons: [...main.children].map(node => node.textContent),
+    choices: [...document.querySelectorAll('.nq-form .next-question-option')].map(node => node.dataset.optionValue),
+    disabled: main.querySelector('.next-question-send').disabled };
+})()`;
+// What a picture opened and closed again must leave as it was.
+const PAGE_BEHIND = `(() => ({
+  question: document.querySelector('.nq-page')?.dataset.questionId || null,
+  words: document.querySelector('.nq-form > .next-question-own')?.value ?? null,
+  chosen: [...document.querySelectorAll('.nq-form .is-selected')].map(node => node.dataset.optionValue),
+  hidden: [...document.querySelectorAll('.card, .pane')].map(node => node.hidden),
+  scrolled: [...document.querySelectorAll('.lanes-card, .lanes-card *')].map(node => node.scrollTop).filter(Boolean),
+}))()`;
+const VIEWER = `(() => {
+  const dialog = document.querySelector('dialog.slot-chat-image-viewer');
+  const picture = dialog.querySelector('img').getBoundingClientRect();
+  const close = dialog.querySelector('button').getBoundingClientRect();
+  return { modal: dialog.matches(':modal'), covers: dialog.contains(document.elementFromPoint(4, innerHeight / 2)),
+    onClose: document.activeElement === dialog.querySelector('button'),
+    fits: picture.width > 0 && picture.left >= 0 && picture.right <= innerWidth && picture.top >= close.bottom && picture.bottom <= innerHeight,
+    box: [picture.left, picture.top, picture.width, picture.height].map(Math.round), window: [innerWidth, innerHeight] };
+})()`;
+
+async function cardWordsAndPictures(ctx, wait, shot) {
+  const { session, report } = ctx;
+  const settle = () => session.eval('new Promise(resolve => setTimeout(resolve, 250))');
+  const key = async (name, code) => {
+    for (const type of ['keyDown', 'keyUp']) await session.send('Input.dispatchKeyEvent', { type, key: name, code: name, windowsVirtualKeyCode: code });
+  };
+  // New blob ids, so these cards' pictures are read again, and read large enough that they have to be fitted.
+  let blob = 0;
+  const fresh = JSON.parse(fs.readFileSync(FIXTURE, 'utf8')).cards.filter(card => ['routine', 'decision-pictures'].includes(card.id))
+    .map(card => JSON.parse(JSON.stringify(card).replace(/0{64}/g, () => 'abcdef'[blob++ % 6].repeat(64))));
+  await session.eval(`(() => {
+    const canvas = Object.assign(document.createElement('canvas'), { width: 2400, height: 1600 });
+    const pen = canvas.getContext('2d');
+    pen.fillStyle = '#2b5c8a'; pen.fillRect(0, 0, 2400, 1600);
+    pen.strokeStyle = '#ffffff'; pen.lineWidth = 40; pen.strokeRect(20, 20, 2360, 1560);
+    pen.beginPath(); pen.moveTo(0, 0); pen.lineTo(2400, 1600); pen.stroke();
+    const large = canvas.toDataURL('image/png').split(',')[1];
+    window.cc.chatFetchBlob = async () => ({ ok: true, content_b64: large });
+    return true;
+  })()`);
+
+  const open = async id => {
+    if (await session.eval("!!document.querySelector('.nq-back')")) await session.click('.nq-back');
+    if (!await session.eval("!document.querySelector('.lanes-card').hidden && !document.querySelector('.questions-face').hidden")) await session.click('.rail-button[aria-label^="Questions"]');
+    await wait(`!!document.querySelector('.nq-row[data-question-id="${id}"]')`, `${id} listed`);
+    await session.click(`.nq-row[data-question-id="${id}"]`);
+    await wait(`document.querySelector('.nq-page')?.dataset.questionId === '${id}' && !!document.querySelector('.nq-form')`, `${id} drawn`);
+  };
+
+  // Opened twice: once closed by the real Escape key, once by the close button.
+  const opensLarge = async (selector, name, tag) => {
+    await wait(`!!document.querySelector('${selector} img')`, `${tag}: ${name} picture drawn`);
+    await session.eval(`document.querySelector('${selector}').scrollIntoView({ block: 'center' }); true`);
+    await settle();
+    const before = await session.eval(PAGE_BEHIND);
+    for (const way of ['escape', 'button']) {
+      await session.click(selector);
+      await wait("!!document.querySelector('dialog.slot-chat-image-viewer[open] img')?.naturalWidth", `${tag}: ${name} picture open`);
+      await settle();
+      const view = await session.eval(VIEWER);
+      report.ok(`${tag}: the ${name} picture opens modal, fitted under its close button`, view.modal && view.covers && view.onClose && view.fits, view);
+      // Once, a real pointer press on the picture first: the focus and the Escape after it must stay in the viewer.
+      const pressed = way === 'escape' && name === 'block' && tag === '1440-dark';
+      if (way === 'escape') {
+        await shot(`next-typed-picture-${name}-${tag}-open.png`);
+        if (pressed) {
+          const [left, top, wide, high] = view.box;
+          for (const type of ['mousePressed', 'mouseReleased']) {
+            await session.send('Input.dispatchMouseEvent', { type, x: left + wide / 2, y: top + high / 2, button: 'left', clickCount: 1 });
+          }
+          report.ok(`${tag}: after a press on the large picture, the focus is still in the viewer`,
+            await session.eval("document.activeElement === document.querySelector('.slot-chat-image-viewer-close')"));
+          await session.eval(`window.__pageKeys = []; window.__pageKey = event => window.__pageKeys.push(event.key);
+            document.addEventListener('keydown', window.__pageKey); true`);
+        }
+        await key('Escape', 27);
+      } else await session.click('.slot-chat-image-viewer-close');
+      await wait("!document.querySelector('dialog.slot-chat-image-viewer')", `${tag}: ${name} picture closed by ${way}`);
+      await settle();
+      if (pressed) {
+        const reached = await session.eval("document.removeEventListener('keydown', window.__pageKey); window.__pageKeys");
+        report.ok(`${tag}: the Escape after the press never reaches the page`, reached.length === 0, reached);
+      }
+      report.ok(`${tag}: after ${way}, focus is back on the ${name} picture`, await session.eval(`document.activeElement === document.querySelector('${selector}')`));
+      const after = await session.eval(PAGE_BEHIND);
+      report.ok(`${tag}: after ${way}, the page behind the ${name} picture is as it was`, JSON.stringify(after) === JSON.stringify(before), { before, after });
+      await shot(`next-typed-picture-${name}-${tag}-closed-${way}.png`);
+    }
+  };
+
+  for (const width of [1440, 440]) {
+    for (const theme of ['dark', 'light']) {
+      const tag = `${width}-${theme}`;
+      await session.send('Emulation.setDeviceMetricsOverride', { width, height: width === 440 ? 956 : 900, deviceScaleFactor: 1, mobile: false });
+      await wait(`window.innerWidth === ${width}`, `${tag}: the window`);
+      await session.eval(`document.documentElement.dataset.theme = '${theme}'; window.__fixtureAnswers.length = 0; true`);
+      const [routine, pictures] = ['routine', 'decision-pictures'].map(id => fresh.find(card => card.id === id))
+        .map(card => notification({ ...card, id: `${card.id}-${tag}` }));
+      await session.eval(`(() => {
+        for (const notice of ${JSON.stringify([routine, pictures])}) window.__fixtureSocket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ event: 'chat-stream:frame', args: [{ type: 'notification', notification: notice }], fixture: true }) }));
+        return true;
+      })()`);
+
+      await open(routine.question.question_id);
+      const field = "document.querySelector('.nq-form > .next-question-own')";
+      const typeWords = async () => {
+        await session.eval(`${field}.focus(); true`);
+        await session.send('Input.insertText', { text: OWN_WORDS });
+      };
+      let footer = await session.eval(FOOTER);
+      report.ok(`${tag}: routine offers two choices and waits for an answer`,
+        footer.choices.join('|') === 'start|refuse' && footer.disabled && await session.eval(`${field}.value === ''`), footer);
+      await shot(`next-typed-own-${tag}-empty.png`);
+      await typeWords();
+      footer = await session.eval(FOOTER);
+      report.ok(`${tag}: words enable Send and keep the choices available`,
+        footer.buttons.join('|') === 'Skip|Send answer' && !footer.disabled && footer.choices.length === 2, footer);
+      await shot(`next-typed-own-${tag}-typed.png`);
+      await session.eval(`${field}.select(); true`);
+      await key('Backspace', 8);
+      footer = await session.eval(FOOTER);
+      report.ok(`${tag}: clearing the field sends nothing and disables Send`, footer.disabled && footer.choices.length === 2, footer);
+      await shot(`next-typed-own-${tag}-cleared.png`);
+      const withChoice = theme === 'light';
+      if (withChoice) await session.click('.next-question-option[data-option-value="start"]');
+      await typeWords();
+      assert.equal(await session.eval("document.querySelectorAll('.nq-form .next-question-option.is-selected').length"), withChoice ? 1 : 0);
+      await opensLarge('.nq-pic', 'block', tag);
+      await session.click('.next-question-send');
+      await wait('window.__fixtureAnswers.length === 1', `${tag}: the words are sent`);
+      await settle();
+      const sent = await session.eval('window.__fixtureAnswers');
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0][0], routine.notification_id);
+      assert.deepEqual(sent[0][2], { ...(withChoice ? { selections: ['start'] } : {}), custom_text: OWN_WORDS, submit: true }, `${tag} own words`);
+      report.ok(`${tag}: Send includes exactly the typed words and any explicit selection`, true, sent[0][2]);
+      await wait("!!document.querySelector('.next-question-sent-label')", `${tag}: receipt`);
+      await shot(`next-typed-own-${tag}-sent.png`);
+
+      await open(pictures.question.question_id);
+      await session.click('.nq-tile[data-option-value="steps"]');
+      await typeWords();
+      await opensLarge('.nq-big-pic', 'larger', tag);
+      await session.click('.next-question-send');
+      await wait('window.__fixtureAnswers.length === 2', `${tag}: picture option and note sent`);
+      const pictureAnswer = await session.eval('window.__fixtureAnswers[1]');
+      assert.equal(pictureAnswer[0], pictures.notification_id);
+      assert.deepEqual(pictureAnswer[2], { selections: ['steps'], custom_text: OWN_WORDS, submit: true });
+      await wait("!!document.querySelector('.next-question-sent-label')", `${tag}: picture receipt`);
+    }
+  }
+  await session.eval("document.documentElement.dataset.theme = 'dark'; true");
+}
 
 async function typedQuestions(ctx) {
   const { session, report } = ctx;
@@ -201,6 +361,8 @@ async function typedQuestions(ctx) {
       shot: !!document.querySelector('.nq-shot'), where: document.querySelector('.nq-nav-where')?.textContent || null }))()`);
     report.ok('closing Design returns to the same review question on the same screen',
       !back.lanesHidden && !back.faceHidden && back.page === 'typed-review-again' && back.shot && back.where === where, { where, back });
+
+    await cardWordsAndPictures(ctx, wait, shot);
   } finally { await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: capture.identifier }); }
 }
 
