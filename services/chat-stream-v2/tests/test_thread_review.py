@@ -423,8 +423,17 @@ async def trim_delivery(h, notice):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["retained", "trimmed", "rolling-trimmed", "rolling-terminal"])
-async def test_an_item_left_after_a_delivered_reminder_reaches_the_desk_once(tmp_path, case):
+async def test_an_item_left_after_a_delivered_reminder_reaches_the_desk_once(tmp_path):
+    await check_delivered_reminder(tmp_path, "retained")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["trimmed", "rolling-trimmed", "rolling-terminal"])
+async def test_reminder_after_delivery_cleanup_or_terminal_failure(tmp_path, case):
+    await check_delivered_reminder(tmp_path, case)
+
+
+async def check_delivered_reminder(tmp_path, case):
     import thread_review_events as events
     from test_thread_rolling import review_notices
 
@@ -470,9 +479,18 @@ async def test_an_item_left_after_a_delivered_reminder_reaches_the_desk_once(tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("trimmed", [False, True])
 @pytest.mark.parametrize("case", ["other-recipient", "other-generation", "other-event", "handoff"])
-async def test_a_reminder_counts_only_for_the_lead_that_got_it(tmp_path, case, trimmed):
+async def test_a_reminder_counts_only_for_the_lead_that_got_it(tmp_path, case):
+    await check_reminder_recipient(tmp_path, case, trimmed=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["other-recipient", "other-generation", "other-event", "handoff"])
+async def test_trimmed_reminder_counts_only_for_the_lead_that_got_it(tmp_path, case):
+    await check_reminder_recipient(tmp_path, case, trimmed=True)
+
+
+async def check_reminder_recipient(tmp_path, case, *, trimmed):
     async with daemon(tmp_path) as h:
         desk = await ready(h)
         await input_source(h, "ask", "One thing")

@@ -505,7 +505,7 @@ def test_failed_first_boot_defers_source_decisions_and_survives_interruption(tmp
         answer = ack_args(dq, "Q")[:-4] + ["--tag", "general_question"]
         assert cli(*answer)["deferred_pending"] == 3
         assert not query(tmp_path, "SELECT 1 FROM sqlite_master WHERE name='v2_thread_tags'")
-        warning, = query(tmp_path, "SELECT body FROM v2_outbound_notices WHERE kind='assistant_filing_deferred'")
+        warning, = query(tmp_path, "SELECT notice_id, body FROM v2_outbound_notices WHERE kind='assistant_filing_deferred'")
         assert "2 pending" in warning["body"] and reason not in warning["body"]
     with sqlite3.connect(tmp_path / "sessions.db") as conn:
         conn.execute("""CREATE TRIGGER interrupt_filing BEFORE UPDATE OF filed_at
@@ -520,10 +520,16 @@ def test_failed_first_boot_defers_source_decisions_and_survives_interruption(tmp
         with daemon(tmp_path) as (state, cli):
             assert cli(*answer)["deferred_pending"] == 0
             assert publication_count(tmp_path) == 1
-            rows = query(tmp_path, "SELECT subject_id, target_kind, none_reason FROM v2_thread_tags ORDER BY subject_id")
-            assert len(rows) == 3
-            assert rows[0] == {"subject_id": "N", "target_kind": "none", "none_reason": reason}
-            assert all(row["target_kind"] == "general_question" for row in rows[1:])
+            # The deferred warning can itself be filed when it shares the ledger's start second.
+            rows = query(tmp_path, """SELECT subject_kind, subject_id, target_kind, none_reason
+                                      FROM v2_thread_tags WHERE NOT (subject_kind='notice' AND subject_id=?)
+                                      ORDER BY subject_id""", (warning["notice_id"],))
+            assert rows == [
+                {"subject_kind": "operator_message", "subject_id": "N", "target_kind": "none", "none_reason": reason},
+                {"subject_kind": "operator_message", "subject_id": "Q", "target_kind": "general_question", "none_reason": None},
+                {"subject_kind": "publication", "subject_id": f"publish:{dq}:ack",
+                 "target_kind": "general_question", "none_reason": None},
+            ]
             assert not query(tmp_path, "SELECT 1 FROM kv WHERE k LIKE 'assistant.filing_warning:%'")
     assert reason not in (tmp_path / "daemon.log").read_text()
 
