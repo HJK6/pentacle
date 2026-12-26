@@ -475,7 +475,7 @@ def test_the_threads_page_keeps_a_message_its_lead_hands_back(tmp_path, monkeypa
     journey_of(tmp_path, monkeypatch, body)
 
 
-def test_the_apps_see_home_admission_independently_of_who_answers(tmp_path, monkeypatch):
+def test_the_apps_see_when_a_direct_reply_reaches_a_lead(tmp_path, monkeypatch):
     async def body(h, client):
         def shown():
             return h.composite.project_session({})["capabilities"].get(route.DIRECT_REPLY)
