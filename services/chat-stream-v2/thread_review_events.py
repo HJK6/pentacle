@@ -31,6 +31,9 @@ def initialize(conn):
         question_needed TEXT, feedback TEXT, suggestion TEXT, dismissed TEXT,
         question_source TEXT, retry_at TEXT, failures INTEGER NOT NULL DEFAULT 0)""")
     remaining.initialize(conn)
+    # Retain only the opaque cause key, independently of outbox payload retention.
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_review_notice_claims (
+        notice_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID""")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_review_due
         ON v2_thread_review_jobs(deadline) WHERE deadline IS NOT NULL""")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_review_dirty
@@ -191,13 +194,20 @@ def activate(conn, ledger, expected):
     return plan["open_count"]
 
 
-def schedule(conn, identity, *, due_at=None, after=None):
+def _next_deadline(conn, identity, due_at=None, after=None):
     record = review._record(conn, identity)
     dates = [due_at]
     if record:
         dates.extend([record["next_check"], record["keep_open_until"]])
+    for date in sorted(d for d in dates if d and (not after or tags.instant(d) > after)):
+        key = notice_key(identity, "deadline", date)
+        if not conn.execute("SELECT 1 FROM v2_thread_review_notice_claims WHERE notice_id=?", (key,)).fetchone():
+            return date
+
+
+def schedule(conn, identity, *, due_at=None, after=None):
     conn.execute("UPDATE v2_thread_review_jobs SET deadline=? WHERE thread_id=?",
-                 (min((date for date in dates if date and (not after or tags.instant(date) > after)), default=None), identity))
+                 (_next_deadline(conn, identity, due_at, after), identity))
 
 
 def home_pending(conn, identity):
@@ -330,6 +340,9 @@ def notice(conn, identity, recipient, kind, cause, body):
     from store_routing import _insert_outbound_notice_conn
 
     key = notice_key(identity, kind, cause)
+    if not conn.execute("INSERT OR IGNORE INTO v2_thread_review_notice_claims(notice_id) VALUES (?)",
+                        (key,)).rowcount:
+        return
     if conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=?", (key,)).fetchone():
         return
     stream, generation = recipient
@@ -414,15 +427,21 @@ def evaluate(conn, ledger, row, now):
 
     identity = row["thread_id"]
     if not visible(conn, ledger, identity):
-        conn.execute("""UPDATE v2_thread_review_jobs SET dirty=0,reason=NULL,deadline=NULL,quiet_due=NULL,suggestion=NULL
+        conn.execute("""UPDATE v2_thread_review_jobs SET dirty=0,reason=NULL,deadline=NULL,quiet_due=NULL,
+            waiting_for_idle=0,suggestion=NULL
             WHERE thread_id=?""", (identity,))
         return
     desk = binding(conn, ledger)
     owner = holder(conn, identity)
-    if row["deadline"] and tags.instant(row["deadline"]) <= now:
+    # Parking and pending Home openings disarm timers. On return, recover
+    # even an overdue checkpoint from the placement, without replaying it.
+    deadline = row["deadline"] or _next_deadline(conn, identity)
+    if deadline and tags.instant(deadline) <= now:
         changed(conn, identity, "next_check")
         schedule(conn, identity, after=now)
-        notice(conn, identity, desk, "deadline", row["deadline"], "Checkpoint due. Read thread due and recheck custody.")
+        notice(conn, identity, desk, "deadline", deadline, "Checkpoint due. Read thread due and recheck custody.")
+    elif deadline and not row["deadline"]:
+        conn.execute("UPDATE v2_thread_review_jobs SET deadline=? WHERE thread_id=?", (deadline, identity))
     missed = omissions(conn, ledger, identity, desk[0])
     failed = omissions(conn, ledger, identity, desk[0], failed=True)
     for claim in {_claim(conn, identity, item["source"]) for item in failed}:

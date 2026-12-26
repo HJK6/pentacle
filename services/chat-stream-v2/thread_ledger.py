@@ -10,7 +10,7 @@ import sqlite3
 from typing import Any
 
 from retention import RetentionError
-from server import VerbError
+from server import VerbError, request_action_label
 from store import FeatureReadTimeout
 from store_lifecycle_authority import front_desk_spec
 import store_host_transfer
@@ -1398,7 +1398,7 @@ class ThreadLedger:
         finished = []
         tag_links_preserved = False
 
-        def operation(conn, external=None):
+        def dispatch(conn, external=None):
             nonlocal tag_links_preserved
             if action in thread_home.READS:
                 stream = self.composite_stream
@@ -1896,7 +1896,7 @@ class ThreadLedger:
                             except (sqlite3.Error, OSError) as exc:
                                 raise ValueError(thread_status_enforcement.UNAVAILABLE) from exc
                         before = _name_and_lane(conn, identity) if action in RELABELS else None
-                        result = operation(conn, external)
+                        result = dispatch(conn, external)
                         relabelled = action in RELABELS and before != _name_and_lane(conn, identity)
                 except ValueError as exc:
                     if promise_intent:
@@ -1977,6 +1977,14 @@ class ThreadLedger:
                     await self.composite.sessions.emit_inventory(immediate=True)
             return result
         try:
+            # Only local callbacks are named. The action already passed ACTIONS
+            # validation, and list views use the same fixed labels as dispatch.
+            label = request_action_label(action, args)
+
+            def named_read(fn):
+                fn.__qualname__ += "." + label
+                return fn
+
             # Merge checks and operator decision cards revalidate the same retained
             # sources as close. Use the history reader for that snapshot.
             decision_context = (auth.get("operator_authenticated") is True and args.get("include_context") is True
@@ -1985,30 +1993,58 @@ class ThreadLedger:
             history = (action in {"tags", "audit", "thread.append.status", thread_record.STATUS,
                                   thread_start.STATUS, thread_answer.READ, thread_status.READ, thread_points.READ,
                                   thread_review.DUE, "thread.merge.preview"}
-                       or decision_context or action in (thread_home.HISTORY, "thread.review")
+                       or action in (thread_home.HISTORY, "thread.review")
                        or (action == "thread.list" and args.get("view") == "open_attention"
                            and args.get("overview") is True and args.get("include_context") is True)
                        or (action == "timeline" and args.get("full") is True))
+            if decision_context and not history:
+                @named_read
+                def rolling_enabled(conn):
+                    return thread_review_events.enabled(conn)
+
+                history = await self.store.read_feature(rolling_enabled)
+
+            # The switch can change between routing and admission. Check the
+            # actual fast snapshot before any archive-dependent work begins.
+            needs_history = object()
+
+            @named_read
+            def operation(conn):
+                if decision_context and not history and thread_review_events.enabled(conn):
+                    return needs_history
+                return dispatch(conn)
+
             result = await self.store.read_feature(operation, slow=history)
+            if result is needs_history:
+                history = True
+                result = await self.store.read_feature(operation, slow=True)
             if action == thread_answer.READ:
                 # Recheck after the history snapshot in case the assignment changed during paging.
-                await self.store.read_feature(lambda c: thread_answer.confirm(c, self, args, auth, result["entries"]))
+                @named_read
+                def confirm_answer(conn):
+                    return thread_answer.confirm(conn, self, args, auth, result["entries"])
+
+                await self.store.read_feature(confirm_answer)
             if action == thread_points.READ:
+                @named_read
                 def confirm_points(conn):
                     role, actor, generation = self._authorize(conn, action, auth)
                     thread_points.confirm(conn, self, args, role, actor, generation, auth, result)
                 await self.store.read_feature(confirm_points, slow=True)
             if action == thread_status.READ:
+                @named_read
                 def confirm(conn):
                     role, actor, generation = self._authorize(conn, action, auth)
                     thread_status.confirm(conn, self, identity, role, actor, generation, auth, result)
                 await self.store.read_feature(confirm, slow=True)
             if (action == "thread.list" and args.get("overview") is True
                     and args.get("include_context") is True and auth.get("operator_authenticated") is True):
+                @named_read
                 def read_previews(conn):
                     role, actor, _ = self._authorize(conn, action, auth)
                     return thread_status.list_previews(conn, self, result["threads"], role, actor, auth)
 
+                @named_read
                 def confirm_previews(conn):
                     role, actor, _ = self._authorize(conn, action, auth)
                     return thread_status.confirm_list_previews(conn, self, result["threads"], candidates,
