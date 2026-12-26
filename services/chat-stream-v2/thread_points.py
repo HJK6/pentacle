@@ -96,9 +96,9 @@ def fold(records, counted=None):
     return items, checks, replaced, owner
 
 
-def fold_counted(conn, records):
+def fold_counted(conn, identity, records):
     subjects = {_subject(record["source"]) for record in records if record["source"] is not None}
-    return fold(records, enforcement.counted(conn, subjects))
+    return fold(records, enforcement.counted(conn, identity, subjects))
 
 
 def _subject(source):
@@ -114,7 +114,7 @@ def _seen(conn, ledger, identity, actor, sources, strict=False):
     subjects = {_subject(source) for source in sources if source["subject_kind"] in enforcement.INPUT_KINDS}
     result = {}
     for row in _rows(conn, identity, actor, subjects=list(subjects), own=True):
-        source = _resolve_row(conn, ledger, actor, row, strict=strict) if row["author"] == "operator" else None
+        source = _resolve_row(conn, ledger, identity, actor, row, strict=strict) if row["author"] == "operator" else None
         if source is not None:
             result[_subject(source)] = source, row["opening_words"]
     return result
@@ -143,7 +143,7 @@ def _home(row):
 
 def visible(conn, ledger, identity, actor, records, *, strict=False):
     """The points this reader may see, with their current statements. Replaced points name their successors."""
-    items, _, replaced, _ = fold_counted(conn, records)
+    items, _, replaced, _ = fold_counted(conn, identity, records)
     saved = {number: (row, _home(row)) for number, row in statements(conn, identity).items() if number in items}
     witnesses = [home["source"] for _, home in saved.values() if home["kind"] == "dropped"]
     # A thread's points come from its own messages, also after a merge.
@@ -185,7 +185,7 @@ def open_points(seen):
 
 def filing_position(conn, identity, records):
     """Moves with every saved point and statement. The thread revision does not."""
-    items = fold_counted(conn, records)[0]
+    items = fold_counted(conn, identity, records)[0]
     statement = conn.execute("SELECT coalesce(max(position),0) FROM v2_thread_point_statements WHERE thread_id=?",
                              (identity,)).fetchone()[0]
     return f"{max(items, default=0)}.{statement}"
@@ -218,7 +218,7 @@ def save(conn, ledger, identity, key, actor, generation, requested, facts, recor
 
     `facts` maps a change's index to its stored fact, new or unchanged.
     """
-    owner = fold_counted(conn, records)[3]
+    owner = fold_counted(conn, identity, records)[3]
     points = {index: owner[fact["sequence"]] for index, fact in facts.items() if fact["sequence"] in owner}
     points.update((index, change["point"]) for index, change in enumerate(requested) if change["kind"] == "filing")
     if any("home" in change and index not in points for index, change in enumerate(requested)):
@@ -286,9 +286,14 @@ def read(conn, ledger, args, role, actor, generation, auth):
     registry.require_enabled(conn)
     selector = set(args) - TRANSPORT_FIELDS - {"after"}
     if selector == {"source"}:
+        from thread_home_route import handover_thread
+
         subject = _source_identity(args["source"])
         threads = [row[0] for row in conn.execute(f"""SELECT target_id FROM v2_thread_tags
             WHERE {tags.SUBJECT_MATCH} AND target_kind='thread' AND retired_at IS NULL ORDER BY id""", subject)]
+        owner = handover_thread(conn, subject)
+        if owner and owner not in threads:
+            threads.append(owner)
         own = subject[1].removeprefix("thread:")
         if own != subject[1] and own not in threads:
             threads.append(own)

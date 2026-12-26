@@ -346,13 +346,24 @@ def place_files(conn, *, row, owner, paths):
     return dict(placed)
 
 
+_HANDOVERS = """FROM v2_thread_lead_deliveries d JOIN v2_home_route_marks m USING(stream_id,message_id)
+    WHERE m.admitted_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b WHERE b.stream_id=d.stream_id AND b.message_id=d.message_id)"""
+
+
 def handed_over(conn, parameter):
     """Selects the messages a thread's lead holds or answered. They keep the Home tag, so no tag finds them."""
     return _installed(conn) and f"""SELECT 'operator_message' AS subject_kind,d.stream_id AS subject_stream,
-            d.message_id AS subject_id
-        FROM v2_thread_lead_deliveries d JOIN v2_home_route_marks m USING(stream_id,message_id)
-        WHERE d.thread_id IN ({parameter}) AND m.admitted_at IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b WHERE b.stream_id=d.stream_id AND b.message_id=d.message_id)"""
+            d.message_id AS subject_id {_HANDOVERS} AND d.thread_id IN ({parameter})"""
+
+
+def handover_thread(conn, subject):
+    """Reverse lookup for a status source. This does not grant access to the thread."""
+    if subject[0] == "operator_message" and _installed(conn):
+        row = conn.execute(f"SELECT d.thread_id {_HANDOVERS} AND d.stream_id=? AND d.message_id=?",
+                           subject[1:]).fetchone()
+        if row:
+            return row[0]
 
 
 # Reads what `exchanges` found, in the shape of `handed_over`.

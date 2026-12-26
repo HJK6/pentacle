@@ -3391,6 +3391,9 @@ def prompt_ask(args: argparse.Namespace) -> int:
     ruling_request_id = None
     try:
         envelope = _prompt_envelope_from_args(args)
+        warning = question_card_cli.no_own_answer_warning(envelope.get("card"))
+        if warning and getattr(args, "allow_custom", False):
+            print(f"agent-orch prompt ask: warning: {warning}", file=sys.stderr)
         payload = {"type": "prompt.ask", "envelope": envelope,
                    "actions": prompt_protocol.notification_actions(envelope), "severity": "info"}
         if getattr(args, "thread_id", None) is not None:

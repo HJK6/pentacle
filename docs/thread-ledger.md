@@ -1894,7 +1894,8 @@ Turn the check off before turning coverage off.
 agent-orch thread-ledger thread due --json
 ```
 
-This desk read returns `threads`, `missed` and `unknown`. A thread is due when
+This desk read returns `threads`, `missed` and `unknown`. Before rolling
+review is enabled, a thread is due when
 its next check has passed, or when it changed since the desk's last call and
 the operator left it for 3 hours while writing elsewhere. A thread without a
 review counts from its opening. The change is a new revision or filing
@@ -1926,6 +1927,111 @@ with `--ruling-message-id` and `--reason`, as for coverage. Each message is
 used once, so two settings need two messages. To switch either
 one `off` the desk needs only `--reason`, which is recorded.
 
+### Rolling review cutover
+
+The bound desk previews the existing ordinary open threads and unfinished
+Home dispatches. Inspect the membership and switch values before enabling.
+The read contains IDs and counts, including unbound Home openings, without
+message contents. It makes no claim and sends no notices.
+
+```sh
+agent-orch thread-ledger thread due --preview --json
+agent-orch thread-ledger setting set thread.review.rolling on \
+  --expected-review DIGEST --ruling-message-id REGISTERED_INPUT --reason REASON --json
+agent-orch thread-ledger setting get thread.review.rolling --json
+agent-orch thread-ledger thread due --preview --json
+agent-orch thread-ledger thread due --json
+```
+
+Keep `thread.append.v2.enabled`, `thread.filing.enabled`,
+`thread.status.enforcement.enabled`, `thread.close.check` and
+`thread.close.notice` on. A desk switch to on needs its own unused registered
+operator ruling. Supply the preview's `digest` for the sorted `open_ids` and
+`home_handoffs`. A changed membership refuses the entire transaction. Preview
+again and account for the change. Enabling queues the existing opens once
+and returns `reconciled`. Verify it against `open_count`, check that the
+switch reads on and review the resulting queue. An exact retry or restart
+keeps the queue. There is no separate seeding command.
+
+Each outstanding Home opening stays with its own dispatch. Inspect it with
+`agent-orch assistant pending-replies --dispatch-id DISPATCH_ID`. A native
+answer cannot settle that duty. The matching Home final or Home cancellation
+ends the exclusion. Until then, do not remind, move, merge or finish that
+opening. The queue includes the outstanding `home_dispatch_ids` separately.
+Retain the original assistant or delegated reply owner and reply deadlines.
+
+To roll back, run `agent-orch thread-ledger setting set thread.review.rolling
+off --reason REASON --json` and read the setting back before disabling a
+dependency. The prior review cadence resumes. Preserve the original coverage
+boundary, desk records, holds, show-first requirements and answer receipts.
+
+### Working the queue
+
+While rolling review is on, `thread due` reads changed obligations and
+actual checkpoints. Elapsed inactivity never creates a review. Admission,
+verified replies, classification, filing, question answers, handoffs, lead
+loss, promises and lane changes mark affected threads in the writing
+transaction. The existing filing consumer resumes unfinished checks after
+restart. A failed read backs off independently. Inspect `unknown` before
+acting. A desk placement accounts for the current check. A missing card,
+feedback or an unresolved duty still needs attention.
+
+Read `thread status THREAD_ID --json` for the current revision and filing
+position. When the operator explicitly asks to see a close first, record
+that instruction immediately, even if placement is incomplete.
+
+```sh
+agent-orch thread-ledger thread place THREAD_ID --expected-revision REVISION \
+  --filing-position POSITION --show-first-message-id INPUT_ID --json
+```
+
+This form records only the requirement. It cannot supply places or release a
+hold. A standing ruling alone cannot override the requirement. To record the
+desk's assessment, use the normal placement command with every current
+`--place` and one `--review-json` object. Each object has a nonempty reason.
+
+| Object | Use |
+| --- | --- |
+| `{"kind":"finish","reason":"All decisions filed","ruling_message_id":"INPUT_ID"}` | Finish an eligible ordinary thread under existing authority in the placement transaction. |
+| `{"kind":"close","reason":"You asked to review the close","show_first_message_id":"INPUT_ID"}` | Offer the explicitly required preview when consent is the last condition. |
+| `{"kind":"defer","reason":"Wait for the delivery","due_at":"2030-01-15T12:00:00Z"}` | Propose a future return. An optional `return_event` names a different thread and state `finished`. |
+| `{"kind":"merge","reason":"Both cover the same plan","survivor_id":"THREAD_ID","expected_survivor_revision":"REVISION"}` | Check related objectives and use the destination revision from `thread merge-preview SOURCE_ID DESTINATION_ID`. |
+| `{"kind":"question","reason":"Choose the destination"}` | Reuse an existing question card. Route a missing decision once through the desk or authorized question holder. |
+| `{"kind":"open","reason":"The planner is revising the options"}` | Account for any feedback or resolved missing-card request and keep unresolved work with its owner. |
+
+A successful finish releases the conversational lead and uses the existing
+single milestone and notification path. A continuing lane keeps its own
+responsibilities. Holds and their releases are separate from assessments.
+Use the existing desk hold flags only on explicit instruction.
+
+### Decision cards
+
+With `include_context:true`, operator `thread.list` overviews and
+`thread.show` share the optional row field `rolling`. Join `question_ids` to
+open ordinary questions by ID and keep the existing answer transport.
+Finished threads can still have questions. Parked and explicitly snoozed
+items stay out. A `hold` has `revision` and nullable `until`. It leaves real
+questions visible.
+
+A ready `proposal` contains `kind`, `revision`, `reason`, `dismissed` and
+the scoped single-choice `question`. Render that same question in both
+views. It creates no separate notification. Show `due_at` for defer, or the
+destination, affected link count and released lead in `preview` for merge.
+Send a single explicit response using `thread_ledger.thread.review.answer`
+with `thread_id`, `revision`, stable `request_id`, `question_id`,
+`notification_id`, optional `selections` and optional `text`. Any words
+preserve the choice and go to the lead as feedback without granting any
+action. An unqualified `approve` applies only the exact proposed action.
+`not_now` dismisses this suggestion until facts change, leaving it available
+for manual review with fresh IDs. `keep_open` records a hold. To release it,
+send only `thread_id`, the hold revision, `request_id` and `release_hold:true`.
+
+The service authenticates the operator and rechecks the current desk,
+evidence, both merge sides and obligations at commit. Success echoes
+`thread_id`, `request_id` and `outcome`. Retry an identical request with the
+same ID. On `thread_revision_conflict` refresh both views and preserve drafts.
+Subscribe to `assistant.thread_origins.changed` for other changes.
+
 ### Message coverage and reminders
 
 The operator setting `thread.status.enforcement.enabled` defaults to `off`.
@@ -1936,6 +2042,21 @@ message admitted while it was off counts once it is on again. The survivor of
 a merge counts only its own messages. Coverage applies to
 open ordinary threads with verified public sources. It includes
 operator inputs, verified approved Designs and linked completed reports.
+
+A late native proof makes the original registered Chat send eligible using
+its admission position. A delegated Home input counts only in the thread
+whose lead holds it or answered it. A return ends that membership. Copies
+for information carry no duty.
+
+Delivery retention preserves the reservation time of a filed operator tell
+and the delivery event of a proven reminder, without copying their bodies.
+On upgrade, a retained receipt or its archive still takes precedence.
+If an older tell has lost both, its original admission position can exclude
+it. A prior classification or reminder claim in that same thread can prove
+it counted. When evidence cannot decide, the desk sees the thread under
+`unknown` in `thread due --json`. A missing current message record also
+stays unknown across rebuilds. The close check blocks finish and either
+side of a merge until the evidence is available.
 
 Each source has one effective classification for its thread. A sourced
 `decision`, `objective` or `check` save records coverage automatically. For
@@ -1962,12 +2083,31 @@ history pages omit this field.
 A verified finished provider turn checks the already available sources.
 An assigned or lead-delegated input requires its own committed final reply.
 The daemon uses exact input, transcript and generation evidence and declines
-ambiguous, interrupted or late arrivals. One combined internal reminder can
+ambiguous or interrupted arrivals. One combined internal reminder can
 claim each source once. The delivery fence rechecks source access, current
-lead, the engagement window, newer input admissions or status saves, and
+lead, the pre-cutover engagement window, newer input admissions or status saves, and
 missing work. A retry recovers existing delivery evidence. Uncertain sends are never
 repeated. A source remains readable when its reminder is suppressed. For
-threads without a live lead, the desk receives authorized references in an
+rolling review, a proven delivery followed by another completed turn of
+the same lead with missing coverage creates one desk exception. A missing
+lead or failed delivery can raise an exception without another turn.
+Only a delivered reminder can appear under `missed`. Trimming the delivery
+record preserves this distinction.
+
+With `thread.review.rolling` on, save progress with a decision or after
+processing an operator answer. Record the result, next action (including
+its date or dependency) and owner, or record the outcome when done.
+The lead and desk can read the source references for gaps in
+`remaining_work_sources` alongside `pending`. A proven turn can combine
+both gaps into one private reminder. A final alone is never a reason to ask.
+The existing worker rechecks the affected thread after three quiet hours
+from its latest operator input, card answer or completed lead reply.
+A retry, restart or another quiet interval does not renew a claim.
+A hold, snooze, active turn or outstanding Home opening prevents delivery.
+No timeout closes a thread. Disabling rolling review stops these checks
+and fences queued rolling reminders. Ordinary status enforcement continues.
+
+Before cutover, for threads without a live lead the desk receives authorized references in an
 otherwise-due existing desk digest. The references are captured inside the
 digest's JSON when they fit its existing byte budget and may be momentarily
 old. The old session status-card reminder is

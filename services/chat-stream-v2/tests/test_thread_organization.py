@@ -72,6 +72,67 @@ def test_cleanup_read_only_and_resolved_duplicate_disappears(tmp_path):
     run(tmp_path, body)
 
 
+def test_overview_groups_visible_activity_in_target_and_question_order(tmp_path):
+    import thread_organization
+
+    async def body(h, db):
+        await configure(h)
+        first = await opened(h, "First")
+        second = await opened(h, "Second")
+        seed_question(db, "q-open")
+        seed_question(db, "q-closed", state="answered")
+
+        def check(conn):
+            def entry(kind, stream, key, day, *targets, retired=None):
+                stamp = f"2099-01-{day:02d}"
+                conn.execute("""INSERT INTO v2_thread_entries
+                    (subject_kind,subject_stream,subject_id,entry_kind,happened_at,author,
+                     opening_words,detail,pointer_json,written_at)
+                    VALUES(?,?,?,?,?,'fixture','','','{}',?)""", (kind, stream, key, kind, stamp, stamp))
+                conn.executemany("""INSERT INTO v2_thread_tags
+                    (subject_kind,subject_stream,subject_id,target_kind,target_id,origin,set_by,set_at,retired_at)
+                    VALUES(?,?,?,'thread',?,'event','fixture',?,?)""",
+                    [(kind, stream, key, target, stamp, retired) for target in targets])
+
+            with conn:
+                entry("question", "a", "q-open", 4, first)
+                entry("question", "b", "q-open", 2, first)
+                entry("question", "a", "q-closed", 5, second, first)
+                entry("publication", "", "new", 3, first)
+                entry("operator_message", "a", "old", 1, first)
+                entry("publication", "", "retired", 8, first, retired="2099-01-09")
+                entry("question", "", "retired", 8, second, retired="2099-01-09")
+                entry("thread_event", "", "ignored", 9, first)
+
+            groups = []
+
+            class Capture:
+                def execute(self, sql, args=()):
+                    cursor = conn.execute(sql, args)
+                    if "v2_thread_entries" in sql:
+                        rows = cursor.fetchall()
+                        groups.append([tuple(row) for row in rows])
+                        return rows
+                    return cursor
+
+            result = thread_organization.overview(
+                Capture(), ASSISTANT, None, OPERATOR["operator_principal"], h.ledger.questions_path)
+            activity, = groups
+            # The opening events precede the tag groups. Multiple streams can share a question.
+            assert len(activity) == 6
+            assert activity[2:] == sorted([
+                (first, "2099-01-03", None),
+                (first, "2099-01-05", "q-closed"),
+                (first, "2099-01-04", "q-open"),
+                (second, "2099-01-05", "q-closed"),
+            ], key=lambda row: (row[0], row[2] or ""))
+            assert [(r["thread_id"], r["last_visible_at"], r["waiting"]) for r in result["threads"]] == [
+                (second, "2099-01-05", False), (first, "2099-01-05", True)]
+
+        await h.store.submit(check)
+    run_with_questions(tmp_path, body)
+
+
 def test_question_links_survive_rebuild_and_waiting_is_not_unread(tmp_path):
     async def body(h, db):
         await configure(h)

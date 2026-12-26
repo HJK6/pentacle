@@ -1305,3 +1305,102 @@ def test_notification_action_relay_cannot_satisfy_the_guard(tmp_path):
             assert reply["type"] == "notification.error" and _error(reply) == "answer_source_required", reply
             assert (await qg.question_state(s.notify, question["question_id"]))["state"] == "open"
     _run(scenario())
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "false", "missing_words", "false_words", "alias", "guard", "historical",
+    "duplicate", "conflict", "malformed", "plain", "special",
+])
+def test_legacy_ordinary_choice_with_note(tmp_path, case):
+    """Older card submissions retain the words, and only an unqualified choice grants permission."""
+    from notification_answer_fixture import fixture
+    from notify import _actor_provenance
+
+    note = "Only after the second review"
+
+    async def guarded():
+        async with qg.stack(tmp_path) as s:
+            question, receipt = await _guarded(s)
+            schedule_id = receipt["schedule"]["schedule_id"]
+            request = dict(type="notification.resolve", request_id="legacy", notification_id=question["notification_id"],
+                           selections=["approve"], action_kind="yes_no", _auth_context=dict(qg.OPERATOR_AUTH))
+            if case == "historical":
+                # Stop at the durable boundary before Notify can copy the decision.
+                await s.notify._db.call("resolve_notification", question["notification_id"],
+                                        action_kind="yes_no", action_id="a0", by="operator", choice=True,
+                                        selections=["approve"], note=note, actor_provenance=_actor_provenance(request))
+                stored = await qg.question_state(s.notify, question["question_id"])
+                assert stored["answer"]["note"] == note and not stored["answer"].get("custom_text")
+                (_, initial), = await s.guard.bindings_for(question["question_id"])
+                assert initial["decision"] is None
+            else:
+                if case == "guard":
+                    request["note"] = note
+                result = await s.notify.notification(request)
+                assert result["type"] == "notification.resolve.ok", result
+            fresh = qg.wire_guard(s.store, s.notify, s.surface)
+            await fresh.reconcile_pending()
+            await fresh.reconcile_pending()
+            (_, binding), = await fresh.bindings_for(question["question_id"])
+            reasons = await s.store.read_feature(lambda c: fresh.hold_tx(c, schedule_id))
+            if case == "plain":
+                assert binding["decision"]["basis"] == "direct_choice" and reasons == []
+            else:
+                assert binding["decision"] is None and reasons == ["question_pending"]
+                assert (await qg.schedule_row(s.store, schedule_id))["state"] == "pending"
+                assert not s.spawn.calls
+
+    async def receiver():
+        async with fixture(tmp_path) as (notify, queue, _, provider, _sessions, _store):
+            old = case.startswith(("missing", "false"))
+            question = await _seed_live_shaped_question(notify, allow_custom=not old)
+            if case == "special":
+                from _shared.notifications_store import InvalidNotification, _normalize_agent_question_answer
+                for protected in (
+                    {"card": {"v": 1, "kind": "input", "subkind": "secret"}},
+                    {"card": {"v": 2, "kind": "input", "subkind": "secure"}},
+                    {"card": {"v": 1, "kind": "review", "subkind": "report"}},
+                    {"card": {"v": 1, "kind": "review", "subkind": "design"}},
+                    {"card": {"v": 1, "kind": "action", "subkind": "code"}},
+                    {"context": {"schema": "HandoffModelChangeApproval"}, "approval_material_sha256": "pinned"},
+                ):
+                    envelope = dict(question["envelope"], allow_custom=False, **protected)
+                    with pytest.raises(InvalidNotification):
+                        _normalize_agent_question_answer({"envelope": envelope},
+                                                         {"selections": ["approve"], "custom_text": note})
+                denied = await notify.notification({
+                    "type": "notification.resolve", "request_id": "untrusted", "notification_id": question["notification_id"],
+                    "action_kind": "yes_no", "selections": ["approve"], "note": note, "_auth_context": {}})
+                assert denied["type"] == "notification.error"
+                assert (await qg.question_state(notify, question["question_id"]))["state"] == "open"
+            if case.startswith("false") or case == "special":
+                envelope = dict(question["envelope"], allow_custom=False, question_id="legacy-flag",
+                                dedup_key="legacy-flag")
+                if case == "special":
+                    envelope["card"] = {"v": 1, "kind": "action", "subkind": "code"}
+                actions = [{"kind": "yes_no", "action_id": "a0", "label": "Approve", "choice": True,
+                            "value": {"schema_version": 1, "question_id": "legacy-flag", "answer": "approve"}}]
+                question = await notify._db.call("create_agent_question", envelope=envelope, actions=actions)
+            request = dict(type="notification.resolve", request_id="old", notification_id=question["notification_id"],
+                           action_kind="yes_no", selections=["approve"], _auth_context={"operator_authenticated": True})
+            if case.endswith("words"):
+                request.pop("selections")
+            if case != "alias" and case != "malformed":
+                request["custom_text"] = note
+            if case in ("alias", "duplicate", "conflict", "malformed"):
+                request["note"] = {"conflict": "Different", "malformed": [note]}.get(case, note)
+            result = await notify.notification(request)
+            stored = await notify._db.call("get_agent_question", question["question_id"])
+            if case in ("special", "conflict", "malformed"):
+                assert result["type"] == "notification.error" and stored["state"] == "open"
+                return
+            assert result["type"] == "notification.resolve.ok", result
+            assert stored["answer"]["selections"] == request.get("selections", [])
+            await queue.drain_once(force=True)
+            await queue.drain_once(force=True)
+            assert len(provider.pastes) == 1
+            assert provider.pastes[0].count(note) == 1
+            if "selections" in request:
+                assert "answer=approve" in provider.pastes[0]
+
+    _run(guarded() if case in ("guard", "plain", "historical") else receiver())

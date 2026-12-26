@@ -39,17 +39,25 @@ def _matches(row, entry):
             and row["pointer"] == entry.pointer)
 
 
-def _visible(conn, row, actor):
+def _visible(conn, row, actor, *, status_thread=None, allow_missing=False):
     if not isinstance(row.get("pointer"), dict):
         return False
     for stream in (row["subject_stream"], row["author"], row["pointer"].get("asker")):
         if thread_direct.reserved_name(stream) or thread_direct.membership(conn, stream) is not None:
             return False
-    return (not row["source_missing"] and row["opening_words"] != "Private thread source"
-            and conn.execute(f"""SELECT 1 FROM v2_thread_entries e
-                WHERE e.subject_kind=? AND e.subject_stream=? AND e.subject_id=?
-                AND e.source_missing=0 AND {thread_organization.VISIBLE_SOURCE} AND {thread_home.VISIBLE_SUBJECT}""",
-                             (*_subject(row), actor)).fetchone() is not None)
+    if row["opening_words"] == "Private thread source" or (row["source_missing"] and not allow_missing):
+        return False
+    subject = _subject(row)
+    source = conn.execute(f"""SELECT e.source_missing,({thread_home.VISIBLE_SUBJECT}) FROM v2_thread_entries e
+        WHERE e.subject_kind=? AND e.subject_stream=? AND e.subject_id=? AND {thread_organization.VISIBLE_SOURCE}""",
+                          (*subject, actor)).fetchone()
+    if not source or (source[0] and not allow_missing):
+        return False
+    if source[1]:
+        return True
+    # Only status reads of this exact delegation can use a protected Home occurrence.
+    from thread_home_route import handover_thread
+    return status_thread is not None and handover_thread(conn, subject) == status_thread
 
 
 def _goal(conn, ledger, row, destination, state):
@@ -135,6 +143,9 @@ def _review(conn, ledger, row, question, destination):
             or not question.get("producer_session_generation")
             or envelope.get("producer_session_generation") != question["producer_session_generation"]
             or envelope.get("created_at") != question["created_at"]):
+        return None
+    # Ordinary questions can be untyped. A present card must still validate.
+    if "card" not in envelope:
         return None
     card = validate_question_card(envelope["card"], response_mode=envelope["response_mode"],
                                   options=envelope["options"])

@@ -194,18 +194,22 @@ def _rows(conn, identity, actor, *, subjects=None, kinds=None, own=False):
 
 def resolve_source(conn, ledger, identity, actor, subject, *, own=False):
     rows = _rows(conn, identity, actor, subjects=[subject], own=own)
-    return _resolve_row(conn, ledger, actor, rows[0]) if rows else None
+    return _resolve_row(conn, ledger, identity, actor, rows[0]) if rows else None
 
 
 def _resolve_sources(conn, ledger, identity, actor, subjects):
-    return {tuple(row[field] for field in SOURCE_FIELDS): _resolve_row(conn, ledger, actor, row)
+    return {tuple(row[field] for field in SOURCE_FIELDS): _resolve_row(conn, ledger, identity, actor, row)
             for row in _rows(conn, identity, actor, subjects=list(subjects))}
 
 
-def _resolve_row(conn, ledger, actor, row, *, strict=False):
+def _resolve_row(conn, ledger, identity, actor, row, *, strict=False):
     from thread_milestones import _visible
 
-    if not _visible(conn, row, actor):
+    # Rebuild can mark a direct input missing when it has no ordinary landed
+    # receipt. Only its filed tell or independently proven claim can stand in.
+    recoverable = (row["subject_kind"] == "direct_message" and row["author"] == "operator"
+                   and ("tell_rowid" in row["pointer"] or row["detail"] == "unanswered"))
+    if not _visible(conn, row, actor, status_thread=identity, allow_missing=recoverable):
         return None
     return _resolve_visible_row(conn, ledger, row, strict=strict)
 
@@ -222,10 +226,17 @@ def _resolve_visible_row(conn, ledger, row, *, strict=False):
                 return None
         questions = tags.open_questions(ledger.questions_path) if kind in tags.QUESTION_KINDS else nullcontext(None)
         with questions as question_db:
-            if kind == "direct_message" and row["pointer"].get("receipt_source"):
-                entry = peer.resolve_operator_tell(conn, key, stream, receipt_source=row["pointer"]["receipt_source"])
+            if kind == "direct_message" and row["pointer"].get("tell_id"):
+                pointer = row["pointer"]
+                origin = pointer.get("receipt_source")
+                entry = peer.resolve_operator_tell(conn, key, stream, receipt_source=origin)
+                if entry is None and peer.retained_tell(conn, pointer["tell_id"], origin) is None:
+                    entry = peer.filed_operator_tell(row)
             else:
                 entry = tags.resolve(conn, kind, key, stream, question_db=question_db, memory_root=ledger.memory_root)
+                if entry is None and kind == "direct_message" and "receipt_rowid" in row["pointer"]:
+                    from thread_native import late_claim_entry
+                    entry = late_claim_entry(conn, tags.receipt_rows(conn, key, stream).fetchall())
         return _matched_source(row, entry)
     except SOURCE_ERRORS as exc:
         if strict:
@@ -561,7 +572,7 @@ def update(conn, ledger, args, role, actor, generation):
     objective, checks, decisions, _, progress = _fold(records)
     folded = [points.fold(records)]
     if any("supersedes" in change for change in args["changes"]):
-        folded.append(points.fold_counted(conn, records))
+        folded.append(points.fold_counted(conn, identity, records))
     ideas = [record for record in records if record.get("idea")]
     if (objective is None and any(change["kind"] not in {"mark", "filing"} for change in args["changes"])
             and not any(change["kind"] == "objective" for change in args["changes"])):
@@ -682,7 +693,7 @@ def _message_count(conn, ledger, identity, actor, frontier, saved_at):
                 return None
             source, sequence = position
             if sequence > frontier[source]:
-                if _resolve_row(conn, ledger, actor, row) is None:
+                if _resolve_row(conn, ledger, identity, actor, row) is None:
                     return None
                 seen.add(subject)
         return len(seen)
@@ -740,6 +751,11 @@ def read(conn, ledger, args, role, actor, generation, auth):
               "events": [], "next_before": None}
     if role in {"desk", "seat"} and before is None and enforcement.enabled(conn):
         result["pending"] = enforcement.pending(conn, ledger, identity, actor, records)
+        import thread_remaining
+        from thread_review_events import enabled, visible as reviewable
+        if enabled(conn) and reviewable(conn, ledger, identity):
+            sources = thread_remaining.gaps(conn, ledger, identity, actor, records)
+            result["remaining_work_sources"] = list(sources.values())[:PAGE_SIZE]
     if role in {"desk", "seat"} and before is None and enforcement.cutoff(conn) is not None:
         seen = points.visible(conn, ledger, identity, actor, records)
         result["open_points"] = points.open_points(seen)
@@ -752,20 +768,23 @@ def read(conn, ledger, args, role, actor, generation, auth):
             envelope["request_id"] = args["request_id"]
         return len(json.dumps(envelope).encode())
 
+    def fit_references():
+        for field in ("remaining_work_sources", "pending"):
+            while result.get(field) and frame_size() > WS_MAX_SIZE:
+                result[field].pop()
+
     # Never split a record or return a continuation that skips it.
     for item in candidates[:PAGE_SIZE]:
         result["events"].append(item)
         result["next_before"] = item["sequence"] if len(result["events"]) < len(candidates) else None
-        while result.get("pending") and frame_size() > WS_MAX_SIZE:
-            result["pending"].pop()
+        fit_references()
         if frame_size() > WS_MAX_SIZE:
             result["events"].pop()
             if not result["events"]:
                 raise ValueError("thread_status_frame_limit")
             result["next_before"] = result["events"][-1]["sequence"]
             break
-    while result.get("pending") and frame_size() > WS_MAX_SIZE:
-        result["pending"].pop()
+    fit_references()
     if frame_size() > WS_MAX_SIZE:
         raise ValueError("thread_status_frame_limit")
     authorize_read(conn, ledger, identity, role, actor, generation, auth)
@@ -787,6 +806,15 @@ def confirm(conn, ledger, identity, role, actor, generation, auth, result):
     verified = _resolve_sources(conn, ledger, identity, actor, sources)
     if any(verified.get(subject) != saved for subject, saved in sources.items()):
         raise ValueError("thread_status_source_unavailable")
+    if result.get("remaining_work_sources"):
+        import thread_remaining
+        from thread_review_events import enabled, visible as reviewable
+        if not enabled(conn) or not reviewable(conn, ledger, identity):
+            result.pop("remaining_work_sources")
+        else:
+            current_gaps = thread_remaining.gaps(conn, ledger, identity, actor, _history(conn, identity)[0])
+            result["remaining_work_sources"] = [source for source in result["remaining_work_sources"]
+                                                if source in current_gaps.values()]
     if result.get("pending"):
         fresh = enforcement.pending(conn, ledger, identity, actor, _history(conn, identity)[0])
         result["pending"] = [item for item in result["pending"] if item in fresh]

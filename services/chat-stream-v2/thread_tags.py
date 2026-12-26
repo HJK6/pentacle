@@ -38,12 +38,14 @@ STATUS_ENFORCEMENT = "thread.status.enforcement.enabled"
 # off, on, or the thread IDs of a trial.
 CLOSE_CHECK = "thread.close.check"
 CLOSE_NOTICE = "thread.close.notice"
+ROLLING = "thread.review.rolling"
 # One switch for the summary request, its reminder, saving and reading; then its length limit.
 MESSAGE_SUMMARY = "message.summary.enabled"
 MESSAGE_SUMMARY_MIN = "message.summary.min_characters"
 # Turning this off drains frozen passes and restores compatibility for new input.
 ENFORCE = "thread.first_reply_enforcement"
 FILING = "thread.filing.enabled"
+ROLLING_REQUIRES = (FILING, APPEND_V2, STATUS_ENFORCEMENT, CLOSE_CHECK, CLOSE_NOTICE)
 DELIVERY_SHADOW = "thread.delivery.shadow.enabled"
 LEAD_MODE = "thread.delivery.lead.mode"
 REQUEST_DELIVERY = "thread.delivery.request.enabled"
@@ -80,6 +82,7 @@ DEFAULTS = {
     STATUS_ENFORCEMENT: "off",
     CLOSE_CHECK: "off",
     CLOSE_NOTICE: "off",
+    ROLLING: "off",
     REQUIRED: "off", KINDS: "goal,lane,thread", ENFORCE: "off", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
@@ -330,6 +333,11 @@ def set_setting(conn, name, value, *, host=None):
             name in {ENFORCE, PROTECTED_HOME, APPEND_V2, FILING} and value != "on"
             or name == KINDS and not {"thread", "idea"} <= set(value.split(","))):
         raise ValueError("home_discussion_disable_first")
+    if name == ROLLING and value == "on" and any(setting(conn, key) != "on" for key in ROLLING_REQUIRES):
+        raise ValueError("thread_review_prerequisites")
+    if ((name in ROLLING_REQUIRES and value != "on" or name == KINDS and "thread" not in value.split(","))
+            and setting(conn, ROLLING) == "on"):
+        raise ValueError("thread_review_disable_first")
     if name == STATUS_ENFORCEMENT and value == "off" and setting(conn, CLOSE_CHECK) != "off":
         # The close check reads the counted messages.
         raise ValueError("thread_close_check_disable_first")

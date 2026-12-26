@@ -1,0 +1,201 @@
+"""Find missing next steps from authored facts, without deriving any authority to close."""
+
+from datetime import datetime, timedelta, timezone
+import json
+
+import thread_leads
+import thread_registry
+import thread_review as review
+import thread_status as status
+import thread_status_enforcement as coverage
+import thread_tags as tags
+import thread_work
+
+
+def initialize(conn):
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(v2_thread_review_jobs)")}
+    if "quiet_due" not in columns:
+        conn.execute("ALTER TABLE v2_thread_review_jobs ADD COLUMN quiet_due TEXT")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_review_quiet
+        ON v2_thread_review_jobs(quiet_due) WHERE quiet_due IS NOT NULL""")
+    # Keep the claim after outbox retention. Removing a resolved item from a
+    # bundle must not produce a new reminder for the other items.
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_remaining_claims (
+        thread_id TEXT, change_key TEXT, notice_id TEXT NOT NULL,
+        PRIMARY KEY(thread_id,change_key))""")
+
+
+def gaps(conn, ledger, identity, actor, history):
+    """Only the current visible decisions and processed operator answers since the last progress."""
+    return _scan(conn, ledger, identity, actor, history)[0]
+
+
+def _scan(conn, ledger, identity, actor, history):
+    """Collect missing work and whether a verified answer still awaits delivery."""
+    _, _, decisions, replaced, progress = status._fold(history)
+    active = [item for seq, item in decisions.items() if seq not in replaced and item["kind"] == "decision"]
+    subjects = {tuple(item["source"][key] for key in status.SOURCE_FIELDS)
+                for item in [*active, progress] if item and item["source"]}
+    resolved = status._resolve_sources(conn, ledger, identity, actor, subjects)
+
+    def verified(item):
+        source = item["source"]
+        return source and resolved.get(tuple(source[key] for key in status.SOURCE_FIELDS)) == source
+
+    if progress and progress["source"] and not verified(progress):
+        # Lost access is not evidence that a previously filed next step is missing.
+        return {}, False
+    missing = {}
+    awaiting_delivery = False
+    for item in active:
+        if (not progress or item["saved_at"] > progress["saved_at"]) and verified(item):
+            missing["decision:" + str(item["sequence"])] = item["source"]
+    rows = status._rows(conn, identity, actor, kinds=("answer",), own=True)
+    if rows:
+        sources = thread_registry.thread_source_ids(conn, identity)
+        with tags.open_questions(ledger.questions_path) as db:
+            for row in rows:
+                if row["author"] != "operator":
+                    continue
+                card = tags.question_row(db, row["subject_id"])
+                if not card or card["state"] not in ("answered", "consumed"):
+                    continue
+                if card["state"] == "consumed" and progress:
+                    processed = json.loads(card["envelope"]).get("consumed_at") or row["happened_at"]
+                    if tags.instant(processed) <= tags.instant(progress["saved_at"]):
+                        continue
+                origin = card["origin_thread_id"]
+                if origin and thread_work.owner(conn, origin, "question:" + row["subject_id"])[0] not in sources:
+                    continue
+                answer = json.loads(card["answer"] or "{}")
+                if answer.get("actor_class") != "direct_operator" or answer.get("actor_verified") is not True:
+                    continue
+                source = status._resolve_row(conn, ledger, identity, actor, row, strict=True)
+                if source and status._matched_source(row, tags.answer_entry(card)):
+                    if card["state"] == "answered":
+                        awaiting_delivery = True
+                    else:
+                        missing["answer:" + row["subject_id"]] = source
+    return missing, awaiting_delivery
+
+
+def _last_activity(conn, ledger, identity, actor):
+    """Use filed message time, never tag, retry, save or lane update time."""
+    kinds = (*coverage.INPUT_KINDS, "answer", "direct_reply", "publication")
+    for row in status._rows(conn, identity, actor, kinds=kinds, own=True):
+        kind = row["subject_kind"]
+        if kind in ("direct_reply", "publication"):
+            # A custody change affects the recipient, not the time of a proven final.
+            binding = conn.execute(f"""SELECT l.lead_stream_id FROM v2_thread_events b
+                LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+                LEFT JOIN v2_thread_lead_events l USING(sequence)
+                WHERE b.thread_id=? AND b.created_at<=? AND {thread_leads.BINDING_DECISION}
+                ORDER BY b.sequence DESC LIMIT 1""", (identity, row["happened_at"])).fetchone()
+            if not binding or not binding[0] or row["author"] != binding[0] or row["entry_kind"] != kind:
+                continue
+            if kind == "publication" and not conn.execute("""SELECT 1 FROM v2_assistant_composite_publications
+                    WHERE stream_id=? AND publication_key=?
+                    AND json_extract(canonical_payload_json,'$.response_state')='final'""",
+                    (row["subject_stream"], row["subject_id"])).fetchone():
+                continue
+        elif row["author"] != "operator" or review.TEST_CHAT.match(row["subject_stream"]):
+            continue
+        if status._resolve_row(conn, ledger, identity, actor, row, strict=True):
+            return tags.instant(row["happened_at"])
+
+
+def _snooze(conn, ledger, identity, now):
+    # A pending question is not itself a reason to remind. Respect an explicit
+    # snooze even when another source in the conversation is incomplete.
+    with tags.open_questions(ledger.questions_path) as db:
+        for _, _, card in thread_work.question_work(conn, db, thread_registry.thread_source_ids(conn, identity)):
+            if card["state"] == "open":
+                until = tags.question_row(db, card["question_id"])["snoozed_until"]
+                if until and tags.instant(until) > (now or datetime.now(timezone.utc)):
+                    return tags.instant(until)
+
+
+def paused(conn, ledger, identity):
+    from thread_review_events import visible
+
+    return (not visible(conn, ledger, identity) or review._kept_open(review._record(conn, identity))
+            or _snooze(conn, ledger, identity, None) is not None)
+
+
+def working(ledger, stream):
+    sessions = getattr(ledger.server, "sessions", None)
+    if sessions is None:
+        return True
+    read = getattr(sessions, "live_row", sessions.get)
+    return bool((read(stream) or {}).get("working"))
+
+
+def claims(conn, identity):
+    return dict(conn.execute("SELECT change_key,notice_id FROM v2_thread_remaining_claims WHERE thread_id=?",
+                             (identity,)))
+
+
+def required(conn, ledger, identity, actor, kind, cause):
+    from thread_review_events import holder
+
+    if kind == "failed" and cause not in claims(conn, identity).values():
+        return False
+    if paused(conn, ledger, identity):
+        return False
+    missing = gaps(conn, ledger, identity, actor, status._history(conn, identity)[0])
+    if kind == "no_lead":
+        return not holder(conn, identity) and cause in missing
+    return any(key in missing and claim == cause for key, claim in claims(conn, identity).items())
+
+
+def reconcile(conn, ledger, identity, desk, owner, now):
+    """An existing rolling job gets one quiet deadline, separate from desk checkpoints."""
+    import thread_review_events as events
+    import thread_status_reminders as reminders
+
+    def schedule(at=None):
+        conn.execute("UPDATE v2_thread_review_jobs SET quiet_due=? WHERE thread_id=?",
+                     (tags.timestamp(at) if at else None, identity))
+
+    schedule()
+    if review._kept_open(review._record(conn, identity), now):
+        return
+    if until := _snooze(conn, ledger, identity, now):
+        schedule(until)
+        return
+    actor = (owner or desk)[0]
+    history, _ = status._history(conn, identity)
+    missing, awaiting_delivery = _scan(conn, ledger, identity, actor, history)
+    claimed = claims(conn, identity)
+    for claim in {claimed[key] for key in missing if key in claimed}:
+        if conn.execute("""SELECT 1 FROM v2_outbound_notices WHERE notice_id=?
+                AND delivered_at IS NULL AND terminal_at IS NOT NULL""", (claim,)).fetchone():
+            events.notice(conn, identity, desk, "failed", claim, "Reminder delivery failed. Read thread due --json.")
+    latest = _last_activity(conn, ledger, identity, actor)
+    if latest is None:
+        return
+    due = latest + review.QUIET
+    if due > now:
+        schedule(due)
+        return
+    if awaiting_delivery:
+        # Filing can precede consumption in the notification store. Delivery
+        # or startup recovery may then finish without another ledger event.
+        # Keep only this thread due until the verified answer changes state.
+        schedule(now + timedelta(minutes=1))
+    if not owner:
+        for key in sorted(missing.keys() - claimed.keys()):
+            events.notice(conn, identity, desk, "no_lead", key, "No live lead. Read remaining work in thread status.")
+        return
+    stream, generation = owner
+    items = coverage.pending(conn, ledger, identity, stream, history, unclaimed=True, limit=None, strict=True)
+    if not items and missing.keys() <= claimed.keys():
+        return
+    if working(ledger, stream):
+        schedule(now + timedelta(minutes=1))
+        return
+    lead = reminders._lead(conn, ledger, stream, generation)
+    if lead and lead[0] == identity:
+        inputs = reminders._events(conn, stream, lead[1]["created_at"], reminders.INPUT, 1)
+        reminders._claim(conn, ledger, identity, stream, generation, items,
+                         {"input_event": inputs[0]["event_id"] if inputs else None, "quiet": True})

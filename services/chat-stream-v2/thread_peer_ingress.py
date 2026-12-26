@@ -375,6 +375,22 @@ def retained_tell(conn, native, receipt_source=None):
     return row
 
 
+def filed_operator_tell(row):
+    """A filed direct-input pointer proves delivery, but not the original reservation time."""
+    pointer = row["pointer"]
+    stream = row["subject_stream"]
+    native = pointer.get("tell_id")
+    if (row["subject_kind"] != "direct_message" or row["author"] != "operator"
+            or pointer.get("direct_input") is not True or pointer.get("recipient_stream_id") != stream
+            or not isinstance(native, str) or not native or row["subject_id"] != "tell:" + native
+            or type(pointer.get("tell_rowid")) is not int or pointer["tell_rowid"] <= 0
+            or not pointer.get("recipient_generation") or not pointer.get("recipient_birth")
+            or "receipt_rowid" in pointer):
+        return None
+    return tags.Entry(("direct_message", stream, row["subject_id"]), "direct_message",
+                      row["happened_at"], "operator", "", pointer)
+
+
 def resolve_operator_tell(conn, identity, stream, *, receipt_source=None):
     start = activation(conn)
     verb, _, native = identity.partition(":")

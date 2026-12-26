@@ -239,8 +239,19 @@ def test_a_writing_tick_changes_no_lane(tmp_path):
         await h.store.submit(before_the_backfill)
         changed = set()
 
-        def authorize(action, table, _column, _database, _trigger):
+        def watch_jobs(conn):
+            assert tags.setting(conn, tags.ROLLING) == "off"
+            for op in ("INSERT", "UPDATE", "DELETE"):
+                conn.execute(f"""CREATE TEMP TRIGGER forbid_job_{op} BEFORE {op} ON main.v2_thread_review_jobs
+                    BEGIN SELECT RAISE(ABORT, 'review job written with rolling off'); END""")
+        await h.store.submit(watch_jobs)
+
+        def authorize(action, table, _column, _database, trigger):
             if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+                # SQLite authorizes trigger bodies before evaluating their WHEN clause.
+                if (table == "v2_thread_review_jobs" and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE)
+                        and trigger in ("v2_rolling_placement", "v2_rolling_correction", "v2_rolling_question")):
+                    return sqlite3.SQLITE_OK
                 changed.add(table)
             return sqlite3.SQLITE_OK
         with watched(filing, lambda conn, on: conn.set_authorizer(authorize if on else None)):

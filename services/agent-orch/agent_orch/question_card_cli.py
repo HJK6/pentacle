@@ -102,6 +102,23 @@ def wants_card(args) -> bool:
                        for key in FLAG_KEYS + DESIGN_FLAGS + REPORT_FLAGS + SECRET_FLAGS))
 
 
+def no_own_answer_warning(card: "dict | None") -> str | None:
+    """Explain special answer controls to an asker who gave --allow-custom."""
+    card = card or {}
+    if card.get("kind") == "review":
+        which = "a review card"
+    elif (card.get("input") or {}).get("type") == "code":
+        return "use the code field for a code and the separate answer field for a reply without a code"
+    elif card.get("subkind") == "secret":
+        which = "a secret card"
+    elif card.get("subkind") == "routine":
+        # Temporary: once every phone has the build that draws the field, delete this branch and its test.
+        return "older phones show no own-answer field on a routine card; drop --subkind routine if words may be needed"
+    else:
+        return None
+    return f"--allow-custom has no effect: {which} has no own-answer field"
+
+
 def parse_secret_field(raw: str) -> dict[str, Any]:
     """`id:label[:secret]` as a card field; a label may hold colons, and a last part `secret` marks the field."""
     parts = raw.split(":")

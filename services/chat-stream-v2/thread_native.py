@@ -345,6 +345,22 @@ def _proof(conn, stream, request, *, scope=None):
     return rows, source
 
 
+def late_claim_entry(conn, rows, thread_id=None):
+    """Resolve a filed claim only with the registered Chat's actual late USER proof."""
+    from store import _send_late_proof
+
+    if not any(_send_late_proof(row) and tags.proven_receipt(row) for row in rows):
+        return None
+    stream, key = rows[0]["to_stream_id"], rows[0]["request_id"]
+    claim = winning_claim(conn, rows)
+    original = claim and admission(conn, stream, rows, claim=claim, for_filing=True)
+    if not original or (thread_id is not None and original["thread_id"] != thread_id):
+        return None
+    source = filing._proven_input(conn, rows, stream, tags.archived_event_table(conn), winner=claim["receipt_id"])
+    if source and _revision(conn, original, key, source, rows):
+        return filing.claim_entry(claim)
+
+
 def _complete(conn, assignment, birth, previous, final, revisions):
     """A landed queue row without its USER can still change the apparent interval."""
     stream = assignment["stream_id"]
@@ -399,7 +415,7 @@ def _machine_input(conn, event, event_id):
         AND json_extract(reply,'$.delivery.text')=? LIMIT 2""", (stream, text)).fetchall()
     if len(rows) != 1 or not conn.execute("""SELECT 1 FROM v2_outbound_notices
             WHERE tell_id=? AND recipient_stream_id=? AND body=?
-            AND kind IN ('thread_plus_title','thread_lane','title_nudge','thread_status_reminder')""",
+            AND kind IN ('thread_plus_title','thread_lane','title_nudge','thread_status_reminder','thread_review_notice')""",
             (rows[0]["tell_id"], stream, text)).fetchone():
         return False
     payload = json.loads(rows[0]["reply"])

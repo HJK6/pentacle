@@ -342,7 +342,7 @@ def test_mobile_origin_burst_leaves_three_older_pages(tmp_path, monkeypatch):
         async with history(tmp_path) as h:
             ids = await h.seed(500)
             async with h.connect(mobile(h)) as ws:
-                now = server._monotonic()
+                now = 500  # Exercise the exact 60-second boundary without fractional rounding.
                 monkeypatch.setattr(server, "_monotonic", lambda: now)
                 origins = []
                 for i in range(6):
