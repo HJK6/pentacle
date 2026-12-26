@@ -490,10 +490,21 @@ class ServerHooks:
     on_assistant_rebound: Callable[[Any], None] = _ignore
     direct_access: Callable[..., bool] | None = None
     resolve_named_contact: Callable[[str, str, Any], Awaitable[str]] | None = None
+    annotate_history: Callable[[str, list[dict]], Awaitable[list[dict]]] | None = None
 
 
 # Frames about threads in the assistant chat. Only an unscoped, registered operator receives them.
 ORIGIN_FRAMES = frozenset({"assistant.thread_origins.changed", "message.duty"})
+
+
+def _thread_summary(frame_type, frame):
+    if frame_type != "message.summary":
+        return False
+    # The writer receives the already encoded frame.
+    payload = json.loads(frame) if isinstance(frame, str) else frame
+    return str(payload.get("stream_id")).startswith("thread:")
+
+
 # Each client has a bounded broadcast queue drained by one writer task. Overflow
 # coalesces full state; append-only chat events on a stuck client disconnect it.
 CLIENT_SEND_QUEUE_MAX = int(os.environ.get("PENTACLE_CLIENT_SEND_QUEUE_MAX", "256"))
@@ -664,6 +675,12 @@ def _event_frame_parts(
     prefix_end = marker_start + len(b'"events":[')
     suffix_start = marker_start + len(marker)
     return encoded[:prefix_end], b"]" + encoded[suffix_start:]
+
+
+def _keep_whole(page: list[dict], annotated: list[dict], budget: int) -> list[dict]:
+    """Never let optional facts cause an otherwise complete event to be truncated."""
+    return [candidate if candidate is original or len(_json_bytes(candidate)) <= budget
+            else original for original, candidate in zip(page, annotated)]
 
 
 def _oversized_event_preview(event: dict[str, Any], max_bytes: int) -> bytes:
@@ -969,6 +986,7 @@ class Server:
         #: upload state; the server tears down a closed connection's uploads
         #: through it (spec: the connection is an upload's one owning path).
         self.blobs: Any = None
+        self.chat_videos: Any = None
         self.error_alerts: Any = None
         self.hooks = ServerHooks()
         #: Monotonic time of the last broadcast-failure close, daemon-wide.
@@ -2116,6 +2134,8 @@ class Server:
             # same request_id then meets `upload_blob_unknown_request_id`.
             if self.blobs is not None:
                 await self.blobs.abort_connection(websocket)
+            if self.chat_videos is not None:
+                await self.chat_videos.abort_connection(websocket)
 
     async def _serve_after_hello(self, websocket: Any, raw: Any, barrier: asyncio.Task | None,
                                  credit: _RequestCredit, send_ingress: tuple[float, bool] | None = None) -> None:
@@ -2272,7 +2292,7 @@ class Server:
             tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool], list[Any],
         ] = {}
         origin_credentials = None
-        if frame_type in ORIGIN_FRAMES:
+        if frame_type in ORIGIN_FRAMES or _thread_summary(frame_type, frame):
             try:
                 origin_credentials = (await asyncio.to_thread(self.operator_credential_registry.load)).credentials
             except (OSError, ValueError):
@@ -2316,7 +2336,7 @@ class Server:
             clients = [client for client in clients if client not in self._operator_rejected]
             if not clients:
                 continue
-            projected = self._frame_for_client(clients[0], frame_type, frame)
+            projected = self._frame_for_client(clients[0], frame_type, frame, origin_credentials=origin_credentials)
             if projected is None:
                 continue
             encoded = _encode_frame(projected)
@@ -2480,7 +2500,7 @@ class Server:
                             # Projection may predate a proof rejection while
                             # this queued frame waits for the send lock.
                             if (websocket in self._operator_rejected or
-                                    (_frame_type in ORIGIN_FRAMES
+                                    ((_frame_type in ORIGIN_FRAMES or _thread_summary(_frame_type, frame))
                                      and not self._origin_invalidation_authorized(websocket))):
                                 continue
                             with self._diag_send(websocket, frame, _frame_type, broadcast=True):
@@ -3040,6 +3060,7 @@ class Server:
                 # upload can be torn down when that connection closes.
                 "upload_blob_init", "upload_blob_chunk",
                 "upload_prompt_blob_init", "upload_prompt_blob_chunk",
+                *(f"chat_video.{action}" for action in ("begin", "append", "finish", "get", "cancel")),
             }:
                 dispatch_msg["_client_websocket"] = websocket
         if verb != "hello":
@@ -4015,7 +4036,7 @@ class Server:
         ]
 
     def _frame_for_client(
-        self, websocket: Any, frame_type: str, payload: dict[str, Any],
+        self, websocket: Any, frame_type: str, payload: dict[str, Any], *, origin_credentials=None,
     ) -> dict[str, Any] | None:
         if websocket in self._operator_rejected or websocket in self._contact_proof_clients:
             return None
@@ -4127,8 +4148,11 @@ class Server:
                 project_visibility=True,
             ):
                 return None
+        if _thread_summary(frame_type, payload):
+            # A thread has no session row. Its timeline is an operator read.
+            return dict(payload) if self._origin_invalidation_authorized(websocket, origin_credentials) else None
         if frame_type in {"working.state", "completion.report", "session.died", "send.receipt.get.ok",
-                          *ORIGIN_FRAMES}:
+                          *ORIGIN_FRAMES, "message.summary"}:
             stream_id = str(payload.get("stream_id") or payload.get("from_stream_id") or "")
             if stream_id and not self._stream_is_visible_to_client(
                 stream_id, include_subagents, opened_by_host_ids,
@@ -4544,6 +4568,7 @@ class Server:
                     and websocket not in self._client_authenticated_streams
                 ) else {}),
                 **({"assistant_composite_v1": True} if self._any_composite_enabled() else {}),
+                **({"chat_videos_v1": True} if self.chat_videos is not None and self.chat_videos.takes_films else {}),
                 **({"work_lanes_v1": True} if self.work_lanes is not None else {}),
                 **({"work_lane_updates_v1": True} if self._lane_updates_enabled(msg) else {}),
                 **({"thread_labels_v1": True} if self._thread_labels_enabled(websocket) else {}),
@@ -5754,6 +5779,8 @@ class Server:
 
     async def _assistant_publication_attachments(self, attachment_ids, route):
         """Use the existing authenticated, content-addressed blob boundary."""
+        if self.chat_videos is not None and self.chat_videos.names(attachment_ids):
+            return await self.chat_videos.for_message(attachment_ids, str(route.get('stream_id') or ''))
         blob_store = getattr(self.comms, "blob_store", None)
         if blob_store is None or not callable(getattr(blob_store, "read_verified", None)):
             raise ValueError("assistant_publish_attachment_validation_unavailable")
@@ -6695,6 +6722,8 @@ class Server:
     async def _on_request_stream_events(self, msg: dict[str, Any], *, admit_operator=None) -> Any:
         """Return a cursor-resumable, byte-bounded event stream."""
         host, name = await self.sessions.resolve(msg)
+        if host == "thread":
+            raise VerbError("unknown_session", "Unknown or inactive session")
         stream_id = f"{host}:{name}"
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         private = await self._require_direct_native_access(stream_id, auth)
@@ -6866,21 +6895,20 @@ class Server:
                 if _page_composite is not None:
                     page = await _page_composite.enrich_events(page)
                 page = [_strip_unread_raw_copies(_strip_thread_origin_facts(event)) for event in page]
+                prefix, suffix = _event_frame_parts(
+                    frame_type="request_stream_events.chunk", request_id=request_id,
+                    stream_id=stream_id, complete=False,
+                    session_generation=lifecycle[1] if lifecycle else None)
+                budget = STREAM_EVENTS_FRAME_BUDGET_BYTES - len(prefix) - len(suffix)
+                if self.hooks.annotate_history is not None:
+                    page = _keep_whole(page, await self.hooks.annotate_history(stream_id, page), budget)
                 ledger = getattr(self, "thread_ledger", None)
                 read_origins = getattr(ledger, "read_assistant_thread_origins", None)
                 check_origins = getattr(ledger, "assistant_thread_origins_authorized", None)
                 if (origin_auth is not None and _page_composite is not None
                         and _page_composite is self.assistant_composite and callable(read_origins)
                         and callable(check_origins)):
-                    annotated = await read_origins(stream_id, page, origin_auth)
-                    prefix, suffix = _event_frame_parts(
-                        frame_type="request_stream_events.chunk", request_id=request_id,
-                        stream_id=stream_id, complete=False,
-                        session_generation=lifecycle[1] if lifecycle else None)
-                    budget = STREAM_EVENTS_FRAME_BUDGET_BYTES - len(prefix) - len(suffix)
-                    # Never let optional facts cause an otherwise complete event to be truncated.
-                    page = [candidate if candidate is original or len(_json_bytes(candidate)) <= budget
-                            else original for original, candidate in zip(page, annotated)]
+                    page = _keep_whole(page, await read_origins(stream_id, page, origin_auth), budget)
                 frames = await assemble(page, force_chunks=sent_chunks or has_more)
                 # The assembler emits the newest chunk first, preserving order
                 # within each frame. Check after encoding every decorated frame.

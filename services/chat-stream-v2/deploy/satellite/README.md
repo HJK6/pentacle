@@ -173,6 +173,28 @@ atomically records completion before starting the next range. Live bytes beyond
 a completed range replay through the existing dedupe sink when needed to keep
 that sequence contiguous, including across crashes and lost ACKs.
 
+**The proven place.** A seat that stays open for long lies many MB past its last
+completed range. The daemon therefore keeps `proven_offset` with each checkpoint:
+up to there it has received everything without a gap. A live report moves it only
+when it begins at or before it, an accepted range always does. A live report of a
+Claude session the seat has left moves nothing: the daemon does not store those
+records, only the resend brings them. `ack_offset`, the
+furthest place reported, is no such proof. A new range still begins at its
+predecessor's end, but the first answer names the proven place and the satellite
+goes on from there, so a closing seat needs one pass. A row of an older daemon has
+no proof and is sent in full once. After a time under an older daemon the proof
+stands still until the next resend of that seat; nothing is skipped.
+
+**Unchanged files are not hashed again.** Device, inode, size, modification time
+and change time in nanoseconds must be the same as when the digest last matched,
+and the change at least two seconds old. Only the running process remembers this.
+A new range and every pass of a resend rest on the full hash. A pass sends no text
+that it has not hashed.
+
+**Slow passes.** A pass over three seconds logs one line `slow pass` with the time
+of its parts (`stats`, `find`, `hash`, `read`, `save`, `send`, `answer`, `rest`),
+counts and bytes. `answer` is the wait for the daemon and applying its answer.
+
 Historical append changes only the original conversation history and recovery
 metadata. It cannot reopen a seat, refresh activity/working, change provider/account
 or routing state, affect capacity retry, mirror an assistant turn, or broadcast

@@ -101,6 +101,7 @@ def test_only_a_finished_thread_offers_the_closed_send_while_v2_writes_are_on(tm
 
     async def journey(h):
         await prepare(h)
+        await enable(h, "off")
         source, active = await opened(h), await opened(h, "Active")
         await decide(h, source, "finish", "close", evidence="Done")
 

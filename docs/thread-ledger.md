@@ -7,17 +7,30 @@ Each timeline is derived from the ledger and its source records.
 
 ## Follow an idea
 
-To enable named threads, read `thread.tags.kinds` and append `thread` to the
-current list. Keep the other enabled kinds. For example, if the current list
-is `goal,lane,management,idea,issue,general_question`, use these commands.
+On a fresh install, open **Threads**, choose **+**, then choose a provider.
+Only your explicit choice starts a Chat. You can do this without setting
+up an assistant. On the local Web app, pair the browser first.
+
+If **+** is missing, check the operator connection and read the effective
+settings with the operator CLI.
 
 ```sh
 agent-orch thread-ledger setting get thread.tags.kinds
-agent-orch thread-ledger setting set thread.tags.kinds goal,lane,management,idea,issue,general_question,thread
+agent-orch thread-ledger setting get thread.append.v2.enabled
+agent-orch thread-ledger setting get thread.filing.enabled
+```
+
+The picker requires the `thread` kind and both switches on. See
+[the defaults](#thread-settings) before changing an upgraded installation.
+If you opt in, keep the other enabled kinds when adding `thread`.
+
+To create a named entry without starting a Chat, use the operator CLI.
+
+```sh
 agent-orch thread-ledger thread open --title "Review reminders" --request-id reminders-1 --json
 ```
 
-The daemon returns a stable `thread_id` for the configured assistant chat.
+The daemon returns a stable `thread_id` under the ledger parent.
 The optional request ID lets you retry an open after losing its response.
 Use the returned ID in `thread:<thread-id>` when classifying an input,
 publishing a reply or correcting a subject. Keep `idea` on a new idea.
@@ -189,8 +202,10 @@ Retry with the original question or asset ID.
 
 ### Open an empty agent chat
 
-On an authenticated overview with `chat_spawn: true`, the phone’s plus
-button opens the Chat picker. Send `thread_ledger.thread.spawn` with
+On an authenticated overview with `chat_spawn: true`, the plus button
+opens the Chat picker. The service checks the operator and settings
+again before launch and when binding the ready session.
+Send `thread_ledger.thread.spawn` with
 `request_id`, `host`, `provider`, `model`, `effort`, `catalog_version`,
 `resolution_source` and optional `account`. The selection launches an agent
 without sending any input. Retry an uncertain result with the same request
@@ -202,6 +217,24 @@ Mount Chat only while the returned binding matches the live session.
 The first user message follows the ordinary Chat path. Filing uses the
 generation recorded on the confirmed input to associate it and its reply
 with the thread.
+
+Without a configured assistant, the ledger uses `<local-host>:assistant`,
+the same parent ID that normal assistant setup selects. This identifier
+creates no seat or delivery queue. The service offers no assistant start
+or append protocol until an assistant is enabled. Adding an assistant with
+the same ID preserves the threads. A different parent cannot adopt them.
+Restore the original host name or configured ID to regain that view.
+
+After a verified native resume, an authorized contextual `thread.show`
+can include `chat_resume` with `thread_id`, `stream_id`, `previous_generation`
+and `generation`. After multiple resumes it also supplies `earlier_generations`,
+a nonempty array ordered from the opening generation up to but excluding
+`previous_generation`. Every step must be a verified resume of the same
+native **+** Chat with consecutive history and adjoining receipt intervals.
+Missing evidence or a lead transfer prevents the entire proof. A client can
+replace a saved receipt only when its generation is in that verified sequence,
+the stream matches, and the current Chat and qualified lead still match in
+the same open, canonical thread. Queued sends keep their original generation.
 
 ### Start and settle a V2 request
 
@@ -897,25 +930,73 @@ original commands.
 
 ### Discuss an idea from protected Home
 
-`assistant.home.discussions` is `off` by default. Only a registered
-operator can set it to `enforce`. Enforcement requires protected Home,
-first-reply enforcement, V2 append, filing and the `idea` and `thread`
-kinds. Turn the switch off before you change any of them. Status marks
-are independent. Either switch can change without the other. A
-discussion grants no authority to build.
+`assistant.home.discussions` is `off` by default. A registered operator
+can change it directly. The current bound desk can set it to `enforce`
+with the original registered operator message ID and a nonblank reason.
+The message can come from Home or a confirmed operator send filed to
+one open ordinary thread, including a planner Chat. Use the original
+send's request ID for a Chat. To switch discussions `off`, the desk
+needs only a reason.
+
+```sh
+agent-orch thread-ledger setting set assistant.home.discussions enforce \
+  --ruling-message-id MESSAGE_ID --reason "Enable manual discussions"
+agent-orch thread-ledger setting set assistant.home.discussions off --reason "Pause discussions"
+```
+
+Changes are audited. A ruling is good for one change across discussions,
+status enforcement, the close check and the close notice. An exact retry
+by the same desk generation succeeds without another audit entry while
+the change is still current. A failed prerequisite check leaves the
+ruling unused.
+
+For Home enforcement alone, the desk can instead cite a recorded
+approval with `--ruling-message-id answer:QUESTION_ID`. Use the original
+question ID with this prefix. The same reason, audit and one-use rules
+apply. The approval must be an answered or consumed question from an
+ordinary thread with the following format.
+
+- Use `Enable Home idea discussions` as the title, optionally followed by
+  `with the REVIEWER-reviewed rule`, where REVIEWER is one alphanumeric word.
+- The first sentence is “Approve the reviewed plan and turn on Home idea
+  discussions once the instructions are ready?” **The desk must read the
+  rest of the question**, check that the instructions are ready and stop
+  if any explanation contradicts or limits the approval.
+- Use a version 1 `approval` card with subkind `permission`, `single_choice`,
+  custom answers allowed and no default action. The two choices in order
+  are “Approve and enable” (`enable`) and “Keep discussions off” (`hold`).
+  The card recommends `enable`. Only an explicit selection of `enable`
+  without a note or other text authorizes the change.
+
+The daemon checks the original answer against its notification and V2
+delivery record. It requires a direct, verified operator response. Relays
+and proxy answers cannot authorize the change. V2 checks the operator's
+registration when it admits the connection and records that connection's
+authenticated status at answer time. The record carries no credential ID
+or fresh registry check at the instant of the answer. It cannot rule out
+revocation after connection admission.
+
+Enforcement requires protected Home, first-reply enforcement, V2 append,
+filing and the `idea` and `thread` kinds. Turn the switch off before you
+change any of them. Status marks are independent. Either switch can
+change without the other. A discussion grants no authority to build.
 
 When the switch is on, `assistant pending-replies` lists the protected
 Home inputs without a decision in `home_decisions_required`. Add one
 `home_decision` to each listed member in the usual `assistant classify`
 map. Keep the required Home `thread:` tag as the only thread tag.
 A protected Home input takes no `status_by_thread` hint in any mode,
-because the Home thread is not an ordinary thread. `about_thread_ids`
-stay optional and independent. This Start selects one exact quote.
+because the Home thread is not an ordinary thread. When Home routing is
+`observe` or `on`, include the [routing mark](#hand-a-home-message-to-its-threads-lead)
+alongside the decision. This Start selects one exact quote for a new
+topic with no existing thread.
 
 ```json
 {
   "input-1": {
     "tags": ["thread:thr-0123456789abcdef0123456789abcdef", "idea"],
+    "about_thread_ids": [],
+    "answer": "leads",
     "home_decision": {
       "kind": "new_discussion", "title": "Color choices",
       "quotes": ["Which blue works?"], "attachment_ids": []
@@ -1229,9 +1310,9 @@ length.
 
 The operator and the desk also see every Home message whose saved link names
 only this thread, in every mode and without a lead. A returned message stays,
-except after `wrong_mark`, and a corrected link moves it. A correction that
-takes the answer from the lead to the desk for the same thread also counts as
-`wrong_mark` today, so that message leaves the page. A message another
+except after `wrong_mark`, and a corrected link moves it. When the desk takes
+over the answer without changing the thread, the return records the desk's
+reason and the exchange stays on the page. A message another
 thread's lead holds or answered stays in that thread. The desk's answer shows
 in the thread its own label names. Without a label it shows when every
 message it answers shows there. Otherwise the answer stays in Home. A lead's
@@ -1244,7 +1325,7 @@ The duty ends only as follows. Silence alone never returns it.
 | Lead's `thread reply MESSAGE --final` | Answered |
 | Lead's `thread reply MESSAGE --return --reason TEXT` | Returned to the desk (`handed_back`) |
 | Desk's `thread take-back MESSAGE --reason wrong_mark\|lead_unreachable\|cross_lane_ruling` | Returned |
-| Desk's `assistant classify --correct-about` before an acknowledgement | Moves to the new thread's lead with a new copy, or returned (`wrong_mark`) |
+| Desk's `assistant classify --correct-about` before an acknowledgement | Moves to the new thread's lead with a new copy, or returns to the desk with its reason for the same thread and `wrong_mark` for a changed link |
 | The same after an acknowledgement | Refused with `thread_duty_acknowledged` |
 | Another lead is set, or a handoff or host transfer | Moves with a new copy and keeps its acknowledgement |
 | The periodic check finds the kind, strict publication or `reply` mode off, the thread not open or no qualifying lead | Returned |
@@ -1901,6 +1982,62 @@ policy resumes, and new classification hints are refused while disabled.
 Before rolling back to a daemon that predates the optional classification
 field, stop emitting that field and drain passes using it. Previously claimed
 sources keep their claim.
+
+## Summaries of long messages
+
+The operator setting `message.summary.enabled` defaults to `off`. When it is
+on, an operator message of at least `message.summary.min_characters` (400)
+reaches its agent with a private request to summarize it. The request never
+shows in the operator's bubble, history or receipt. The front desk's own chat
+and the lead's copy show the whole delivery with its instructions, and so the
+request. A lead woken by reference finds it as `summary_request` in the result
+of `thread read` until a summary is saved. Slash commands and messages from
+agents carry none.
+
+The answering agent saves the points, one per line, as text or on stdin:
+
+```sh
+agent-orch summary <reference> "Move the visit to 14:30
+Tell the driver"
+agent-orch summary <reference> --show
+```
+
+The request gives the reference, `<message-id>@<stream>`. Copy it whole. The
+stream is the chat or `thread:<thread-id>` the message was sent in, so it names
+one message even when another chat uses the same ID. An ID alone is refused.
+
+Use as many short points as needed. The summary must be shorter than the
+message. Blank lines and list marks are dropped. The seat that received the
+message can save, as can the front desk for the assistant chat and the lead
+that has the message now, also after a merge or a split. For `thread.append`
+only the seat that received the message can save.
+
+For a routed Home message, only the lead copy carrying the reply duty gets
+the request. That lead can still save and read revisions after the final.
+An information copy grants no access. Returning or transferring the duty or
+replacing the lead ends the former holder's access and stops its reminder.
+A new session generation needs its own duty delivery. Saving updates the
+Home chat only.
+
+Another seat's summary is kept unless you pass `--replace`. Saving again as its
+author corrects it. `--show` lists every version with its author and time.
+
+A turn that ends without a summary gets one reminder. It goes to the seat that
+answers: the lead while the lead holds the reply, otherwise the front desk or
+the receiving chat. It is not retried. A summary saved or a reply returned just
+before it goes out stops it. A message from before the last daemon start gets
+none.
+
+| Refusal | Meaning |
+| --- | --- |
+| `message_summary_disabled` | The setting is off. |
+| `message_summary_unknown` | This seat has no operator message with that reference. |
+| `message_summary_short` | The message is under the summary length. |
+| `message_summary_empty` | No point was supplied. |
+| `message_summary_too_long` | The summary must be shorter than the message. |
+
+While the setting is off, reads omit saved summaries and nothing is deleted.
+[The protocol](chat_protocol.md#message-summaries) lists the client fields.
 
 ## Read the ledger
 
@@ -2576,9 +2713,22 @@ agent-orch thread-ledger setting set thread.filing.enabled on
 agent-orch thread-ledger rebuild
 ```
 
-`thread.filing.enabled` and `thread.tags.required` default to `off` and apply
-on the next request. Settings persist across restarts. `thread.tags.kinds`
-defaults to `goal,lane` and accepts a comma-separated list. Custom kinds accept
+### Thread settings
+
+A fresh install or upgrade reads these defaults only for missing keys.
+The service leaves saved choices in place across restarts.
+
+| Key | Missing | Malformed |
+| --- | --- | --- |
+| `thread.tags.kinds` | `goal,lane,thread` | `goal,lane` |
+| `thread.append.v2.enabled` | On if the effective list includes `thread`, otherwise off | Off |
+| `thread.filing.enabled` | On if the effective list includes `thread`, otherwise off | Off |
+
+An explicit switch applies independently of the list. The service never
+writes a missing default into the settings store. `thread.tags.required`,
+Home routing and the desk start guard stay off by default.
+
+`thread.tags.kinds` accepts a comma-separated list. Custom kinds accept
 IDs of 1–128 letters, digits, underscores, hyphens, dots or colons.
 Install compatible daemon and CLI releases and update automated publishers
 before enabling new kinds. Append `management,idea,issue,general_question`
@@ -2593,6 +2743,8 @@ The outbox advances up to 200 raw records per source per pass and checks up
 to 200 waiting replies and 200 waiting answers. An idle pass checks on the
 reader and skips the writer. Filing includes records stamped in or after the
 first-enabled UTC second and resumes from stored positions after a pause.
+On first activation by default, the receipt cursor starts at the last
+existing receipt, even if the upgrade falls in the same second.
 Qualifying direct messages can have replies from before the cutoff.
 
 Operator routes and visible publications in the primary assistant chat get

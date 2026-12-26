@@ -31,6 +31,8 @@ class Panes(IdleTmux):
 async def environment():
     store = Store(":memory:")
     store.start()
+    import thread_registry
+    await store.submit(thread_registry.initialize)
     tmux = Panes()
     sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux)

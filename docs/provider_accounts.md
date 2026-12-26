@@ -678,7 +678,7 @@ After initialization, move one provider to a new release with one command, run
 by the bound front desk or an operator-authenticated connection:
 
 ```sh
-agent-orch provider upgrade codex 0.161.0 [--allow-waiting] [--canary-only] [--canary-model ID]
+agent-orch provider upgrade codex 0.161.0 [--allow-waiting] [--canary-only [--canary-cell HOST:ACCOUNT]] [--canary-model ID]
 agent-orch provider status [--json]
 agent-orch provider cancel codex
 agent-orch provider abandon codex --ack "why the split is accepted"
@@ -728,7 +728,13 @@ pool refuses at preflight; no override is granted.
    catches them up with the same roll and no promotion.
 
 `--canary-only` rolls one cell and stops in `rolling` with next action
-`provider cancel`; cancel reverses it. `abandon` ends a parked operation without
+`provider cancel`. Cancel reverses it. To rehearse on a particular host and account,
+add `--canary-cell host-b:primary` to `--canary-only`. The cell must be eligible.
+If occupied, the command reports its seats or waits for that cell alone with
+`--allow-waiting`. Staging still checks agreement across online hosts. Repeat
+the same target to resume. Changing or omitting it cannot redirect an open trial.
+
+`abandon` ends a parked operation without
 touching cells and lists cells left off the active pin. Exit status is non-zero
 for `rolled_back`, `failed_before_mutation`, `drain_required`, `parked` and
 `abandoned`.

@@ -23,7 +23,8 @@ def _operator(ledger, auth):
 
 def available(conn, ledger, auth):
     """Advertise only on an eligible overview. Admission repeats these checks."""
-    if not ledger.composite_stream or tags.setting(conn, tags.APPEND_V2) != "on":
+    if (not ledger.composite_stream or tags.setting(conn, tags.APPEND_V2) != "on"
+            or tags.setting(conn, tags.FILING) != "on"):
         return False
     try:
         registry.require_enabled(conn)

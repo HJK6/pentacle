@@ -246,9 +246,11 @@ def test_enablement_alone_cannot_start_writers(tmp_path, monkeypatch):
 @pytest.mark.retired_evolution_path
 def test_deferred_promise_recovers_without_rehoming(tmp_path, monkeypatch, retain):
     from test_thread_lifecycle import decision
+    from test_thread_record import enable
     monkeypatch.setenv(SWITCH, "1")
 
     async def body(h):
+        await enable(h, "off")
         clock = await start(h)
         first = await post(h, "check", owes="Link", owes_due="+1h")
         oid = first["owed_id"]

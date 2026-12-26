@@ -142,6 +142,8 @@ def run(body, path=":memory:"):
     async def go():
         store = Store(path)
         store.start()
+        import thread_registry
+        await store.submit(thread_registry.initialize)
         root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
         composite = AssistantComposite(store, config=_config(root["session_generation"]))
         await composite.ensure_projection()

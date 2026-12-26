@@ -354,8 +354,10 @@ def commission_ownership_conn(conn, spec, auth, small, deadline):
 
 
 def departure_conn(conn, stream, generation, changes, gate, *, observation_available=True,
-                   recovery=None, deadline=None, allow_last_owner=False):
-    """Under the session graph fence, check only attendance this action removes."""
+                   recovery=None, deadline=None, allow_last_owner=False, automatic=False):
+    """Under the session graph fence, check only attendance this action removes.
+
+    An `automatic` close is put off when an item is unread or unverified."""
     from sessions import VerbError
     row = _session(conn, stream)
     if not row or row["status"] != "open" or row["session_generation"] != generation:
@@ -386,10 +388,11 @@ def departure_conn(conn, stream, generation, changes, gate, *, observation_avail
             warnings.append({"kind": "attendance", "spec_id": spec, "generation": generation, "gate": gate,
                              "status": "warning", "cause": "last_owner"})
             continue
-        cause = recovery
+        unread = not observation_available or not observation["known"]
+        cause = None if automatic and unread else recovery
         if cause is None and deadline is not None and time.monotonic() >= deadline:
             cause = "store_timeout"
-        if cause is None and (not observation_available or not observation["known"]):
+        if cause is None and unread:
             cause = "source_unverified"
         if not cause and (stream not in attendance.owners.get(spec, ()) or attendance.uncertain.get(spec)):
             cause = "seat_liveness_unverified"
@@ -404,6 +407,15 @@ def departure_conn(conn, stream, generation, changes, gate, *, observation_avail
             cause = "disposition_revisions_unverified"
         warnings.append({"kind": "attendance", "spec_id": spec, "generation": generation, "gate": gate,
                          "status": "unknown" if not recovery else "recovery", "cause": cause})
+    unverified = [entry for entry in warnings if entry["cause"] != recovery] if automatic else []
+    if unverified:
+        with conn:  # Committed here: the raise rolls the caller's transaction back.
+            for entry in unverified:
+                record_attendance_cause(conn, entry["spec_id"], stream, generation, row.get("role"),
+                                        "automatic_close", entry["cause"])
+        raise VerbError("work_state_unverified", "The seat stays open: could not verify the state of "
+                        + ", ".join(entry["spec_id"] for entry in unverified) + ".",
+                        cause=",".join(sorted({entry["cause"] for entry in unverified})))
     if refused:
         raise VerbError("work_last_owner", "Keep an attending owner on " + ", ".join(item["spec_id"] for item in refused)
                         + ". Assign a live successor or record a truthful disposition and retry.",

@@ -24,6 +24,7 @@ def test_old_writers_stop_together_while_reads_survive_and_v2_can_pause(tmp_path
 
     async def journey(h):
         ledger, _ = await prepare(h)
+        await enable(h, "off")
         install_transcript(h, monkeypatch)
         args = await turn(h, SEAT_B, "before")
         thread = args["thread_id"]
@@ -130,6 +131,7 @@ def test_proactive_updates_use_one_public_thread_and_keep_original_receipts(tmp_
 
     async def body(h):
         await configure(h)
+        await enable(h, "off")
         await h.route("reference")
         first, other = [(await command(h, "open", caller=auth(h), title=title))["thread_id"]
                         for title in ("First", "Other")]
@@ -339,6 +341,7 @@ def test_primary_home_navigation_tracks_the_cutoff_across_restart(tmp_path, monk
 
     async def journey(h):
         h.composite.thread_ledger, _ = await prepare(h)
+        await enable(h, "off")
 
         def switched():
             return h.composite.project_session({})["capabilities"].get("thread_home_v2") is True

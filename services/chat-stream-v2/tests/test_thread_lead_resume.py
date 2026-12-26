@@ -17,14 +17,14 @@ from test_thread_spawn import SPAWN, SpawnCtl, _native_machine, choice, clients,
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
 
-async def resume(client, machine, sid, native):
+async def resume(client, machine, sid, native, key="resume-test"):
     _write_transcript(machine, session_id=native)
-    result = await client.rpc("spawn", schema="SpawnRequestV2", request_id="resume-test",
-                              idempotency_key="resume-test", resume_session_id=native,
+    result = await client.rpc("spawn", schema="SpawnRequestV2", request_id=key,
+                              idempotency_key=key, resume_session_id=native,
                               spawn_profile="desktop_manual", **choice())
     assert result["type"] == "spawn.ok", result
     if result["state"] in ("starting", "queued"):
-        result = await client.rpc("await_spawn", spawn_request_id="resume-test")
+        result = await client.rpc("await_spawn", spawn_request_id=key)
     assert result["state"] == "ready" and result["stream_id"] == sid
 
 
@@ -45,6 +45,7 @@ def test_resume_after_restart(tmp_path, monkeypatch, case):
             first = await client.rpc(SPAWN, request_id="plus", **choice())
             tid, original = first["thread_id"], first["chat"]
             sid = original["stream_id"]
+            assert "chat_resume" not in await show(client, tid)
             desk = seat(h, SEAT_A)
             install_transcript(h, monkeypatch)
             sent = await client.rpc("send", to_stream_id=sid, request_id="first",
@@ -114,6 +115,8 @@ def test_resume_after_restart(tmp_path, monkeypatch, case):
             for _ in range(3):
                 await filing.tick()
             after = await show(client, tid)
+            if case != "original":
+                assert "chat_resume" not in after
             if case == "conflicting-id":
                 assert after["lead"] == dict(stream_id=target, generation=previous), "conflicting transcript inherited lead"
             if case not in {"original", "successor", "codex", "matched-id"}:
@@ -125,6 +128,12 @@ def test_resume_after_restart(tmp_path, monkeypatch, case):
             assert after["lead"] == live and after["lead_qualifies"], "resumed lead not current"
             if not transferred:
                 assert after["chat"] == live
+                assert after.get("chat_resume") == dict(
+                    thread_id=tid, stream_id=sid, previous_generation=previous, generation=generation
+                ), "missing verified chat resume"
+                stale = await client.rpc("send", to_stream_id=sid, request_id="old-draft", optimistic_id="old-draft",
+                                         text="Old draft", expected_chat=dict(thread_id=tid, generation=previous))
+                assert stale.get("error_code") == "thread_chat_stale" and h.inputs_at(sid) == 1, stale
                 args = dict(to_stream_id=sid, request_id="later", optimistic_id="later", text="After restart")
                 for _ in range(2):
                     assert (await client.rpc("send", **args))["submission_confirmed"]

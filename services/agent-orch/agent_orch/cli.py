@@ -92,6 +92,7 @@ from .wsclient import (
     spawn_catalog_get_once,
     tell_once,
     upload_blob_once,
+    upload_video_once,
     send_image_once,
     upload_prompt_blob_once,
 )
@@ -2190,6 +2191,14 @@ def thread_ledger(args):
                   file=sys.stderr)
             return 2
         payload["changes"] = changes
+    if args.ledger_action == "message.summary.show" and (args.text is not None or args.replace):
+        print("agent-orch summary: --show takes only the reference", file=sys.stderr)
+        return 2
+    if args.ledger_action == "message.summary.save" and args.text is None:
+        payload["text"] = "" if sys.stdin.isatty() else sys.stdin.read()
+        if not payload["text"].strip():
+            print("agent-orch summary: supply the points as text or on stdin", file=sys.stderr)
+            return 2
     if args.ledger_action == "thread.post":
         from .file_delivery import owed_targets
         payload.update(owed_targets(args))
@@ -5443,7 +5452,7 @@ def _detect_image_mime(data: bytes) -> str | None:
 def send_file(args: argparse.Namespace) -> int:
     from .file_delivery import run
     return run(args, load_config=load_config, upload_blob_once=upload_blob_once,
-               assistant_once=assistant_once)
+               assistant_once=assistant_once, upload_video_once=upload_video_once)
 
 
 # Daemon answers that only the composite's bound publisher can receive: the seat
@@ -6807,6 +6816,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     from . import thread_ledger_cli
     thread_ledger_cli.register(subparsers, thread_ledger)
+    thread_ledger_cli.register_summary(subparsers, thread_ledger)
     heartbeat_parser = subparsers.add_parser("heartbeat", help="Read or record the outside timer heartbeat")
     heartbeat_actions = heartbeat_parser.add_subparsers(dest="heartbeat_action", required=True)
     heartbeat_actions.add_parser("status", help="Read heartbeat settings and receipts").set_defaults(func=heartbeat)
@@ -7154,13 +7164,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     send_file_parser = subparsers.add_parser(
         "send-file", help="upload a managed file or publish a server-issued upload ID",
-        description="Upload-only by default. --to requests daemon-authorized assistant.publish; it grants no authority. Path checks do not detect secrets inside file contents.",
+        description="Upload-only by default. --to requests daemon-authorized assistant.publish; it grants no authority. An MP4 or MOV video is prepared by the daemon and can also go to --own or --thread. Path checks do not detect secrets inside file contents.",
     )
     file_source = send_file_parser.add_mutually_exclusive_group(required=True)
-    file_source.add_argument("path", nargs="?", help="Local allowlisted file, <=25 MiB")
+    file_source.add_argument("path", nargs="?", help="Local allowlisted file, <=25 MiB, or an MP4 or MOV video up to the daemon's limit")
     file_source.add_argument("--upload-id")
     file_source.add_argument("--from-receipt", help="Inline JSON or receipt file; only upload_id is used")
-    send_file_parser.add_argument("--to", help="Target assistant composite for authorized publication")
+    file_place = send_file_parser.add_mutually_exclusive_group()
+    file_place.add_argument("--to", help="Target assistant composite for authorized publication")
+    file_place.add_argument("--own", action="store_true", help="Post a video in this seat's own chat")
+    file_place.add_argument("--thread", metavar="THREAD_ID", help="Post a video to a thread this seat leads")
     send_file_parser.add_argument("--proactive", action="store_true",
         help="With --to: publish prose/status without dispatch/reply IDs from the current direct-primary binding; request ID defaults to send-file:<upload-id>")
     send_file_parser.add_argument("--note-type", choices=NOTE_TYPES)

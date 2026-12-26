@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import AsyncExitStack, ExitStack, nullcontext
 import json
 import logging
+import re
 import sqlite3
 from typing import Any
 
@@ -60,13 +61,14 @@ import thread_status
 import thread_status_enforcement
 import thread_status_reminders
 import thread_home_route
+import message_summaries
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
            | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS | thread_status.ACTIONS
            | {thread_review.PLACE, thread_review.DUE, thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
                thread_home_route.READ, thread_home_route.TAKE_BACK,
-               "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status", thread_labels.READ})
+               *message_summaries.ACTIONS, "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status", thread_labels.READ})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {thread_status.UPDATE}
           | {thread_review.PLACE, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
@@ -74,8 +76,8 @@ WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set",
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 RELABELS = frozenset({"thread.rename", "thread.file"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
-# The bound desk may change these on a recorded operator ruling, and switch the last two off without one.
-DESK_SETTINGS = (tags.STATUS_ENFORCEMENT, tags.CLOSE_CHECK, tags.CLOSE_NOTICE)
+# authorize_desk_setting checks the ruling and records the bound desk's change.
+DESK_SETTINGS = (tags.STATUS_ENFORCEMENT, tags.CLOSE_CHECK, tags.CLOSE_NOTICE, tags.HOME_DISCUSSIONS)
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "thread.append.status", "subscription.get",
                              "subscription.list", "rebuild", "rows.list", *thread_registry.READS, *thread_record.READS,
@@ -102,7 +104,7 @@ def _actor_role(conn, composite, server, auth):
         _assistant_actor_conn(conn, stream, generation)
     except ValueError as exc:
         raise ValueError(UNAUTHORIZED) from exc
-    if composite is not None:
+    if composite is not None and composite.enabled:
         binding = composite.owed.binding(conn)
         if (binding.get("stream_id"), binding.get("generation")) == (stream, generation):
             return "desk", stream, generation
@@ -439,6 +441,7 @@ def _undelivered(conn, ledger, rows, auth):
 def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_operator=None, *, byte_budget=None):
     checked = set()
     undelivered = _undelivered(conn, ledger, rows, auth) if full and role == "operator" else ()
+    summary_rows = []
     for index, row in enumerate(rows):
         if row["subject_stream"].startswith("thread:"):
             if row["subject_kind"] == "operator_message":
@@ -463,6 +466,13 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                 checked.add(stream)
         if full:
             _read_full_text(conn, row, identity, public_operator)
+            if (row.get("full_text") and not row.get("source_missing")
+                    and row["subject_kind"] in ("operator_message", "direct_message")):
+                if byte_budget is None:
+                    summary_rows.append(row)
+                else:
+                    # A bounded read must count the summary before advancing its cursor.
+                    message_summaries.annotate_timeline(conn, ledger.store, [row])
             if row["subject_kind"] == "publication" and row.get("full_text") and not row["source_missing"]:
                 # The authorized timeline membership above also owns the saved
                 # publication's dashboard link metadata and preview attachment, when it has one.
@@ -480,6 +490,9 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                     if publication["blob_sha"]:
                         row["attachments"] = [{"key": publication["blob_sha"], "mime": "image/png",
                                                "bytes": publication["size_bytes"]}]
+                elif (videos := getattr(ledger.server, "chat_videos", None)) is not None and (
+                        films := videos.thread_attachments(conn, row["subject_stream"], row["subject_id"])):
+                    row["attachments"] = films
             if (row["subject_kind"] == "operator_message" and row["subject_stream"] in checked
                     and row.get("full_text") and not row.get("source_missing")):
                 saved = thread_record.lookup(conn, row["request_id"])
@@ -509,6 +522,8 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
             if timing:
                 row["timing_fallback"] = {"requested": timing["requested_timing"],
                                           "reason": timing["timing_reason"], "row": timing["rule"]}
+    if summary_rows:
+        message_summaries.annotate_timeline(conn, ledger.store, summary_rows)
 
 
 def entry_line(row):
@@ -819,6 +834,7 @@ def _name_and_lane(conn, identity):
 class ThreadLedger:
     def __init__(self, store=None, composite=None, server=None, *, shadow=None):
         self._store, self._composite, self.server = store, composite, server
+        self._local_parent = None
         self.questions_path = None
         self.shadow = shadow
         self.memory_root, _ = _resolve_specs_memory_root()
@@ -829,6 +845,7 @@ class ThreadLedger:
         self._public_fence_recovery_task = None
         self.available = False
         self.duty_holders = {}
+        self.summary_frontier = None
         self.thread_home = False
         self.protected_home = False
         self.shared_home_history = False
@@ -848,7 +865,23 @@ class ThreadLedger:
     @property
     def composite_stream(self):
         composite = self.composite
-        return composite.config.stream_id if composite is not None else None
+        if composite is not None:
+            return composite.config.stream_id or self._local_parent
+        return None
+
+    def _standalone_parent(self, conn):
+        # This is only a ledger namespace. Never provision an assistant or
+        # infer authority from the presence of an earlier installation's rows.
+        composite = self.composite
+        host = getattr(self.server, "local_host", None)
+        if (composite is None or composite.config.stream_id or composite.enabled
+                or not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", host)):
+            return None
+        parent = host + ":assistant"
+        if conn.execute("SELECT 1 FROM v2_threads WHERE stream_id<>? LIMIT 1", (parent,)).fetchone():
+            log.warning("subsystem=thread_ledger bug_ref=threads_on_install action=local_parent_conflict")
+            return None
+        return parent
 
     async def write(self, fn, *, settle_on_cancel=False):
         from thread_promise_notices import writer
@@ -857,6 +890,7 @@ class ThreadLedger:
 
     async def proven_turn_ended(self, stream_id, generation, observed_start, observed_end):
         await thread_status_reminders.turn_ended(self, stream_id, generation, observed_start, observed_end)
+        await message_summaries.turn_ended(self, stream_id, generation)
 
     async def publish_duties(self):
         publish = getattr(self.composite, "publish_duties", None)
@@ -1010,6 +1044,7 @@ class ThreadLedger:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
                 thread_registry.initialize(conn)
+                self._local_parent = self._standalone_parent(conn)
                 thread_direct.initialize(conn)
                 thread_record.initialize(conn)
                 thread_answer.initialize(conn)
@@ -1027,6 +1062,8 @@ class ThreadLedger:
                 thread_reply_duty.initialize(conn)
                 thread_home_route.initialize(conn)
                 thread_request.initialize(conn)
+                message_summaries.initialize(conn)
+                self.summary_frontier = message_summaries.frontier(conn)
                 # Item reminders resolve from these rows whether or not the shadow runs.
                 thread_subscription.add_defaults(conn, resolver.defaults(),
                                                  upgrade_desk_immediate=resolver.UPGRADED_DESK_IMMEDIATE)
@@ -1038,6 +1075,7 @@ class ThreadLedger:
                 suffix = tags.tag_argument(conn)
                 certified = thread_public_append.receiver_ready(conn)
             self.store.no_reply_final_suffix = suffix
+            self.store.summary_rule = message_summaries.rule(conn, self.composite_stream)
             self.thread_home = tags.setting(conn, tags.LEGACY_CUTOFF) == "on"
             self.protected_home = tags.setting(conn, tags.PROTECTED_HOME) != "off"
             self.shared_home_history = tags.setting(conn, tags.SHARED_HOME_HISTORY) == "on"
@@ -1182,6 +1220,15 @@ class ThreadLedger:
     def advertise_reply(self, conn, item, auth, protocol):
         """Where an operator's reply to this thread can go now. Every send checks it again."""
         thread_chat.advertise(conn, item)
+        if item.get("chat"):
+            try:
+                thread_start._operator(self, auth)
+            except ValueError:
+                pass
+            else:
+                thread_chat.advertise_resume(conn, item)
+        if not self.composite or not self.composite.enabled:
+            return
         item["append_protocol"] = "composite_v1"
         item["append_target"] = thread_public_append.append_target(conn, self, item, auth)
         if protocol == thread_record.PROTOCOL:
@@ -1228,6 +1275,11 @@ class ThreadLedger:
             return await thread_direct.request(self, action, args, auth)
         if action == thread_chat.SPAWN:
             return await thread_chat.spawn(self, args, auth)
+        if (action in (thread_start.START, thread_record.APPEND, "thread.append.v1")
+                and (not self.composite or not self.composite.enabled)):
+            # These protocols persist assistant work. A standalone Chat
+            # has a native send path and must never leave work for a later desk.
+            raise ValueError("thread_composite_unavailable")
         if action == thread_start.START:
             return await thread_start.admit(self, args, auth)
         if action == thread_record.APPEND:
@@ -1236,6 +1288,8 @@ class ThreadLedger:
             return await thread_composite.admit(self, args, auth)
         if action == "thread.append":
             return await thread_public_append.request(self, args, auth)
+        if action in message_summaries.ACTIONS:
+            return await message_summaries.request(self, action, args, auth)
         if action == "rebuild":
             return await self._rebuild(auth)
         if action == "brief":
@@ -1281,7 +1335,9 @@ class ThreadLedger:
         promise_intent = (action in {thread_answer.ANSWER, "thread.reply", "thread.post"}
                           and thread_promises.enabled() and thread_promises.requested(args))
         design = (await thread_lead_publish.prepare_design(self, args, auth)
-                  if action == "thread.post" and "dashboard_link" in args else None)
+                  if action == "thread.post" and "dashboard_link" in args
+                  else await thread_lead_publish.prepare_video(self, args, auth)
+                  if action == "thread.post" and "attachment_ids" in args else None)
 
         finished = []
 
@@ -1410,8 +1466,9 @@ class ThreadLedger:
                         thread_chat.include_recent_activity(conn, overview["threads"], getattr(self.server, "sessions", None))
                     if role == "operator" and thread_start.available(conn, self, auth):
                         overview["chat_spawn"] = True
-                        overview["start_protocol"] = thread_record.PROTOCOL
-                        overview["media_protocol"] = thread_record.MEDIA_PROTOCOL
+                        if self.composite.enabled:
+                            overview["start_protocol"] = thread_record.PROTOCOL
+                            overview["media_protocol"] = thread_record.MEDIA_PROTOCOL
                     return overview
                 previous_open = None
                 if action == "thread.open" and isinstance(args.get("request_id"), str):
@@ -1575,7 +1632,7 @@ class ThreadLedger:
                 name = args.get("name")
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
                                      tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
-                                     *DESK_SETTINGS, tags.HOME_DISCUSSIONS)
+                                     *DESK_SETTINGS)
                 value = args.get("value")
                 if name in DESK_SETTINGS and role == "desk":
                     if not thread_status_enforcement.authorize_desk_setting(conn, self, args, actor, generation):
@@ -1763,13 +1820,15 @@ class ThreadLedger:
                     raise
                 if action == "setting.set" and result["name"] in {tags.REQUIRED, tags.KINDS}:
                     self.store.no_reply_final_suffix = tags.tag_argument(conn)
+                if action == "setting.set" and result["name"].startswith("message.summary."):
+                    self.store.summary_rule = message_summaries.rule(conn, self.composite_stream)
                 if action == "setting.set" and result["name"] == tags.LEGACY_CUTOFF:
                     self.thread_home = result["value"] == "on"
                 if action == "setting.set" and result["name"] == tags.PROTECTED_HOME:
                     self.protected_home = result["value"] != "off"
                 if action == "setting.set" and result["name"] == tags.SHARED_HOME_HISTORY:
                     self.shared_home_history = result["value"] == "on"
-                if action == "setting.set" and result["name"] == tags.FILING:
+                if action == "setting.set" and result["name"] in {tags.FILING, tags.KINDS}:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 if action == "setting.set" and result["name"] == tags.START_REQUIRE:
                     self.start_required = result["value"] == "on"

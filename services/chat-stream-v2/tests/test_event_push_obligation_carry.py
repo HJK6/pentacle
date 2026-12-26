@@ -257,7 +257,9 @@ def test_pending_and_undrained_ranges_are_open_obligations_regardless_of_health(
             await store.put("event_push.runtime.laptop", json.dumps({**prior_runtime(PREVIOUS), "recovery_pending": 3}))
             def undrained_range(conn):
                 with conn:
-                    conn.execute("INSERT INTO v2_chat_checkpoints VALUES "
+                    conn.execute("INSERT INTO v2_chat_checkpoints (checkpoint_id,host,session_name,generation,"
+                                 "session_created_at,provider,pane_pid,native_session_id,file_digest,origin_offset,"
+                                 "ack_offset,recorded_at,recovery_head) VALUES "
                                  "('cp1','laptop','s','g','t','codex','1','n',?,0,0,0,'r1')", ("0" * 64,))
                     conn.execute("INSERT INTO v2_chat_recovery_ranges VALUES ('cp1','r1','',?,5,0)",
                                  (json.dumps({"start": 0, "end": 9, "digest": "0" * 32}),))
@@ -470,7 +472,9 @@ def test_unknown_history_is_never_reported_delivered(tmp_path, fleet, history, r
 
 def _undrained_range(conn):
     with conn:
-        conn.execute("INSERT INTO v2_chat_checkpoints VALUES "
+        conn.execute("INSERT INTO v2_chat_checkpoints (checkpoint_id,host,session_name,generation,"
+                     "session_created_at,provider,pane_pid,native_session_id,file_digest,origin_offset,"
+                     "ack_offset,recorded_at,recovery_head) VALUES "
                      "('cp1','laptop','s','g','t','codex','1','n',?,0,0,0,'r1')", ("0" * 64,))
         conn.execute("INSERT INTO v2_chat_recovery_ranges VALUES ('cp1','r1','',?,5,0)",
                      (json.dumps({"start": 0, "end": 9, "digest": "0" * 32}),))

@@ -170,8 +170,8 @@ def execute(args):
     if args.action not in {"status","pin-status","pin-set","pool-control-set","seat-override-set","close-seats"}:
         payload.setdefault("login_generation", "active")
     try:
-        timeout = args.timeout if args.timeout is not None else (330 if args.action in {"repin","relogin"} or
-            (args.action in {"pin-set","pin-status"} and "pin" in payload) else 210 if args.action in {"probe", "revalidate-health", "upgrade"} else 30)
+        timeout = args.timeout if args.timeout is not None else (415 if args.action in {"repin","relogin"} else 330 if
+            args.action in {"pin-set","pin-status"} and "pin" in payload else 210 if args.action in {"probe", "revalidate-health", "upgrade"} else 30)
         if args.action in {"pool-control-set", "close-seats"}:
             reply = asyncio.run(_pool_action(account_once, config, payload, timeout))
         else:

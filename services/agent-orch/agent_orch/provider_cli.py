@@ -14,6 +14,8 @@ def register(subparsers):
     upgrade.add_argument("version")
     upgrade.add_argument("--allow-waiting", action="store_true", help="let occupied cells wait for their home to empty")
     upgrade.add_argument("--canary-only", action="store_true", help="rehearse: roll one cell, then stop")
+    upgrade.add_argument("--canary-cell", metavar="HOST:ACCOUNT",
+                         help="restrict --canary-only to this host and account")
     upgrade.add_argument("--canary-model", help="explicit canary model id")
     status = actions.add_parser("status", help="every upgrade operation, its cells and one next action")
     status.add_argument("--json", action="store_true")
@@ -39,6 +41,7 @@ def payload(args, actor):
         value["version"] = args.version
         if args.allow_waiting: value["allow_waiting"] = True
         if args.canary_only: value["canary_only"] = True
+        if args.canary_cell is not None: value["canary_cell"] = args.canary_cell
         if args.canary_model: value["canary_model"] = args.canary_model
     if args.provider_action == "abandon":
         value["ack"] = args.ack

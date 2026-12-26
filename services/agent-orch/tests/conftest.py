@@ -19,7 +19,8 @@ if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
 # The tmux socket belt: TMUX_TMPDIR is session-private and TMUX is dropped before anything runs.
-pytest_plugins = ["_shared.tmux_belt"]
+# The live port belt: no test reaches the port a live daemon listens on by default.
+pytest_plugins = ["_shared.tmux_belt", "_shared.live_port_belt"]
 
 import _ao_basetemp  # noqa: E402
 from _shared import xfail_lint  # noqa: E402

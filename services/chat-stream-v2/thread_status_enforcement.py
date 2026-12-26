@@ -61,22 +61,26 @@ def record_setting(conn, name, actor, generation, value, reference=None, reason=
 def authorize_desk_setting(conn, ledger, args, actor, generation):
     """Record a new ruling, or recognize its exact current retry without mutation."""
     reference, reason = args.get("ruling_message_id"), args.get("reason")
-    if (reference is None and args["name"] in (tags.CLOSE_CHECK, tags.CLOSE_NOTICE) and args.get("value") == "off"
-            and isinstance(reason, str) and reason.strip()):
-        # The way back from these two waits for nobody.
-        if tags.setting(conn, args["name"]) == "off":
+    name = args["name"]
+    if (reference is None and name in (tags.CLOSE_CHECK, tags.CLOSE_NOTICE, tags.HOME_DISCUSSIONS)
+            and args.get("value") == "off" and isinstance(reason, str) and reason.strip()):
+        if tags.setting(conn, name) == "off":
             return False
-        record_setting(conn, args["name"], actor, generation, "off", reason=reason.strip())
+        record_setting(conn, name, actor, generation, "off", reason=reason.strip())
         return True
     if not isinstance(reference, str) or not reference.strip() or not isinstance(reason, str) or not reason.strip():
         raise ValueError("thread_ledger_unauthorized")
     try:
-        approved = organization._operator_reference(conn, ledger, reference, actor, registered=True)
+        if name == tags.HOME_DISCUSSIONS and reference.startswith("answer:"):
+            import home_discussion
+            approved = (args.get("value") == "enforce"
+                        and home_discussion.approved_setting(conn, ledger, reference.removeprefix("answer:")))
+        else:
+            approved = organization._operator_reference(conn, ledger, reference, actor, registered=True)
     except (AttributeError, *SOURCE_ERRORS):
         approved = False
     if not approved:
         raise ValueError("thread_ledger_unauthorized")
-    name = args["name"]
     value = tags.setting_value(name, args.get("value"))
     reason = reason.strip()
     prior = conn.execute("""SELECT * FROM v2_thread_status_setting_audit WHERE ruling_message_id=?""",

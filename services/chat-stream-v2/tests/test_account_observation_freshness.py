@@ -149,6 +149,18 @@ def test_host_stale_outcome_is_allowlisted_and_observe_budget_is_200():
     asyncio.run(journey())
 
 
+@pytest.mark.parametrize('action,expected',[('repin',405),('repin-reconcile',405),('enroll',320),('observe-lineage',200),('repin-status',100)])
+def test_daemon_waits_longer_than_the_helper_alarm_of_a_move(action,expected):
+    async def journey():
+        seen=[]
+        class Hosts:
+            async def run_command(self,*args,**kw):seen.append(kw['timeout']);return 0,json.dumps({'outcome':'ok'})
+        runtime=SimpleNamespace(policy={'executors':{'host-a':{'python':'/fixture/python','script':'/fixture/host.py'}}})
+        result=await AccountExecutor(runtime,Hosts())._execute(binding(),action,'fixture-op','next')
+        assert result=={'outcome':'ok'} and seen==[expected]
+    asyncio.run(journey())
+
+
 def test_host_alarm_observe_180_others_unchanged(tmp_path,monkeypatch):
     private=tmp_path/'.config/pentacle';private.mkdir(mode=0o700,parents=True)
     # main reads its existing fixed host-owned config path.
@@ -159,7 +171,7 @@ def test_host_alarm_observe_180_others_unchanged(tmp_path,monkeypatch):
         assert operator_browser is None  # ordinary actions retain the existing browser path
         return SimpleNamespace(handle=lambda *a,**k:{'outcome':'ok'})
     monkeypatch.setattr(host_module,'NativeHost',native_host)
-    for action,expected in [('observe',180),('status',90),('enroll',300)]:
+    for action,expected in [('observe',180),('status',90),('enroll',300),('repin',385),('repin-reconcile',385)]:
         alarms.clear();assert host_module.main([action,'--provider','claude','--account','primary','--login-generation','login-a','--operation-id','fixture'])==0
         assert alarms==[expected,0]
 

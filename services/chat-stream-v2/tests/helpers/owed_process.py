@@ -48,6 +48,8 @@ async def run(root):
         server.assistant_composite=composite;composite.owed.server=server;composite.owed.attach(queue)
         if ledger_mode:
             from thread_filing import ThreadLedgerFiling
+            if '--filing-off' in sys.argv:
+                await store.put('thread.filing.enabled', 'off')
             if '--ledger-fail' in sys.argv:
                 from unittest.mock import patch
                 with patch("thread_tags.initialize", side_effect=RuntimeError("fixture ledger unavailable")):

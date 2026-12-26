@@ -119,6 +119,7 @@ def journey(tmp_path, monkeypatch, body):
 
 def test_read_gives_the_history_label_without_texts(tmp_path, monkeypatch):
     async def body(s):
+        await enable(s.h, "off")  # The legacy reply path requires a live lead.
         page = await history(s.reader, include_thread_origins=True)
         expected = direction(page)
         answer = await read(s.reader, s.one, s.two, s.unfiled, s.post["event_id"], 10 ** 9)

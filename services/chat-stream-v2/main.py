@@ -90,6 +90,7 @@ from usage_publisher import UsageStatePublisher
 from voice_answers import dispatch_block as voice_answers_dispatch_block
 from send_metadata import voice_context_from_route, voice_context_dispatch_block
 from window_schedule import WindowSchedule
+import message_summaries
 import restart_notice
 
 log = logging.getLogger("chat_streamd_v2")
@@ -139,7 +140,7 @@ async def _deliver_composite_notice(
     return "handoff"
 
 
-def assemble_retention(store, config=None) -> RetentionJob:
+def assemble_retention(store, config=None, videos=None) -> RetentionJob:
     """The construction path for RetentionJob that `run()` uses; the usage-history
     prune and the managed-attachment sweep follow their archive stages."""
     import attachment_retention
@@ -156,6 +157,11 @@ def assemble_retention(store, config=None) -> RetentionJob:
 
     async def events_stage_done(result, archive_path) -> None:
         cfg = job.config
+        if videos is not None:
+            try:
+                await videos.tick()
+            except Exception:  # noqa: BLE001 - films must not stop the retention pass
+                log.exception("chat videos pass failed", extra={"subsystem": "chat_videos"})
         if cfg.blob_root is None:
             return
         # Advance past pinned digests so bounded batches cannot starve later orphans.
@@ -554,6 +560,32 @@ def assemble_blobs(*args, **kwargs) -> BlobStore:
     return blobs
 
 
+def assemble_chat_videos(server, blobs: BlobStore, root, *, settings=None, **kwargs):
+    """The one construction path for ChatVideos, shared by `run()` and tests."""
+    from chat_video_place import FolderPlace
+    from chat_video_settings import VideoSettings
+    from chat_videos import ChatVideos
+
+    def sends_to(stream_id: str) -> bool:
+        # Another person's assistant is read with a scoped credential, which plays no films.
+        composite = server._composite_for(stream_id)
+        return composite is None or composite is server._composites().get(primary_assistant_name())
+
+    async def tell_desk(text: str, tell_id: str) -> None:
+        composite, source = server._composites().get(primary_assistant_name()), "daemon:chat-videos"
+        outcome = await _deliver_composite_notice(server, server.store, composite, text, tell_id, from_stream_id=source)
+        if outcome not in ("queued", "committed"):
+            await server.store.enqueue_composite_tell(
+                name=composite.config.name, tell_id=tell_id, from_stream_id=source, body=text, request_id="")
+
+    videos = ChatVideos(server.store, blobs, FolderPlace(root), settings or VideoSettings.from_env(),
+                        sends_to=sends_to, tell_desk=tell_desk, broadcast=server.broadcast, **kwargs)
+    server.chat_videos = server.store.chat_videos = videos
+    server.handlers.update(videos.wire_handlers())
+    server.lock_free_reads.update({"chat_video.read", "chat_video.get", "chat_video.limits"})
+    return videos
+
+
 def attach_spawnctl_reactions(spawnctl: SpawnCtl) -> None:
     """Reactions to facts spawn control recorded, read late so `run()` may
     attach the account runtime and notify after construction."""
@@ -689,6 +721,9 @@ def _attach_server_reactions(server: Server) -> None:
         except named_contact.Unresolved:
             raise VerbError("recipient_unresolved", "Named SMS recipient or destination unclear") from None
 
+    async def annotate_history(stream_id: str, events: list[dict]) -> list[dict]:
+        return await message_summaries.annotate_history(server.store, stream_id, events)
+
     from thread_direct import native_access
     server.hooks = ServerHooks(
         direct_access=native_access,
@@ -698,6 +733,7 @@ def _attach_server_reactions(server: Server) -> None:
         on_spawn_unfrozen=spawn_unfrozen,
         on_assistant_rebound=lambda composite: composite.wake_route_worker(),
         resolve_named_contact=resolve_named_contact,
+        annotate_history=annotate_history,
     )
 
 
@@ -943,7 +979,7 @@ async def run(args: argparse.Namespace) -> int:
                 "</assistant-original-input>"
             ) + voice_answers_dispatch_block(await store.get_voice_answer_binding_for_input(
                 stream_id=route_stream_id, input_identity=source_message_id,
-            )) + voice_context_dispatch_block(voice_context_from_route(route))
+            )) + voice_context_dispatch_block(voice_context_from_route(route)) + store.summary_block_for_route(route)
         return await comms.send_assistant_backend({
             "host": host,
             "session_name": session_name,
@@ -1024,6 +1060,7 @@ async def run(args: argparse.Namespace) -> int:
     comms.front_desk_digest = assistant_composite.front_desk_digest
     outbound.front_desk_digest = assistant_composite.front_desk_digest
     outbound.thread_ledger = server.thread_ledger
+    message_summaries.register(outbound, server.thread_ledger, sessions)
     assistant_composite.front_desk_digest.thread_ledger = server.thread_ledger
     # Cosmo reply push: one Expo push to the scoped CosmoPushTokens audience when
     # a DAFF reply commits.  Wired to the Daff composite ONLY — the primary must never
@@ -1197,6 +1234,7 @@ async def run(args: argparse.Namespace) -> int:
     # The blob store owns partial upload state; the server tears a closed
     # connection's in-flight uploads down through this reference.
     server.blobs = blobs
+    chat_videos = assemble_chat_videos(server, blobs, Path(args.blob_root).parent / "videos")
     async def _asset_chat_roots(viewer: str) -> list[dict]:
         composite = server._composite_for(viewer)
         if composite is None:
@@ -1543,7 +1581,7 @@ async def run(args: argparse.Namespace) -> int:
     else:
         log.warning("event.push could not read boot daemon SHA; pin drift is unavailable")
     # The lifted CRUD stores then open concurrently with the tmux reconcile.
-    lifted = asyncio.gather(notify.start(), blobs.start(), assets.start())
+    lifted = asyncio.gather(notify.start(), blobs.start(), assets.start(), chat_videos.start())
     # A spawn interrupted between `tmux new-session` and the row write left a
     # live pane with no row. Settle those intents now that the inventory is
     # loaded: adopt the ones whose pane survived, release the rest, and roll
@@ -1619,7 +1657,7 @@ async def run(args: argparse.Namespace) -> int:
     if not args.disable_retention:
         cfg = RetentionConfig.from_env()
         cfg.blob_root = Path(args.blob_root)
-        tasks.append(asyncio.create_task(assemble_retention(store, cfg).run_forever(), name="retention"))
+        tasks.append(asyncio.create_task(assemble_retention(store, cfg, chat_videos).run_forever(), name="retention"))
         log.info("retention: every %.0fs, cap %d rows/pass", cfg.interval_s, cfg.max_rows_per_pass)
     # Structured transcript ingest owns local transcript event persistence and
     # activity.
@@ -1783,6 +1821,8 @@ async def shutdown(budget: ShutdownBudget, *, server, spawnctl, tasks, composite
     server_s = budget.remaining(8.0)
     await budget.step("server", server.close(deadline=time.monotonic() + max(0.0, server_s - SERVER_CLOSE_MARGIN_S)),
                       cap=8.0)
+    if getattr(server, "chat_videos", None) is not None:
+        await budget.step("chat-videos", server.chat_videos.stop(), cap=3.0)
     ledger = getattr(server, "thread_ledger", None)
     shadow = getattr(ledger, "shadow", None)
     if shadow is not None:

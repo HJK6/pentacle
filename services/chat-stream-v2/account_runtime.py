@@ -1049,6 +1049,7 @@ class AccountRuntime:
             allowed.update({"local_admin_token","pin","expected_revision","recover_receipt","expected_raw_digest","expected_high_water_revision",
                             "initial_parked_cells","expected_readiness_digest"})
         if action=="observation": allowed.add("observation")
+        if action=="provider-upgrade": allowed.add("canary_cell")
         if action in UPGRADE_ACTIONS: allowed.update({"version","allow_waiting","canary_only","canary_model","ack","local_admin_token"})
         if action=="revalidate-health": allowed.add("expected_revision")
         if action=="pool-control-set":
@@ -1182,8 +1183,8 @@ class AccountRuntime:
             model=message.get("canary_model")
             if model is not None and (not isinstance(model,str) or not 1<=len(model)<=80):
                 raise AccountError("provider_upgrade_request_invalid")
-            result=await self.upgrades.start({k:message.get(k) for k in
-                ("provider","version","allow_waiting","canary_only","canary_model")},auth)
+            result=await self.upgrades.start({k:message[k] for k in
+                ("provider","version","allow_waiting","canary_only","canary_model","canary_cell") if k in message},auth)
         elif action=="provider-cancel":
             result=await self.upgrades.cancel(provider,auth)
         else:

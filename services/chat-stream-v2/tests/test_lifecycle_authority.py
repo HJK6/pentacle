@@ -124,6 +124,8 @@ def scenario(fn, *, path: str = ":memory:", working: set[str] | None = None):
     async def run():
         store = Store(path)
         store.start()
+        import thread_registry
+        await store.submit(thread_registry.initialize)
         tmux = IdleTmux(working)
         try:
             sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)

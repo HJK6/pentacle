@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import stat
+import time
 from dataclasses import replace, asdict
 from urllib.parse import urlsplit
 
@@ -25,6 +26,14 @@ from provider_account_native import (
     adopt, claude_identity, claude_observation, codex_observation, enroll, native_login, verify_binary,
     native_run, classify_error, minimal_turn,
 )
+
+
+# The alarm of a move, 20 s below the daemon's 405 s: a hanging program takes up to 15 s to stop. A usage
+# query the provider refuses as too frequent is asked again after these waits, but only while the seconds
+# the rest of the move needs are still left.
+MOVE_ALARM = 385
+USAGE_QUERY_WAITS = (70, 90)
+NEEDED_BEFORE_TURN, NEEDED_AFTER_TURN = 130, 60
 
 
 def authorization_url(value):
@@ -129,7 +138,12 @@ class NativeHost:
             result = self.run(command, env=env, capture_output=True, text=True, timeout=70,
                 interrupt_cleanup=True, start_new_session=True, umask=0o077)
         except (OSError, subprocess.SubprocessError): raise AccountError("provider_probe_failed") from None
-        if result.returncode: raise AccountError(classify_error((result.stdout or "") + (result.stderr or "")))
+        if result.returncode:
+            error = AccountError(classify_error((result.stdout or "") + (result.stderr or "")))
+            # Only this query was refused, not the test turn. The usage program matches words on the screen: should
+            # Claude show "rate limit reached" for a used-up account, a move would wait here too, then end as before.
+            error.usage_query_refused = str(error) == "provider_quota_blocked"
+            raise error
         # The display scrape is discarded; the one coherent named-home cache
         # read supplies identity, all windows and the actual upstream timestamp.
 
@@ -166,6 +180,15 @@ class NativeHost:
     def _save_operation(self, operation_id, state):
         _mkdir(self.journal)
         write_private_json(self.journal / (_component(operation_id) + ".json"), state)
+
+    def _move_observation(self,target,needed):
+        """One usage reading of a move; a query refused as too frequent is asked again, never the test turn."""
+        for wait in (*USAGE_QUERY_WAITS,None):
+            try: return self._probe_observation(target)
+            except AccountError as exc:
+                if (wait is None or not getattr(exc,"usage_query_refused",False)
+                        or time.monotonic()+wait+needed>self._started+MOVE_ALARM): raise
+            time.sleep(wait)
 
     def _repin(self,action,active,cell,identity,operation_id,pin):
         from provider_cli_artifact import verify,assert_drained
@@ -213,10 +236,10 @@ class NativeHost:
         state={**identity,"state":"started","outcome":"execution_unresolved","started_at_ns":__import__("time").time_ns()}
         self._save_operation(operation_id,state)
         try:
-            before=self._probe_observation(target)
+            before=self._move_observation(target,NEEDED_BEFORE_TURN)
             if not _valid_observation(target,before): raise AccountError("account_repin_identity_invalid")
             minimal_turn(target,model=model,effort=effort,cwd=cell["cwd"],run=self.run,test_profile=profile)
-            after=self._probe_observation(target)
+            after=self._move_observation(target,NEEDED_AFTER_TURN)
             if not _valid_observation(target,after): raise AccountError("account_repin_identity_invalid")
             proof=verify(target,cell,pin,run=self.run)
             assert_drained(active,run=self.run,host=self,launchers=self._managed_launchers)
@@ -376,6 +399,7 @@ class NativeHost:
         _component(alias)
         if provider not in {"codex", "claude"}:
             raise AccountError("account_request_invalid")
+        self._started=time.monotonic()
         context=dict(reconcile or {})
         clearance=context.pop("_clearance",None)
         reconcile=context or None
@@ -555,7 +579,7 @@ def main(argv=None):
         config = json.loads(path.read_text())
         def expired(*_): raise AccountError("provider_timeout")
         signal.signal(signal.SIGALRM, expired)
-        signal.alarm(RELEASE_ALARMS.get(args.action) or (300 if args.action in {"enroll", "adopt", "repin", "repin-reconcile"} else 180 if args.action in {"observe","observe-lineage","observe-bound"} else 90))
+        signal.alarm(RELEASE_ALARMS.get(args.action) or (MOVE_ALARM if args.action in {"repin", "repin-reconcile"} else 300 if args.action in {"enroll", "adopt"} else 180 if args.action in {"observe","observe-lineage","observe-bound"} else 90))
         if args.action in RELEASE_ACTIONS:
             result = NativeHost(config, config_path=path).handle_release(args.action, provider=args.provider, alias=args.account,
                 operation_id=args.operation_id, version=args.version, platform=args.platform,

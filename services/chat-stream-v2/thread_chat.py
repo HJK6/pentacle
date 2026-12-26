@@ -87,9 +87,9 @@ def visible_seat(conn, parent, binding):
             and thread_leads.seat_active(conn, sid, generation))
 
 
-def _plus(conn, identity):
+def _plus_opening(conn, identity):
     # Plus is the operator's atomic open + initial lead, never a desk registration.
-    row = conn.execute("""SELECT c.*, o.sequence, o.created_at, o.actor,
+    return conn.execute("""SELECT c.*, o.sequence, o.created_at, o.actor,
         l.lead_generation AS initial_generation FROM v2_thread_chats c
         JOIN v2_thread_events o ON o.thread_id=c.thread_id AND o.operation='opened'
         JOIN v2_thread_events a ON a.thread_id=c.thread_id AND a.sequence=o.sequence+1
@@ -100,6 +100,10 @@ def _plus(conn, identity):
           AND a.operation='lead_set' AND a.actor=o.actor AND a.actor_generation IS NULL
           AND l.previous_stream_id IS NULL AND l.previous_generation IS NULL
           AND l.lead_stream_id=c.stream_id""", (identity,)).fetchone()
+
+
+def _plus(conn, identity):
+    row = _plus_opening(conn, identity)
     if row and thread_resume.continues(conn, identity, row["stream_id"], row["sequence"] + 1,
                                        row["initial_generation"], row["generation"]):
         return row
@@ -529,6 +533,50 @@ def advertise(conn, item):
     lead = item["lead"]
     if receipt_target(conn, lead["stream_id"], lead["generation"]) == item["thread_id"]:
         item["chat"] = dict(lead)
+
+
+def advertise_resume(conn, item):
+    """Prove the whole registration chain or omit it. A valid suffix is insufficient."""
+    tid, lead = item["thread_id"], item["chat"]
+    if item.get("canonical_thread_id") != tid:
+        return
+    chat = _plus_opening(conn, tid)
+    if not chat or chat["generation"] == chat["initial_generation"]:
+        return
+    current = thread_leads.current_assignment(conn, tid)
+    if not current or any(current[k] != v for k, v in lead.items()):
+        return
+    sid = chat["stream_id"]
+    previous = thread_resume.predecessors(conn, tid, sid, chat["sequence"] + 1, chat["initial_generation"],
+                                          chat["generation"], through=current["assignment_sequence"])
+    if not previous:
+        return
+    generations = [*previous, chat["generation"]]
+    if (len(set(generations)) != len(generations) or not all(isinstance(g, str) and g.strip() for g in generations)
+            or not thread_resume.same_session(conn, sid, generations)):
+        return
+    # reconcile() seals each former interval at exactly the next registration's floor.
+    start = conn.execute("""SELECT position FROM v2_thread_filing_state
+        WHERE source='plus_started' AND subject_stream=? AND subject_id=?""", (sid, tid)).fetchone()
+    if not start or not isinstance(start[0], int):
+        return
+    intervals = {}
+    for key, generation, floor, ceiling in conn.execute("""SELECT spawn_key,generation,floor,ceiling
+            FROM v2_thread_former_chats WHERE thread_id=? AND stream_id=?""", (tid, sid)):
+        if (key != chat["spawn_key"] or generation in intervals or not isinstance(floor, int)
+                or not isinstance(ceiling, int) or not 0 <= floor <= ceiling):
+            return
+        intervals[generation] = (floor, ceiling)
+    if len(intervals) != len(previous):
+        return
+    boundary = start[0]
+    for generation in reversed(previous):
+        if generation not in intervals or intervals[generation][1] != boundary:
+            return
+        boundary = intervals[generation][0]
+    item["chat_resume"] = dict(lead, thread_id=tid, previous_generation=previous[-1])
+    if len(previous) > 1:
+        item["chat_resume"]["earlier_generations"] = previous[:-1]
 
 
 async def spawn(ledger, args, auth):

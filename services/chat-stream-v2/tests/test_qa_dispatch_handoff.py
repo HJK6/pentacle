@@ -19,6 +19,8 @@ def test_real_spawn_exemptions(monkeypatch, tmp_path, kind):
 
     async def run():
         store, sessions, _, comms, ledger, server = await state()
+        import thread_registry
+        await store.submit(thread_registry.initialize)
 
         class Tmux(SpawnTmux):
             async def stage_text(self, path, data):

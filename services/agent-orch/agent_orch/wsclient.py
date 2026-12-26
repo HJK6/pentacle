@@ -13,7 +13,7 @@ import os
 import random
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 import uuid
 from pathlib import Path
@@ -1814,7 +1814,7 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
                     "assistant.priorities.list", "assistant.priorities.add", "assistant.priorities.move", "assistant.priorities.remove", "assistant.priorities.owner", "assistant.brief", "assistant.owed.open", "assistant.owed.close", "assistant.owed.list", "assistant.owed.show", "assistant.owed.remind", "assistant.owed.edit", "assistant.owed.done", "assistant.owed.cancel", "assistant.owed.snooze", "assistant.owed.pause", "assistant.owed.resume", "assistant.owed.relink", "assistant.owed.queue", "assistant.owed.reconcile",
                     "assistant.guidance.read", "assistant.guidance.review", "assistant.retro.open", "assistant.retro.show", "assistant.retro.decide",
                     "assistant.retro.revise", "assistant.retro.withdraw", "assistant.retro.dispatch", "assistant.retro.settle",
-                    "assistant.retro.note", "assistant.retro.feedback", "assistant.retro.context", "assistant.publish", "assistant.classify", "assistant.open-discussion", "assistant.pending-replies", "assistant.operation", "assistant.binding", "assistant.rebind",
+                    "assistant.retro.note", "assistant.retro.feedback", "assistant.retro.context", "assistant.publish", "chat_video.post", "assistant.classify", "assistant.open-discussion", "assistant.pending-replies", "assistant.operation", "assistant.binding", "assistant.rebind",
                     "assistant.authority", "assistant.ruling", "assistant.transfer", "assistant.advise", "assistant.answer",
                     # Work-lanes v1 read verbs (`agent-orch work-lane list|show|adopt --preview`);
                     # the mutators stay `assistant.operation` with `operation: work_lane.*`.
@@ -3428,6 +3428,67 @@ async def upload_blob_once(
     finally:
         await ws.close()
     raise TimeoutError("upload_blob_timeout")
+
+
+async def upload_video_once(
+    config: Config,
+    pieces: Callable[[], Iterable[bytes]],
+    *,
+    size: int,
+    filename: str,
+    digest: Callable[[], str],
+    request_key: str | None = None,
+    timeout: float = 30.0,
+    prepare_timeout: float = 900.0,
+) -> dict[str, Any]:
+    """Send a film in pieces the daemon acknowledges and wait until it is prepared.
+
+    Returns the daemon's last answer, a refusal included. `timeout` is for each answer. The upload
+    belongs to this connection, so leaving early ends it at the daemon.
+    """
+    ws = await _connect_rpc_ready(config)
+
+    async def call(verb: str, **fields: Any) -> dict[str, Any]:
+        prefix, deadline = f"chat_video.{verb}", time.monotonic() + timeout
+        while True:
+            request_id = f"video-{uuid.uuid4()}"
+            if verb == "append":
+                await send_uncredentialed(ws, {"type": "chat_video.append", "request_id": request_id, **fields})
+            else:
+                await send_frame(ws, {"type": prefix, "request_id": request_id, **fields}, config=config)
+            answer = await _read_rpc_response(ws, request_id, prefix=prefix, deadline=deadline)
+            # Refused before the daemon took it, so the same piece can go again.
+            if answer.get("error_code") != "server_overloaded" or time.monotonic() > deadline:
+                return answer
+            await asyncio.sleep(0.25)
+
+    try:
+        answer = await call("limits")
+        if answer.get("type") != "chat_video.limits.ok":
+            return answer
+        fields: dict[str, Any] = {"name": filename, "size_bytes": size}
+        if size <= answer["max_bytes"]:
+            fields["sha256"] = await asyncio.to_thread(digest)
+            if request_key is not None:
+                fields["request_key"] = request_key
+        answer = await call("begin", **fields)
+        if answer.get("type") != "chat_video.begin.ok" or answer.get("state") == "ready":
+            return answer
+        video_id, offset = answer["video_id"], 0
+        for piece in pieces():
+            answer = await call("append", video_id=video_id, offset=offset,
+                                data_b64=base64.b64encode(piece).decode("ascii"))
+            if answer.get("type") != "chat_video.append.ok":
+                return answer
+            offset = answer["next_offset"]
+        answer = await call("finish", video_id=video_id)
+        until = time.monotonic() + prepare_timeout
+        while answer.get("state") == "preparing" and time.monotonic() < until:
+            await asyncio.sleep(0.5)
+            answer = await call("get", video_id=video_id)
+        return answer
+    finally:
+        await ws.close()
 
 
 async def upload_prompt_blob_once(

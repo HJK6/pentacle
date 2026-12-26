@@ -38,6 +38,9 @@ STATUS_ENFORCEMENT = "thread.status.enforcement.enabled"
 # off, on, or the thread IDs of a trial.
 CLOSE_CHECK = "thread.close.check"
 CLOSE_NOTICE = "thread.close.notice"
+# One switch for the summary request, its reminder, saving and reading; then its length limit.
+MESSAGE_SUMMARY = "message.summary.enabled"
+MESSAGE_SUMMARY_MIN = "message.summary.min_characters"
 # Turning this off drains frozen passes and restores compatibility for new input.
 ENFORCE = "thread.first_reply_enforcement"
 FILING = "thread.filing.enabled"
@@ -67,7 +70,7 @@ DEFAULTS = {
     PROTECTED_HOME: "off",
     HOME_DISCUSSIONS: "off",
     SHARED_HOME_HISTORY: "off",
-    APPEND_V2: "off",
+    APPEND_V2: "on",
     ASSET_WRITES: "off",
     EVOLUTION: "off",
     LANE_OWNERSHIP: "off",
@@ -77,16 +80,17 @@ DEFAULTS = {
     STATUS_ENFORCEMENT: "off",
     CLOSE_CHECK: "off",
     CLOSE_NOTICE: "off",
-    REQUIRED: "off", KINDS: "goal,lane", ENFORCE: "off", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
+    REQUIRED: "off", KINDS: "goal,lane,thread", ENFORCE: "off", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
+    MESSAGE_SUMMARY: "off", MESSAGE_SUMMARY_MIN: "400",
     **{name: "off" if field == "mode" else str(CHECK_KEYS[key]) for name, (key, field) in CHECK_SETTINGS.items()},
 }
 # Managed desk copies, item reminders, parent reports and subscriber timing always use the
 # rows. The keys stay readable; a stored off is not in effect and cannot be set again.
 # Evolution stays off: governed lifecycle writes keep their own authority checks without it.
 RETIRED = frozenset({SUBSCRIPTION_DELIVERY, PARENT_REPORT_DELIVERY, SUBSCRIBER_TIMING, EVOLUTION})
-TAG_ARGUMENT = " --tag <goal:id, lane:id or none> (none requires --none-reason)"
+TAG_ARGUMENT = " --tag <goal:id, lane:id, thread:id or none> (none requires --none-reason)"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 KIND_NAME = re.compile(r"[^\x00-\x1f\x7f,:]+")
 GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -251,6 +255,10 @@ def setting_value(name, value):
         if re.fullmatch(r"[1-9][0-9]{0,3}", value) and int(value) <= 1440:
             return value
         raise ValueError("thread_setting_invalid")
+    if name == MESSAGE_SUMMARY_MIN:
+        if re.fullmatch(r"[1-9][0-9]{0,4}", value):
+            return value
+        raise ValueError("thread_setting_invalid")
     if name in CHECK_SETTINGS:
         if CHECK_SETTINGS[name][1] == "mode":
             if value in CHECK_MODES:
@@ -281,7 +289,14 @@ def setting(conn, name):
         try:
             return setting_value(name, row[0])
         except ValueError:
-            pass
+            # A damaged choice must never opt the operator in.
+            if name == KINDS:
+                return "goal,lane"
+            if name in (APPEND_V2, FILING):
+                return "off"
+    elif name in (APPEND_V2, FILING) and "thread" not in routing_kinds(conn):
+        # Preserve the old behavior for installations with an explicit kind list.
+        return "off"
     return DEFAULTS[name]
 
 
@@ -337,7 +352,7 @@ def set_setting(conn, name, value, *, host=None):
             raise ValueError("heartbeat_timer_upgrade_required")
     conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                  (name, value))
-    if name == FILING and value == "on":
+    if name in (FILING, KINDS) and setting(conn, FILING) == "on":
         ensure_filing_started(conn)
     if name in CHECK_SETTINGS:
         check_changed(conn, CHECK_SETTINGS[name][0], stop=name.endswith(".mode") and value != "on")
@@ -389,10 +404,16 @@ def send_receipt_high_water(conn):
 def ensure_filing_started(conn):
     now = timestamp()
     first_second = now[:19] + "Z"
-    conn.execute("INSERT OR IGNORE INTO v2_thread_filing_state(source,happened_at) VALUES ('started',?)",
-                 (first_second,))
+    first = conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,happened_at)
+        VALUES ('started',?)""", (first_second,)).rowcount
+    high = send_receipt_high_water(conn)
     conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,happened_at,position)
-        VALUES ('direct_input_started',?,?)""", (now, send_receipt_high_water(conn)))
+        VALUES ('direct_input_started',?,?)""", (now, high))
+    if first and high and not conn.execute("SELECT 1 FROM kv WHERE k=?", (FILING,)).fetchone():
+        # An upgrade can start inside the last pre-upgrade receipt's UTC second.
+        # Bound automatic activation by the writer position, including archived receipts.
+        conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,position)
+            VALUES ('receipts',?)""", (high,))
 
 
 def parse_tag(value, kinds):

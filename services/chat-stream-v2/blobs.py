@@ -370,6 +370,23 @@ class BlobStore:
         except Exception as exc:
             raise AttachmentError("upload_provenance_failed") from exc
 
+    async def store_managed(self, *, request_id: str, filename: str, data: bytes, identity: dict) -> dict:
+        """Keep bytes the daemon made itself, under the contract of a managed upload."""
+        await self._await_ready()
+        # Joined as a whole, so a cancelled caller leaves no open file.
+        return await self._join_task(asyncio.create_task(self._store_managed(request_id, filename, data, identity)))
+
+    async def _store_managed(self, request_id: str, filename: str, data: bytes, identity: dict) -> dict:
+        fd, tmp_path = await self._run(self._open_tmp, "attachment-" + uuid.uuid4().hex)
+        up = _Upload(fd, tmp_path, purpose=CHAT_ATTACHMENT_PURPOSE, filename=filename, identity=identity,
+                     max_bytes=ATTACHMENT_MAX_BYTES)
+        try:
+            await self._run(self._append, up, data)
+            return await self._finish_managed(request_id, up)
+        except BaseException:
+            await self._run(self._discard, up)
+            raise
+
     def _managed_metadata(self, up: _Upload) -> dict:
         from comms import validate_send_attachments
         os.fsync(up.fd)

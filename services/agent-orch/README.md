@@ -153,6 +153,7 @@ the standard `unsupported_in_v2` response.
 | `agent-orch asset [publish] --title TEXT --type report --content-file PATH [--tag TAG ...] [--session STREAM_ID] [--asset-id ID] [--spec-id ID] [--timeout N]` | Publish a structured JSON review asset into a chat session. Without `--session`, the CLI uses `discover_leader_stream_id_short()` to bind the asset to the caller's own stream. `--asset-id` republishes the same tab in place; omitting it creates a new asset. `--spec-id` makes the asset discoverable from future chats carrying that spec id. |
 | `agent-orch asset list [--session STREAM_ID] [--spec-id ID] [--timeout N]` | List assets for a session, or spec-anchored assets for a spec id. |
 | `agent-orch asset comments <asset_id> [--session STREAM_ID] [--spec-id ID] [--unresolved] [--timeout N]` / `agent-orch asset comments resolve <asset_id> <comment_id> [--note TEXT] [--expected-revision N]` | Fetch report comments for review iteration, and mark addressed comments resolved with an optional resolution note. The front desk passes `--expected-revision` to reply to or resolve a comment on another seat's report. |
+| `agent-orch summary <reference> ["<points>"] [--replace] [--show] [--json] [--timeout N]` | Save a short summary of a long operator message this seat received, one point per line; read from stdin when the text is omitted. `--replace` replaces another seat's summary and `--show` prints every version. Off by default; see [Summaries of long messages](../../docs/thread-ledger.md#summaries-of-long-messages). |
 | `agent-orch title "<text>" [--timeout N]` | Self-rename the calling chat by its goal: two or three words, five at most (more is refused with `title_too_long`). The CLI resolves its own stream id, splits `host:session_name` on the first colon, and sends the daemon `rename` RPC with `source:"agent"`. There is no target argument; this verb cannot rename another session. |
 | `agent-orch status [--goal TEXT] [--plan STEP ...] [--step-done N[,N] ...] [--update TEXT] [--eta ISO-8601\|Nm\|Nh\|Nd\|none] [--handoff-planned\|--no-handoff-planned] [--timeout N]` | Set/update the calling session's status card (self-write only; the CLI resolves its own stream id and sends the daemon `status_card` RPC with its stream token). Partial updates: only provided flags change. `--plan` is repeatable (one step per flag) and **replaces** the whole plan, activating step 1; repeat `--step-done` or pass a comma-list to mark several 1-based steps in order. `--eta` records a future timezone-aware timestamp or positive whole duration with its own baseline; `none` clears it. Caps: goal ≤500 chars, update ≤300, step ≤200, plan ≤20 steps. The daemon stamps `updated_at`, persists the card on the sessions row, and rebroadcasts `session.inventory`. At least one field flag is required (exit 2 otherwise). |
 | `agent-orch visibility set <stream_id> <default\|nested\|hidden>` | Issue `set_visibility` RPC. Updates the session's persisted visibility and triggers a `session.inventory` rebroadcast so subscribed clients (Pentacle Web, Pentacle Mobile, direct agent-orch CLIs) re-filter within one tick. The success frame carries the updated session summary. |
@@ -393,6 +394,20 @@ agent-orch send-file --upload-id <id> --to home:assistant --proactive
 ```
 
 `send-file --proactive` uploads the path (printing the receipt first), then sends one `assistant.publish` with `attachment_ids=[<upload_id>]` and no dispatch or reply IDs. `--publish-kind` is `status` (default) or `prose`; `--request-id` defaults to `send-file:<upload_id>`. A retry with the same upload and caption returns `"duplicate": true`; a different caption on the same key is refused as `publish_replay_conflict`, so pass a fresh `--request-id` to post the same file twice. `--dispatch-id`, `--reply-to-message-id`, `--reply-to-question-id`, `--evidence-refs-json` and a `--publish-kind` other than `status`/`prose` are refused with `--proactive` before any network call (`proactive_fields_invalid`). Deploy the daemon before the CLI: an older daemon refuses proactive attachment publishes. The equivalent two-step form is `agent-orch assistant publish --proactive --publish-kind status --message "" --attachment-ids-json '["<upload_id>"]' …`. Any other seat gets `publish_not_authorized` and keeps its upload receipt; it hands that receipt to the front desk, which publishes it. Correlated dispatch replies are unchanged ([chat file delivery](../../docs/chat_file_delivery.md)).
+
+### Send a video
+
+```bash
+agent-orch send-file ./walkthrough.mp4 --own --caption "The new flow"
+agent-orch send-file ./walkthrough.mov --thread thr-<id> --request-id walkthrough-1
+agent-orch send-file ./walkthrough.mp4 --to home:assistant --proactive
+```
+
+An MP4 or MOV goes to the seat's own chat (`--own`), to a thread the seat leads (`--thread`) or to the
+assistant chat (`--to`, with the options above). Without a place it is only uploaded. The daemon checks
+and prepares the film, which can take a few minutes, and the receipt follows. A refusal shows the
+daemon's sentence in `error`. A retry with the same `--request-id` finds the same film and adds no
+second message. Completed uploads are kept even if they are never posted.
 
 ## Thread ledger
 
@@ -1153,7 +1168,7 @@ Policies are fixed, not knobs:
 
 - **Occurrence identity.** The daemon inserts the one-shot row directly from the admitted template with `request_id = uuid5(recurring_id, occurrence_utc)` and `owner_service_actor='recurring'`, plus a `row_committed` receipt (`schedule.recurring.materialise`). It does not re-run admission, and it never refuses on the spec link: a rule whose spec has since left its lane keeps firing until it is paused or repointed with `set --spec-id`. Restarting around an occurrence never yields two rows.
 - **Missed occurrences.** If `next_fire_at_utc` is more than 900 s in the past when evaluated (restart, sleep, clock jump) the occurrence is missed: `missed_count` grows by exactly one however many occurrences elapsed, nothing fires, `last_missed_reason` is `late`, and the next fire is recomputed from now. Within 900 s it fires late.
-- **Overlap.** If the rule's previous row is still `pending`/`retry_pending`/`firing`, or its child seat is still open, the occurrence is skipped (`previous_run_open`); `run` is refused with the same code. `--parent assistant` with no bound open assistant seat skips with `parent_unbound`.
+- **Overlap.** If the rule's previous row is still `pending`/`retry_pending`/`firing`, or its child seat is still open, the occurrence is skipped (`previous_run_open`); `run` is refused with the same code. A rule with role `lead`, `nexus` or `planner` must end its run with `report --terminate`: a plain final report leaves its seat open, so every later run is missed. `--parent assistant` with no bound open assistant seat skips with `parent_unbound`.
 - **DST.** Occurrences are wall times in the rule's zone. A time inside a spring-forward gap fires at the transition instant; an ambiguous fall-back time fires on its first occurrence.
 
 The creating seat's `schedule list` also shows the one-shot rows its rules materialised.

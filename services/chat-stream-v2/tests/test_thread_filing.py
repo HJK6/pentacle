@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from test_assistant_owed import ROOT
-from test_thread_publish_tags import run
+from test_assistant_owed import ROOT, run as run_owed
+from test_thread_publish_tags import prepare_ledger, run
 
 START = "2026-01-01T00:00:00Z"
 LANDING = "2026-01-02T00:00:00Z"
@@ -431,6 +431,18 @@ def test_work_lane_update_publishes_and_files_with_requirement_on(tmp_path):
     run_lane(body, str(tmp_path / "lane.db"))
 
 
+def run_filing_off(tmp_path, body):
+    import thread_tags as tags
+
+    async def setup(h):
+        # Ledger initialization would otherwise record the first activation.
+        await h.store.put(tags.FILING, "off")
+        await prepare_ledger(h)
+        await body(h)
+
+    run_owed(tmp_path, setup)
+
+
 def test_retroactive_correction_survives_even_for_unfiled_defaults(tmp_path):
     async def body(h):
         import thread_filing
@@ -461,7 +473,7 @@ def test_retroactive_correction_survives_even_for_unfiled_defaults(tmp_path):
             assert [(row["target_id"], row["retired_at"] is not None) for row in episodes] == [
                 (GOAL, True), ("", True), ("epic_manual", False)]
             assert all(row["origin"] == "correction" for row in episodes)
-    run(tmp_path, body)
+    run_filing_off(tmp_path, body)
 
 
 @pytest.mark.parametrize("positions_reset", [False, True])
@@ -520,7 +532,7 @@ def test_first_enable_uses_one_inclusive_second_for_every_source(tmp_path, monke
         await h.store.submit(clear)
         await filing.tick(now=datetime.fromisoformat("2026-01-02T02:00:00Z"))
         assert (await h.ledger.request("timeline", {"lane": "wl-example"}, OPERATOR))["entries"] == lane
-    run(tmp_path, body)
+    run_filing_off(tmp_path, body)
 
 
 def seed_ruling(conn, identity, *, spec="", requester=ROOT, action="spawn"):

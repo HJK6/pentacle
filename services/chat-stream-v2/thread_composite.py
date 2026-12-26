@@ -464,6 +464,7 @@ class ThreadLedgerDispatcher:
                     text=args["input"],
                     _auth_context=actor,
                     _thread_public_delivery=claim,
+                    _message_stream="thread:" + args["thread_id"],
                 )
             )
             await self.ledger.write(self.observe)

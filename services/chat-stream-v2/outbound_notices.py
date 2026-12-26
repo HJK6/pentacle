@@ -132,7 +132,8 @@ def recipient_generation_key(kind: str) -> str | None:
     if kind in THREAD_LEAD_PROMPTS:
         return "recipient_generation"
     if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
-                "thread_delivery", "thread_lead_return", "error_alert", "thread_status_reminder"}:
+                "thread_delivery", "thread_lead_return", "error_alert", "thread_status_reminder",
+                "message_summary_reminder"}:
         return "root_generation"
     if kind == "spawn_delivery_failed":
         return "parent_generation"
@@ -161,7 +162,8 @@ _PRODUCER = ("producer_stream_id", "producer_session_generation")
 # (notifications store owner of record); a cap reminder and a revoked screen
 # lease are about that seat itself.
 HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder", "screen_lease_revoked",
-                          "thread_lead_return", PROMISE_REFUSAL, "thread_status_reminder", "title_nudge"}) | THREAD_LEAD_PROMPTS
+                          "thread_lead_return", PROMISE_REFUSAL, "thread_status_reminder", "title_nudge",
+                          "message_summary_reminder"}) | THREAD_LEAD_PROMPTS
 # Delivery forwards these fences only when present (legacy rows lack them).
 _OPTIONAL_FENCES = frozenset({"spawn_delivery_failed", "gate_queue", "screen_lease_contended"})
 # Fences only the kind's registered guard checks; delivery forwards no wire field for them.
@@ -294,6 +296,7 @@ class OutboundNoticeQueue:
         self._receipt_cursor = {"tell": 0, "send": 0}
         self.thread_ledger = None
         self._guards: dict[str, Guard] = {}
+        self._input_checks: dict[str, Callable[..., None]] = {}
         self._terminal_callbacks: dict[str, TerminalCallback] = {}
         self._delivered_callbacks: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
         self._lock_factories: dict[str, LockFactory] = {}
@@ -311,7 +314,11 @@ class OutboundNoticeQueue:
         on_terminal: TerminalCallback | None = None,
         lock_factory: LockFactory | None = None,
         on_delivered: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        input_check: Callable[..., None] | None = None,
     ) -> None:
+        """`input_check` runs in the writer transaction before the paste; `<kind>_stale` drops the notice."""
+        if input_check is not None:
+            self._input_checks[kind] = input_check
         if guard is not None:
             self._guards[kind] = guard
         if on_terminal is not None:
@@ -705,10 +712,12 @@ class OutboundNoticeQueue:
                 if metadata.get("goal_tracking"):
                     message["_tracking_goal_notice"] = True
             if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
-                        "thread_delivery", "thread_lead_return"}:
+                        "thread_delivery", "thread_lead_return", "message_summary_reminder"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
                 message["_notification_answer_generation"] = metadata["root_generation"]
+            if kind in self._input_checks:
+                message["_thread_work_check"] = self._input_checks[kind]
             if kind in {"dispatch_no_reply", "assistant_filing_deferred"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
@@ -863,6 +872,9 @@ class OutboundNoticeQueue:
                 return "retry"
             if code == "thread_reply_superseded":
                 await self._terminal(row, code, "check the current reply duty", failure_code=code)
+                return "terminal"
+            if kind in self._input_checks and code == kind + "_stale":
+                await self._terminal(row, code, "no longer due")
                 return "terminal"
             if status_reminder and code == status_reminders.STALE:
                 await self._terminal(row, code, "retain pending status references")

@@ -903,3 +903,32 @@ def test_timeline_marks_only_an_operators_undelivered_message(tmp_path, monkeypa
         assert await marked() == ["other", "first"]
 
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_a_thread_is_not_served_as_a_chat(tmp_path, monkeypatch):
+    """A thread's events are stored under its name. Even a session of that name does not give them out."""
+    from test_advisor_rule_forward import operator
+    from test_thread_start import clients
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        args = await turn(h, SEAT_B, "visit")
+        await ledger.request("thread.append.v1", args, OPERATOR)
+        await filing.tick()
+        await native_event(h, SEAT_B, "Final answer", "assistant", "answer")
+        await filing.tick()
+        await filing.tick()
+        stored = await h.store.read_feature(lambda conn: [tuple(row) for row in conn.execute(
+            """SELECT json_extract(event_json,'$.text'),session_created_at FROM session_event_tail
+               WHERE stream_id=? ORDER BY event_id""", ("thread:" + args["thread_id"],))])
+        assert [text for text, _ in stored] == [args["input"], "Final answer"]
+        await h.store.open_session("thread", args["thread_id"], provider="composite", created_at=stored[0][1])
+        async with clients(h, tmp_path) as devices, operator(h, devices[0][1]) as client:
+            page = await client.rpc("request_stream_events", stream_id="thread:" + args["thread_id"])
+            assert (page["type"], page.get("error_code")) == ("request_stream_events.error", "unknown_session")
+            assert (await client.rpc("request_stream_events", stream_id=SEAT_B))["events"]
+
+    _run(tmp_path, journey, front_desk=True)

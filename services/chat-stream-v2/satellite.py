@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future
+from contextlib import contextmanager
 import threading
 import fnmatch
 import hashlib
@@ -67,6 +68,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 import websockets
 import chat_recovery
@@ -163,6 +165,10 @@ WS_MAX_SIZE = 4 * 1024 * 1024
 PUSH_EVENT_BYTES = 2 * 1024 * 1024
 #: What a record without an event still adds to the frame, as usage.
 PUSH_USAGE_RECORD_BYTES = 300
+#: A file that changed less than this ago may change again within the same timestamp.
+FILE_SETTLED_NS = 2_000_000_000
+#: A pass that takes longer logs where its time went.
+SLOW_PASS_S = 3.0
 DEFAULT_PANE_SCROLLBACK = 80
 MAX_PANE_CAPTURE_BYTES = 128 * 1024
 #: Floor on seconds between self-update ATTEMPTS, so a checkout that keeps
@@ -273,6 +279,8 @@ class _StreamTail:
     recovery_parent: dict = field(default_factory=dict)
     recovery_gap: str = ""
     partial_tail_bytes: int = 0
+    #: Never saved: identity, size and times of the file, and the (length, digest) pairs that matched under them.
+    matched: ClassVar[tuple | None] = None
 
 
 @dataclass(frozen=True)
@@ -509,7 +517,27 @@ def _git(checkout: str, *args: str, timeout: float = 60.0) -> subprocess.Complet
     )
 
 
+class _PassTimes:
+    """Where the time of one pass went. A part inside another one counts only for itself."""
+
+    def __init__(self):
+        self.began, self.inside, self.parts = time.monotonic(), 0.0, {}
+        self.hashed_files = self.hashed_bytes = self.sent_bytes = 0
+
+    @contextmanager
+    def part(self, name):
+        began, outside, self.inside = time.monotonic(), self.inside, 0.0
+        try:
+            yield
+        finally:
+            spent = time.monotonic() - began
+            self.parts[name] = self.parts.get(name, 0.0) + spent - self.inside
+            self.inside = outside + spent
+
+
 class Satellite:
+    _times = _PassTimes()  # `_session` takes a new one for each pass
+
     def __init__(self, config: SatelliteConfig | None = None) -> None:
         self.config = config or SatelliteConfig.from_env()
         self.sha = self._read_sha()
@@ -932,6 +960,31 @@ class Satellite:
                 digest.update(part)
         return digest.hexdigest()
 
+    def _digest(self, path, length):
+        with self._times.part('hash'):
+            digest = self._prefix_digest(path, length)
+        self._times.hashed_files += 1
+        self._times.hashed_bytes += length
+        return digest
+
+    def _prefix_matches(self, tail, length, digest):
+        """Whether the first `length` bytes still have this digest. The file is not read again while
+        nothing changed since it last matched, as long as it has nothing to send again: a resend
+        rests on the full hash alone."""
+        stat = os.stat(tail.path)
+        state = (tail.path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        known = tail.matched[1] if tail.matched and tail.matched[0] == state else frozenset()
+        live = self._tails.get(tail.session_name) is tail
+        finished = tail.recovery_range is None and tail.recovery_parent.get('end') == stat.st_size
+        if (live or finished) and (length, digest) in known:
+            return True
+        settled = time.time_ns() - stat.st_ctime_ns >= FILE_SETTLED_NS
+        if self._digest(tail.path, length) != digest:
+            return False
+        if settled:
+            tail.matched = (state, known | {(length, digest)})
+        return True
+
     def _load_chat_checkpoint(self):
         path = Path(os.path.expanduser(self.config.chat_checkpoint_path or DEFAULT_CHAT_CHECKPOINT_PATH))
         self._chat_checkpoint_path = path
@@ -1089,12 +1142,12 @@ class Satellite:
                 return
         size = os.path.getsize(tail.path)
         if tail.observed_size and (size < tail.observed_size or
-                self._prefix_digest(tail.path, tail.observed_size) != tail.observed_digest):
+                not self._prefix_matches(tail, tail.observed_size, tail.observed_digest)):
             tail.recovery_gap = 'source_truncated_or_changed'
             return
         if size != tail.observed_size or not tail.observed_digest:
             tail.observed_size = size
-            tail.observed_digest = self._prefix_digest(tail.path, size)
+            tail.observed_digest = self._digest(tail.path, size)
 
     def _settle_unproven(self, discovered):
         """Settle saved sources whose satellite stopped before their first proof.
@@ -1127,7 +1180,7 @@ class Satellite:
                     live is not None and (live.binding or live.path != tail.path)):
                 continue
             try:
-                if (self._prefix_digest(tail.path, tail.observed_size)
+                if (self._digest(tail.path, tail.observed_size)
                         != (tail.observed_digest or hashlib.sha256().hexdigest())):
                     continue
             except (OSError, ValueError):
@@ -1163,15 +1216,16 @@ class Satellite:
                         # Live ACKs may have moved farther ahead; replay that
                         # bridge through the shared dedupe sink for exact range continuity.
                         tail.offset = tail.recovery_parent['end']
-                        if self._prefix_digest(tail.path, tail.offset) != tail.recovery_parent['digest']:
+                        if not self._prefix_matches(tail, tail.offset, tail.recovery_parent['digest']):
                             tail.recovery_gap = 'recovery_prefix_changed'
                             continue
                     # Capture complete-record EOF once. Incomplete trailing bytes
                     # stay explicit/non-green and are never silently acknowledged.
-                    size = os.path.getsize(tail.path)
+                    # Only what this pass has hashed; later text gets a later range.
+                    size = tail.observed_size
                     with open(tail.path, 'rb') as f:
                         f.seek(max(0, size - self.config.max_read_bytes))
-                        suffix = f.read()
+                        suffix = f.read(min(size, self.config.max_read_bytes))
                     end = size - len(suffix) + suffix.rfind(b'\n') + 1
                     if end < tail.offset:
                         tail.recovery_gap = 'incomplete_source_record'
@@ -1181,11 +1235,12 @@ class Satellite:
                         continue  # retained identity at EOF; no empty range loop
                     tail.recovery_range_id = os.urandom(16).hex()
                     tail.recovery_range = {'start': tail.offset, 'end': end,
-                        'digest': self._prefix_digest(tail.path, end)}
+                        'digest': self._digest(tail.path, end)}
                     # Fixed range and original binding reach disk before wire.
-                    self._save_chat_checkpoint()
+                    with self._times.part('save'):
+                        self._save_chat_checkpoint()
                 fixed = tail.recovery_range
-                if self._prefix_digest(tail.path, fixed['end']) != fixed['digest']:
+                if not self._prefix_matches(tail, fixed['end'], fixed['digest']):
                     tail.recovery_gap = 'recovery_range_changed'
                     continue
                 if tail.offset >= fixed['end']:
@@ -1244,7 +1299,8 @@ class Satellite:
         self._usage_path_streams = {}
         self._pass_provenance = {}
         if discovered is None:
-            discovered = self._discover()
+            with self._times.part('find'):
+                discovered = self._discover()
         else:
             # Test/injected discovery is already the caller's explicit tmux
             # snapshot, including `{}` for an empty server.
@@ -1289,6 +1345,7 @@ class Satellite:
         self._pass_recovery = []
         self._pass_sources = []
         self._pass_chat_gaps = []
+        self._pass_places = {}  # how far this pass read each live chat itself
         self._pass_bytes, self._pass_only = 0, None
         self._pass_no += 1
         budget = self._collect_chat_recovery(budget, events, high_water)
@@ -1384,6 +1441,7 @@ class Satellite:
                 self._pass_chat_gaps.append({'stream_id': f'{self.config.host}:{name}',
                                              'reason': 'live_checkpoint_unproven'})
             budget -= (len(events) - n_before)
+            self._pass_places[name] = pending
             if stream_capped:
                 capped = True          # this stream hit the per-pass cap
                 if pending == st.offset:
@@ -1401,7 +1459,8 @@ class Satellite:
                 # offset may advance exactly as before without losing usage.
                 self._hold_pass(f"{self.config.host}:{name}")
                 self._queue_provenance(self._pass_provenance.get(f"{self.config.host}:{name}") or ())
-        self._save_chat_checkpoint()
+        with self._times.part('save'):
+            self._save_chat_checkpoint()
         try:
             self._collect_child_usage()
         except Exception as exc:  # child observation cannot interrupt parent delivery
@@ -1599,6 +1658,8 @@ class Satellite:
             return st.offset, False
         if st.recovery_range is not None:
             size = min(size, st.recovery_range['end'])
+        elif st.observed_digest:
+            size = min(size, st.observed_size)  # text after the hash waits, or a change of it would go unseen
         if not st.primed:
             # History horizon: on first read of this bind, start near EOF so a
             # long backlog never precedes current turns. A partial leading line
@@ -2055,7 +2116,8 @@ class Satellite:
                 sources.append((source, tail, tail.binding.get('checkpoint_id'),
                                 self._replay_offset(tail)))
         self._inflight_chat_sources = (rid, sources)
-        wire = json.dumps(frame)
+        with self._times.part('send'):
+            wire = json.dumps(frame)
         if len(wire) > WS_MAX_SIZE:
             # Like a push without an answer: no offset moves, and the next pass packs less.
             log.error("push not sent: %d bytes, limit %d, parts %s", len(wire), WS_MAX_SIZE,
@@ -2069,7 +2131,9 @@ class Satellite:
             self._push_bytes = max(self._pass_bytes // 2, 1)
             return None
         self._push_bytes = min(self._push_bytes * 2, PUSH_EVENT_BYTES)
-        await ws.send(wire)
+        with self._times.part('send'):
+            await ws.send(wire)
+        self._times.sent_bytes += len(wire)
         # Read frames until our reply arrives; the daemon fans broadcasts (incl.
         # our own chat.event echoes) to every client — those are ignored here.
         deadline = asyncio.get_running_loop().time() + self.config.ack_timeout_s
@@ -2210,7 +2274,9 @@ class Satellite:
                 and st.path in high_water
             ):
                 self._replay_offset(st)
-                st.offset = high_water[st.path]
+                # Another chat, or a resend, may have read further in the same file: that is not sent for this one.
+                places = getattr(self, '_pass_places', None)
+                st.offset = high_water[st.path] if places is None else min(high_water[st.path], places.get(name, st.offset))
         rid, sent = getattr(self, '_inflight_chat_sources', (None, []))
         if ack.get('request_id') != rid:
             sent = []
@@ -2274,7 +2340,8 @@ class Satellite:
                         tail.recovery_range, tail.recovery_range_id = None, ''
                         # Keep the original live-issued identity even when the
                         # source is closed. Later bytes get a new immutable range.
-        self._save_chat_checkpoint()
+        with self._times.part('save'):
+            self._save_chat_checkpoint()
         version = ack.get("version") if isinstance(ack.get("version"), dict) else {}
         if version.get("status") == "update_required":
             return str(version.get("target_sha") or "") or None
@@ -2421,8 +2488,10 @@ class Satellite:
             delay = cfg.interval_s
             if cfg.disabled:
                 continue           # kill switch: stay connected, push nothing
+            self._times = _PassTimes()
             if time.monotonic() - self._last_stats_at >= STATS_INTERVAL_S:
-                ack = await self._send_host_stats(ws)
+                with self._times.part('stats'):
+                    ack = await self._send_host_stats(ws)
                 stats_acknowledged = isinstance(ack, dict) and ack.get("type") == "host.stats.ok"
                 version = ack.get("version") if isinstance(ack, dict) else None
                 target = version.get("target_sha") if isinstance(version, dict) else None
@@ -2430,12 +2499,15 @@ class Satellite:
                     await asyncio.to_thread(self._maybe_update, str(target))
                 self._last_stats_at = time.monotonic()
             self._tick_held()
-            events, high_water, _capped = await asyncio.to_thread(self._collect)
+            with self._times.part('read'):
+                events, high_water, _capped = await asyncio.to_thread(self._collect)
             inventory = self._last_discovery_inventory
-            ack = await self._push_pass(ws, events, high_water, inventory=inventory)
+            with self._times.part('answer'):
+                ack = await self._push_pass(ws, events, high_water, inventory=inventory)
+                target = None if ack is None else self._apply_ack(ack, high_water)
+            self._log_slow_pass(len(events))
             if ack is None:
                 continue           # no ack: offsets unmoved, re-read next pass
-            target = self._apply_ack(ack, high_water)
             unfenced = ack.get("usage_unfenced")
             provenance = ack.get("usage_provenance")
             # Delivery state is applied above, unchanged. A partial service ACK
@@ -2455,6 +2527,20 @@ class Satellite:
             if target:
                 # Blocking git work (and a possible exec-restart) off the loop.
                 await asyncio.to_thread(self._maybe_update, target)
+
+    def _log_slow_pass(self, events) -> None:
+        """Times, counts and bytes only: no name, no path, no text."""
+        times = self._times
+        whole = time.monotonic() - times.began
+        if whole <= SLOW_PASS_S:
+            return
+        parts = {name: times.parts.get(name, 0.0) for name in ('stats', 'find', 'hash', 'read', 'save', 'send', 'answer')}
+        parts['rest'] = whole - sum(parts.values())
+        log.warning("slow pass: %.1f s, %s, seats=%d other_sources=%d resending=%d hashed_files=%d hashed_bytes=%d "
+                    "events=%d sent_bytes=%d", whole, ' '.join(f'{name}={spent:.2f}' for name, spent in parts.items()),
+                    len(self._tails), len(self._recovering),
+                    sum(tail.recovery_range is not None for tail in self._recovering.values()),
+                    times.hashed_files, times.hashed_bytes, events, times.sent_bytes)
 
     def _tick_held(self) -> None:
         now = time.monotonic()
