@@ -1392,16 +1392,24 @@ desk corrects before the lead acknowledges returns the message to the desk.
 A reply to any other line is an ordinary message for the desk to mark.
 Reminders and retro reports keep their own reply paths.
 
-The chat's session row has the capability `home_direct_reply_v1` only while
-such a reply can reach a lead: the route mode is `observe` or `on`, protected
-Home, V2 append, the `thread` kind, lead delivery, enforcement and strict publication are
-on, and the lead publish mode is `reply`. A change of a ledger setting updates
-it at once, any other change with the next periodic check. With it, send the
-reply as a Home message with `reply_to_message_id`. For a voice operation use
-`reply_to_message_id` in its `send_mandate`. Do not combine it with
-`reply_to_question_id`. In `off` replies keep their previous path, and a reply
-to a line without an input of its own fails with
-`assistant_explicit_reply_unresolved`.
+The chat advertises `home_direct_reply_v1` when protected Home, V2 append
+and the `thread` kind are on. The offer is independent of who can answer.
+Send once in Home with the exact `reply_to_message_id`. A voice operation
+keeps that ID in its `send_mandate`. Do not combine it with
+`reply_to_question_id`. If protected Home loses the offer, keep the draft
+and refuse the reply. Never redirect it to a native chat or a ledger append.
+
+The service records the proven thread at admission. A Home reply and its
+answers appear in Home and the linked thread, even in `off`, when the desk
+answers without a lead copy. An input sent inside the thread and its answers
+stay there. A standalone post keeps its own destination.
+
+A Home answer without an explicit label inherits one thread only when every
+input it answers still proves that same thread. A combined answer names the
+thread without quoting one input. An explicit correction or removal on the
+answer takes precedence. A new reply to an inherited answer has its own
+association. Correcting the older input changes the older answer's label
+without moving that new reply or its duty.
 
 ### Deliver messages to a thread lead
 
@@ -2228,8 +2236,14 @@ into `include_thread_origins: true` on `request_stream_events`. The optional
 sequence. A user input has `direction: "for"` and ordered distinct accessible
 ordinary `thread_ids`. The legacy `thread_id` scalar is present only for a
 genuine sole destination (legacy ordinary single origins may contain just that
-scalar). A publication with `direction: "from"` has one `thread_id`. An exact,
-visible, sole matching parent may additionally include `parent` with
+scalar). A publication with `direction: "from"` has one `thread_id`. Its
+authorized history row can also include `title`, the current registry name
+of that same ordinary thread. Clients use the ID as the link. They can show
+the name and Open immediately, while a separate read checks the reply
+destination. A title never grants permission to reply. Older rows without
+a title continue to use the separate lookup.
+
+An exact, visible, sole matching parent may additionally include `parent` with
 `stream_id`, `message_id`, `daemon_seq` and `preview`, normalized to one line
 and limited to 160 Unicode codepoints including an ellipsis. Multiple or
 mismatched parents and posts without a matching parent omit the quote.
@@ -2266,11 +2280,23 @@ original receipt without reapplying the association.
 The authorized primary operator receives metadata-free
 `assistant.thread_origins.changed` with `stream_id` after a committed
 classification or correction, an explicit publication or a relevant ledger
-change. A publication also arrives through the existing `chat.event`. Clients
-invalidate loaded origins on these signals, access/inventory change and
-reconnect. Re-read exact loaded history windows using the existing exclusive
+change. A publication also arrives through the existing `chat.event`.
+Only the opted-in history response supplies its origin and name. Clients
+read the loaded history windows again using the existing exclusive
 `before_daemon_seq` and limit. A fresh accepted event replaces its optional
 origin entirely, including omission after clearance or access loss.
+
+An explicit `refresh_only: true` lets clients keep the last authorized
+label until the replacement history arrives. They discard older pending
+results. A rename, lane move or additional publication can use this flag.
+For an ordinary filing the ledger compares existing thread tags and Home
+links inside the write transaction. Replacing a link or making a previously
+unique destination ambiguous requires immediate withdrawal, even on a
+first classification.
+Without this flag, clients retire the evidence immediately. A refusal,
+redacted overview or change of reader also removes the affected labels.
+An ordinary lane inventory update can change the decoration without
+requiring another history request.
 The signal also follows a rename and a move to another home lane, but not a
 write that changes neither. Finishing, parking, reopening, a lane's color and
 a new lead send none. Neither does a publication whose tags also file the
@@ -3053,6 +3079,27 @@ client looks up the original request, and after repeated matching unknown
 results it may replay that saved frame under the same ID, as described in
 [Start and settle a V2 request](#start-and-settle-a-v2-request).
 
+### All pending on Web
+
+Open **Threads → All pending** for every pending decision. **Needs you**
+counts unanswered questions. **Review** counts ready recommendations. The
+ordinary list previews two recommendations and keeps Recent and Lanes.
+Expand a row to answer, or open its chat for context. Both use the same
+question card and draft. Select an option, add any note, then press Send.
+
+A recommendation appears only when the service offers a close the operator
+asked to review first, a proposed return date or a merge. Check the survivor
+and linked work before choosing a merge. Any words on a recommendation go
+to the lead as feedback, together with the choice. They authorize no change.
+**Not now** dismisses that suggestion until the facts change. **View
+suggestion** reopens it in chat. **Keep open** puts the thread on hold.
+**Release hold** requests a fresh review. Questions remain available on hold.
+
+The scoped Web bridge sends one `thread_ledger.thread.review.answer` with
+the observed revision and a stable request ID. A changed thread requires a
+fresh decision. An unconfirmed answer can be retried explicitly. Suggestions
+come from the contextual thread read and create no extra notification.
+
 ### Ordinary thread detail on Web
 
 The registered Chat and ledger transcript detail show one conversation. The
@@ -3106,8 +3153,14 @@ returns to the preceding filter and reading position in the panel. For registere
 Chat, original saved USER request identities and daemon reply sequences bind
 the rendered rows within their verified stream and generation.
 
-Open questions require both a current contextual `waiting_for_operator` ID
-and an authorized open prompt row; tapping rechecks that question. Accepted
+An open conversation shows questions from its current contextual
+`waiting_for_operator` IDs and authorized open prompt rows. A finished
+thread can still have an unanswered question. It must be canonical and
+unmerged, and its live `rolling.question_ids` must include that question.
+Send checks the current thread and exact open `prompt.status` identity
+again. Answering a question grants no permission to send a chat message.
+
+Accepted
 designs require matching `design_review` and approved `design_result`
 milestones, and a unique verified catalog project retaining the revision.
 On tap, the original `prompt.status` review must identify the selected thread,

@@ -958,6 +958,159 @@ def test_one_final_answers_queued_messages_that_an_agent_quotes(tmp_path, monkey
     _run(tmp_path, journey, front_desk=True)
 
 
+async def ambiguous_native_turn(c):
+    """Three claims, one unverified input and one real final. No implicit coverage."""
+    for key in ("a", "b", "c"):
+        assert (await c.send(key))["submission_confirmed"]
+        await c.filing.tick()
+        if key == "a":
+            await c.ingest("An input nobody claims", "unclaimed")
+    event = await c.final()
+    for _ in range(2):
+        await c.filing.tick()
+    assert await c.states() == dict.fromkeys("abc", "waiting")
+    assert not await c.links() and await c.blocked()
+    return event
+
+
+def test_past_native_blocker_is_separate_from_pending_replies(tmp_path, monkeypatch):
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            auth = dict(token_verified=True, stream_id=c.sid, session_generation=c.chat["generation"])
+
+            async def pending():
+                return await c.ledger.request(PENDING, dict(thread_id=c.tid), auth)
+
+            await ambiguous_native_turn(c)
+            view = await pending()
+            assert view["reply_sets"] == [] and view["next_cursor"] is None
+            assert view["native_review_required"] is True
+            assert "review_evidence" not in view
+            await c.ledger.request("thread.reconcile-replies", dict(mode="hold"), c.desk)
+            assert await c.states() == dict.fromkeys("abc", "no_reply")
+            await c.restart()
+            assert (await c.send("live"))["submission_confirmed"]
+            await c.filing.tick()
+            view = await pending()
+            group, = view["reply_sets"]
+            assert group["kind"] == "native" and group["members"] == ["live"]
+            assert view["native_review_required"] is True and "review_evidence" not in view
+            event = await c.final("live-final")
+            await c.filing.tick()
+            assert await c.links() == {"live": event} and await c.blocked()
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_only_desk_preview_exposes_native_review_evidence(tmp_path, monkeypatch):
+    import thread_native
+    import thread_tags as tags
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as c:
+            auth = dict(token_verified=True, stream_id=c.sid, session_generation=c.chat["generation"])
+            verb = "thread.reconcile-replies"
+
+            async def reconcile(mode, **extra):
+                return await c.ledger.request(verb, dict(mode=mode, **extra), c.desk)
+
+            event = await ambiguous_native_turn(c)
+            with pytest.raises(ValueError, match="unauthorized"):
+                await c.ledger.request(verb, dict(mode="preview"), auth)
+            assert "review_evidence" not in await reconcile("apply")
+            assert not await c.links() and await c.blocked()
+
+            def evidence(conn):
+                target = tags.bound_event(conn, event)
+                result = []
+                for key in "abc":
+                    receipts, user = thread_native._proof(conn, c.sid, key)
+                    receipt = next(r for r in receipts if tags.proven_receipt(r))
+                    result.append(dict(stream=c.sid, thread=c.tid, generation=c.chat["generation"],
+                                       birth=user["session_created_at"], request_id=key,
+                                       receipt_row=receipt["receipt_rowid"], receipt_id=receipt["receipt_id"],
+                                       user=dict(id=user["event_id"], body_sha256=thread_native.body_hash(user)),
+                                       final=dict(id=event, body_sha256=thread_native.body_hash(target))))
+                return result
+
+            rows = await h.store.read_history(evidence)
+            preview = await reconcile("preview", limit=1)
+            assert not preview["changed"] and preview["unresolved"] == [dict(stream=c.sid, request_id="a")]
+            assert preview["review_evidence"] == rows[:1]
+            tail = await reconcile("preview", cursor=preview["next_cursor"])
+            assert tail["review_evidence"] == rows[1:] and not await c.links()
+            # Individual references cannot be submitted as a reviewed group.
+            with pytest.raises(ValueError, match="manifest_invalid"):
+                await reconcile("apply", manifest=rows[0])
+            scope = ("stream", "thread", "generation", "birth")
+            manifest = {k: rows[0][k] for k in scope}
+            manifest["members"] = [{k: v for k, v in row.items() if k not in scope} for row in rows]
+            checked, = (await reconcile("preview", manifest=manifest))["changed"]
+            assert checked == dict(event_id=event, members=list("abc"), preserved=[])
+            assert not await c.links() and await c.blocked()
+            await reconcile("apply", manifest=manifest)
+            assert await c.links() == dict.fromkeys("abc", event) and not await c.blocked()
+            assert (await c.send("live"))["submission_confirmed"]
+            await c.filing.tick()
+            assert not (await reconcile("preview")).get("review_evidence")
+            view = await c.ledger.request(PENDING, dict(thread_id=c.tid), auth)
+            assert not view.get("native_review_required") and view["reply_sets"][0]["members"] == ["live"]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_desk_finish_names_only_the_blocking_native_requests(tmp_path, monkeypatch):
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_direct import native_event
+    from test_thread_expected_chat import send, thread
+    from test_thread_record import rpc, show
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            before = (await show(h, h.thread))["revision"]
+            for key in "abc":
+                sent = await send(h, key, text="Question " + key)
+                assert sent.get("delivery") == "landed", sent
+                await h.filing.tick()
+                if key == "a":
+                    await native_event(h, SEAT_B, "An input nobody claims", "user", "unclaimed")
+            await native_event(h, SEAT_B, "Answer", "assistant", "final")
+            for _ in range(2):
+                await h.filing.tick()
+
+            def pending(conn):
+                return dict(conn.execute("""SELECT subject_id,reply_state FROM v2_thread_filing_state
+                    WHERE source='reply' AND subject_stream=?""", (SEAT_B,)))
+
+            assert await h.store.read_feature(pending) == dict.fromkeys("abc", "waiting")
+            current = (await show(h, h.thread))["revision"]
+            assert current != before
+
+            async def refused(caller, revision):
+                with pytest.raises(VerbError) as error:
+                    await rpc(h, "thread.finish", caller, thread_id=h.thread, request_id="finish",
+                              reason="Operator cleanup", ruling_message_id="a", expected_revision=revision)
+                return error.value
+
+            denied = await refused(seat(h, SEAT_B), current)
+            assert denied.code == "thread_ledger_unauthorized" and str(denied) == denied.code
+            stale = await refused(h.desk, before)
+            assert stale.code == "thread_revision_conflict" and str(stale) == stale.code
+            blocked = await refused(h.desk, current)
+            assert blocked.code == "thread_pending_reply"
+            assert (await show(h, h.thread))["revision"] == current
+            assert await h.store.read_feature(pending) == dict.fromkeys("abc", "waiting")
+            assert not await h.store.read_feature(lambda conn: conn.execute(
+                "SELECT 1 FROM v2_thread_native_members WHERE stream=?", (SEAT_B,)).fetchone())
+            assert str(blocked) == 'thread_pending_reply: blocking_message_ids=["a","b","c"]'
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_reconcile_settles_an_older_turn_without_a_manifest(tmp_path, monkeypatch):
     file_store(tmp_path, monkeypatch)
 

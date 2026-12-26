@@ -243,6 +243,28 @@ def _parent(conn, stream, identity, payload, event):
 
 
 
+def _inherited_thread(conn, stream, message, sequence, payload):
+    """All recorded members must still prove the same single Home association."""
+    anchor = payload.get("reply_to_message_id")
+    if not anchor:
+        return None
+    sources = thread_home_route.answer_sources(conn, stream, message, sequence)
+    members = payload.get("reply_to_message_ids", [anchor])
+    if (not sources or not isinstance(members, list) or anchor not in members
+            or len(sources) != len(members) or {row[0] for row in sources} != set(members)):
+        return None
+    identity = None
+    for parent, event_id in sources:
+        if event_id is None:
+            return None
+        destinations = linked_ids(conn, stream, parent, event_id)
+        if (len(destinations) != 1 or identity is not None and destinations[0] != identity
+                or not _proved_input(conn, stream, parent, event_id, home=True)):
+            return None
+        identity = destinations[0]
+    return identity
+
+
 def _publication(conn, stream, message, sequence):
     proof = _publication_proof(conn, stream, message, sequence)
     if proof is None:
@@ -252,9 +274,9 @@ def _publication(conn, stream, message, sequence):
     raw = event["raw"]
     if _home_publication(conn, stream, message, sequence, proof):
         ids = linked_ids(conn, stream, message, sequence)
-        if len(ids) != 1 or not _accessible(conn, stream, ids[0]):
+        identity = ids[0] if len(ids) == 1 else _inherited_thread(conn, stream, message, sequence, payload)
+        if not identity or not _accessible(conn, stream, identity):
             return None
-        identity = ids[0]
     else:
         if (not isinstance(writer, dict) or set(writer) != {"stream_id", "generation"}
                 or not all(isinstance(value, str) and value for value in writer.values())
@@ -285,6 +307,12 @@ def _annotate(conn, stream, page):
                         origin["duty"] = {key: current["duty"][key] for key in ("state", "revision")}
                 elif event.get("kind") == "ASSIST_TEXT":
                     origin = _publication(conn, stream, identity, sequence)
+                    if origin:
+                        # The publication proves the destination. Its saved name can be obsolete.
+                        current = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?",
+                                               (stream, origin["thread_id"])).fetchone()
+                        if current:
+                            origin["title"] = thread_registry._title(current["title"])
             except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
                     sqlite3.Error, RetentionError):
                 # A malformed or unavailable proof concerns only this occurrence.

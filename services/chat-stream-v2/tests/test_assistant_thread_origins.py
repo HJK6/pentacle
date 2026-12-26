@@ -175,7 +175,7 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                     assert plain.get("event_id"), plain
 
                 expected = {"classified": {"direction": "for", "thread_id": first},
-                            pub: {"direction": "from", "thread_id": first}}
+                            pub: {"direction": "from", "thread_id": first, "title": "First"}}
                 base = await history(client)
                 assert direction(base) == {}
                 tagged = await history(client, include_thread_origins=True)
@@ -286,7 +286,11 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                                             before_daemon_seq=target["daemon_seq"] + 1, limit=1)
                     assert page["events"] == [target]
 
+                # A second destination can withdraw a formerly unique parent link.
+                h.composite.broadcast.reset_mock()
                 await rpc(h, "tag.add", **subject, tag="thread:" + other)
+                h.composite.broadcast.assert_any_await(
+                    {"type": "assistant.thread_origins.changed", "stream_id": COMPOSITE_CHAT})
                 assert direction(await history(client, include_thread_origins=True)) == {
                     "classified": {"direction": "for", "thread_ids": [first, other]},
                     pub: expected[pub]}
@@ -307,6 +311,7 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                 assert direction(await history(client, include_thread_origins=True)) == {pub: expected[pub]}
                 await rpc(h, "tag.add", **subject, tag="thread:" + other)
                 await rpc(h, "thread.rename", thread_id=first, title="Renamed")
+                expected[pub]["title"] = "Renamed"
                 await rpc(h, "thread.lead.clear", desk, thread_id=first)
                 assert direction(await history(client, include_thread_origins=True)) == expected
                 async with operator(h, phone) as reconnected:
@@ -401,7 +406,7 @@ def test_explicit_home_associations_and_correction(tmp_path, monkeypatch):
                     published = await desk("assistant.publish", **answer)
                     assert published.get("event_id"), published
                     key = "publication:" + published["publication_key"]
-                    expected = {"direction": "from", "thread_id": first, "parent": {
+                    expected = {"direction": "from", "thread_id": first, "title": "First", "parent": {
                         "stream_id": COMPOSITE_CHAT, "message_id": "home-labelled",
                         "daemon_seq": route["event_id"], "preview": "What comes next?"}}
                     assert direction(await history(client, include_thread_origins=True))[key] == expected
@@ -418,7 +423,7 @@ def test_explicit_home_associations_and_correction(tmp_path, monkeypatch):
                     assert updated["revision"] == 2, updated
                     assert direction(await history(client, include_thread_origins=True)) == {
                         "home-labelled": {"direction": "for", "thread_ids": [second, first]},
-                        key: {"direction": "from", "thread_id": first}}
+                        key: {"direction": "from", "thread_id": first, "title": "First"}}
                     assert (await desk("assistant.classify", **correction))["revision"] == 2
                     assert (await desk("assistant.classify", **classify))["status"] == "replayed"
                     assert direction(await history(client, include_thread_origins=True))["home-labelled"] == {
@@ -484,7 +489,7 @@ def association_unrelated_state(conn):
             for name in tables}
 
 
-def test_home_association_cli_migration_rotation_and_exact_retry(tmp_path, monkeypatch):
+def test_home_association_cli_migration_rotation_and_exact_retry(tmp_path, monkeypatch, record_property):
     from store import Store
     from store_routing import initialize_about_links
     from test_thread_cutover import cutoff
@@ -578,15 +583,27 @@ def test_home_association_cli_migration_rotation_and_exact_retry(tmp_path, monke
                 classify = classify_args(row, "new-pass", [first])
                 _, scoped_token = h.server.operator_credential_registry.issue("pentacle-mobile", scope={"stream": COMPOSITE_CHAT})
                 async with operator(h, scoped_token) as scoped:
+                    first_notice = len(client.received)
                     committed = await about_cli(h, SEAT_A, "classify", *classify)
                     assert committed["status"] == "committed"
                     assert committed["receipt"]["classification"] == {"new-home": {"tags": ["thread:" + home]}}
                     assert direction(await history(scoped, include_thread_origins=True)) == {}
                     assert not any(json.loads(frame).get("type") == "assistant.thread_origins.changed" for frame in scoped.received)
                 assert direction(await history(client, include_thread_origins=True))["new-home"]["thread_id"] == first
-                assert {"type": "assistant.thread_origins.changed", "stream_id": COMPOSITE_CHAT} in [json.loads(frame) for frame in client.received]
+                changed = {"type": "assistant.thread_origins.changed", "stream_id": COMPOSITE_CHAT}
+                def notices(start):
+                    return [frame for frame in map(json.loads, client.received[start:]) if frame.get("type") == changed["type"]]
+
+                notice, = notices(first_notice)
+                assert notice in (changed, {**changed, "refresh_only": True})
+                # The client regression consumes the actual first filing, on its own synthetic stream.
+                record_property("first_filing", json.dumps({k: v for k, v in notice.items() if k != "stream_id"}))
+                assert notice == {**changed, "refresh_only": True}
+                replay_start = len(client.received)
                 again = await about_cli(h, SEAT_A, "classify", *classify)
                 assert again["status"] == "replayed" and again["receipt"] == committed["receipt"]
+                await history(client, include_thread_origins=True)
+                assert notices(replay_start) == [notice]
                 await about_cli(h, SEAT_A, "classify", *classify_args(row, "new-pass", [second]),
                                 error="assistant_classify_conflict")
 
@@ -594,11 +611,13 @@ def test_home_association_cli_migration_rotation_and_exact_retry(tmp_path, monke
                 await about_cli(h, SEAT_A, "publish", *publish_args(row, third), error="assistant_about_target_unavailable")
                 assert await h.store.submit(association_unrelated_state) == before
                 answer = publish_args(row, first)
+                start = len(client.received)
                 published = await about_cli(h, SEAT_A, "publish", *answer)
                 key = "publication:" + published["publication_key"]
                 result = await history(client, include_thread_origins=True, limit=1)
                 assert len(result) == 1 and result[0]["message_id"] == key
-                assert direction(result)[key] == {"direction": "from", "thread_id": first,
+                assert {**changed, "refresh_only": True} in list(map(json.loads, client.received[start:]))
+                assert direction(result)[key] == {"direction": "from", "thread_id": first, "title": "First",
                     "parent": {"stream_id": COMPOSITE_CHAT, "message_id": "new-home", "daemon_seq": row["event_id"],
                                "preview": " ".join(body.split())[:159] + "…"}}
                 assert (await about_cli(h, SEAT_A, "pending-replies", "--about-message-id", key))["revision"] == 1
@@ -609,15 +628,20 @@ def test_home_association_cli_migration_rotation_and_exact_retry(tmp_path, monke
                         conn.execute("UPDATE v2_assistant_composite_routes SET delivery_state=? WHERE stream_id=? AND input_identity='new-home'",
                                      (state, COMPOSITE_CHAT))
                 await h.store.submit(lambda conn: lost_parent(conn, "failed"))
-                assert direction(await history(client, include_thread_origins=True)) == {key: {"direction": "from", "thread_id": first}}
+                assert direction(await history(client, include_thread_origins=True)) == {
+                    key: {"direction": "from", "thread_id": first, "title": "First"}}
                 await h.store.submit(lambda conn: lost_parent(conn, "landed"))
 
                 before = await h.store.submit(association_unrelated_state)
                 clear = correct_args("clear-answer", key, 1, [])
+                start = len(client.received)
                 assert (await about_cli(h, SEAT_A, "classify", *clear))["revision"] == 2
                 assert key not in direction(await history(client, include_thread_origins=True))
+                assert changed in list(map(json.loads, client.received[start:]))
+                retry_start = len(client.received)
                 assert (await about_cli(h, SEAT_A, "publish", *answer))["duplicate"]
                 assert key not in direction(await history(client, include_thread_origins=True))
+                assert notices(retry_start) == [notice]
                 assert await h.store.submit(association_unrelated_state) == before
 
                 await h.move_to_b()
@@ -705,7 +729,7 @@ def test_home_multi_parent_keeps_independent_answer_label(tmp_path, monkeypatch)
                     published = await desk("assistant.publish", **answer)
                     assert published.get("event_id"), published
                     key = "publication:" + published["publication_key"]
-                    answer_origin = {"direction": "from", "thread_id": first}
+                    answer_origin = {"direction": "from", "thread_id": first, "title": "First"}
                     # Both exact parents have the matching sole destination.
                     # The absence of a quote must come from the multiple-parent proof.
                     assert direction(await history(client, include_thread_origins=True)) == {**both_parents, key: answer_origin}
@@ -735,7 +759,10 @@ def test_home_multi_parent_keeps_independent_answer_label(tmp_path, monkeypatch)
                     assert direction(await history(client, include_thread_origins=True)) == {
                         "parent-a": {"direction": "for", "thread_ids": [second, first]},
                         "parent-b": both_parents["parent-b"], "plain-home": both_parents["parent-b"],
-                        key: answer_origin}
+                        key: answer_origin,
+                        "publication:" + plain_answer["request_id"]: {
+                            **answer_origin, "parent": {"stream_id": COMPOSITE_CHAT, "message_id": "plain-home",
+                                                       "daemon_seq": plain["event_id"], "preview": "Unlabelled Home"}}}
                     # Revoke one destination between candidate and confirm reads.
                     original = h.store.read_feature
                     revoked = False

@@ -16,6 +16,11 @@ def initialize(conn):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(v2_thread_review_jobs)")}
     if "quiet_due" not in columns:
         conn.execute("ALTER TABLE v2_thread_review_jobs ADD COLUMN quiet_due TEXT")
+    if "waiting_for_idle" not in columns:
+        conn.execute("ALTER TABLE v2_thread_review_jobs ADD COLUMN waiting_for_idle INTEGER NOT NULL DEFAULT 0")
+    # An idle transition can occur while the process is down.
+    if tags.setting(conn, tags.ROLLING) == "on":
+        conn.execute("UPDATE v2_thread_review_jobs SET dirty=1 WHERE waiting_for_idle=1")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_review_quiet
         ON v2_thread_review_jobs(quiet_due) WHERE quiet_due IS NOT NULL""")
     # Keep the claim after outbox retention. Removing a resolved item from a
@@ -153,9 +158,9 @@ def reconcile(conn, ledger, identity, desk, owner, now):
     import thread_review_events as events
     import thread_status_reminders as reminders
 
-    def schedule(at=None):
-        conn.execute("UPDATE v2_thread_review_jobs SET quiet_due=? WHERE thread_id=?",
-                     (tags.timestamp(at) if at else None, identity))
+    def schedule(at=None, *, wait_for_idle=False):
+        conn.execute("UPDATE v2_thread_review_jobs SET quiet_due=?,waiting_for_idle=? WHERE thread_id=?",
+                     (tags.timestamp(at) if at else None, wait_for_idle, identity))
 
     schedule()
     if review._kept_open(review._record(conn, identity), now):
@@ -181,18 +186,22 @@ def reconcile(conn, ledger, identity, desk, owner, now):
     if awaiting_delivery:
         # Filing can precede consumption in the notification store. Delivery
         # or startup recovery may then finish without another ledger event.
-        # Keep only this thread due until the verified answer changes state.
-        schedule(now + timedelta(minutes=1))
+        # Double the recovery interval with elapsed time past the quiet
+        # deadline. A stalled delivery must not keep a minute timer forever.
+        delay = min(timedelta(hours=1), max(timedelta(minutes=1), now - due))
+        schedule(now + delay)
     if not owner:
         for key in sorted(missing.keys() - claimed.keys()):
             events.notice(conn, identity, desk, "no_lead", key, "No live lead. Read remaining work in thread status.")
         return
     stream, generation = owner
     items = coverage.pending(conn, ledger, identity, stream, history, unclaimed=True, limit=None, strict=True)
-    if not items and missing.keys() <= claimed.keys():
+    actionable = bool(items or missing.keys() - claimed.keys())
+    if (actionable or awaiting_delivery) and working(ledger, stream):
+        # Idle wakes only a deferred job, even without a qualifying final.
+        schedule(wait_for_idle=True)
         return
-    if working(ledger, stream):
-        schedule(now + timedelta(minutes=1))
+    if not actionable:
         return
     lead = reminders._lead(conn, ledger, stream, generation)
     if lead and lead[0] == identity:

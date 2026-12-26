@@ -88,11 +88,26 @@ portable synthetic HTTP sink's idempotency is not private-provider idempotency.
 
 ## Request-owned diagnostics and validation
 
-`request_store_diag` logs only connection ID, completed Store call count, total
-queue wait and callback execution milliseconds for that request's context.
-Concurrent requests have separate aggregates; completed contexts reject updates
-from tasks that outlive their originating request. These diagnostics do not
-change RPC authorization, admission, time budgets or response payloads.
+For connection requests taking more than one second, `request_store_diag`
+records the connection ID, a registered action of at most 64 bytes or
+`unknown`, and elapsed milliseconds. Contextual overview and open attention
+lists have fixed suffixes. Ledger read names carry the same distinctions.
+Request IDs, thread IDs, arguments and file paths stay out of these fields.
+
+`store_calls`, `store_queue_ms` and `store_execution_ms` cover calls completed
+in that request's context on the writer, history and slow readers. The fast
+feature reader and advisory reader are excluded. Late completions cannot
+update a closed context. Zero calls can therefore accompany a database wait.
+`process_cpu_ms` covers all threads during dispatch and can exceed elapsed
+time. It cannot identify which thread used the CPU.
+
+`checkpoint_overlap` is `unknown` because automatic SQLite checkpoints have
+no observer here. For a file-backed store, `main_db_mtime_in_window` reports
+whether the observed main database modification time fell inside the request
+interval. A later timestamp, unavailable sample or reversed interval gives
+`unknown`. Neither value establishes checkpoint activity. One background
+metadata lookup may run at a time. The reply proceeds independently and the
+log uses `unknown` if the lookup is busy or takes more than 100 ms.
 
 ## Named Store calls
 

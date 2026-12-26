@@ -141,6 +141,70 @@ invalid board exits nonzero with the affected design and node.
 node scripts/design-library.cjs board --drop /private/design-drop
 ```
 
+## Theme styles for mock-ups
+
+Start with the actual components, icons and font files. Generate CSS for the
+view's surface and include it in the offline payload before reindexing.
+
+```sh
+node lib/design_styles.cjs pentacle mobile > "$DROP/payload/roles.css"
+```
+
+```html
+<html data-theme="cosmic">
+  <head><link rel="stylesheet" href="roles.css"></head>
+  <body>
+    <h1 data-design-role="title">Configure agent</h1>
+    <p data-design-role="body">Choose a model</p>
+    <button data-design-role="button">Start agent</button>
+  </body>
+</html>
+```
+
+Changing `data-theme` on the root switches the same text between `dark`,
+`light` and `cosmic`. Load the custom fonts with local `@font-face` rules.
+Tag the relevant text in the existing controls. On Web these roles follow
+`.card-title`, `body` and `.start` in the [Web stylesheet](../renderer/next/style.css).
+On mobile they follow the Summon sheet title, shared body scale in Rajdhani
+medium and the sheet's submit text, including its actual ink colour.
+
+Projects named `pentacle` or starting with `pentacle-` share these definitions.
+Other projects can opt in with a writer-owned `lib/design_styles/<project>.json`.
+Use the surface, theme and role as keys, for example
+`{"web":{"paper":{"body":{"font":"serif","size":16,"color":"#112233"}}}}`.
+Keep the source outside the submitted mock. For a mobile style change regenerate
+the derived values from a reviewed app revision and review the diff.
+
+```sh
+node scripts/design-mobile-styles.cjs "$MOBILE_REPO" "$REVISION" > mobile-styles.tmp &&
+  mv mobile-styles.tmp lib/design_mobile.json
+```
+
+Publish measures the initially visible text in tagged parts, including nested
+labels. The first discrepancy names the screen and what to fix. A new screen
+with visible text needs at least one tagged part. If the selected screen has
+tags in its saved markup, keep at least one visible role in edits that show text.
+Reselecting a retained revision through publish uses the
+same comparison with the current selection. Explicit rollback and reading
+older boards are unchanged. Direct writers use
+`await library.publishCheckedRevision({dir, library: root})` after finalizing.
+
+Check `parity.warnings` in the publish result. An older unmarked screen can
+still be edited. An edit can also lose tags that a script added at runtime.
+In either case, if visible text has no visible role, name the affected screen
+and copy its warning verbatim into the review question.
+
+> Not checked: this screen has no design parts marked
+
+Mark the parts and publish again before describing the design as a match.
+The parity counts cover layout. Reusing an unchanged screen carries forward
+its previous review status and gives no new evidence of a style match.
+
+Before sharing, compare the mock beside a current app capture from the phone
+release walk or Web gate at the same size, theme and state. Refresh a stale
+capture. Check spacing, symbols and the steps through the interaction by eye.
+The style check covers the initial screen and does not replay the flow.
+
 ## Prepare and publish
 
 Install the repository development dependencies and Playwright's recording
@@ -174,7 +238,8 @@ flows, checks horizontal content edges in Chrome and WKWebView, verifies
 content hashes, installs an immutable revision and atomically selects it last.
 The parity check measures new or changed prepared screens before selection; it
 leaves a screen out only when the currently selected verified revision has the
-same ID with the same prepared page bytes, viewport and ready selector. A new
+same ID with the same prepared page bytes, viewport and ready selector.
+For projects with style definitions the surface must also match. A new
 recorder or browser alone compares nothing again. Reselecting an older revision
 checks its changed screens first. A mismatch or failed check preserves current. Failed flows preserve current. Incomplete drops remain indexed
 drafts and never select current. A complete drop with any `incomplete` view, from

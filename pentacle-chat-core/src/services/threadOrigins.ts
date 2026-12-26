@@ -3,7 +3,7 @@ import { decodeMessageDuty } from './messageDuty';
 
 export type ThreadOrigin =
   | { direction: 'for'; threadIds: readonly string[]; duty?: { state: PentacleMessageDutyState | null; revision: number } }
-  | { direction: 'from'; threadId: string; parent?: {
+  | { direction: 'from'; threadId: string; title?: string; parent?: {
       streamId: string; messageId: string; daemonSeq: number; preview: string;
     } };
 
@@ -29,7 +29,10 @@ export function decodeThreadOrigin(event: PentacleEvent): ThreadOrigin | undefin
   }
   if (event.kind !== 'ASSIST_TEXT' || origin.direction !== 'from' ||
       !validId(origin.thread_id) || origin.thread_ids !== undefined) return;
-  const label = { direction: 'from' as const, threadId: origin.thread_id };
+  // A title is display evidence on a proven publication, never a reply grant.
+  const title = origin.title;
+  const label = { direction: 'from' as const, threadId: origin.thread_id,
+    ...(typeof title === 'string' && title.trim() && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(title) && { title }) };
   const p = origin.parent;
   const replies = event.reply_to_message_ids ?? event.raw.reply_to_message_ids;
   if (!object(p) || p.stream_id !== event.stream_id || !event.reply_to_message_id ||

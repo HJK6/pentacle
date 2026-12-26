@@ -72,6 +72,7 @@ No state is told apart by colour alone. Working, idle, queued, sending, sent, fa
 
 ## Mock-ups
 
+- Use the [Design library’s theme styles](design-library.md#theme-styles-for-mock-ups) for tagged text. The generated mobile data follows the app source. Regenerate it instead of editing it.
 - Build a mock-up from the production values: load the token block, the fonts and the icon tables from the files above, or copy them whole from the current revision. Hand-drawn stand-ins for an existing icon or colour are a defect.
 - State which theme each screen shows. Show the default theme of the surface unless the design is about another one.
 - Publish through the [Design library](design-library.md). A design that needs a new token, icon or timing says so, and the change that builds it adds the value to the owning file.

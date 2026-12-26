@@ -50,12 +50,16 @@ function ensureDraft(drafts, streamId, questionSig) {
   return drafts[streamId];
 }
 
+function acceptsWords(item) {
+  return item.card?.subkind !== 'secret';
+}
+
 function answerHasContent(answer) {
-  if (!answer) return false;
-  if (Number.isFinite(Number(answer.optionIndex)) && Number(answer.optionIndex) > 0) return true;
-  if (Array.isArray(answer.optionIndices) && answer.optionIndices.length > 0) return true;
-  if (typeof answer.text === 'string' && answer.text.trim()) return true;
-  return false;
+  return answerHasSelection(answer) || !!answer?.text?.trim() || !!answer?.code?.trim();
+}
+
+function codeInput(item) {
+  return acceptsWords(item) && item.card?.input?.type === 'code';
 }
 
 function answerHasSelection(answer) {
@@ -83,6 +87,10 @@ function buildAnswersForQuestion(question, draft) {
       answer.selectedOptionValue = optionValueForIndex(item, selected);
       answer.selectedOptionValues = [answer.selectedOptionValue];
     }
+    if (!acceptsWords(item)) return answer;
+    if (codeInput(item) && raw.code?.trim()) {
+      return item.customText ? { customText: raw.code.trim() } : { text: raw.code.trim() };
+    }
     if (typeof raw.text === 'string' && raw.text.trim()) {
       if (item.customText) answer.customText = raw.text;
       else answer.text = raw.text;
@@ -95,7 +103,11 @@ function buildAnswersForQuestion(question, draft) {
 function answerConstraint(item, answer, { submitRequiresSelection = false } = {}) {
   if (item._locked) return '';
   if (item._unavailable) return 'Question unavailable';
-  if (!submitRequiresSelection && item.free_text !== false && answer?.text?.trim()) return '';
+  if (codeInput(item) && answer?.code?.trim()) {
+    if (answerHasSelection(answer) || answer.note?.trim() || answer.text?.trim()) return 'Send a code separately from a reply';
+    return submitRequiresSelection ? 'Choose an answer' : '';
+  }
+  if (!submitRequiresSelection && acceptsWords(item) && !answerHasSelection(answer) && answer?.text?.trim()) return '';
   const selected = item.multiSelect ? answer?.optionIndices || [] : answer?.optionIndex ? [answer.optionIndex] : [];
   if (!selected.length || selected.some(index => !selectableOptions(item).some(opt => Number(opt.index) === Number(index)))) return 'Choose an answer';
   const number = (...values) => values.filter(value => value !== undefined && value !== null && value !== '')
@@ -122,10 +134,11 @@ function submittableQuestionIndices(question, draft, options = {}) {
     && (item._source !== 'pane' || paneComplete) ? [index] : []);
 }
 
-function setAllControlsDisabled(container, disabled) {
-  container.querySelectorAll('button, input, textarea').forEach((el) => {
-    el.disabled = disabled;
-  });
+// A failed submission restores only the controls it disabled. Keep the code and reply guards.
+function disableControls(container) {
+  const enabled = [...container.querySelectorAll('button, input, textarea')].filter(el => !el.disabled);
+  for (const el of enabled) el.disabled = true;
+  return () => { for (const el of enabled) el.disabled = false; };
 }
 
 function renderQuestionOptionB(opts) {
@@ -187,12 +200,6 @@ function renderQuestionOptionB(opts) {
     if (error) error.textContent = items.map(item => answerConstraint(item, draft.answers[item._draftKey ?? item._draftIndex], { submitRequiresSelection })).filter(text => text && text !== 'Choose an answer').join(' · ');
     onDraftChange?.(draft);
   };
-  const refreshNote = (card, answer) => {
-    const note = card.querySelector('.slot-chat-question-note');
-    if (!note) return;
-    note.hidden = !answerHasSelection(answer);
-  };
-
   for (const item of items) {
     const card = items.length > 1 ? doc.createElement('div') : fields;
     if (items.length > 1) {
@@ -201,6 +208,40 @@ function renderQuestionOptionB(opts) {
     }
     const current = draft.answers[item._draftKey ?? item._draftIndex] || {};
     draft.answers[item._draftKey ?? item._draftIndex] = current;
+
+    // Only ordinary words move between a standalone reply and a choice's note.
+    const code = codeInput(item);
+    const locked = alreadyAnswered || !!item._locked || !!item._unavailable;
+    let codeField;
+    const updateCodeGuard = () => {
+      if (!codeField) return;
+      codeField.disabled = locked || answerHasSelection(current) || !!current.text?.trim() || !!current.note?.trim();
+      const blocked = locked || !!current.code?.trim();
+      card.querySelectorAll('.slot-chat-question-option, .slot-chat-question-custom, .slot-chat-question-freetext, .slot-chat-question-note')
+        .forEach(control => { control.disabled = blocked; });
+    };
+    const syncWords = () => {
+      const selected = answerHasSelection(current);
+      const free = card.querySelector('.slot-chat-question-freetext');
+      const note = card.querySelector('.slot-chat-question-note');
+      if (!note) return;
+      if (selected && current.text) {
+        current.note = current.text;
+        delete current.text;
+      } else if (!selected && free && current.note) {
+        current.text = current.note;
+        delete current.note;
+      }
+      note.hidden = !!free && !selected;
+      note.value = current.note || '';
+      if (free) {
+        current.customActive = !selected && (current.customActive || !!current.text);
+        free.value = current.text || '';
+        free.hidden = selected || (!!item.customText && selectableOptions(item).length > 0 && !current.customActive);
+        card.querySelector('.slot-chat-question-custom')?.classList.toggle('is-selected', !!current.customActive);
+      }
+      updateCodeGuard();
+    };
 
     const promptEl = doc.createElement('div');
     promptEl.className = 'slot-chat-question-prompt';
@@ -222,7 +263,7 @@ function renderQuestionOptionB(opts) {
         : Number(current.optionIndex) === index;
       if (isSelected) btn.classList.add('is-selected');
       if (item.multiSelect) btn.setAttribute('aria-checked', isSelected ? 'true' : 'false');
-      btn.disabled = alreadyAnswered || !!item._locked || !!item._unavailable;
+      btn.disabled = locked;
       const labelEl = doc.createElement('span');
       labelEl.className = 'slot-chat-question-option-label';
       labelEl.textContent = opt.label || String(index);
@@ -234,11 +275,7 @@ function renderQuestionOptionB(opts) {
         btn.appendChild(descEl);
       }
       btn.addEventListener('click', () => {
-        current.text = '';
-        current.customActive = false;
-        card.querySelector('.slot-chat-question-custom')?.classList.remove('is-selected');
-        const free = card.querySelector('.slot-chat-question-freetext');
-        if (free) { free.value = ''; if (item.customText) free.hidden = true; }
+        if (btn.disabled) return;
         if (item.multiSelect) {
           if (!Array.isArray(current.optionIndices)) current.optionIndices = [];
           const at = current.optionIndices.indexOf(index);
@@ -249,19 +286,43 @@ function renderQuestionOptionB(opts) {
           btn.classList.toggle('is-selected', selected);
           btn.setAttribute('aria-checked', selected ? 'true' : 'false');
         } else {
-          current.optionIndex = index;
+          if (Number(current.optionIndex) === index) delete current.optionIndex;
+          else current.optionIndex = index;
           card.querySelectorAll('.slot-chat-question-option').forEach((other) => {
-            other.classList.toggle('is-selected', other === btn);
+            other.classList.toggle('is-selected', other === btn && current.optionIndex === index);
           });
         }
-        refreshNote(card, current);
+        syncWords();
         refreshSubmit();
       });
       optionsEl.appendChild(btn);
     }
     card.appendChild(optionsEl);
 
-    if (allowFreeText && item.free_text !== false) {
+    if (!acceptsWords(item)) {
+      if (items.length > 1) stackEl.appendChild(card);
+      continue;
+    }
+    if (allowFreeText && !submitRequiresSelection) {
+      if (code) {
+        codeField = doc.createElement('input');
+        codeField.type = 'text';
+        codeField.className = 'slot-chat-question-code';
+        codeField.dataset.questionIndex = String(item._draftIndex);
+        codeField.dataset.questionKey = String(item._draftKey || '');
+        codeField.autocomplete = 'off';
+        codeField.spellcheck = false;
+        codeField.placeholder = item.card.input.placeholder || 'Enter code';
+        codeField.setAttribute('aria-label', 'Code');
+        codeField.value = current.code || '';
+        codeField.addEventListener('input', () => {
+          if (codeField.disabled) return;
+          current.code = codeField.value;
+          updateCodeGuard();
+          refreshSubmit();
+        });
+        card.appendChild(codeField);
+      }
       const freeText = doc.createElement('textarea');
       freeText.className = 'slot-chat-question-freetext';
       freeText.dataset.questionIndex = String(item._draftIndex);
@@ -270,26 +331,15 @@ function renderQuestionOptionB(opts) {
       freeText.placeholder = 'Type an answer';
       freeText.setAttribute('aria-label', promptText(item, question) || `Answer to question ${item._displayIndex}`);
       if (item.customText) freeText.placeholder = 'Type a custom answer';
-      freeText.disabled = alreadyAnswered || !!item._locked || !!item._unavailable;
-      freeText.value = current.text || '';
-      freeText.hidden = !!item.customText && selectableOptions(item).length > 0 && !current.customActive && !current.text;
+      if (code) {
+        freeText.placeholder = 'Or reply without a code';
+        freeText.setAttribute('aria-label', freeText.placeholder);
+      }
+      freeText.disabled = locked;
       freeText.addEventListener('input', () => {
+        if (freeText.disabled || answerHasSelection(current)) return;
         current.text = freeText.value;
-        {
-          current.customActive = !!item.customText;
-          freeText.hidden = false;
-          delete current.note;
-          const note = card.querySelector('.slot-chat-question-note');
-          if (note) note.value = '';
-          card.querySelector('.slot-chat-question-custom')?.classList.add('is-selected');
-          delete current.optionIndex;
-          current.optionIndices = [];
-          card.querySelectorAll('.slot-chat-question-option').forEach((btn) => {
-            btn.classList.remove('is-selected');
-            if (btn.classList.contains('is-checkbox')) btn.setAttribute('aria-checked', 'false');
-          });
-        }
-        refreshNote(card, current);
+        updateCodeGuard();
         refreshSubmit();
       });
       if (item.customText && selectableOptions(item).length) {
@@ -300,8 +350,14 @@ function renderQuestionOptionB(opts) {
         custom.disabled = freeText.disabled;
         custom.addEventListener('click', () => {
           current.customActive = true;
-          freeText.hidden = false;
-          freeText.dispatchEvent(new doc.defaultView.Event('input'));
+          delete current.optionIndex;
+          current.optionIndices = [];
+          card.querySelectorAll('.slot-chat-question-option').forEach(btn => {
+            btn.classList.remove('is-selected');
+            if (item.multiSelect) btn.setAttribute('aria-checked', 'false');
+          });
+          syncWords();
+          refreshSubmit();
           freeText.focus();
         });
         card.appendChild(custom);
@@ -314,15 +370,16 @@ function renderQuestionOptionB(opts) {
     note.dataset.questionIndex = String(item._draftIndex);
     note.dataset.questionKey = String(item._draftKey || '');
     note.rows = 2;
-    note.placeholder = 'Add a note';
-    note.disabled = alreadyAnswered || !!item._locked || !!item._unavailable;
-    note.value = current.note || '';
-    note.hidden = !answerHasSelection(current);
+    note.placeholder = code ? 'Add a note without a code' : 'Add a note';
+    note.disabled = locked;
+    note.setAttribute('aria-label', note.placeholder);
     note.addEventListener('input', () => {
+      if (note.disabled || note.hidden) return;
       current.note = note.value;
       refreshSubmit();
     });
     card.appendChild(note);
+    syncWords();
 
     if (items.length > 1) stackEl.appendChild(card);
   }
@@ -372,16 +429,16 @@ function renderQuestionOptionB(opts) {
   cancelBtn.textContent = 'Cancel';
   cancelBtn.disabled = alreadyAnswered;
   const activeItem = items.length === 1 ? items[0] : null;
-  if (onSkip && activeItem?.question_id && activeItem._source !== 'pane' && !activeItem._locked && !activeItem._unavailable) {
+  if (onSkip && activeItem?.question_id && activeItem.canSkip && activeItem._source !== 'pane' && !activeItem._locked && !activeItem._unavailable) {
     const skip = doc.createElement('button');
     skip.type = 'button'; skip.className = 'slot-chat-question-skip'; skip.textContent = 'Skip';
     skip.disabled = alreadyAnswered;
     skip.addEventListener('click', async () => {
       if (skip.disabled) return;
-      setAllControlsDisabled(container, true);
+      const restore = disableControls(container);
       try { await onSkip(allItems.indexOf(activeItem)); }
       catch (_) {
-        setAllControlsDisabled(container, false);
+        restore();
         refreshSubmit();
       }
     });
@@ -397,12 +454,12 @@ function renderQuestionOptionB(opts) {
     const answers = buildAnswersForQuestion(question, draft);
     const text = buildAnswerText({ question, answers });
     if (streamId) answeredSig[streamId] = questionSig;
-    setAllControlsDisabled(container, true);
+    const restore = disableControls(container);
     try {
       if (typeof onSubmit === 'function') await onSubmit(text, { question, answers, submitIndices: partialSubmit ? submitIndices() : allItems.map((_, index) => index) });
     } catch (error) {
       if (streamId && answeredSig[streamId] === questionSig) delete answeredSig[streamId];
-      setAllControlsDisabled(container, false);
+      restore();
       refreshSubmit();
     }
   });
@@ -410,12 +467,12 @@ function renderQuestionOptionB(opts) {
   if (showCancel) {
     cancelBtn.addEventListener('click', async () => {
       if (streamId) answeredSig[streamId] = questionSig;
-      setAllControlsDisabled(container, true);
+      const restore = disableControls(container);
       try {
         if (typeof onCancel === 'function') await onCancel();
       } catch (error) {
         if (streamId && answeredSig[streamId] === questionSig) delete answeredSig[streamId];
-        setAllControlsDisabled(container, false);
+        restore();
         refreshSubmit();
       }
     });

@@ -5,6 +5,7 @@ const { filterSidebarSessions } = require('../sidebar_filter');
 const { QUESTION_SKIP_TEXT } = require('../../pentacle-chat-core/src/services/questionAnswerFormat.ts');
 const { futureQuestionSnooze } = require('../../pentacle-chat-core/src/services/questionSnooze.ts');
 const { localizeUtcInText } = require('../../pentacle-chat-core/src/services/utcProse.ts');
+const { proposalNotification } = require('./thread_review');
 const { createQuestionLater } = require('./question_later');
 const { createQuestionPictures } = require('./question_pictures');
 const { mountTypedForm } = require('./question_typed');
@@ -326,7 +327,9 @@ function storedAnswerText(record, questionModel) {
     const option = options.find((candidate) => String(candidate?.value) === String(value));
     return text(option?.label) || String(value);
   });
-  return [labels.join(', '), words].filter(Boolean).join('\n');
+  // Older desktop clients stored the modifier in note instead of custom_text.
+  const note = typeof answer.note === 'string' && envelope.card?.subkind !== 'secret' ? answer.note : '';
+  return [labels.join(', '), words || note].filter(Boolean).join('\n');
 }
 
 function answerTimestamp(record) {
@@ -415,7 +418,39 @@ function createQuestions(options = {}) {
     return current;
   }
 
+  // A draft can appear in several places. Keep each editor's viewport local to
+  // that surface and field, including when a refresh replaces its entire host.
+  const editorViews = new WeakMap();
+  function editorScope(mount) {
+    return mount.kind === 'cards' ? scopeKey(mount.context) : mount.kind;
+  }
+
+  function editorLayout(mount, save) {
+    for (const form of mount.formRefs.values()) {
+      const draft = stateById.get(form.dataset.questionId)?.draft;
+      if (!draft) continue;
+      let views = editorViews.get(draft);
+      for (const box of form.querySelectorAll('textarea.next-question-own')) {
+        const key = editorScope(mount) + ':' + ownRole(box);
+        if (save) {
+          if (!box.style.height && !box.scrollTop && !views?.has(key)) continue;
+          if (!views) {
+            views = new Map();
+            editorViews.set(draft, views);
+          }
+          views.set(key, { height: box.style.height, top: box.scrollTop });
+        } else {
+          const view = views?.get(key);
+          if (!view) continue;
+          if (view.height) box.style.height = view.height;
+          box.scrollTop = view.top;
+        }
+      }
+    }
+  }
+
   function releaseMountForms(mount) {
+    editorLayout(mount, true);
     for (const id of mount.formIds || []) {
       const forms = formsById.get(id);
       if (!forms) continue;
@@ -694,7 +729,7 @@ function createQuestions(options = {}) {
 
     const actions = doc.createElement('div');
     actions.className = 'next-question-actions';
-    if (model.free_text === true) {
+    if (model.canSkip) {
       const skip = doc.createElement('button');
       skip.type = 'button'; skip.className = 'next-question-skip'; skip.textContent = 'Skip';
       skip.addEventListener('click', () => { void send(item, true); });
@@ -761,7 +796,7 @@ function createQuestions(options = {}) {
     current.skipping = skipped || isStoredSkip(record);
     if (current.skipping) current.draft = { mode: null, values: [], text: '', ...cardModel.emptyTypedDraft(), seeded: true };
     const stored = recordAnswer(record);
-    current.receiptHasNote = hasNote || !!(stored && (stored.selections?.length || stored.value?.answer || typeof stored.value === 'string') && (stored.custom_text || stored.text));
+    current.receiptHasNote = hasNote || !!(stored && (stored.selections?.length || stored.value?.answer || typeof stored.value === 'string') && (stored.custom_text || stored.text || stored.note));
     current.notification = item.notification;
     current.receiptExpiresAt = Date.now() + (Number.isFinite(options.receiptMs) ? options.receiptMs : RECEIPT_MS);
     answeredIds.add(item.id);
@@ -842,11 +877,12 @@ function createQuestions(options = {}) {
   // `prepared` is an answer a typed card has already worked out: its resolve arguments and the words
   // the receipt shows. Without it the draft of the plain form is the answer.
   async function send(item, skip = false, prepared = null) {
+    if (skip && !item.model.canSkip) return;
     const current = stateFor(item.id);
     if (BLOCKED_PHASES.includes(current.phase)) return;
     if (!skip && !prepared && !hasAnswer(item.model, current.draft)) return;
     const notificationId = durableQuestionNotificationId(item.notification);
-    if (!notificationId || typeof cc.notificationResolve !== 'function') {
+    if (!notificationId || (!item.proposal && typeof cc.notificationResolve !== 'function')) {
       current.phase = 'not_sent';
       current.retryMessage = 'Answer sending is unavailable.';
       renderAll(); emit();
@@ -862,6 +898,21 @@ function createQuestions(options = {}) {
     current.phase = 'sending';
     current.notification = item.notification;
     renderAll(); emit();
+    // A proposal is a scoped question, never a second notification. Its
+    // receipt belongs to the thread and must not enter the Questions inbox.
+    if (item.proposal) {
+      const { threadScope, threadId, proposal, sendReview } = item;
+      const active = () => threadScope.active && threadScope.context.proposal === proposal;
+      try {
+        if (!skip && active() && await sendReview(threadId, proposal, payload, active)) {
+          current.draft = { mode: null, values: [], text: '', ...cardModel.emptyTypedDraft() };
+        }
+      } finally {
+        current.phase = 'open';
+        renderAll(); emit();
+      }
+      return;
+    }
     if (item.threadGuard) {
       let valid = false;
       try { valid = await item.threadGuard(item); } catch (_) {}
@@ -929,7 +980,7 @@ function createQuestions(options = {}) {
   }
 
   // ---- what typed cards need around them: pictures, a design beside the card, dictation, Later
-  const pictures = createQuestionPictures({ cc, document: doc });
+  const pictures = createQuestionPictures({ cc, document: doc, mounts });
   const localSnoozes = new Map();
   let dictation = null;
   let dictationTried = false;
@@ -1315,6 +1366,12 @@ function createQuestions(options = {}) {
     else if (level === 'goal') items = snapshot.byGoal.get(text(context.laneId))?.get(text(context.goalId)) || [];
     else if (level === 'spec') items = snapshot.bySpec.get(text(context.specId)) || [];
     else if (level === 'thread') {
+      if (context.proposal && context.threadScope?.active && typeof context.sendReview === 'function') {
+        const notification = proposalNotification(context.proposal), id = questionId(notification);
+        if (snapshot.list.some(item => item.id === id)) return [];
+        return [{ ...drawnParts(notification), notification, id, state: stateFor(id), placement: {},
+          proposal: context.proposal, threadId: context.threadId, threadScope: context.threadScope, sendReview: context.sendReview }];
+      }
       const targets = new Map((context.questions || []).map(question => [question.id, question]));
       items = snapshot.list.flatMap(item => {
         const target = targets.get(item.id);
@@ -1603,7 +1660,17 @@ function createQuestions(options = {}) {
 
   function renderMount(mount) {
     if (!doc || !mount.container || disposed) return;
+    const active = mount.container.contains(doc.activeElement) ? doc.activeElement : null;
+    const focus = active && captureEditableFocus();
+    const restorePicture = pictures.captureFocus(active);
     releaseMountForms(mount);
+    drawMount(mount);
+    editorLayout(mount, false);
+    restoreEditableFocus(focus);
+    restorePicture?.();
+  }
+
+  function drawMount(mount) {
     if (mount.kind === 'said') {
       renderSaid(mount.container, mount.specId);
       return;
@@ -1648,7 +1715,6 @@ function createQuestions(options = {}) {
   }
 
   function renderAll() {
-    const focus = captureEditableFocus();
     // A secret card answered or closed elsewhere takes what was typed on it with it.
     if (secretEntries.size || reportCards.size) {
       const snapshot = getSnapshot();
@@ -1670,12 +1736,16 @@ function createQuestions(options = {}) {
       }
       renderMount(mount);
     }
-    restoreEditableFocus(focus);
   }
 
   // A redraw replaces the form. Restore the active field and selection within the same question and mount.
   // A form can hold several such boxes (answer note, Later, review feedback); focus goes back only to the same one.
-  const ownRole = box => (box.closest('.next-question-later') ? 'later' : box.classList.contains('nq-feedback-text') ? 'feedback' : 'note');
+  function ownRole(box) {
+    if (box.closest('.next-question-later')) return 'later';
+    if (box.classList.contains('nq-feedback-text')) return 'feedback';
+    if (box.classList.contains('nq-reject-text')) return 'reject';
+    return 'note';
+  }
 
   function captureEditableFocus() {
     const active = doc?.activeElement;
@@ -1690,16 +1760,21 @@ function createQuestions(options = {}) {
       scope: mount.kind === 'cards' ? scopeKey(mount.context) : '',
       questionId: form.dataset.questionId || '',
       role: ownRole(active),
+      scrollTop: active.scrollTop,
+      pageTop: active.closest('.nq-page')?.scrollTop,
       selectionStart: active.selectionStart,
       selectionEnd: active.selectionEnd,
       selectionDirection: active.selectionDirection,
     };
   }
 
-  function restoreEditableFocus(focus) {
+  function restoreEditableFocus(focus, pending) {
     if (!focus?.questionId) return;
-    let container = focus.container;
+    // A verified queue reply belongs only to its replacement mount. Another
+    // surface may show the same question while the status read is in flight.
+    let container = pending ? pending.host : focus.container;
     if (!mounts.has(container) || container.isConnected === false) {
+      if (pending) return;
       container = [...mounts].find(([, mount]) => mount.kind === focus.kind
         && (mount.kind !== 'cards' || scopeKey(mount.context) === focus.scope))?.[0];
     }
@@ -1707,10 +1782,14 @@ function createQuestions(options = {}) {
       .find(candidate => candidate.dataset.questionId === focus.questionId);
     const target = form && [...form.querySelectorAll('.next-question-own')].find(candidate => ownRole(candidate) === focus.role);
     if (!target || target === doc.activeElement || target.disabled || typeof target.focus !== 'function') return;
-    target.focus({ preventScroll: true });
+    if (!pending || (pending.refocus && doc.activeElement === doc.body)) target.focus({ preventScroll: true });
     if (Number.isFinite(focus.selectionStart) && Number.isFinite(focus.selectionEnd)) {
       target.setSelectionRange(focus.selectionStart, focus.selectionEnd, focus.selectionDirection);
     }
+    // Focusing and restoring a range can each scroll the new textarea.
+    target.scrollTop = pending ? pending.top : focus.scrollTop;
+    const page = target.closest('.nq-page');
+    if (page && focus.pageTop) page.scrollTop = focus.pageTop;
   }
 
   function registerMount(container, mount) {

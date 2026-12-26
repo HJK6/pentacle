@@ -101,15 +101,17 @@ function answer(options, values, words) {
 function primaryAnswer(notification, card, draft, multiSelect) {
   const options = rawOptions(notification);
   const note = draft.text.trim();
+  if (isSecretCard(card)) return null;
+  const value = card.input ? valueWords(card, draft) : '';
+  if (value) {
+    if (draft.values.length || (card.input.type === 'code' && note)) return null;
+    if (card.input.type === 'number' && !Number.isFinite(Number(draft.value))) return null;
+  }
   if (card.kind === 'input') {
-    const first = valueWords(card, draft);
-    const words = joinLines([first, note]);
+    const words = joinLines([value, note]);
     return words ? { payload: { text: words, submit: true }, label: words, hasNote: false } : null;
   }
-  if (card.kind === 'action' && card.input) {
-    const code = draft.value.trim();
-    return code ? answer(options, [], code) : null;
-  }
+  if (value) return answer(options, [], joinLines([value, note]));
   const values = multiSelect ? draft.values.map(String) : draft.values.slice(0, 1).map(String);
   const entry = entryOption(notification);
   const entryChosen = entry && values.includes(String(entry.value));
@@ -124,14 +126,6 @@ function optionAnswer(notification, value, note = '') {
   const entry = entryOption(notification);
   const words = String(entry?.value) === String(value) ? joinLines([`${entry.entry.initial}${entry.entry.unit}`, note]) : note;
   return answer(options, [String(value)], words);
-}
-
-// The action card without a code field: the done option is the primary while the field is empty.
-function actionAnswer(notification, card, draft) {
-  const note = draft.text.trim();
-  const done = rawOptions(notification)[0];
-  if (!note) return optionAnswer(notification, done.value);
-  return answer(rawOptions(notification), [], note);
 }
 
 // A secret entry card (input, subkind secret): its values never enter the draft, an answer or a receipt.
@@ -150,12 +144,15 @@ function secretValues(card, values) {
   return out;
 }
 
-function feedbackAnswer(text) {
-  const words = text.trim();
-  return words ? { payload: { custom_text: words, submit: true }, label: words, hasNote: false } : null;
+function feedbackAnswer(notification, feedback) {
+  const words = feedback.text.trim();
+  if (!words) return null;
+  const options = rawOptions(notification);
+  if (feedback.choice != null && feedback.choice !== options[0]?.value) return null;
+  return answer(options, feedback.choice == null ? [] : [feedback.choice], words);
 }
 
 module.exports = {
-  actionAnswer, cardOf, currentUnit, emptyTypedDraft, entryNumber, entryOption, entryWords, feedbackAnswer,
+  cardOf, currentUnit, emptyTypedDraft, entryNumber, entryOption, entryWords, feedbackAnswer,
   hasPictures, isSecretCard, joinLines, kindLine, optionAnswer, optionRows, primaryAnswer, rawOptions, secretValues, shownNotification, units, valueWords,
 };

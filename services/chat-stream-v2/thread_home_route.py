@@ -7,8 +7,10 @@ v2_thread_lead_deliveries, so the existing copy, reply and return paths carry it
 from hashlib import sha256
 import json
 import logging
+import sqlite3
 import time
 
+from retention import RetentionError
 import thread_home
 import thread_leads as leads
 import thread_registry
@@ -212,7 +214,7 @@ def classify(conn, store, stream, message, spec):
 
     if mode(conn) == "off":
         if "about_thread_ids" in spec:
-            initial_about(conn, stream, message, spec["about_thread_ids"])
+            initial_about(conn, stream, message, spec["about_thread_ids"], allow_same=True)
         return
     prior = saved(conn, stream, message)
     sequence = _about_source(conn, stream, message)
@@ -274,7 +276,7 @@ def line_thread(conn, stream, message):
         return None
     try:
         origin = _publication(conn, stream, message, row[0])
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, sqlite3.Error, RetentionError):
         return None
     return origin["thread_id"] if origin else None
 
@@ -284,15 +286,20 @@ def landed(conn, store, route):
     from store_routing import initial_about
 
     stream, message = route["stream_id"], route["input_identity"]
-    if (mode(conn) == "off" or not route["reply_to_message_id"] or not _installed(conn)
-            or not json.loads(route["route_json"] or "{}").get("home_reply") or saved(conn, stream, message)):
+    if not route["reply_to_message_id"] or not _installed(conn):
+        return False
+    admission = json.loads(route["route_json"] or "{}")
+    if not admission.get("home_reply") or saved(conn, stream, message):
         return False
     conn.execute("SAVEPOINT home_reply_mark")
     try:
-        thread = line_thread(conn, stream, route["reply_to_message_id"])
+        thread = admission.get("home_reply_thread_id")
+        if "home_reply_thread_id" not in admission:  # Already queued before the upgrade.
+            thread = line_thread(conn, stream, route["reply_to_message_id"])
         if thread is not None:
             initial_about(conn, stream, message, [thread])
-            decide(conn, store, stream, message, [thread], "leads", None, set_by="service")
+            if mode(conn) != "off":
+                decide(conn, store, stream, message, [thread], "leads", None, set_by="service")
         return thread is not None
     except Exception:  # The input has landed. Without a mark it is an ordinary message for the desk.
         conn.execute("ROLLBACK TO home_reply_mark")
@@ -371,6 +378,29 @@ EXCHANGES = """SELECT json_extract(value,'$[0]') AS subject_kind,json_extract(va
             json_extract(value,'$[2]') AS subject_id FROM json_each(?)"""
 
 
+def _linked_question(threads):
+    """A link cannot override a different holder or a withdrawal of this thread."""
+    return f"""linked.message_id NOT GLOB 'publication:*'
+              AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_deliveries d WHERE d.stream_id=linked.stream_id
+                  AND d.message_id=linked.message_id AND d.thread_id NOT IN ({threads}) AND {duty.HELD})
+              AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b WHERE b.stream_id=linked.stream_id
+                  AND b.message_id=linked.message_id AND b.reason='wrong_mark'
+                  AND json_array(b.thread_id)=linked.thread_ids_json)"""
+
+
+def answer_sources(conn, stream, message, sequence):
+    """Read the exact parent links for one answer, never the whole conversation."""
+    return conn.execute(f"""SELECT p.reply_to_message_id,linked.event_id
+        FROM {tags.PUBLICATION_TABLE} p
+        LEFT JOIN v2_assistant_thread_links linked ON linked.stream_id=:stream
+            AND p.stream_id=linked.stream_id AND p.reply_to_message_id=linked.message_id
+            AND {_linked_question("SELECT value FROM json_each(linked.thread_ids_json)")}
+        WHERE p.event_id=:sequence AND (p.merged_into_event_id IS NOT NULL OR {thread_home.HOME_PUBLICATION})
+          AND NOT EXISTS (
+            SELECT 1 FROM v2_assistant_thread_links WHERE stream_id=:stream AND message_id=:message)""",
+        dict(stream=stream, message=message, sequence=sequence)).fetchall()
+
+
 def exchanges(conn, sources):
     """The Home messages on a thread's page for the operator and the desk, with the desk's answers.
 
@@ -385,12 +415,7 @@ def exchanges(conn, sources):
         ), question AS MATERIALIZED (
             SELECT subject_stream AS stream_id,subject_id AS message_id FROM ({handed_over(conn, threads)})
             UNION
-            SELECT stream_id,message_id FROM linked WHERE message_id NOT GLOB 'publication:*'
-              AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_deliveries d WHERE d.stream_id=linked.stream_id
-                  AND d.message_id=linked.message_id AND d.thread_id NOT IN ({threads}) AND {duty.HELD})
-              AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b WHERE b.stream_id=linked.stream_id
-                  AND b.message_id=linked.message_id AND b.reason='wrong_mark'
-                  AND json_array(b.thread_id)=linked.thread_ids_json))
+            SELECT stream_id,message_id FROM linked WHERE {_linked_question(threads)})
         SELECT 'operator_message',stream_id,message_id FROM question
         UNION
         SELECT 'publication',stream_id,substr(message_id,length('publication:')+1) FROM linked
@@ -546,17 +571,14 @@ def set_mode(conn, ledger, args, role, actor):
 
 
 def direct_replies(conn, ledger):
-    """Whether a direct reply can reach a lead now. Only then may an app send it through Home."""
-    stream = ledger.composite_stream
-    return bool(stream and mode(conn) != "off" and "thread" in tags.routing_kinds(conn)
-                and all(tags.setting(conn, name) == "on" for name in (
-                    tags.PROTECTED_HOME, tags.APPEND_V2, tags.LEAD_MODE, tags.ENFORCE))
-                and tags.setting(conn, tags.LEAD_PUBLISH_MODE) == "reply"
-                and ledger.store._strict_publication_state_conn(conn, stream)["enabled"])
+    """Offer the Home transport independently of who can answer."""
+    return bool(ledger.composite_stream and "thread" in tags.routing_kinds(conn)
+                and tags.setting(conn, tags.PROTECTED_HOME) == "on"
+                and tags.setting(conn, tags.APPEND_V2) == "on")
 
 
 async def show_direct_replies(ledger, shown=None):
-    """Keep the chat's session flag at the current settings. Strict publication changes without an action here."""
+    """Keep the Home reply flag in sync with the admission settings."""
     if shown is None:
         shown = await ledger.store.read_feature(lambda conn: direct_replies(conn, ledger))
     if shown != ledger.home_direct_reply:

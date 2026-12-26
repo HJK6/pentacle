@@ -552,6 +552,10 @@ async def test_request_store_diagnostics_do_not_borrow_concurrent_request(tmp_pa
         assert await asyncio.to_thread(entered_second.wait, 30)
         clock.now = 1.0
         release_second.set(); await asyncio.gather(first, second)
+        # File-backed samples may finish after the reply but must keep the original totals.
+        async with asyncio.timeout(3):
+            while sum(r.message.startswith('request_store_diag ') for r in caplog.records) < 2:
+                await asyncio.sleep(0.005)
         rows = {r['conn_id']: r for r in [json.loads(record.message.split(' ', 1)[1])
             for record in caplog.records if record.message.startswith('request_store_diag ')]}
         assert set(rows) == {'0', '1'}
@@ -591,6 +595,137 @@ async def test_request_store_diagnostics_only_log_slow_requests(caplog, monkeypa
             if record.message.startswith('request_store_diag ')]
     assert len(rows) == 1
     assert rows[0]['conn_id'] == 'test'
+
+
+@pytest.mark.asyncio
+async def test_slow_requests_name_only_registered_actions_and_report_timing_scope(caplog, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import main
+    import server as module
+    from loop_watchdog import request_timing
+
+    daemon = main.assemble_server(store=None)
+    peer = object()
+    daemon._connection_diagnostics = {peer: SimpleNamespace(conn_id="fixture")}
+    clock = [0.0]
+    monkeypatch.setattr(module, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(daemon, "_diag_auth_finish", lambda _: None)
+    caplog.set_level("INFO", logger="chat_streamd_v2.server")
+
+    # Process CPU may exceed elapsed time when multiple threads are active.
+    monkeypatch.setattr(module, "_process_time_ns", lambda: int(clock[0] * 2 * 10**9), raising=False)
+
+    async def inner(raw, *, websocket=None):
+        request_timing.get().add(0.0, 0.125, 0.625)
+        clock[0] += 1.25
+        return []
+
+    monkeypatch.setattr(daemon, "_dispatch_inner", inner)
+    listing = "thread_ledger.thread.list"
+    oversized = "a" * 65
+    for action in (listing, oversized):
+        monkeypatch.setitem(daemon.handlers, action, inner)
+    requests = [
+        ({"type": "ping"}, "ping"),
+        ({"type": listing}, listing),
+        ({"type": listing, "overview": True, "include_context": True, "view": "private"}, listing + ".overview"),
+        ({"type": listing, "overview": True, "include_context": True,
+          "view": "open_attention"}, listing + ".open_attention"),
+        ({"type": "private"}, "unknown"),
+        ({"type": ["private"]}, "unknown"),
+        ({"type": oversized}, "unknown"),
+    ]
+    for request, _ in requests:
+        await daemon._dispatch(json.dumps(dict(request, request_id="private", text="private")), websocket=peer)
+    rows = [json.loads(record.message.split(" ", 1)[1]) for record in caplog.records
+            if record.message.startswith("request_store_diag ")]
+    assert [row.get("action") for row in rows] == [name for _, name in requests], "missing safe request action"
+    for row, (_, action) in zip(rows, requests, strict=True):
+        assert row == {"conn_id": "fixture", "action": action, "elapsed_ms": 1250,
+                       "store_calls": 1, "store_queue_ms": 125.0, "store_execution_ms": 500.0,
+                       "feature_reader_counted": False, "store_scope": "completed_writer_history_slow",
+                       "process_cpu_ms": 2500, "checkpoint_overlap": "unknown",
+                       "main_db_mtime_in_window": "unknown"}
+
+
+@pytest.mark.asyncio
+async def test_request_mtime_hint_is_bounded_off_loop_and_never_holds_the_reply(caplog, monkeypatch):
+    import asyncio
+    import json
+    import threading
+    from types import SimpleNamespace
+    import main
+    import server as module
+    from loop_watchdog import request_timing
+
+    daemon = main.assemble_server(store=None)
+    peer = object()
+    daemon.store = SimpleNamespace(path="/private/database")
+    daemon._connection_diagnostics = {peer: SimpleNamespace(conn_id="fixture")}
+    monkeypatch.setattr(daemon, "_diag_auth_finish", lambda _: None)
+    caplog.set_level("INFO", logger="chat_streamd_v2.server")
+    clock = [10]
+    wall = [10]
+    duration = [2]
+    monkeypatch.setattr(module, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "_wall_time_ns", lambda: wall[0] * 10**9, raising=False)
+    loop_thread = threading.get_ident()
+    seen = []
+    release = threading.Event()
+    samples = iter([11, 9, 99, "error", "hold"])
+
+    def sample(path):
+        seen.append((threading.get_ident(), path))
+        stamp = next(samples)
+        if stamp == "error":
+            raise OSError("private path")
+        if stamp == "hold":
+            release.wait(5)
+            return 19 * 10**9
+        return stamp * 10**9
+
+    async def dispatch(raw, *, websocket=None):
+        clock[0] += duration[0]
+        wall[0] += duration[0]
+        return [{"type": "pong"}]
+
+    monkeypatch.setattr(module, "_main_db_mtime_ns", sample, raising=False)
+    monkeypatch.setattr(daemon, "_dispatch_inner", dispatch)
+
+    def rows():
+        return [json.loads(r.message.split(" ", 1)[1]) for r in caplog.records
+                if r.message.startswith("request_store_diag ")]
+
+    async def send():
+        assert await daemon._dispatch('{"type":"ping"}', websocket=peer) == [{"type": "pong"}]
+        assert request_timing.get() is None
+
+    async def emitted(count):
+        async with asyncio.timeout(3):
+            while len(rows()) < count:
+                await asyncio.sleep(0.005)
+        assert len(rows()) == count
+
+    try:
+        for count, expected in enumerate((True, False, "unknown", "unknown"), 1):
+            await send()
+            await emitted(count)
+            assert rows()[-1].get("main_db_mtime_in_window") == expected, "missing bounded mtime hint"
+        # A blocked stat must neither hold the reply nor spawn more work on another slow request.
+        await send()
+        assert len(rows()) == 4, "metadata delayed the reply"
+        await send()
+        await emitted(6)
+        assert all(r["main_db_mtime_in_window"] == "unknown" for r in rows()[-2:])
+        assert len(seen) == 5 and all(t != loop_thread for t, _ in seen)
+    finally:
+        release.set()
+    await asyncio.sleep(0.05)
+    assert len(rows()) == 6 and "private" not in json.dumps(rows())
+    duration[0] = 0
+    await send()
+    assert len(rows()) == 6 and len(seen) == 5
 
 
 @pytest.mark.asyncio

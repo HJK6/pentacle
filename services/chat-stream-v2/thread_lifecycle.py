@@ -332,6 +332,12 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
         from thread_registry import thread_source_ids
         sources = thread_source_ids(conn, identity)
         if unanswered(conn, stream, actor).intersection(sources):
+            if action == "thread.finish":
+                from thread_reconciliation import blocking_native_ids
+                ids = blocking_native_ids(conn, stream, actor, sources)
+                if ids:
+                    detail = json.dumps(ids, separators=(",", ":"))
+                    raise ValueError("thread_pending_reply: blocking_message_ids=" + detail)
             raise ValueError("thread_pending_reply")
         if waiting(conn, identity, questions_path):
             raise ValueError("thread_question_pending")

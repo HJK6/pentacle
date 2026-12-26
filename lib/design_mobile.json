@@ -1,0 +1,34 @@
+{
+  "revision": "63c2ff8c9044521849a262ded2882b35bd22fea0",
+  "roles": {
+    "title": {
+      "font": "Cinzel_600SemiBold",
+      "size": 19,
+      "color": "text"
+    },
+    "body": {
+      "font": "Rajdhani_500Medium",
+      "size": 14.5,
+      "color": "text"
+    },
+    "button": {
+      "font": "Rajdhani_700Bold",
+      "size": 16,
+      "color": "ink"
+    }
+  },
+  "themes": {
+    "dark": {
+      "text": "#eceff1",
+      "ink": "#121416"
+    },
+    "light": {
+      "text": "#16201b",
+      "ink": "#f5f6f3"
+    },
+    "cosmic": {
+      "text": "#e6fff2",
+      "ink": "#080b0a"
+    }
+  }
+}

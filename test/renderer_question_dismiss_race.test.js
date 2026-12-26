@@ -370,7 +370,7 @@ test('durable agent question renders in the slot and submits through notificatio
   assert.equal(vm.runInContext(`window.PentacleDurableQuestions.getOpenQuestionsForStream(${JSON.stringify(STREAM)}).length`, context), 1);
   questionEl = openDesktopQuestions(dom);
   assert.equal(questionEl.style.display, '');
-  assert.equal(questionEl.querySelector('.slot-chat-question-freetext'), null);
+  assert.ok(questionEl.querySelector('.slot-chat-question-freetext'));
   assert.ok(dom.window.document.querySelector('.desktop-question-portal__close'));
   const options = [...questionEl.querySelectorAll('.slot-chat-question-option.is-checkbox[data-option]')];
   assert.deepEqual(options.map((btn) => btn.textContent), ['Alpha', 'Beta']);
@@ -391,7 +391,8 @@ test('durable agent question renders in the slot and submits through notificatio
   assert.equal(notificationResolveCalls[0].notificationId, 'n-durable');
   assert.equal(notificationResolveCalls[0].actionKind, 'yes_no');
   assert.deepEqual(notificationResolveCalls[0].options.selections, ['alpha', 'beta']);
-  assert.equal(notificationResolveCalls[0].options.note, 'take both');
+  assert.equal(notificationResolveCalls[0].options.custom_text, 'take both');
+  assert.equal(notificationResolveCalls[0].options.note, undefined);
   assert.equal(notificationResolveCalls[0].options.submit, true);
   assert.equal(questionEl.style.display, 'none');
 
@@ -718,6 +719,48 @@ function durableFixture(id) {
   return { notification_id: id, producer: 'agent_question.v1', state: 'open', title: id,
     answer_to_stream_id: STREAM, question: { question_id: id, producer_stream_id: STREAM,
       state: 'open', response_mode: 'single_choice', options: [{ label: 'Keep', value: 'keep' }] } };
+}
+
+for (const code of [false, true]) {
+  for (const wordsFirst of [false, true]) {
+    test(`legacy delivery: ${code ? 'code' : 'ordinary'} ${wordsFirst ? 'words first' : 'choice first'}`, async t => {
+      const h = installRenderer({ questionOverride: null });
+      t.after(() => h.dom.window.close());
+      await flush(); await flush();
+      mountRaceSlot(h.context);
+      const notice = durableFixture('conditional');
+      const value = code ? 'no_code' : 'permit';
+      const words = code ? 'try later' : 'only after review';
+      notice.question.options = [{ label: code ? 'No code' : 'Permit', value }];
+      notice.question.allow_custom = true;
+      if (code) notice.question.card = { v: 1, kind: 'action', subkind: 'code', input: { type: 'code' } };
+      vm.runInContext(`indexDurableQuestionNotification(${JSON.stringify(notice)});renderSlotChat(0);`, h.context);
+      const card = openDesktopQuestions(h.dom);
+      const option = card.querySelector('.slot-chat-question-option');
+      const type = selector => {
+        const box = card.querySelector(selector);
+        assert.equal(box.hidden, false);
+        box.value = words;
+        box.dispatchEvent(new h.dom.window.Event('input', { bubbles: true }));
+      };
+      if (wordsFirst) {
+        card.querySelector('.slot-chat-question-custom').click();
+        type('.slot-chat-question-freetext');
+        option.click();
+      } else {
+        option.click();
+        type('.slot-chat-question-note');
+        if (code) { option.click(); option.click(); }
+      }
+      assert.equal(option.classList.contains('is-selected'), true);
+      assert.equal(card.querySelector('.slot-chat-question-note').value, words);
+      card.querySelector('.slot-chat-question-submit').click();
+      await flush(); await flush();
+      assert.equal(h.notificationResolveCalls.length, 1);
+      const { options } = h.notificationResolveCalls[0];
+      assert.deepEqual(JSON.parse(JSON.stringify(options)), { selections: [value], custom_text: words, submit: true });
+    });
+  }
 }
 
 test('mobile parity: partial durable failure retains drafts and never repeats a successful answer', async () => {

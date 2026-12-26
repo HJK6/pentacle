@@ -2820,7 +2820,7 @@ export function replaceThreadOrigins(
         const link = next.has(parent.daemon_seq) ? next.get(parent.daemon_seq) : parent[acceptedOrigin];
         if (parent.kind !== 'USER' || parent.message_id !== origin.parent.messageId ||
             link?.direction !== 'for' || link.threadIds.length !== 1 || link.threadIds[0] !== origin.threadId)
-          origin = { direction: 'from', threadId: origin.threadId };
+          origin = { direction: 'from', threadId: origin.threadId, ...(origin.title && { title: origin.title }) };
       }
     }
     const hasRaw = event.raw && 'thread_origin' in event.raw;

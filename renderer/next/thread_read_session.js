@@ -11,8 +11,8 @@ const homeEntry = (row, stream) => !!stream && row.subjectStream === stream && !
 function createThreadReadCache() {
   const listeners = new Set(), pages = new Map(), pendingPages = new Map(), pageFloors = new Map();
   let list = null, listTicket = 0, resetTicket = 0, retired = false;
-  function publish(kind, ticket, threadId) {
-    for (const listener of listeners) listener({ kind, ticket, threadId });
+  function publish(kind, ticket, threadId, rows) {
+    for (const listener of listeners) listener({ kind, ticket, threadId, rows });
   }
   function dropPage(threadId, ticket, authorityDrop = false) {
     const savedTicket = pages.get(threadId)?.ticket ?? 0;
@@ -57,7 +57,7 @@ function createThreadReadCache() {
         dropSource(row.thread_id, ticket);
         publish('source', ticket, row.thread_id);
       }
-      publish('list', ticket); return true;
+      publish('list', ticket, undefined, rows); return true;
     },
     clear(ticket, kind = 'reset') {
       if (retired || ticket < listTicket) return;

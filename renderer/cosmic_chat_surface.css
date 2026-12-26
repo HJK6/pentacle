@@ -338,6 +338,7 @@
   color: var(--cosmic-muted);
 }
 
+.cosmic .slot-chat-question-code,
 .cosmic .slot-chat-question-freetext {
   background: var(--cosmic-codepanel);
   border: 1px solid var(--cosmic-line);
@@ -345,6 +346,7 @@
   font-family: var(--cosmic-font-mono);
 }
 
+.cosmic .slot-chat-question-code:focus,
 .cosmic .slot-chat-question-freetext:focus {
   border-color: var(--cosmic-green);
   outline: none;
@@ -453,6 +455,7 @@
 .desktop-question-portal.cosmic .slot-chat-question-custom { cursor: pointer; margin: 8px 0; padding: 8px 10px; background: var(--cosmic-panel); color: var(--cosmic-text); border: 1px solid var(--cosmic-line); }
 .desktop-question-portal.cosmic .slot-chat-question-option.is-selected,
 .desktop-question-portal.cosmic .slot-chat-question-custom.is-selected { border-color: var(--machine); background: color-mix(in srgb, var(--machine) 12%, var(--cosmic-panel)); }
+.desktop-question-portal.cosmic .slot-chat-question-code,
 .desktop-question-portal.cosmic .slot-chat-question-freetext,
 .desktop-question-portal.cosmic .slot-chat-question-note { font: 13px/20px var(--cosmic-font-mono); max-width: 100%; box-sizing: border-box; }
 .desktop-question-portal.cosmic .slot-chat-question-actions { flex: 0 0 auto; flex-wrap: wrap; background: var(--cosmic-panel); }

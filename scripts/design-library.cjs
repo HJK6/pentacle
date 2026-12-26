@@ -167,11 +167,12 @@ async function run(argv, hooks = {}) {
       if (existing.manifest.input_id === imported.input_id && compaction.canReuse(existing, o.storage)) {
         if (!existing.manifest.complete) return { revision_id: r.revision_id, current: false, incomplete: true, reused: true };
         library.refuseIncomplete(existing.manifest);
+        const result = { revision_id: r.revision_id, current: true, reused: true };
         if (selected.manifest?.revision_id !== r.revision_id) {
-          await parity.checkRevision(existing, selected, hooks.checkParity);
+          result.parity = await parity.checkRevision(existing, selected, hooks.checkParity);
           library.rollback({ library: root, project, revision: r.revision_id });
         }
-        return { revision_id: r.revision_id, current: true, reused: true };
+        return result;
       }
       if (existing.manifest.complete) retained.push(existing);
     }
@@ -181,8 +182,6 @@ async function run(argv, hooks = {}) {
     phase('prepare');
     const recorded = await recorder.recordRevision(imported.dir, { out: o.out ? need('out') : imported.dir, retained, capture: hooks.capture, profile: imported.manifest.profile.capture });
     phase('record');
-    const parityCounts = await parity.checkRevision(imported.dir, selected, hooks.checkParity);
-    phase('parity');
     const thumbnailCounts = await thumbnails(imported.dir, retained, hooks);
     phase('thumbnail');
     if (o.storage) {
@@ -191,10 +190,10 @@ async function run(argv, hooks = {}) {
     }
     library.finalize(imported.dir, { selected: reader.selected(project), library: root });
     phase('finalize');
-    const result = library.publishRevision({ dir: imported.dir, library: root });
+    const result = await library.publishCheckedRevision({ dir: imported.dir, library: root }, hooks.checkParity, () => phase('parity'));
     phase('install');
     const generated = recorded.views.map(view => view.generated).filter(Boolean);
-    const outcome = { ...result, counts: { captured: generated.filter(g => !g.reused_from).length, reused: generated.filter(g => g.reused_from).length }, thumbnails: thumbnailCounts, parity: parityCounts };
+    const outcome = { ...result, counts: { captured: generated.filter(g => !g.reused_from).length, reused: generated.filter(g => g.reused_from).length }, thumbnails: thumbnailCounts };
     if (result.current && !result.reused && !result.incomplete) {
       // Pruning follows only a selection this process has just read back verified.
       try {

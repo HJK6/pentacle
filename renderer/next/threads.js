@@ -1,6 +1,8 @@
 'use strict';
 
 const { mountChat, threadMarkSvg } = require('./chat');
+const { mountAllPending } = require('./thread_review_view');
+const { pendingDecisions } = require('./thread_review');
 const { mountThreadStatus } = require('./thread_summary_view');
 const { orderThreadsByRecent } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const createFrame = typeof module !== 'undefined' ? require('./chat_frame').mountChatFrame : window.mountChatFrame;
@@ -17,6 +19,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
   const listScroll = browseState.scroll ??= { recent: 0, lane: 0 };
   const composerDrafts = new Map();
   let threads = [], selected = null, order = switchFrom ? 'recent' : (browseState.order || 'recent'), maximized = false;
+  let pending = null, pendingButton = null, pendingQuestion = null, notice = '';
   let listBody = null, tabButtons = new Map();
   let composer = null, composerHost = null, historyHost = null, historyChat = null;
   let historyThreadId = null;
@@ -45,9 +48,20 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
   function select(id, browseChoice = false) {
     selected = id;
     if (id) switchFrom = null;
-    if (!id) maximized = false;
+    if (!id) { maximized = false; pendingQuestion = null; }
     onSelect(id); paint(); onNavigate?.(id, undefined, browseChoice);
     if (!id) onOrder?.(order);
+  }
+  function decisions() {
+    return pendingDecisions(recentRows(threads), questionController?.()?.getSnapshot?.());
+  }
+  function openPending() {
+    rememberScroll(); rememberHistoryPosition();
+    pendingQuestion = null; selected = null;
+    onSelect(null);
+    paint(true);
+    onNavigate?.(null, undefined, true, true);
+    onOrder?.(order);
   }
   function recentRows(items) {
     return orderThreadsByRecent(items.map(thread => ({ thread_id: thread.id,
@@ -90,7 +104,10 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
     }
     if (!listBody) {
       const head = el('div', 'threads-list-head');
-      head.append(el('strong', '', 'Threads'));
+      const heading = el('div', 'threads-list-heading');
+      pendingButton = button('threads-review-link', '', openPending);
+      heading.append(el('strong', '', 'Threads'), pendingButton);
+      head.append(heading);
       const tabs = el('div', 'threads-tabs');
       for (const [key, label] of [['recent', 'Recent'], ['lane', 'Lanes']]) {
         const tab = button(order === key ? 'active' : '', label, () => changeOrder(key));
@@ -106,14 +123,30 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
     const focusedId = rowIds.get(doc.activeElement), focusedGroup = groupKeys.get(doc.activeElement);
     listBody.replaceChildren();
     const items = threads.slice();
+    const { needs, review } = decisions();
+    const enabled = !!questionController?.() && items.some(thread => thread.rolling);
+    pendingButton.hidden = !enabled;
+    pendingButton.textContent = 'All pending · ' + (needs.length + review.length) + ' ›';
     if (!items.length) listBody.append(el('p', 'threads-empty', 'No threads to show.'));
     else if (order === 'recent') {
-      const recent = recentRows(items), waiting = recent.filter(thread => thread.waiting === true);
-      const latest = recent.filter(thread => thread.waiting !== true);
+      const recent = recentRows(items);
+      const questions = new Map();
+      for (const item of needs) if (!questions.has(item.thread.id)) questions.set(item.thread.id, item.title);
+      const waiting = recent.filter(thread => enabled ? questions.has(thread.id) : thread.waiting === true);
+      const featured = new Set(waiting);
       if (waiting.length) {
-        listBody.append(el('h3', 'threads-section-title threads-needs-you', `Needs you · ${waiting.length}`));
-        for (const thread of waiting) paintRow(listBody, thread, focusedId);
+        listBody.append(el('h3', 'threads-section-title threads-needs-you', 'Needs you · ' + (enabled ? needs.length : waiting.length)));
+        for (const thread of waiting) paintRow(listBody, thread, focusedId, questions.get(thread.id));
       }
+      if (review.length) {
+        listBody.append(el('h3', 'threads-section-title', 'Review · ' + review.length + (review.length > 2 ? ' · Showing 2' : '')));
+        for (const { thread, proposal } of review.slice(0, 2)) {
+          featured.add(thread);
+          const action = proposal.question.envelope.options.find(option => option.value === 'approve');
+          paintRow(listBody, thread, focusedId, action.label + ' · ' + proposal.reason);
+        }
+      }
+      const latest = recent.filter(thread => !featured.has(thread));
       if (latest.length) {
         listBody.append(el('h3', 'threads-section-title', 'Latest activity'));
         for (const thread of latest) paintRow(listBody, thread, focusedId);
@@ -161,7 +194,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
       listBody.append(members);
     }
   }
-  function paintRow(host, thread, focusedId) {
+  function paintRow(host, thread, focusedId, preview = thread.rolling?.hold ? 'On hold' : thread.preview) {
     const row = button('threads-row', '', () => select(thread.id, true));
     rowIds.set(row, thread.id);
     row.dataset.threadId = thread.id;
@@ -169,7 +202,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
     row.setAttribute('aria-label', `Open ${thread.title}${state}`);
     setLaneHue(row, thread.hue);
     const body = el('span', 'threads-row-body'); body.append(el('strong', '', thread.title));
-    if (thread.preview) body.append(el('span', 'threads-preview', thread.preview));
+    if (preview) body.append(el('span', 'threads-preview', preview));
     if (order === 'recent' && thread.lane) body.append(el('span', 'threads-lane-label', thread.lane));
     if (order === 'lane' && thread.waiting === true) body.append(el('span', 'threads-waiting-label', 'Needs you'));
     row.append(mark(thread), body);
@@ -226,7 +259,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
     });
     historyChat.setScroll(attachTranscriptScroll?.(frame.inner, undefined, { counted: true }));
     historyChat.ledger(thread, false, thread.historyPosition);
-    historyChat.setQuestions(questionController?.(), { threadId: thread.id, questions: thread.questions, verify: summaryActions.verifyQuestion });
+    historyChat.setQuestions(questionController?.(), { threadId: thread.id, questions: thread.questions, review: thread.review, verify: summaryActions.verifyQuestion });
     const compose = composerHost = frame.composerMount; compose.className += ' threads-compose';
     summaryView = mountThreadStatus(root, { head: frame.head, body: historyHost, ...summaryActions, onOlder: () => onOlder(thread.id) });
     summaryView.update(thread);
@@ -242,19 +275,34 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
       draftOnly: true, placeholder: `Message ${thread.title}`, env: doc.defaultView });
     compose.append(el('span', 'threads-compose-note', 'Sending is unavailable.'));
   }
-  function paint() {
+  function paint(showPending = false) {
+    pending?.destroy(); pending = null;
     rememberScroll(); rememberHistoryPosition(); listBody = null; tabButtons = new Map();
     void composer?.dispose?.(); composer = null; composerHost = null; historyHost = null;
     historyChat?.destroy(); historyChat = null; historyThreadId = null;
     detailMark = null; detailTitle = null; detailSubtitle = null; summaryView?.destroy(); summaryView = null;
     root.replaceChildren();
+    if (showPending) {
+      root.className = (hostClass + ' threads-view threads-pending').trim();
+      pending = mountAllPending(root, { controller: questionController(), mark, browseState,
+        onBack: () => select(null), onThread(id, questionId) { pendingQuestion = questionId; select(id, true); },
+        verify: summaryActions.verifyPending, sendReview: summaryActions.sendReview });
+      pending.update(decisions(), notice);
+      return;
+    }
     const thread = threads.find(item => item.id === selected);
     root.className = `${hostClass} threads-view ${thread ? 'threads-detail' : switchFrom ? 'threads-switch' : 'threads-list'}${thread && maximized ? ' threads-maximized' : ''}`.trim();
     if (thread) paintThread(thread); else { selected = null; maximized = false; paintList(); }
   }
   return {
     rememberHistoryPosition,
-    updateSummary(model) { summaryView?.update(model); historyChat?.updateSummary(model.summary, model.hue); historyChat?.setQuestions(questionController?.(), { threadId: selected, questions: model.questions, verify: summaryActions.verifyQuestion }); },
+    pendingOrigin: () => pendingQuestion ? { back: openPending, focusQuestion: pendingQuestion } : undefined,
+    updatePending(message = notice) {
+      notice = message;
+      if (pending) pending.update(decisions(), notice);
+      else if (listBody) paintList();
+    },
+    updateSummary(model) { summaryView?.update(model); historyChat?.updateSummary(model.summary, model.hue); historyChat?.setQuestions(questionController?.(), { threadId: selected, questions: model.questions, review: model.review, verify: summaryActions.verifyQuestion }); },
     jumpSource(source, control, valid) { const id = selected; if (valid()) historyChat?.prepare(); return control.jump(() => historyChat?.findSource(source), () => !!id && selected === id && valid()); },
     jumpQuestion(id, control, valid) {
       if (!historyChat?.openQuestion(id)) return false;
@@ -272,6 +320,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
     },
     update(value, { filingOnly = false } = {}) {
       threads = Array.isArray(value) ? value.slice() : [];
+      if (pending) { pending.update(decisions(), notice); return; }
       const current = threads.find(item => item.id === selected);
       if (current && historyHost) {
         detailMark?.replaceChildren(...mark(current).childNodes);
@@ -292,12 +341,13 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
           composerHost.hidden = true;
         }
         historyChat?.ledger(current, true, current.historyPosition);
-        historyChat?.setQuestions(questionController?.(), { threadId: selected, questions: current.historyRevoked ? [] : current.questions, verify: summaryActions.verifyQuestion });
+        historyChat?.setQuestions(questionController?.(), { threadId: selected, questions: current.historyRevoked ? [] : current.questions, review: current.historyRevoked ? undefined : current.review, verify: summaryActions.verifyQuestion });
       } else if (!selected && !switchFrom && listBody) paintList();
       else if (!filingOnly) paint();
     },
     destroy() {
       rememberScroll(); rememberHistoryPosition();
+      pending?.destroy();
       summaryView?.destroy();
       historyChat?.destroy();
       const cleanup = composer?.dispose?.();

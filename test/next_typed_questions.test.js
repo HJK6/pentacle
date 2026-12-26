@@ -237,7 +237,7 @@ test('the recommended option shows selected without a draft, and typing over it 
   assert.match(options[0].textContent, /RECOMMENDED/);
   assert.equal(options[1].classList.contains('is-selected'), false);
   const own = s.$('.next-question-own');
-  assert.equal(own.placeholder, 'Add a note');
+  assert.equal(own.placeholder, 'Or write your own answer');
   s.type(own, 'something else');
   assert.equal(s.$$('.next-question-option').some(option => option.classList.contains('is-selected')), false);
   assert.equal(s.$('.next-question-own').placeholder, 'Or write your own answer');
@@ -256,6 +256,121 @@ test('a selection he clicked stays when he types, and goes with the text as a no
   s.send();
   await flush();
   assert.deepEqual(s.calls[0][2], { selections: ['decline'], custom_text: 'not now', submit: true });
+});
+
+test('choice and note: tapping the suggested row makes it explicit', async t => {
+  const s = setup([notice('spend')]);
+  t.after(() => s.dispose());
+  s.open('spend');
+  const row = s.$('.next-question-option');
+  row.click();
+  s.type(s.$('.next-question-own'), 'only after review');
+  assert.equal(row.getAttribute('aria-checked'), 'true');
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls.map(call => call[2]), [{ selections: ['approve'], custom_text: 'only after review', submit: true }]);
+});
+
+for (const [id, value] of [['routine', 'start'], ['action', 'done'], ['action-code', 'no_code']]) {
+  test(`choice and note: ${id} options wait for Send and keep edited words`, async t => {
+    const s = setup([notice(id)]);
+    t.after(() => s.dispose());
+    s.open(id);
+    const row = s.$('.next-question-option');
+    assert.ok(row, 'expected a selectable option');
+    row.click();
+    const own = s.$('.next-question-own');
+    s.type(own, 'wait');
+    row.click();
+    assert.equal(row.getAttribute('aria-checked'), 'false');
+    assert.equal(own.value, 'wait');
+    row.click();
+    s.type(own, 'wait until noon');
+    assert.equal(row.getAttribute('aria-checked'), 'true');
+    assert.equal(s.calls.length, 0);
+    s.send();
+    await flush();
+    assert.deepEqual(s.calls.map(call => call[2]), [{ selections: [value], custom_text: 'wait until noon', submit: true }]);
+  });
+}
+
+test('choice and note: an ordinary question without allow_custom takes a standalone answer', async t => {
+  const item = plain('ordinary');
+  delete item.question.allow_custom;
+  const s = setup([item]);
+  t.after(() => s.dispose());
+  s.open('ordinary');
+  const own = s.$('.next-question-own');
+  assert.ok(own, 'expected an own answer field');
+  assert.equal(s.$('.next-question-skip'), null);
+  s.type(own, 'wait');
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls.map(call => call[2]), [{ custom_text: 'wait', submit: true }]);
+});
+
+test('older typed choices allow replies without granting Skip', async t => {
+  for (const flag of [undefined, false]) {
+    const item = notice('routine');
+    if (flag === undefined) delete item.question.allow_custom;
+    else item.question.allow_custom = flag;
+    const s = setup([item]);
+    t.after(() => s.dispose());
+    s.open('routine');
+    assert.ok(s.$('.nq-form'));
+    assert.equal(s.$('.next-question-skip'), null);
+    s.type(s.$('.next-question-own'), 'after review');
+    s.$('.next-question-option').click();
+    s.send();
+    await flush();
+    assert.deepEqual(s.calls.map(call => call[2]), [{ selections: ['start'], custom_text: 'after review', submit: true }]);
+  }
+});
+
+test('choice and note: stepping an entry keeps the other multiple choices', async t => {
+  const item = notice('decision');
+  item.question.response_mode = 'multi_choice';
+  delete item.question.card.recommended;
+  item.question.options[1].entry = { type: 'number', unit: 'h', min: 1, max: 5, step: 1, initial: 1 };
+  const s = setup([item]);
+  t.after(() => s.dispose());
+  s.open('decision');
+  s.$('.next-question-option').click();
+  s.type(s.$('.next-question-own'), 'after lunch');
+  s.$('[aria-label=Raise]').click();
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls.map(call => call[2]), [{ selections: ['auto', 'manual'], custom_text: '2h\nafter lunch', submit: true }]);
+});
+
+test('an explicit picture choice survives typing and changing the selection', async t => {
+  const s = setup([notice('decision-pictures')]);
+  t.after(() => s.dispose());
+  s.open('decision-pictures');
+  const [first, second] = s.$$('.nq-tile');
+  first.click();
+  const own = s.$('.next-question-own');
+  assert.equal(own.placeholder, 'Add a note');
+  s.type(own, 'only the first screen');
+  assert.equal(first.getAttribute('aria-checked'), 'true');
+  second.click();
+  assert.equal(own.value, 'only the first screen');
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls.map(call => call[2]), [{ selections: [second.dataset.optionValue], custom_text: 'only the first screen', submit: true }]);
+});
+
+test('invalid numeric input cannot be sent or silently replaced by the note', async t => {
+  const s = setup([notice('input')]);
+  t.after(() => s.dispose());
+  s.open('input');
+  s.type(s.$('.nq-input'), 'abc');
+  s.type(s.$('.next-question-own'), 'check again');
+  assert.equal(s.$('.next-question-send').disabled, true);
+  s.type(s.$('.nq-input'), '');
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls.map(call => call[2]), [{ text: 'check again', submit: true }]);
 });
 
 test('a group draws one row with chips; its recommended chip starts selected and a chip click selects', async t => {
@@ -360,10 +475,10 @@ test('each fixture card natural answer leaves the web with its exact arguments',
     send: [s => s.send(), { selections: ['full'], submit: true }],
     limit: [s => s.send(), { selections: ['raise_90'], submit: true }],
     permission: [s => s.send(), { selections: ['read_once'], submit: true }],
-    routine: [s => s.$('.nq-routine-first').click(), { selections: ['start'], submit: true }],
+    routine: [s => { s.$('.next-question-option').click(); s.send(); }, { selections: ['start'], submit: true }],
     decision: [s => s.send(), { selections: ['auto'], submit: true }],
     'decision-pictures': [s => s.send(), { selections: ['steps'], submit: true }],
-    action: [s => s.send(), { selections: ['done'], submit: true }],
+    action: [s => { s.$('.next-question-option').click(); s.send(); }, { selections: ['done'], submit: true }],
     'action-code': [s => { s.type(s.$('.nq-input'), 'ABC-123'); s.send(); }, { custom_text: 'ABC-123', submit: true }],
     input: [s => { s.type(s.$('.nq-input'), '8'); s.send(); }, { text: '8 mm', submit: true }],
     check: [s => { s.$$('.next-question-option')[0].click(); s.send(); }, { selections: ['yes'], submit: true }],
@@ -389,8 +504,9 @@ test('an input value sends as text with a note on a second line, in the chosen u
   s.open('input');
   assert.equal(s.$('.next-question-send').textContent, 'Send');
   assert.equal(s.$('.next-question-send').disabled, true);
-  assert.equal(s.$('.next-question-own').placeholder, 'Add a note');
+  assert.equal(s.$('.next-question-own').placeholder, 'Or write your own answer');
   s.type(s.$('.nq-input'), '8');
+  assert.equal(s.$('.next-question-own').placeholder, 'Add a note');
   s.$$('.nq-seg button')[1].click();
   assert.equal(s.$('.next-question-send').textContent, 'Send 8 in');
   s.type(s.$('.next-question-own'), 'measured twice');
@@ -417,32 +533,99 @@ test('an input note with no value is sent alone, and Enter in the field sends', 
   assert.deepEqual(e.calls[0][2], { text: '12 mm', submit: true });
 });
 
-test('routine has no Skip and no text field, and the first option is the primary on the right', async t => {
+const footerWords = s => [...s.$('.nq-footer-main').children].map(node => node.textContent);
+const key = (s, element, name, extra = {}) => {
+  const event = new s.window.KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true, ...extra });
+  element.dispatchEvent(event);
+  return event;
+};
+
+test('routine lets an explicit refusal wait for Send', async t => {
   const s = setup([notice('routine')]);
   t.after(() => s.dispose());
   s.open('routine');
-  assert.equal(s.$('.next-question-skip'), null);
-  assert.equal(s.$('.next-question-own'), null);
-  const buttons = [...s.$('.nq-footer-main').children].map(node => node.textContent);
-  assert.deepEqual(buttons, ['Don’t start', 'Start print']);
-  s.$('.nq-routine-second').click();
+  assert.ok(s.$('.next-question-skip'));
+  assert.equal(s.$('.nq-form > .next-question-own').placeholder, 'Or write your own answer');
+  assert.deepEqual(footerWords(s), ['Skip', 'Send answer']);
+  assert.equal(s.$('.next-question-send').disabled, true);
+  s.$$('.next-question-option')[1].click();
+  assert.equal(s.calls.length, 0);
+  s.send();
   await flush();
   assert.deepEqual(s.calls[0][2], { selections: ['refuse'], submit: true });
 });
 
-test('an action card: done is the primary while the field is empty; with text the primary sends the text alone and the done option becomes a chip', async t => {
+test('routine with words typed has one Send that sends exactly those words once, and no option', async t => {
+  const s = setup([notice('routine')]);
+  t.after(() => s.dispose());
+  s.open('routine');
+  s.type(s.$('.next-question-own'), 'change the plate first');
+  assert.deepEqual(footerWords(s), ['Skip', 'Send answer']);
+  assert.equal(s.$$('.next-question-option').length, 2);
+  assert.equal(s.$('.next-question-option.is-selected'), null);
+  const primary = s.$('.next-question-send');
+  assert.equal(primary.disabled, false);
+  primary.click();
+  primary.click();
+  await flush();
+  assert.equal(s.calls.length, 1);
+  assert.deepEqual(s.calls[0][2], { custom_text: 'change the plate first', submit: true });
+});
+
+test('routine: Enter sends the typed words once, and Shift+Enter or an empty field sends nothing', async t => {
+  const s = setup([notice('routine')]);
+  t.after(() => s.dispose());
+  s.open('routine');
+  const own = s.$('.next-question-own');
+  key(s, own, 'Enter');
+  s.type(own, '   ');
+  key(s, own, 'Enter');
+  assert.deepEqual(footerWords(s), ['Skip', 'Send answer']);
+  assert.equal(s.$('.next-question-send').disabled, true);
+  s.type(own, 'wait an hour');
+  key(s, own, 'Enter', { shiftKey: true });
+  key(s, own, 'Enter', { repeat: true });
+  key(s, own, 'Enter', { isComposing: true });
+  await flush();
+  assert.equal(s.calls.length, 0);
+  key(s, own, 'Enter');
+  key(s, own, 'Enter');
+  await flush();
+  assert.equal(s.calls.length, 1);
+  assert.deepEqual(s.calls[0][2], { custom_text: 'wait an hour', submit: true });
+});
+
+test('routine: clearing the field leaves no implicit choice', async t => {
+  const s = setup([notice('routine')]);
+  t.after(() => s.dispose());
+  s.open('routine');
+  s.type(s.$('.next-question-own'), 'no');
+  s.type(s.$('.next-question-own'), '');
+  assert.deepEqual(footerWords(s), ['Skip', 'Send answer']);
+  assert.equal(s.$('.next-question-send').disabled, true);
+  s.$('.next-question-option').click();
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { selections: ['start'], submit: true });
+});
+
+test('a review card still has no own-answer field beside its buttons', async t => {
+  const s = setup([notice('review')]);
+  t.after(() => s.dispose());
+  s.open('review');
+  assert.equal(s.$('.nq-form > .next-question-own'), null);
+});
+
+test('an action card sends text alone unless the user explicitly selects done', async t => {
   const s = setup([notice('action')]);
   t.after(() => s.dispose());
   s.open('action');
   const primary = () => s.$('.next-question-send');
-  assert.equal(primary().textContent, 'Unlocked');
-  assert.equal(primary().disabled, false);
+  assert.equal(primary().disabled, true);
   assert.ok(s.$('.next-question-skip'));
-  assert.equal(s.$('.nq-answer-chips').hidden, true);
   s.type(s.$('.next-question-own'), 'partly');
   assert.equal(primary().textContent, 'Send answer');
-  const chip = s.$('.nq-answer-chips .nq-chip');
-  assert.equal(chip.textContent, 'Unlocked');
+  assert.equal(s.$('.next-question-option-label').textContent, 'Unlocked');
   primary().click();
   await flush();
   assert.deepEqual(s.calls[0][2], { custom_text: 'partly', submit: true });
@@ -450,12 +633,13 @@ test('an action card: done is the primary while the field is empty; with text th
   t.after(() => t2.dispose());
   t2.open('action');
   t2.type(t2.$('.next-question-own'), 'mostly');
-  t2.$('.nq-answer-chips .nq-chip').click();
+  t2.$('.next-question-option').click();
+  t2.send();
   await flush();
   assert.deepEqual(t2.calls[0][2], { selections: ['done'], custom_text: 'mostly', submit: true });
 });
 
-test('an action card with a code field: Paste, chips send alone, Send code needs a code', async t => {
+test('a code is exclusive with a note or selection, including pasted input', async t => {
   let clip = 'PASTED-1';
   const s = setup([notice('action-code')]);
   t.after(() => s.dispose());
@@ -467,20 +651,49 @@ test('an action card with a code field: Paste, chips send alone, Send code needs
   q.control.update({ notifications: [notice('action-code')] });
   q.open('action-code');
   assert.equal(q.$('.nq-paste').textContent, 'Paste');
-  assert.equal(q.$('.next-question-own'), null);
+  assert.ok(q.$('.next-question-own'));
   assert.equal(q.$('.next-question-send').textContent, 'Send code');
   assert.equal(q.$('.next-question-send').disabled, true);
   q.$('.nq-paste').click();
   await flush();
   assert.equal(q.$('.nq-input').value, 'PASTED-1');
   q.type(q.$('.nq-input'), 'typed-code');
-  q.$('.nq-chip').click();
+  assert.equal(q.$('.next-question-option').disabled, true);
+  assert.equal(q.$('.next-question-own').disabled, true);
+  assert.equal(q.$('.next-question-own').value, '');
+  q.type(q.$('.nq-input'), '');
+  q.$('.next-question-option').click();
+  assert.equal(q.$('.nq-input').disabled, true);
+  assert.equal(q.$('.nq-paste').disabled, true);
+  q.send();
   await flush();
   assert.deepEqual(q.calls[0][2], { selections: ['no_code'], submit: true });
   const r = setup([notice('action-code')]);
   t.after(() => r.dispose());
   r.open('action-code');
   assert.equal(r.$('.nq-paste'), null, 'no clipboard read in this browser, so no Paste');
+  r.type(r.$('.next-question-own'), 'I need another link');
+  assert.equal(r.$('.nq-input').disabled, true);
+  r.send();
+  await flush();
+  assert.deepEqual(r.calls.map(call => call[2]), [{ custom_text: 'I need another link', submit: true }]);
+});
+
+test('a pending code paste cannot replace a subsequent reply', async t => {
+  const s = setup([notice('action-code')]);
+  t.after(() => s.dispose());
+  let finish;
+  Object.defineProperty(s.window.navigator, 'clipboard', { value: { readText: () => new Promise(resolve => { finish = resolve; }) } });
+  s.control.update({ notifications: [notice('action-code')] });
+  s.open('action-code');
+  s.$('.nq-paste').click();
+  s.type(s.$('.next-question-own'), 'still waiting');
+  finish('example');
+  await flush();
+  assert.equal(s.$('.nq-input').value, '');
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls.map(call => call[2]), [{ custom_text: 'still waiting', submit: true }]);
 });
 
 test('Skip sends the skip text, an own answer over the options sends no selection', async t => {
@@ -610,9 +823,233 @@ test('pictures are read once per blob and a failed read leaves the card answerab
   s.open('routine');
   await flush();
   assert.equal(reads.length, before, 'a failed read is kept for the page, not repeated on every redraw');
-  s.$('.nq-routine-first').click();
+  s.$('.next-question-option').click();
+  s.send();
   await flush();
   assert.equal(s.calls.length, 1);
+});
+
+// A card whose pictures load, in a page whose dialog opens as a modal one (JSDOM has no showModal).
+async function pictureSetup(t, id, { cc = {}, item = notice(id) } = {}) {
+  const s = setup([item], { cc: { chatFetchBlob: async () => ({ ok: true, content_b64: 'AAAA' }), ...cc } });
+  s.window.HTMLDialogElement.prototype.showModal = function showModal() {
+    this.returnTo = this.ownerDocument.activeElement;
+    this.open = true; this.modal = true; this.querySelector('button').focus();
+  };
+  s.window.HTMLDialogElement.prototype.close = function close() {
+    assert.ok(this.isConnected);
+    this.open = false; this.modal = false; this.returnTo.focus();
+  };
+  t.after(() => s.dispose());
+  s.open(id);
+  await flush();
+  return s;
+}
+const viewer = s => s.$('dialog.slot-chat-image-viewer');
+
+test('a click on a card picture opens it large; its close button closes it, focus returns and the draft is kept', async t => {
+  const s = await pictureSetup(t, 'routine');
+  s.type(s.$('.next-question-own'), 'not this plate');
+  const picture = s.$('.nq-pic');
+  assert.equal(picture.getAttribute('role'), 'button');
+  assert.equal(picture.tabIndex, 0);
+  picture.click();
+  assert.equal(viewer(s).modal, true, 'the page behind is out of reach');
+  assert.equal(viewer(s).getAttribute('aria-label'), picture.getAttribute('aria-label'));
+  const large = viewer(s).querySelector('.slot-chat-image-viewer-img');
+  assert.equal(large.src, picture.querySelector('img').src);
+  assert.equal(large.alt, picture.getAttribute('aria-label'));
+  large.click();
+  assert.ok(viewer(s), 'a click on the picture itself keeps it open');
+  viewer(s).querySelector('.slot-chat-image-viewer-close').click();
+  assert.equal(viewer(s), null);
+  assert.equal(s.document.activeElement, picture);
+  assert.equal(s.$('.next-question-own').value, 'not this plate');
+  assert.equal(s.calls.length, 0);
+});
+
+for (const name of ['Enter', ' ']) {
+  test(`${JSON.stringify(name)} on a card picture opens it large, and Escape closes it and nothing else`, async t => {
+    const s = await pictureSetup(t, 'routine');
+    const outside = [];
+    s.document.addEventListener('keydown', event => outside.push(event.key));
+    const picture = s.$('.nq-pic');
+    picture.focus();
+    assert.equal(key(s, picture, name).defaultPrevented, true);
+    assert.equal(viewer(s).open, true);
+    outside.length = 0;
+    assert.equal(key(s, viewer(s).querySelector('button'), 'Escape').defaultPrevented, true);
+    assert.equal(viewer(s), null);
+    assert.deepEqual(outside, [], 'the page does not also act on the Escape');
+    assert.equal(s.document.activeElement, picture);
+  });
+}
+
+test('a press on the large picture does not take the focus out of the viewer', async t => {
+  const s = await pictureSetup(t, 'routine');
+  s.$('.nq-pic').click();
+  const press = element => {
+    const event = new s.window.MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    element.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  assert.equal(press(viewer(s).querySelector('img')), true);
+  assert.equal(press(viewer(s).querySelector('button')), false, 'the close button takes a press as ever');
+});
+
+for (const name of ['Enter', ' ']) {
+  test(`a held ${JSON.stringify(name)} neither opens the picture again nor presses the close button`, async t => {
+    const s = await pictureSetup(t, 'routine');
+    const picture = s.$('.nq-pic');
+    const held = key(s, picture, name, { repeat: true });
+    assert.equal(viewer(s), null, 'a repeat opens nothing');
+    assert.equal(held.defaultPrevented, true, 'and scrolls nothing');
+    key(s, picture, name);
+    const close = viewer(s).querySelector('button');
+    assert.equal(key(s, close, name, { repeat: true }).defaultPrevented, true, 'a repeat does not press the button');
+    assert.equal(key(s, close, name).defaultPrevented, false, 'a fresh press still does');
+    key(s, close, 'Escape');
+    assert.equal(viewer(s), null, 'Escape closes as before');
+  });
+}
+
+test('the backdrop and a cancel close the picture, and neither reaches the page', async t => {
+  const s = await pictureSetup(t, 'routine');
+  const outside = [];
+  for (const type of ['click', 'pointerdown']) s.document.addEventListener(type, () => outside.push(type));
+  s.$('.nq-pic').click();
+  outside.length = 0;
+  viewer(s).dispatchEvent(new s.window.Event('pointerdown', { bubbles: true }));
+  viewer(s).click();
+  assert.equal(viewer(s), null);
+  assert.deepEqual(outside, []);
+  s.$('.nq-pic').click();
+  viewer(s).dispatchEvent(new s.window.Event('cancel', { cancelable: true }));
+  assert.equal(viewer(s), null);
+});
+
+test('focus returns to the same picture when the card was redrawn under the viewer', async t => {
+  const s = await pictureSetup(t, 'routine');
+  const picture = s.$('.nq-pic');
+  picture.click();
+  s.control.update({ notifications: [notice('routine', { notification: { body: 'Refreshed body' } })] });
+  await flush();
+  assert.equal(picture.isConnected, false);
+  key(s, viewer(s).querySelector('button'), 'Escape');
+  assert.equal(s.document.activeElement, s.$('.nq-pic'));
+});
+
+test('Escape closes the modal before removal and picture focus survives the next redraw', async t => {
+  const s = await pictureSetup(t, 'routine');
+  const words = s.$('.next-question-own');
+  words.focus();
+  s.type(words, 'after review');
+  s.$('.nq-page').scrollTop = 51;
+  const picture = s.$('.nq-pic');
+  picture.click();
+  const dialog = viewer(s);
+  assert.equal(dialog.returnTo, picture);
+  key(s, dialog.querySelector('button'), 'Escape');
+  assert.equal(dialog.open, false);
+  assert.equal(s.document.activeElement, picture);
+  s.control.update({ notifications: [notice('routine')] });
+  await flush();
+  assert.equal(picture.isConnected, false);
+  assert.equal(s.document.activeElement, s.$('.nq-pic'));
+  assert.equal(s.$('.nq-page').scrollTop, 51);
+  assert.equal(s.$('.next-question-own').value, 'after review');
+  const refreshed = s.$('.nq-pic');
+  const update = { notifications: [notice('routine')] };
+  s.control.update(update);
+  s.control.update(update);
+  await flush();
+  assert.equal(refreshed.isConnected, false);
+  assert.equal(s.document.activeElement, s.$('.nq-pic'));
+  assert.equal(s.$('.nq-page').scrollTop, 51);
+  assert.equal(s.$('.next-question-own').value, 'after review');
+  s.control.update(update);
+  s.$('.next-question-own').focus();
+  await flush();
+  assert.equal(s.document.activeElement, s.$('.next-question-own'));
+});
+
+test('a different question using the same image never takes focus from a closed viewer', async t => {
+  const s = await pictureSetup(t, 'routine');
+  const original = s.$('.nq-pic');
+  original.click();
+  const replacement = notice('routine', {
+    question: { question_id: 'q-other' }, notification: { notification_id: 'notice-other' },
+  });
+  s.control.update({ notifications: [replacement] });
+  s.control.showQuestion('q-other');
+  await flush();
+  const other = s.$('.nq-pic');
+  assert.equal(original.isConnected, false);
+  assert.equal(other.dataset.openPicture, original.dataset.openPicture);
+  key(s, viewer(s).querySelector('button'), 'Escape');
+  assert.notEqual(s.document.activeElement, other);
+});
+
+test('the same picture on a second surface never substitutes for the closed card', async t => {
+  const s = await pictureSetup(t, 'routine');
+  s.control.mountList(s.$('#lane'));
+  await flush();
+  const opener = s.$('#card .nq-pic');
+  opener.click();
+  s.$('#card .nq-back').click();
+  await flush();
+  assert.equal(opener.isConnected, false);
+  const duplicate = s.$('#lane .nq-pic');
+  assert.equal(duplicate.dataset.openPicture, opener.dataset.openPicture);
+  key(s, viewer(s).querySelector('button'), 'Escape');
+  assert.notEqual(s.document.activeElement, duplicate);
+});
+
+test('an image block opens on any kind of card', async t => {
+  const item = notice('spend');
+  item.question.card.blocks = [{ type: 'image', blob: { sha: SHA(4), mime: 'image/png', bytes: 1 }, alt: 'The receipt' }];
+  const s = await pictureSetup(t, 'spend', { item });
+  s.$('.nq-pic').click();
+  assert.equal(viewer(s).getAttribute('aria-label'), 'The receipt');
+});
+
+test('a picture option still chooses, and the larger picture under the options opens', async t => {
+  const s = await pictureSetup(t, 'decision-pictures');
+  s.$$('.nq-tile')[2].querySelector('.next-question-picture').click();
+  await flush();
+  assert.equal(viewer(s), null);
+  assert.equal(s.$$('.nq-tile')[2].classList.contains('is-selected'), true);
+  assert.equal(s.$('.nq-tile [data-open-picture]'), null);
+  const big = s.$('.nq-big-pic');
+  big.click();
+  assert.equal(viewer(s).getAttribute('aria-label'), big.getAttribute('aria-label'));
+});
+
+test('a review picture opens no viewer', async t => {
+  const s = await pictureSetup(t, 'review');
+  assert.equal(s.$('.nq-shot [data-open-picture], .nq-strip [data-open-picture]'), null);
+  s.$('.nq-shot .next-question-picture').click();
+  assert.equal(viewer(s), null);
+});
+
+for (const [state, chatFetchBlob] of [['loading', () => new Promise(() => {})], ['failed', async () => ({ ok: false })]]) {
+  test(`a picture that is ${state} does not open`, async t => {
+    const s = await pictureSetup(t, 'routine', { cc: { chatFetchBlob } });
+    const picture = s.$('.nq-pic');
+    assert.equal(picture.getAttribute('role'), 'img');
+    assert.equal(picture.hasAttribute('tabindex'), false);
+    picture.click();
+    key(s, picture, 'Enter');
+    assert.equal(viewer(s), null);
+  });
+}
+
+test('the picture viewer, a picture that opens and the shared Send have style rules', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'next', 'style.css'), 'utf8');
+  for (const selector of ['.next-question-picture[role=button]{cursor:zoom-in}', '.next-question-picture[role=button]:focus-visible{',
+    '.slot-chat-image-viewer{', '.slot-chat-image-viewer[open]{', '.slot-chat-image-viewer-img{', '.slot-chat-image-viewer-close{', '.nq-footer .next-question-send{']) {
+    assert.ok(css.includes(selector), `${selector} has no rule in style.css`);
+  }
 });
 
 // ---------------------------------------------------------------- the review card
@@ -795,6 +1232,21 @@ async function recordFeedback(s, typed = '') {
   s.$('.nq-mic').click();
   await flush();
 }
+
+test('choice and note: design feedback can explicitly include the option without claiming approval', async t => {
+  const { s } = reviewSetup(t, { fresh: true });
+  s.$('.nq-footer-main .nq-secondary').click();
+  s.type(s.$('.nq-feedback-text'), 'after revision');
+  const choice = s.$('.nq-feedback .next-question-option');
+  assert.ok(choice, 'expected optional choice in feedback');
+  choice.click();
+  s.type(s.$('.nq-feedback-text'), 'after one revision');
+  assert.equal(s.calls.length, 0);
+  s.$('.nq-feedback-send').click();
+  await flush();
+  assert.deepEqual(s.calls.map(call => call[2]), [{ selections: ['approve'], custom_text: 'after one revision', submit: true }]);
+  assert.doesNotMatch(s.$('.next-question-sent-label')?.textContent || '', /Approved/);
+});
 
 test('feedback: Send feedback waits for text, sends the text alone, and no mic is shown where the browser cannot record', async t => {
   const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: { supported: () => false } } } });

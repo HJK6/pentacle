@@ -3433,6 +3433,7 @@ body.web-sidebar-narrow .grid.maximized .grid-cell.narrow-active {
   word-break: break-word;
 }
 
+.slot-chat-question-code,
 .slot-chat-question-freetext {
   width: 100%;
   box-sizing: border-box;
@@ -3445,6 +3446,7 @@ body.web-sidebar-narrow .grid.maximized .grid-cell.narrow-active {
   padding: 8px 10px;
 }
 
+.slot-chat-question-code:disabled,
 .slot-chat-question-freetext:disabled {
   opacity: 0.55;
 }

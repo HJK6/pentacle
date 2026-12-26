@@ -58,6 +58,14 @@ async function shell(t, { route = 'native', capabilities = {}, send = () => ({ o
   const snapshot = () => ({ connected: true, sessions: structuredClone(sessions), ...(state.lanes && { work_lanes: { lanes: state.lanes } }) });
   let frame = () => {}, disconnect, reconnect;
   window.innerWidth = 1440;
+  // jsdom has no layout. Both synthetic posts are in the visible Home viewport.
+  const rect = window.Element.prototype.getBoundingClientRect;
+  window.Element.prototype.getBoundingClientRect = function () {
+    if (this.matches('[data-pane=assistant] .thread, [data-pane=assistant] [data-transcript-key]')) {
+      return new window.DOMRect(0, 0, 400, 100);
+    }
+    return rect.call(this);
+  };
   window.Map = Map;
   window.isSecureContext = true;
   window.requestAnimationFrame = fn => setImmediate(fn);
@@ -485,6 +493,60 @@ test('record: after a restart the assistant composer is the ordinary one and the
 const DIRECT = { capabilities: { home_direct_reply_v1: true } };
 const homeText = s => s.$('[data-pane=assistant] .thread-inner').textContent;
 
+for (const route of ROUTES) {
+  const home = { thread_home_v2: true, protected_home_v1: true };
+  for (const flag of [undefined, false]) {
+    test(`protected Home, ${route}: a new reply with the flag ${flag === undefined ? 'missing' : 'false'} keeps the draft and sends nowhere`, async t => {
+      const capabilities = flag === undefined ? { ...home } : { ...home, home_direct_reply_v1: false };
+      const s = await shell(t, { route, capabilities });
+      const box = s.type('Draft in Home');
+      await s.reply();
+      assert.equal(s.title(), 'Thread reply unavailable');
+      assert.equal(s.notice(), 'Thread unavailable. Your draft is saved.');
+      assert.equal(s.box(), box);
+      assert.equal(box.value, 'Draft in Home');
+      s.button('send').click();
+      s.enter();
+      await settle();
+      assert.equal(s.left(), 0);
+      assert.equal(s.rows(HOME).length + s.rows(LEAD.stream_id).length, 0);
+      assert.equal(s.box().value, 'Draft in Home');
+    });
+  }
+
+  test(`protected Home, ${route}: an enabled reply sends once to Home with the tapped parent`, async t => {
+    const s = await shell(t, { route, capabilities: { ...home, home_direct_reply_v1: true } });
+    await s.reply();
+    s.type('Follow up in Home');
+    s.button('send').click();
+    await eventually(() => s.left() && !s.label(), 'reply sent');
+    await settle();
+    assert.equal(s.appends.length, 0);
+    assert.deepEqual(s.sends.map(call => [call.stream, call.text, call.options.reply_to_message_id]),
+      [[HOME, 'Follow up in Home', LINE]]);
+    assert.equal(s.rows(LEAD.stream_id).length, 0);
+    assert.equal(s.rows(HOME).length, 1);
+    assert.match(homeText(s), /Follow up in Home/);
+  });
+}
+
+test('protected Home: Cancel after a refused tap keeps the draft and clears the parent', async t => {
+  const s = await shell(t, { capabilities: { thread_home_v2: true, protected_home_v1: true } });
+  const box = s.type('Keep these words');
+  await s.reply();
+  assert.equal(s.title(), 'Thread reply unavailable');
+  s.$('[aria-label="Cancel thread reply"]').click();
+  assert.equal(s.label(), null);
+  assert.equal(s.notice(), '');
+  assert.equal(s.box(), box);
+  assert.equal(box.value, 'Keep these words');
+  assert.equal(s.left(), 0);
+  s.button('send').click();
+  await eventually(() => s.left() === 1);
+  assert.deepEqual(s.sends.map(call => [call.stream, call.text, call.options.reply_to_message_id]),
+    [[HOME, 'Keep these words', undefined]]);
+});
+
 for (const route of ROUTES) test(`flag, ${route}: the reply is one assistant message with the tapped line`, async t => {
   const s = await shell(t, { ...DIRECT, route });
   const box = s.type('Typed before Reply');
@@ -760,6 +822,31 @@ const askQuestion = s => {
   return label => [...s.window.document.querySelectorAll('.questions-face button')].find(node => node.textContent === label)?.click();
 };
 const HOME_QUESTIONS = { capabilities: { thread_home_v2: true, protected_home_v1: true, home_direct_reply_v1: true } };
+
+test('protected Home: a pending reply waits for explicit Retry after the offer returns', async t => {
+  const s = await shell(t, { ...HOME_QUESTIONS, send: (_, count) => {
+    if (count === 1) throw LOST();
+    return { ok: true };
+  } });
+  s.window.cc.chatSendReceipt = async () => ({ ok: true, found: false });
+  await s.reply();
+  s.type('Original parent');
+  s.button('send').click();
+  await eventually(() => s.rows(HOME)[0]?.status === 'indeterminate', 'held');
+  s.disconnect();
+  s.sessions[0].capabilities = { ...HOME_QUESTIONS.capabilities, home_direct_reply_v1: false };
+  s.reconnect();
+  await eventually(() => s.rows(HOME)[0]?.status === 'failed', 'refused in Home');
+  s.sessions[0].capabilities = { ...HOME_QUESTIONS.capabilities };
+  s.inventory();
+  await settle();
+  assert.equal(s.left(), 1);
+  (await eventually(() => s.$('[data-pane=assistant] .slot-chat-send-retry'), 'Retry')).click();
+  await eventually(() => s.sends.length === 2, 'retried');
+  assert.deepEqual(s.sends.map(call => [call.stream, call.text, call.options.reply_to_message_id]),
+    [[HOME, 'Original parent', LINE], [HOME, 'Original parent', LINE]]);
+  assert.equal(s.rows(LEAD.stream_id).length + s.appends.length, 0);
+});
 
 test('flag: a held reply does not go out for another account and fails in the assistant chat', async t => {
   const s = await shell(t, { ...DIRECT, send: (_, count) => { if (count === 1) throw LOST(); return { ok: true }; } });

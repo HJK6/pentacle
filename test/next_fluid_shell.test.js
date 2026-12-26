@@ -3019,6 +3019,7 @@ for (const heldReader of [false,true]) test(heldReader ? 'QA held reader revocat
   const strip = event => {const {thread_origin,...raw}=event.raw||{};return {...event,raw};};
   const s = openShell(t, 1440, null, false, window => {
     useRealChatView(window);
+    homeGeometry(window);
     window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
     const store = window.PentacleChatStore;
     Object.assign(store,{
@@ -3131,6 +3132,7 @@ for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed
   let authorized=true, linked=false, writes=[];
   const s=openShell(t,1080,null,false,window=>{
     useRealChatView(window);
+    homeGeometry(window);
     window.indexedDB=require('./helpers/thread_indexed_db').fakeIndexedDB();
     const store=window.PentacleChatStore;
     Object.assign(store,{
@@ -3232,6 +3234,7 @@ async function composerShell(t) {
   wire.origin = savedId;
   const s = openShell(t, 1440, null, false, window => {
     useRealChatView(window);
+    homeGeometry(window);
     window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
     window.isSecureContext = true;
     window.localStorage.setItem('pentacle.next.mic', 'desk-mic');
@@ -3944,3 +3947,115 @@ for (const bound of [true, false]) {
     assert.equal(summaries, before);
   });
 }
+
+test('Home publication stays named during refresh and renames once before a real denial', async t => {
+  const stream = 'fixture:assistant', id = threadWire.show.thread_id;
+  const scope = {namespace:'a'.repeat(64),connectionGeneration:'1'};
+  let title = 'Reading plan', origin, allowed = true;
+  const answer = {id:'home-post', messageId:'publication:11', daemonSeq:11, kind:'ASSIST_TEXT',
+    timestamp:'2026-12-23T07:00:00Z', text:'The outline is ready.', displayRule:'bubble:assistant', tone:'assistant', isUser:false};
+  const browse = Promise.withResolvers(), show = Promise.withResolvers();
+  const s = openShell(t,1080,null,false,window=>{
+    useRealChatView(window);
+    homeGeometry(window);
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    Object.assign(window.PentacleChatStore, {
+      selectSessionDetail:key=>({transcriptItems:key===stream?[{...answer,threadOrigin:origin}]:[],remainingCount:0}),
+      replaceThreadOrigins(key,page) { if (key===stream) origin=page?.[0]?.threadOrigin; },
+    });
+    Object.assign(window.cc, {
+      threadScopeGet:async()=>allowed?scope:null,
+      threadList:()=>browse.promise,
+      threadShow:()=>show.promise,
+      requestStreamEvents:async args=>({ok:true,complete:true,stream_id:args.streamId,received:1,exhausted:true,
+        originEvents:allowed?[{threadOrigin:{direction:'from',threadId:id,title}}]:[]}),
+    });
+  });
+  const button = () => s.$('[data-assistant-thread-open]');
+  const transitions = [];
+  function sample() {
+    const current = button()?.title;
+    if (!transitions.length || transitions.at(-1)!==current) transitions.push(current);
+  }
+  await eventually(()=>origin?.title);
+  await flush();
+  assert.equal(button()?.dataset.assistantThreadOpen,id,'history provides an immediate link before list or show');
+  assert.equal(s.$('[data-assistant-thread-reply]'),null);
+  sample();
+  const observer = new s.window.MutationObserver(sample);
+  observer.observe(s.$('[data-pane=assistant] .thread-inner'),{childList:true,subtree:true,attributes:true});
+  t.after(()=>observer.disconnect());
+  for (let i=0;i<4;i++) {
+    s.frame({type:'work_lanes.inventory',lanes:[{lane_id:'lane-a',title:'Lane '+i,state:'active'}]});
+    sample();
+    await flush();
+    sample();
+  }
+  title = 'Revised reading plan';
+  s.frame({type:'assistant.thread_origins.changed',stream_id:stream,refresh_only:true});
+  sample();
+  await eventually(()=>button()?.title===title);
+  sample();
+  browse.resolve(threadWire.list);
+  show.resolve(threadWire.show);
+  await flush(); await flush();
+  sample();
+  assert.deepEqual(transitions,['Reading plan','Revised reading plan']);
+  observer.disconnect();
+  allowed = false;
+  s.frame({type:'assistant.thread_origins.changed',stream_id:stream});
+  assert.equal(button(),null);
+  await flush();
+  assert.equal(button(),null);
+});
+
+// jsdom has no layout. Give the Home scroller and its message rows explicit bounds.
+function homeGeometry(window, position = () => 0) {
+  const original = window.Element.prototype.getBoundingClientRect;
+  window.Element.prototype.getBoundingClientRect = function () {
+    if (this.matches('[data-pane=assistant] .thread, [data-pane=assistant] [data-transcript-key]')) {
+      const top = this.dataset.transcriptKey ? position(JSON.parse(this.dataset.transcriptKey)[1]) : 0;
+      return { top, bottom:top+100, left:0, right:400, width:400, height:100 };
+    }
+    return original.call(this);
+  };
+}
+
+test('Home shows read only intersecting posts and follow the scroller without losing bundled names', async t => {
+  const stream = 'fixture:assistant', scope = { namespace:'a'.repeat(64), connectionGeneration:'1' };
+  const ids = ['a','b','c'].map(letter=>'thr-'+letter.repeat(32));
+  const posts = ids.map((threadId,i)=>({ id:'post'+i, messageId:'publication:'+i, daemonSeq:i+1,
+    kind:'ASSIST_TEXT', timestamp:'2026-12-23T07:00:00Z', text:'Post '+i, displayRule:'bubble:assistant',
+    tone:'assistant', isUser:false, threadOrigin:{direction:'from',threadId,title:'Title '+i} }));
+  const row = id=>({ ...threadWire.list.threads[0], thread_id:id, canonical_thread_id:id,
+    title:'Title '+ids.indexOf(id), filing:{ ...threadWire.list.threads[0].filing, mark:id } });
+  const calls = [];
+  let first = 1, linked = false;
+  const s = openShell(t,1080,null,false,window=>{
+    useRealChatView(window);
+    homeGeometry(window, key=>(Number(key.slice(4))-first)*100);
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    Object.assign(window.PentacleChatStore,{
+      selectSessionDetail:key=>({ transcriptItems:key===stream && linked ? posts : [], remainingCount:0 }),
+      replaceThreadOrigins(key,page){ if(key===stream) linked=!!page; },
+    });
+    Object.assign(window.cc,{
+      threadScopeGet:async()=>scope, threadList:async()=>({...threadWire.list,threads:ids.map(row)}),
+      threadShow:async(_,id)=>{ calls.push(id); return {...threadWire.show,...row(id),type:'thread_ledger.thread.show.ok'}; },
+      requestStreamEvents:async args=>({ok:true,complete:true,stream_id:args.streamId,received:3,exhausted:true,
+        originEvents:posts.map(post=>({daemon_seq:post.daemonSeq}))}),
+    });
+  });
+  const names = ()=>[...s.window.document.querySelectorAll('[data-assistant-thread-open]')].map(el=>el.title);
+  await eventually(()=>calls.length);
+  assert.deepEqual(calls,[ids[1]],'the rows touching the top and bottom are outside the viewport');
+  assert.deepEqual(names(),['Title 0','Title 1','Title 2']);
+  const scroller = s.$('[data-pane=assistant] .thread');
+  first = 2;
+  scroller.dispatchEvent(new s.window.Event('scroll'));
+  await eventually(()=>calls.includes(ids[2]));
+  scroller.dispatchEvent(new s.window.Event('scroll'));
+  await flush(); await flush();
+  assert.deepEqual(calls,[ids[1],ids[2]],'scrolling within the same visible set does not repeat exact reads');
+  assert.deepEqual(names(),['Title 0','Title 1','Title 2']);
+});

@@ -481,6 +481,11 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end, *
             if lead is None:
                 return
             identity, seat = lead
+            if rolling:
+                # Resume only the deferred quiet check. An idle transition
+                # alone still cannot claim a completed reply.
+                conn.execute("""UPDATE v2_thread_review_jobs SET dirty=1,waiting_for_idle=0
+                    WHERE thread_id=? AND waiting_for_idle=1""", (identity,))
             turn = _turn(conn, stream, seat["created_at"])
             if turn is None:
                 return

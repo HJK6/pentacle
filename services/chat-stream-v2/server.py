@@ -44,7 +44,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 from pathlib import Path
@@ -99,6 +99,8 @@ from v2_runtime import primary_assistant_name
 log = logging.getLogger("chat_streamd_v2.server")
 
 _monotonic = time.monotonic
+_process_time_ns = time.process_time_ns
+_wall_time_ns = time.time_ns
 # One second leaves diagnostic headroom within the three-second delivery target.
 REQUEST_STORE_DIAG_SLOW_SECONDS = 1.0
 # Fresh CLI RPCs give up after ten seconds; report the host-stats order holder first.
@@ -174,6 +176,29 @@ def _conn_safe(function):
         except Exception:
             return None
     return guarded
+
+
+def request_action_label(action: str, args: dict) -> str:
+    """Specialize a registered action only with fixed view names."""
+    if (action in ("thread.list", "thread_ledger.thread.list")
+            and args.get("overview") is True and args.get("include_context") is True):
+        return action + (".open_attention" if args.get("view") == "open_attention" else ".overview")
+    return action
+
+
+def _main_db_mtime_ns(path):
+    return os.stat(path).st_mtime_ns
+
+
+@_conn_safe
+def _request_clocks():
+    return _process_time_ns(), _wall_time_ns()
+
+
+@_conn_safe
+def _emit_store_request(fields, hint="unknown"):
+    log.info("request_store_diag %s", json.dumps(
+        dict(fields, main_db_mtime_in_window=hint), separators=(",", ":")))
 
 
 @dataclass
@@ -1579,11 +1604,54 @@ class Server:
         log.log(level, "conn_diag %s", json.dumps(payload, separators=(",", ":"), allow_nan=False))
 
     @_conn_safe
-    def _diag_store_request(self, state, timing) -> None:
-        # Separate fixed-shape request diagnostics; never borrow global Store
-        # timings or include request ids, payloads or credentials.
-        log.info("request_store_diag %s", json.dumps(
-            {"conn_id": state.conn_id, **timing.fields()}, separators=(",", ":")))
+    def _diag_store_request(self, state, timing, msg, elapsed, start) -> None:
+        end = _request_clocks()
+        verb = msg.get("type") if isinstance(msg, dict) else None
+        action = "unknown"
+        if isinstance(verb, str) and verb in self.handlers and len(verb.encode("utf-8", errors="replace")) <= 64:
+            action = request_action_label(verb, msg)
+        cpu_ms = "unknown"
+        if start and end and end[0] >= start[0]:
+            cpu_ms = round((end[0] - start[0]) / 1_000_000, 3)
+        fields = dict(conn_id=state.conn_id, action=action, elapsed_ms=round(elapsed * 1000, 3),
+                      process_cpu_ms=cpu_ms, checkpoint_overlap="unknown", feature_reader_counted=False,
+                      store_scope="completed_writer_history_slow", **timing.fields())
+        # SQLite's automatic checkpoints aren't observable here. A single off-loop
+        # metadata sample can supply a hint. Never wait for it or queue a backlog.
+        if not start or not end or end[1] < start[1] or getattr(self, "_request_stat", None) is not None:
+            return _emit_store_request(fields)
+        try:
+            path = getattr(self.store, "path", None)
+            if not path or path == ":memory:":
+                return _emit_store_request(fields)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 0.1
+            self._request_stat = loop.run_in_executor(None, _main_db_mtime_ns, path)
+        except Exception:
+            return _emit_store_request(fields)
+
+        # After timeout the slot stays occupied until the actual worker returns.
+        # Callbacks retain only the bounded diagnostic fields, no request context.
+        emitted = False
+
+        def emit(hint="unknown"):
+            nonlocal emitted
+            if not emitted:
+                emitted = True
+                _emit_store_request(fields, hint)
+
+        def finished(future):
+            self._request_stat = None
+            timer.cancel()
+            hint = "unknown"
+            if not future.cancelled() and future.exception() is None and loop.time() <= deadline:
+                stamp = future.result()
+                if isinstance(stamp, int) and 0 < stamp <= end[1]:
+                    hint = start[1] <= stamp
+            emit(hint)
+
+        timer = loop.call_at(deadline, emit, context=Context())
+        self._request_stat.add_done_callback(finished, context=Context())
 
     def _diag_queue(self, state: _ConnectionDiagnostic, queue: Any = None) -> dict:
         if queue is None and state.snapshot is not None:
@@ -2796,15 +2864,19 @@ class Server:
         token = _CONN_AUTH.set(decision)
         timing = RequestTiming()
         timing_token = request_timing.set(timing)
+        clocks = _request_clocks()
         try:
             return await self._dispatch_inner(raw, websocket=websocket)
         finally:
             timing.closed = True
-            if _monotonic() - decision.started > REQUEST_STORE_DIAG_SLOW_SECONDS:
-                self._diag_store_request(state, timing)
-            request_timing.reset(timing_token)
-            self._diag_auth_finish(decision)
-            _CONN_AUTH.reset(token)
+            try:
+                elapsed = _monotonic() - decision.started
+                if elapsed > REQUEST_STORE_DIAG_SLOW_SECONDS:
+                    self._diag_store_request(state, timing, msg, elapsed, clocks)
+            finally:
+                request_timing.reset(timing_token)
+                self._diag_auth_finish(decision)
+                _CONN_AUTH.reset(token)
 
     async def _dispatch_inner(self, raw: Any, *, websocket: Any = None) -> list[dict[str, Any]]:
         """Parse, route through the one table, correlate. Returns frames to send."""

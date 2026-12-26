@@ -12,8 +12,9 @@ const { discardPagePictures } = require('./draft_records');
 function createThreadPopover(cc) {
   let namespace, filingScope, connectionGeneration, scopeTicket = 0, filings, cache, browseState = {};
   let unsubscribeCache;
+  const reviewAttempts = new Map();
   const browseListeners = new Set();
-  const publishBrowse = () => { for (const listener of browseListeners) listener(); };
+  const publishBrowse = change => { for (const listener of browseListeners) listener(change); };
   function retireCache() {
     if (!cache) return;
     const previous = cache;
@@ -68,7 +69,7 @@ function createThreadPopover(cc) {
     let disposed = false, control, mountCache;
     let host = popover;
     const current = () => !disposed && root.parentNode === host;
-    const handle = { destroy, moveTo(destination) {
+    const handle = { destroy, refreshReview: () => control?.refreshReview?.(), moveTo(destination) {
       host = destination;
       host.replaceChildren(root);
     }, recording() { return control?.recording?.(); }, cancelRecording() { return control?.cancelRecording?.(); }, invalidateFiling(id) { control?.invalidateFiling(id); }, getNamespace: () => boundary.current().scope };
@@ -129,13 +130,13 @@ function createThreadPopover(cc) {
     if (!cache?.list || !sameConnection) root.append(message('Loading threads…'));
     root.addEventListener('click', copyMessage);
     popover.replaceChildren(root);
-    void mountThreadPanel(root, { ...options, cc, boundary, filingsFor,
+    void mountThreadPanel(root, { ...options, cc, boundary, filingsFor, reviewAttempts,
       cacheFor: initial => { mountCache = cacheFor(initial); return mountCache; },
       ownsCache: () => current() && mountCache === cache, readList,
       browseStateFor: initial => { filingsFor(initial); return browseState; },
       onScopeLost: () => { if (current() && mountCache === cache) retireCache(); unavailable(); },
       onClose: () => { if (current()) onClose?.(); },
-      onNavigate: (id, picker, browseChoice) => { if (current()) options.onNavigate?.(handle, id, picker, browseChoice); },
+      onNavigate: (id, picker, browseChoice, pending) => { if (current()) options.onNavigate?.(handle, id, picker, browseChoice, pending); },
       onRevoke: id => { if (current()) options.onRevoke?.(handle, id); },
       onBinding: (id, chat, receipts) => { if (current()) options.onBinding?.(handle, id, chat, receipts); },
       onSummary: (id, model, actions) => { if (current()) options.onSummary?.(handle, id, model, actions); },
@@ -176,6 +177,7 @@ function createThreadPopover(cc) {
   mount.disconnect = (env, localNamespace, revoked) => {
     retireCache();
     if (!revoked) return;
+    reviewAttempts.clear();
     browseState = {};
     discardThreadDrafts(localNamespace);
     discardPagePictures(env, localNamespace);

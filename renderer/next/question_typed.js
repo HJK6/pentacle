@@ -18,17 +18,17 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   const questionModel = item.model || {};
   const multi = questionModel.response_mode === 'multi_choice';
   const kind = card.kind;
-  const routine = card.subkind === 'routine';
   const reportCard = kind === 'review' && card.subkind === 'report';
   const secretCard = model.isSecretCard(card);
-  const codeCard = kind === 'action' && !!card.input;
+  const codeCard = card.input?.type === 'code';
   const plainAction = kind === 'action' && !card.input;
-  const noOwn = routine || kind === 'review' || codeCard || secretCard;
-  const entry = model.entryOption(notification);
+  const noOwn = kind === 'review' || secretCard;
+  const hasInput = () => !!card.input && !!draft.value.trim();
+  const inputDisabled = () => draft.values.length > 0 || (codeCard && !!draft.text.trim());
 
   if (!draft.seeded) {
     draft.seeded = true;
-    if (card.recommended !== undefined) { draft.values = [String(card.recommended)]; draft.mode = 'pick'; draft.clicked = false; }
+    if (!card.input && !draft.text.trim() && card.recommended !== undefined) { draft.values = [String(card.recommended)]; draft.mode = 'pick'; draft.clicked = false; }
   }
 
   const form = make(doc, 'div', 'next-question-form nq-form', null);
@@ -57,14 +57,15 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   const report = reportCard ? mountReport(api, form, item, card, current) : null;
   const secret = secretCard ? mountSecret(api, form, item, card) : null;
 
-  const select = (value, byClick = true) => {
+  const select = value => {
+    if (hasInput() || api.isBlocked(item)) return;
     const text = String(value);
     if (multi) {
-      const set = new Set(draft.values.map(String));
+      const set = new Set(draft.clicked ? draft.values.map(String) : []);
       if (set.has(text)) set.delete(text); else set.add(text);
       draft.values = [...set];
       draft.mode = draft.values.length ? 'pick' : null;
-    } else if (draft.values.length === 1 && String(draft.values[0]) === text && byClick) {
+    } else if (draft.values.length === 1 && String(draft.values[0]) === text && draft.clicked) {
       draft.values = [];
       draft.mode = null;
     } else {
@@ -76,10 +77,9 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   };
 
   // ---- answer area
-  if (kind === 'input' && !secretCard) buildInputField(true);
-  else if (codeCard) { buildInputField(false); buildOptionChips(options); }
-  else if (plainAction) api.later.mountRow(form, item);
-  else if (!routine && kind !== 'review' && !secretCard && options.length) buildOptions();
+  if (card.input && !secretCard) buildInputField();
+  if (!noOwn && options.length) buildOptions();
+  if (plainAction) api.later.mountRow(form, item);
 
   if (card.blocks_after?.length) drawBlocks(doc, card.blocks_after, form, drawEnv);
 
@@ -89,6 +89,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     own = make(doc, 'textarea', 'next-question-own', form);
     own.rows = 2;
     own.addEventListener('input', () => {
+      if (own.disabled) return;
       draft.text = own.value;
       // Typing over a recommendation he has not clicked replaces it; a selection he clicked stays.
       if (!draft.clicked && draft.values.length) { draft.values = []; draft.mode = null; }
@@ -97,47 +98,51 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     own.addEventListener('keydown', event => {
       if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
       event.preventDefault();
-      if (kind === 'action' && !draft.text.trim()) return;
+      if (event.repeat || !draft.text.trim()) return;
       sendPrimary();
     });
     painters.push(() => {
+      own.dataset.paintDisabled = String(codeCard && hasInput());
       if (own.value !== draft.text) own.value = draft.text;
       own.classList.toggle('is-active', !!draft.text.trim());
-      const placeholder = kind === 'input' ? 'Add a note'
-        : draft.values.length ? 'Add a note'
-          : kind === 'check' ? 'Or say what you saw' : 'Or write your own answer';
-      own.placeholder = placeholder;
-      own.setAttribute('aria-label', draft.values.length || kind === 'input' ? 'Add a note' : placeholder === 'Or say what you saw' ? 'What you saw' : 'Your own answer');
+      const addingNote = (draft.clicked && draft.values.length > 0) || hasInput();
+      if (codeCard) {
+        own.placeholder = addingNote ? 'Add a note without a code' : 'Or reply without a code';
+        own.setAttribute('aria-label', own.placeholder);
+      } else if (addingNote) {
+        own.placeholder = 'Add a note';
+        own.setAttribute('aria-label', own.placeholder);
+      } else {
+        own.placeholder = kind === 'check' ? 'Or say what you saw' : 'Or write your own answer';
+        own.setAttribute('aria-label', kind === 'check' ? 'What you saw' : 'Your own answer');
+      }
     });
   }
 
   review?.mountFeedback(form);
   report?.mountReject(form);
 
-  // ---- chips above the footer (an action card without a code field)
-  const chipsHost = plainAction ? make(doc, 'div', 'nq-chips nq-answer-chips', form) : null;
-
   // ---- footer
-  const actions = make(doc, 'div', `next-question-actions nq-footer${routine || kind === 'review' ? ' nq-two' : ''}`, form);
+  const actions = make(doc, 'div', `next-question-actions nq-footer${kind === 'review' ? ' nq-two' : ''}`, form);
   const footerHost = make(doc, 'div', 'nq-footer-main', actions);
   const laterHost = make(doc, 'div', 'nq-footer-later', actions);
-  if (!plainAction) api.later.mount(form, laterHost, item, !!opts.isLater);
+  if (!item.proposal && !plainAction) api.later.mount(form, laterHost, item, !!opts.isLater);
   else if (opts.isLater) api.later.mountBringBack(laterHost, item);
   let footerSignature = null;
   let primaryButton = null;
 
   function sendPrimary() {
-    if (kind === 'review' || routine || secretCard) return;
-    const prepared = plainAction ? model.actionAnswer(notification, card, draft) : model.primaryAnswer(notification, card, draft, multi);
+    if (kind === 'review' || secretCard) return;
+    const prepared = model.primaryAnswer(notification, card, draft, multi);
     if (prepared) void api.send(item, false, prepared);
   }
 
   function primaryLabel() {
+    if (codeCard) return inputDisabled() ? 'Send answer' : 'Send code';
     if (kind === 'input') {
       const words = model.valueWords(card, draft);
       return words ? `Send ${words}` : 'Send';
     }
-    if (codeCard) return 'Send code';
     return 'Send answer';
   }
 
@@ -150,12 +155,6 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
       control.addEventListener('click', activate);
       return control;
     };
-    if (routine) {
-      const [first, second] = options;
-      button(second.label, 'nq-secondary nq-routine-second', () => void api.send(item, false, model.optionAnswer(notification, second.value)));
-      primaryButton = button(first.label, 'next-question-send nq-primary nq-routine-first', () => void api.send(item, false, model.optionAnswer(notification, first.value)));
-      return;
-    }
     if (report) { primaryButton = report.footer(button); return; }
     if (secret) { primaryButton = secret.footer(button); return; }
     if (kind === 'review') {
@@ -166,34 +165,22 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
       primaryButton = approve;
       return;
     }
-    button('Skip', 'next-question-skip', () => void api.send(item, true));
+    if (!item.proposal && questionModel.canSkip) button('Skip', 'next-question-skip', () => void api.send(item, true));
     primaryButton = button(primaryLabel(), 'next-question-send nq-primary', sendPrimary);
   }
 
   function paintFooter() {
-    const hasText = !!draft.text.trim();
     const feedbackOpen = (kind === 'review' && !!draft.feedback) || !!report?.rejectOpen();
-    const signature = `${kind}|${plainAction ? hasText : ''}|${feedbackOpen}|${report ? report.footerKey() : ''}|${secret ? secret.footerKey() : ''}`;
+    const signature = `${kind}|${feedbackOpen}|${report ? report.footerKey() : ''}|${secret ? secret.footerKey() : ''}`;
     if (signature !== footerSignature) { footerSignature = signature; buildFooter(); }
     footerHost.hidden = feedbackOpen;
     laterHost.hidden = feedbackOpen;
     if (secret) primaryButton.dataset.paintDisabled = String(secret.saveDisabled());
-    else if (primaryButton && !routine && kind !== 'review') {
-      primaryButton.textContent = plainAction ? (hasText ? 'Send answer' : options[0].label) : primaryLabel();
-      primaryButton.dataset.paintDisabled = String(!plainAction && !model.primaryAnswer(notification, card, draft, multi));
+    else if (primaryButton && kind !== 'review') {
+      primaryButton.textContent = primaryLabel();
+      primaryButton.dataset.paintDisabled = String(!model.primaryAnswer(notification, card, draft, multi));
     }
     if (report) for (const control of footerHost.querySelectorAll('button')) control.dataset.paintDisabled = String(report.undecided());
-    if (chipsHost) {
-      chipsHost.replaceChildren();
-      const chips = hasText ? options : options.slice(1);
-      for (const option of chips) {
-        const chip = make(doc, 'button', 'nq-chip', chipsHost, option.label);
-        chip.type = 'button';
-        chip.dataset.optionValue = String(option.value);
-        chip.addEventListener('click', () => void api.send(item, false, model.optionAnswer(notification, option.value, hasText ? draft.text.trim() : '')));
-      }
-      chipsHost.hidden = !chips.length;
-    }
   }
   painters.push(paintFooter);
 
@@ -215,6 +202,8 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   }
 
   function setSelected(node, on) {
+    node.dataset.paintDisabled = String(hasInput());
+    node.setAttribute('aria-disabled', String(hasInput() || api.isBlocked(item)));
     node.classList.toggle('is-selected', on);
     node.setAttribute('aria-checked', String(on));
   }
@@ -235,10 +224,19 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     painters.push(() => setSelected(button, draft.values.map(String).includes(String(option.value))));
   }
 
+  function activateRow(box, choose) {
+    box.addEventListener('click', choose);
+    box.addEventListener('keydown', event => {
+      if (event.target !== box || event.isComposing || !['Enter', ' '].includes(event.key)) return;
+      event.preventDefault();
+      if (!event.repeat) choose();
+    });
+  }
+
   function buildGroupRow(list, row, mark) {
     const box = make(doc, 'div', 'next-question-option nq-group', list);
     box.tabIndex = 0;
-    box.setAttribute('role', 'radio');
+    box.setAttribute('role', multi ? 'checkbox' : 'radio');
     box.setAttribute('aria-checked', 'false');
     make(doc, 'span', 'next-question-mark', box).setAttribute('aria-hidden', 'true');
     const words = make(doc, 'span', 'nq-option-words', box);
@@ -252,7 +250,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
       const chip = make(doc, 'button', 'nq-chip', chips, option.chip);
       chip.type = 'button';
       chip.dataset.optionValue = String(option.value);
-      chip.addEventListener('click', event => { event.stopPropagation(); select(option.value, false); });
+      chip.addEventListener('click', event => { event.stopPropagation(); select(option.value); });
       chipFor.set(String(option.value), chip);
     }
     const values = row.options.map(option => String(option.value));
@@ -260,21 +258,23 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
       const chosen = values.find(value => draft.values.map(String).includes(value));
       if (chosen) { select(chosen); return; }
       const rec = row.options.find(option => String(option.value) === String(card.recommended));
-      select((rec || row.options[0]).value, false);
+      select((rec || row.options[0]).value);
     };
-    box.addEventListener('click', choose);
-    box.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(); } });
+    activateRow(box, choose);
     painters.push(() => {
       const picked = values.filter(value => draft.values.map(String).includes(value));
       setSelected(box, picked.length > 0);
-      for (const [value, chip] of chipFor) chip.classList.toggle('is-on', picked.includes(value));
+      for (const [value, chip] of chipFor) {
+        chip.dataset.paintDisabled = String(hasInput());
+        chip.classList.toggle('is-on', picked.includes(value));
+      }
     });
   }
 
   function buildEntryRow(list, option, mark) {
     const box = make(doc, 'div', 'next-question-option nq-entry', list);
     box.tabIndex = 0;
-    box.setAttribute('role', 'radio');
+    box.setAttribute('role', multi ? 'checkbox' : 'radio');
     box.setAttribute('aria-checked', 'false');
     make(doc, 'span', 'next-question-mark', box).setAttribute('aria-hidden', 'true');
     const words = make(doc, 'span', 'nq-option-words', box);
@@ -287,7 +287,8 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
       const spec = option.entry;
       const next = Math.max(spec.min, Math.min(spec.max, model.entryNumber(option, draft) + by * spec.step));
       draft.entry = next;
-      draft.values = [String(option.value)];
+      const values = multi && draft.clicked ? draft.values.map(String) : [];
+      draft.values = [...new Set([...values, String(option.value)])];
       draft.mode = 'pick';
       draft.clicked = true;
       api.syncForms(item.id);
@@ -297,26 +298,25 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     const plus = make(doc, 'button', 'nq-step', stepper, '+'); plus.type = 'button'; plus.setAttribute('aria-label', 'Raise');
     minus.addEventListener('click', event => { event.stopPropagation(); step(-1); });
     plus.addEventListener('click', event => { event.stopPropagation(); step(1); });
-    box.addEventListener('click', () => select(option.value));
-    box.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(option.value); } });
+    activateRow(box, () => select(option.value));
     painters.push(() => {
       shown.textContent = model.entryWords(option, draft);
       setSelected(box, draft.values.map(String).includes(String(option.value)));
-      minus.dataset.paintDisabled = String(model.entryNumber(option, draft) <= option.entry.min);
-      plus.dataset.paintDisabled = String(model.entryNumber(option, draft) >= option.entry.max);
+      minus.dataset.paintDisabled = String(hasInput() || model.entryNumber(option, draft) <= option.entry.min);
+      plus.dataset.paintDisabled = String(hasInput() || model.entryNumber(option, draft) >= option.entry.max);
     });
   }
 
   function buildPictureOptions() {
     const tiles = make(doc, 'div', 'nq-pictures', form);
-    tiles.setAttribute('role', 'radiogroup');
+    tiles.setAttribute('role', multi ? 'group' : 'radiogroup');
     tiles.setAttribute('aria-label', 'Answers');
     const tileFor = new Map();
     for (const option of options) {
       const tile = make(doc, 'button', 'next-question-option nq-tile', tiles);
       tile.type = 'button';
       tile.dataset.optionValue = String(option.value);
-      tile.setAttribute('role', 'radio');
+      tile.setAttribute('role', multi ? 'checkbox' : 'radio');
       tile.setAttribute('aria-checked', 'false');
       tile.appendChild(api.pictures.frame(option.image.blob, option.image.alt, 'nq-tile-pic'));
       make(doc, 'span', 'next-question-option-label', tile, option.label);
@@ -336,22 +336,12 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
       big.hidden = !shownOption;
       if (shownOption) {
         make(doc, 'span', 'nq-label', big, `${shownOption.label}, shown larger`);
-        big.appendChild(api.pictures.frame(shownOption.image.blob, shownOption.image.alt, 'nq-big-pic'));
+        big.appendChild(api.pictures.frame(shownOption.image.blob, shownOption.image.alt, 'nq-big-pic', { large: true }));
       }
     });
   }
 
-  function buildOptionChips(list) {
-    const row = make(doc, 'div', 'nq-chips', form);
-    for (const option of list) {
-      const chip = make(doc, 'button', 'nq-chip', row, option.label);
-      chip.type = 'button';
-      chip.dataset.optionValue = String(option.value);
-      chip.addEventListener('click', () => void api.send(item, false, model.optionAnswer(notification, option.value)));
-    }
-  }
-
-  function buildInputField(withUnits) {
+  function buildInputField() {
     const field = make(doc, 'div', `nq-field${card.input.type === 'code' ? ' code' : ''}`, form);
     const input = make(doc, 'input', 'nq-input', field);
     input.type = 'text';
@@ -359,14 +349,19 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     input.placeholder = card.input.placeholder || (card.input.type === 'number' ? '0' : '');
     input.setAttribute('aria-label', item.title);
     input.autocomplete = 'off';
-    input.addEventListener('input', () => { draft.value = input.value; api.syncForms(item.id); });
+    input.addEventListener('input', () => {
+      if (input.disabled) return;
+      draft.value = input.value;
+      api.syncForms(item.id);
+    });
     input.addEventListener('keydown', event => {
       if (event.key !== 'Enter' || event.isComposing) return;
       event.preventDefault();
-      sendPrimary();
+      if (!event.repeat && hasInput()) sendPrimary();
     });
+    let paste = null;
     let unitButtons = null;
-    if (withUnits && model.units(card).length) {
+    if (model.units(card).length) {
       const segment = make(doc, 'span', 'nq-seg', field);
       unitButtons = new Map();
       for (const unit of model.units(card)) {
@@ -376,16 +371,19 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
         unitButtons.set(unit, button);
       }
     } else if (codeCard && typeof doc.defaultView?.navigator?.clipboard?.readText === 'function') {
-      const paste = make(doc, 'button', 'nq-paste', field, 'Paste');
+      paste = make(doc, 'button', 'nq-paste', field, 'Paste');
       paste.type = 'button';
       paste.addEventListener('click', async () => {
         try {
+          const before = draft.value;
           const clip = await doc.defaultView.navigator.clipboard.readText();
-          if (typeof clip === 'string' && clip) { draft.value = clip.trim(); api.syncForms(item.id); }
+          if (paste.isConnected && !paste.disabled && draft.value === before && typeof clip === 'string' && clip) { draft.value = clip.trim(); api.syncForms(item.id); }
         } catch (_) { /* a refused read changes nothing */ }
       });
     }
     painters.push(() => {
+      input.dataset.paintDisabled = String(inputDisabled());
+      if (paste) paste.dataset.paintDisabled = input.dataset.paintDisabled;
       if (input.value !== draft.value) input.value = draft.value;
       if (unitButtons) for (const [unit, button] of unitButtons) button.classList.toggle('on', unit === model.currentUnit(card, draft));
     });

@@ -74,8 +74,8 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
         await h.ledger.request("timeline", {"goal": "epic_example"}, OPERATOR)
         await h.ledger.request("tags", {"subject": "spec_completion:ledger-event"}, OPERATOR)
         assert _ledger_ops(writer)["ThreadLedger.request.locals.mutate"] == 2
-        assert _ledger_ops(feature)["ThreadLedger.request.locals.operation"] == 1
-        assert _ledger_ops(slow)["ThreadLedger.request.locals.operation"] == 1
+        assert _ledger_ops(feature).get("ThreadLedger.request.locals.operation.timeline") == 1, "missing timeline label"
+        assert _ledger_ops(slow).get("ThreadLedger.request.locals.operation.tags") == 1, "missing tags label"
 
         def counts():
             return {item["worker"]: item["feature_groups"]["thread_ledger"]["calls"]
@@ -100,6 +100,49 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
         assert counts() == expected
 
     run(tmp_path, body)
+
+
+@pytest.mark.asyncio
+async def test_ledger_read_labels_distinguish_list_views_and_merge_preview(tmp_path, monkeypatch):
+    from test_thread_registry import command
+    from test_thread_review import reviewed
+    from test_thread_rolling import enable, live, show
+
+    async with live(tmp_path, preview=False, active=False) as h:
+        target = (await command(h, "open", caller=h.desk, title="Trail maps"))["thread_id"]
+        await reviewed(h, h.desk, identity=target)
+        plan = await command(h, "due", caller=h.desk, preview=True)
+        original = h.store.read_feature
+        calls = []
+
+        async def trace(fn, **kwargs):
+            name = store_call_diag.call_name(fn)
+            if fn.__name__ in {"operation", "read_previews", "confirm_previews"}:
+                calls.append((fn.__name__, name, kwargs.get("slow", False)))
+            return await original(fn, **kwargs)
+
+        monkeypatch.setattr(h.store, "read_feature", trace)
+        for enabled in (False, True):
+            if enabled:
+                await enable(h, plan)
+            calls.clear()
+            await show(h)
+            await command(h, "list")
+            await command(h, "list", overview=True, include_context=True)
+            await command(h, "list", overview=True, include_context=True, view="open_attention")
+            await command(h, "merge.preview", h.thread, caller=h.desk, survivor_id=target)
+            expected = [("thread.show", enabled), ("thread.list", False), ("thread.list.overview", enabled),
+                        ("thread.list.open_attention", True), ("thread.merge.preview", True)]
+            assert [(name, slow) for fn, name, slow in calls if fn == "operation"] == [
+                ("ThreadLedger.request.locals.operation." + label, history)
+                for label, history in expected
+            ], "missing ledger action or incorrect reader"
+            assert [name for fn, name, _ in calls if fn == "read_previews"] == [
+                "ThreadLedger.request.locals.read_previews.thread.list.overview",
+                "ThreadLedger.request.locals.read_previews.thread.list.open_attention",
+            ]
+            assert all(name.endswith((".thread.list.overview", ".thread.list.open_attention")) and slow
+                       for fn, name, slow in calls if fn == "confirm_previews")
 
 
 def test_reply_round_advances_without_writes_and_resets(monkeypatch, tmp_path):

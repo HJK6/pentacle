@@ -4,6 +4,34 @@ const { icon, make } = require('./question_blocks');
 const model = require('./question_card_model');
 const voice = require('./question_voice');
 
+// The card and the Design bar share a feedback draft. Only an explicit tap includes a choice.
+// This still uses Send feedback, which needs words and does not grant approval.
+function mountFeedbackChoice(api, host, id, getDraft, getOption) {
+  const { doc } = api;
+  const button = make(doc, 'button', 'next-question-option', host);
+  button.type = 'button';
+  button.setAttribute('role', 'checkbox');
+  make(doc, 'span', 'next-question-mark', button).setAttribute('aria-hidden', 'true');
+  const words = make(doc, 'span', 'nq-option-words', button);
+  const label = make(doc, 'span', 'next-question-option-label', words);
+  make(doc, 'span', 'next-question-option-description', words, 'Include this choice as feedback only. The design will still need approval.');
+  button.addEventListener('click', () => {
+    const feedback = getDraft().feedback;
+    if (!feedback || voice.live(feedback)) return;
+    feedback.choice = feedback.choice == null ? getOption().value : null;
+    api.syncForms(id);
+  });
+  return () => {
+    const feedback = getDraft().feedback;
+    const picked = feedback?.choice != null;
+    label.textContent = getOption().label;
+    button.setAttribute('aria-checked', String(picked));
+    button.classList.toggle('is-selected', picked);
+    button.disabled = voice.live(feedback);
+    button.dataset.paintDisabled = String(button.disabled);
+  };
+}
+
 // A design review on its card: the screens on the card, the design opened beside it, a newer-revision
 // line, and feedback typed or spoken. Approving and sending feedback are answers like any other.
 // Spoken feedback is drawn with the chat composer's recording panel and sent as said, without
@@ -85,6 +113,7 @@ function mountReview(api, form, item, card, current) {
 
   // ---- feedback
   // draft.feedback: { text, phase: idle | starting | recording | sending, error, levels, durationMs }
+  let paintChoice = null;
   let feedbackBox = null;
   let micButton = null;
   let voicePanel = null;
@@ -111,7 +140,7 @@ function mountReview(api, form, item, card, current) {
     const words = await api.recordings.finish(feedback);
     if (!words) return;
     feedback.text = voice.joinWords(feedback.text, words);
-    const prepared = model.feedbackAnswer(feedback.text);
+    const prepared = model.feedbackAnswer(item.shown, feedback);
     if (prepared) await api.send(item, false, prepared);
     else api.syncForms(item.id);
   }
@@ -120,6 +149,7 @@ function mountReview(api, form, item, card, current) {
     feedbackHost = make(doc, 'div', 'nq-feedback', parent);
     feedbackHost.hidden = true;
     make(doc, 'span', 'nq-label', feedbackHost, 'Your feedback');
+    paintChoice = mountFeedbackChoice(api, feedbackHost, item.id, () => draft, () => model.rawOptions(item.shown)[0]);
     const box = make(doc, 'div', 'nq-fb', feedbackHost);
     feedbackBox = make(doc, 'textarea', 'next-question-own nq-feedback-text', box);
     feedbackBox.rows = 3;
@@ -147,7 +177,7 @@ function mountReview(api, form, item, card, current) {
       if (!feedback) return;
       if (feedback.phase === 'recording') { void sendSpoken(feedback); return; }
       if (voice.live(feedback)) return;
-      const prepared = model.feedbackAnswer(feedback.text);
+      const prepared = model.feedbackAnswer(item.shown, feedback);
       if (prepared) void api.send(item, false, prepared);
     });
   }
@@ -156,6 +186,7 @@ function mountReview(api, form, item, card, current) {
     const feedback = draft.feedback;
     feedbackHost.hidden = !feedback;
     if (!feedback) return;
+    paintChoice();
     const recording = voice.live(feedback);
     if (feedbackBox.value !== feedback.text) feedbackBox.value = feedback.text;
     feedbackBox.parentElement.hidden = recording;
@@ -173,4 +204,4 @@ function mountReview(api, form, item, card, current) {
   };
 }
 
-module.exports = { mountReview };
+module.exports = { mountReview, mountFeedbackChoice };

@@ -82,3 +82,16 @@ test('real disposable daemon history renders exact single, older quote, correcti
   assert.equal(multi.querySelector('.assistant-thread-input-labels')?.textContent, '');
   assert.ok(state.events.every(event => !event.raw?.thread_origin));
 });
+
+const c = 'thr-' + 'c'.repeat(32);
+test('a Home publication has a display title only on accepted history', () => {
+  const { decodeThreadOrigin } = require('../pentacle-chat-core/src/services/threadOrigins.ts');
+  const row = { stream_id:'fixture:assistant', daemon_seq:11, kind:'ASSIST_TEXT', message_id:'publication:11',
+    raw:{ assistant_composite:true, thread_origin:{direction:'from', thread_id:c, title:'Reading plan'} } };
+  assert.deepEqual(decodeThreadOrigin(row), { direction:'from', threadId:c, title:'Reading plan' });
+  assert.equal(decodeThreadOrigin({...row, client_origin:true}), undefined);
+  for (const title of [null, '', '  ', 12, 'two\nlines']) {
+    assert.deepEqual(decodeThreadOrigin({...row,raw:{...row.raw,thread_origin:{...row.raw.thread_origin,title}}}),
+      {direction:'from',threadId:c});
+  }
+});

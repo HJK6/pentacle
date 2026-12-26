@@ -6,6 +6,7 @@ const {
   decodeThreadList, decodeThreadShow, decodeThreadTimeline, decodeAssistantHomeHistory, decodeThreadTimelineKey,
   hasThreadAppendTarget, threadEntryBody, threadEntryPresentation, decodeThreadMilestone,
 } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
+const { readRolling } = require('./thread_review');
 const { groupThreadsByLane } = require('../../pentacle-chat-core/src/services/threadLaneGroups.ts');
 const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMarks.ts');
 const { threadListStatusFacts, threadDetailStatusFacts } = require('../../pentacle-chat-core/src/services/threadStatusFacts.ts');
@@ -43,11 +44,13 @@ function readThreadList(reply, { inventory, inventoryCurrent = false } = {}) {
   return list.threads.map(row => {
     const facts = threadListStatusFacts(row);
     const group = byRow.get(row);
+    const rolling = counts.get(row.thread_id) === 1 && readRolling(row);
     const filing = counts.get(row.thread_id) === 1 ? readFiling(row) : null;
     const updatedAt = facts.lastVisibleAt === null ? NaN : Date.parse(facts.lastVisibleAt);
     return {
       id: row.thread_id, title: row.title, mark: marks.get(row.thread_id), threadState: row.state,
       canonicalThreadId: row.canonical_thread_id, mergedInto: row.merged_into,
+      ...(rolling && { rolling }),
       laneGroupKey: group.key, ...lanePresentation(row.filing, group),
       filing, hue: filingHue(filing, { inventory, inventoryCurrent }),
       lastVisibleAt: facts.lastVisibleAt, waiting: facts.waiting,
