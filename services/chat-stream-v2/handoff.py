@@ -614,12 +614,19 @@ class Operation:
             }
 
 
+async def ledger_blocks_handoff(ctl):
+    return ctl.start_threads is not None and await ctl.start_threads.ledger.handoff_blocked()
+
+
 async def recover(ctl, receipt, *, caller=False):
     """Claim only in this daemon. A crash leaves the durable revision resumable."""
     key = receipt["host"], receipt["key"]
     if key in ctl._handoffs or not unfinished(receipt):
         return receipt
     if receipt["daemon"] != ctl.sessions.local_host:
+        return receipt
+    # Leave the durable revision and retry count untouched for a healthy boot.
+    if await ledger_blocks_handoff(ctl) or key in ctl._handoffs:
         return receipt
     if caller:
         # An unchanged hash authenticates the original request. It does

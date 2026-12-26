@@ -935,6 +935,16 @@ class ThreadLedger:
             return page
         return result if _authorized(self, stream, auth) else page
 
+    async def handoff_blocked(self):
+        """A failed boot cannot verify thread leads, even if old tables survived."""
+        if self.init_error is None:
+            return False
+        # Routing lives in core kv. Read in writer order under the spawn lifecycle lock.
+        try:
+            return await self.write(lambda conn: "thread" in tags.routing_kinds(conn))
+        except sqlite3.Error:
+            return True  # Cannot establish that this installation excludes threads.
+
     async def close_blocked(self, target):
         return await self.write(lambda conn: thread_public_append.close_blocked(conn, target))
 
