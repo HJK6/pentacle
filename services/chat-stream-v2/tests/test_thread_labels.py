@@ -64,7 +64,7 @@ class Scene:
 
 
 @asynccontextmanager
-async def scene(h, tmp_path, monkeypatch):
+async def scene(h, tmp_path, monkeypatch, *, prior_tag=False):
     await prepare(h)
     h.composite.thread_ledger = h.ledger
     s = Scene()
@@ -87,6 +87,10 @@ async def scene(h, tmp_path, monkeypatch):
                                            message="Synthetic words of " + identity)).get("receipt_id")
             await h.composite._run_worker()
             route = await input_row(h, "one")
+            if prior_tag:
+                await rpc(h, "tag.add", subject="operator_message:one", stream=COMPOSITE_CHAT, tag="thread:" + s.second)
+                assert direction(await history(s.reader, include_thread_origins=True))["one"]["thread_id"] == s.second
+            s.filing_start = len(s.reader.received)
             async with seat(h, SEAT_A) as desk:
                 filed = await desk("assistant.classify", request_id="classify:one", dispatch_id=route["dispatch_id"],
                                    inputs={"one": {"tags": ["thread:" + s.first]}, "two": {"tags": ["thread:" + s.second]},
@@ -101,11 +105,11 @@ async def scene(h, tmp_path, monkeypatch):
                 yield s
 
 
-def same(page, read):
-    """The page's record for a question also repeats its only thread."""
+def same(page, read, threads):
+    """History repeats a question's only thread and a publication's current title."""
     if read["direction"] == "for":
         return read == {"direction": "for", "thread_ids": page.get("thread_ids") or [page["thread_id"]]}
-    return page == read
+    return page == {**read, "title": threads[read["thread_id"]]["title"]}
 
 
 def journey(tmp_path, monkeypatch, body):
@@ -114,6 +118,20 @@ def journey(tmp_path, monkeypatch, body):
     async def run(h):
         async with scene(h, tmp_path, monkeypatch) as s:
             await body(s)
+    _run(tmp_path, run, front_desk=True)
+
+
+@pytest.mark.parametrize("prior_tag", [False, True], ids=["additive", "replacement"])
+def test_first_classification_preserves_labels_unless_it_replaces_a_link(tmp_path, monkeypatch, prior_tag):
+    monkeypatch.chdir(tmp_path)
+
+    async def run(h):
+        async with scene(h, tmp_path, monkeypatch, prior_tag=prior_tag) as s:
+            assert direction(await history(s.reader, include_thread_origins=True))["one"]["thread_id"] == s.first
+            expected = {"type": CHANGED, "stream_id": COMPOSITE_CHAT}
+            if not prior_tag:
+                expected["refresh_only"] = True
+            assert frames(s.reader, s.filing_start) == [expected]
     _run(tmp_path, run, front_desk=True)
 
 
@@ -179,13 +197,59 @@ def test_answer_parent_is_named_without_its_words(tmp_path, monkeypatch):
                       if key == "publication:" + reply["publication_key"])
         assert origin["parent"].pop("preview") == "Synthetic words of one"
         row = (await read(s.reader, reply["event_id"]))["rows"][str(reply["event_id"])]
-        assert row["thread_origin"] == origin
+        assert {**row["thread_origin"], "title": "First"} == origin
         assert origin["parent"] == {"stream_id": COMPOSITE_CHAT, "message_id": "one", "daemon_seq": s.one}
     journey(tmp_path, monkeypatch, body)
 
 
 async def rename(s, identity, title):
     return await rpc(s.h, "thread.rename", thread_id=identity, title=title)
+
+
+def test_lead_post_title_only_on_authorized_history(tmp_path, monkeypatch):
+    async def body(s):
+        key = "publication:" + s.post["publication_key"]
+        ordinary = await history(s.reader)
+        assert any(event["message_id"] == key for event in ordinary)
+        live = [frame["event"] for frame in map(json.loads, s.reader.received)
+                if frame.get("type") == "chat.event" and frame["event"].get("message_id") == key]
+        assert live
+        scoped = await history(s.scoped, include_thread_origins=True)
+        assert any(event["message_id"] == key for event in scoped)
+        for event in ordinary + scoped + live:
+            assert not {"thread", "thread_origin"}.intersection(event.get("raw") or {})
+        page = direction(await history(s.reader, include_thread_origins=True))
+        assert page["one"] == {"direction": "for", "thread_id": s.first}
+        assert page[key] == {"direction": "from", "thread_id": s.first, "title": "First"}
+        await rename(s, s.first, "Fresh title")
+        older = await history(s.other, include_thread_origins=True, before_daemon_seq=s.post["event_id"] + 1,
+                              chunk_limit=1)
+        assert direction(older)[key] == {"direction": "from", "thread_id": s.first, "title": "Fresh title"}
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_rename_during_history_recheck_returns_current_title(tmp_path, monkeypatch):
+    async def body(s):
+        key = "publication:" + s.post["publication_key"]
+        original = s.h.store.read_feature
+        renamed = False
+
+        async def rename_after_first_read(compute, **fields):
+            nonlocal renamed
+            result = await original(compute, **fields)
+            if not renamed and isinstance(result, list) and any(
+                    isinstance(event, dict) and event.get("message_id") == key
+                    and (event.get("raw") or {}).get("thread_origin") for event in result):
+                renamed = True
+                await rename(s, s.first, "Current title")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(s.h.store, "read_feature", rename_after_first_read)
+            page = direction(await history(s.reader, include_thread_origins=True))
+        assert renamed
+        assert page.get(key) == {"direction": "from", "thread_id": s.first, "title": "Current title"}
+    journey(tmp_path, monkeypatch, body)
 
 
 async def move(s, action, key, **fields):
@@ -251,14 +315,18 @@ def test_labels_follow_every_change_and_only_names_and_lanes_send_the_notice(tmp
         for name, count, change, shows in steps:
             _, received = await s.notices(change)
             assert [len(sent) for sent in received] == [count, count, 0], name
-            assert all(frame == {"type": CHANGED, "stream_id": COMPOSITE_CHAT} for frame in received[0]), name
+            notice = {"type": CHANGED, "stream_id": COMPOSITE_CHAT}
+            if name in ("rename", "filed", "tag added"):
+                notice["refresh_only"] = True
+            assert received == [[notice] * count, [notice] * count, []], name
             answer = await read(s.reader, s.one, post, reply)
             assert shows(answer), (name, answer)
             page = direction(await history(s.reader, include_thread_origins=True))
             for origin in page.values():
                 origin.get("parent", {}).pop("preview", None)
             assert set(page) - {"two"} == {row["message_id"] for row in answer["rows"].values()}, name
-            assert all(same(page[row["message_id"]], row["thread_origin"]) for row in answer["rows"].values()), name
+            assert all(same(page[row["message_id"]], row["thread_origin"], answer["threads"])
+                       for row in answer["rows"].values()), name
     journey(tmp_path, monkeypatch, body)
 
 
@@ -269,6 +337,7 @@ def test_moving_a_filed_thread_to_another_lane_sends_the_notice(tmp_path, monkey
         for lane, count in ((SECOND, 1), (SECOND, 0), (None, 1)):
             filed, received = await s.notices(lambda: file(s, lane, filed["sequence"], filing_mode="home_lane_v1"))
             assert [len(sent) for sent in received] == [count, count, 0], lane
+            assert all(frame.get("refresh_only") is True for device in received for frame in device)
             assert (await read(s.reader, s.one))["threads"][s.first]["home_lane"] == lane
     journey(tmp_path, monkeypatch, body)
 
@@ -477,7 +546,8 @@ def test_one_read_of_a_screen_is_small(tmp_path, monkeypatch):
         page = direction(await history(s.reader, include_thread_origins=True))
         for origin in page.values():
             origin.get("parent", {}).pop("preview", None)
-        assert all(same(page[row["message_id"]], row["thread_origin"]) for row in answer["rows"].values())
+        assert all(same(page[row["message_id"]], row["thread_origin"], answer["threads"])
+                   for row in answer["rows"].values())
     journey(tmp_path, monkeypatch, body)
 
 

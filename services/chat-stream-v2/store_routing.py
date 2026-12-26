@@ -957,10 +957,12 @@ def _save_about(conn, stream, message, sequence, ids, revision):
                  (stream, message, sequence, json.dumps(ids), revision))
 
 
-def initial_about(conn, stream, message, ids):
+def initial_about(conn, stream, message, ids, *, allow_same=False):
     sequence = _about_source(conn, stream, message)
-    revision, _ = _about_revision(conn, stream, message, sequence)
+    revision, before = _about_revision(conn, stream, message, sequence)
     if revision:
+        if allow_same and before == ids:  # A direct reply already has its association.
+            return
         raise ValueError("assistant_about_revision_conflict")
     _save_about(conn, stream, message, sequence, ids, 1)
 
@@ -2762,6 +2764,11 @@ class _RoutingStoreMixin:
                         import thread_record
                         admission_payload["home_thread_id"] = thread_record.home_group(
                             conn, home_ledger, stream_id, actor_stream_id, input_identity)
+                        if reply_to_message_id and not reply_to_question_id:
+                            import thread_home_route
+                            # Keep the accepted destination across dispatch, handoff and retry.
+                            admission_payload["home_reply_thread_id"] = thread_home_route.line_thread(
+                                conn, stream_id, reply_to_message_id)
                 if home_question_answer:
                     if "home_thread_id" not in admission_payload or not reply_to_question_id:
                         raise ValueError("assistant_home_question_unverified")
@@ -3141,7 +3148,7 @@ class _RoutingStoreMixin:
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                 # Admission and custody own these fields, even across stale retries.
-                for key in ("input_meta", "turn_reply", "home_thread_id"):
+                for key in ("input_meta", "turn_reply", "home_thread_id", "home_reply_thread_id"):
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                     else:

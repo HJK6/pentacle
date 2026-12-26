@@ -1003,7 +1003,7 @@ class AssistantComposite:
     async def _home_reply_landed(self, route):
         """A reply that took its mark as it landed gets its label and state without waiting for the desk."""
         if route and route.pop("home_reply_marked", False):
-            await self.notify_thread_origins_changed()
+            await self.notify_thread_origins_changed(refresh_only=True)
             await self.publish_duties([route["input_identity"]])
 
     def project_session(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -1325,9 +1325,18 @@ class AssistantComposite:
         A reply to a reminder or a retro report keeps its own path."""
         parent = str(route.get("reply_to_message_id") or "")
         return bool((parent or voice_context_from_route(route)) and admission.get("home_thread_id")
-                    and not route.get("reply_to_question_id") and await self._home_routing()
+                    and not route.get("reply_to_question_id")
+                    and (admission.get("home_reply_thread_id") or await self._home_routing())
                     and not (parent and (await self._retro_reply_recorded(parent)
                                          or await self.owed.nudge_receipt(parent.removeprefix("publication:")))))
+
+    async def _home_thread_parent(self, message_id: str) -> bool:
+        """A proved thread post can be addressed even when delegation is off."""
+        import thread_home_route
+        ledger = self.thread_ledger
+        return bool(self.config.name == primary_assistant_name() and getattr(ledger, "available", False)
+                    and await self.store.read_feature(lambda conn: thread_home_route.direct_replies(conn, ledger)
+                        and thread_home_route.line_thread(conn, self.config.stream_id, message_id)))
 
     async def _explicit_reply_target(self, route: dict[str, Any]) -> tuple[str, str, str | None] | None:
         """Use an explicit current correlation without spending a router turn."""
@@ -1373,7 +1382,8 @@ class AssistantComposite:
                         # A reminder nudge is a proactive note with no source route; its receipt row is the correlation.
                         # With Home routing any line in this chat is a valid parent, a lead's own post included.
                         if prior is None and (await self.owed.nudge_receipt(reply_id[len("publication:"):])
-                                              or await self._home_routing()):
+                                              or await self._home_routing()
+                                              or await self._home_thread_parent(reply_id)):
                             prior = publication
                 if prior is None:
                     raise ValueError("assistant_explicit_reply_unresolved")
@@ -2373,7 +2383,7 @@ class AssistantComposite:
             event, = await self.enrich_events([stored["event"]])
             await self.broadcast({"type": "chat.event", "event": event})
         if "about_thread_id" in canonical_payload:
-            await self.notify_thread_origins_changed()
+            await self.notify_thread_origins_changed(refresh_only=True)
         await self.refresh_activity()
         if not stored.get("duplicate"):
             # One push per committed user-facing reply.  The publish-key dedup means
@@ -2404,12 +2414,15 @@ class AssistantComposite:
         except Exception:
             log.exception("message duty publication failed stream=%s", self.config.stream_id)
 
-    async def notify_thread_origins_changed(self):
-        """Invalidate operator history decoration after a committed association change."""
+    async def notify_thread_origins_changed(self, *, refresh_only: bool = False):
+        """Keep existing labels only when the write preserves the previous links and rights."""
         if self.config.name != primary_assistant_name() or self.broadcast is None:
             return
         try:
-            await self.broadcast({"type": "assistant.thread_origins.changed", "stream_id": self.config.stream_id})
+            notice = {"type": "assistant.thread_origins.changed", "stream_id": self.config.stream_id}
+            if refresh_only:
+                notice["refresh_only"] = True
+            await self.broadcast(notice)
         except Exception:
             log.exception("assistant thread origin invalidation failed stream=%s", self.config.stream_id)
 
@@ -2472,10 +2485,11 @@ class AssistantComposite:
                 stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,
                 inputs=inputs, actor_stream_id=actor, actor_generation=actor_generation,
                 defer_tag_filing=not ready, desk_binding=self.owed.binding)
-        if result.get("status") in {"committed", "corrected", "replayed"}:
+        # Ordinary filings notify from the ledger after comparing the links in the transaction.
+        if result.get("status") == "corrected":
             await self.notify_thread_origins_changed()
-            if result["status"] == "committed" and result.get("delegated"):
-                await self.publish_duties([item["message_id"] for item in result["delegated"]])
+        if result.get("status") == "committed" and result.get("delegated"):
+            await self.publish_duties([item["message_id"] for item in result["delegated"]])
         from store_routing import pending_replies_command
         return {"type": "assistant.classify.ok", **result,
                 "recovery_command": pending_replies_command(self.config.stream_id, dispatch_id)}

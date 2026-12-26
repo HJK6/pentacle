@@ -355,3 +355,27 @@ test('Assistant reads opt in only on the unique primary and replace loaded evide
   await flush();
   assert.deepEqual(updates.at(-1), [stream,null], 'late response after loss must not restore metadata');
 });
+
+test('a denied thread read fences a pending advisory history page', async () => {
+  const stream = 'fixture:assistant', requests = [], updates = [];
+  const history = createChatHistory({
+    cc: { requestStreamEvents() { return new Promise(resolve => requests.push(resolve)); } },
+    store: {
+      getState: () => ({eventBucketsByStream:{}}),
+      selectSessionDetail: () => ({transcriptItems:[{id:'held'}]}),
+      replaceThreadOrigins: (_, page) => updates.push(page),
+    },
+    primary: () => ({stream_id:stream,session_generation:'exact'}), onChange() {},
+  });
+  history.setConnected(true);
+  history.focus([stream]);
+  const page = {ok:true,complete:true,stream_id:stream,received:1,exhausted:true,originEvents:[{daemon_seq:11}]};
+  requests[0](page);
+  await flush();
+  history.invalidateOrigins(stream, true);
+  assert.deepEqual(updates,[page.originEvents]);
+  history.fenceOrigins();
+  requests[1]({...page,originEvents:[{daemon_seq:12}]});
+  await flush();
+  assert.deepEqual(updates,[page.originEvents]);
+});

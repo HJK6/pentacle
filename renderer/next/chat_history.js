@@ -125,9 +125,12 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     refreshNeeded = true;
     runOriginRefresh();
   }
-  function invalidateOrigins(id = originStream) {
+  function invalidateOrigins(id = originStream, refreshOnly = false) {
     if (!id || id !== originStream) return;
-    originEpoch++; clearOrigins(id);
+    // Fence pending pages even for a rename. Only an explicit advisory
+    // change leaves the last authorized page visible during its replacement.
+    originEpoch++;
+    if (!refreshOnly) clearOrigins(id);
     if (primaryCurrent()?.stream_id === id) { refreshNeeded = true; runOriginRefresh(); }
   }
   const select = (id, visibleCount) => store.selectSessionDetail(id, { visibleCount, includeDraft: false });
@@ -420,6 +423,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
       }
     },
     invalidateOrigins,
+    fenceOrigins() { originEpoch++; },
     retry(id) {
       if (!id || !state.connected) return;
       const gap = stoppedGap(id);

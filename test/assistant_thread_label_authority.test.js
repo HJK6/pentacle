@@ -112,3 +112,120 @@ test('labels and quote go when the page loses its access although no chat change
     assert.equal(projection.labels().size,0);
   }
 });
+
+test('ordinary browse refresh never publishes a blank Home label and denial clears immediately', async () => {
+  const reads = [], frames = [];
+  let slow = false;
+  const projection = createAssistantThreadLabels({
+    cc:{ threadScopeGet:async()=>scope, threadShow:async(_,id)=>show(id) },
+    readBrowse:()=>slow ? new Promise(resolve=>reads.push(resolve)) : rows,
+    primary:()=> 'fixture:assistant', items:()=>[answer], getInventory:()=>({}),
+    onChange:()=>frames.push(projection.labels().get(c)?.title),
+  });
+  await projection.request();
+  const expected = show(c).title;
+  assert.equal(projection.labels().get(c)?.title, expected);
+  slow = true;
+  for (let i=0; i<3; i++) {
+    projection.browseChanged({kind:'list',ticket:i+1});
+    assert.equal(projection.labels().get(c)?.title, expected, 'the existing title stays during an ordinary refresh');
+    await new Promise(resolve=>setImmediate(resolve));
+    slow = false;
+    for (const release of reads.splice(0)) release(rows);
+    await projection.request();
+    slow = true;
+  }
+  assert.ok(frames.every(title=>title===expected));
+  projection.browseChanged({kind:'deny',threadId:c,ticket:4});
+  assert.equal(projection.labels().has(c),false);
+  projection.clear();
+});
+
+test('history names survive a seat refresh without carrying reply authority or surviving a scoped denial', async () => {
+  const post = { daemonSeq: 11, threadOrigin: { ...answer.threadOrigin, title: 'Current name' } };
+  let seats = 'first', shows = 0, reads = 0;
+  const projection = createAssistantThreadLabels({
+    cc:{ threadScopeGet:async()=>scope, threadShow:async(_,id)=>{ shows++; return show(id); } },
+    readBrowse:async()=>{ reads++; return rows; }, primary:()=> 'fixture:assistant', items:()=>[post],
+    getInventory:()=>({}), seats:()=>seats, onChange(){},
+  });
+  projection.acceptHistory('fixture:assistant', [{daemon_seq:11}]);
+  assert.equal(projection.labels().get(c).title, 'Current name');
+  assert.equal(projection.labels().get(c).writable, false);
+  await projection.request();
+  assert.equal(projection.labels().get(c).title, 'Current name', 'older supplemental detail cannot rename a post');
+  for (let i=0; i<10; i++) projection.inventoryChanged();
+  assert.deepEqual([reads,shows],[1,1]);
+  seats = 'second';
+  void projection.sessionsChanged();
+  assert.equal(projection.labels().get(c).title, 'Current name');
+  assert.equal(projection.labels().get(c).writable, false);
+  projection.browseChanged({kind:'source',threadId:c});
+  assert.equal(projection.labels().size,0);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(projection.labels().size,0);
+  projection.acceptHistory('fixture:assistant', [{daemon_seq:12}]);
+  projection.acceptHistory('fixture:assistant', []);
+  assert.equal(projection.labels().size,0, 'unrelated history cannot restore withdrawn names');
+});
+
+test('Home label lookups share two slots and skip queued rows that left the viewport', async () => {
+  const posts = [a,b,c,a].map((threadId, i) => ({ daemonSeq:i+1, threadOrigin:{direction:'from',threadId,title:'Bundled'} }));
+  let visible = posts, active = 0, peak = 0;
+  const calls = [], gate = Promise.withResolvers();
+  const projection = createAssistantThreadLabels({
+    cc:{ threadScopeGet:async()=>scope, async threadShow(_,id) {
+      calls.push(id); peak = Math.max(peak, ++active);
+      await gate.promise; active--; return show(id);
+    } },
+    primary:()=> 'fixture:assistant', items:()=>posts, visibleItems:()=>visible,
+    readBrowse:async()=>rows, getInventory:()=>({}), onChange(){},
+  });
+  projection.acceptHistory('fixture:assistant', posts.map(item=>({daemon_seq:item.daemonSeq})));
+  const pending = projection.request();
+  await new Promise(resolve=>setImmediate(resolve));
+  visible = posts.slice(0,2);
+  gate.resolve();
+  await pending;
+  assert.equal(peak,2,'at most two exact reads at a time');
+  assert.deepEqual(calls,[a,b],'a duplicate and a scrolled-away post need no read');
+  assert.equal(projection.labels().get(c)?.title,'Bundled');
+  assert.equal(projection.labels().get(c)?.writable,false);
+  visible = [];
+  await projection.request(true);
+  assert.deepEqual(calls,[a,b],'a hidden transcript starts no exact reads');
+  projection.browseChanged({kind:'deny',threadId:c});
+  assert.equal(projection.labels().has(c),false,'denial also clears a hidden post');
+});
+
+test('Home label denial clears immediately and cancels queued reads before delayed shows finish', async () => {
+  const posts = [a,b,c].map((threadId,i)=>({ daemonSeq:i+1, threadOrigin:{direction:'from',threadId,title:'Bundled'} }));
+  const calls = [], gate = Promise.withResolvers();
+  const projection = createAssistantThreadLabels({
+    cc:{ threadScopeGet:async()=>scope, async threadShow(_,id) { calls.push(id); await gate.promise; return show(id); } },
+    primary:()=> 'fixture:assistant', items:()=>posts, visibleItems:()=>posts,
+    readBrowse:async()=>rows, getInventory:()=>({}), onChange(){},
+  });
+  projection.acceptHistory('fixture:assistant',posts.map(item=>({daemon_seq:item.daemonSeq})));
+  const pending = projection.request();
+  await new Promise(resolve=>setImmediate(resolve));
+  projection.browseChanged({kind:'deny',threadId:a});
+  assert.equal(projection.labels().has(a),false);
+  gate.resolve();
+  await pending;
+  assert.equal(projection.labels().has(a),false);
+  assert.deepEqual(calls,[a,b],'the obsolete queue must stop on denial');
+});
+
+test('Home limits off-list lookups to visible inputs without borrowing Reply from a hidden publication', async () => {
+  const calls = [];
+  const visible = { threadOrigin:{direction:'for',threadIds:[a,c]} };
+  const projection = createAssistantThreadLabels({
+    cc:{ threadScopeGet:async()=>scope, async threadShow(_,id) { calls.push(id); return show(id); } },
+    primary:()=> 'fixture:assistant', items:()=>[visible,input,answer], visibleItems:()=>[visible],
+    readBrowse:async()=>rows.filter(row=>row.id===a), getInventory:()=>({}), onChange(){},
+  });
+  await projection.request();
+  assert.deepEqual(calls,[c],'hidden off-list inputs need no lookup');
+  assert.equal(projection.labels().get(c)?.writable,false);
+});

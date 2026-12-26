@@ -825,6 +825,24 @@ def _tag_line(row):
     return line
 
 
+def _thread_destinations(conn, subject):
+    return tuple(identity for kind, identity in tags.live_tags(conn, subject) if kind == "thread")
+
+
+def _filing_links(conn, stream, messages):
+    """The two sources of Home links, for just the inputs in this write."""
+    links = {}
+    for message in messages:
+        threads = _thread_destinations(conn, ("operator_message", stream, message))
+        if threads:
+            links[message, "tags"] = threads
+        row = conn.execute("""SELECT event_id, thread_ids_json FROM v2_assistant_thread_links
+            WHERE stream_id=? AND message_id=?""", (stream, message)).fetchone()
+        if row and row[1] != "[]":
+            links[message, "about"] = tuple(row)
+    return links
+
+
 def _name_and_lane(conn, identity):
     if not isinstance(identity, str):
         return None  # The operation itself refuses it.
@@ -928,9 +946,18 @@ class ThreadLedger:
                 return page
             fresh = await self.store.read_feature(lambda conn: _annotate(conn, stream, strip_origins(candidates)),
                                                   slow=True, deadline_s=1.0)
-            confirmed = {(event["message_id"], event["daemon_seq"]): origin(event) for event in fresh}
-            result = [event if confirmed.get((event.get("message_id"), event.get("daemon_seq"))) == origin(event)
-                      else strip_origins([event])[0] for event in result]
+            confirmed = {(event["message_id"], event["daemon_seq"]): event for event in fresh}
+            for index, event in enumerate(result):
+                previous = origin(event)
+                if not previous:
+                    continue
+                current = confirmed.get((event["message_id"], event["daemon_seq"]), page[index])
+                checked = origin(current)
+                # A rename changes only the display name. Deliver the freshly proved
+                # name, but withdraw the origin if any other fact changed.
+                if checked and previous["direction"] == "from" and "title" in checked:
+                    previous = {**previous, "title": checked["title"]}
+                result[index] = current if previous == checked else page[index]
         except (TimeoutError, OSError, ValueError, sqlite3.Error, RetentionError):
             return page
         return result if _authorized(self, stream, auth) else page
@@ -970,10 +997,13 @@ class ThreadLedger:
         self, *, stream_id: str, dispatch_id: str, request_id: str, inputs: dict,
         actor_stream_id: str, actor_generation: str, defer_tag_filing=False, desk_binding=None,
     ) -> dict[str, Any]:
-        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+        def _op(conn: sqlite3.Connection) -> tuple[dict[str, Any], bool]:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 thread_status_enforcement.require_desk(conn, self, inputs, actor_stream_id, actor_generation)
+                # Even a first classification may replace a manual tag or a prior Home mark.
+                before = None if defer_tag_filing else _filing_links(conn, stream_id, inputs)
+
                 def file_tags(decisions):
                     with thread_lead_delivery.first_tags(conn, stream_id, classified=True, store=self.store):
                         tags.file_classification(conn, stream_id, decisions, actor_stream_id, actor_generation, ledger=self)
@@ -984,12 +1014,18 @@ class ThreadLedger:
                     unavailable=defer_tag_filing, file_tags=file_tags, ledger=self)
                 result.update(_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing,
                                                   desk_binding=desk_binding))
+                # Compare under the writer lock. An added second destination can
+                # withdraw the unique parent of an already displayed answer.
+                preserved = before is not None and before.items() <= _filing_links(conn, stream_id, inputs).items()
                 conn.commit()
-                return result
+                return result, preserved
             except BaseException:
                 conn.rollback()
                 raise
-        return await self.write(_op)
+        result, preserved = await self.write(_op)
+        if result.get("status") in {"committed", "replayed"}:
+            await self._notify_origins(refresh_only=preserved)
+        return result
 
     async def correct_assistant_classification(
         self, *, stream_id: str, dispatch_id: str, request_id: str, corrections: dict, expected_revision: int,
@@ -1224,15 +1260,15 @@ class ThreadLedger:
                 reason = "Thread changed. Refresh before deciding." if code == thread_rolling.STALE else str(exc)
                 raise VerbError(code, reason, thread_id=msg.get("thread_id")) from exc
             raise VerbError(code, str(exc)) from exc
-        if (action in {"tag.add", "tag.remove", "thread.merge", "thread.merge.undo", "rebuild"}
+        if (action in {"thread.merge", "thread.merge.undo", "rebuild"}
                 or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.KINDS, tags.ROLLING}):
             await self._notify_origins()
         return {"type": msg["type"] + ".ok", **result}
 
-    async def _notify_origins(self):
+    async def _notify_origins(self, *, refresh_only: bool = False):
         notify_origins = getattr(self.composite, "notify_thread_origins_changed", None)
         if notify_origins is not None:
-            await notify_origins()
+            await notify_origins(refresh_only=refresh_only)
 
     def advertise_reply(self, conn, item, auth, protocol):
         """Where an operator's reply to this thread can go now. Every send checks it again."""
@@ -1360,8 +1396,10 @@ class ThreadLedger:
                   if action == "thread.post" and "attachment_ids" in args else None)
 
         finished = []
+        tag_links_preserved = False
 
         def operation(conn, external=None):
+            nonlocal tag_links_preserved
             if action in thread_home.READS:
                 stream = self.composite_stream
                 if action == thread_home.CENSUS:
@@ -1650,6 +1688,7 @@ class ThreadLedger:
                     if collapses and require_reason and none_reason is None:
                         raise ValueError("thread_tag_none_reason_required")
                 sync = primary_subject and entry.subject[0] == "operator_message"
+                prior_threads = _thread_destinations(conn, entry.subject)
                 with thread_lead_delivery.first_tags(conn, self.composite_stream):
                     row = tags.apply_tag(conn, entry, target, action.split(".")[1],
                                          origin="correction", actor=actor, generation=generation,
@@ -1660,6 +1699,7 @@ class ThreadLedger:
                         raise ValueError("thread_question_context_invalid")
                     organization.link_context(conn, row, args["context"], self.composite_stream,
                                               self.questions_path, actor=actor)
+                tag_links_preserved = not prior_threads or prior_threads == _thread_destinations(conn, entry.subject)
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
@@ -1911,8 +1951,10 @@ class ThreadLedger:
                         thread_finish_notice.announce(self, notice)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
-            if relabelled:
-                await self._notify_origins()
+            if action in {"tag.add", "tag.remove"}:
+                await self._notify_origins(refresh_only=tag_links_preserved)
+            elif relabelled:
+                await self._notify_origins(refresh_only=action in {"thread.rename", "thread.file"})
             if action == "thread.reply" and args.get("next_final") is True:
                 return result
             if action in thread_home_route.CHANGES or action == "setting.set" and result["name"] == tags.HOME_ROUTE:

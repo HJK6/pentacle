@@ -3,6 +3,7 @@
 const { decodeThreadShow, hasThreadAppendTarget } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { canWriteThreadRecord } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMarks.ts');
+const { filingHue } = require('./thread_filing');
 const { readThreadContext } = require('./threads_read_model');
 
 const sameScope = (a, b) => !!a?.namespace && a.namespace === b?.namespace && a.connectionGeneration === b?.connectionGeneration;
@@ -35,67 +36,191 @@ function targets(items) {
   return linked;
 }
 
+async function readOrNull(read) {
+  try { return await read(); } catch (_) { return null; }
+}
+
+function unavailable(row) {
+  return !row.filing || row.canonicalThreadId !== row.id || row.mergedInto !== null || row.threadState === 'unregistered';
+}
+
 // Browse owns the complete collision population and its denial fence. Only
 // linked off-list IDs and reply destinations need an additional exact show.
-function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, items, onChange, nativeAvailable = () => true, seats = () => '', onScopeLost = () => {} }) {
+function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, items, onChange,
+  visibleItems = (_id, rows) => rows, nativeAvailable = () => true, seats = () => '', onDenied = () => {}, onScopeLost = () => {} }) {
   let labels = new Map(), epoch = 0, pending = null, wanted = false, refresh = false;
   let scope = null, browseRevision = 0, labelledSeats = null, checkingScope = false;
+  let viewport = null, readAllVisible = false;
+  const titles = new Map();
   function publish(next) { labels = next; onChange(); }
   function clear() {
-    epoch++; wanted = false; refresh = false; scope = null;
+    epoch++; titles.clear(); wanted = false; refresh = false; scope = null;
+    viewport = null; readAllVisible = false;
     if (labels.size) publish(new Map());
   }
-  function request(force = false) {
-    wanted = true; refresh ||= force;
+  function withdraw(id) {
+    const known = titles.delete(id);
+    const next = new Map(labels);
+    if (next.delete(id)) publish(next);
+    else if (!known) return;
+    onDenied();
+  }
+  function loseAccess() {
+    const hadLabels = labels.size || titles.size;
+    clear();
+    if (hadLabels) { onDenied(); onScopeLost(); }
+  }
+  function acceptHistory(id, evidence = []) {
+    if (id !== primary()) return;
+    // Only the reducer's accepted rows carry this evidence. Show the link
+    // immediately, independently of the slower check for a reply route.
+    epoch++;
+    const rows = items(id), linked = targets(rows);
+    const page = new Set(evidence.map(row => row.daemon_seq).filter(Number.isSafeInteger));
+    const named = new Set();
+    for (const { threadOrigin: origin, daemonSeq } of rows) {
+      if (origin?.direction !== 'from' || !origin.title) continue;
+      named.add(origin.threadId);
+      // Paging elsewhere must not restore a previously withdrawn name.
+      if (page.size ? page.has(daemonSeq) : evidence.length) titles.set(origin.threadId, origin.title);
+    }
+    const next = new Map([...labels].filter(([key]) => linked.has(key)));
+    for (const key of titles.keys()) if (!named.has(key)) {
+      titles.delete(key);
+      next.delete(key);
+    }
+    for (const [key, title] of titles) {
+      const existing = next.get(key);
+      if (existing?.title !== title)
+        next.set(key, { id: key, title, mark: existing?.mark || threadMarks([key]).get(key), hue: existing?.hue || '', writable: false });
+    }
+    publish(next);
+  }
+  function inventoryChanged() {
+    // Lane inventory supplies decoration only. A new inventory does not
+    // require another history, list or show read for each linked message.
+    const inventory = getInventory(), next = new Map(labels);
+    let changed = false;
+    for (const [id, label] of labels) {
+      if (!label.filing) continue;
+      const hue = filingHue(label.filing, inventory);
+      if (hue === label.hue) continue;
+      next.set(id, { ...label, hue });
+      changed = true;
+    }
+    if (changed) publish(next);
+  }
+  function viewportChanged() {
+    // A repaint or scroll should only cost a read for newly visible destinations.
+    if (viewport) void request(false, true);
+  }
+  function request(force = false, movement = false) {
+    wanted = true; refresh ||= force; readAllVisible ||= !movement;
     if (pending) return pending;
     pending = (async () => {
       while (wanted) {
         wanted = false;
         const ticket = epoch, id = primary(), fresh = refresh, seatsNow = seats();
-        refresh = false;
-        const linked = targets(items(id));
-        if (!id || !linked.size) { if (labels.size) publish(new Map()); continue; }
-        const start = await cc.threadScopeGet?.();
+        const all = readAllVisible;
+        refresh = false; readAllVisible = false;
+        const loaded = items(id).filter(item => item.threadOrigin);
+        if (!id || !loaded.length) {
+          viewport = null;
+          if (labels.size) publish(new Map());
+          continue;
+        }
+        // A scroll cannot reauthorize a withdrawn history title through a
+        // cached browse row or a still accessible, but now unrelated, thread.
+        const withdrawn = new Set();
+        for (const { threadOrigin: origin } of loaded)
+          if (origin.direction === 'from' && origin.title && !titles.has(origin.threadId)) withdrawn.add(origin.threadId);
+        const visible = () => targets(visibleItems(id, loaded));
+        const previous = viewport;
+        viewport = visible();
+        const requested = [...viewport.keys()].filter(key => !withdrawn.has(key)
+          && (all || previous?.get(key) !== viewport.get(key)));
+        if (!requested.length && (!all || !titles.size)) continue;
+        const start = await readOrNull(() => cc.threadScopeGet?.());
         if (ticket !== epoch || primary() !== id) continue;
-        if (!start) { clear(); continue; }
-        if (scope && !sameScope(scope, start)) { clear(); continue; }
+        if (!start) { loseAccess(); continue; }
+        if (scope && !sameScope(scope, start)) { loseAccess(); continue; }
         scope = start;
-        const rows = await readBrowse({ getInventory, refresh: fresh });
+        if (!requested.length) { labelledSeats = seatsNow; continue; }
+        const rows = await readOrNull(() => readBrowse({ getInventory, refresh: fresh }));
         const browseTicket = browseRevision;
         if (ticket !== epoch || primary() !== id) continue;
-        if (!Array.isArray(rows)) { clear(); continue; }
+        if (!Array.isArray(rows)) { loseAccess(); continue; }
         const projected = new Map(rows.map(row => [row.id, row]));
-        const accepted = await Promise.all([...linked].map(async ([threadId, needsReply]) => {
+        // A cached redaction matters even for a post now outside the viewport.
+        for (const row of rows) if (unavailable(row) && labels.has(row.id)) withdraw(row.id);
+        const currentRead = () => ticket === epoch && browseTicket === browseRevision && primary() === id;
+        async function read(threadId, needsReply) {
           const row = projected.get(threadId);
+          function denied() {
+            if (currentRead()) withdraw(threadId);
+            return null;
+          }
           // A redacted shared row has no authorized contextual filing. An old
           // origin must not give it a label or quote while history refreshes.
-          if (row && (!row.filing || row.canonicalThreadId !== threadId || row.mergedInto !== null)) return null;
-          if (row && !needsReply) return [threadId, { ...row, writable: false }];
+          if (row && unavailable(row)) return null;
+          if (row && !needsReply) return { ...row, title: titles.get(threadId) ?? row.title, writable: false };
           let show;
           try { show = decodeThreadShow(await cc.threadShow(start.namespace, threadId, 'composite_v2', 'refresh'), threadId); }
-          catch (_) { return null; }
-          if (!show || show.canonical_thread_id !== threadId || show.merged_into !== null || show.state === 'unregistered') return null;
+          catch (_) { return denied(); }
+          if (!show || show.canonical_thread_id !== threadId || show.merged_into !== null || show.state === 'unregistered') return denied();
           const context = readThreadContext(show, threadId, getInventory());
-          if (!context.filing) return null;
+          if (!context.filing) return denied();
           const candidate = needsReply ? replyRoute(show, threadId) : null;
           const route = candidate?.kind === 'native' && !nativeAvailable(candidate.binding) ? null : candidate;
-          return [threadId, { id: threadId, title: row?.title ?? context.title, hue: row?.hue ?? context.hue,
-            mark: row?.mark || threadMarks([threadId]).get(threadId), writable: !!route, route, scope: start }];
-        }));
-        const end = await cc.threadScopeGet?.();
+          return { id: threadId, title: titles.get(threadId) ?? row?.title ?? context.title, filing: row?.filing ?? context.filing,
+            hue: filingHue(row?.filing ?? context.filing, getInventory()),
+            mark: row?.mark || threadMarks([threadId]).get(threadId), writable: !!route, route, scope: start };
+        }
+        // Both workers share one iterator, even if another refresh is requested.
+        // A slow show can outlast a scroll or a denial. Recheck before taking a slot.
+        const queue = requested.values(), accepted = new Map();
+        async function worker() {
+          for (const threadId of queue) {
+            if (!currentRead()) return;
+            const needsReply = visible().get(threadId);
+            if (needsReply === undefined) { viewport.delete(threadId); continue; }
+            const label = await read(threadId, needsReply);
+            if (label) accepted.set(threadId, label);
+          }
+        }
+        // Even an unexpected failure must drain both slots before a new batch.
+        const results = await Promise.allSettled([worker(), worker()]);
         if (ticket !== epoch || primary() !== id) continue;
-        if (!sameScope(start, end)) { clear(); continue; }
-        if (browseTicket !== browseRevision) { wanted = true; continue; }
+        if (results.some(result => result.status === 'rejected')) { loseAccess(); continue; }
+        const end = await readOrNull(() => cc.threadScopeGet?.());
+        if (ticket !== epoch || primary() !== id) continue;
+        if (!sameScope(start, end)) { loseAccess(); continue; }
+        if (browseTicket !== browseRevision) { wanted = readAllVisible = true; continue; }
         const current = targets(items(id));
+        // Keep authorized history names outside this viewport. A denial has
+        // already removed its label, so merge into the current map, never a snapshot.
+        const next = new Map([...labels].filter(([key]) => current.has(key)));
+        for (const [key, label] of accepted) if (current.has(key)) next.set(key, label);
         labelledSeats = seatsNow;
-        publish(new Map(accepted.filter(pair => pair && current.has(pair[0]))));
+        publish(next);
       }
-    })().catch(clear).finally(() => { pending = null; if (wanted) request(); });
+    })().catch(loseAccess).finally(() => { pending = null; if (wanted) request(false, !readAllVisible); });
     return pending;
   }
-  function browseChanged() {
+  function browseChanged(change) {
     browseRevision++;
-    if (labels.size) publish(new Map());
+    if (change?.kind === 'list') {
+      // A filtered list can omit an accessible thread. Only an explicit
+      // loss of context retires a label before the new projection is ready.
+      for (const row of change.rows || []) if (unavailable(row)) withdraw(row.id);
+    } else if (change?.threadId && (change.kind === 'deny' || change.kind === 'source')) {
+      withdraw(change.threadId);
+      epoch++;
+      return;
+    } else {
+      loseAccess();
+      return;
+    }
     if (!pending) void request();
   }
   // A session list arrives every few seconds. A chat that came, went, restarted
@@ -103,7 +228,17 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
   // only checks that the page may still show them; that asks the web host alone.
   async function sessionsChanged() {
     if (!labels.size) return;
-    if (seats() !== labelledSeats) { clear(); void request(true); return; }
+    if (seats() !== labelledSeats) {
+      // A changed seat invalidates a reply destination, not the name proven
+      // on an authorized history row. A socket or scope change clears both.
+      epoch++;
+      const next = new Map();
+      for (const [id, label] of labels) if (titles.has(id))
+        next.set(id, { id, title: titles.get(id), mark: label.mark, hue: label.hue, writable: false });
+      publish(next);
+      void request(true);
+      return;
+    }
     if (checkingScope) return;
     checkingScope = true;
     const ticket = epoch;
@@ -111,9 +246,9 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
     try { current = await cc.threadScopeGet?.(); } catch (_) { /* unknown counts as lost */ }
     checkingScope = false;
     if (ticket !== epoch || sameScope(scope, current)) return;
-    clear(); onScopeLost(); void request(true);
+    loseAccess(); void request(true);
   }
-  return { labels: () => labels, request, clear, browseChanged, sessionsChanged, scope: () => scope };
+  return { labels: () => labels, request, acceptHistory, viewportChanged, inventoryChanged, clear, browseChanged, sessionsChanged, scope: () => scope };
 }
 
 module.exports = { createAssistantThreadLabels, replyRoute, sameScope };

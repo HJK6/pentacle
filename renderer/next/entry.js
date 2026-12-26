@@ -181,12 +181,27 @@ const showAssistantWorking = mountWorkingRow(assistantComposer);
 const chatHistory = new Map();
 const usePane = key => { state.layout = layout.markUsed(state.layout, key); };
 const assistantItems = id => id ? store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false })?.transcriptItems || [] : [];
+function visibleAssistantItems(id, rows) {
+  if (assistant.hidden || document.hidden || assistantInner.dataset.streamId !== id) return [];
+  const box = assistantThread.getBoundingClientRect();
+  const top = Math.max(0, box.top), bottom = Math.min(window.innerHeight, box.bottom);
+  const left = Math.max(0, box.left), right = Math.min(window.innerWidth, box.right);
+  if (top >= bottom || left >= right) return [];
+  const keys = new Set();
+  for (const row of assistantInner.querySelectorAll('[data-transcript-key]')) {
+    const rect = row.getBoundingClientRect();
+    if (rect.height > 0 && rect.width > 0 && rect.bottom > top && rect.top < bottom && rect.right > left && rect.left < right)
+      keys.add(row.dataset.transcriptKey);
+  }
+  return rows.filter(item => keys.has(JSON.stringify([id, item.id])));
+}
 const assistantLabels = createAssistantThreadLabels({ cc,
   readBrowse: options => mountThreadPopover.readBrowse?.(options),
   getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
-  primary: () => assistantSession()?.stream_id, items: assistantItems, onChange: paintAssistantLabels,
+  primary: () => assistantSession()?.stream_id, items: assistantItems, visibleItems: visibleAssistantItems, onChange: paintAssistantLabels,
   nativeAvailable: binding => visibleChats().some(row => row.stream_id === binding.stream_id && row.session_generation === binding.generation),
   seats: () => visibleChats().map(row => `${row.stream_id} ${row.session_generation} ${row.display_name || row.title}`).sort().join('\n'),
+  onDenied: () => historyReads.fenceOrigins(),
   onScopeLost: () => { clearAssistantQuote(); void checkReplyAccount(); },
 });
 let refreshAssistantBrowse = false;
@@ -194,7 +209,12 @@ const historyReads = createChatHistory({ cc, store, primary: assistantSession,
   inUse: () => state.layout.last === 'assistant' ? assistantSession()?.stream_id : state.layout[state.layout.last],
   onOriginsChanged: (id, evidence) => {
     if (evidence === null) { assistantLabels.clear(); clearAssistantQuote(); refreshAssistantBrowse = true; }
-    else { paintAssistantLabels(); const refresh = refreshAssistantBrowse; refreshAssistantBrowse = false; void assistantLabels.request(refresh); }
+    else {
+      assistantLabels.acceptHistory(id, evidence);
+      const refresh = refreshAssistantBrowse;
+      refreshAssistantBrowse = false;
+      void assistantLabels.request(refresh);
+    }
   }, onChange: () => render(), setTimer: (fn, ms) => window.setTimeout(fn, ms) });
 function paintAssistantLabels() {
   // Revocation also removes old quote markup when the reader is selecting
@@ -650,6 +670,8 @@ function addressHeading(label) {
 // the assistant composer sends it and only a label is added. The way is chosen
 // here and stays with the message, also for Retry.
 const homeReplies = () => assistantSession()?.capabilities?.home_direct_reply_v1 === true;
+// A protected assistant reply keeps its parent even when the server cannot take it.
+const usesHomeComposer = () => homeReplies() || assistantSession()?.capabilities?.protected_home_v1 === true;
 const NOT_CONNECTED = 'Not connected. Try again when the connection is back.';
 // Home replies and linked history need the list from the present connection.
 let listCurrent = false;
@@ -687,6 +709,7 @@ function addressHomeReply(label, messageId) {
     },
     async verify() { do await freshList(); while (!await address.check()); } };
   addressedThread = address;
+  if (!homeReplies()) refuseAddress(address);
   assistantComposerControl.focus();
 }
 // A thread's own composer takes the place of the present one, and with it a recording.
@@ -698,14 +721,14 @@ function recordingInTheWay() {
 async function addressAssistantReply(id, messageId) {
   const label = assistantLabels.labels().get(id);
   if (!label?.writable || !label.route || !label.scope) return;
-  if (!homeReplies() && recordingInTheWay()) return;
+  if (!usesHomeComposer() && recordingInTheWay()) return;
   const ticket = ++addressRevision; showAddressNotice(); dismissReplies(); replySentAt = -Infinity;
   const failed = () => {
     if (ticket !== addressRevision) return;
     showAddressNotice('Thread unavailable. Select it again.');
     assistantLabels.clear(); void assistantLabels.request(true);
   };
-  if (homeReplies()) { if (messageId) addressHomeReply(label, messageId); else failed(); return; }
+  if (usesHomeComposer()) { if (messageId) addressHomeReply(label, messageId); else failed(); return; }
   const home = assistantSession()?.stream_id;
   let start, route;
   try {
@@ -715,7 +738,7 @@ async function addressAssistantReply(id, messageId) {
     if (!sameScope(start, await cc.threadScopeGet())) { failed(); return; }
   } catch (_) { failed(); return; }
   if (ticket !== addressRevision || assistantSession()?.stream_id !== home) return;
-  if (homeReplies() || assistantLabels.labels().get(id) !== label || !route || JSON.stringify(route) !== JSON.stringify(label.route)) { failed(); return; }
+  if (usesHomeComposer() || assistantLabels.labels().get(id) !== label || !route || JSON.stringify(route) !== JSON.stringify(label.route)) { failed(); return; }
   if (recordingInTheWay()) return; // Started during the lookup.
   clearAddress();
   void assistantComposerControl?.dispose?.();
@@ -765,7 +788,7 @@ async function addressAssistantReply(id, messageId) {
 }
 function mountAssistantComposer(id) {
   if (addressedThread && id !== addressedThread.home) clearAddress();
-  else if (addressedThread && homeReplies() !== !!addressedThread.messageId) refuseAddress(addressedThread);
+  else if (addressedThread && (addressedThread.messageId ? !homeReplies() : usesHomeComposer())) refuseAddress(addressedThread);
   if (!id || id === assistantComposerStream) return;
   assistantComposerControl?.dispose();
   assistantComposerStream = id;
@@ -1078,6 +1101,22 @@ function attachTranscript(transcript, source) {
   });
 }
 attachTranscript(assistantInner, 'assistant');
+let labelFrame = false;
+function scheduleVisibleLabels() {
+  if (labelFrame) return;
+  labelFrame = true;
+  window.requestAnimationFrame(() => {
+    labelFrame = false;
+    assistantLabels.viewportChanged();
+  });
+}
+assistantThread.addEventListener('scroll', scheduleVisibleLabels, { passive: true });
+document.addEventListener('visibilitychange', scheduleVisibleLabels);
+if (window.ResizeObserver) {
+  const labelSize = new window.ResizeObserver(scheduleVisibleLabels);
+  labelSize.observe(assistantThread);
+  labelSize.observe(assistantInner);
+}
 assistantInner.addEventListener('keydown', event => { const update = event.target.closest('.slot-chat-lane-update[data-lane-id]'); if (update && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openLaneTarget(update.dataset.laneId); } });
 function renderPopover() {
   if (state.popover === 'threads') {
@@ -1868,7 +1907,9 @@ questionsControl.mountCard(questionsFace, { onClose: () => setLanesVisible(false
 store.subscribe(() => { questionsControl.update({ sessions: sessions() }); render(); checkSentReplies(); });
 laneListeners.add(() => {
   questionsControl.update({ inventory: laneInventory }); lanesControl?.render();
-  assistantLabels.clear(); historyReads.invalidateOrigins(); render();
+  if (!laneInventoryCurrent) historyReads.invalidateOrigins();
+  else assistantLabels.inventoryChanged();
+  render();
 });
 mountThreadPopover.subscribeBrowse?.(assistantLabels.browseChanged);
 laneReads.subscribe(() => render());
@@ -1882,7 +1923,7 @@ cc.onChatStreamFrame(frame => {
   if (frame?.type === 'pong') void earlierAssistantReader?.checkScope();
   historyReads.setConnected(laneConnection.connected);
   if (reconnected) historyReads.reconnected();
-  if (frame?.type === 'assistant.thread_origins.changed') historyReads.invalidateOrigins(frame.stream_id);
+  if (frame?.type === 'assistant.thread_origins.changed') historyReads.invalidateOrigins(frame.stream_id, frame.refresh_only === true);
   if (frame?.type === 'session.inventory') void assistantLabels.sessionsChanged();
   if (frame?.type === 'pong' && assistantLabels.labels().size) {
     const scope = assistantLabels.scope();

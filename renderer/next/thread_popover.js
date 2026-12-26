@@ -13,7 +13,7 @@ function createThreadPopover(cc) {
   let namespace, filingScope, connectionGeneration, scopeTicket = 0, filings, cache, browseState = {};
   let unsubscribeCache;
   const browseListeners = new Set();
-  const publishBrowse = () => { for (const listener of browseListeners) listener(); };
+  const publishBrowse = change => { for (const listener of browseListeners) listener(change); };
   function retireCache() {
     if (!cache) return;
     const previous = cache;

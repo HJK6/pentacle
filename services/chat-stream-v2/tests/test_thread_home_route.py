@@ -170,17 +170,13 @@ def test_owner_per_mode(tmp_path, monkeypatch, mode, cell):
         parent = await lead_post(h)
         if cell == "reply_finished":
             await rpc(h, "thread.finish", thread_id=h.thread)
-        if cell.startswith("reply") and mode == "off":
-            refused = await client.rpc("send", stream_id=COMPOSITE_CHAT, msg_id="one", message="Why?",
-                                       thread_home_v2=True, protected_home_v1=True, reply_to_message_id=parent)
-            assert refused["error_code"] == "assistant_explicit_reply_unresolved"
-            return
         fields = {"reply_to_message_id": parent} if cell.startswith("reply") else {}
         row, own = await say(h, client, "one", **fields)
         view = await pending(h, row)
-        handed_over = cell == "reply" or mode == "on" and cell == "plain"
+        handed_over = (mode != "off" and cell == "reply") or (mode == "on" and cell == "plain")
         if cell.startswith("reply"):
-            assert (await saved(h, "one"))["set_by"] == "service"
+            if mode != "off":
+                assert (await saved(h, "one"))["set_by"] == "service"
             assert direction(await history(client, include_thread_origins=True))["one"]["thread_id"] == h.thread
         if cell == "reply" and handed_over:
             assert view["pending_inputs"] == [] and [d["message_id"] for d in view["delegated"]] == ["one"]
@@ -479,7 +475,7 @@ def test_the_threads_page_keeps_a_message_its_lead_hands_back(tmp_path, monkeypa
     journey_of(tmp_path, monkeypatch, body)
 
 
-def test_the_apps_see_when_a_direct_reply_reaches_a_lead(tmp_path, monkeypatch):
+def test_the_apps_see_home_admission_independently_of_who_answers(tmp_path, monkeypatch):
     async def body(h, client):
         def shown():
             return h.composite.project_session({})["capabilities"].get(route.DIRECT_REPLY)
@@ -488,7 +484,8 @@ def test_the_apps_see_when_a_direct_reply_reaches_a_lead(tmp_path, monkeypatch):
             await h.store.submit(lambda conn: (conn.execute(
                 "INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", (STRICT, value)), conn.commit()))
             await return_due(h.composite)
-        assert shown() is None
+        await return_due(h.composite)
+        assert shown() is True
         kinds = ",".join(await h.store.submit(thread_tags.routing_kinds))
         for mode in ("observe", "on"):
             await switch(h, mode)
@@ -498,11 +495,11 @@ def test_the_apps_see_when_a_direct_reply_reaches_a_lead(tmp_path, monkeypatch):
                                        (thread_tags.KINDS, "goal,lane", kinds),
                                        (thread_tags.LEAD_PUBLISH_MODE, "post", "reply")):
                 await rpc(h, "setting.set", name=name, value=wrong)
-                assert shown() is None
+                assert shown() is (None if name == thread_tags.KINDS else True)
                 await rpc(h, "setting.set", name=name, value=right)
                 assert shown() is True
             await strict("off")
-            assert shown() is None
+            assert shown() is True
             await strict("on")
             assert shown() is True
             # A used Home pauses instead of turning off, and it admits nothing without V2 append.
@@ -514,7 +511,7 @@ def test_the_apps_see_when_a_direct_reply_reaches_a_lead(tmp_path, monkeypatch):
                     await return_due(h.composite)
                     assert shown() is (True if value == "on" else None)
         await rpc(h, "setting.set", name=thread_tags.HOME_ROUTE, value="off")
-        assert shown() is None
+        assert shown() is True
     journey_of(tmp_path, monkeypatch, body, "off")
 
 
