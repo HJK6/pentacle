@@ -105,6 +105,18 @@ function parseDesktopAuthV2Envelope(value) {
   return { credentialId: record.credential_id, proofKey };
 }
 
+function localThreadIdentity(stream, credential) {
+  const match = typeof stream.url === 'string' && /^ws:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/?$/.exec(stream.url);
+  if (!match || Number(match[1]) > 65535 || typeof stream.tokenPath !== 'string') return null;
+  const file = stream.tokenPath.replace(/^~\//, () => os.homedir() + '/');
+  if (file !== file.trim() || path.resolve(file) !== file) return null;
+  return crypto.createHash('sha256')
+    .update('pentacle-local-thread-operator-v1\0')
+    .update(JSON.stringify([stream.url.replace(/\/$/, ''), file, credential.credentialId]))
+    .update(credential.proofKey)
+    .digest('hex');
+}
+
 function createDesktopAuthV2Hello(credential, welcome) {
   const operator = welcome?.auth?.operator;
   if (!operator || operator.protocol_version !== 2 || operator.scheme !== OPERATOR_AUTH_V2_SCHEME
@@ -175,6 +187,8 @@ function resolveBuildSha() {
 }
 
 class ChatStreamClient {
+  #localThreadSession = null;
+
   constructor() {
     this._ws = null;
     this._cfg = null;
@@ -416,7 +430,7 @@ try {
     }
   }
 
-  _readPrivateToken(tokenPath) {
+  _readPrivateToken(tokenPath, privacy) {
     const resolved = path.resolve(String(tokenPath).replace(/^~/, os.homedir()));
     let before;
     try {
@@ -438,13 +452,20 @@ try {
       const mode = opened.mode & 0o777;
       const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
       const parent = fs.realpathSync(path.dirname(resolved));
-      const parentMode = fs.statSync(parent).mode & 0o777;
-      if (mode !== 0o600 || (uid !== undefined && opened.uid !== uid) || parentMode & 0o077) {
+      const directory = fs.statSync(parent);
+      if (mode !== 0o600 || (uid !== undefined && opened.uid !== uid) || directory.mode & 0o077) {
         throw operatorAuthError('operator_auth_v2_private_path_required');
       }
       const after = fs.lstatSync(resolved);
       if (!after.isFile() || after.isSymbolicLink() || after.dev !== opened.dev || after.ino !== opened.ino) {
         throw operatorAuthError('operator_auth_v2_private_path_required');
+      }
+      // Local Threads requires a single private file in an owner-only directory.
+      // Ordinary Chat keeps its existing credential policy on every platform.
+      if (privacy) {
+        privacy.localThreads = uid !== undefined && parent === path.dirname(resolved)
+          && directory.uid === uid && (directory.mode & 0o7777) === 0o700
+          && (opened.mode & 0o7777) === 0o600 && opened.nlink === 1 && after.nlink === 1;
       }
       return fs.readFileSync(descriptor, 'utf8').trim();
     } catch (error) {
@@ -462,18 +483,34 @@ try {
     const inline = String(streamCfg.token || '').trim();
     const explicitTokenPath = String(streamCfg.tokenPath || '').trim();
     let value = inline;
-    let privatePath = false;
+    let privacy = null;
     if (!value && explicitTokenPath) {
-      value = this._readPrivateToken(explicitTokenPath);
-      privatePath = true;
+      privacy = {};
+      value = this._readPrivateToken(explicitTokenPath, privacy);
     } else if (!value) {
       value = this._readToken();
     }
     if (value.startsWith(OPERATOR_AUTH_V2_PREFIX)) {
-      if (!privatePath) throw operatorAuthError('operator_auth_v2_private_path_required');
-      return { kind: 'v2', credential: parseDesktopAuthV2Envelope(value) };
+      if (!privacy) throw operatorAuthError('operator_auth_v2_private_path_required');
+      const credential = parseDesktopAuthV2Envelope(value);
+      const identity = privacy.localThreads ? localThreadIdentity(streamCfg, credential) : null;
+      return { kind: 'v2', credential, identity };
     }
     return { kind: 'v1', token: value };
+  }
+
+  localThreadOperator() {
+    const session = this.#localThreadSession;
+    if (!session || this._destroyed || !this.connected || this._handshakeState !== 'ready'
+      || session.ws !== this._ws || session.ws.readyState !== WebSocket.OPEN) return null;
+    try {
+      const stream = this._cfg?.chatStream;
+      if (typeof stream?.tokenPath === 'string' && stream.tokenPath.trim()
+        && this._authMaterial().identity === session.operator.identity) return session.operator;
+    } catch (_) { /* A missing or unsafe credential revokes only local Threads. */ }
+    // Restoring the file cannot revive an old socket's authority.
+    this.#localThreadSession = null;
+    return null;
   }
 
   _helloPayload(welcome, material = this._authMaterial()) {
@@ -1759,6 +1796,7 @@ try {
 
   _connect() {
     if (this._destroyed) return;
+    this.#localThreadSession = null;
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -1835,6 +1873,9 @@ try {
           const hello = this._helloPayload(msg, authMaterial);
           snapshotDisabled = hello.subscribe?.snapshot === false;
           ws.send(JSON.stringify(hello));
+          if (hello.auth_v2 && authMaterial.identity) {
+            this.#localThreadSession = { ws, operator: Object.freeze({ identity: authMaterial.identity }) };
+          }
           this._handshakeState = 'hello_sent';
           perf.record('chat-stream:hello-sent');
         } catch (error) {

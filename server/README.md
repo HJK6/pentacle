@@ -83,6 +83,45 @@ node server --profile workstation \
   --token-file ~/.config/pentacle-web/workstation.token
 ```
 
+### Local Threads
+
+Use the [local setup](../README.md) on a private account with a trusted
+browser profile. Start Web in a foreground terminal on the machine itself.
+Open **Threads** at the printed `http://127.0.0.1:<port>` address. Enter
+`pair` followed by the entire 32-character ID from that browser in the Web
+terminal. Only confirm an ID you can see in your own browser. It expires in
+two minutes. Once the terminal says **Threads paired**, reopen **Threads**.
+If **+** is unavailable, check provider readiness and the existing
+[thread settings](../docs/thread-ledger.md).
+
+The browser stores a non-exportable signing key in IndexedDB. Web saves a
+single public binding and random draft namespace beside the private profile.
+Each new connection proves possession again. A background Web host may reuse
+the binding. Run it in the foreground for initial pairing or removal. Agent
+sessions, terminal multiplexers, remote shells and browser terminals cannot
+confirm a pairing. Avoid terminal sharing and remote desktop access.
+
+To change browsers, finish any pending drafts, then type `unpair` in the
+local Web terminal. This closes the paired connections. Reload Web before
+pairing again. The next pairing uses fresh draft storage.
+Revocation cannot erase offline data or
+recall what was already shown. Changing installation, endpoint or operator
+credential also prevents access to the old drafts. Keep the profile and its
+private directory intact across upgrades.
+
+Local pairing requires a direct loopback connection on `127.0.0.1`, a
+canonical profile outside the checkout in an owner-only directory (0700),
+and an explicit private v2 credential (0600) for the local daemon at
+`ws://127.0.0.1:<port>`. A Web login token still controls access when
+configured. It cannot grant Threads access on its own. Tailscale uses its
+existing operator binding and separate draft namespace.
+
+Pairing protects the Threads interface and its draft storage. Ordinary
+chat, search, history, notices and files retain their existing permissions
+and may show the same messages. Only give Web access to trusted users.
+Anyone who controls the host account or code served from the same origin
+can act with its privileges.
+
 ## HTTP
 
 | Route | Purpose |
@@ -92,6 +131,8 @@ node server --profile workstation \
 | `/api/health` | connection count plus the frozen served build SHA/id and daemon schema/protocol compatibility identity |
 | `/login` | GET the token form, POST the token to mint the auth cookie — present only in token auth; `404` under `--auth tailscale` |
 | `/dashboards/private/<catalog_version>/<path>` | a private dashboard file listed in `<dashboards.catalogRoot>/<catalog_version>/catalog.json`, served after auth only if beneath that version directory and matching its sha256; otherwise `404` (`server/private_dashboards.js`, [Dashboards view](../docs/dashboards_view.md#runtime-catalog)) |
+| `/api/chat/video` | GET the size limit and upload availability. Web uploads are disabled for playback-only releases. |
+| `/api/chat/video/<id>` | GET and HEAD a film, with byte ranges. `?download=1` names the file. `410` when it is no longer stored, `503` when it cannot be read right now. For anyone but the operator both routes are `404` |
 | everything else | app files under `/next/`, icons under `/assets/`, the manifest and build metadata. Unknown paths return 404 |
 
 `GET /` answers `503` with a build hint when the bundle is missing. When auth is
@@ -215,8 +256,8 @@ on the viewer's browser rather than on the host machine. The host still refuses
 ## Security — auth and `--bind`
 
 A **loopback** bind (`127.0.0.1`, `localhost`, `::1`) is single-user and needs
-no token: any client that can reach the port gets the operator's full
-`window.cc`. This is the default for a single-user machine you control.
+no token. Clients that can reach the port get the general operator bridge.
+Threads requires [separate authorization](#local-threads).
 Unauthenticated HTTP and WebSocket requests must name a literal loopback or
 `localhost` Host at the actual listening port. A supplied Origin must exactly
 match that HTTP origin; foreign/null/duplicate origins and DNS-rebinding Hosts
@@ -240,10 +281,10 @@ unauthenticated. With a token:
 
 The cookie has **no `Secure` attribute**: the host speaks plain HTTP and relies
 on the tailnet (or an equivalent private transport) as the encryption boundary,
-or on a TLS-terminating proxy in front of a loopback bind (below). Auth gates *who* connects; it does not partition
-*what* a connected operator can do — every authenticated connection is equally
-the operator, and daemon `chat-stream:frame` traffic is broadcast to all of
-them by design (a history page goes to the one that asked). Terminal slots and their pty output are still isolated per
+or on a TLS-terminating proxy in front of a loopback bind (below). Connected
+operators share ordinary daemon events. A history page goes to the connection
+that requested it. Private thread reads and origin notifications require a
+current thread scope. Terminal slots and their pty output are isolated per
 connection (§ Push routing), so two connections never see each other's
 terminals.
 
@@ -295,7 +336,7 @@ does not have this requirement; keep it for hosts where that guarantee is absent
 
 ## Not implemented here
 
-Cross-user authorization (every authenticated connection is the operator),
+General cross-user isolation,
 native HTTPS in the host (use a TLS-terminating proxy, above), and
 profile-switching UX.
 

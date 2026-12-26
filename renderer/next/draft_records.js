@@ -139,6 +139,16 @@ function pagePictures(env, namespace, place) {
   return kept.get(key);
 }
 
+function discardPagePictures(env, namespace) {
+  const kept = pages.get(env);
+  if (!kept) return;
+  for (const [key, pictures] of kept) {
+    if (JSON.parse(key)[0] !== namespace) continue;
+    kept.delete(key);
+    pictures.drop(pictures.items);
+  }
+}
+
 function draftRecord(drafts, key, env) {
   const previous = drafts.get(key);
   const record = previous && typeof previous === 'object'
@@ -156,15 +166,36 @@ function draftRecord(drafts, key, env) {
 function createAccountDrafts() {
   const accounts = new Map(), boxes = new Set();
   let account = '', drafts = new Map();
+  let suspended = null;
   return {
     get: key => drafts.get(key),
     set: (key, record) => drafts.set(key, record),
     watch(box) { boxes.add(box); return () => boxes.delete(box); },
+    // Native thread composers share their stream's Chat box. Remove only
+    // thread edits until the same account has been verified again.
+    suspendThreads(namespace, revoked, owns) {
+      const held = new Map();
+      for (const [key, record] of drafts) {
+        if (!owns(key, record)) continue;
+        drafts.delete(key);
+        if (revoked) record.pictures?.drop(record.pictures.items);
+        else held.set(key, record);
+      }
+      suspended = held.size ? { namespace, held } : null;
+      for (const box of [...boxes]) box();
+    },
     // True when another account takes over.
     name(next) {
-      if (!next || next === account) return false;
-      const taken = !!account;
+      if (!next || (next === account && next !== suspended?.namespace)) return false;
+      const taken = !!account && next !== account;
       if (taken) drafts = accounts.get(next) || new Map();
+      if (next === suspended?.namespace) {
+        for (const [key, record] of suspended.held) {
+          const current = drafts.get(key);
+          if (!current?.text && !current?.pictures?.items.length) drafts.set(key, record);
+        }
+        suspended = null;
+      }
       accounts.set(next, drafts); account = next;
       for (const box of [...boxes]) box();
       return taken;
@@ -172,4 +203,4 @@ function createAccountDrafts() {
   };
 }
 
-module.exports = { createDraftPictures, pagePictures, draftRecord, createAccountDrafts };
+module.exports = { createDraftPictures, pagePictures, discardPagePictures, draftRecord, createAccountDrafts };

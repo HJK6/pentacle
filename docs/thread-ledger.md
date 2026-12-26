@@ -2927,6 +2927,19 @@ timeline still uses its own `after_key`. Unknown freshness and denied optional
 reads have explicit display states. Neither opening the panel nor reading a
 source initiates a turn.
 
+In a registered Chat, linked Home questions and publications appear in time
+order alongside the native messages. They are read only. The composer still
+sends to the registered chat. Only a fresh, authorized full timeline supplies
+these rows. The view identifies them by source stream, kind and ID, so two
+messages with the same words remain distinct. It keeps them out of the chat
+store and the saved reading position.
+
+Opening the view, returning to the foreground and reconnecting refresh the
+links. The open view also checks again five seconds after each refresh. It
+rechecks older loaded rows even when the thread revision stays the same.
+A correction removes the withdrawn rows and closes any picture they showed.
+A failed or denied read clears the linked history.
+
 A saved objective, decision or check also reads as one line in the
 conversation, right after its source message: `Objective set`, `Decision`,
 `Superseded`, or for a check `Met` with a tick or `Open` with a ring, then the

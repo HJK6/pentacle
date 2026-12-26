@@ -30,6 +30,7 @@ const { freezeWebDist, webHealthIdentity } = require('./web_build_id');
 const { createPrivateDashboardRoute, ROUTE_PREFIX: PRIVATE_FILES_PREFIX } = require('./private_dashboards');
 const { createDashboardEmbedRoute } = require('./dashboard_embed');
 const { createDesignRoutes, encoding } = require('./designs');
+const { createChatVideoRoute } = require('./chat_videos');
 const { compressAs } = require('../lib/design_live_library.cjs');
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
 const chatStreamClient = require(path.join(ROOT, 'main', 'chat_stream_client'));
@@ -63,6 +64,7 @@ const CONTENT_TYPES = {
 };
 
 const { createOperatorViewer } = require('./operator_viewer');
+const { createLocalThreadPairing, registerThreadPairHandlers } = require('./local_thread_pair');
 const { approvedPrivateProfile, readThreadScope, createThreadScopeAuthority } = require('./thread_scope');
 const { createThreadRpc } = require('./thread_rpc');
 const { createPrivateModules } = require('./private_modules');
@@ -474,7 +476,7 @@ async function serveStatic(res, urlPath, configJson, frozen, accept = {}) {
   res.writeHead(200, headers).end(body);
 }
 
-async function main(argv = process.argv.slice(2), snapshot) {
+async function main(argv = process.argv.slice(2), snapshot, terminal = process) {
   const args = parseArgs(argv);
   if (args.help) {
     console.log('usage: node server --profile <name> [--port 7795] [--bind 127.0.0.1] [--token-file <path>] [--token-path <path>]\n'
@@ -530,7 +532,7 @@ async function main(argv = process.argv.slice(2), snapshot) {
 
   // Freeze the served dist and derive the build id once, before any request.
   const frozen = snapshot ?? freezeWebDist(WEB_DIST);
-  let bridge, threadScope;
+  let bridge, threadScope, localPair;
   const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, configError, configWarnings,
     authorizeLaneShow: sender => bridge?.isAuthorizedSender(sender) === true,
     hostedDashboardAuthMode: hostedDashboardAuthMode(auth),
@@ -550,7 +552,10 @@ async function main(argv = process.argv.slice(2), snapshot) {
   // One daemon connection per host process, exactly as the desktop does; every
   // browser tab shares it and receives the frames as `chat-stream:frame` pushes.
   if (CONFIG.chatStream?.url) {
-    chatStreamClient.init(CONFIG, (frame) => bridge.broadcast('chat-stream:frame', frame));
+    chatStreamClient.init(CONFIG, frame => {
+      if (frame?.connected === false) localPair?.revalidate();
+      bridge.broadcast('chat-stream:frame', frame);
+    });
   }
 
   const configJson = ccHandlers.publicConfig();
@@ -563,7 +568,14 @@ async function main(argv = process.argv.slice(2), snapshot) {
   const viewers = createOperatorViewer(args.operatorLogin);
   const identityAuth = auth?.mode === 'tailscale';
   const senderViewers = new WeakMap();
-  threadScope = createThreadScopeAuthority({ identityAuth,
+  if (!identityAuth && args.bind === '127.0.0.1' && !args.allowLogins.length && !args.origin
+    && !configError && configPath && configPath === env.PENTACLE_CONFIG && CONFIG.chatStream?.url) {
+    localPair = createLocalThreadPairing({ profilePath: configPath, appRoot: ROOT, terminal,
+      operator: () => chatStreamClient.localThreadOperator(),
+      authorized: sender => bridge.isAuthorizedSender(sender) });
+  }
+  registerThreadPairHandlers(collector, localPair);
+  threadScope = localPair || createThreadScopeAuthority({ identityAuth,
     viewerForSender: sender => senderViewers.get(sender), isOperator: viewers.isOperator,
     isAuthorizedSender: sender => bridge.isAuthorizedSender(sender),
     readScope: () => readThreadScope({ profilePath: configError ? null : configPath,
@@ -586,10 +598,13 @@ async function main(argv = process.argv.slice(2), snapshot) {
     log: (line) => console.warn(line),
   });
   // Linked host files are operator-only on an identity host, like private files.
-  const localFileRoute = createLocalFileRoute({
-    CONFIG, chatStreamClient,
-    authorize: req => identityAuth ? viewers.isOperator(viewers.viewerFor(req, auth))
-      : auth ? auth.isAuthed(req) : loopbackRequestAllowed(req),
+  const operatorRequest = req => identityAuth ? viewers.isOperator(viewers.viewerFor(req, auth))
+    : auth ? auth.isAuthed(req) : loopbackRequestAllowed(req);
+  const localFileRoute = createLocalFileRoute({ CONFIG, chatStreamClient, authorize: operatorRequest });
+  // Films in chat, for the same operator (server/chat_videos.js).
+  const chatVideos = createChatVideoRoute({
+    client: chatStreamClient, authorize: operatorRequest,
+    originAllowed: req => auth ? auth.originAllowed(req) : loopbackRequestAllowed(req),
   });
   // The app's operator-only page for one catalog board (server/dashboard_embed.js).
   const dashboardEmbed = createDashboardEmbedRoute({
@@ -667,6 +682,7 @@ async function main(argv = process.argv.slice(2), snapshot) {
     }
     if (designs.handle(req, res, urlPath)) return;
     if (localFileRoute.handle(req, res, urlPath)) return;
+    if (chatVideos.handle(req, res, urlPath)) return;
     if (urlPath === '/next' || urlPath === '/next/') {
       const { search } = new URL(req.url, 'http://localhost');
       res.writeHead(302, { location: '/' + search, 'cache-control': 'no-store' }).end();
@@ -710,6 +726,11 @@ async function main(argv = process.argv.slice(2), snapshot) {
     const sender = bridge.addSocket(socket, { micStartAllowed: micStartSameOrigin(req),
       sessionListChanges: new URL(req.url, 'http://localhost').searchParams.get('lists') === 'changes' });
     if (viewer) senderViewers.set(sender, viewer);
+    localPair?.attach(sender, req, () => {
+      threadRpc.invalidate(sender);
+      bridge.removeSocket(socket);
+      socket.close(4003);
+    });
     socket.on('message', (raw) => { bridge.handleMessage(socket, raw.toString()); });
     socket.on('close', () => { threadRpc.invalidate(sender); threadScope.invalidate(sender); bridge.removeSocket(socket); });
     socket.on('error', () => { threadRpc.invalidate(sender); threadScope.invalidate(sender); bridge.removeSocket(socket); });
@@ -731,6 +752,7 @@ async function main(argv = process.argv.slice(2), snapshot) {
   // One close for everything the host owns, so a caller (tests, a harness) can
   // shut it down without leaking timers or terminal attachments.
   const close = async () => {
+    localPair?.close();
     try { await stopTerminals(); } catch {}
     try { chatStreamClient.destroy(); } catch {}
     try { await designs.close(); } catch {}

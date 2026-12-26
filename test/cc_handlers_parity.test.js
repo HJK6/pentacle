@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const { buildCc } = require('../renderer/web_cc');
 const { createThreadScopeAuthority } = require('../server/thread_scope');
 const { createThreadRpc } = require('../server/thread_rpc');
+const { registerThreadPairHandlers } = require('../server/local_thread_pair');
+const { fakeIndexedDB } = require('./helpers/thread_indexed_db');
 const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
 
 const {
@@ -23,6 +25,7 @@ function fullTable() {
   // The web host registers these scoped handlers alongside the shared table.
   const authority = createThreadScopeAuthority();
   collector.handle('thread-scope:get', authority.get);
+  registerThreadPairHandlers(collector, null);
   const rpc = createThreadRpc({ client: stubClient, authority });
   for (const method of ['list', 'show', 'timeline', 'threadSummary', 'threadSource', 'threadQuestion', 'checkins', 'homeResolve', 'homeHistory', 'status', 'statusV2', 'pending', 'append', 'spawn', 'start', 'startStatus']) {
     collector.handle(`thread-ledger:${method}`, rpc[method]);
@@ -130,10 +133,29 @@ test('invoke/send mode matches the browser for every handled channel', () => {
   assert.deepEqual(mismatched, []);
 });
 
-test('no handler is unreachable from window.cc except the documented ones', () => {
+test('no handler is unreachable from window.cc except the documented ones', async () => {
   const reachable = new Set();
   for (const calls of SURFACE.values()) {
     for (const { channel } of calls) reachable.add(channel);
+  }
+  // The local branch runs only after a null scope. Exercise the actual
+  // bridge so a renamed or disconnected pairing channel fails parity.
+  const invoked = [];
+  const cc = buildCc({
+    connectionState: { open: true, epoch: 1 },
+    async call(channel) {
+      invoked.push(channel);
+      if (channel === 'thread-pair:challenge') return { challenge: 'b'.repeat(64), enroll: true };
+      return null;
+    },
+    on() {}, fire() {},
+  }, { env: { location: new URL('http://127.0.0.1:7823'), isSecureContext: true,
+    indexedDB: fakeIndexedDB(), crypto: require('node:crypto').webcrypto } });
+  await cc.threadScopeGet({ current: () => true, onPair() {} });
+  assert.deepEqual(invoked, ['thread-scope:get', 'thread-pair:challenge', 'thread-pair:prove']);
+  for (const channel of invoked) {
+    assert.equal(TABLE[channel]?.mode, 'invoke', channel);
+    reachable.add(channel);
   }
   // saveImage is a browser-local download; the host retains its existing handler.
   const orphans = Object.keys(TABLE).filter((channel) => !reachable.has(channel) && !UNCALLED[channel] && channel !== 'pty:save-image');

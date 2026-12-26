@@ -4,6 +4,8 @@ const { createThreadShellBoundary } = require('./thread_shell_boundary');
 const { mountThreadPanel } = require('./thread_panel');
 const { createFilingFreshness } = require('./thread_filing');
 const { createFixtureReadAdapter, createThreadReadCache } = require('./thread_read_session');
+const { discardThreadDrafts } = require('./thread_draft_queue');
+const { discardPagePictures } = require('./draft_records');
 
 // Keep the first accepted namespace pinned for the shell lifetime. Selection,
 // scope invalidation and DOM teardown belong only to the current opening.
@@ -15,7 +17,7 @@ function createThreadPopover(cc) {
   function retireCache() {
     if (!cache) return;
     const previous = cache;
-    unsubscribeCache?.(); cache = null; filingScope = null;
+    unsubscribeCache?.(); unsubscribeCache = null; cache = null; filingScope = null; filings = null;
     previous.retire();
     publishBrowse();
   }
@@ -29,10 +31,10 @@ function createThreadPopover(cc) {
     return filings;
   }
   function cacheFor(initial) { filingsFor(initial); return cache; }
-  async function readScope(current = () => true) {
+  async function readScope(current = () => true, opening) {
     const ticket = ++scopeTicket;
     let scope;
-    try { scope = await cc.threadScopeGet?.(); } catch (_) { scope = null; }
+    try { scope = await cc.threadScopeGet?.(opening); } catch (_) { scope = null; }
     if (!current()) return null;
     const connection = cc.webConnectionState?.();
     if (!scope || typeof scope.namespace !== 'string' || !/^[0-9a-f]{64}$/.test(scope.namespace) || typeof scope.connectionGeneration !== 'string'
@@ -70,7 +72,10 @@ function createThreadPopover(cc) {
       host = destination;
       host.replaceChildren(root);
     }, recording() { return control?.recording?.(); }, cancelRecording() { return control?.cancelRecording?.(); }, invalidateFiling(id) { control?.invalidateFiling(id); }, getNamespace: () => boundary.current().scope };
-    const boundary = createThreadShellBoundary({ readScope: () => readScope(current) });
+    let pairId;
+    const opening = options.allowPairing !== false && !options.initialThreadId && !options.switchFrom && !options.addressedScope
+      ? { current, onPair(id) { pairId = id; } } : undefined;
+    const boundary = createThreadShellBoundary({ readScope: () => readScope(current, opening) });
     function message(text) {
       const line = doc.createElement('p');
       line.className = 'threads-empty';
@@ -101,6 +106,17 @@ function createThreadPopover(cc) {
     }
     function unavailable() {
       if (!current()) return;
+      if (pairId && host === popover) {
+        const line = message('Within two minutes, type this in the local terminal running the web server in the foreground.');
+        const command = doc.createElement('code');
+        command.dataset.threadPairCommand = '';
+        command.style.cssText = 'display:block;overflow-wrap:anywhere;user-select:all;margin:8px 0;color:var(--text)';
+        command.textContent = 'pair ' + pairId;
+        line.append(command, 'Press Enter, then reopen Threads after confirmation.');
+        root.replaceChildren(line);
+        onReady?.();
+        return;
+      }
       destroy();
       if (options.onScopeLost) options.onScopeLost();
       else if (host === popover) popover.replaceChildren(message('Threads unavailable.'));
@@ -157,6 +173,13 @@ function createThreadPopover(cc) {
     } finally { reader.destroy(); }
   };
   mount.subscribeBrowse = listener => { browseListeners.add(listener); return () => browseListeners.delete(listener); };
+  mount.disconnect = (env, localNamespace, revoked) => {
+    retireCache();
+    if (!revoked) return;
+    browseState = {};
+    discardThreadDrafts(localNamespace);
+    discardPagePictures(env, localNamespace);
+  };
   return mount;
 }
 

@@ -16,6 +16,9 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- You can play an agent’s video in a chat or thread on the web, skip to another part, or save a copy. You can see its length and file size before you play it.
+- On a local installation, pair the browser in the Web terminal to open Threads. A paired browser can reconnect without pairing again.
+- When a Home exchange is linked to a thread, you can see it alongside the lead’s chat on the web.
 - When the assistant takes over a reply from the thread lead, the question and answer stay in the same thread. Correcting a mistaken link still removes them from the wrong thread.
 - The front desk can turn on Home idea discussions with a recorded operator approval and a reason. It can pause discussions with a reason. Each change is recorded.
 - A thread lead who receives a Home question can save a summary after answering. People who get a copy receive no summary request. Returning or transferring the reply ends the previous lead’s access.
@@ -33,6 +36,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Let the answering agent save a short summary of a long operator message with `agent-orch summary <reference>`. The message itself stays unchanged. The setting `message.summary.enabled` defaults to off. See [Summaries of long messages](docs/thread-ledger.md#summaries-of-long-messages).
 - Doctor's live reply check now explains how to accept Claude's folder trust question when it blocks the session.
 - A reminder to name a chat, choose a lane or update a thread’s status no longer keeps the thread open after the agent answers.
+- Show on a message that a thread lead answers whether it is waiting, working, acknowledged or answered, next to the thread's name. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
+- Show the answering agent's summary on a long or spoken message once one is saved, with the exact sent text one click away. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
 - Show a thread's saved objective, decisions and success checks as small lines after the messages they came from, written out in full with the source words one click away. A check reads Met or Open with its mark, and a rename says what the thread was renamed to. The Status event log now says Objective set and Superseded, and an objective has a target mark there and on its line. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
 - Codex chats can resume after a restart that changes the device number of the account volume. The chat file must still have its original inode and be on the same volume as the account sessions folder.
 - A message you write in the assistant chat about one thread now also shows in that thread, together with the assistant's answer. Before, it left the thread when its lead handed it back, and it never showed there when the assistant answered it alone. An answer that also covers another subject stays in the assistant chat only.

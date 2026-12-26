@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const documents = require('../lib/design_documents.cjs');
+const { byteRange } = require('./byte_range');
 const { ID, HASH, designLinkPreview, resolveDesigns } = require('../lib/design_library.cjs');
 const { createLiveLibrary, compressAs, publicItem, publicManifest, MEDIA_TYPES } = require('../lib/design_live_library.cjs');
 
@@ -61,17 +62,10 @@ function createDesignRoutes({ libraryRoot, pollMs, sweepMs, watchFiles, workerFi
   function stream(req, record, rel, type, { send, head }) {
     const fd = live.open(record, rel), size = fs.fstatSync(fd).size;
     const headers = { 'content-type': type, 'cache-control': IMMUTABLE, 'x-content-type-options': 'nosniff', 'accept-ranges': 'bytes' };
-    const range = req.headers.range;
-    let start = 0, end = size - 1;
-    if (range) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-      const refuse = () => { fs.closeSync(fd); send(416, { ...headers, 'content-range': `bytes */${size}` }); };
-      if (!match || (!match[1] && !match[2])) { refuse(); return; }
-      if (match[1]) { start = Number(match[1]); end = match[2] ? Math.min(Number(match[2]), end) : end; }
-      else start = Math.max(0, size - Number(match[2]));
-      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || start >= size || Number(match[2]) === 0 && !match[1]) { refuse(); return; }
-      headers['content-range'] = `bytes ${start}-${end}/${size}`;
-    }
+    const { range } = req.headers, asked = byteRange(range, size);
+    if (!asked) { fs.closeSync(fd); send(416, { ...headers, 'content-range': `bytes */${size}` }); return; }
+    const { start, end } = asked;
+    if (range) headers['content-range'] = `bytes ${start}-${end}/${size}`;
     headers['content-length'] = end - start + 1;
     if (head || size === 0) { fs.closeSync(fd); send(range ? 206 : 200, headers); return; }
     send(range ? 206 : 200, headers, undefined, fs.createReadStream(null, { fd, autoClose: true, start, end, highWaterMark: 64 * 1024 }));

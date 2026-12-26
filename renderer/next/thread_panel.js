@@ -7,7 +7,7 @@ const { ledgerSourceId } = require('./thread_sources');
 const { createThreadSummarySession } = require('./thread_summary_session');
 const { decodeThreadSource, sourceKey } = require('../../pentacle-chat-core/src/services/threadSummary.ts');
 const { mountThreads } = require('./threads');
-const { createFixtureReadAdapter } = require('./thread_read_session');
+const { createFixtureReadAdapter, homeEntry } = require('./thread_read_session');
 const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMarks.ts');
 const { openThreadIndexedStore } = require('./thread_indexed_store');
 const { createThreadOutbox } = require('./thread_outbox');
@@ -89,7 +89,11 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       && Array.isArray(questionShow.waiting_for_operator) ? questionShow.waiting_for_operator : [];
     const designs = acceptedDesigns(state.history, catalog).filter(candidate => !hiddenDesigns.has(JSON.stringify([candidate.questionId, candidate.revisionId])));
     const mark = overview?.mark ?? (state.selected && selectedAuthorized(state.selected) ? threadMarks([state.selected]).get(state.selected) : undefined);
+    const exchanges = native && lastShow?.chat && state.latestAccepted && !state.denied && !state.error
+      ? state.history.filter(row => homeEntry(row, lastShow.stream_id) && row.fullText && !row.sourceMissing
+        && (row.kind === 'input' || row.kind === 'reply')) : [];
     return { generation: summaryGeneration, designs, mark, hue: state.context?.hue ?? overview?.hue, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'), hasOlder: state.started && state.nextKey !== null,
+      ...(native && { exchanges, homeStream: lastShow?.stream_id }),
       timelineStarted: state.started, timelineLoading: state.loading, timelineError: !!state.error,
       waiting: overview?.waiting === true || ids.length > 0,
       questions: questionRows.filter(row => (!state.historyHidden || row.origin_thread_id === state.selected)
@@ -201,6 +205,11 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     onBack: () => { actionEpoch++; },
     onMore: decisions => summarySession.load({ decisions, more: true }),
     onOlder: () => session.loadOlder(),
+    coverNative: since => session.coverNative(since),
+    clearExchanges: () => session.clearExchanges(),
+    refreshExchanges: () => session.refreshLatest({ refreshShow: true }),
+    paintExchangeMedia(row) { hydrateDesignPreviews(row, fetchBlob); images.hydrate(row); },
+    exchangePicture: button => images.source(button),
     async onQuestion(id, control) {
       const current = boundary.current().threadId, ticket = ++actionEpoch;
       const valid = () => ticket === actionEpoch && selectedAuthorized(current);
@@ -490,7 +499,10 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         if (selected) {
           if (filingTicket < filingBindingTicket && signature !== filingBinding) throw new Error('Thread binding changed');
           if (filingTicket >= filingBindingTicket) {
-            if (filingBinding !== null && signature !== filingBinding) { session.invalidateFiling(payload.thread_id); clearSummary(payload.thread_id); }
+            if (filingBinding !== null && signature !== filingBinding) {
+              if (native) session.clearExchanges();
+              session.invalidateFiling(payload.thread_id); clearSummary(payload.thread_id);
+            }
             filingBinding = signature; filingBindingTicket = filingTicket;
             const previousQuestions = questionMembership(questionShow);
             questionShow = decoded ? result : null;
@@ -503,7 +515,12 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         // Ledger filing refresh uses the authorized contextual read without
         // changing the composer's captured send capability or detail facts.
         if (filingOnly) return result;
-        const binding = await chat.resolve(payload.thread_id, result);
+        const binding = await chat.resolve(payload.thread_id, result, () => {
+          assertConnection();
+          const active = boundary.current();
+          return active.threadId === payload.thread_id && active.selectionGeneration === selection.selectionGeneration
+            && factsTicket === factsShowEpoch && filingTicket === filingBindingTicket;
+        });
         const current = boundary.current();
         if (!disposed && current.threadId === payload.thread_id && current.selectionGeneration === selection.selectionGeneration
           && !(factsAcceptedShow && factsAcceptedShow.ticket > factsTicket)) {
@@ -556,6 +573,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         const result = await cc.threadTimeline(namespace, payload.thread, payload.after_key || null, true);
         assertConnection();
         if (readDenied(result)) throw result;
+        if (native) await checkScope();
         return result;
       }
       throw new Error('Unsupported thread read');
@@ -613,7 +631,8 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       title: combined ? 'Combined into ' + combined.title : state.context?.title || (state.error ? 'Thread unavailable' : row.title),
       linkedFrom: state.context && lastShow?.linked_from,
       canLink: state.context && selectionRecord && opening.canLink(),
-      history: state.history, sends, latestAccepted: state.latestAccepted,
+      history: native ? state.history.filter(row => !homeEntry(row, lastShow?.stream_id)) : state.history,
+      sends, latestAccepted: state.latestAccepted,
       historyError: !!state.error && !combined,
       historyRevoked: state.denied, historyPosition: state.cachedPosition, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }), { filingOnly });
@@ -786,6 +805,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       extras: { paintMedia(node, entries) {
         hydrateDesignPreviews(node, fetchBlob);
         images.hydrate(node);
+        node.ownerDocument.defaultView?.PentacleChatView?.hydrateVideoAttachments(node);
         markLinks(node);
         markers.showHistory(node, 'thread', boundary.current().threadId, entries);
       } },
@@ -818,7 +838,8 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   function refreshOnFocus() {
     if (combinedSource && !disposed && !host.ownerDocument.hidden) { void checkCombined(combinedSource); return; }
     if (!disposed && !host.ownerDocument.hidden && boundary.current().threadId) {
-      void session.refreshFiling().then(() => { void summarySession.load(); void refreshQuestions(); }).catch(() => {});
+      const read = native ? session.refreshLatest({ refreshShow: true }) : session.refreshFiling();
+      void read.then(() => { void summarySession.load(); void refreshQuestions(); }).catch(() => {});
     }
   }
   host.ownerDocument.addEventListener('visibilitychange', refreshOnFocus);

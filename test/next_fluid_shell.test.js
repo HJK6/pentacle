@@ -45,7 +45,8 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
   const activity = {};
   const elapsed = {};
   const wireDrafts = {};
-  let notify = () => {}, frame = () => {};
+  const listeners = new Set(), notify = () => { for (const fn of listeners) fn(); };
+  let frame = () => {};
   let sendNowAllowed = false, sendStage = '';
   let onData;
   let ptyData = null;
@@ -68,13 +69,15 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
   const sharedView = require('./fixtures/shared_chat_view.cjs').installSharedChatView(window);
   window.PentacleChatView = {
     replaceTranscriptHtml: sharedView.replaceTranscriptHtml,
+    hydrateVideoAttachments: sharedView.hydrateVideoAttachments,
     renderTranscriptTimelineHtml: (id, unused, options) =>
       `<p>Transcript for ${id}</p>` + (sendStage ? `<div class="slot-chat-send-status is-${sendStage}">${sendStage === 'sending' ? 'sending…' : 'Queued'}${sendStage === 'queued' && options?.allowQueuedSendNow ?
         `<button class="slot-chat-send-now" data-stream-id="${id}" data-optimistic-id="receipt">Send now</button>`: ''}</div>` : ''),
     hydrateFileAttachments: async () => {},
   };
   window.PentacleChatStore = {
-    getState: () => ({ sessions: rows, drafts: wireDrafts }), getLimits: () => [], subscribe(fn) { notify = fn; },
+    getState: () => ({ sessions: rows, drafts: wireDrafts }), getLimits: () => [],
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     getTurnPhase: id => activity[id] ?? 'idle',
     getTurnState: id => ({ phase: activity[id] ?? 'idle' }),
     getWorkingElapsedMs: id => elapsed[id] ?? null,
@@ -1226,7 +1229,7 @@ test('real bridge mismatch reaches open and late tabs and clears after compatibl
   const start = hostSource.indexOf('  if (CONFIG.chatStream?.url) {');
   const end = hostSource.indexOf('\n  }', start);
   assert.ok(start >= 0 && end > start);
-  Function('CONFIG', 'chatStreamClient', 'bridge', hostSource.slice(start, end + 4))(CONFIG, client, bridge);
+  Function('CONFIG', 'chatStreamClient', 'bridge', 'localPair', hostSource.slice(start, end + 4))(CONFIG, client, bridge, undefined);
   const tab = () => {
     let listener = () => {};
     const receiver = { send(raw) { const message = JSON.parse(raw); if (message.event === 'chat-stream:frame') listener(message.args[0]); } };
@@ -2535,8 +2538,9 @@ function filingShell(t, native, link = false) {
   const filed = (sequence, home_lane = 'lane-one', color_key = 'cyan') => ({ sequence, home_lane, color_key });
   const inventory = (...lanes) => ({ lanes: lanes.map(lane => ({ title: 'Twin', state: 'active',
     ...(typeof lane === 'string' ? { lane_id: lane } : lane) })) });
-  let listFiling = filed(5), showFiling = filed(5), poll, disconnect, delayed = false, epoch = 1, open = true;
+  let listFiling = filed(5), showFiling = filed(5), disconnect, delayed = false, epoch = 1, open = true;
   let namespace = 'a'.repeat(64), nativeChat = binding, otherShown = false;
+  const timers = new Map();
   const pending = [], appends = [], timelineRows = threadWire.timeline.entries.slice();
   const context = () => ({ ...threadWire.show, filing: showFiling,
     ...(native ? { ...(nativeChat ? { chat: nativeChat } : {}), lead: nativeChat, lead_qualifies: !!nativeChat,
@@ -2554,7 +2558,17 @@ function filingShell(t, native, link = false) {
       };
     }
     const timeout = window.setTimeout.bind(window);
-    window.setTimeout = (fn, ms, ...args) => ms === 5000 ? (poll = fn, 123456) : timeout(fn, ms, ...args);
+    // The filing poll and the history verification deadline both use five seconds.
+    // Cancelling the deadline must leave the scheduled poll intact.
+    const clear = window.clearTimeout.bind(window);
+    let nextTimer = -1;
+    window.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 5000) return timeout(fn, ms, ...args);
+      const id = nextTimer--;
+      timers.set(id, () => fn(...args));
+      return id;
+    };
+    window.clearTimeout = id => { if (!timers.delete(id)) clear(id); };
     window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
     const sessions = window.PentacleChatStore.getState().sessions;
     sessions[1].session_generation = binding.generation;
@@ -2602,10 +2616,15 @@ function filingShell(t, native, link = false) {
   };
   return { ...s, id, filed, pending, appends, canvas, headerMark, hue, overview, otherShown: () => otherShown,
     async select() { if (!link) (await overview()).click();
-      await eventually(() => poll && canvas() && s.$('.chat-card:not([hidden]) [data-next-message]')); },
+      await eventually(() => timers.size && canvas() && s.$('.chat-card:not([hidden]) [data-next-message]')); },
     setList(value) { listFiling = value; }, setShow(value) { showFiling = value; },
     setNativeChat(value) { nativeChat = value; },
-    delay(value) { delayed = value; }, async refresh() { await poll(); await flush(); },
+    delay(value) { delayed = value; },
+    async refresh() {
+      assert.ok(timers.size, 'a refresh is scheduled');
+      await Promise.all([...timers].map(([id, fire]) => timers.delete(id) && fire()));
+      await flush();
+    },
     setInventory(...ids) { s.frame({ type: 'work_lanes.inventory', ...inventory(...ids) }); },
     disconnect() { open = false; disconnect({ epoch }); epoch++; },
     otherAccount() { namespace = 'b'.repeat(64); open = true; },

@@ -6,6 +6,8 @@ const { createFilingFreshness } = require('./thread_filing');
 const fromThread = (row, threadId) => row.subjectStream === `thread:${threadId}` || row.pointer?.thread_id === threadId;
 const origin = row => row.subjectStream.startsWith('thread:') ? row.subjectStream.slice(7) : row.pointer.thread_id;
 const independent = row => !row.mergedInto && row.id === row.canonicalThreadId;
+const homeEntry = (row, stream) => !!stream && row.subjectStream === stream && !stream.startsWith('thread:')
+  && (row.subjectKind === 'publication' || row.subjectKind === 'operator_message');
 function createThreadReadCache() {
   const listeners = new Set(), pages = new Map(), pendingPages = new Map(), pageFloors = new Map();
   let list = null, listTicket = 0, resetTicket = 0, retired = false;
@@ -114,6 +116,7 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
   let list = [], selected = null, context = null, entries = [], nextKey = null;
   let historyEpoch = 0, revisionEpoch = 0, recheckThrough = null, recheckTimer = null;
   let historyShowTicket = 0, historyRevision = null;
+  let nativeSince = null;
   let sources = new Set(), historyHidden = false, unverifiedChat = null;
   let listSource = null, listTicket = 0, contextSource = null, factsShow = null, factsEpoch = 0;
   let listFilings = new Map(), filingShow = null;
@@ -195,8 +198,7 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
     else {
       // An assistant reply can post after a merge, above every mark of
       // its source. Verify down to the oldest loaded chat row only.
-      const chat = entries.filter(row => stream && row.subjectStream === stream && !stream.startsWith('thread:')
-        && (row.subjectKind === 'publication' || row.subjectKind === 'operator_message'));
+      const chat = entries.filter(row => homeEntry(row, stream));
       if (!chat.length && !recheckThrough) {
         revisionEpoch++; // An older page may be the first to identify another source.
         return false;
@@ -225,8 +227,26 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
     return saved && filings.allowsBrowse(threadId, saved.ticket) ? saved : null;
   }
   function savePage(page, ticket) {
+    // A cached show can restore the thread shell, never a Home exchange.
+    if (contextSource?.chat) page = { ...page, entries: page.entries.filter(row => !homeEntry(row, contextSource.stream_id)) };
     if (ownsCache() && contextSource && filings.allowsBrowse(selected, ticket))
       cache.savePage(selected, { page, ticket, contextSource, filingShow, historyRevision, sources });
+  }
+  function clearExchanges() {
+    historyEpoch++;
+    const oldest = entries.findLast(row => homeEntry(row, contextSource?.stream_id));
+    if (oldest) extendRecheck(oldest);
+    entries = entries.filter(row => !homeEntry(row, contextSource?.stream_id));
+    latestAccepted = 0;
+    notify();
+  }
+  // Cover every native row in view, including all pages tied at its time.
+  // Retain the boundary across refreshes even if a correction empties it.
+  function coverNative(since) {
+    if (!contextSource?.chat || !Number.isFinite(since)) return;
+    nativeSince = Math.min(nativeSince ?? since, since);
+    if (latestAccepted && !error && nextKey && Date.parse(nextKey[0]) >= nativeSince)
+      return loadPage(selectionEpoch);
   }
   function retirePage(threadId, ticket = filings.begin()) {
     if (ownsCache()) cache.dropPage(threadId, ticket);
@@ -472,6 +492,11 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
         return;
       }
       let page = readTimelinePage(reply);
+      if (cursor && contextSource?.chat && page.nextKey) {
+        const [happenedAt, subjectId, subjectKind, subjectStream] = cursor;
+        if (compare(page.entries.at(-1), { happenedAt, subjectId, subjectKind, subjectStream }) <= 0)
+          throw new Error('Timeline cursor did not advance');
+      }
       // A continuation may be the first page to identify a second thread.
       // Keep the cursor for a fresh read if undo raced that request.
       if (cursor && page.entries.some(row => {
@@ -490,7 +515,8 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
       // the view reverses ledger order. Never derive it from displayed rows.
       nextKey = page.nextKey; started = true;
       if (latest !== null) { latestAccepted = latest; savePage(page, pageTicket); }
-    } catch (_) { if (epoch === selectionEpoch) {
+    } catch (_) { if (epoch === selectionEpoch && (!contextSource?.chat || history === historyEpoch)) {
+      if (contextSource?.chat) clearExchanges();
       if (replaceCached && (recheckThrough || recheckTimer !== null)) hideUnverified();
       if (factsTicket === factsEpoch) clearFacts();
       if (!replaceCached) error = 'History unavailable';
@@ -507,6 +533,7 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
   async function select(threadId, onShowReady = () => {}) {
     if (typeof threadId !== 'string' || !threadId) throw new TypeError('threadId required');
     const epoch = ++selectionEpoch;
+    nativeSince = null;
     finishRecheck();
     const factsTicket = clearFacts(); contextSource = null; filingShow = null;
     selectionTicket = filings.begin();
@@ -553,16 +580,28 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
     const current = () => epoch === selectionEpoch && selected === threadId && ticket === refreshEpoch;
     const hadFacts = context.detailFacts !== null;
     const factsTicket = clearFacts();
+    // A continuation already in flight may be the first page with a link.
+    // A newer read takes precedence even if the registry revision is unchanged.
+    if (contextSource?.chat) historyEpoch++;
     let finishPage = () => {};
     if (hadFacts) notify();
     try {
       // An initial read and a refresh must establish one continuous window.
-      if (initialPage) await initialPage;
+      if (initialPage && !contextSource?.chat) await initialPage;
       if (!current()) return;
       let shown = null;
       if (refreshShow || refreshFiling) {
-        try { shown = await show(threadId, !refreshShow, true); } catch (_) { if (refreshShow) return false; }
+        try { shown = await show(threadId, !refreshShow, true); } catch (_) {
+          if (current() && contextSource?.chat) clearExchanges();
+          if (refreshShow) return false;
+        }
         if (!current()) return false;
+      }
+      // Corrections to Home links need not change the thread revision.
+      // Reuse the same replacement range and omission checks as a revision.
+      if (contextSource?.chat && !recheckThrough) {
+        const chat = entries.filter(row => homeEntry(row, contextSource.stream_id));
+        if (chat.length) recheckHistory(undefined, false, chat);
       }
       // Publish only a complete bridge between the latest and loaded windows.
       const unseen = new Set(entries.map(id)), fresh = [], cursors = new Set();
@@ -578,6 +617,7 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
         fresh.push(...page.entries);
         if (!page.nextKey) break;
         const oldest = page.entries.at(-1);
+        const needEarlier = contextSource?.chat && nativeSince !== null && Date.parse(oldest.happenedAt) >= nativeSince;
         const before = unseen.size;
         for (const row of page.entries) {
           unseen.delete(id(row));
@@ -590,7 +630,7 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
         // completing response withdraws omissions in the swap below.
         if (unverifiedChat && entries.some(row => missing(row) && !unverifiedChat.has(id(row))))
           extendRecheck(entries.at(-1));
-        if (unverifiedChat && compare(oldest, recheckThrough) >= 0) break;
+        if (!needEarlier && unverifiedChat && compare(oldest, recheckThrough) >= 0) break;
         if (entries.some(missing)) {
           if (!recheckThrough) recheckHistory(pageTicket - 1);
           history = historyEpoch;
@@ -600,8 +640,8 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
             entries = entries.filter(row => !missing(row));
             notify();
           }
-        } else if (!recheckThrough && (!before || unseen.size < before)) break;
-        if (recheckThrough && compare(oldest, recheckThrough) >= 0) break;
+        } else if (!needEarlier && !recheckThrough && (!before || unseen.size < before)) break;
+        if (!needEarlier && recheckThrough && compare(oldest, recheckThrough) >= 0) break;
         const token = JSON.stringify(page.nextKey);
         if (cursors.has(token)) throw new Error('Timeline cursor did not advance');
         cursors.add(token); cursor = page.nextKey;
@@ -622,6 +662,7 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
       // Retry a pending range on the next refresh. A timeout cannot
       // restore unverified rows or their cursor.
       if (current()) {
+        if (contextSource?.chat) clearExchanges();
         if (recheckThrough || recheckTimer !== null) hideUnverified();
         if (!started) { error = 'History unavailable'; notify(); }
       }
@@ -643,9 +684,9 @@ function createFixtureReadAdapter({ request, requestList, env = globalThis, onCh
   return { loadList, select, deselect, denySelection, rememberSources, loadOlder: () => loadPage(selectionEpoch), refreshLatest,
     readShow: async (threadId, filingOnly = false) => (await show(threadId, filingOnly)).reply,
     refreshFiling: () => selected && context && !denied && !openingShow ? show(selected, true) : Promise.resolve(),
-    refreshInventory, invalidateDetailFacts, invalidateFiling, clear, snapshot: state,
+    refreshInventory, invalidateDetailFacts, invalidateFiling, clear, clearExchanges, coverNative, snapshot: state,
     hasCachedList: () => !!listSource, hasCachedPage: id => !!cachedPage(id),
     rememberPosition: (id, position) => { if (ownsCache()) cache.rememberPosition(id, position); },
     destroy() { finishRecheck(); unsubscribe(); unsubscribeCache(); listEpoch++; selectionEpoch++; } };
 }
-module.exports = { createFixtureReadAdapter, createThreadReadCache };
+module.exports = { createFixtureReadAdapter, createThreadReadCache, homeEntry };
