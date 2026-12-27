@@ -65,8 +65,10 @@ def copy_text(route, thread, who, summary_block="", *, marked=False):
     if who == "lead":
         start = duty.landed_at(json.loads(route["route_json"]))
         ending = duty.instruction_text(duty.instructions(route["input_identity"], start, marked=marked))
+    sender = json.loads(route["route_json"] or "{}").get("home_sender")
+    label = f"From {sender} · " if sender else ""
     return (f"Thread {thread['thread_id']} · {thread['title']}\n"
-            f"Operator message {route['input_identity']} sent {route['created_at']} · "
+            f"{label}Operator message {route['input_identity']} sent {route['created_at']} · "
             f"{count} attachment{'' if count == 1 else 's'}\n"
             f"{route['body']}\n{ending}{summary_block}")
 

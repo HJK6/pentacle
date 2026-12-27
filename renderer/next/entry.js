@@ -319,6 +319,16 @@ for (const type of ['pointerdown', 'keydown', 'wheel']) hostedBody.addEventListe
 hostedBody.addEventListener('input', event => { if (event.inputType) boardTyped.add(event.composedPath()[0]); }, true);
 const boardInUse = () => Date.now() - boardUsed < 30_000 ||
   [...boardTyped].some(field => field.isConnected && (field.value ?? field.textContent));
+let dashboardVisibility;
+function applyDashboardVisibility(frame) {
+  if (frame?.type === '__reconnect' || frame?.connected === false) dashboardVisibility = undefined;
+  else if (frame?.type === 'snapshot' || frame?.type === 'dashboard.visibility.changed') {
+    const next = frame.type === 'snapshot' ? frame.dashboard_visibility : frame;
+    if ((next?.boards_revision || 0) < (dashboardVisibility?.boards_revision || 0)) return;
+    dashboardVisibility = next;
+  } else return;
+  if (state.popover === 'dashboards') renderPopover();
+}
 const hostedDashboards = createHostedDashboards({
   specId: config.dashboards?.catalogSpecId || null,
   canAsk: () => pageVisible() && cc.webConnectionState?.()?.open !== false,
@@ -1178,7 +1188,7 @@ function renderPopover() {
   popover.replaceChildren();
   if (state.popover === 'dashboards') {
     const visible = layout.fits(state.layout, innerWidth).cards.includes('dash');
-    const choices = dashboardChoices(innerWidth, visible ? state.layout.dash : null, { hosted: hostedDashboards.state });
+    const choices = dashboardChoices(innerWidth, visible ? state.layout.dash : null, { hosted: hostedDashboards.state, hiddenBoards: dashboardVisibility?.hidden_boards });
     for (const { name, active, hostedId, adapterId, retry } of choices) {
       const row = button(name, '', retry ? 'dashboard-choice dashboard-retry' : 'dashboard-choice');
       row.textContent = name;
@@ -1967,6 +1977,7 @@ cc.onChatStreamFrame(frame => {
 
   questionNotifications.frame(frame);
   questionsControl?.assetFrame(frame);
+  applyDashboardVisibility(frame);
   hostedDashboards.frame(frame);
   if (frame?.type === 'hosts.stats' && frame.hosts) { state.hosts = frame.hosts; render(); }
   if (state.popover === 'limits') renderPopover();
@@ -1983,7 +1994,7 @@ async function loadSnapshot() {
     const snapshotVersion = questionNotifications.readVersion();
     const snapshot = await cc.getChatStreamState();
     const current = cc.webConnectionState?.(); if (connection && (!current?.open || current.epoch !== connection.epoch)) return;
-    state.connected = !!snapshot?.connected; state.hosts = snapshot?.hosts_stats || {}; const snapshotFrame = { type: 'snapshot', ...(snapshot || {}) }; beforeStoreFrame(snapshotFrame); store.applyFrame(snapshotFrame); applyLaneFrame({ type: 'snapshot', ...(snapshot || {}) }); historyReads.setConnected(laneConnection.connected); questionNotifications.frame(snapshot, snapshotVersion);
+    state.connected = !!snapshot?.connected; state.hosts = snapshot?.hosts_stats || {}; const snapshotFrame = { type: 'snapshot', ...(snapshot || {}) }; applyDashboardVisibility(snapshotFrame); beforeStoreFrame(snapshotFrame); store.applyFrame(snapshotFrame); applyLaneFrame({ type: 'snapshot', ...(snapshot || {}) }); historyReads.setConnected(laneConnection.connected); questionNotifications.frame(snapshot, snapshotVersion);
     void questionNotifications.refreshIdentities();
     if (typeof cc.notificationList === 'function') {
       const startedAt = questionNotifications.readVersion();
@@ -2014,6 +2025,8 @@ async function loadSnapshot() {
   } finally { recoveryPending = false; if (recoveryEpoch !== null && readySignals !== signal && cc.webConnectionState?.()?.open) void loadSnapshot().catch(() => {}); }
 }
 cc.onDisconnect?.(({ epoch, localNamespace, revoked }) => {
+  // A browser can miss the daemon reconnect. Revisions belong to the old connection.
+  applyDashboardVisibility({ connected: false });
   chatWindow.clearMarkers();
   if (revoked) historyReads.loseOrigins();
   else assistantLabels.suspend();

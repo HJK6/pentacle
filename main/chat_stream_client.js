@@ -258,6 +258,7 @@ class ChatStreamClient {
     return {
       connected,
       hostedDashboardPolicy: connected ? this._hostedDashboardPolicy : null,
+      ...(connected && this._dashboardVisibility ? { dashboard_visibility: this._dashboardVisibility } : {}),
       error: connected ? null : this._connectionError,
       state_version: this._stateVersion,
       // The cache is bounded across *all* streams. It is not an authoritative
@@ -1656,6 +1657,7 @@ try {
       this.connected = next;
       this._stateVersion += 1;
     }
+    if (!next) this._dashboardVisibility = null;
     if (!next && this._hostedDashboardPolicy !== null) {
       this._hostedDashboardPolicy = null;
       // Restart recovery preserves chat state, never hosted URL authority.
@@ -1957,6 +1959,7 @@ try {
         this._sessions = Array.isArray(msg.sessions) ? msg.sessions : [];
         this._capabilities = msg.capabilities && typeof msg.capabilities === 'object' ? { ...msg.capabilities } : {};
         this._hostedDashboardPolicy = msg.hostedDashboardPolicy || null;
+        this._dashboardVisibility = msg.dashboard_visibility || null;
         this._workLanes = msg.work_lanes && typeof msg.work_lanes === 'object' ? msg.work_lanes : null;
         this._replaceSchedules(msg.schedules);
         this._recurring = projectRecurringInventory(msg.recurring);
@@ -1980,6 +1983,11 @@ try {
           recurring: this._recurring,
         });
         this._flushHandshakeLimitsUpdate();
+      } else if (msg.type === 'dashboard.visibility.changed') {
+        if (Array.isArray(msg.hidden_boards) && msg.boards_revision > (this._dashboardVisibility?.boards_revision || 0)) {
+          this._dashboardVisibility = { hidden_boards: msg.hidden_boards, boards_revision: msg.boards_revision };
+          this._forwardFrame(msg);
+        }
       } else if (msg.type === 'limits.update') {
         this._forwardFrame(msg);
         const limits = validatedLimits(msg.limits);

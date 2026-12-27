@@ -100,3 +100,65 @@ For urgent authority reduction, `agent-orch lifecycle revoke --emergency --reaso
 Consent OS delivery uses Expo→APNs. Configure `EXPO_PROJECT_ID` on the sender to the app's EAS UUID; `EXPO_ACCESS_TOKEN` is optional unless that project's enhanced push security requires it. The app's `apple.pushEnvironment` must match its signed `aps-environment` entitlement (development by default, preserving the existing installed signing profile). Registration binds host, fresh mobile credential, token, project and environment; legacy unbound DynamoDB tokens are ineligible. Rotation/unregister affect only their authenticated owner. A token is routing data, not authority; another credential cannot take an existing binding. Account switching unregisters on the old socket before replacing it; an unavailable old socket can leave a binding that requires host recovery rather than token takeover.
 
 Committed requests enqueue bounded durable transport work. Dispatch revalidates authority before sending outside the authority lock. Expo tickets are polled for receipts after fifteen minutes, with separate bounded retries; process loss cannot restart an unlimited send loop. An old invalid-token receipt cannot remove a rotated registration. Missing permission, registration, sender/project or provider failure is reported as degraded status. Push contains only generic copy and opaque host/request ids; taps are untrusted navigation hints and must authenticate to read/open. A provider receipt proves provider handoff, not physical OS display. In-app automatic presentation remains a fallback.
+
+## Optional named phone views
+
+A full mobile login can have a personal view of the shared assistant. These
+views organize messages and dashboard choices. Both operators retain the
+same access to the assistant, its context, authorized threads and push alerts.
+The display name grants no authority. Anyone with shared access can still
+ask about another person's messages.
+
+In the daemon's private environment, set `PENTACLE_HOME_PROFILES` to a JSON
+object with a primary name and a mapping of existing full operator credential IDs
+to stable names. Use the ID alone. Keep proof material and enrollment data
+out of this mapping. A synthetic example follows.
+
+```json
+{"primary":"River","logins":{"example-phone-a":"River","example-phone-b":"Brook"}}
+```
+
+Use 1–40 letters, digits, underscores, periods or hyphens, starting with a
+letter, digit or underscore. The primary must appear in the map. Unmapped
+phones and absent or invalid configuration retain the shared experience.
+Changing a mapping affects future messages. It never changes stored authors.
+Keep the same name when rotating a phone's credential to retain its view.
+Removing the setting and reconnecting after the normal daemon rollout
+restores the shared view without deleting received messages or preferences.
+
+The daemon stamps the sender at admission from the verified operator principal.
+Each reply inherits all of its original senders once, including a reply to
+multiple messages. Unassigned history, replies to unassigned inputs and
+unaddressed posts appear in the primary view. A secondary view starts with
+its first accepted input. Source resolution uses the stored message ID and
+stream, independent of which page a phone has loaded.
+
+For an associated Home question, the bound desk passes `--home-message ID`
+to `agent-orch prompt ask` for each answered input. For an unlinked question
+or an `assistant publish --proactive` post, pass `--home-person NAME` once
+per intended person. Reply messages already have source IDs. A question has
+one answer state across all of its views. Existing consent and push routing
+remain in effect.
+
+### Dashboard lists
+
+The current front desk can read, replace or clear a person's hidden dashboard IDs.
+Each command returns the stored selection. These examples use a synthetic name.
+
+```sh
+agent-orch dashboard visibility --person Brook
+agent-orch dashboard visibility --person Brook --hide design weather
+agent-orch dashboard visibility --person Brook --all
+```
+
+New boards appear by default. The private service stores the selection by name
+and updates connected clients without a restart. Only existing lists change.
+A hidden board can still open from a link or a review. A missing mapping leaves
+the list unchanged. No dashboard setting changes a grant or the shared catalog.
+
+For Web, map the dedicated workstation's operator credential ID to the same
+person as their phone. The host shares one daemon connection across its tabs.
+Use a dedicated identity host with its single matching operator login. The
+verified Web operator receives only the list for that workstation. Unmapped
+hosts and other viewers retain the standard menu. Do not assign one shared
+workstation credential to multiple people.

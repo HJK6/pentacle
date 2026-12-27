@@ -3056,6 +3056,18 @@
     "not_applicable": null
   },
   {
+    "command": "dashboard visibility",
+    "argv": [
+      "dashboard",
+      "visibility",
+      "--person",
+      "River"
+    ],
+    "handler": "agent_orch.cli.dashboard",
+    "network_entry": "dashboard_once",
+    "not_applicable": null
+  },
+  {
     "command": "dashboard transfer-owner",
     "argv": [
       "dashboard",

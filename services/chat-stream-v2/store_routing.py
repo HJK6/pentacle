@@ -8,6 +8,7 @@ Store.submit worker boundary through the composed façade.
 from __future__ import annotations
 
 import outcome_custody
+import home_profiles
 import thread_reply_duty
 from retention import history_query, next_receipt_rowid
 from _shared.advisor_rule import OPERATOR_ORIGIN
@@ -1610,7 +1611,6 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
     """
     canonical_json = json.dumps(canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
-    event_json = json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     host, separator, session_name = stream_id.partition(":")
     if not separator or not host or not session_name:
         raise ValueError("assistant_composite_invalid_stream_id")
@@ -1773,6 +1773,14 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
         if members:
             home_discussion.check_final(conn, stream_id, list(dict.fromkeys(members)), canonical_payload)
     birth = _projection_birth(conn, stream_id, destination)
+    # Resolve once after provenance, grouping and replay checks, in the publication transaction.
+    if reply_to_message_id:
+        parents = [reply_to_message_id, *(m["input_identity"] for m in closing)]
+        if people := home_profiles.recipients(conn, stream_id, parents):
+            event["raw"]["home_people"] = people
+    elif "home_people" in canonical_payload:
+        event["raw"]["home_people"] = home_profiles.started(conn, canonical_payload["home_people"])
+    event_json = json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     event_key = hashlib.sha256(event_json.encode("utf-8")).hexdigest()
     identity = "assistant-publish:" + publication_key
     cur = conn.execute(
@@ -2310,6 +2318,8 @@ class ModelRoutingHooks:
 
 
 class _RoutingStoreMixin:
+    on_home_started: Callable[[str, int], None] | None = None
+
     @staticmethod
     def _prepare_outcome(conn, tell_id, delivery, token):
         outcome_custody.prepare(conn, tell_id, delivery, token)
@@ -2614,6 +2624,9 @@ class _RoutingStoreMixin:
         if not separator or not host or not session_name:
             raise ValueError("assistant_composite_invalid_stream_id")
 
+        loop = asyncio.get_running_loop()
+        notify_start = self.on_home_started
+
         def operator_origin():
             if home_report is not None:
                 # This server-only caller is replaying an already committed report decision.
@@ -2712,7 +2725,9 @@ class _RoutingStoreMixin:
                 ).fetchone()
                 if prior is not None:
                     record = dict(prior)
-                    if scoped_credential_id is not None and record["actor_stream_id"] != actor_stream_id:
+                    if record["actor_stream_id"] != actor_stream_id and (
+                            scoped_credential_id is not None or home_profiles.sender(actor_stream_id)
+                            or home_profiles.sender(record["actor_stream_id"])):
                         raise ValueError("assistant_request_owner_conflict")
                     if record["payload_digest"] != digest:
                         raise ValueError("assistant_input_idempotency_conflict")
@@ -2820,6 +2835,10 @@ class _RoutingStoreMixin:
                         "actor_stream_id": actor_stream_id,
                     },
                 }
+                if name := home_profiles.sender(actor_stream_id):
+                    event["raw"]["home_sender"] = name
+                    if direct_primary:
+                        admission_payload["home_sender"] = name
                 event_meta = dict(voice_meta)
                 prepared = voice_answers
                 if prepared is not None:
@@ -2852,6 +2871,9 @@ class _RoutingStoreMixin:
                     ),
                 )
                 event_id = int(cur.lastrowid)
+                first_input = name and conn.execute(
+                    "INSERT OR IGNORE INTO kv(k,v) VALUES (?,?)", ("home.started:" + name, str(event_id)),
+                ).rowcount == 1
                 conn.execute(
                     """INSERT INTO v2_assistant_composite_routes(
                         route_id,stream_id,input_identity,payload_digest,input_request_id,event_id,body,
@@ -2880,10 +2902,19 @@ class _RoutingStoreMixin:
                 row["receipt_id"] = receipt_id
                 row["duplicate"] = False
                 conn.commit()
-                return row
             except BaseException:
                 conn.rollback()
                 raise
+
+            # Home and thread inputs share this commit. The submitting socket may
+            # already be gone, so notify the other connected views from here.
+            if first_input and notify_start is not None:
+                try:
+                    loop.call_soon_threadsafe(notify_start, name, event_id)
+                except RuntimeError:
+                    # Loop shutdown cannot undo admission. Hello reads the durable value.
+                    log.debug("Home start committed during loop shutdown")
+            return row
 
         return await self.commit_attachment_input(attachments, _op)
 
@@ -3148,7 +3179,7 @@ class _RoutingStoreMixin:
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                 # Admission and custody own these fields, even across stale retries.
-                for key in ("input_meta", "turn_reply", "home_thread_id", "home_reply_thread_id"):
+                for key in ("input_meta", "turn_reply", "home_thread_id", "home_reply_thread_id", "home_sender"):
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                     else:
@@ -3227,6 +3258,10 @@ class _RoutingStoreMixin:
                     "recovery_command": pending_replies_command(stream_id, dispatch_id),
                     "finals_open_passes": finals_open,
                     **_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing)}
+            senders = {r["input_identity"]: name for r in pending
+                       if (name := json.loads(r["route_json"] or "{}").get("home_sender"))}
+            if senders:
+                base["home_senders"] = senders
             required = _home_thread_tags(conn, stream_id, pending_ids)
             classified = set(json.loads(unfinished["member_ids_json"])) if unfinished else set()
             if not defer_tag_filing:

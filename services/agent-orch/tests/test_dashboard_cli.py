@@ -74,3 +74,25 @@ def test_catalog_owner_transfer_payload_and_operator_connection(monkeypatch, cap
 def test_catalog_owner_transfer_requires_generation_and_expected_owner():
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["dashboard", "transfer-owner", "--to-stream", "node-alpha:new", "--reason", "Recover"])
+
+
+@pytest.mark.parametrize("flags,extra", [
+    ([], {}), (["--all"], {"hidden_boards": []}),
+    (["--hide", "design", "weather"], {"hidden_boards": ["design", "weather"]}),
+])
+def test_dashboard_visibility_reads_or_replaces_the_selection(monkeypatch, flags, extra):
+    monkeypatch.setattr(cli, "load_config", lambda: object())
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _: "node-alpha:seat")
+    calls = []
+
+    async def rpc(config, payload, **kw):
+        calls.append(payload)
+        return {"type": "dashboard.visibility.ok", "person": "Brook", "hidden_boards": []}
+
+    monkeypatch.setattr(cli, "dashboard_once", rpc)
+    parser = cli.build_parser()
+    args = parser.parse_args(["dashboard", "visibility", "--person", "Brook", *flags])
+    assert args.func(args) == 0
+    assert calls == [{"type": "dashboard.visibility", "from_stream_id": "node-alpha:seat", "person": "Brook", **extra}]
+    with pytest.raises(SystemExit):
+        parser.parse_args(["dashboard", "visibility", "--person", "Brook", "--all", "--hide", "design"])

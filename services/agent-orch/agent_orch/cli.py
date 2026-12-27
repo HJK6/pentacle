@@ -2299,6 +2299,8 @@ def assistant_publish(args: argparse.Namespace) -> int:
         payload["none_reason"] = args.none_reason
     if getattr(args, "about_thread_id", None) is not None:
         payload["about_thread_id"] = args.about_thread_id
+    if getattr(args, "home_person", None):
+        payload["home_people"] = args.home_person
     return _assistant_call(args, payload)
 
 
@@ -3394,6 +3396,10 @@ def prompt_ask(args: argparse.Namespace) -> int:
         warning = question_card_cli.no_own_answer_warning(envelope.get("card"))
         if warning and getattr(args, "allow_custom", False):
             print(f"agent-orch prompt ask: warning: {warning}", file=sys.stderr)
+        if getattr(args, "home_message", None):
+            envelope["home_message_ids"] = args.home_message
+        if getattr(args, "home_person", None):
+            envelope["home_people"] = args.home_person
         payload = {"type": "prompt.ask", "envelope": envelope,
                    "actions": prompt_protocol.notification_actions(envelope), "severity": "info"}
         if getattr(args, "thread_id", None) is not None:
@@ -3918,6 +3924,10 @@ def dashboard(args: argparse.Namespace) -> int:
         if command == "transfer-owner":
             payload.update(to_stream_id=args.to_stream, target_generation=args.target_generation,
                            expected_owner=args.expected_owner, reason=args.reason)
+        elif command == "visibility":
+            payload["person"] = args.person
+            if args.hide is not None or args.all:
+                payload["hidden_boards"] = args.hide or []
         else:
             payload["id"] = args.id
         if command == "add":
@@ -7318,6 +7328,7 @@ def build_parser() -> argparse.ArgumentParser:
     assistant_publish_parser.add_argument("--request-id", required=True)
     assistant_publish_parser.add_argument("--composite-stream-id", required=True)
     assistant_publish_parser.add_argument("--proactive", action="store_true", help="publish prose/status, optionally with attachments, from the current direct-primary binding")
+    assistant_publish_parser.add_argument("--home-person", action="append", help="Name for a proactive Home post. Repeat for a shared post.")
     assistant_publish_parser.add_argument("--note-type", choices=NOTE_TYPES)
     assistant_publish_parser.add_argument("--ref", type=_publication_ref)
     assistant_publish_parser.add_argument("--why", help="With --note-type other: the one-line reason (1-200 characters), logged and never shown")
@@ -7822,6 +7833,9 @@ def build_parser() -> argparse.ArgumentParser:
     prompt_ask_parser.add_argument("--body", required=True)
     prompt_ask_parser.add_argument("--context")
     prompt_ask_parser.add_argument("--question-id")
+    home_target = prompt_ask_parser.add_mutually_exclusive_group()
+    home_target.add_argument("--home-message", action="append", help="Original Home input ID. Repeat for a joint question.")
+    home_target.add_argument("--home-person", action="append", help="Name for an unlinked Home card. Repeat to share.")
     prompt_ask_parser.add_argument("--thread-id", type=_thread_id_arg, help="Source thread ID. The desk uses its protected home after cutoff.")
     prompt_ask_parser.add_argument("--spec-id", type=_spec_id_arg)
     prompt_ask_parser.add_argument("--from", dest="from_stream_id")
@@ -7997,6 +8011,14 @@ def build_parser() -> argparse.ArgumentParser:
             dp.add_argument("--order", type=int)
             dp.add_argument("--hidden", action="store_true", default=None)
         dp.set_defaults(func=dashboard)
+
+    visibility = dashboard_commands.add_parser("visibility", help="Read or replace a person's hidden dashboards")
+    visibility.add_argument("--person", required=True)
+    choice = visibility.add_mutually_exclusive_group()
+    choice.add_argument("--hide", nargs="+", metavar="ID", help="Replace all hidden IDs, including design if needed")
+    choice.add_argument("--all", action="store_true", help="Show all eligible dashboards")
+    visibility.add_argument("--timeout", type=float, default=30.0)
+    visibility.set_defaults(func=dashboard)
 
     transfer_owner = dashboard_commands.add_parser("transfer-owner")
     transfer_owner.add_argument("--to-stream", required=True)
