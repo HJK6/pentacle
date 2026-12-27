@@ -73,7 +73,8 @@ rehearsal between them:
 The hosted `contracts` job runs `tools/pentacle/tests/checklist_journey.py` with
 a stub provider on every push. It proves the documented blocks, not a real reply
 and not an upgrade from the published start. The release owner therefore runs
-this rehearsal by hand on C2 with the real `claude` CLI, on macOS. Linux
+this rehearsal by hand on C2 with a real, signed-in supported provider CLI
+on macOS. Linux
 evidence for a release is the hosted stub-provider journey only; the release
 notes say so.
 
@@ -92,10 +93,12 @@ export PATH="$R/bin:$PATH"          # private tmux server
 ```
 
 Pick two free loopback ports and use them in place of 7791 and 7795 in every
-README command and in the copied config's `chatStream.url`. The provider must
-be signed in for the isolated home: run `claude -p 'Reply with OK.'` in this
-shell and sign in for this home if it fails. Provider sign-in is a prerequisite
-and is not recorded in the receipt.
+README command and in the copied config's `chatStream.url`. In the isolated
+home, confirm a real reply from the selected provider before testing. For
+example, run `codex exec 'Reply with OK.'` in the rehearsal checkout and
+check the answer. If needed, sign in for this home and repeat the check.
+Use the same provider for Doctor and the browser. Record its name and CLI
+version in the receipt, never sign-in details.
 
 Stage the release source as a local bare repository whose `main` is a
 descendant of C2 carrying the final entry with a placeholder digest; `origin`
@@ -145,7 +148,7 @@ home path, account name or host name:
 {
   "schema_version": 1,
   "version": "X.Y.Z",
-  "provider": {"name": "claude", "cli_version": "…"},
+  "provider": {"name": "codex", "cli_version": "…"},
   "start": "<full START SHA>",
   "c2": "<full C2 SHA>",
   "changelog_section": "YYYY-MM-DD",
