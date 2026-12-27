@@ -159,8 +159,8 @@ root.classList.add('next-shell');
 root.innerHTML = '<div class="version-notice" role="status" hidden></div><div class="next-app"><div class="stage"></div><nav class="rail" aria-label="Navigation"></nav></div>';
 const versionNotice = root.querySelector('.version-notice');
 function renderVersionNotice() {
-  const copy = { app_too_old: 'This Pentacle desktop is too old for your daemon. Update Pentacle desktop.',
-    daemon_too_old: 'Your Pentacle daemon is too old for this desktop. Update the daemon.' }[laneConnection.error] || '';
+  const copy = { app_too_old: 'Your daemon requires a newer version of Pentacle Web. Update Pentacle Web.',
+    daemon_too_old: 'Pentacle Web requires a newer version of your daemon. Update the daemon.' }[laneConnection.error] || '';
   versionNotice.textContent = copy;
   versionNotice.hidden = !copy;
 }

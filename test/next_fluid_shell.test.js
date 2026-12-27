@@ -1239,8 +1239,8 @@ test('real bridge mismatch reaches open and late tabs and clears after compatibl
   };
   const first = tab(); await flush();
   for (const [version, copy] of [
-    [3, 'This Pentacle desktop is too old for your daemon. Update Pentacle desktop.'],
-    [1, 'Your Pentacle daemon is too old for this desktop. Update the daemon.'],
+    [3, 'Your daemon requires a newer version of Pentacle Web. Update Pentacle Web.'],
+    [1, 'Pentacle Web requires a newer version of your daemon. Update the daemon.'],
   ]) {
     let socket = Socket.instances.at(-1); socket.emit('open');
     socket.emit('message', JSON.stringify({type:'welcome', min_protocol_version:version, max_protocol_version:version}));
