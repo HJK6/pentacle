@@ -44,7 +44,8 @@ function rowsFrom(items, top) {
 // History for the chats on screen, under the current web's rules: the shared
 // store keeps a focused stream's events, a load starts once connected, a failed
 // or incomplete load retries on a bounded backoff, and older pages come on request.
-function createChatHistory({ cc, store, onChange, logger = console, setTimer, primary = () => null, inUse = () => null, onOriginsChanged = () => {} }) {
+function createChatHistory({ cc, store, onChange, logger = console, setTimer, primary = () => null, inUse = () => null,
+  onOriginsChanged = () => {}, readerCurrent = () => true, onRefresh = () => {} }) {
   const state = { connected: false, eventsLoadedFor: new Set(), historyLoads: {}, historyPaging: {} };
   let focused = [];
   // gaps: what a chat may have missed since a drop, until the reads have closed it.
@@ -53,39 +54,145 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
   let gapRead = null;
   let originStream = null, originGeneration = null, originEpoch = 0, refreshNeeded = false, originJob = null;
   let originStartedAt = -Infinity, originWaiting = false;
+  let order = 0, refreshBefore, refreshTargets;
+  // Only a refresh in this reader's current connection can repeat a page.
+  // A new connection owns a separate walk, even when the generation matches.
+  let readerEpoch = 0;
+  // An older window may overlap a newer answer, publication or correction.
+  // Fence only those rows so an unrelated older page can still be displayed.
+  const acceptedAt = new Map(), deniedAt = new Map(), live = new Map();
   function primaryCurrent() {
     const session = primary();
-    return state.connected && session?.stream_id && focused.includes(session.stream_id) ? session : null;
+    return session?.stream_id && focused.includes(session.stream_id) ? session : null;
   }
   function currentOrigin(id, ticket) {
     const session = primaryCurrent();
-    return ticket === originEpoch && session?.stream_id === id && (session.session_generation ?? null) === originGeneration;
+    return !!id && state.connected && ticket === originEpoch && session?.stream_id === id && (session.session_generation ?? null) === originGeneration;
   }
-  function acceptOrigins(id, reply, ticket) {
-    if (!currentOrigin(id, ticket)) return;
-    const evidence = reply?.complete === true && reply.stream_id === id && Array.isArray(reply.originEvents) ? reply.originEvents : null;
-    store.replaceThreadOrigins?.(id, evidence);
-    onOriginsChanged(id, evidence);
+  function loseOrigins() {
+    readerEpoch++; originEpoch++; refreshNeeded = false;
+    clearOrigins(originStream);
   }
+  function checkedPage(id, reply) {
+    if (reply?.threadOriginsDenied || !readerCurrent(reply?.threadOriginNamespace)) {
+      loseOrigins();
+      return false;
+    }
+    return reply?.complete === true && reply.stream_id === id && !reply.historyLimited
+      && (!reply.sessionGeneration || !originGeneration || reply.sessionGeneration === originGeneration)
+      && !reply.threadOriginsIncomplete && !reply.thread_origins_incomplete && Array.isArray(reply.originEvents);
+  }
+  function acceptOrigins(id, reply, ticket, issued) {
+    if (!currentOrigin(id, ticket) || reply.stream_id !== id ||
+        (reply.sessionGeneration && originGeneration && reply.sessionGeneration !== originGeneration)) return;
+    const page = checkedPage(id, reply) ? reply.originEvents.flatMap(row => {
+      const origin = row.raw?.thread_origin;
+      if (acceptedAt.get(row.daemon_seq) > issued || deniedAt.get(origin?.thread_id) > issued
+        || (Array.isArray(origin?.thread_ids) && origin.thread_ids.some(key => deniedAt.get(key) > issued))) return [];
+      // A correction can invalidate the quote without affecting the post.
+      // Inherited destinations are withdrawn by their own sequence too.
+      if (origin?.parent && acceptedAt.get(origin.parent.daemon_seq) > issued) {
+        // A loaded post has already lost its quote under the scoped
+        // withdrawal. Do not replay its previous display over that change.
+        if (!Array.isArray(reply.events) || retainedEvents(id).some(held => held.daemon_seq === row.daemon_seq)) return [];
+        const { parent, ...label } = origin;
+        return [{ ...row, raw: { ...row.raw, thread_origin: label } }];
+      }
+      return [row];
+    }) : null;
+    if (page && !page.length && reply.originEvents.length && !reply.events) return;
+    if (page) for (const row of page) if (Number.isSafeInteger(row.daemon_seq)) {
+      acceptedAt.set(row.daemon_seq, issued);
+      live.delete(row.daemon_seq);
+    }
+    const publish = () => onOriginsChanged(id, page, issued);
+    if (Array.isArray(reply.events)) {
+      // The RPC owns this page. It has not been pushed through the shared frame path.
+      const events = reply.events.filter(row => !acceptedAt.has(row.daemon_seq) || acceptedAt.get(row.daemon_seq) === issued
+        || !retainedEvents(id).some(held => held.daemon_seq === row.daemon_seq && held.message_id === row.message_id));
+      store.applyFrame({ type: 'stream_events', stream_id: id, events }, page ? { page, publish } : undefined);
+    } else if (page) {
+      // A refresh or an older host has already supplied the ordinary rows.
+      replaceOrigins(id, page, undefined, publish);
+    }
+  }
+  function applyLive(frame) {
+    const event = frame.event, id = event?.stream_id;
+    if (frame.threadOriginsDenied || frame.thread_origins_v1 !== true || event?.kind !== 'ASSIST_TEXT' || !currentOrigin(id, originEpoch)
+      || !Number.isSafeInteger(event.daemon_seq) || event.daemon_seq <= 0 || typeof event.message_id !== 'string' || !event.message_id
+      || (event.session_generation && event.session_generation !== originGeneration)) return false;
+    if (!readerCurrent(frame.threadOriginNamespace)) { loseOrigins(); return false; }
+    // A delivered publication repeated after a correction cannot reauthorize the old row.
+    if (retainedEvents(id).some(row => row.daemon_seq === event.daemon_seq)) return false;
+    const issued = ++order, page = [event];
+    store.applyFrame(frame, { page, publish() {
+      acceptedAt.set(event.daemon_seq, issued);
+      live.set(event.daemon_seq, event.message_id);
+      onOriginsChanged(id, page, issued);
+    } });
+    return true;
+  }
+  // A paired RPC owns the ordinary rows as well as their proof. If an
+  // advisory change supersedes it, repeat the same window once before the
+  // paging code consumes the cursor. A second notice can retire the proof
+  // but never the successfully read text for this reader.
+  const pageStamp = Symbol('paired page');
+  const pages = { async requestStreamEvents(args) {
+    if (!args.includeThreadOrigins) return cc.requestStreamEvents(args);
+    const id = args.streamId, reader = readerEpoch;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ticket = originEpoch, issued = ++order;
+      const reply = await cc.requestStreamEvents(args);
+      if (!reply?.ok || !Array.isArray(reply.events)) return reply;
+      if (reader !== readerEpoch || !currentOrigin(id, originEpoch)) break;
+      if (!readerCurrent(reply.threadOriginNamespace)) { loseOrigins(); break; }
+      if (ticket === originEpoch || reply.threadOriginsDenied)
+        return { ...reply, [pageStamp]: { ticket:originEpoch, issued, reader } };
+      if (attempt) {
+        const { originEvents, ...ordinary } = reply;
+        return { ...ordinary, threadOriginsIncomplete:true, [pageStamp]: { ticket:originEpoch, issued, reader } };
+      }
+    }
+    return { ok: false, error: 'History changed during read' };
+  } };
   function originOptions(id) {
     const ticket = originEpoch;
-    return currentOrigin(id, ticket) ? { includeThreadOrigins: true, onPage: (stream, reply) => acceptOrigins(stream, reply, ticket) } : {};
+    if (!currentOrigin(id, ticket)) return {};
+    const issued = ++order;
+    return { includeThreadOrigins: true, onPage(stream, reply) {
+      const stamp = reply[pageStamp];
+      if (stamp && stamp.reader !== readerEpoch) return;
+      // Another notice may arrive between the RPC and its paging callback.
+      if (stamp && stamp.ticket !== originEpoch)
+        acceptOrigins(stream, { ...reply, threadOriginsIncomplete:true }, originEpoch, stamp.issued);
+      else acceptOrigins(stream, reply, stamp?.ticket ?? ticket, stamp?.issued ?? issued);
+    } };
   }
-  function clearOrigins(id) {
+  function replaceOrigins(id, page, withdrawal, publish) {
+    let projected = false;
+    store.replaceThreadOrigins?.(id, page, withdrawal, () => { projected = true; publish(); });
+    if (!projected) publish();
+  }
+  function clearOrigins(id, withdrawal) {
     if (!id) return;
-    store.replaceThreadOrigins?.(id, null); onOriginsChanged(id, null);
+    const issued = ++order;
+    if (!withdrawal) {
+      live.clear(); acceptedAt.clear(); deniedAt.clear(); refreshBefore = refreshTargets = undefined;
+    } else if (withdrawal.threadId) deniedAt.set(withdrawal.threadId, issued);
+    else for (const seq of withdrawal.sequences) acceptedAt.set(seq, issued);
+    replaceOrigins(id, null, withdrawal, () => onOriginsChanged(id, null, issued, withdrawal));
   }
   function syncPrimary() {
     const session = primaryCurrent(), id = session?.stream_id ?? null, generation = session?.session_generation ?? null;
     if (id === originStream && generation === originGeneration) return;
     const previous = originStream;
-    originStream = id; originGeneration = generation; originEpoch++; refreshNeeded = false;
+    originStream = id; originGeneration = generation; readerEpoch++; originEpoch++; refreshNeeded = false;
     clearOrigins(previous);
     if (id && !gaps.has(id) && (id === previous || retainedEvents(id).length > lazy.HISTORY_PAGE_EVENTS)) { refreshNeeded = true; runOriginRefresh(); }
   }
   const retainedEvents = id => store.getState?.()?.eventBucketsByStream?.[id]?.events || [];
   function runOriginRefresh() {
-    if (originJob || originWaiting || !refreshNeeded || !originStream) return;
+    if (!state.connected || originJob || originWaiting || !refreshNeeded || !originStream) return;
     const wait = originStartedAt + ORIGIN_REFRESH_MS - Date.now();
     if (wait > 0) {
       originWaiting = true;
@@ -93,45 +200,88 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
       return;
     }
     originStartedAt = Date.now();
-    const id = originStream, ticket = originEpoch;
+    const id = originStream, ticket = originEpoch, issued = ++order;
     refreshNeeded = false;
     const sequences = retainedEvents(id).map(event => event.daemon_seq).filter(Number.isSafeInteger);
     const oldest = sequences.length ? Math.min(...sequences) : null;
-    let before;
+    const targets = refreshTargets;
+    let before = targets ? Math.max(...targets) + 1 : refreshBefore;
+    const needRows = oldest == null && state.historyLoads[id]?.status === 'loading';
+    refreshBefore = refreshTargets = undefined;
     originJob = (async () => {
-      const evidence = [];
       do {
         if (!currentOrigin(id, ticket)) return;
         const reply = await cc.requestStreamEvents({ streamId: id, limit: lazy.HISTORY_PAGE_EVENTS,
-          ...(Number.isSafeInteger(before) && { beforeDaemonSeq: before }), includeThreadOrigins: true, originsOnly: true });
+          ...(Number.isSafeInteger(before) && { beforeDaemonSeq: before }), includeThreadOrigins: true, ...(!needRows && { originsOnly: true }) });
         if (!currentOrigin(id, ticket)) return;
-        if (!reply?.ok || reply.complete !== true || !Array.isArray(reply.originEvents) || reply.stream_id !== id) { clearOrigins(id); return; }
-        evidence.push(...reply.originEvents);
+        if (!reply?.ok || !checkedPage(id, reply)) return;
+        // Every complete window can withdraw evidence immediately, even
+        // when a later window times out.
+        acceptOrigins(id, reply, ticket, issued);
         const next = reply.nextBeforeDaemonSeq;
-        if (oldest == null || reply.exhausted || !Number.isSafeInteger(next) || next <= oldest || next >= before) {
-          acceptOrigins(id, { complete: true, stream_id: id, originEvents: evidence }, ticket);
-          return;
+        if (oldest == null || reply.exhausted || !Number.isSafeInteger(next) || next <= oldest || next >= before) return;
+        if (targets) {
+          for (const seq of targets) if (seq >= next) targets.delete(seq);
+          if (!targets.size) return;
+          before = Math.max(...targets) + 1;
+        } else {
+          before = next;
         }
-        before = next;
       } while (currentOrigin(id, ticket));
-    })().catch(() => { if (currentOrigin(id, ticket)) clearOrigins(id); }).finally(() => {
+    })().catch(() => { /* A failed read has no authority to withdraw a name. */ }).finally(() => {
       originJob = null;
       if (refreshNeeded) runOriginRefresh();
     });
   }
-  // Labels are read once the rows they belong to are there.
-  function readOrigins(id) {
+  // On reconnect only the retained windows below the walk still need proof.
+  function readOrigins(id, before, targets) {
     if (id !== originStream) return;
+    if (Number.isSafeInteger(before) && !retainedEvents(id).some(row => row.daemon_seq < before)) return;
+    if (!refreshNeeded) { refreshBefore = before; refreshTargets = targets; }
+    else if (targets && refreshTargets) for (const seq of targets) refreshTargets.add(seq);
+    else refreshBefore = refreshTargets = undefined;
     refreshNeeded = true;
     runOriginRefresh();
   }
-  function invalidateOrigins(id = originStream, refreshOnly = false) {
+  function denyThread(threadId) {
+    clearOrigins(originStream, { threadId });
+  }
+  function invalidateOrigins(id = originStream, refreshOnly = false, notice = {}) {
     if (!id || id !== originStream) return;
-    // Fence pending pages even for a rename. Only an explicit advisory
-    // change leaves the last authorized page visible during its replacement.
-    originEpoch++;
-    if (!refreshOnly) clearOrigins(id);
-    if (primaryCurrent()?.stream_id === id) { refreshNeeded = true; runOriginRefresh(); }
+    const seq = notice.publication_seq;
+    const scoped = Object.hasOwn(notice, 'affected_thread_id') || Object.hasOwn(notice, 'affected_seqs');
+    if (refreshOnly && !scoped && Number.isSafeInteger(seq) && seq > 0 && live.has(seq)
+      && select(id, 'all')?.transcriptItems?.some(item => item.daemonSeq === seq && item.messageId === live.get(seq)
+        && item.threadOrigin?.direction === 'from' && item.threadOrigin.title)) {
+      return;
+    }
+    let targets;
+    if (!refreshOnly || scoped) {
+      const sequences = notice.affected_seqs, threadId = notice.affected_thread_id;
+      let withdrawal;
+      const exact = !refreshOnly && !Object.hasOwn(notice, 'publication_seq');
+      if (exact && !Object.hasOwn(notice, 'affected_thread_id') && Array.isArray(sequences) && sequences.length
+        && sequences.every(value => Number.isSafeInteger(value) && value > 0)) withdrawal = { sequences: new Set(sequences) };
+      if (exact && !Object.hasOwn(notice, 'affected_seqs') && typeof threadId === 'string' && /^thr-[0-9a-f]{32}$/.test(threadId))
+        withdrawal = { threadId };
+      if (!withdrawal) originEpoch++;
+      else {
+        targets = new Set();
+        for (const { daemonSeq, threadOrigin: origin } of select(id, 'all')?.transcriptItems || []) {
+          if (!Number.isSafeInteger(daemonSeq)) continue;
+          if (withdrawal.sequences?.has(daemonSeq) || withdrawal.sequences?.has(origin?.parent?.daemonSeq)
+            || (threadId && (origin?.threadId === threadId || origin?.threadIds?.includes(threadId)))) {
+            targets.add(daemonSeq);
+            live.delete(daemonSeq);
+          }
+        }
+      }
+      clearOrigins(id, withdrawal);
+    } else {
+      originEpoch++;
+      onRefresh();
+    }
+    if (!targets || targets.size) readOrigins(id, undefined, targets);
   }
   const select = (id, visibleCount) => store.selectSessionDetail(id, { visibleCount, includeDraft: false });
   const held = id => hasRows(select(id, FIRST_ROWS), () => select(id, 'all'));
@@ -174,12 +324,13 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
   // or by a read that did not finish, must not pass for rows from before the drop.
   function noteDrop() {
     gapRead = null;
+    readerEpoch++; originEpoch++; live.clear();
     for (const id of focused) {
       const gap = gaps.get(id);
       if (reads.has(id)) reads.get(id).due = false;
       if (gap) {
         // A second drop: the walk starts over, down to the floor from before the first one.
-        Object.assign(gap, { before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: gap.lost + 1 });
+        Object.assign(gap, { before: null, walked: 0, failures: 0, full: false, waiting: false, stopped: false, lost: gap.lost + 1, provedBefore: undefined, reproved: false, proofFailed: false });
         continue;
       }
       const floor = floorOf(id), read = reads.get(id), session = store.getState?.()?.sessions?.find(item => item.stream_id === id);
@@ -200,7 +351,6 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     dropGap(id);
     delete state.historyPaging[id];
     ensure(id);
-    readOrigins(id);
   }
 
   function endGap(id, gap) {
@@ -209,7 +359,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     if (load) Object.assign(load, { status: 'loaded', settled: true, error: '', exhausted: false });
     read.closedAt = Date.now();
     if (!gap.full) oweFullPage(id);
-    readOrigins(id);
+    if (!gap.reproved) readOrigins(id, gap.provedBefore);
   }
   // One answer below `gap.before`. The gap is closed at its floor or at the start of the history.
   function takeGapPage(id, gap, reply) {
@@ -288,11 +438,19 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     const gap = gaps.get(id) || null, read = readOf(id), waits = !gap || gap.before === null ? unproved(id) : [];
     const limit = gap?.before === null && waits.every(seq => read.reread.has(seq)) ? GAP_FIRST_ROWS : lazy.HISTORY_PAGE_EVENTS;
     const newest = !gap || gap.before === null, job = gapRead = {};
+    const { onPage, ...origins } = originOptions(id);
     if (!gap) read.due = false;
-    Promise.resolve().then(() => cc.requestStreamEvents({ streamId: id, limit, ...(!newest && { beforeDaemonSeq: gap.before }) }))
+    Promise.resolve().then(() => pages.requestStreamEvents({ streamId: id, limit, ...origins, ...(!newest && { beforeDaemonSeq: gap.before }) }))
       .catch(error => ({ ok: false, error: error?.message || error })).then(reply => {
         // A drop has replaced this read; a chat that left the screen no longer needs it.
         if (gapRead !== job) return;
+        if (reply?.ok && onPage) {
+          onPage(id, reply);
+          if (gap && !gap.proofFailed) {
+            gap.proofFailed = !Array.isArray(reply.originEvents) || reply.threadOriginsIncomplete || !reply.complete;
+            if (!gap.proofFailed) { gap.provedBefore = reply.nextBeforeDaemonSeq; gap.reproved = reply.exhausted; }
+          }
+        }
         gapRead = null;
         if (gap ? gaps.get(id) !== gap : !focused.includes(id)) { readNext(); return; }
         const failed = !reply?.ok ? String(reply?.error || 'History request failed') : reply.historyLimited ? 'history_limited' : '';
@@ -304,10 +462,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
         } else {
           for (const seq of waits) read.reread.add(seq);
           if (gap) takeGapPage(id, gap, reply);
-          else {
-            fullPageRead(id, reply);
-            readOrigins(id); // Rows that never came live have no label yet.
-          }
+          else fullPageRead(id, reply);
         }
         onChange?.(id);
         readNext();
@@ -347,12 +502,12 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
       readNext();
       return;
     }
-    lazy.ensureChatEventsLoaded(state, id, cc, logger, { onChange, ...loadOptions(id) });
+    lazy.ensureChatEventsLoaded(state, id, pages, logger, { onChange, ...loadOptions(id) });
     const load = state.historyLoads[id];
     if (!load || load.status === 'loading' || load.settled) return;
     const rows = held(id);
     if (load.status === 'loaded' && (rows || load.completeEmpty)) { load.settled = true; return; }
-    lazy.scheduleHistoryRetry(state, id, cc, logger, {
+    lazy.scheduleHistoryRetry(state, id, pages, logger, {
       hasRows: rows, onChange, setTimer, ...loadOptions(id),
       stillNeeded: stream => focused.includes(stream) && (state.historyLoads[stream]?.status === 'error' || !held(stream)),
     });
@@ -410,20 +565,26 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
       if (!connected) noteDrop();
       state.connected = !!connected;
       syncPrimary();
-      restart();
+      if (state.connected && originStream && !gaps.has(originStream)
+        && retainedEvents(originStream).length > lazy.HISTORY_PAGE_EVENTS) refreshNeeded = true;
+      restart(); runOriginRefresh();
     },
     // The daemon reconnected without the page ever seeing it go away (its
     // restart grace hides the disconnect), so the open chats are read again.
     reconnected() {
       if (state.connected) {
         noteDrop();
-        originEpoch++; clearOrigins(originStream);
-        refreshNeeded = !!originStream && !gaps.has(originStream) && retainedEvents(originStream).length > lazy.HISTORY_PAGE_EVENTS;
+        if (originStream && !gaps.has(originStream) && retainedEvents(originStream).length > lazy.HISTORY_PAGE_EVENTS) refreshNeeded = true;
         restart(); runOriginRefresh();
       }
     },
-    invalidateOrigins,
-    fenceOrigins() { originEpoch++; },
+    invalidateOrigins, applyLive, denyThread, loseOrigins,
+    async recoverSend(id) {
+      const { onPage, ...origins } = originOptions(id);
+      const reply = await pages.requestStreamEvents({ streamId: id, limit: 1, ...origins });
+      if (reply?.ok) onPage?.(id, reply);
+      return reply;
+    },
     retry(id) {
       if (!id || !state.connected) return;
       const gap = stoppedGap(id);
@@ -434,7 +595,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
         readNext();
         return;
       }
-      lazy.ensureChatEventsLoaded(state, id, cc, logger, { retry: true, onChange, ...loadOptions(id) });
+      lazy.ensureChatEventsLoaded(state, id, pages, logger, { retry: true, onChange, ...loadOptions(id) });
     },
     status(id) {
       if (state.connected && (state.historyLoads[id]?.settled || state.historyLoads[id]?.completeEmpty)) return { message: '', retry: false };
@@ -446,7 +607,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
     loadingOlder: id => !!state.historyPaging[id]?.loading,
     canFill: id => state.connected && state.historyLoads[id]?.status === 'loaded',
     retained: id => ({ oldest: oldest(id), count: store.getState?.()?.eventBucketsByStream?.[id]?.events?.length || 0 }),
-    loadOlder: (id, hasNewRows, stillWanted) => lazy.requestOlderHistory(state, id, cc, logger, {
+    loadOlder: (id, hasNewRows, stillWanted) => lazy.requestOlderHistory(state, id, pages, logger, {
       onChange, hasNewRows, ...olderOptions(id), expand: stream => store.setHistoryExpanded?.(stream),
       stillWanted: stream => focused.includes(stream) && (!stillWanted || stillWanted(stream)),
     }),
@@ -454,7 +615,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
       const events = store.getState?.()?.eventBucketsByStream?.[id]?.events || [];
       const room = Math.max(0, PENTACLE_PER_STREAM_MAX_EVENTS - events.length);
       if (!room) return Promise.resolve({ ok: false, full: true });
-      return lazy.requestOlderHistory(state, id, cc, logger, {
+      return lazy.requestOlderHistory(state, id, pages, logger, {
         onChange, ...olderOptions(id), singlePage: true, limit: room,
         stillWanted: stream => focused.includes(stream) && (!stillWanted || stillWanted(stream)),
       });

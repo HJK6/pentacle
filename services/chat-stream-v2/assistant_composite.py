@@ -2383,7 +2383,8 @@ class AssistantComposite:
             event, = await self.enrich_events([stored["event"]])
             await self.broadcast({"type": "chat.event", "event": event})
         if "about_thread_id" in canonical_payload:
-            await self.notify_thread_origins_changed(refresh_only=True)
+            await self.notify_thread_origins_changed(
+                refresh_only=True, publication_seq=None if stored.get("duplicate") else stored["event_id"])
         await self.refresh_activity()
         if not stored.get("duplicate"):
             # One push per committed user-facing reply.  The publish-key dedup means
@@ -2414,7 +2415,9 @@ class AssistantComposite:
         except Exception:
             log.exception("message duty publication failed stream=%s", self.config.stream_id)
 
-    async def notify_thread_origins_changed(self, *, refresh_only: bool = False):
+    async def notify_thread_origins_changed(
+        self, *, refresh_only=False, affected_seqs=None, publication_seq=None, affected_thread_id=None,
+    ):
         """Keep existing labels only when the write preserves the previous links and rights."""
         if self.config.name != primary_assistant_name() or self.broadcast is None:
             return
@@ -2422,6 +2425,12 @@ class AssistantComposite:
             notice = {"type": "assistant.thread_origins.changed", "stream_id": self.config.stream_id}
             if refresh_only:
                 notice["refresh_only"] = True
+                if publication_seq is not None:
+                    notice["publication_seq"] = publication_seq
+            elif affected_thread_id:
+                notice["affected_thread_id"] = affected_thread_id
+            elif affected_seqs:
+                notice["affected_seqs"] = affected_seqs
             await self.broadcast(notice)
         except Exception:
             log.exception("assistant thread origin invalidation failed stream=%s", self.config.stream_id)
@@ -2465,7 +2474,6 @@ class AssistantComposite:
             result = await self.thread_ledger.correct_assistant_about(
                 stream_id=self.config.stream_id, request_id=request_id, inputs=inputs,
                 expected_revision=msg.get("expected_revision"), actor=actor, generation=actor_generation)
-            await self.notify_thread_origins_changed()
             await self.publish_duties([result["message_id"]])
             return {"type": "assistant.classify.ok", **result}
         if msg.get("correct") is not True and "expected_revision" in msg:
@@ -2485,9 +2493,6 @@ class AssistantComposite:
                 stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,
                 inputs=inputs, actor_stream_id=actor, actor_generation=actor_generation,
                 defer_tag_filing=not ready, desk_binding=self.owed.binding)
-        # Ordinary filings notify from the ledger after comparing the links in the transaction.
-        if result.get("status") == "corrected":
-            await self.notify_thread_origins_changed()
         if result.get("status") == "committed" and result.get("delegated"):
             await self.publish_duties([item["message_id"] for item in result["delegated"]])
         from store_routing import pending_replies_command

@@ -2788,39 +2788,66 @@ export function applyFetchedStreamEvents(
   return observedState;
 }
 
-/** Apply only after an authorized history page has passed the caller's scope
- * and request guards. Missing evidence on a refreshed row clears it. A null
- * page invalidates all loaded pages without changing their text or order. */
+export type ThreadOriginWithdrawal = { sequences?: ReadonlySet<number>; threadId?: string };
+
+/** Apply only after a live publication or complete history page has passed the
+ * caller's scope and request guards. A null page withdraws the specified
+ * occurrences or thread, defaulting to all loaded rows. */
 export function replaceThreadOrigins(
   state: PentacleStreamState, streamId: string, page: readonly PentacleEvent[] | null,
+  withdrawal?: ThreadOriginWithdrawal,
 ): PentacleStreamState {
   if (page && !assistantCompositeStreamIds(state.sessions).has(streamId)) return state;
   const fresh = new Map<number, PentacleEvent>();
   for (const e of page ?? []) if (e.stream_id === streamId && !e.client_origin) fresh.set(e.daemon_seq, e);
   const next = new Map<number, ThreadOrigin | undefined>();
   const loaded = new Map<number, OriginEvent>();
+  const names = new Map<string, {title:string; colorKey?:string}>();
   for (const event of state.events as readonly OriginEvent[]) {
     if (event.stream_id !== streamId || event.client_origin) continue;
     loaded.set(event.daemon_seq, event);
     const row = fresh.get(event.daemon_seq);
-    if (!page) next.set(event.daemon_seq, undefined);
-    else if (row && row.message_id === event.message_id && row.kind === event.kind)
-      next.set(event.daemon_seq, decodeThreadOrigin(row));
+    if (!page) {
+      const prior = event[acceptedOrigin];
+      const id = withdrawal?.threadId;
+      if (!withdrawal || withdrawal.sequences?.has(event.daemon_seq) ||
+          (prior?.direction === 'from' && prior.threadId === id)) {
+        next.set(event.daemon_seq, undefined);
+      } else if (id && prior?.direction === 'for' && prior.threadIds.includes(id)) {
+        const threadIds = prior.threadIds.filter(key => key !== id);
+        next.set(event.daemon_seq, threadIds.length ? { direction: 'for', threadIds } : undefined);
+      }
+    } else if (row && row.message_id === event.message_id && row.kind === event.kind) {
+      const origin = decodeThreadOrigin(row);
+      next.set(event.daemon_seq, origin);
+      if (origin?.direction === 'from' && origin.title)
+        names.set(origin.threadId, {title:origin.title, colorKey:origin.colorKey});
+    }
   }
   let changed = false;
   const events = state.events.map((event: OriginEvent) => {
     if (event.stream_id !== streamId || event.client_origin) return event;
     const prior = event[acceptedOrigin];
     let origin = next.has(event.daemon_seq) ? next.get(event.daemon_seq) : prior;
+    // A rename applies to every named post with the same proven destination,
+    // including posts outside this window. Never copy a route or a quote.
+    if (origin?.direction === 'from' && origin.title && !next.has(event.daemon_seq)) {
+      const name = names.get(origin.threadId);
+      if (name && (origin.title !== name.title || origin.colorKey !== name.colorKey)) {
+        const { colorKey: _oldColor, ...post } = origin;
+        origin = { ...post, title:name.title, ...(name.colorKey && {colorKey:name.colorKey}) };
+      }
+    }
     // A parent outside the loaded window is proven by the authorized page.
     // A loaded parent, including one corrected on another page, must agree.
     if (origin?.direction === 'from' && origin.parent) {
       const parent = loaded.get(origin.parent.daemonSeq);
-      if (parent) {
-        const link = next.has(parent.daemon_seq) ? next.get(parent.daemon_seq) : parent[acceptedOrigin];
-        if (parent.kind !== 'USER' || parent.message_id !== origin.parent.messageId ||
-            link?.direction !== 'for' || link.threadIds.length !== 1 || link.threadIds[0] !== origin.threadId)
-          origin = { direction: 'from', threadId: origin.threadId, ...(origin.title && { title: origin.title }) };
+      const link = parent && (next.has(parent.daemon_seq) ? next.get(parent.daemon_seq) : parent[acceptedOrigin]);
+      if ((!page && withdrawal?.sequences?.has(origin.parent.daemonSeq)) ||
+          (parent && (parent.kind !== 'USER' || parent.message_id !== origin.parent.messageId ||
+            link?.direction !== 'for' || link.threadIds.length !== 1 || link.threadIds[0] !== origin.threadId))) {
+        const { parent: _quote, ...label } = origin;
+        origin = label;
       }
     }
     const hasRaw = event.raw && 'thread_origin' in event.raw;

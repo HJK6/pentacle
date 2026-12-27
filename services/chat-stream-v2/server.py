@@ -605,6 +605,10 @@ class _EncodedFrame:
     refusal: _EncodedFrame | None = field(default=None, compare=False, repr=False)
 
 
+class _LivePublication(str):
+    """Plain encoded chat event eligible for projection by its socket writer."""
+
+
 def _strip_thread_origin_facts(event):
     """Ordinary event transport does not carry optional or legacy origin facts."""
     raw = event.get("raw")
@@ -673,6 +677,7 @@ def _event_frame_parts(
     complete: bool,
     session_generation: str | None = None,
     history_limited: bool = False,
+    thread_origins_incomplete: bool = False,
 ) -> tuple[bytes, bytes]:
     """Return the JSON prefix/suffix around the events array.
 
@@ -688,6 +693,8 @@ def _event_frame_parts(
     }
     if history_limited:
         envelope["history_limited"] = True
+    if thread_origins_incomplete:
+        envelope["thread_origins_incomplete"] = True
     if session_generation:
         envelope["session_generation"] = session_generation
     if request_id is not None:
@@ -792,6 +799,7 @@ def _assemble_event_frames(
     session_generation: str | None = None,
     complete: bool = True,
     history_limited: bool = False,
+    thread_origins_incomplete: bool = False,
 ) -> list[_EncodedFrame]:
     """Encode one bounded page in one pass and return wire-ready frames.
 
@@ -808,6 +816,7 @@ def _assemble_event_frames(
         stream_id=stream_id,
         complete=complete,
         history_limited=history_limited,
+        thread_origins_incomplete=thread_origins_incomplete,
         session_generation=session_generation,
     )
     direct_size = len(direct_prefix) + len(direct_suffix)
@@ -2410,6 +2419,12 @@ class Server:
             if projected is None:
                 continue
             encoded = _encode_frame(projected)
+            if frame_type == "chat.event":
+                event = projected.get("event")
+                if (isinstance(event, dict) and event.get("provider") == "composite" and event.get("kind") == "ASSIST_TEXT"
+                        and str(event.get("message_id")).startswith("publication:")
+                        and isinstance(event.get("raw"), dict) and event["raw"].get("assistant_composite") is True):
+                    encoded = _LivePublication(encoded)
             if frame_type == "session.inventory" and self._uses_mobile_summary(clients[0]):
                 clients = self._mobile_lists_due(clients, projected)
             self._enqueue_changed(clients, frame_type, encoded)
@@ -2546,6 +2561,24 @@ class Server:
         if task is not None and task is not asyncio.current_task() and not task.done():
             task.cancel()
 
+    async def _publication_for_client(self, websocket, plain):
+        # The queued string and the shared group projection never contain a
+        # private title. Bind the proof to the reader holding this send lock.
+        if not self._thread_labels_enabled(websocket):
+            return plain
+        frame = json.loads(plain)
+        event = frame["event"]
+        if event.get("stream_id") != self.assistant_composite.config.stream_id:
+            return plain
+        auth = await self._auth_context(websocket, {})
+        auth["current_operator"] = self._registered_operator_admission(websocket, auth)
+        annotated = await self.thread_ledger.live_publication(event, auth)
+        if (annotated is None or "thread_origin" not in annotated["raw"]
+                or not self._thread_labels_enabled(websocket)):
+            return plain
+        encoded = _json_bytes({**frame, "thread_origins_v1": True, "event": annotated})
+        return encoded.decode("utf-8") if len(encoded) <= WS_MAX_SIZE else plain
+
     async def _client_writer_loop(self, websocket: Any) -> None:
         try:
             while True:
@@ -2573,6 +2606,10 @@ class Server:
                                     ((_frame_type in ORIGIN_FRAMES or _thread_summary(_frame_type, frame))
                                      and not self._origin_invalidation_authorized(websocket))):
                                 continue
+                            if isinstance(frame, _LivePublication):
+                                frame = await self._publication_for_client(websocket, frame)
+                                if websocket in self._operator_rejected:
+                                    continue
                             with self._diag_send(websocket, frame, _frame_type, broadcast=True):
                                 await websocket.send(frame)
                     # Record the DELIVERED digest (not at enqueue): byte-identical
@@ -4168,6 +4205,7 @@ class Server:
             }
         if frame_type == "chat.event" and isinstance(payload.get("event"), dict):
             payload = {**payload, "event": _strip_thread_origin_facts(payload["event"])}
+            payload.pop("thread_origins_v1", None)
         # Stream-scoped credential (Cosmo): every outbound frame is filtered to the
         # one scope stream; a revoked scoped connection receives nothing.
         scope_stream = self._scoped_stream_for(websocket)
@@ -6929,6 +6967,7 @@ class Server:
         cursor = before_daemon_seq
         sent_frame = False
         sent_chunks = False
+        origins_incomplete = False
         timing = RequestTiming()
         pages = events = wire_bytes = 0
         frame_s = 0.0
@@ -6961,6 +7000,7 @@ class Server:
                 return await asyncio.to_thread(_assemble_event_frames, page, request_id=request_id,
                                                stream_id=stream_id, force_chunks=force_chunks, complete=complete,
                                                history_limited=history_limited,
+                                               thread_origins_incomplete=origins_incomplete,
                                                session_generation=lifecycle[1] if lifecycle else None)
             finally:
                 frame_s += _monotonic() - started
@@ -6994,7 +7034,12 @@ class Server:
                 if (origin_auth is not None and _page_composite is not None
                         and _page_composite is self.assistant_composite and callable(read_origins)
                         and callable(check_origins)):
-                    page = _keep_whole(page, await read_origins(stream_id, page, origin_auth), budget)
+                    annotated = await read_origins(stream_id, page, origin_auth)
+                    if annotated is None:
+                        origins_incomplete = True
+                    else:
+                        page = _keep_whole(page, annotated, budget)
+                        origins_incomplete |= any(a is not b for a, b in zip(page, annotated))
                 frames = await assemble(page, force_chunks=sent_chunks or has_more)
                 # The assembler emits the newest chunk first, preserving order
                 # within each frame. Check after encoding every decorated frame.

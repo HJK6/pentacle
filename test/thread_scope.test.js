@@ -227,3 +227,93 @@ test('origin invalidation reaches only a currently authorized Web sender', () =>
   bridge.broadcast('chat-stream:frame', chatSummary);
   assert.deepEqual(visitor.frames.at(-1),{event:'chat-stream:frame',args:[chatSummary]});
 });
+
+test('a live Home publication goes once to each reader with evidence only for current authorized sockets', t => {
+  const client = new (require('../main/chat_stream_client').constructor)();
+  t.after(() => client.destroy());
+  const stream = 'fixture:assistant', id = 'thr-' + 'a'.repeat(32);
+  const session = { stream_id: stream, session_kind: 'assistant_composite', session_generation: 'one' };
+  const event = { ...session, daemon_seq: 12, kind: 'ASSIST_TEXT', message_id: 'p12', text: 'A new post',
+    raw: { assistant_composite: true, thread: { title: 'legacy' }, thread_origin: { direction: 'from', thread_id: id,
+      title: 'Reading plan', parent: { preview: 'Private preview' } } } };
+  const readers = new Map();
+  const bridge = createWsBridge({ table: {}, authorizeThreadOrigins({ sender }) {
+    const namespace = readers.get(sender);
+    return namespace ? Object.assign(() => readers.get(sender) === namespace && bridge.isAuthorizedSender(sender), { namespace }) : null;
+  } });
+  const open = allowed => {
+    const frames = [], socket = { send: value => frames.push(JSON.parse(value).args[0]) };
+    const sender = bridge.addSocket(socket);
+    if (allowed) readers.set(sender, 'a'.repeat(64));
+    return { frames, socket, sender };
+  };
+  const left = open(true), visitor = open(false), right = open(true);
+  client._sessions = [session];
+  client._emitFrame = frame => bridge.broadcast('chat-stream:frame', frame);
+  const send = (marker = true) => client._forwardFrame({ type: 'chat.event', thread_origins_v1: marker, event });
+  client._push(event);
+  send();
+  const plain = frame => {
+    assert.equal(frame.event.text, event.text);
+    assert.equal(frame.thread_origins_v1, undefined);
+    assert.doesNotMatch(JSON.stringify(frame), /Reading plan|Private preview|legacy|thread_origin|threadOriginNamespace/);
+  };
+  for (const reader of [left, right]) {
+    assert.equal(reader.frames.length, 1);
+    assert.equal(reader.frames[0].thread_origins_v1, true);
+    assert.deepEqual(reader.frames[0].event.raw.thread_origin, event.raw.thread_origin);
+    assert.equal(reader.frames[0].event.raw.thread, undefined);
+  }
+  assert.equal(visitor.frames.length, 1);
+  plain(visitor.frames[0]);
+  plain({ event: client._events[0] });
+  readers.set(left.sender, 'b'.repeat(64));
+  send();
+  plain(left.frames[1]);
+  assert.equal(right.frames[1].thread_origins_v1, true);
+  readers.delete(right.sender);
+  send();
+  plain(right.frames[2]);
+  readers.set(right.sender, 'a'.repeat(64));
+  send(false);
+  plain(right.frames[3]);
+  client._sessions = [{ ...session, session_generation: 'two' }];
+  send();
+  plain(right.frames[4]);
+  client._sessions = [session, { ...session, stream_id: 'fixture:other' }];
+  send();
+  plain(right.frames[5]);
+  bridge.removeSocket(right.socket);
+  send();
+  assert.equal(right.frames.length, 6);
+});
+
+test('atomic history delivers no earlier push and rechecks the reader after the daemon answer', async t => {
+  const client = new (require('../main/chat_stream_client').constructor)();
+  t.after(() => client.destroy());
+  const page = require('./fixtures/assistant-thread-origin-wire.json')[6];
+  client._sessions = [{ stream_id: page.stream_id, session_kind: 'assistant_composite', session_generation: page.session_generation }];
+  let allowed = true, pending;
+  client.requestStreamEventsRaw = () => (pending = Promise.withResolvers()).promise;
+  const bridge = createWsBridge({ authorizeThreadOrigins: () => allowed ? () => allowed : null,
+    table: { 'chat-stream:request-stream-events': { mode: 'invoke', handler: (event, args) =>
+      client.requestStreamEvents(args, frame => event.sender.send('chat-stream:frame', frame)) } } });
+  const frames = [], socket = { send: value => frames.push(JSON.parse(value)) };
+  bridge.addSocket(socket);
+  const read = () => bridge.handleMessage(socket, JSON.stringify({ id: frames.length + 1, method: 'chat-stream:request-stream-events',
+    args: [{ streamId: page.stream_id, includeThreadOrigins: true, atomicThreadOrigins: true }] }));
+  const first = read();
+  pending.resolve(page);
+  await first;
+  assert.equal(frames.length, 1);
+  assert.ok(frames[0].result.originEvents.some(event => event.raw.thread_origin));
+  assert.ok(frames[0].result.events.every(event => !event.raw?.thread_origin));
+  const second = read();
+  allowed = false;
+  pending.resolve(page);
+  await second;
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].result.threadOriginsDenied, true);
+  assert.equal(frames[1].result.originEvents, undefined);
+  assert.ok(frames[1].result.events.every(event => !event.raw?.thread_origin));
+});

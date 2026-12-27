@@ -178,9 +178,18 @@ Each connection gets its own `event.sender` interface for handler routing. `main
 `event.sender.send`, which means one tab's terminals and output can never reach
 another's — no slot bookkeeping lives in the bridge. Closing a socket fires the
 adapter's `destroyed` hook, the same signal a closing window gives, so a reload
-cannot leak attachments; the tmux session itself is untouched. Daemon frames
-(`chat-stream:frame`) are broadcast to every connection, except a requested history
-page: it goes only to the connection that asked for it.
+cannot leak attachments; the tmux session itself is untouched.
+
+For a Home publication, the host keeps an ordinary chat row in its shared
+cache. The bridge checks each browser's current thread scope before sending
+the marked publication with its private thread name and optional quote.
+Other browsers receive the ordinary row. Origin changes and thread-only
+updates also require a current authorized reader.
+
+Only the requesting tab receives a history page. A browser that asks for
+`includeThreadOrigins` and `atomicThreadOrigins` receives ordinary `events`
+and authorized `originEvents` in one response after a second scope check.
+An older browser still receives its ordinary page as a separate push.
 
 ### Slow links
 

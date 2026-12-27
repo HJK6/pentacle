@@ -126,6 +126,17 @@ daemon's restart grace hid the disconnect. A complete read with no events shows
 messages…** or **Reconnecting…**; when the retries are spent it offers
 **Retry**.
 
+Home displays a verified thread name and link with its publication, including
+on older pages and when filling a reconnect gap. An interrupted read or
+temporary disconnect leaves an existing name visible for the same reader.
+Changing account or losing access clears the affected evidence. A correction
+to the quoted message removes the quote independently of the publication's
+name. See the [thread ledger](thread-ledger.md) for the wire contract.
+
+The page checks Reply separately for visible destinations, with at most two
+exact reads in progress. A changed seat or a lost connection suspends the
+route until the page can verify it again.
+
 A transcript starts with its latest 120 rows and fills a visible pane from held
 history or bounded older reads when those rows do not fill it. Normal history
 keeps a suffix of about eight pane heights; **Show earlier messages** reveals 48

@@ -473,7 +473,7 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     // input re-enables and inventory re-syncs without a manual reload.
     onReconnect: (callback) => transport.onReconnect(callback),
     onDisconnect: (callback) => transport.onDisconnect?.(({ epoch, code }) => {
-      if (!localScope?.namespace || localScope.epoch !== epoch) return callback({ epoch });
+      if (!localScope?.namespace || localScope.epoch !== epoch) return callback({ epoch, ...(code === 4003 && { revoked: true }) });
       const { namespace } = localScope;
       localScope = null;
       callback({ epoch, localNamespace: namespace, revoked: code === 4003 });
@@ -485,7 +485,8 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     chatConsentKey: (args) => call('chat-stream:consent-key', args || {}),
     chatLifecycleAuthority: (args) => call('chat-stream:lifecycle-authority', args || {}),
     householdCommand: (verb, fields) => call('chat-stream:household', verb, fields || {}),
-    requestStreamEvents: (args) => call('chat-stream:request-stream-events', args || {}),
+    requestStreamEvents: (args) => call('chat-stream:request-stream-events',
+      args?.includeThreadOrigins === true ? { ...args, atomicThreadOrigins: true } : args || {}),
     scheduleGet: (scheduleId) => call('chat-stream:schedule-get', scheduleId),
     scheduleCancel: (scheduleId) => call('chat-stream:schedule-cancel', scheduleId),
     scheduleRun: (scheduleId) => call('chat-stream:schedule-run', scheduleId),
@@ -519,7 +520,9 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
           localScope = { epoch };
           result = await call('thread-scope:get');
         }
-      } catch (_) { return null; }
+      } catch (error) {
+        return error?.code === 'thread_read_timeout' || !current() ? undefined : null;
+      }
       if (!current() || !result || typeof result !== 'object' || Array.isArray(result)
         || Object.keys(result).length !== 1 || typeof result.namespace !== 'string'
         || !/^[0-9a-f]{64}$/.test(result.namespace)) return null;

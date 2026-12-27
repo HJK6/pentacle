@@ -84,7 +84,9 @@ test('a session list reads labels again only when a chat came, went, restarted o
   for (const next of ['x 2 Name','x 2 New name']) {
     seats = next;
     void projection.sessionsChanged();
-    assert.equal(projection.labels().size,0,'an old reply destination or title goes at once');
+    assert.equal(projection.labels().size,3,'seat churn keeps authorized input and publication labels');
+    assert.equal(projection.labels().get(c).writable,false,'the old Reply route goes at once');
+    assert.equal(projection.labels().get(c).route,null);
     await projection.request();
     assert.equal(projection.labels().size,3);
   }
@@ -228,4 +230,58 @@ test('Home limits off-list lookups to visible inputs without borrowing Reply fro
   await projection.request();
   assert.deepEqual(calls,[c],'hidden off-list inputs need no lookup');
   assert.equal(projection.labels().get(c)?.writable,false);
+});
+
+test('failed supplemental reads cannot rename or remove authorized labels, and leave no Reply grant', async () => {
+  const post = { daemonSeq: 10, threadOrigin: { direction: 'from', threadId: c, title: 'Reading plan', colorKey: 'violet' } };
+  let mode = 'ready', current = scope;
+  const projection = createAssistantThreadLabels({
+    primary: () => 'fixture:assistant', items: () => [input, post], getInventory: () => ({}), onChange() {},
+    readBrowse: async () => mode === 'list' ? null : rows,
+    cc: { threadScopeGet: async () => current, async threadShow(_, id) {
+      if (mode === 'timeout') throw Object.assign(new Error('timeout'), {code:'thread_read_timeout'});
+      if (mode === 'denied') throw Object.assign(new Error('denied'), {code:'thread_unavailable'});
+      return show(id);
+    } },
+  });
+  projection.acceptHistory('fixture:assistant', [{daemon_seq:10}], 2);
+  await projection.request();
+  assert.equal(projection.labels().get(c).writable, true);
+  for (mode of ['timeout', 'list', 'ready']) {
+    if (mode === 'ready') current = {...scope, connectionGeneration:'2'};
+    await projection.request(true);
+    assert.equal(projection.labels().get(c).title, 'Reading plan');
+    assert.equal(projection.labels().get(c).hue, 'violet');
+    assert.equal(projection.labels().get(c).writable, mode === 'ready');
+    assert.deepEqual([...projection.labels().keys()].sort(), [a,b,c]);
+  }
+  mode = 'denied';
+  await projection.request(true);
+  assert.equal(projection.labels().has(c), false);
+  assert.equal(projection.labels().size, 2);
+  current = {...scope, namespace:'d'.repeat(64)};
+  await projection.checkScope();
+  assert.equal(projection.labels().size, 0);
+});
+
+test('both exact denials reach the store when the first withdrawal repaints the list', async () => {
+  const stream = 'fixture:assistant';
+  let items = [a,b].map((threadId,i)=>({daemonSeq:i+1,threadOrigin:{direction:'from',threadId,title:'Bundled'}}));
+  const gate = Promise.withResolvers(), lost = [];
+  const projection = createAssistantThreadLabels({
+    cc:{threadScopeGet:async()=>scope,async threadShow() {await gate.promise; throw {code:'thread_unavailable'};}},
+    primary:()=>stream, items:()=>items, visibleItems:()=>items, readBrowse:async()=>rows,
+    getInventory:()=>({}), onChange(){}, onDenied(id) {
+      lost.push(id);
+      items = items.filter(item=>item.threadOrigin.threadId !== id);
+      projection.acceptHistory(stream,[],2);
+    },
+  });
+  projection.acceptHistory(stream,items.map(item=>({daemon_seq:item.daemonSeq})),1);
+  const pending = projection.request();
+  await new Promise(resolve=>setImmediate(resolve));
+  gate.resolve();
+  await pending;
+  assert.deepEqual(lost.sort(),[a,b]);
+  assert.equal(projection.labels().size,0);
 });

@@ -120,4 +120,4 @@ function setLaneHue(element, key) {
   else element.style?.removeProperty('--thread-lane-color');
 }
 
-module.exports = { readFiling, filingHue, createFilingFreshness, setLaneHue };
+module.exports = { readFiling, filingHue, laneHue, createFilingFreshness, setLaneHue };

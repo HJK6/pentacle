@@ -59,15 +59,19 @@ test('only an exact primary history request returns private origin evidence and 
   assert.equal(result.originEvents[0].text, undefined);
   for (const event of [...client._events, ...forwarded.flatMap(value => value.events || [])])
     assert.equal(event.raw?.thread_origin, undefined);
-  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded.length, 0, 'the host must not push bare rows before the answer');
+  assert.deepEqual(result.events.map(row => row.daemon_seq), frame.events.map(row => row.daemon_seq));
+  assert.ok(result.events.every(row => !row.raw?.thread_origin));
   const refresh = await client.requestStreamEvents({ streamId: frame.stream_id, includeThreadOrigins: true, originsOnly: true });
   assert.deepEqual(refresh.originEvents, result.originEvents);
   assert.equal(refresh.nextBeforeDaemonSeq, result.nextBeforeDaemonSeq);
-  assert.equal(forwarded.length, 1, 'an origin refresh does not send the page again');
+  assert.equal(forwarded.length, 0, 'an origin refresh does not send the page again');
+  assert.equal(refresh.events, undefined);
   sent.pop();
   const plain = await client.requestStreamEvents({ streamId: frame.stream_id });
   assert.equal(sent[1].include_thread_origins, undefined);
   assert.equal(plain.originEvents, undefined);
+  assert.equal(forwarded.length, 1, 'an ordinary history request still gets its push');
   const recovered = await client.requestStreamEvents({ streamId: frame.stream_id, generation: frame.session_generation, includeThreadOrigins: true });
   assert.equal(sent[2].include_thread_origins, undefined);
   assert.equal(recovered.originEvents, undefined);
@@ -101,4 +105,24 @@ test('ordinary live frames and shared host event cache discard origin metadata',
     assert.equal(row.text,event.text);
   }
   assert.ok(event.raw.thread_origin,'source remains available for exact authorized history proof');
+});
+
+test('an incomplete final history answer suppresses evidence from earlier chunks and keeps ordinary rows', async t => {
+  const reader = new client.constructor();
+  t.after(() => reader.destroy());
+  const page = require('./fixtures/assistant-thread-origin-wire.json')[6];
+  reader._sessions = [{ stream_id: page.stream_id, session_kind: 'assistant_composite', session_generation: page.session_generation }];
+  reader.connected = true;
+  reader._ws = { readyState: 1, terminate() {}, send(raw) {
+    const { request_id } = JSON.parse(raw);
+    reader._handleCommandResponse({ ...structuredClone(page), request_id, type: 'request_stream_events.chunk' });
+    reader._handleCommandResponse({ ...page, request_id, type: 'request_stream_events.ok', events: [], thread_origins_incomplete: true });
+  } };
+  const pushed = [];
+  const result = await reader.requestStreamEvents({ streamId: page.stream_id, includeThreadOrigins: true }, frame => pushed.push(frame));
+  assert.equal(result.threadOriginsIncomplete, true);
+  assert.equal(result.originEvents, undefined);
+  assert.equal(result.events.length, page.events.length);
+  assert.equal(pushed.length, 0);
+  assert.doesNotMatch(JSON.stringify([result.events, reader._events]), /thread_origin/);
 });

@@ -3,6 +3,7 @@ import {
   mutatePentacleEventBuckets,
   applyPentacleEvent,
   applyFetchedStreamEvents,
+  decodeThreadOrigin,
   replaceThreadOrigins,
   applyPentacleWorkingState,
   applyPentacleHostStatus,
@@ -44,6 +45,7 @@ import {
 } from './chat_reconnect_replay';
 import type {
   PentacleStreamState,
+  ThreadOriginWithdrawal,
   PentacleEvent,
   PentacleHostStatus,
   PentacleSessionSummary,
@@ -59,6 +61,13 @@ import type {
 } from 'pentacle-chat-core';
 
 type RawFrame = { type?: string; [key: string]: unknown };
+type OriginProjection = { page: readonly PentacleEvent[]; publish: () => void };
+
+function plainEvent(event: PentacleEvent): PentacleEvent {
+  if (!event?.raw || typeof event.raw !== 'object' || !('thread_origin' in event.raw)) return event;
+  const { thread_origin: _private, ...raw } = event.raw;
+  return { ...event, raw };
+}
 
 export type PentacleLimit = {
   id: 'claude' | 'fable' | 'codex';
@@ -680,8 +689,8 @@ export class ChatStoreController {
     return count;
   }
 
-  private setState(next: PentacleStreamState): void {
-    if (next === this.state) return;
+  private setState(next: PentacleStreamState, beforeNotify?: () => void): void {
+    if (next === this.state) { beforeNotify?.(); return; }
     for (const streamId of Object.keys(this.workingElapsedAnchors)) {
       const previous = this.state.sessions.find(item => item.stream_id === streamId);
       const session = next.sessions.find(item => item.stream_id === streamId);
@@ -761,6 +770,7 @@ export class ChatStoreController {
     }
     for (const id of this.registeredSends.keys()) if (!next.optimisticSends?.[id]) this.registeredSends.delete(id);
     this.reconcileQueueEscapesAndNotices();
+    beforeNotify?.();
     this.notifyListeners();
   }
 
@@ -1678,12 +1688,12 @@ export class ChatStoreController {
     });
   }
 
-  replaceThreadOrigins(streamId: string, page: readonly PentacleEvent[] | null): void {
+  replaceThreadOrigins(streamId: string, page: readonly PentacleEvent[] | null, withdrawal?: ThreadOriginWithdrawal, publish?: () => void): void {
     if (this.disposed) return;
-    const next = replaceThreadOrigins(this.state, streamId, page);
+    const next = replaceThreadOrigins(this.state, streamId, page, withdrawal);
     // Losing the accepted origins loses the pushed states too: the next read carries them.
     const { [streamId]: dropped, ...kept } = next.messageDuties ?? {};
-    this.setState(!page && dropped ? { ...next, messageDuties: kept } : next);
+    this.setState(!page && !withdrawal && dropped ? { ...next, messageDuties: kept } : next, publish);
   }
 
   /**
@@ -1692,7 +1702,7 @@ export class ChatStoreController {
    * or non-read-path frame types are ignored (no-op), keeping this purely
    * additive. Returns the resulting state.
    */
-  applyFrame(frame: RawFrame | null | undefined): PentacleStreamState {
+  applyFrame(frame: RawFrame | null | undefined, projection?: OriginProjection): PentacleStreamState {
     if (this.disposed || !frame || typeof frame !== 'object') return this.state;
     const type = frame.type;
 
@@ -1713,7 +1723,7 @@ export class ChatStoreController {
       // has no close/optimistic state) and no optimistic reconciliation side
       // effects beyond what the reducer does with an empty optimistic set.
       const next = applySnapshotWithOptimisticReconciliation(this.state, {
-        events: frame.events as PentacleEvent[] | undefined,
+        events: Array.isArray(frame.events) ? frame.events.map(plainEvent) : undefined,
         drafts: frame.drafts as Record<string, PentacleEvent> | undefined,
         hosts: frame.hosts as Record<string, PentacleHostStatus> | undefined,
         machine_stats: frame.machine_stats as Record<string, PentacleMachineStats> | undefined,
@@ -1770,7 +1780,8 @@ export class ChatStoreController {
       // client row, keep the server event, prune the optimistic). Every other
       // event applies plainly. The reconciliation path is a safe superset: with
       // no optimistic sends it falls back to applyPentacleEvent (no-op match).
-      const event = frame.event as PentacleEvent;
+      const wire = frame.event as PentacleEvent;
+      const event = plainEvent(wire);
       // Phase 6b: snapshot the per-stream persisted count ONLY when the harness
       // diagnostics hook is installed. In production (hook null) we skip this
       // entirely — no extra work on the hot read path.
@@ -1787,7 +1798,10 @@ export class ChatStoreController {
         if (summary && summary.last_text === event.text && summary.last_kind === event.kind
             && summary.last_event_at === event.timestamp) this.summaryOwners.delete(event.stream_id);
       }
-      this.setState(next);
+      const proof = frame.thread_origins_v1 === true && projection?.page[0] === wire && decodeThreadOrigin(wire);
+      if (proof && proof.direction === 'from' && proof.title) {
+        this.setState(replaceThreadOrigins(next, event.stream_id, [wire]), projection?.publish);
+      } else this.setState(next);
       if (hook) {
         const afterCount = this.countEventsForStream(event.stream_id);
         const persistedDelta = afterCount - beforeCount;
@@ -1810,7 +1824,8 @@ export class ChatStoreController {
       // empty transcript — just the session-summary fallback divider.
       let next = this.state;
       const remaining: PentacleEvent[] = [];
-      for (const event of frame.events as PentacleEvent[]) {
+      for (const wire of frame.events as PentacleEvent[]) {
+        const event = plainEvent(wire);
         const id = event.optimistic_id;
         const original = id && (next.optimisticSends?.[id]?.stream_id === event.stream_id
           || next.events.some(prior => prior.optimistic_id === id && prior.stream_id === event.stream_id));
@@ -1822,9 +1837,14 @@ export class ChatStoreController {
           next = applyPentacleEvent(next, event);
         } else remaining.push(event);
       }
-      this.setState(applyFetchedStreamEvents(next, remaining, {
+      next = applyFetchedStreamEvents(next, remaining, {
         requestedStreamId: typeof frame.stream_id === 'string' ? frame.stream_id : undefined,
-      }));
+      });
+      // Both reductions precede the first notification, including for the
+      // optimistic USER reconciliation path above. A raw frame cannot opt in.
+      if (projection && typeof frame.stream_id === 'string')
+        next = replaceThreadOrigins(next, frame.stream_id, projection.page);
+      this.setState(next, projection?.publish);
       return this.state;
     }
 
