@@ -199,7 +199,7 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                     assert direction(ordinary) == {}
                     assert all("thread" not in event.get("raw", {}) for event in ordinary)
                     # The stored publication has legacy raw.thread provenance and
-                    # optional origin metadata must never ride a live frame.
+                    # a scoped reader must never receive its origin on a live frame.
                     publication_event = next(event for event in tagged if event["message_id"] == pub)
                     contaminated = {**publication_event, "raw": {**publication_event["raw"],
                         "thread": {"id": first, "title": "Private origin title"}}}
@@ -290,7 +290,8 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                 h.composite.broadcast.reset_mock()
                 await rpc(h, "tag.add", **subject, tag="thread:" + other)
                 h.composite.broadcast.assert_any_await(
-                    {"type": "assistant.thread_origins.changed", "stream_id": COMPOSITE_CHAT})
+                    {"type": "assistant.thread_origins.changed", "stream_id": COMPOSITE_CHAT,
+                     "affected_seqs": [classified["event_id"]]})
                 assert direction(await history(client, include_thread_origins=True)) == {
                     "classified": {"direction": "for", "thread_ids": [first, other]},
                     pub: expected[pub]}
@@ -616,7 +617,11 @@ def test_home_association_cli_migration_rotation_and_exact_retry(tmp_path, monke
                 key = "publication:" + published["publication_key"]
                 result = await history(client, include_thread_origins=True, limit=1)
                 assert len(result) == 1 and result[0]["message_id"] == key
-                assert {**changed, "refresh_only": True} in list(map(json.loads, client.received[start:]))
+                assert notices(start) == [{**changed, "refresh_only": True, "publication_seq": result[0]["daemon_seq"]}]
+                live, = [frame for frame in map(json.loads, client.received[start:])
+                         if frame.get("type") == "chat.event" and frame["event"]["message_id"] == key]
+                assert live["thread_origins_v1"] is True
+                assert direction([live["event"]]) == direction(result)
                 assert direction(result)[key] == {"direction": "from", "thread_id": first, "title": "First",
                     "parent": {"stream_id": COMPOSITE_CHAT, "message_id": "new-home", "daemon_seq": row["event_id"],
                                "preview": " ".join(body.split())[:159] + "…"}}
@@ -637,7 +642,7 @@ def test_home_association_cli_migration_rotation_and_exact_retry(tmp_path, monke
                 start = len(client.received)
                 assert (await about_cli(h, SEAT_A, "classify", *clear))["revision"] == 2
                 assert key not in direction(await history(client, include_thread_origins=True))
-                assert changed in list(map(json.loads, client.received[start:]))
+                assert {**changed, "affected_seqs": [result[0]["daemon_seq"]]} in notices(start)
                 retry_start = len(client.received)
                 assert (await about_cli(h, SEAT_A, "publish", *answer))["duplicate"]
                 assert key not in direction(await history(client, include_thread_origins=True))
@@ -696,6 +701,7 @@ def test_home_multi_parent_keeps_independent_answer_label(tmp_path, monkeypatch)
             return {"delivery": "landed"}
 
         h.composite.dispatch = deliver
+        h.composite.broadcast = h.server.broadcast
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
         async with clients(h, tmp_path) as devices:
             async with operator(h, devices[0][1]) as client:
@@ -763,6 +769,18 @@ def test_home_multi_parent_keeps_independent_answer_label(tmp_path, monkeypatch)
                         "publication:" + plain_answer["request_id"]: {
                             **answer_origin, "parent": {"stream_id": COMPOSITE_CHAT, "message_id": "plain-home",
                                                        "daemon_seq": plain["event_id"], "preview": "Unlabelled Home"}}}
+                    # Replacing inheritance with the same explicit destination
+                    # leaves the answer and its quote untouched.
+                    post = "publication:" + plain_answer["request_id"]
+                    start = len(client.received)
+                    same = dict(correction, request_id="same-destination", expected_revision=0,
+                                inputs={post: {"about_thread_ids": [first]}})
+                    assert (await desk("assistant.classify", **same))["revision"] == 1
+                    assert direction(await history(client, include_thread_origins=True))[post]["thread_id"] == first
+                    assert [f for f in map(json.loads, client.received[start:])
+                            if f["type"] == "assistant.thread_origins.changed"] == [
+                        {"type": "assistant.thread_origins.changed", "stream_id": COMPOSITE_CHAT, "refresh_only": True}]
+
                     # Revoke one destination between candidate and confirm reads.
                     original = h.store.read_feature
                     revoked = False

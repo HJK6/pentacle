@@ -95,3 +95,38 @@ test('a Home publication has a display title only on accepted history', () => {
       {direction:'from',threadId:c});
   }
 });
+
+test('scoped corrections revoke only named occurrences and linked quotes, keeping the independent title and color', () => {
+  const stream = 'fixture:assistant', other = 'thr-' + 'd'.repeat(32);
+  const session = { stream_id: stream, host: 'fixture', provider: 'composite', session_name: 'assistant',
+    session_kind: 'assistant_composite', last_event_at: '', last_text: '', last_kind: '', draft: '',
+    pending: false, working: false, online: true };
+  const row = (daemon_seq: number, kind: string, thread_origin: object) => ({
+    ...session, daemon_seq, message_id: 'p' + daemon_seq, kind, text: 'Row ' + daemon_seq,
+    timestamp: '2026-12-23T07:00:00Z', publish_kind: 'prose', raw: { assistant_composite: true, thread_origin },
+  });
+  const parent = { stream_id: stream, daemon_seq: 1, message_id: 'p1', preview: 'One line' };
+  const origin = { direction: 'from', thread_id: c, title: 'Reading plan', color_key: 'violet' };
+  const events = [
+    row(1, 'USER', { direction: 'for', thread_id: c }),
+    { ...row(2, 'ASSIST_TEXT', { ...origin, parent }), reply_to_message_id: 'p1' },
+    row(3, 'ASSIST_TEXT', origin),
+    row(4, 'ASSIST_TEXT', { ...origin, thread_id: other, title: 'Another plan' }),
+    row(5, 'USER', { direction: 'for', thread_ids: [c, other] }),
+  ] as unknown as core.PentacleEvent[];
+  let state = core.applyFetchedStreamEvents({ ...core.initialPentacleStreamState, sessions: [session] } as core.PentacleStreamState,
+    events, { requestedStreamId: stream });
+  state = core.replaceThreadOrigins(state, stream, events);
+  const get = (seq: number) => core.selectSessionDetail(state, stream, {visibleCount:'all', emitRenderTelemetry:false})!
+    .transcriptItems.find(item => item.daemonSeq === seq)?.threadOrigin;
+  assert.equal((get(2) as any)?.parent.preview, parent.preview);
+  assert.ok(state.events.every(event => !event.raw?.thread_origin));
+  state = core.replaceThreadOrigins(state, stream, null, { sequences: new Set([1, 3]) });
+  assert.equal(get(1), undefined);
+  assert.deepEqual(get(2), { direction: 'from', threadId: c, title: origin.title, colorKey: 'violet' });
+  assert.equal(get(3), undefined);
+  state = core.replaceThreadOrigins(state, stream, null, { threadId: c });
+  assert.equal(get(2), undefined);
+  assert.deepEqual(get(4), { direction: 'from', threadId: other, title: 'Another plan', colorKey: 'violet' });
+  assert.deepEqual(get(5), { direction: 'for', threadIds: [other] });
+});

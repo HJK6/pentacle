@@ -1,14 +1,13 @@
-"""Optional, read-time directions on the primary assistant's authorized history."""
+"""Optional, read-time directions on the primary assistant's authorized publications and history."""
 
 import hashlib
 import json
-import sqlite3
 
 from _shared.advisor_rule import OPERATOR_ORIGIN
-from retention import RetentionError
 import thread_direct
 import thread_home
 import thread_home_route
+import thread_organization
 import thread_record
 import thread_registry
 import thread_tags as tags
@@ -265,11 +264,14 @@ def _inherited_thread(conn, stream, message, sequence, payload):
     return identity
 
 
-def _publication(conn, stream, message, sequence):
+def _publication(conn, stream, message, sequence, *, occurrence=None):
     proof = _publication_proof(conn, stream, message, sequence)
     if proof is None:
         return None
     row, payload, event = proof
+    if occurrence is not None and any(occurrence.get(key) != event.get(key)
+                                      for key in ("text", "publish_kind", "reply_to_message_id")):
+        return None
     identity, writer = payload.get("thread_id"), payload.get("published_by")
     raw = event["raw"]
     if _home_publication(conn, stream, message, sequence, proof):
@@ -291,9 +293,37 @@ def _publication(conn, stream, message, sequence):
     return result
 
 
+def affected_sequences(conn, stream, messages):
+    """Scope a withdrawal to the changed inputs, posts and inherited answers."""
+    rows = set()
+    for message in messages:
+        if message.startswith("publication:"):
+            row = conn.execute(f"SELECT event_id FROM {tags.PUBLICATION_TABLE} WHERE stream_id=? AND publication_key=?",
+                               (stream, message.removeprefix("publication:"))).fetchone()
+        else:
+            row = tags.history_query(conn, f"SELECT event_id FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
+                                     (stream, message)).fetchone()
+            # A Home answer can inherit its only destination from a group of
+            # inputs. Independently addressed publications keep their name.
+            rows.update(r[0] for r in conn.execute(f"""
+                SELECT p.event_id FROM {tags.PUBLICATION_TABLE} p
+                WHERE p.stream_id=? AND p.reply_to_message_id=?
+                AND (p.merged_into_event_id IS NOT NULL OR {thread_home.HOME_PUBLICATION})
+                AND NOT EXISTS (SELECT 1 FROM v2_assistant_thread_links l
+                                WHERE l.stream_id=p.stream_id AND l.event_id=p.event_id
+                                AND l.message_id LIKE 'publication:%')""", (stream, message)))
+        if not row or not row[0]:
+            return None
+        rows.add(row[0])
+        if len(rows) > 500:
+            return None
+    return sorted(rows)
+
+
 def _annotate(conn, stream, page):
     thread_registry.require_enabled(conn)
     result = []
+    display = {}
     for event in page:
         identity, sequence = event.get("message_id"), event.get("daemon_seq")
         origin = None
@@ -306,17 +336,23 @@ def _annotate(conn, stream, page):
                     if current and current["duty"]["state"] and origin.get("thread_id") == current["duty"]["thread_id"]:
                         origin["duty"] = {key: current["duty"][key] for key in ("state", "revision")}
                 elif event.get("kind") == "ASSIST_TEXT":
-                    origin = _publication(conn, stream, identity, sequence)
+                    origin = _publication(conn, stream, identity, sequence, occurrence=event)
                     if origin:
-                        # The publication proves the destination. Its saved name can be obsolete.
-                        current = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?",
-                                               (stream, origin["thread_id"])).fetchone()
-                        if current:
-                            origin["title"] = thread_registry._title(current["title"])
-            except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
-                    sqlite3.Error, RetentionError):
-                # A malformed or unavailable proof concerns only this occurrence.
-                pass
+                        # Only a proven destination can supply a name and edge. Share
+                        # its registry lookup within this read, never across readers.
+                        key = origin["thread_id"]
+                        if key not in display:
+                            current = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?",
+                                                   (stream, key)).fetchone()
+                            filing = thread_organization.filing(conn, key)
+                            display[key] = {"title": thread_registry._title(current["title"])}
+                            if filing["home_lane"]:
+                                display[key]["color_key"] = filing["color_key"]
+                        origin.update(display[key])
+            except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+                # Malformed proof invalidates only this occurrence. A storage
+                # error instead makes the page's proof incomplete.
+                origin = None
         result.append({**event, "raw": {**event["raw"], "thread_origin": origin}}
                       if origin and isinstance(event.get("raw"), dict) else event)
     return result

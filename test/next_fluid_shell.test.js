@@ -3979,6 +3979,130 @@ for (const bound of [true, false]) {
   });
 }
 
+for (const path of ['live', 'history', 'reconnect', 'incomplete refresh', 'origin timeout', 'socket recovery', 'scoped withdrawal']) {
+  test('Home publication label on every mounted paint during ' + path, async t => {
+    const bundle = require('esbuild').buildSync({
+      entryPoints:[require.resolve('../renderer/src/chat_store_controller.ts')],
+      bundle:true, format:'iife', globalName:'storeModule', platform:'node', write:false,
+    }).outputFiles[0].text;
+    const {ChatStoreController} = new Function('require', bundle + '\nreturn storeModule;')(require);
+    const store = new ChatStoreController();
+    const client = new (Object.getPrototypeOf(require('../main/chat_stream_client')).constructor)();
+    t.after(() => { client.destroy(); store.dispose(); });
+    const stream = 'fixture:assistant', id = threadWire.show.thread_id, title = 'Reading plan';
+    const session = {stream_id:stream, session_kind:'assistant_composite', session_generation:'one',
+      title:'Assistant', visibility:'default', provider:'composite', host:'fixture', session_name:'assistant', online:true};
+    const event = {...session, daemon_seq:11, message_id:'publication:11', kind:'ASSIST_TEXT',
+      timestamp:'2026-12-23T07:00:00Z', text:'The outline is ready.', publish_kind:'prose',
+      raw:{assistant_composite:true, publish_kind:'prose', thread_origin:{direction:'from',thread_id:id,title,color_key:'violet'}}};
+    const waiting = Promise.withResolvers(), browse = Promise.withResolvers();
+    const requests = [];
+    let incomplete = false, epoch = 1, open = true, namespace = 'a'.repeat(64), disconnect, reconnect;
+    client._sessions = [session];
+    client.connected = true;
+    client.requestStreamEventsRaw = async args => {
+      requests.push(args);
+      return {ok:true, stream_id:stream, session_generation:'one', complete:!incomplete || path === 'origin timeout',
+        thread_origins_incomplete:incomplete && path === 'origin timeout',
+        events:path === 'live' ? [] : incomplete ? [{...event,raw:{assistant_composite:true}}] : [event]};
+    };
+    const shell = openShell(t,1080,null,false,window => {
+      useRealChatView(window);
+      homeGeometry(window);
+      window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+      window.PentacleChatStore = store;
+      Object.assign(window.cc, {
+        getChatStreamState:async()=>({connected:true, sessions:[session], events:[]}),
+        onDisconnect: fn => { disconnect = fn; }, onReconnect: fn => { reconnect = fn; },
+        webConnectionState: () => ({ open, epoch }),
+        threadScopeGet:async()=>open ? {namespace,connectionGeneration:String(epoch)} : null,
+        threadList:()=>browse.promise, threadShow:()=>browse.promise,
+        async requestStreamEvents(args) {
+          const result = await client.requestStreamEvents(args, frame => shell.frame(frame));
+          if (path === 'history') await waiting.promise;
+          return result;
+        },
+      });
+    });
+    const inner = shell.$('[data-pane=assistant] .thread-inner');
+    const seen = [];
+    function sample() {
+      if (!inner.textContent.includes(event.text)) return;
+      const edge = inner.querySelector('.assistant-thread-reply');
+      const name = edge?.querySelector('[data-assistant-thread-open]')?.title;
+      if (!seen.length || seen.at(-1) !== name) seen.push(name);
+    }
+    const observer = new shell.window.MutationObserver(sample);
+    observer.observe(inner, {childList:true, subtree:true, attributes:true});
+    t.after(() => observer.disconnect());
+    await eventually(()=>requests.length);
+    await flush();
+    if (path === 'live') client._forwardFrame({type:'chat.event', thread_origins_v1:true, event}, shell.frame);
+    waiting.resolve();
+    await eventually(()=>inner.textContent.includes(event.text));
+    await flush();
+    sample();
+    if (path === 'reconnect') {
+      shell.frame({type:'__reconnect',generation:1,next_generation:2});
+      sample();
+    }
+    if (path === 'live') {
+      const count = requests.length;
+      shell.frame({type:'assistant.thread_origins.changed',stream_id:stream,refresh_only:true,publication_seq:11});
+      await flush();
+      assert.equal(requests.length, count, 'a proven live publication needs no repair');
+      shell.frame({type:'assistant.thread_origins.changed',stream_id:stream,refresh_only:true,publication_seq:12});
+      await eventually(() => requests.length > count);
+    }
+    if (path === 'socket recovery') {
+      open = false; disconnect({epoch, localNamespace:namespace, revoked:false});
+      sample();
+      const count = requests.length;
+      open = true; epoch++; reconnect({epoch});
+      await eventually(() => requests.length > count);
+      sample();
+    }
+    if (path === 'incomplete refresh' || path === 'origin timeout') {
+      incomplete = true;
+      const count = requests.length;
+      shell.frame({type:'assistant.thread_origins.changed',stream_id:stream,refresh_only:true});
+      await eventually(()=>requests.length > count);
+    }
+    await flush();
+    sample();
+    assert.deepEqual(seen,[title]);
+    assert.match(inner.querySelector('.assistant-thread-reply').getAttribute('style'), /#b59eff/);
+    assert.ok(store.getState().events.every(row => !row.raw?.thread_origin));
+    assert.equal(inner.querySelector('[data-assistant-thread-reply]'),null);
+    if (path === 'socket recovery') {
+      namespace = 'b'.repeat(64);
+      shell.frame({type:'pong'});
+      await eventually(() => !inner.querySelector('[data-assistant-thread-open]'));
+      assert.equal(store.selectSessionDetail(stream).transcriptItems.some(item => item.threadOrigin), false);
+    }
+    if (path === 'scoped withdrawal') {
+      const other = 'thr-' + 'd'.repeat(32);
+      for (const [seq, key] of [[12,id],[13,other]]) {
+        const publication = {...event,daemon_seq:seq,message_id:'publication:'+seq,text:'Publication '+seq,
+          raw:{...event.raw,thread_origin:{...event.raw.thread_origin,thread_id:key,title:key===id?title:'Other plan'}}};
+        client._forwardFrame({type:'chat.event', thread_origins_v1:true, event:publication}, shell.frame);
+      }
+      const links = () => [...inner.querySelectorAll('[data-assistant-thread-open]')].map(node => node.dataset.assistantThreadOpen);
+      assert.deepEqual(links(), [id,id,other]);
+      incomplete = true;
+      shell.frame({type:'assistant.thread_origins.changed',stream_id:stream,affected_seqs:[11]});
+      assert.deepEqual(links(), [id,other]);
+      await flush();
+      shell.frame({type:'assistant.thread_origins.changed',stream_id:stream,affected_thread_id:id});
+      assert.deepEqual(links(), [other]);
+      await flush();
+      assert.deepEqual(links(), [other]);
+      shell.frame({type:'assistant.thread_origins.changed',stream_id:stream,affected_seqs:[]});
+      assert.deepEqual(links(), []);
+    }
+  });
+}
+
 test('Home publication stays named during refresh and renames once before a real denial', async t => {
   const stream = 'fixture:assistant', id = threadWire.show.thread_id;
   const scope = {namespace:'a'.repeat(64),connectionGeneration:'1'};

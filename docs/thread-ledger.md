@@ -1500,15 +1500,16 @@ shipment evidence rules in [Assistant owed items](assistant-owed-items.md#direct
 
 Each post adds one assistant line to the chat and one entry on the thread
 timeline. It sends no input or notification to the front desk and no push.
-The event carries the lead in `raw.actor_stream_id`, the seat and generation
+The stored event carries the lead in `raw.actor_stream_id`, the seat and generation
 in `raw.published_by` and the thread's `id` and current `title` in `raw.thread`.
 
 Supply a string thread ID, a key of one to 120 characters without whitespace,
 a nonempty message and optionally a boolean `status`. The command returns
 `publication_key`, `event_id` and `duplicate`. To retry, use the same key, text
 and kind on the same thread. The daemon checks the current assignment again,
-then broadcasts the original event with its original title and ID. The
-preview and timeline stay unchanged. A new lead must choose a fresh key.
+then rebroadcasts the original occurrence. The stored title stays unchanged.
+Authorized readers see the current verified name on the wire. The preview
+and timeline stay unchanged. A new lead must choose a fresh key.
 
 After transport authentication, the first applicable refusal wins in this order.
 
@@ -2274,8 +2275,8 @@ sequence. A user input has `direction: "for"` and ordered distinct accessible
 ordinary `thread_ids`. The legacy `thread_id` scalar is present only for a
 genuine sole destination (legacy ordinary single origins may contain just that
 scalar). A publication with `direction: "from"` has one `thread_id`. Its
-authorized history row can also include `title`, the current registry name
-of that same ordinary thread. Clients use the ID as the link. They can show
+authorized row can also include `title`, the current registry name of
+that same ordinary thread, and `color_key` from its filed home lane. Clients use the ID as the link. They can show
 the name and Open immediately, while a separate read checks the reply
 destination. A title never grants permission to reply. Older rows without
 a title continue to use the separate lookup.
@@ -2314,24 +2315,31 @@ link, with an empty array to clear it. No dispatch ID is needed for this mode.
 A stale revision or changed retry payload is refused. A replay returns its
 original receipt without reapplying the association.
 
-The authorized primary operator receives metadata-free
-`assistant.thread_origins.changed` with `stream_id` after a committed
-classification or correction, an explicit publication or a relevant ledger
-change. A publication also arrives through the existing `chat.event`.
-Only the opted-in history response supplies its origin and name. Clients
-read the loaded history windows again using the existing exclusive
-`before_daemon_seq` and limit. A fresh accepted event replaces its optional
-origin entirely, including omission after clearance or access loss.
+For a registered, unscoped primary operator the socket writer verifies
+each live publication against its saved occurrence and current audience.
+A successful `chat.event` projection has `thread_origins_v1: true` and
+the same `event.raw.thread_origin` as history. This is a single-occurrence
+read for this connection. Shared frames, snapshots and stored events carry
+no display authority. A client accepts the marked origin only from its
+current authenticated primary connection, together with the exact event.
+Older servers can still send an unmarked publication.
 
-An explicit `refresh_only: true` lets clients keep the last authorized
-label until the replacement history arrives. They discard older pending
-results. A rename, lane move or additional publication can use this flag.
-For an ordinary filing the ledger compares existing thread tags and Home
-links inside the write transaction. Replacing a link or making a previously
-unique destination ambiguous requires immediate withdrawal, even on a
-first classification.
-Without this flag, clients retire the evidence immediately. A refusal,
-redacted overview or change of reader also removes the affected labels.
+After classification, correction, publication or a relevant ledger change,
+the operator receives `assistant.thread_origins.changed` with `stream_id`.
+An explicit `refresh_only: true` preserves existing evidence during recheck.
+When it names a `publication_seq` already delivered with proof, a client can
+skip the compatibility refresh for that publication.
+A nonempty `affected_seqs` list scopes a withdrawal to those event sequences
+and their dependent quotes. A merge of a visible ordinary thread names only
+its source in `affected_thread_id`. Undo requests a refresh. Older clients can
+treat either scoped withdrawal as an unscoped withdrawal. A withdrawal of unknown scope retires all evidence.
+
+Clients discard superseded reads. A final `request_stream_events.ok` with
+`thread_origins_incomplete: true` means optional proof could not be completed,
+for example after a timeout or frame limit. The history can still be read.
+This result cannot revoke or replace a previously verified label. A complete
+verified response can replace or withdraw the exact occurrence's origin.
+Loss of access or a different reader retires the affected proof immediately.
 An ordinary lane inventory update can change the decoration without
 requiring another history request.
 The signal also follows a rename and a move to another home lane, but not a

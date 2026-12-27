@@ -49,6 +49,18 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
   const encodeSessionList = createSessionListEncoder();
   let nextSenderId = 1;
 
+  // An open tab cannot silently exchange its reader for another namespace.
+  // The authority checks the actual sender again immediately before delivery.
+  function originReader(connection) {
+    const current = authorizeThreadOrigins?.(connection.event);
+    if (typeof current !== 'function') return null;
+    if (current.namespace) {
+      connection.originNamespace ||= current.namespace;
+      if (connection.originNamespace !== current.namespace) return null;
+    }
+    return current;
+  }
+
   function rawSend(socket, payload) {
     try {
       socket.send(JSON.stringify(payload));
@@ -160,21 +172,23 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
         const wantsOrigins = history && args[0]?.includeThreadOrigins === true;
         // The host uses one daemon operator connection for all Web sockets.
         // Only the requesting, currently authorized Web operator may opt in.
-        const originsCurrent = wantsOrigins ? authorizeThreadOrigins?.(connection.event) : null;
-        if (wantsOrigins && typeof originsCurrent !== 'function') {
-          args[0] = { ...args[0], includeThreadOrigins: false };
-        }
+        const paired = wantsOrigins && args[0].atomicThreadOrigins === true;
+        const originsCurrent = wantsOrigins ? originReader(connection) : null;
+        if (wantsOrigins) args[0] = { ...args[0], includeThreadOrigins: !!originsCurrent, atomicThreadOrigins: paired };
         let result = await entry.handler(connection.event, ...args);
-        if (history && result && Object.hasOwn(result, 'originEvents')) {
+        if (history && result && (paired || Object.hasOwn(result, 'originEvents'))) {
           if (connections.get(socket) !== connection || !authorizedSenders.has(connection.sender)) return undefined;
-          if (typeof originsCurrent !== 'function' || originsCurrent() !== true) {
+          if (!originsCurrent || originsCurrent() !== true) {
             const { originEvents: _privateOrigins, ...ordinary } = result;
-            result = ordinary;
+            result = paired ? { ...ordinary, threadOriginsDenied: true } : ordinary;
+          } else if (paired && originsCurrent.namespace) {
+            result = { ...result, threadOriginNamespace: originsCurrent.namespace };
           }
         }
         if (entry.mode === 'send') return undefined;  // fire-and-forget, like ipcRenderer.send
         if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
           if (connections.get(socket) !== connection || !authorizedSenders.has(connection.sender)) return undefined;
+          if (method === 'thread-scope:get' && result?.namespace) connection.originNamespace ||= result.namespace;
           if (result != null && (typeof authorizeScopedResponse !== 'function'
             || !authorizeScopedResponse(connection.sender, method, args, result))) {
             return rawSend(socket, errorPayload(id, 'thread_unavailable', 'Thread scope unavailable'));
@@ -185,6 +199,14 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
       } catch (e) {
         if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
           if (connections.get(socket) !== connection || !authorizedSenders.has(connection.sender)) return undefined;
+          if (method === 'thread-ledger:show' && args[3] === 'refresh'
+            && ['thread_ledger_source_unavailable', 'server_overloaded'].includes(e?.error_code ?? e?.code)
+            && authorizeScopedResponse?.(connection.sender, method, args, null) === true)
+            return rawSend(socket, errorPayload(id, 'thread_read_interrupted', 'Thread read interrupted'));
+          if (method === 'thread-ledger:show' && args[3] === 'refresh'
+            && ['Stream disconnected', 'Chat stream is not connected'].includes(e?.error)
+            && authorizeScopedResponse?.(connection.sender, method, args, null) === true)
+            return rawSend(socket, errorPayload(id, 'disconnected', 'Thread read interrupted'));
           if ((['thread-ledger:show', 'thread-ledger:timeline', 'thread-ledger:threadSummary', 'thread-ledger:threadSource', 'thread-ledger:threadQuestion'].includes(method))
             && isCurrentCommandTimeout(e) && authorizeScopedResponse?.(connection.sender, method, args, null) === true)
             return rawSend(socket, errorPayload(id, 'thread_read_timeout', 'Thread read timed out'));
@@ -202,6 +224,15 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
         ? [browserSessionFrame(args[0]), ...args.slice(1)] : args;
       const list = event === 'chat-stream:frame' && args[0]?.type === 'session.inventory'
         && [...connections.values()].some(connection => connection.sessionListChanges) ? encodeSessionList(outward[0]) : null;
+      const type = event === 'chat-stream:frame' ? args[0]?.type : undefined;
+      const live = type === 'chat.event' && args[0];
+      let plain;
+      if (live?.event && (live.thread_origins_v1 || Object.hasOwn(live.event.raw || {}, 'thread_origin')
+        || (live.event.raw?.assistant_composite === true && live.event.raw.thread))) {
+        const { thread_origins_v1, threadOriginNamespace, originEvents, ...frame } = live;
+        const { thread_origin, thread, ...raw } = frame.event.raw || {};
+        plain = { ...frame, event: { ...frame.event, raw } };
+      }
       for (const [socket, connection] of connections) {
         if (list && connection.sessionListChanges) {
           const known = list.base !== null && connection.listVersion === list.base;
@@ -209,11 +240,26 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
           sendList(socket, { event, args: [known ? list.changes : list.full] });
           continue;
         }
-        const type = event === 'chat-stream:frame' ? args[0]?.type : undefined;
+        if (plain) {
+          const current = live.thread_origins_v1 === true && live.event.raw?.thread_origin && originReader(connection);
+          if (current && current() === true && connections.get(socket) === connection) {
+            rawSend(socket, { event, args: [{ ...plain, thread_origins_v1: true,
+              event: { ...plain.event, raw: { ...plain.event.raw, thread_origin: live.event.raw.thread_origin } },
+              ...(current.namespace && { threadOriginNamespace: current.namespace }) }] });
+          } else if (connections.get(socket) === connection) {
+            const lost = live.thread_origins_v1 === true && connection.originNamespace;
+            rawSend(socket, { event, args: [lost ? { ...plain, threadOriginsDenied: true } : plain] });
+          }
+          continue;
+        }
         if (['assistant.thread_origins.changed', 'message.duty'].includes(type)
           || (type === 'message.summary' && String(args[0].stream_id).startsWith('thread:'))) {
-          const current = authorizeThreadOrigins?.(connection.event);
-          if (typeof current !== 'function' || current() !== true) continue;
+          const current = originReader(connection);
+          if (typeof current !== 'function' || current() !== true) {
+            if (connection.originNamespace && connections.get(socket) === connection)
+              rawSend(socket, { event, args: [{ threadOriginsDenied: true }] });
+            continue;
+          }
         }
         rawSend(socket, { event, args: outward });
       }

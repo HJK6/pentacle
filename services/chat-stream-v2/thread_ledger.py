@@ -854,6 +854,16 @@ def _filing_links(conn, stream, messages):
     return links
 
 
+def _changed_origins(conn, stream, before, messages):
+    """Compare links under the writer lock, including a replay or a tag-only correction."""
+    if before is None:
+        return None
+    after = _filing_links(conn, stream, messages)
+    from assistant_thread_origins import affected_sequences
+    removed = {message for (message, kind), value in before.items() if after.get((message, kind)) != value}
+    return affected_sequences(conn, stream, removed)
+
+
 def _name_and_lane(conn, identity):
     if not isinstance(identity, str):
         return None  # The operation itself refuses it.
@@ -936,6 +946,24 @@ class ThreadLedger:
 
         return _authorized(self, stream, auth)
 
+    async def live_publication(self, event, auth):
+        """One stored occurrence on the feature reader. Never run a history sweep on a send."""
+        from assistant_thread_origins import _annotate, _authorized
+
+        stream = event["stream_id"]
+        if not _authorized(self, stream, auth):
+            return None
+        try:
+            # A reply may inherit its destination or quote an archived input.
+            # Only the archive-aware reader can prove the parent is unique.
+            # Keep the same single-occurrence budget, even behind a slow page.
+            annotated, = await self.store.read_feature(
+                lambda conn: _annotate(conn, stream, [event]),
+                slow=bool(event.get("reply_to_message_id")), deadline_s=0.25)
+        except (TimeoutError, OSError, ValueError, sqlite3.Error, RetentionError):
+            return None
+        return annotated if _authorized(self, stream, auth) else None
+
     async def read_assistant_thread_origins(self, stream, page, auth):
         from assistant_thread_origins import strip_origins, _authorized, _annotate
 
@@ -964,12 +992,16 @@ class ThreadLedger:
                     continue
                 current = confirmed.get((event["message_id"], event["daemon_seq"]), page[index])
                 checked = origin(current)
-                # A rename changes only the display name. Deliver the freshly proved
-                # name, but withdraw the origin if any other fact changed.
-                if checked and previous["direction"] == "from" and "title" in checked:
-                    previous = {**previous, "title": checked["title"]}
-                result[index] = current if previous == checked else page[index]
-        except (TimeoutError, OSError, ValueError, sqlite3.Error, RetentionError):
+                # A changed quote or filing must not take an independently
+                # proved name with it. Deliver only the new display facts.
+                same_post = (checked and previous["direction"] == checked["direction"] == "from"
+                             and previous["thread_id"] == checked["thread_id"] and "title" in checked)
+                result[index] = current if same_post or previous == checked else page[index]
+        except (TimeoutError, OSError, sqlite3.Error, RetentionError):
+            # Missing proof is not a successful withdrawal. Keep ordinary
+            # history usable for older clients and signal the gap separately.
+            return None
+        except ValueError:
             return page
         return result if _authorized(self, stream, auth) else page
 
@@ -1008,7 +1040,7 @@ class ThreadLedger:
         self, *, stream_id: str, dispatch_id: str, request_id: str, inputs: dict,
         actor_stream_id: str, actor_generation: str, defer_tag_filing=False, desk_binding=None,
     ) -> dict[str, Any]:
-        def _op(conn: sqlite3.Connection) -> tuple[dict[str, Any], bool]:
+        def _op(conn: sqlite3.Connection) -> tuple[dict[str, Any], list[int] | None]:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 thread_status_enforcement.require_desk(conn, self, inputs, actor_stream_id, actor_generation)
@@ -1027,43 +1059,67 @@ class ThreadLedger:
                                                   desk_binding=desk_binding))
                 # Compare under the writer lock. An added second destination can
                 # withdraw the unique parent of an already displayed answer.
-                preserved = before is not None and before.items() <= _filing_links(conn, stream_id, inputs).items()
+                removed = _changed_origins(conn, stream_id, before, inputs)
                 conn.commit()
-                return result, preserved
+                return result, removed
             except BaseException:
                 conn.rollback()
                 raise
-        result, preserved = await self.write(_op)
+        result, removed = await self.write(_op)
         if result.get("status") in {"committed", "replayed"}:
-            await self._notify_origins(refresh_only=preserved)
+            await self._notify_origins(removed)
         return result
 
     async def correct_assistant_classification(
         self, *, stream_id: str, dispatch_id: str, request_id: str, corrections: dict, expected_revision: int,
         actor_stream_id: str, actor_generation: str,
     ) -> dict[str, Any]:
-        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+        def _op(conn: sqlite3.Connection):
             conn.execute("BEGIN IMMEDIATE")
             try:
                 thread_status_enforcement.require_desk(conn, self, corrections, actor_stream_id, actor_generation)
+                before = _filing_links(conn, stream_id, corrections)
                 result = _correct_classification_conn(
                     conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
                     corrections=corrections, expected_revision=expected_revision, actor_stream_id=actor_stream_id,
                     actor_generation=actor_generation, now=_routing_iso_now(), ledger=self)
                 result.update(_filing_status_conn(conn, stream_id))
+                removed = _changed_origins(conn, stream_id, before, corrections)
                 conn.commit()
-                return result
+                return result, removed
             except BaseException:
                 conn.rollback()
                 raise
-        return await self.write(_op)
+        result, removed = await self.write(_op)
+        if result.get("status") == "corrected":
+            await self._notify_origins(removed)
+        return result
 
     async def correct_assistant_about(self, *, stream_id, request_id, inputs, expected_revision, actor, generation):
         def _op(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                return correct_about(conn, self, stream_id, request_id, inputs, expected_revision, actor, generation)
-        return await self.write(_op)
+                from assistant_thread_origins import _publication, home_event
+                message = next(iter(inputs), "")
+                post = isinstance(message, str) and message.startswith("publication:")
+                if post:
+                    # An explicit link can replace an inherited one without
+                    # changing the publication's actual destination.
+                    seq = home_event(conn, stream_id, message)
+                    before = seq and _publication(conn, stream_id, message, seq)
+                else:
+                    before = _filing_links(conn, stream_id, inputs)
+                result = correct_about(conn, self, stream_id, request_id, inputs, expected_revision, actor, generation)
+                if post:
+                    after = _publication(conn, stream_id, message, result["daemon_seq"])
+                    removed = [seq] if before and before != after else []
+                else:
+                    removed = _changed_origins(conn, stream_id, before, inputs)
+                return result, removed
+
+        result, removed = await self.write(_op)
+        await self._notify_origins(removed)
+        return result
 
     async def read_assistant_about(self, *, stream_id, message_id, actor, generation):
         def load(conn):
@@ -1271,15 +1327,16 @@ class ThreadLedger:
                 reason = "Thread changed. Refresh before deciding." if code == thread_rolling.STALE else str(exc)
                 raise VerbError(code, reason, thread_id=msg.get("thread_id")) from exc
             raise VerbError(code, str(exc)) from exc
-        if (action in {"thread.merge", "thread.merge.undo", "rebuild"}
+        if (action == "rebuild"
                 or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.KINDS, tags.ROLLING}):
             await self._notify_origins()
         return {"type": msg["type"] + ".ok", **result}
 
-    async def _notify_origins(self, *, refresh_only: bool = False):
-        notify_origins = getattr(self.composite, "notify_thread_origins_changed", None)
-        if notify_origins is not None:
-            await notify_origins(refresh_only=refresh_only)
+    async def _notify_origins(self, rows=None, *, thread_id=None):
+        """Empty scope preserves display. Unknown scope still fails closed."""
+        notify = getattr(self.composite, "notify_thread_origins_changed", None)
+        if notify is not None:
+            await notify(refresh_only=rows == [], affected_seqs=rows, affected_thread_id=thread_id)
 
     def advertise_reply(self, conn, item, auth, protocol):
         """Where an operator's reply to this thread can go now. Every send checks it again."""
@@ -1407,10 +1464,10 @@ class ThreadLedger:
                   if action == "thread.post" and "attachment_ids" in args else None)
 
         finished = []
-        tag_links_preserved = False
+        withdrawals = []
 
         def dispatch(conn, external=None):
-            nonlocal tag_links_preserved
+            nonlocal withdrawals
             if action in thread_home.READS:
                 stream = self.composite_stream
                 if action == thread_home.CENSUS:
@@ -1713,7 +1770,10 @@ class ThreadLedger:
                         raise ValueError("thread_question_context_invalid")
                     organization.link_context(conn, row, args["context"], self.composite_stream,
                                               self.questions_path, actor=actor)
-                tag_links_preserved = not prior_threads or prior_threads == _thread_destinations(conn, entry.subject)
+                # Publication tags never determine the saved writer's origin.
+                if sync and prior_threads and prior_threads != _thread_destinations(conn, entry.subject):
+                    from assistant_thread_origins import affected_sequences
+                    withdrawals = affected_sequences(conn, self.composite_stream, [entry.subject[2]])
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
@@ -1896,9 +1956,10 @@ class ThreadLedger:
 
         if action in WRITES:
             relabelled = False
+            merged = None
 
             def mutate(conn):
-                nonlocal relabelled
+                nonlocal relabelled, merged
                 try:
                     with ExitStack() as external, conn:
                         conn.execute("BEGIN IMMEDIATE")
@@ -1910,6 +1971,10 @@ class ThreadLedger:
                                 thread_work._external(external, self.questions_path, True)
                             except (sqlite3.Error, OSError) as exc:
                                 raise ValueError(thread_status_enforcement.UNAVAILABLE) from exc
+                        if action == "thread.merge":
+                            from assistant_thread_origins import _accessible
+                            if _accessible(conn, self.composite_stream, identity):
+                                merged = identity
                         before = _name_and_lane(conn, identity) if action in RELABELS else None
                         result = dispatch(conn, external)
                         relabelled = action in RELABELS and before != _name_and_lane(conn, identity)
@@ -1967,9 +2032,11 @@ class ThreadLedger:
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
             if action in {"tag.add", "tag.remove"}:
-                await self._notify_origins(refresh_only=tag_links_preserved)
-            elif relabelled:
-                await self._notify_origins(refresh_only=action in {"thread.rename", "thread.file"})
+                await self._notify_origins(withdrawals)
+            elif merged:
+                await self._notify_origins(thread_id=merged)
+            elif relabelled or action in {"thread.merge", thread_work.UNDO}:
+                await self._notify_origins([])
             if action == "thread.reply" and args.get("next_final") is True:
                 return result
             if action in thread_home_route.CHANGES or action == "setting.set" and result["name"] == tags.HOME_ROUTE:

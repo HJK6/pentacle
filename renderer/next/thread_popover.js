@@ -15,12 +15,12 @@ function createThreadPopover(cc) {
   const reviewAttempts = new Map();
   const browseListeners = new Set();
   const publishBrowse = change => { for (const listener of browseListeners) listener(change); };
-  function retireCache() {
+  function retireCache(kind = 'scope') {
     if (!cache) return;
     const previous = cache;
     unsubscribeCache?.(); unsubscribeCache = null; cache = null; filingScope = null; filings = null;
     previous.retire();
-    publishBrowse();
+    publishBrowse({ kind });
   }
   function filingsFor({ scope, connectionGeneration: generation }) {
     if (namespace !== scope || connectionGeneration !== generation) throw new Error('Thread scope unavailable');
@@ -41,10 +41,10 @@ function createThreadPopover(cc) {
     if (!scope || typeof scope.namespace !== 'string' || !/^[0-9a-f]{64}$/.test(scope.namespace) || typeof scope.connectionGeneration !== 'string'
       || !scope.connectionGeneration || (namespace && namespace !== scope.namespace)
       || (connection && (!connection.open || String(connection.epoch) !== scope.connectionGeneration))) {
-      if (ticket === scopeTicket) retireCache();
+      if (ticket === scopeTicket) retireCache(scope === undefined || connection?.open === false ? 'reset' : 'scope');
       return null;
     }
-    if (connectionGeneration && connectionGeneration !== scope.connectionGeneration) retireCache();
+    if (connectionGeneration && connectionGeneration !== scope.connectionGeneration) retireCache('reconnect');
     namespace = scope.namespace; connectionGeneration = scope.connectionGeneration;
     return scope;
   }
@@ -173,9 +173,12 @@ function createThreadPopover(cc) {
       return isCurrent() && reader.hasCachedList() ? reader.snapshot().list : null;
     } finally { reader.destroy(); }
   };
+  // The labels reader can discover an account change before another list
+  // read. Retire the same cache that owns open panels and first drafts.
+  mount.retireScope = () => retireCache();
   mount.subscribeBrowse = listener => { browseListeners.add(listener); return () => browseListeners.delete(listener); };
   mount.disconnect = (env, localNamespace, revoked) => {
-    retireCache();
+    retireCache(revoked ? 'scope' : 'reset');
     if (!revoked) return;
     reviewAttempts.clear();
     browseState = {};

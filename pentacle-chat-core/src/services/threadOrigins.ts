@@ -3,11 +3,11 @@ import { decodeMessageDuty } from './messageDuty';
 
 export type ThreadOrigin =
   | { direction: 'for'; threadIds: readonly string[]; duty?: { state: PentacleMessageDutyState | null; revision: number } }
-  | { direction: 'from'; threadId: string; title?: string; parent?: {
+  | { direction: 'from'; threadId: string; title?: string; colorKey?: string; parent?: {
       streamId: string; messageId: string; daemonSeq: number; preview: string;
     } };
 
-// Only the accepted history reducer sets this key. A raw wire event, restored
+// Only the authorized origin reducer sets this key. A raw wire event, restored
 // JSON or optimistic row alone cannot grant a label or quote.
 export const acceptedOrigin = Symbol('acceptedThreadOrigin');
 export type OriginEvent = PentacleEvent & { [acceptedOrigin]?: ThreadOrigin };
@@ -31,7 +31,9 @@ export function decodeThreadOrigin(event: PentacleEvent): ThreadOrigin | undefin
       !validId(origin.thread_id) || origin.thread_ids !== undefined) return;
   // A title is display evidence on a proven publication, never a reply grant.
   const title = origin.title;
+  const colorKey = origin.color_key;
   const label = { direction: 'from' as const, threadId: origin.thread_id,
+    ...(typeof colorKey === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(colorKey) && { colorKey }),
     ...(typeof title === 'string' && title.trim() && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(title) && { title }) };
   const p = origin.parent;
   const replies = event.reply_to_message_ids ?? event.raw.reply_to_message_ids;

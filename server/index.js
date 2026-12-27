@@ -546,7 +546,8 @@ async function main(argv = process.argv.slice(2), snapshot, terminal = process) 
     threadScope?.isCurrent(sender, method === 'thread-scope:get' ? result?.namespace : args[0]) === true,
     authorizeThreadOrigins(event) {
       const scope = threadScope?.get(event);
-      return scope?.namespace ? () => threadScope.isCurrent(event.sender, scope.namespace) : null;
+      return scope?.namespace ? Object.assign(() => threadScope.isCurrent(event.sender, scope.namespace),
+        { namespace: scope.namespace }) : null;
     } });
 
   // One daemon connection per host process, exactly as the desktop does; every
