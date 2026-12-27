@@ -243,7 +243,9 @@ def _reconcile(conn, ledger, expected=None, *, require_preview=False):
         raise ValueError("thread_review_preview_changed")
     for identity in plan["open_ids"]:
         changed(conn, identity, "cutover")
-        schedule(conn, identity)
+        # A proposed defer has a checkpoint outside the placement record.
+        # Keep the wake, while the new job version invalidates the old card.
+        schedule(conn, identity, due_at=job(conn, identity)["deadline"])
     return plan["open_count"]
 
 
@@ -405,6 +407,46 @@ def _off_problem(conn, now):
     else:
         body = f"{tags.ROLLING} has been off since {stamp}. {row['reason']}"
     return cause, body
+
+
+def _off_target(conn, ledger, key):
+    if not conn.execute("SELECT 1 FROM v2_thread_review_notice_claims WHERE notice_id=?", (key,)).fetchone():
+        return binding(conn, ledger), None
+    # Only a pre-input rejection can release the attempt. A retained claim
+    # without its outbox row, or any tell evidence, still fences this hour.
+    row = conn.execute("""SELECT * FROM v2_outbound_notices n
+        WHERE notice_id=? AND kind=? AND tell_id=notice_id AND dedupe_key=notice_id
+        AND terminal_at IS NOT NULL AND delivered_at IS NULL AND lease_owner IS NULL
+        AND attempts=1 AND (terminal_reason=? OR json_extract(metadata,'$.terminal_transport_code')='unknown_session')
+        AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=n.tell_id)""",
+        (key, NOTICE, NOTICE + "_stale")).fetchone()
+    if row:
+        recipient = binding(conn, ledger)
+        if (row["recipient_stream_id"], json.loads(row["metadata"])["root_generation"]) != recipient:
+            return recipient, row
+
+
+def _queue_off_reminder(conn, ledger, cause, body):
+    from store_routing import _outbound_notice_digest
+
+    # Recheck under BEGIN IMMEDIATE and reuse the original hourly claim.
+    key = notice_key(None, OFF_REMINDER, cause)
+    target = _off_target(conn, ledger, key)
+    if not target:
+        return
+    recipient, row = target
+    if not row:
+        notice(conn, None, recipient, OFF_REMINDER, cause, body)
+        return
+    stream, generation = recipient
+    meta = json.loads(row["metadata"])
+    meta.pop("terminal_transport_code", None)
+    meta["root_generation"] = generation
+    encoded = json.dumps(meta, sort_keys=True, separators=(",", ":"))
+    digest = _outbound_notice_digest(NOTICE, key, stream, key, row["body"], encoded, "", "")
+    conn.execute("""UPDATE v2_outbound_notices SET recipient_stream_id=?, metadata=?, payload_digest=?,
+        terminal_at=NULL, terminal_reason=NULL, last_error=NULL, next_action=NULL,
+        attempts=0, next_attempt_at=0 WHERE notice_id=?""", (stream, encoded, digest, key))
 
 
 def notice(conn, identity, recipient, kind, cause, body):
@@ -583,7 +625,7 @@ async def drain(ledger, now=None):
         if not problem:
             return _default_ready(conn, ledger)
         key = notice_key(None, OFF_REMINDER, problem[0])
-        return not conn.execute("SELECT 1 FROM v2_thread_review_notice_claims WHERE notice_id=?", (key,)).fetchone()
+        return _off_target(conn, ledger, key) is not None
 
     def write(conn):
         with conn:
@@ -591,7 +633,7 @@ async def drain(ledger, now=None):
             if not enabled(conn):
                 problem = _off_problem(conn, now)
                 if problem:
-                    notice(conn, None, binding(conn, ledger), OFF_REMINDER, *problem)
+                    _queue_off_reminder(conn, ledger, *problem)
                     return False
                 return start_default(conn, ledger)
             from thread_status_reminders import _explicit_final
