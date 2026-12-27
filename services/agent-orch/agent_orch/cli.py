@@ -2136,6 +2136,40 @@ def tell(args: argparse.Namespace) -> int:
     return 2
 
 
+def job_warning(args: argparse.Namespace) -> int:
+    from .send_boundary import is_scheduled_job_identity
+    from .wsclient import scheduled_job_warning_once
+
+    identity = resolve_outbound_identity()
+    if identity.kind != "service" or not is_scheduled_job_identity(identity.stream_id):
+        print("agent-orch job-warning: verified job identity required", file=sys.stderr)
+        return 2
+    fields = {"fault": args.fault, "when": args.when, "count": args.count, "receipt": args.receipt}
+    try:
+        reply = asyncio.run(scheduled_job_warning_once(load_config(), identity.stream_id, fields))
+    except ConnectionRefusedError:
+        print("agent-orch job-warning: daemon unreachable", file=sys.stderr)
+        return 64
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception:
+        print("agent-orch job-warning: warning acceptance unconfirmed", file=sys.stderr)
+        return 1
+    if not isinstance(reply, dict):
+        print("agent-orch job-warning: warning receipt unconfirmed", file=sys.stderr)
+        return 1
+    if reply.get("type") == "scheduled_job.warning.ok":
+        key = (identity.stream_id, args.fault, args.when, args.receipt)
+        digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode("ascii")).hexdigest()
+        if reply.get("status") != "accepted" or reply.get("notice_id") != f"scheduled-warning-{digest}":
+            print("agent-orch job-warning: warning receipt unconfirmed", file=sys.stderr)
+            return 1
+        print(json.dumps(reply, separators=(",", ":")))
+        return 0
+    print(json.dumps(reply, separators=(",", ":")))
+    return 64 if reply.get("error_code") == "daemon_stopping" else 1
+
+
 def _assistant_call(args: argparse.Namespace, payload: dict[str, object], *, plain_text=False) -> int:
     try:
         response = asyncio.run(assistant_once(
@@ -7320,6 +7354,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tell_parser.add_argument("--timeout", type=float, default=30.0)
     tell_parser.set_defaults(func=tell)
+
+    job_warning_parser = subparsers.add_parser(
+        "job-warning", help="Send a limited scheduled-job warning to the primary desk",
+    )
+    job_warning_parser.add_argument("--fault", required=True)
+    job_warning_parser.add_argument("--when", required=True)
+    job_warning_parser.add_argument("--count", required=True, type=int)
+    job_warning_parser.add_argument("--receipt", required=True)
+    job_warning_parser.set_defaults(func=job_warning)
 
     assistant_parser = subparsers.add_parser(
         "assistant", help="typed backend publish/authority operations for an assistant composite",

@@ -37,9 +37,10 @@ def test_dispatch_table_covers_parser_and_preargparse_report_route():
 
 @pytest.mark.parametrize("row", [row for row in CASES if row["network_entry"]], ids=lambda row: row["command"])
 def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_path, capsys, row):
+    identity = row.get("identity", "amaterasu:wmi-pg-dailybackup")
     monkeypatch.setattr(os, "environ", {
         "HOME": str(tmp_path), "AGENT_ORCH_HOST_ID": "fixture",
-        "AGENT_ORCH_STREAM_ID": "amaterasu:wmi-pg-dailybackup",
+        "AGENT_ORCH_STREAM_ID": identity,
         "AGENT_ORCH_STREAM_TOKEN_FILE": str(tmp_path / "missing-service-file"),
         "AGENT_ORCH_TOKEN": "OPERATOR-must-not-appear",
     })
@@ -120,8 +121,12 @@ def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_p
         assert not output.out
         assert len(output.err.splitlines()) == 1
         assert "service credential unavailable" in output.err
-        assert "amaterasu:wmi-pg-dailybackup" in output.err
-        assert str(tmp_path / "missing-service-file") in output.err
+        assert identity in output.err
+        if b.is_scheduled_job_identity(identity):
+            assert "AGENT_ORCH_STREAM_TOKEN_FILE" in output.err
+            assert str(tmp_path / "missing-service-file") not in output.err
+        else:
+            assert str(tmp_path / "missing-service-file") in output.err
 
 
 @pytest.mark.parametrize("apply", [False, True], ids=["preview", "apply"])
@@ -174,6 +179,27 @@ def test_service_error_diagnostic_is_one_sanitized_line(monkeypatch, capsys):
     monkeypatch.setenv("AGENT_ORCH_STREAM_TOKEN_FILE", "fixture\npath\r")
     assert cli._service_credential_error(b.ServiceCredentialUnavailable(b.OutboundIdentity("service", "altum-bot-cd"))) == 2
     assert len(capsys.readouterr().err.splitlines()) == 1
+
+
+@pytest.mark.parametrize("fields, code", [
+    ({"submission_confirmed": True, "tell_id": "scheduled-warning-" + "1" * 64}, 1),
+    ({"status": "accepted"}, 1),
+    ({"status": "accepted", "notice_id": "scheduled-warning-" + "1" * 64}, 1),
+    ({"status": "accepted", "notice_id": "scheduled-warning-" + hashlib.sha256(
+        b'["scheduled-job:fixture","operation-refused","2030-01-01T00:00:00Z","receipts/fixture.json"]',
+    ).hexdigest()}, 0),
+])
+def test_job_warning_requires_a_durable_receipt(monkeypatch, capsys, fields, code):
+    monkeypatch.setattr(os, "environ", {"AGENT_ORCH_STREAM_ID": "scheduled-job:fixture"})
+
+    async def unproven(*args, **kwargs):
+        return {"type": "scheduled_job.warning.ok", **fields}
+
+    monkeypatch.setattr(w, "scheduled_job_warning_once", unproven)
+    result = cli.main(["job-warning", "--fault", "operation-refused", "--when", "2030-01-01T00:00:00Z",
+                       "--count", "1", "--receipt", "receipts/fixture.json"])
+    assert result == code
+    assert ("scheduled_job.warning.ok" in capsys.readouterr().out) == (code == 0)
 
 
 def test_heartbeat_ping_uses_only_native_loopback_without_credentials(monkeypatch, tmp_path, capsys):

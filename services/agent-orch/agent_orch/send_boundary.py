@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
+import stat
 from typing import Any, Mapping
 from collections.abc import Mapping as MappingABC
 
@@ -25,6 +26,11 @@ FIXED_SERVICE_IDENTITIES = {
 }
 IDENTITY_ENV = ("AGENT_ORCH_INTERNAL_LEADER_STREAM_ID", "AGENT_ORCH_STREAM_ID", "PENTACLE_STREAM_ID")
 CREDENTIAL_KEYS = frozenset({"token", "stream_token", "identity_token"})
+SCHEDULED_JOB_PREFIX = "scheduled-job:"
+
+
+def is_scheduled_job_identity(value: str | None) -> bool:
+    return isinstance(value, str) and value.startswith(SCHEDULED_JOB_PREFIX)
 
 
 @dataclass(frozen=True)
@@ -37,7 +43,7 @@ def resolve_outbound_identity(explicit_from_stream_id: str | None = None,
                               environ: Mapping[str, str] | None = None) -> OutboundIdentity:
     environ = os.environ if environ is None else environ
     sources = [value for value in [explicit_from_stream_id, *(environ.get(name) for name in IDENTITY_ENV)] if value]
-    services = [value for value in sources if value in FIXED_SERVICE_IDENTITIES]
+    services = [value for value in sources if value in FIXED_SERVICE_IDENTITIES or is_scheduled_job_identity(value)]
     if services:
         service = services[0]
         return OutboundIdentity("ambiguous" if any(value != service for value in sources) else "service", service)
@@ -49,7 +55,8 @@ class ServiceCredentialUnavailable(Exception):
         # Paths are configuration metadata. Do not interpolate caller input or
         # loader exceptions (which can include credential contents).
         source = FIXED_SERVICE_IDENTITIES.get(identity.stream_id, ("file", "AGENT_ORCH_STREAM_TOKEN_FILE"))
-        path = os.environ.get(source[1], "<unset>") if source[0] == "file" else source[1]
+        path = (os.environ.get(source[1], "<unset>")
+                if source[0] == "file" and not is_scheduled_job_identity(identity.stream_id) else source[1])
         self.identity = identity
         self.source = path
         super().__init__(f"service credential unavailable: identity={identity.stream_id or '<ambiguous>'} source={json.dumps(path)}")
@@ -107,6 +114,25 @@ def _stream_token_from_file() -> str | None:
     except (OSError, ValueError, UnicodeError):
         return None
     return value or None
+
+
+def _scheduled_job_token() -> str | None:
+    path = os.environ.get("AGENT_ORCH_STREAM_TOKEN_FILE")
+    if not path or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "getuid"):
+        return None
+    try:
+        fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 4096):
+                return None
+            token = stream.read(4097)
+        if len(token) <= 4096:
+            return token.decode("utf-8").strip() or None
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return None
 
 
 def stream_token_from_env() -> str | None:
@@ -347,8 +373,11 @@ async def send_frame(ws, payload: dict, identity: OutboundIdentity | None = None
     if getattr(ws, "_agent_orch_credential_failed", False) or identity.kind == "ambiguous":
         await _refuse(ws, identity)
     if identity.kind == "service":
-        source_kind, source_name = FIXED_SERVICE_IDENTITIES[identity.stream_id]
-        token = _stream_token_from_file() if source_kind == "file" else os.environ.get(source_name)
+        if is_scheduled_job_identity(identity.stream_id):
+            token = _scheduled_job_token()
+        else:
+            source_kind, source_name = FIXED_SERVICE_IDENTITIES[identity.stream_id]
+            token = _stream_token_from_file() if source_kind == "file" else os.environ.get(source_name)
         if not token or not token.strip():
             await _refuse(ws, identity)
         wire = dict(frame)

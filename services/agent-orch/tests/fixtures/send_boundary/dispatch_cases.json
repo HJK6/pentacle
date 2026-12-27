@@ -990,6 +990,24 @@
     "not_applicable": null
   },
   {
+    "command": "job-warning",
+    "argv": [
+      "job-warning",
+      "--fault",
+      "operation-refused",
+      "--when",
+      "2030-01-01T00:00:00Z",
+      "--count",
+      "1",
+      "--receipt",
+      "receipts/fixture.json"
+    ],
+    "handler": "agent_orch.cli.job_warning",
+    "network_entry": "scheduled_job_warning_once",
+    "not_applicable": null,
+    "identity": "scheduled-job:fixture"
+  },
+  {
     "command": "tell",
     "argv": [
       "tell",

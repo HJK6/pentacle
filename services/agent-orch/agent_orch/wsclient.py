@@ -1800,6 +1800,18 @@ async def tell_once(config: Config, payload: dict[str, Any], *, timeout: float =
     return await _one_shot_rpc(config, payload, prefix="tell", timeout=timeout, from_stream_id=from_stream_id)
 
 
+async def scheduled_job_warning_once(
+    config: Config, actor: str, fields: dict[str, Any], *, timeout: float = 10.0,
+) -> dict[str, Any]:
+    verb = "scheduled_job.warning"
+    payload = {**fields, "type": verb, "request_id": str(uuid.uuid4()), "from_stream_id": actor}
+    deadline = time.monotonic() + timeout
+    return await _within_deadline(
+        _one_shot_rpc(config, payload, prefix=verb, timeout=timeout, from_stream_id=actor, deadline_at=deadline),
+        timeout,
+    )
+
+
 async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
     """Invoke the daemon's fixed assistant-composite verbs as this backend seat."""
     # The existing RPC hello authenticates the seat and token. Assistant

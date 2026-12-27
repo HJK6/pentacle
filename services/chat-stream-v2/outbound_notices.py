@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable, Iterable, NamedTuple
 import uuid
 
 import outcome_custody
+import scheduled_job_producer
 from account_notices import NOTICE_KINDS as ACCOUNT_NOTICE_KINDS, PRIMARY_KINDS as ACCOUNT_PRIMARY_NOTICE_KINDS
 from thread_promise_refusals import KIND as PROMISE_REFUSAL
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES, PROOF_TERMINAL_BOUND_S
@@ -499,6 +500,21 @@ class OutboundNoticeQueue:
         kind = str(row.get("kind") or "")
         metadata = row.get("metadata") or {}
         metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
+        job_warning = kind == scheduled_job_producer.NOTICE_KIND
+        if job_warning:
+            prior = await self.store.get_tell_delivery(row["tell_id"])
+            if metadata.get("input_reserved") or prior is not None:
+                delivery = (prior or {}).get("delivery") or {}
+                if (delivery.get("to_stream_id") == row["recipient_stream_id"]
+                        and delivery.get("proof_generation") == metadata.get("recipient_generation")):
+                    proved = await self.store.promote_tell_delivery(
+                        row["tell_id"], prior["payload_digest"], reconcile=True,
+                    ) or prior
+                    if proved["reply"].get("submission_confirmed"):
+                        if await self.store.complete_outbound_notice(row["notice_id"], owner=self.owner):
+                            return "delivered"
+                return await self._retry(row, "submission_proof_pending", "check the original desk receipt",
+                                         proof_pending=True)
         from work_item_tracking import resolved_notice
         import thread_status_reminders as status_reminders
 
@@ -568,7 +584,7 @@ class OutboundNoticeQueue:
                 return outcome
         refusal = kind == PROMISE_REFUSAL
         reminder = kind == "owed_due" and metadata.get("promise_revision")
-        first_input = int(row.get("attempts") or 0) <= 1
+        first_input = job_warning or int(row.get("attempts") or 0) <= 1
         if (reminder or refusal) and not first_input:
             # An unreserved body was never pasted. Retire a crashed
             # preparation under the new lease so only the current handler
@@ -672,6 +688,13 @@ class OutboundNoticeQueue:
                 "message": str(row["body"]),
                 "urgent": kind in _URGENT_KINDS,
             }
+            if job_warning:
+                actor = row["source_stream_id"]
+                message.update(
+                    from_stream_id=actor,
+                    _auth_context={"service_authenticated": True, "service_actor": actor},
+                    _thread_work_check=partial(scheduled_job_producer.reserve_input, self.owner),
+                )
             if work_notice:
                 import work_lane_vacancy
                 check = (work_lane_vacancy.check_input if row["notice_id"].startswith(work_lane_vacancy.PREFIX)
@@ -843,6 +866,15 @@ class OutboundNoticeQueue:
                     return outcome
             code = str(getattr(exc, "code", "") or "")
             reason = str(exc)[:400]
+            if job_warning and code in {
+                scheduled_job_producer.INPUT_STALE, "unknown_session", "seat_closed_by_account_control",
+            }:
+                await self.store.fail_outbound_notice(
+                    row["notice_id"], owner=self.owner, error=code,
+                    next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                    next_action="recheck the current primary desk", count_attempt=False,
+                )
+                return "retry"
             if refusal:
                 return await self._retry(row, code or "promise_input_pending", "verify current desk and original receipt",
                                          proof_pending=True)
