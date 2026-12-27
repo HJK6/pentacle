@@ -3638,15 +3638,13 @@ class Server:
         from provider_accounts import watcher_sources
         sources.update(watcher_sources())
         producer, brief = configs if configs is not None else (report_producer.load(), wmi_brief_producer.load())
-        jobs = scheduled_job_producer.load()
         if producer is not None:
             sources[producer.stream_id] = producer.token_file
         if brief is not None:
             sources[brief.stream_id] = brief.token_file
-        for actor, token_file in jobs.items():
-            if actor not in sources:
-                sources[actor] = token_file
-        return sources
+        legacy_sources = {actor: path for actor, path in sources.items()
+                          if not scheduled_job_producer.reserved(actor)}
+        return {**legacy_sources, **scheduled_job_producer.load()}
 
     @staticmethod
     def _system_producer_token(

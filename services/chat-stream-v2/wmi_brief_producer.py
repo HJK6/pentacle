@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from report_producer import private_file
+from scheduled_job_producer import reserved as scheduled_job_namespace
 from tmux_transport import sanitize_injectable
 
 CONFIG_ENV = "PENTACLE_WMI_BRIEF_PRODUCER_CONFIG"
@@ -25,7 +26,8 @@ TELL_FIELDS = {"type", "request_id", "tell_id", "from_stream_id", "stream_token"
 
 def is_actor(value: object) -> bool:
     """Reserve the fixed session name even when private configuration is absent."""
-    return isinstance(value, str) and _ACTOR.fullmatch(value) is not None
+    return (isinstance(value, str) and _ACTOR.fullmatch(value) is not None
+            and not scheduled_job_namespace(value))
 
 
 @dataclass(frozen=True)

@@ -10,7 +10,8 @@ Governance ruling: necessity=attribute retried scheduler warnings to their actua
 
 Set the daemon's `PENTACLE_SCHEDULED_JOB_PRODUCERS_CONFIG` to the path of a
 private, user-owned regular file with mode `0600`. The JSON object maps a
-`scheduled-job:<job>` identity to its absolute token-file path. For example:
+`scheduled-job:<job>` identity to its absolute token-file path. This file is
+the sole enrollment source for that namespace.
 
 ```json
 {
