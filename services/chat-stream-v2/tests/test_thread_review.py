@@ -258,7 +258,10 @@ async def test_the_desk_switches_off_with_a_reason_alone_and_on_only_with_a_ruli
                 await change(*args, **extra)
 
         on = dict(ruling_message_id="switch-on", reason="Trial")
-        await refused("on", reason="Trial")
+        # A supplied ruling must still be valid. Reason-only switches have
+        # their own coverage in test_thread_review_default.
+        await refused("on", reason="Trial", ruling_message_id="unknown")
+        await refused("on", reason="  ")
         await change("on", **on)
         await refused("off")
         await refused("off", reason="  ")
@@ -277,7 +280,7 @@ async def test_the_desk_switches_off_with_a_reason_alone_and_on_only_with_a_ruli
             await refused("on", name=setting, error="thread_status_setting_conflict", **on)
         if name == tags.CLOSE_CHECK:
             await switch(h, name, h.thread)
-            await refused("on", reason="Trial")
+            await refused("on", reason="Trial", ruling_message_id="unknown")
             await refused("thr-" + "0" * 32, reason="Trial")
             assert (await change("off", reason="Trouble"))["value"] == "off"
         await switch(h, name, "on")

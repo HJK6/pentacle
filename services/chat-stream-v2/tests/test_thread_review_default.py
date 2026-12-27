@@ -1,0 +1,243 @@
+"""Default activation, audited desk recovery and reminders while review is off."""
+
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import json
+
+import pytest
+
+from _shared.notifications_store import NotificationStore
+from sessions import VerbError
+import thread_review_events as events
+import thread_tags as tags
+from thread_filing import ThreadLedgerFiling
+from test_thread_finish_notice import prepared
+from test_thread_lead_moves import auth
+from test_thread_post_wire import daemon
+from test_thread_registry import command
+from test_thread_review import reviewed, rotate, switch
+from test_thread_rolling import enable, live, read_job, review_notices, send, state, suggest, tap
+
+pytestmark = pytest.mark.asyncio
+ISSUE = "Repair a stuck delivery"
+
+
+async def change(h, value, name=tags.ROLLING, *, reason=ISSUE, caller=None, **fields):
+    return await h.ledger.request("setting.set", dict(name=name, value=value, reason=reason, **fields),
+                                  caller or h.desk)
+
+
+async def audit(h, name=tags.ROLLING):
+    return await h.store.read_feature(lambda c: [dict(row) for row in c.execute(
+        "SELECT * FROM v2_thread_status_setting_audit WHERE setting=? ORDER BY audit_id", (name,))])
+
+
+async def restart(h):
+    await h.ledger.initialize()
+    assert h.ledger.available and h.ledger.init_error is None
+
+
+async def preview(h):
+    return await command(h, "due", caller=h.desk, preview=True)
+
+
+@pytest.mark.parametrize("case", ["fresh", "upgrade", "store-late"])
+async def test_unset_starts_when_ready_once(tmp_path, case):
+    async with daemon(tmp_path) as h:
+        h.desk, h.phones = await prepared(h)
+        assert not (await preview(h))["enabled"] and not await audit(h)
+        path = str(tmp_path / "questions.db")
+        with closing(NotificationStore(path)):
+            h.ledger.questions_path = path if case != "store-late" else None
+            if case == "upgrade":
+                # Existing installation with all dependencies, but no recorded choice.
+                await h.store.put(tags.CLOSE_CHECK, "on")
+                await restart(h)
+            else:
+                await switch(h, tags.CLOSE_CHECK, "on")
+                if case == "store-late":
+                    assert not await audit(h)
+                    h.ledger.questions_path = path
+                    await events.drain(h.ledger)
+            assert (await preview(h))["enabled"], "unset rolling review did not start"
+            assert await h.store.get(tags.ROLLING) == "on"
+            row, = await audit(h)
+            assert (row["old_value"], row["new_value"]) == ("off", "on")
+            assert row["reason"] and row["actor"] and row["ruling_message_id"] is None
+            job = await read_job(h)
+            assert job["version"] == 1
+            await restart(h)
+            assert await read_job(h) == job and await audit(h) == [row]
+            assert (await preview(h))["enabled"] and not h.phones.sent
+
+
+@pytest.mark.parametrize("caller", ["desk", "operator"])
+async def test_explicit_off_before_ready_survives_upgrade(tmp_path, caller):
+    async with daemon(tmp_path) as h:
+        h.desk, _ = await prepared(h)
+        if caller == "desk":
+            await change(h, "off")
+        else:
+            await switch(h, tags.ROLLING, "off")
+        assert await h.store.get(tags.ROLLING) == "off", "explicit off must be stored"
+        before = await audit(h)
+        assert len(before) == 1 and before[0]["new_value"] == "off" and before[0]["reason"]
+        h.ledger.questions_path = str(tmp_path / "questions.db")
+        with closing(NotificationStore(h.ledger.questions_path)):
+            await switch(h, tags.CLOSE_CHECK, "on")
+            await restart(h)
+            await events.drain(h.ledger)
+            assert not (await preview(h))["enabled"] and await audit(h) == before
+            assert not await review_notices(h)
+
+
+@pytest.mark.parametrize("name", [tags.ROLLING, tags.CLOSE_CHECK, tags.CLOSE_NOTICE])
+async def test_current_desk_can_restore_with_reason_only(tmp_path, name):
+    async with live(tmp_path, preview=False) as h:
+        deadline = tags.timestamp(datetime.now(timezone.utc) + timedelta(days=2))
+        if name == tags.ROLLING:
+            await reviewed(h, h.desk, next_check=deadline)
+        await change(h, "off")
+        if name != tags.ROLLING:
+            await change(h, "off", name)
+        before = await audit(h, name)
+        assert before[-1]["reason"] == ISSUE
+        await restart(h)
+        assert not (await preview(h))["enabled"]
+        replacement = await rotate(h)
+        with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
+            await change(h, "on", name)
+        for _ in range(2):
+            await change(h, "on", name, caller=replacement, reason="  Repaired  ")
+        rows = await audit(h, name)
+        assert rows[:-1] == before
+        row = rows[-1]
+        assert (row["actor"], row["actor_generation"]) == (
+            replacement["stream_id"], replacement["session_generation"])
+        assert (row["old_value"], row["new_value"], row["reason"], row["ruling_message_id"]) == (
+            "off", "on", "Repaired", None)
+        assert await h.store.get(name) == "on"
+        if name != tags.ROLLING:
+            assert await h.store.get(tags.ROLLING) == "off"
+        else:
+            assert (await read_job(h))["deadline"] == deadline
+
+
+async def test_restore_preserves_hold_and_optional_preview(tmp_path):
+    async with live(tmp_path) as h:
+        card = await suggest(h)
+        assert (await send(h, tap(card, "keep_open")))["outcome"] == "held"
+        hold = (await state(h))["hold"]
+        await change(h, "off")
+        active = await change(h, "on", reason="Recovered")
+        assert active["reconciled"] == (await preview(h))["open_count"]
+        assert (await state(h))["hold"] == hold
+        job = await read_job(h)
+        await change(h, "on", reason="Recovered")
+        assert await read_job(h) == job
+        await change(h, "off")
+        before = await audit(h)
+        with pytest.raises(ValueError, match="thread_review_preview_changed"):
+            await change(h, "on", expected_review="0" * 64)
+        assert await audit(h) == before and not (await preview(h))["enabled"]
+
+
+async def test_denials_are_atomic_and_other_settings_keep_their_rules(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        before = await audit(h)
+        for fields in (dict(reason=" "), dict(caller=auth(h.source)),
+                       dict(ruling_message_id="unknown")):
+            with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
+                await change(h, "off", **fields)
+        for name in (tags.STATUS_ENFORCEMENT, tags.HOME_DISCUSSIONS):
+            with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
+                await change(h, "enforce" if name == tags.HOME_DISCUSSIONS else "on", name)
+        assert await audit(h) == before and (await preview(h))["enabled"]
+
+
+async def test_missing_dependency_keeps_review_off(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        await change(h, "off")
+        await change(h, "off", tags.CLOSE_CHECK)
+        before = await audit(h)
+        with pytest.raises(ValueError, match="thread_review_prerequisites"):
+            await enable(h, await preview(h))
+        assert await audit(h) == before and not (await preview(h))["enabled"]
+
+
+@pytest.mark.parametrize("case", ["elapsed", "rebound", "filing-off"])
+async def test_hourly_problem_only_for_the_bound_desk(tmp_path, case, monkeypatch):
+    async with live(tmp_path, preview=False) as h:
+        await change(h, "off")
+        if case == "filing-off":
+            await switch(h, tags.FILING, "off")
+        stamp = (await audit(h))[-1]["created_at"]
+        off = tags.instant(stamp)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return current.astimezone(tz)
+
+        current = off
+        monkeypatch.setattr(events, "datetime", Clock)
+
+        async def tick(seconds):
+            nonlocal current
+            current = now = off + timedelta(seconds=seconds)
+            if case == "filing-off":
+                await ThreadLedgerFiling(h.ledger).tick(now=now)
+            else:
+                await events.drain(h.ledger, now)
+
+        await tick(3599)
+        assert not await review_notices(h)
+        await tick(3600)
+        rows = await review_notices(h)
+        assert len(rows) == 1, "missing hourly desk problem"
+        first, = rows
+        assert first["recipient_stream_id"] == h.desk["stream_id"]
+        assert json.loads(first["metadata"])["root_generation"] == h.desk["session_generation"]
+        assert ISSUE in first["body"] and stamp in first["body"] and tags.ROLLING in first["body"]
+        key = first["notice_id"]
+        assert await h.store.claim_outbound_notice(key, owner="queue", lease_s=30)
+        recipient = dict(to_stream_id=h.desk["stream_id"],
+                         notification_answer_generation=h.desk["session_generation"])
+
+        async def check():
+            await h.store.read_feature(lambda c: events.check_input(h.ledger, "queue", c, key, recipient))
+
+        await check()
+        if case == "rebound":
+            replacement = await rotate(h)
+            with pytest.raises(VerbError, match="thread_review_notice_stale"):
+                await check()
+            await tick(7200)
+            _, fresh = await review_notices(h)
+            assert fresh["recipient_stream_id"] == replacement["stream_id"]
+            assert json.loads(fresh["metadata"])["root_generation"] == replacement["session_generation"]
+        elif case == "elapsed":
+            assert await h.store.complete_outbound_notice(key, owner="queue")
+            await restart(h)
+            await tick(7199)
+            assert len(await review_notices(h)) == 1
+            await tick(7200)
+            await tick(7200)
+            first_again, second = await review_notices(h)
+            assert first_again["notice_id"] == key
+            later = second["notice_id"]
+            assert await h.store.claim_outbound_notice(later, owner="queue", lease_s=30)
+            assert await h.store.complete_outbound_notice(later, owner="queue")
+            await tick(5 * 3600)
+            assert len(await review_notices(h)) == 3, "do not replay missed hours"
+        else:
+            await switch(h, tags.FILING, "on")
+        if case != "rebound":
+            await enable(h, await preview(h))
+            if case == "filing-off":
+                with pytest.raises(VerbError, match="thread_review_notice_stale"):
+                    await check()
+            count = len(await review_notices(h))
+            await tick(6 * 3600)
+            assert sum(tags.ROLLING in row["body"] for row in await review_notices(h)) == count
+        assert not h.phones.sent

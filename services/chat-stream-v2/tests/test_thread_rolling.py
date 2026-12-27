@@ -34,6 +34,9 @@ async def live(tmp_path, *, preview=True, active=True):
                 source = await input_source(h, "preview", "Show me before closing.")
                 await update(h, "accounted", [{"kind": "mark", "source": source, "classification": "query"}])
                 await answered(h)
+            if not active:
+                # Exercise manual cutover from a saved off, even after defaults change.
+                await switch(h, tags.ROLLING, "off")
             await switch(h, tags.CLOSE_CHECK, "on")
             h.plan = await command(h, "due", caller=h.desk, preview=True)
             if active:
