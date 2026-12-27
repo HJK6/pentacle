@@ -43,7 +43,14 @@ function browserSessionFrame(frame) {
   }) };
 }
 
-function createWsBridge({ table, logger = console, authorizeScopedResponse, authorizeThreadOrigins } = {}) {
+function createWsBridge({ table, logger = console, authorizeScopedResponse, authorizeThreadOrigins, dashboardViewer } = {}) {
+  // Several tabs share the host socket. Only the host's verified operator
+  // inherits its mapped list, never an unidentified browser.
+  function forViewer(connection, frame) {
+    if (!frame?.dashboard_visibility || dashboardViewer?.(connection.sender)) return frame;
+    const { dashboard_visibility: _selection, ...shared } = frame;
+    return shared;
+  }
   const connections = new Map();
   const authorizedSenders = new WeakSet();
   const encodeSessionList = createSessionListEncoder();
@@ -194,7 +201,7 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
             return rawSend(socket, errorPayload(id, 'thread_unavailable', 'Thread scope unavailable'));
           }
         }
-        const outward = method === 'chat-stream:get-state' ? browserSessionFrame(result) : result;
+        const outward = method === 'chat-stream:get-state' ? forViewer(connection, browserSessionFrame(result)) : result;
         return rawSend(socket, { id, ok: true, result: outward === undefined ? null : outward });
       } catch (e) {
         if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
@@ -261,7 +268,10 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
             continue;
           }
         }
-        rawSend(socket, { event, args: outward });
+        if (type === 'dashboard.visibility.changed' && !dashboardViewer?.(connection.sender)) continue;
+        const argsForViewer = type === 'snapshot' && outward[0]?.dashboard_visibility
+          ? [forViewer(connection, outward[0]), ...outward.slice(1)] : outward;
+        rawSend(socket, { event, args: argsForViewer });
       }
     },
 

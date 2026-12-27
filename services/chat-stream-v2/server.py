@@ -32,6 +32,7 @@ import errno
 import functools
 import hmac
 import hashlib
+import home_profiles
 import inspect
 import ipaddress
 import json
@@ -987,6 +988,8 @@ class Server:
         if skipped:
             log.warning("Connection diagnostic tailnet networks: skipped %d invalid entries", skipped)
         self.store = store
+        if hasattr(store, "on_home_started"):
+            store.on_home_started = self._home_started
         self.sessions = sessions
         self.spawnctl = spawnctl
         self.token_telemetry = token_telemetry or getattr(spawnctl, "token_telemetry", None)
@@ -1239,6 +1242,7 @@ class Server:
         self.handlers: dict[str, Handler] = {
             "ping": self._on_ping,
             "hello": self._on_hello,
+            "dashboard.visibility": self._on_dashboard_visibility,
             "list_sessions": self._on_list_sessions,
             "inspect_stream": self._on_inspect_stream,
             "thread.read": self._on_thread_read,
@@ -2323,9 +2327,13 @@ class Server:
         ]
 
     def _origin_invalidation_authorized(self, websocket, credentials=None):
+        return (self._client_assistant_composite_v1.get(websocket, False)
+                and self._current_operator_authorized(websocket, credentials))
+
+    def _current_operator_authorized(self, websocket, credentials=None):
         trust = self._connection_trust.get(websocket)
         if (not self._operator_authenticated(websocket) or websocket in self._client_authenticated_streams
-                or trust is None or not self._client_assistant_composite_v1.get(websocket, False)):
+                or trust is None):
             return False
         if credentials is None:
             try:
@@ -2335,6 +2343,17 @@ class Server:
         credential = credentials.get(trust.credential_id)
         return bool(credential and not credential.get("revoked_at") and not credential.get("scope")
                     and credential.get("client_kind") == trust.client_kind)
+
+    def _home_delivery_authorized(self, websocket, frame_type):
+        # Personal updates can wait behind the send lock. Named phones also
+        # receive Home messages and cards through the shared broadcast queue.
+        if frame_type in ("home.started", "dashboard.visibility.changed"):
+            return self._current_operator_authorized(websocket)
+        if frame_type in ("chat.event", "notification"):
+            trust = self._connection_trust.get(websocket)
+            if trust and home_profiles.sender(f"operator:{trust.credential_id}"):
+                return self._current_operator_authorized(websocket)
+        return True
 
     def _thread_labels_enabled(self, websocket):
         composite = self.assistant_composite
@@ -2603,12 +2622,13 @@ class Server:
                             # Projection may predate a proof rejection while
                             # this queued frame waits for the send lock.
                             if (websocket in self._operator_rejected or
+                                    not self._home_delivery_authorized(websocket, _frame_type) or
                                     ((_frame_type in ORIGIN_FRAMES or _thread_summary(_frame_type, frame))
                                      and not self._origin_invalidation_authorized(websocket))):
                                 continue
                             if isinstance(frame, _LivePublication):
                                 frame = await self._publication_for_client(websocket, frame)
-                                if websocket in self._operator_rejected:
+                                if websocket in self._operator_rejected or not self._home_delivery_authorized(websocket, _frame_type):
                                     continue
                             with self._diag_send(websocket, frame, _frame_type, broadcast=True):
                                 await websocket.send(frame)
@@ -4486,6 +4506,46 @@ class Server:
         }
         return [hello, snapshot]
 
+    def _home_admission(self, msg):
+        socket = msg.get("_client_websocket")
+        trust = self._connection_trust.get(socket)
+        if self.store and trust and trust.client_kind in {"pentacle-mobile", "pentacle"}:
+            return self._registered_operator_admission(socket, msg.get("_auth_context") or {})
+        return None
+
+    def _send_person_update(self, person, frame, *, mobile_only=False):
+        encoded = json.dumps(frame, separators=(",", ":"))
+        for ws in tuple(self._clients):
+            if (not self._client_snapshot_requested.get(ws) or not self._operator_authenticated(ws)
+                    or ws in self._client_authenticated_streams):
+                continue
+            trust = self._connection_trust[ws]
+            if mobile_only and trust.client_kind != "pentacle-mobile":
+                continue
+            if home_profiles.sender(f"operator:{trust.credential_id}") == person:
+                self._enqueue(ws, frame["type"], encoded)
+
+    def _home_started(self, person: str, first_seq: int):
+        self._send_person_update(person, {
+            "type": "home.started", "name": person, "first_seq": first_seq,
+        }, mobile_only=True)
+
+    async def _on_dashboard_visibility(self, msg):
+        error = {"type": "dashboard.visibility.error", "request_id": msg.get("request_id")}
+        person = msg.get("person")
+        try:
+            selection = await home_profiles.dashboard_visibility(
+                self.store, msg.get("_auth_context") or {},
+                person, msg.get("hidden_boards", ...))
+        except PermissionError:
+            return dict(error, error_code="dashboard_unauthorized")
+        except ValueError:
+            return dict(error, error_code="dashboard_invalid")
+        if "hidden_boards" in msg:
+            self._send_person_update(person, {"type": "dashboard.visibility.changed", **selection})
+        return {"type": "dashboard.visibility.ok", "request_id": msg.get("request_id"),
+                "person": person, **selection}
+
     async def _on_hello(self, msg: dict[str, Any]) -> list[dict[str, Any]]:
         websocket = msg.get("_client_websocket")
         current = _CONN_AUTH.get()
@@ -4754,6 +4814,12 @@ class Server:
             except StoreReadBusy: self.work_lanes.force_emit()
         hello["hostedDashboardPolicy"] = hosted_dashboard_frame_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
+        if profile := await home_profiles.profile(self.store, self._home_admission(msg)):
+            if self._connection_trust[websocket].client_kind == "pentacle-mobile":
+                snapshot["home_profile"] = profile
+            else:
+                # The Web host needs only this workstation's dashboard list.
+                snapshot["dashboard_visibility"] = {k: profile[k] for k in ("hidden_boards", "boards_revision") if k in profile}
         frames: list[dict[str, Any]] = [hello, snapshot]
         if "hosts.stats" not in exclude_event_types:
             frames.append(self.hosts_stats_frame())

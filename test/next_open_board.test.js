@@ -132,6 +132,35 @@ async function openBoard(t, board0 = {}) {
     style: version => $(`link[data-catalog-version="${version}"]`) };
 }
 
+test('a browser reconnect after mapping removal restores the shared dashboard list', async t => {
+  const { server, window, openMenu } = await openBoard(t);
+  const choices = () => [...window.document.querySelectorAll('.dashboard-choice')].map(row => row.textContent);
+  await openMenu();
+  const shared = choices();
+  assert.ok(shared.includes('Design') && shared.includes('Example Board'));
+  for (const fn of server.frames) fn({ type: 'dashboard.visibility.changed', boards_revision: 7, hidden_boards: ['design'] });
+  await flush();
+  assert.deepEqual(choices(), shared.filter(name => name !== 'Design'));
+
+  // The browser missed the daemon reconnect. The new host snapshot has no selection.
+  server.open = false;
+  server.disconnect({ epoch: 1 });
+  window.cc.webConnectionState = () => ({ open: server.open, epoch: 2 });
+  const snapshot = window.cc.getChatStreamState;
+  let received = false;
+  window.cc.getChatStreamState = async () => {
+    const current = await snapshot();
+    assert.equal(current.dashboard_visibility, undefined);
+    received = true;
+    return current;
+  };
+  server.open = true;
+  server.reconnect({ epoch: 2 });
+  await flush();
+  assert.equal(received, true);
+  assert.deepEqual(choices(), shared, 'the prior connection cannot hide Design after rollback');
+});
+
 test('an open board is asked at once and then at the rate its catalog names', async t => {
   const page = await openBoard(t);
   assert.equal(page.board.asks, 1, 'the first data');

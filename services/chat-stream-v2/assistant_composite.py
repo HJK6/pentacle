@@ -287,6 +287,11 @@ def direct_dispatch_envelope(
             "listing every input id in --reply-to-message-ids; never publish the same body twice.\n")
     if classify_first and json.loads(route.get("route_json") or "{}").get("home_thread_id"):
         instructions += "Include each input's required_thread_tags value from pending-replies in its tags.\n"
+    # Keep original_input byte-compatible with the delivery verifier and carry path.
+    if name := json.loads(route.get("route_json") or "{}").get("home_sender"):
+        instructions += (f"Home sender (display only): {json.dumps(name, ensure_ascii=False)}. "
+                         "For a Home question tied to a request, pass --home-message with each original "
+                         "message id to agent-orch prompt ask.\n")
     original_json = json.dumps(original_input, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     wire_body = (
         "[canonical assistant direct dispatch — daemon authored]\n"
@@ -2160,7 +2165,7 @@ class AssistantComposite:
         if self.config.name == primary_assistant_name():
             publish_fields.update(promises.REQUEST_FIELDS)
         if configured_primary:
-            publish_fields.update(("tags", "none_reason", "about_thread_id"))
+            publish_fields.update(("tags", "none_reason", "about_thread_id", "home_people"))
         if {str(key) for key in msg if not str(key).startswith("_")} - publish_fields:
             raise ValueError("assistant_publish_payload_invalid")
         if _optional_id(msg.get("composite_stream_id")) != self.config.stream_id:
@@ -2298,6 +2303,11 @@ class AssistantComposite:
         notes = {field: msg[field].strip() if field == "note_reason" and isinstance(msg[field], str) else msg[field]
                  for field in ("note_type", "ref", "note_reason") if field in msg}
         canonical_payload.update(notes)
+        if "home_people" in msg:
+            import home_profiles
+            if not primary or not proactive or reply_to_message_id:
+                raise ValueError("home_people_invalid")
+            canonical_payload["home_people"] = home_profiles.explicit(msg["home_people"])
         if "about_thread_id" in msg:
             from store_routing import about_ids
 
