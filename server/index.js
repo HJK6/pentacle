@@ -533,6 +533,9 @@ async function main(argv = process.argv.slice(2), snapshot, terminal = process) 
   // Freeze the served dist and derive the build id once, before any request.
   const frozen = snapshot ?? freezeWebDist(WEB_DIST);
   let bridge, threadScope, localPair;
+  const viewers = createOperatorViewer(args.operatorLogin);
+  const identityAuth = auth?.mode === 'tailscale';
+  const senderViewers = new WeakMap();
   const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, configError, configWarnings,
     authorizeLaneShow: sender => bridge?.isAuthorizedSender(sender) === true,
     hostedDashboardAuthMode: hostedDashboardAuthMode(auth),
@@ -542,7 +545,9 @@ async function main(argv = process.argv.slice(2), snapshot, terminal = process) 
     terminalOptions: { maxPtysPerConnection: MAX_PTYS_PER_CONNECTION } });
   const collector = createCollector();
   const stopTerminals = ccHandlers.register(collector);
-  bridge = createWsBridge({ table: collector.table, authorizeScopedResponse: (sender, method, args, result) =>
+  bridge = createWsBridge({ table: collector.table,
+    dashboardViewer: sender => viewers.isOperator(senderViewers.get(sender)),
+    authorizeScopedResponse: (sender, method, args, result) =>
     threadScope?.isCurrent(sender, method === 'thread-scope:get' ? result?.namespace : args[0]) === true,
     authorizeThreadOrigins(event) {
       const scope = threadScope?.get(event);
@@ -566,9 +571,6 @@ async function main(argv = process.argv.slice(2), snapshot, terminal = process) 
     log: (line) => console.warn(line),
   });
   const designs = createDesignRoutes({ libraryRoot: CONFIG.dashboards?.designLibraryRoot || process.env.PENTACLE_DESIGN_LIBRARY_ROOT || null, pollMs: CONFIG.dashboards?.designLibraryPollMs, sweepMs: CONFIG.dashboards?.designLibrarySweepMs });
-  const viewers = createOperatorViewer(args.operatorLogin);
-  const identityAuth = auth?.mode === 'tailscale';
-  const senderViewers = new WeakMap();
   if (!identityAuth && args.bind === '127.0.0.1' && !args.allowLogins.length && !args.origin
     && !configError && configPath && configPath === env.PENTACLE_CONFIG && CONFIG.chatStream?.url) {
     localPair = createLocalThreadPairing({ profilePath: configPath, appRoot: ROOT, terminal,

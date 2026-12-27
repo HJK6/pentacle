@@ -139,6 +139,7 @@ GROUPS = (
 FEATURE_GROUPS = (
     ("model_routing", ("ModelRoutingHooks.",)),
     ("thread_ledger", ("ThreadLedger",)),
+    ("home_profiles", ("home_profile.locals.", "home_dashboard_visibility.locals.")),
     ("start_threads", ("StartThreads.",)),
     ("desk_heartbeat", ("DeskHeartbeat.",)),
     ("retro_guidance", ("RetroGuidance.",)),

@@ -767,6 +767,9 @@ class Notify:
                 client_record["question"]["assistant_home"] = True
             if home or producer and producer == await self._bound_assistant_stream_id():
                 client_record["surfaced_to_stream_id"] = self._assistant_stream_id
+                people = (question.get("envelope") or {}).get("_home_recipients")
+                if isinstance(people, list):
+                    client_record["home_people"] = list(people)
         return client_record
 
     async def _bound_assistant_stream_id(self) -> str:
@@ -1376,6 +1379,22 @@ class Notify:
                     )
                     return self._prompt_error(request_id, "ask_parent", question_id=question_id,
                                               parent_stream_id=parent, message=message)
+        if "home_people" in envelope or "home_message_ids" in envelope:
+            import home_profiles
+            ledger = self.thread_ledger
+            if (not ledger or not await self._is_bound_front_desk(auth)
+                    or not home_profiles.settings() or _is_secret_envelope(envelope)):
+                return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
+            if "home_message_ids" in envelope:
+                ids = envelope["home_message_ids"]
+                if ("home_people" in envelope or not isinstance(ids, list) or not 1 <= len(ids) <= 128
+                        or not all(isinstance(i, str) and 1 <= len(i) <= 256 for i in ids)):
+                    raise ValueError("home_source_invalid")
+                audience = await ledger.write(lambda conn: home_profiles.recipients(conn, ledger.composite_stream, ids))
+            else:
+                people = home_profiles.explicit(envelope["home_people"])
+                audience = await ledger.write(lambda conn: home_profiles.started(conn, people))
+            envelope["_home_recipients"] = audience
         if generation is not None:
             envelope = {**envelope, "producer_session_generation": generation}
         spec_omitted = not envelope.get("spec_id")
@@ -1929,6 +1948,9 @@ class Notify:
             },
             "actions": list(actions) if isinstance(actions, list) else [],
         }
+        for field in ("home_people", "home_message_ids"):
+            if field in envelope:
+                material["envelope"][field] = envelope[field]
         # Only a typed question adds the key: a question held or stored before cards
         # keeps its digest.
         if envelope.get("card") is not None:
@@ -3377,6 +3399,7 @@ class Notify:
             except CardFormatError as exc:
                 raise _question_format_error(exc) from exc
         normalized_envelope = dict(envelope)
+        normalized_envelope.pop("_home_recipients", None)  # server-derived only
         normalized_envelope.update({
             "schema_version": 1, "question_id": question_id, "title": title, "body": body,
             "dedup_key": dedup_key, "response_mode": response_mode,

@@ -87,6 +87,9 @@ def read(conn, ledger, args, auth):
     rows = timeline_rows(conn, ("thread", assigned), limit=limit, after_key=args.get("after_key"),
                          actor=assignment["stream_id"], work=True)
     enrich_timeline(conn, ledger, rows, assigned, "seat", auth, True, byte_budget=WS_MAX_SIZE)
+    import home_profiles
+    if name := home_profiles.source_sender(conn, saved):
+        result = dict(result, home_sender=name)
     return dict(result, state="saved", input=saved["body"], entries=rows,
                 pending_replies=f"agent-orch thread-ledger thread pending-replies {assigned} --json",
                 **record.media(conn, saved), **work_request(conn, ledger.composite_stream, saved),

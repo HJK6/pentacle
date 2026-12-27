@@ -693,6 +693,7 @@ def _attach_server_reactions(server: Server) -> None:
     `run()` may replace the feature after assembly."""
     from datetime import datetime, timezone
     from error_adapters import ErrorFact
+    import home_profiles
     import named_contact
     import re
     from sessions import VerbError
@@ -724,6 +725,12 @@ def _attach_server_reactions(server: Server) -> None:
     async def annotate_history(stream_id: str, events: list[dict]) -> list[dict]:
         return await message_summaries.annotate_history(server.store, stream_id, events)
 
+    async def home_profile(admit):
+        return await home_profiles.home_profile(server.thread_ledger, admit)
+
+    async def dashboard_visibility(auth, person, hidden):
+        return await home_profiles.home_dashboard_visibility(server.thread_ledger, auth, person, hidden)
+
     from thread_direct import native_access
     server.hooks = ServerHooks(
         direct_access=native_access,
@@ -734,6 +741,9 @@ def _attach_server_reactions(server: Server) -> None:
         on_assistant_rebound=lambda composite: composite.wake_route_worker(),
         resolve_named_contact=resolve_named_contact,
         annotate_history=annotate_history,
+        home_sender=home_profiles.sender,
+        home_profile=home_profile,
+        dashboard_visibility=dashboard_visibility,
     )
 
 
