@@ -38,8 +38,8 @@ agent-orch job-warning --fault operation-refused --when 2030-01-01T00:00:00Z \
 ```
 
 Reuse the same fields after refusal or an uncertain response. A successful
-response has type `scheduled_job.warning.ok` and a `tell_id`. A durable queue
-receipt transfers retry custody to the daemon until the primary desk binds.
+response has type `scheduled_job.warning.ok` and a `tell_id`. The job keeps
+retry custody while the primary desk lacks a live binding or delivery is refused.
 The job can use exit status 64 to recognize a refused connection or daemon
 drain and apply its established outage fallback. Other failures leave the
 local warning pending.

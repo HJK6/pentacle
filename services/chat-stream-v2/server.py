@@ -5358,15 +5358,16 @@ class Server:
         if not self._job_warning_rate.admit(actor, _monotonic()):
             raise VerbError("system_producer_rate_limited", "scheduled job warning rate exceeded")
         tell_id, body = warning
-        reply = await self._composite_tell(desk, desk.config.stream_id, {
-            "type": "tell", "to_stream_id": desk.config.stream_id, "from_stream_id": actor,
-            "tell_id": tell_id, "request_id": msg["request_id"],
-            "text": f"[from {actor}] [tell:{tell_id}]\n{body}",
-            "_wmi_brief_ingress_body": body,
-            "_auth_context": {"service_authenticated": True, "service_actor": actor},
-        })
-        if not (reply.get("queued") or self._composite_tell_committed(reply)
-                or await self._composite_tell_durably_held(reply)):
+        # The job's persistent outbox owns unbound retries across desk changes.
+        reply = await self._deliver_composite_tell(
+            desk, desk.config.stream_id, actor, f"[from {actor}] [tell:{tell_id}]\n{body}",
+            tell_id, msg["request_id"], service_ingress_body=body,
+            auth={"service_authenticated": True, "service_actor": actor}, ingress=True,
+        )
+        if reply is None or not (
+            (reply.get("action_committed") is not False and self._composite_tell_committed(reply))
+            or await self._composite_tell_durably_held(reply)
+        ):
             raise VerbError("warning_delivery_pending", "scheduled job warning remains pending")
         return {**reply, "type": f"{scheduled_job_producer.VERB}.ok", "request_id": msg["request_id"]}
 
@@ -5532,19 +5533,14 @@ class Server:
                 await self.store.delete_composite_tell(seq=row['seq'])
                 delivered += 1
                 continue
-            auth = None
-            actor = row["from_stream_id"]
-            if row.get("verified_from_stream_id") and row.get("verified_generation"):
-                auth = {"token_verified": True, "stream_id": row["verified_from_stream_id"],
-                        "session_generation": row["verified_generation"]}
-            elif row.get("service_ingress_body") is not None and scheduled_job_producer.reserved(actor):
-                auth = {"service_authenticated": True, "service_actor": actor}
             try:
                 result = await self._deliver_composite_tell(
-                    composite, composite.config.stream_id, actor,
+                    composite, composite.config.stream_id, row["from_stream_id"],
                     row["body"], row["tell_id"], row.get("request_id") or "",
                     service_ingress_body=row.get("service_ingress_body"),
-                    auth=auth,
+                    auth={"token_verified": True, "stream_id": row["verified_from_stream_id"],
+                          "session_generation": row["verified_generation"]}
+                    if row.get("verified_from_stream_id") and row.get("verified_generation") else None,
                 )
             except VerbError:
                 break

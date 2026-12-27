@@ -181,6 +181,19 @@ def test_service_error_diagnostic_is_one_sanitized_line(monkeypatch, capsys):
     assert len(capsys.readouterr().err.splitlines()) == 1
 
 
+def test_job_warning_requires_a_durable_receipt(monkeypatch, capsys):
+    monkeypatch.setattr(os, "environ", {"AGENT_ORCH_STREAM_ID": "scheduled-job:fixture"})
+
+    async def unproven(*args, **kwargs):
+        return {"type": "scheduled_job.warning.ok", "submission_confirmed": True}
+
+    monkeypatch.setattr(w, "scheduled_job_warning_once", unproven)
+    code = cli.main(["job-warning", "--fault", "operation-refused", "--when", "2030-01-01T00:00:00Z",
+                     "--count", "1", "--receipt", "receipts/fixture.json"])
+    assert code != 0
+    assert "scheduled_job.warning.ok" not in capsys.readouterr().out
+
+
 def test_heartbeat_ping_uses_only_native_loopback_without_credentials(monkeypatch, tmp_path, capsys):
     socket = Socket()
     destinations = []
