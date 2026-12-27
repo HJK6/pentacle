@@ -170,7 +170,8 @@ async def mutate(h, change):
     elif change == "retagged":
         await remove_thread(h)
     elif change == "other":
-        await tag(h, "a", await opened(h, "New"))
+        h.other_thread = await opened(h, "New")
+        await tag(h, "a", h.other_thread)
         await tag(h, "a", h.thread, "remove")
     elif change == "replace":
         h.next = await seat(h, NEXT)
@@ -196,6 +197,8 @@ async def mutate(h, change):
 def test_return_reasons_with_and_without_acknowledgement(tmp_path, change, reason, ack):
     async def body(h):
         await prepare(h)
+        original, = await notices(h, "thread_delivery")
+        assert original["notice_id"].startswith("thread-lead:")
         if ack:
             await answer(h, "acknowledged")
             await tick(h, 500)
@@ -238,7 +241,14 @@ def test_return_reasons_with_and_without_acknowledgement(tmp_path, change, reaso
             await assistant(h, reply_set=result["pass"]["reply_sets"][0]["digest"])
         notice, = await notices(h, "thread_lead_return")
         assert notice["terminal_reason"] == "reply_received" and notice["delivered_at"] is None
-        assert len(await notices(h, "thread_delivery")) == 1
+        ids = [row["notice_id"] for row in await notices(h, "thread_delivery")]
+        assert ids.count(original["notice_id"]) == 1
+        if change in {"mode_off", "other", "lead.clear", "close"}:
+            missing = h.other_thread if change == "other" else h.thread
+            alert, = [key for key in ids if key != original["notice_id"]]
+            assert alert.startswith(f"thread-help:assignment:{missing}:")
+        else:
+            assert ids == [original["notice_id"]]
     run(tmp_path, body)
 
 

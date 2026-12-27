@@ -1,4 +1,4 @@
-"""One durable desk notice per vacant lane staffing incident."""
+"""Lane vacancies and the durable incident counter shared with thread staffing."""
 
 from functools import partial
 import json
@@ -7,6 +7,7 @@ from store_work_lanes import lane_executor_conn, open_accountable_lane_conn
 import thread_subscription
 
 PREFIX = "thread-help:lane-vacancy:"
+ASSIGNMENT = "thread-help:assignment:"
 desk_recipient = partial(thread_subscription._desk_recipient, filing_required=False)
 
 
@@ -17,12 +18,16 @@ def _incident(conn, lane):
         AND operation IN ('opened','lead_set')""", (lane["accountable_thread_id"],)).fetchone()[0]
     if sequence is not None:
         base = f"{PREFIX}{lane['lane_id']}:{sequence}"
-        # A live seat can disappear again without changing its assignment. The
-        # first notice counts observed recoveries, including across restarts.
-        row = conn.execute("""SELECT json_extract(metadata,'$.vacancy_recoveries')
-            FROM v2_outbound_notices WHERE notice_id=?""", (base,)).fetchone()
-        return base, (f"{base}:{row[0]}" if row and row[0] else base)
+        return base, incident_id(conn, base)
     return None, None
+
+
+def incident_id(conn, base):
+    # A live seat can disappear again without changing its assignment. The
+    # first notice counts observed recoveries, including across restarts.
+    row = conn.execute("""SELECT json_extract(metadata,'$.vacancy_recoveries')
+        FROM v2_outbound_notices WHERE notice_id=?""", (base,)).fetchone()
+    return f"{base}:{row[0]}" if row and row[0] else base
 
 
 def _body(lane):
@@ -46,7 +51,7 @@ def _changes(conn, stream, desk):
             yield identity, lane, False
 
 
-def _advance(conn, base):
+def advance(conn, base):
     conn.execute("""UPDATE v2_outbound_notices SET metadata=json_set(metadata,
         '$.vacancy_recoveries',coalesce(json_extract(metadata,'$.vacancy_recoveries'),0)+1)
         WHERE notice_id=?""", (base,))
@@ -55,18 +60,27 @@ def _advance(conn, base):
 def record_superseded(conn, notice):
     """The input check rolls back on refusal. Consume that incident at terminal settlement."""
     identity = notice["notice_id"]
-    if not identity.startswith(PREFIX) or notice["delivered_at"] or notice["tell_id"] != identity:
+    if not identity.startswith((PREFIX, ASSIGNMENT)) or notice["delivered_at"] or notice["tell_id"] != identity:
         return
     metadata = json.loads(notice["metadata"])
     if metadata.get("thread_work_prepared") or conn.execute(
             "SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (identity,)).fetchone():
         return
-    kind, stream, thread_id = metadata["thread_subject"]
-    lane = open_accountable_lane_conn(conn, thread_id)
+    kind, stream, subject = metadata["thread_subject"]
+    if kind == "thread_event" and identity.startswith(ASSIGNMENT):
+        # The subject points to the binding event, even for a later recovery.
+        event = conn.execute("SELECT thread_id FROM v2_thread_events WHERE sequence=?", (subject,)).fetchone()
+        if not event:
+            return
+        base = f"{ASSIGNMENT}{event[0]}:{subject}"
+        if incident_id(conn, base) == identity:
+            advance(conn, base)
+        return
+    lane = open_accountable_lane_conn(conn, subject)
     if kind == "lane" and lane and lane["stream_id"] == stream:
         base, current = _incident(conn, lane)
         if current == identity:  # A staffed sweep or replacement may already have won.
-            _advance(conn, base)
+            advance(conn, base)
 
 
 async def tick(ledger):
@@ -79,7 +93,7 @@ async def tick(ledger):
             desk = desk_recipient(conn, ledger.composite)
             for identity, lane, recovered in _changes(conn, ledger.composite_stream, desk):
                 if recovered:
-                    _advance(conn, identity)
+                    advance(conn, identity)
                 else:
                     thread_subscription.notify(conn, identity, ("lane", ledger.composite_stream, lane["accountable_thread_id"]),
                                                desk, _body(lane), kind="thread_delivery",

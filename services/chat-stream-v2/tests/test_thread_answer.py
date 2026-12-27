@@ -111,8 +111,10 @@ def test_scheduled_deferral_reuses_the_lead_after_two_wakes_and_restart(tmp_path
             assert parked["return"]["due_at"].startswith("2099-01-01")
             h.composite.thread_ledger, _ = await restart(h, h.ledger)
         assert sum(d.get("missing_reason", False) for _, d in await events(h, identity)) == 2
-        assert not await h.store.read_feature(lambda c: c.execute(
-            "SELECT 1 FROM v2_outbound_notices WHERE notice_id LIKE 'thread-help:assignment:%'").fetchone())
+        # Only the separate open discussion with no lead needs staffing.
+        alerts = await h.store.read_feature(lambda c: c.execute(
+            "SELECT notice_id FROM v2_outbound_notices WHERE notice_id LIKE 'thread-help:assignment:%'").fetchall())
+        assert len(alerts) == 1 and alerts[0][0].startswith(f"thread-help:assignment:{other}:")
 
     _run(tmp_path, journey, front_desk=True)
 

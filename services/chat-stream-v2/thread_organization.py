@@ -229,6 +229,26 @@ def filing(conn, identity):
             "color_key": (resolve_hue(hue[0]) if hue else None) or "gray", "mark": identity}
 
 
+def _desk_reassigned_plus(conn, ledger, identity, original):
+    """Prove metadata custody without transferring the original Chat or its send rights."""
+    import thread_chat
+
+    lead = thread_leads.current_assignment(conn, identity)
+    if not lead or lead["stream_id"] == original["stream_id"]:
+        return False
+    if not thread_leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity):
+        return False
+    desk = ledger.composite.owed.binding(conn)
+    if not desk.get("stream_id") or not desk.get("generation"):
+        return False
+    assigned = conn.execute("""SELECT 1 FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
+        WHERE e.thread_id=? AND e.sequence=? AND e.operation='lead_set'
+          AND e.actor=? AND e.actor_generation=? AND l.lead_stream_id=? AND l.lead_generation=?""",
+        (identity, lead["assignment_sequence"], desk["stream_id"], desk["generation"],
+         lead["stream_id"], lead["generation"])).fetchone()
+    return bool(assigned and thread_chat.visible_seat(conn, ledger.composite_stream, original))
+
+
 def _home_filing_sources(conn, ledger, identity):
     """Allow a proved ordinary Plus registration for this metadata write only."""
     import thread_chat
@@ -247,7 +267,8 @@ def _home_filing_sources(conn, ledger, identity):
                 (chat["stream_id"], identity)).fetchone()
             binding = {"stream_id": chat["stream_id"], "generation": chat["generation"]}
             if registered and (thread_chat._visible_lead(conn, ledger.composite_stream, identity, binding)
-                               or thread_chat.manual_source(conn, ledger.composite_stream, identity)):
+                               or thread_chat.manual_source(conn, ledger.composite_stream, identity)
+                               or _desk_reassigned_plus(conn, ledger, identity, binding)):
                 return native._nonstanding_sources(conn, sources, checker)
     return native._public_sources(conn, ledger, identity, checker)
 
