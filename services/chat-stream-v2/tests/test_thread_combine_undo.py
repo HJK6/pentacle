@@ -383,7 +383,7 @@ def test_a_lost_reply_and_its_repeat_have_one_effect(tmp_path, monkeypatch):
         await write(h, A, "a-2")
 
         async def lose(decision, action):
-            async def lost():
+            async def lost(rows=None, *, thread_id=None):
                 raise ConnectionError("The reply is lost")
             with monkeypatch.context() as patch:
                 patch.setattr(h.ledger, "_notify_origins", lost)
