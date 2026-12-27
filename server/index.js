@@ -698,6 +698,11 @@ async function main(argv = process.argv.slice(2), snapshot, terminal = process) 
     serveStatic(res, urlPath, configJson, frozen, req.headers);
   });
 
+  // Equality only, never an admission credential or a thread namespace.
+  // A host restart deliberately invalidates all shared pages.
+  const pageViewers = identityAuth && new Set(args.allowLogins).size > 1
+    ? new Map(args.allowLogins.map(login => [login, crypto.randomUUID()])) : null;
+  if (pageViewers) configJson.verifyPageViewer = true;
   const wss = new WebSocketServer({
     server,
     path: '/cc',
@@ -715,6 +720,10 @@ async function main(argv = process.argv.slice(2), snapshot, terminal = process) 
       ? (info, done) => {
         if (!(identityAuth ? viewers.viewerFor(info.req, auth) : auth.isAuthed(info.req))) return done(false, 401, 'authentication required');
         if (!auth.originAllowed(info.req)) return done(false, 403, 'origin_refused');
+        // Old pages flush pending messages as soon as the upgrade succeeds.
+        if (pageViewers && !['pentacle-page-v1', 'pentacle-check-v1'].includes(singleHeader(info.req, 'sec-websocket-protocol'))) {
+          return done(false, 403, 'Pentacle was updated. Reload this page.');
+        }
         return done(true);
       }
       : (info, done) => loopbackRequestAllowed(info.req)
@@ -722,6 +731,16 @@ async function main(argv = process.argv.slice(2), snapshot, terminal = process) 
   });
   wss.on('connection', (socket, req) => {
     const viewer = viewers.viewerFor(req, auth);
+    if (pageViewers) {
+      const greeting = JSON.stringify({ pageViewer: pageViewers.get(viewer.login) });
+      if (socket.protocol === 'pentacle-check-v1') {
+        // A short check has no RPC, broadcasts or terminal lifetime.
+        socket.on('error', () => socket.terminate());
+        socket.send(greeting, () => socket.close());
+        return;
+      }
+      socket.send(greeting);
+    }
     upgradedViewers.set(socket, viewer);
     const sender = bridge.addSocket(socket, { micStartAllowed: micStartSameOrigin(req),
       sessionListChanges: new URL(req.url, 'http://localhost').searchParams.get('lists') === 'changes' });

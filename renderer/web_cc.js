@@ -6,21 +6,25 @@
 //
 // Installed SYNCHRONOUSLY, before any renderer script runs, because app.js
 // reads window.cc and window.HOST at module scope. Calls made before the socket
-// opens are queued and flushed on connect; when the socket drops, every
-// in-flight or queued request is rejected so no caller waits forever, and a
-// rejected request is never sent later. Send-mode frames and calls made after
-// the drop are flushed on the reconnect.
+// opens wait for the host. A dropped socket rejects in-flight requests.
+// On shared hosts, unsent frames wait for the page's original viewer.
 //
 // A few methods never reach the host — see WEB_LOCAL in main/cc_handlers.js.
 // The clipboard is the one that matters: routing it over the socket would read
 // the SERVER's clipboard, not the viewer's.
 
 const { createSessionListDecoder } = require('../main/session_list_changes');
+const { createPageViewer } = require('./web_page_viewer');
 const { createLocalThreadPair } = require('./local_thread_pair');
 
 const RECONNECT_MIN_MS = 250;
 const RECONNECT_MAX_MS = 5000;
 const THREAD_RPC_TIMEOUT_MS = 12000;
+const CHAT_DELIVERY = new Set([
+  'chat-stream:send', 'chat-stream:send-receipt', 'chat-stream:queued-send-now',
+  'chat-stream:transcribe-blob', 'chat-stream:upload-blob', 'chat-stream:outbound-commit',
+  'chat-stream:notification-resolve', 'chat-stream:asset-comments-send-to-chat',
+]);
 
 function chatPopoutContextFromSearch(search) {
   // URLSearchParams already percent-decodes the value. Decoding a second time
@@ -44,7 +48,7 @@ function chatPopoutContextFromSearch(search) {
   }
 }
 
-function createTransport({ url, logger = console, setTimer = setTimeout, clearTimer = clearTimeout,
+function createTransport({ url, page, logger = console, setTimer = setTimeout, clearTimer = clearTimeout,
   appendTimeoutMs = THREAD_RPC_TIMEOUT_MS } = {}) {
   const pending = new Map();
   const queued = [];
@@ -58,54 +62,101 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
   let disconnectHandler = null;
   let epoch = 0;
   let reconnectTimer = null;
+  let ready = false;
+  const viewer = page && createPageViewer(page, url, opened, disconnect, () => {
+    if (reconnectTimer != null) { clearTimeout(reconnectTimer); connect(); }
+  });
+  const isOpen = () => !closed && ready && socket?.readyState === WebSocket.OPEN;
+  const canSend = () => isOpen() && !viewer?.held;
+
+  function disconnect() {
+    viewer.lost();
+    socket.close();
+  }
+
+  function submit(frame) {
+    // Recheck delivery, including the media and recovery routes, even if
+    // focus never changed. Nothing can overtake a pending check.
+    if (viewer && CHAT_DELIVERY.has(frame.method)) {
+      queued.push(frame);
+      viewer.check();
+    } else if (canSend()) socket.send(JSON.stringify(frame));
+    else queued.push(frame);
+  }
 
   function flush() {
-    while (queued.length && socket && socket.readyState === WebSocket.OPEN) {
+    while (queued.length && canSend()) {
       socket.send(JSON.stringify(queued.shift()));
     }
   }
 
   function rejectAllPending(reason) {
-    for (const [, entry] of pending) { if (entry.timer != null) clearTimer(entry.timer);
-      entry.reject(Object.assign(new Error(reason), { code: 'pentacle_web_host_connection_lost', webEpoch: epoch })); }
-    // A caller told its request failed must never see it sent later: drop its
-    // queued frame too. Send-mode frames carry no id and stay queued.
-    for (let i = queued.length - 1; i >= 0; i -= 1) {
-      if (pending.has(queued[i].id)) queued.splice(i, 1);
+    // A frame that never left can still go to its writer. Never replay a
+    // request that crossed the wire, even if its answer was lost.
+    const waiting = new Set();
+    for (let i = queued.length - 1; i >= 0; i--) {
+      const { id, method } = queued[i];
+      if (id == null) continue;
+      if (!closed && viewer && CHAT_DELIVERY.has(method)) waiting.add(id);
+      else queued.splice(i, 1);
     }
-    pending.clear();
+    for (const [id, entry] of pending) {
+      if (waiting.has(id)) continue;
+      if (entry.timer != null) clearTimer(entry.timer);
+      entry.reject(Object.assign(new Error(reason), { code: 'pentacle_web_host_connection_lost', webEpoch: epoch }));
+      pending.delete(id);
+    }
+  }
+
+  function opened() {
+    if (closed || socket.readyState !== WebSocket.OPEN) { viewer?.lost(); return; }
+    if (ready) { flush(); return; }
+    ready = true;
+    attempt = 0;
+    flush();
+    // A RE-open means the /cc host went away and came back — e.g. the web host
+    // process was restarted. The fresh host pushes no snapshot on connect and
+    // may already have completed its daemon handshake, so no connected:true
+    // frame will arrive on its own; notify the app so it can re-pull state and
+    // re-enable the input. The initial snapshot belongs to epoch one.
+    // If its upgrade failed, the replacement needs its own snapshot too.
+    if ((hasOpenedBefore || (viewer && epoch > 1)) && reconnectHandler) {
+      try { reconnectHandler({ epoch }); } catch (e) { logger.warn('[web] reconnect handler threw:', e); }
+    }
+    hasOpenedBefore = true;
   }
 
   function connect() {
     if (closed) return;
-    const current = new WebSocket(url), decodeSessionList = createSessionListDecoder();
+    reconnectTimer = null;
+    const current = viewer ? new WebSocket(url, 'pentacle-page-v1') : new WebSocket(url);
+    const decodeSessionList = createSessionListDecoder();
     socket = current;
     epoch += 1;
+    let greeting = !!viewer;
+    const deadline = viewer && setTimeout(disconnect, 10000);
     current.addEventListener('open', () => {
-      if (socket !== current || closed) return;
-      attempt = 0;
-      flush();
-      // A RE-open means the /cc host went away and came back — e.g. the web host
-      // process was restarted. The fresh host pushes no snapshot on connect and
-      // may already have completed its daemon handshake, so no connected:true
-      // frame will arrive on its own; notify the app so it can re-pull state and
-      // re-enable the input. The FIRST open is the initial connect, already
-      // covered by the app's startup snapshot pull, so it is skipped.
-      if (hasOpenedBefore && reconnectHandler) {
-        try { reconnectHandler({ epoch }); } catch (e) { logger.warn('[web] reconnect handler threw:', e); }
-      }
-      hasOpenedBefore = true;
+      if (socket === current && !closed && !greeting) opened();
     });
     current.addEventListener('message', (event) => {
-      if (socket !== current || closed) return;
+      if (socket !== current || closed || current.readyState !== WebSocket.OPEN) return;
       let message;
-      try { message = JSON.parse(event.data); } catch { return; }
+      try { message = JSON.parse(event.data); } catch { if (greeting) disconnect(); return; }
+      if (greeting) {
+        clearTimeout(deadline);
+        greeting = false;
+        viewer.accept(message?.pageViewer);
+        return;
+      }
+      // A verified socket can receive the base list while the page is
+      // hidden. Keep the decoder current without dispatching to the page.
       if (message && message.event === 'chat-stream:frame') {
         const frame = decodeSessionList(message.args?.[0]);
         // A change without its base cannot be repaired; a new socket starts with a complete list.
         if (frame === null) { current.close(); return; }
         message.args = [frame, ...(message.args || []).slice(1)];
       }
+      if (!ready) return;
       if (message && message.event) {
         const handler = listeners.get(message.event);
         if (handler) {
@@ -122,14 +173,17 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
     });
     current.addEventListener('close', event => {
       if (socket !== current) return;
-      // A dropped socket can never answer; failing fast beats a hung promise.
+      clearTimeout(deadline);
+      const wasReady = ready;
+      ready = false;
+      if (!closed) viewer?.lost();
       if (typeof window !== 'undefined') {
         window.hostedDashboardPolicy = null;
         window.hostedDashboardAuthMode = 'unknown';
         window.dispatchEvent(new window.Event('pentacle:hosted-dashboard-invalidate'));
       }
       rejectAllPending('pentacle web host connection lost');
-      try { disconnectHandler?.(event?.code === 4003 ? { epoch, code: 4003 } : { epoch }); }
+      try { if (wasReady || !viewer) disconnectHandler?.(event?.code === 4003 ? { epoch, code: 4003 } : { epoch }); }
       catch (e) { logger.warn('[web] disconnect handler threw:', e); }
       if (closed) return;
       const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** attempt++);
@@ -142,14 +196,14 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
 
   return {
     get socket() { return socket; },
-    get connectionState() { return { epoch, open: !closed && socket?.readyState === WebSocket.OPEN }; },
+    get connectionState() { return { epoch, open: isOpen() }; },
     /** invoke-mode: resolves with the handler's return value. */
     call(method, ...args) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
         const thread = method === 'thread-scope:get' || method.startsWith('thread-ledger:') || method.startsWith('thread-pair:');
         if ((method === 'chat-stream:household' || thread)
-          && (closed || !socket || socket.readyState !== WebSocket.OPEN)) {
+          && !canSend()) {
           reject(Object.assign(new Error('Household connection is unavailable'), { code: 'disconnected' }));
           return;
         }
@@ -164,16 +218,12 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
           }, method === 'thread-ledger:spawn' ? 35000 : append ? appendTimeoutMs : THREAD_RPC_TIMEOUT_MS);
         }
         pending.set(id, entry);
-        const frame = { id, method, args };
-        if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
-        else queued.push(frame);
+        submit({ id, method, args });
       });
     },
     /** send-mode: fire-and-forget, returns undefined. */
     fire(method, ...args) {
-      const frame = { method, args };
-      if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
-      else queued.push(frame);
+      submit({ method, args });
       return undefined;
     },
     /** Replaces any previous handler for the event. */
@@ -194,7 +244,13 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
       if (!handler) return;
       try { handler(...args); } catch (e) { logger.warn(`[web] ${event} handler threw:`, e); }
     },
-    close() { closed = true; clearTimeout(reconnectTimer); try { socket && socket.close(); } catch {} },
+    close() {
+      closed = true;
+      viewer?.dispose();
+      clearTimeout(reconnectTimer);
+      rejectAllPending('pentacle web host connection lost');
+      try { socket?.close(); } catch {}
+    },
   };
 }
 
@@ -581,7 +637,8 @@ function installWebCc({
   const config = window.__PENTACLE_CONFIG__;
   if (!config) throw new Error('window.__PENTACLE_CONFIG__ is missing — the page was not served by the Pentacle web host');
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const transport = createTransport({ url: `${scheme}//${location.host}/cc?lists=changes`, logger });
+  const transport = createTransport({ url: `${scheme}//${location.host}/cc?lists=changes`,
+    page: config.verifyPageViewer === true ? window : null, logger });
   const chatPopoutContext = browserPopouts && chatPopoutContextFromSearch(location.search);
   const assetPopoutContext = browserPopouts?.parseAssetContext(location.search);
   const popouts = browserPopouts?.createBrowserPopouts({ win: window, location, chatPopoutContext,
