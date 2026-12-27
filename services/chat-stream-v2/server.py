@@ -266,6 +266,7 @@ class _AuthDiagnostic:
 
 
 import report_producer
+import scheduled_job_producer
 
 _ProducerConfigs = tuple[report_producer.ReportProducer | None, wmi_brief_producer.BriefProducer | None]
 _ProducerInputs = tuple[_ProducerConfigs, dict[str, str | None], dict[Path, str | None]]
@@ -919,7 +920,7 @@ def _welcome_frame(*, nonce: str, expires_at: float, runtime_sha: str = "") -> d
 #: drain begins, a new one is refused before anything is recorded.
 _INPUT_VERBS = frozenset({
     "send", "tell", "compact", "notification.resolve", "notification.resolve_by_dedup", "prompt.answer",
-    "voice_answer.answer",
+    "voice_answer.answer", scheduled_job_producer.VERB,
 })
 #: The desk's reply to the operator: its classification and its publication.
 _REPLY_VERBS = frozenset({"assistant.publish", "assistant.classify"})
@@ -1117,6 +1118,7 @@ class Server:
         self._client_system_producers: dict[Any, str] = {}
         self._client_brief_configs: dict[Any, wmi_brief_producer.BriefProducer] = {}
         self._brief_tell_attempts: list[float] = []
+        self._job_warning_rate = scheduled_job_producer.WarningRate()
         # -- External scoped ("Dot") principal + its TLS transport -----------
         # Membership set (durable config): which verified seat ids get the Dot
         # scope. Env is the deploy-time source; the constructor param overrides
@@ -1265,6 +1267,7 @@ class Server:
             "reparent": self._on_reparent,
             "close": self._on_close,
             "tell": self._on_tell,
+            scheduled_job_producer.VERB: self._on_scheduled_job_warning,
             "send": self._on_send,
             "compact": self._on_compact,
             "transcribe_blob": self._on_transcribe_blob,
@@ -2993,6 +2996,7 @@ class Server:
                  or self._client_system_producers.get(websocket) == WORK_REPORT_READER
                  or self._client_system_producers.get(websocket) == screen_acquisitions_principal.ACTOR
                  or wmi_brief_producer.is_actor(self._client_system_producers.get(websocket))
+                 or scheduled_job_producer.reserved(self._client_system_producers.get(websocket))
                  or (report_actor is not None
                      and self._client_system_producers.get(websocket) == report_actor))
         ):
@@ -3006,6 +3010,8 @@ class Server:
         }
         if handler == self._on_gate_queue and len(dispatch_msg) != len(msg):
             return [{"type": f"{verb}.error", "request_id": request_id, "error_code": "gate_arguments_invalid"}]
+        if verb == scheduled_job_producer.VERB and len(dispatch_msg) != len(msg):
+            return [self._auth_error_frame(verb, request_id, "system_producer_payload_invalid")]
         if websocket is not None:
             dispatch_msg["_auth_context"] = await self._auth_context(websocket, msg)
             if self._rejected_rpc(websocket, verb):
@@ -3034,6 +3040,9 @@ class Server:
                         return [self._auth_error_frame(
                             verb, request_id, "system_producer_auth_required"
                         )]
+                elif scheduled_job_producer.reserved(service_auth["service_actor"]):
+                    if verb != scheduled_job_producer.VERB:
+                        return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif (verb == "account" and getattr(self, "account_runtime", None) is not None
                       and self.account_runtime.watcher_authorized(service_auth, msg.get("host"))
                       and msg.get("action") in {"probe", "observe-failure", "observation"}):
@@ -3427,7 +3436,8 @@ class Server:
                 ))
             )
             if (bound_system_actor in file_sources
-                    or wmi_brief_producer.is_actor(bound_system_actor)):
+                    or wmi_brief_producer.is_actor(bound_system_actor)
+                    or scheduled_job_producer.reserved(bound_system_actor)):
                 # Re-read the credential even on tokenless bound connections.
                 # Removal/rotation must revoke old sockets as well as new ones.
                 expected = self._system_producer_token(bound_system_actor, producer_inputs)
@@ -3462,6 +3472,7 @@ class Server:
         service_attempted = bool(
             claim in producer_ids
             or wmi_brief_producer.is_actor(claim)
+            or scheduled_job_producer.reserved(claim)
             or producer in producer_ids
             or cd_token_matches or any(file_token_matches.values())
         )
@@ -3627,17 +3638,21 @@ class Server:
         from provider_accounts import watcher_sources
         sources.update(watcher_sources())
         producer, brief = configs if configs is not None else (report_producer.load(), wmi_brief_producer.load())
+        jobs = scheduled_job_producer.load()
         if producer is not None:
             sources[producer.stream_id] = producer.token_file
         if brief is not None:
             sources[brief.stream_id] = brief.token_file
+        for actor, token_file in jobs.items():
+            if actor not in sources:
+                sources[actor] = token_file
         return sources
 
     @staticmethod
     def _system_producer_token(
         actor: str = FIXED_SYSTEM_PRODUCER_STREAM_ID, inputs: _ProducerInputs | None = None
     ) -> str | None:
-        # Fixed principals only; no registry or generic service authority.
+        # Fixed principals and the warning-only scheduled job namespace.
         if inputs is None:
             configs = report_producer.load(), wmi_brief_producer.load()
             inputs = configs, Server._file_token_sources(configs), {}
@@ -3645,14 +3660,27 @@ class Server:
         if wmi_brief_producer.is_actor(actor):
             if brief is None or brief.stream_id != actor or (report is not None and report.stream_id == actor):
                 return None
+        if scheduled_job_producer.reserved(actor) and report is not None and report.stream_id == actor:
+            return None
+
+        def read(source_actor, path, *, strict):
+            if scheduled_job_producer.reserved(source_actor):
+                if path is None:
+                    return None
+                key = Path(path)
+                if key not in reads:
+                    reads[key] = (scheduled_job_producer.private_text(path, 4096) or "").strip() or None
+                return reads[key]
+            return Server._read_token_path(path, reads, strict=strict)
+
         if actor in sources:
-            expected = Server._read_token_path(sources[actor], reads, strict=True)
+            expected = read(actor, sources[actor], strict=True)
             if not expected:
                 return None
             # A file principal never shares a credential with the CD producer
             # or with another file principal: a shared value is refused.
             others = [Server._system_producer_token(FIXED_SYSTEM_PRODUCER_STREAM_ID, inputs)]
-            others += [Server._read_token_path(path, reads, strict=False) for other, path in sources.items() if other != actor]
+            others += [read(other, path, strict=False) for other, path in sources.items() if other != actor]
             for other in others:
                 if other and hmac.compare_digest(expected.encode("utf-8"), other.encode("utf-8")):
                     return None
@@ -5316,6 +5344,34 @@ class Server:
             return None
         return composite
 
+    async def _on_scheduled_job_warning(self, msg: dict[str, Any]) -> dict[str, Any]:
+        auth = msg.get("_auth_context") or {}
+        actor = auth.get("service_actor")
+        if auth.get("service_authenticated") is not True or not scheduled_job_producer.reserved(actor):
+            raise VerbError("system_producer_auth_required", "verified scheduled job required")
+        warning = scheduled_job_producer.build_warning(
+            {key: value for key, value in msg.items() if not key.startswith("_")}, actor,
+        )
+        if warning is None:
+            raise VerbError("system_producer_payload_invalid", "invalid scheduled job warning")
+        desk = self._front_desk_composite()
+        if desk is None:
+            raise VerbError("assistant_tell_unauthorized", "primary desk unavailable")
+        if not self._job_warning_rate.admit(actor, _monotonic()):
+            raise VerbError("system_producer_rate_limited", "scheduled job warning rate exceeded")
+        tell_id, body = warning
+        reply = await self._composite_tell(desk, desk.config.stream_id, {
+            "type": "tell", "to_stream_id": desk.config.stream_id, "from_stream_id": actor,
+            "tell_id": tell_id, "request_id": msg["request_id"],
+            "text": f"[from {actor}] [tell:{tell_id}]\n{body}",
+            "_wmi_brief_ingress_body": body,
+            "_auth_context": {"service_authenticated": True, "service_actor": actor},
+        })
+        if not (reply.get("queued") or self._composite_tell_committed(reply)
+                or await self._composite_tell_durably_held(reply)):
+            raise VerbError("warning_delivery_pending", "scheduled job warning remains pending")
+        return {**reply, "type": f"{scheduled_job_producer.VERB}.ok", "request_id": msg["request_id"]}
+
     async def _on_tell(self, msg: dict[str, Any]) -> dict[str, Any]:
         if "advisor_rule_message_id" in msg:
             return await self.comms.tell_advisor_rule(
@@ -5478,14 +5534,19 @@ class Server:
                 await self.store.delete_composite_tell(seq=row['seq'])
                 delivered += 1
                 continue
+            auth = None
+            actor = row["from_stream_id"]
+            if row.get("verified_from_stream_id") and row.get("verified_generation"):
+                auth = {"token_verified": True, "stream_id": row["verified_from_stream_id"],
+                        "session_generation": row["verified_generation"]}
+            elif row.get("service_ingress_body") is not None and scheduled_job_producer.reserved(actor):
+                auth = {"service_authenticated": True, "service_actor": actor}
             try:
                 result = await self._deliver_composite_tell(
-                    composite, composite.config.stream_id, row["from_stream_id"],
+                    composite, composite.config.stream_id, actor,
                     row["body"], row["tell_id"], row.get("request_id") or "",
                     service_ingress_body=row.get("service_ingress_body"),
-                    auth={"token_verified": True, "stream_id": row["verified_from_stream_id"],
-                          "session_generation": row["verified_generation"]}
-                    if row.get("verified_from_stream_id") and row.get("verified_generation") else None,
+                    auth=auth,
                 )
             except VerbError:
                 break
