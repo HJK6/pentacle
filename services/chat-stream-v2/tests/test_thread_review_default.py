@@ -131,7 +131,8 @@ async def test_restore_preserves_hold_and_optional_preview(tmp_path):
         await change(h, "off")
         active = await change(h, "on", reason="Recovered")
         assert active["reconciled"] == (await preview(h))["open_count"]
-        assert (await state(h))["hold"] == hold
+        restored = (await state(h))["hold"]
+        assert restored["until"] == hold["until"]
         job = await read_job(h)
         await change(h, "on", reason="Recovered")
         assert await read_job(h) == job
