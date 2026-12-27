@@ -425,7 +425,9 @@ def _desk_decisions(conn, composite, changes):
     audits = conn.execute("""SELECT a.created_at,a.binding_name,a.actor_stream_id,a.actor_generation,
             a.old_binding_json,a.new_binding_json,r.stream_id AS restored_stream,
             r.generation AS old_generation,r.last_generation AS new_generation,
-            r.expected_revision AS restored_revision
+            r.expected_revision AS restored_revision,
+            count(*) OVER (PARTITION BY CASE WHEN json_valid(a.new_binding_json)
+                THEN json_extract(a.new_binding_json,'$.revision') END) AS revision_count
         FROM v2_assistant_rebind_audit a LEFT JOIN v2_assistant_restore_episode r
           ON a.binding_name IS NULL AND a.request_id='assistant-restore:' || r.episode_id
         WHERE a.outcome='ok' AND (a.binding_name=? OR (a.binding_name IS NULL AND r.name=?))
@@ -437,7 +439,8 @@ def _desk_decisions(conn, composite, changes):
             return False
         new = holder(json.loads(audit["new_binding_json"]))
         old = holder(json.loads(audit["old_binding_json"]))
-        if new != pair or new[2] != old[2] + 1:
+        # The oldest required revision can have a second record beyond the end of the walk.
+        if audit["revision_count"] != 1 or new != pair or new[2] != old[2] + 1:
             return False
         if audit["binding_name"] is None and (
                 audit["actor_stream_id"] != RESTORE_ACTOR or audit["actor_generation"] != old[1]
