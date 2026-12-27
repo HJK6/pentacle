@@ -67,7 +67,6 @@ from ingest import report_broadcast_failure
 from mirror import _extract_live_state
 from outbound_notices import ensure_notice_marker, notice_needle
 from receipt_proof import STALE_RECIPIENT, SWEPT_REASON
-from scheduled_job_producer import reserved as scheduled_job_actor
 from sessions import VerbError
 from tmux_transport import (
     RECEIPT_TIMEOUT_S, RECIPIENT, Recipient, _input_target, assert_injectable, press_escape, receipt_needle, sanitize_injectable,
@@ -1131,13 +1130,8 @@ class Comms:
         if fact is not None:
             msg["_front_desk_delivery"] = fact
 
-        auth = msg.get("_auth_context") or {}
-        job_warning = auth.get("service_authenticated") is True and scheduled_job_actor(auth.get("service_actor"))
-
         def attach(watermark):
             nonlocal attachment, wire
-            if job_warning:
-                return wire
             offered = self._take_front_desk_context(
                 route, original, watermark, body, strip_peer_delivery_envelope(body), msg, "tell", fact,
             )
@@ -1182,11 +1176,8 @@ class Comms:
                 reject_attachment=reject_attachment,
             )
         except VerbError as exc:
-            if exc.extra.get("phase") == "not_started":
-                if job_warning and prepared:
-                    await self.store.settle_unsent_tell(tell_id, None, prepared=True)
-                elif attachment is not None:
-                    await self.store.promote_tell_delivery(tell_id, digest, transport_not_started=True)
+            if attachment is not None and exc.extra.get("phase") == "not_started":
+                await self.store.promote_tell_delivery(tell_id, digest, transport_not_started=True)
             raise
         finally:
             if attachment is not None:

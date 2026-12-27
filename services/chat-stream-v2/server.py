@@ -5357,19 +5357,12 @@ class Server:
             raise VerbError("assistant_tell_unauthorized", "primary desk unavailable")
         if not self._job_warning_rate.admit(actor, _monotonic()):
             raise VerbError("system_producer_rate_limited", "scheduled job warning rate exceeded")
-        tell_id, body = warning
-        # The job's persistent outbox owns unbound retries across desk changes.
-        reply = await self._deliver_composite_tell(
-            desk, desk.config.stream_id, actor, f"[from {actor}] [tell:{tell_id}]\n{body}",
-            tell_id, msg["request_id"], service_ingress_body=body,
-            auth={"service_authenticated": True, "service_actor": actor}, ingress=True,
-        )
-        if reply is None or not (
-            (reply.get("action_committed") is not False and self._composite_tell_committed(reply))
-            or await self._composite_tell_durably_held(reply)
-        ):
-            raise VerbError("warning_delivery_pending", "scheduled job warning remains pending")
-        return {**reply, "type": f"{scheduled_job_producer.VERB}.ok", "request_id": msg["request_id"]}
+        notice_id, body = warning
+        await self.store.enqueue_scheduled_job_warning(notice_id, desk.config.stream_id, actor, body)
+        return {
+            "type": f"{scheduled_job_producer.VERB}.ok", "request_id": msg["request_id"],
+            "status": "accepted", "notice_id": notice_id,
+        }
 
     async def _on_tell(self, msg: dict[str, Any]) -> dict[str, Any]:
         if "advisor_rule_message_id" in msg:

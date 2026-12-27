@@ -10,6 +10,8 @@ from pathlib import Path
 
 
 VERB = "scheduled_job.warning"
+NOTICE_KIND = "scheduled_job_warning"
+INPUT_STALE = "scheduled_job_warning_desk_changed"
 CONFIG_ENV = "PENTACLE_SCHEDULED_JOB_PRODUCERS_CONFIG"
 PREFIX = "scheduled-job:"
 _ACTOR = re.compile(r"scheduled-job:[a-z][a-z0-9-]{0,47}")
@@ -85,9 +87,32 @@ def build_warning(message: dict, actor: str) -> tuple[str, str] | None:
     except ValueError:
         return None
     fault_key = json.dumps((actor, fault, when, receipt), separators=(",", ":")).encode("ascii")
-    tell_id = "scheduled-warning-" + hashlib.sha256(fault_key).hexdigest()
-    body = f"BLOCKER {actor.removeprefix(PREFIX)} reported {fault} at {when} (count {count}). Receipt {receipt}."
-    return tell_id, body
+    notice_id = "scheduled-warning-" + hashlib.sha256(fault_key).hexdigest()
+    body = f"BLOCKER {actor} reported {fault} at {when} (count {count}). Receipt {receipt}."
+    return notice_id, body
+
+
+def reserve_input(owner, conn, tell_id, delivery):
+    """Fence the claimed desk and mark possible input in the tell's transaction."""
+    import time
+
+    from sessions import VerbError
+    from store_lifecycle_authority import configured, front_desk_principal
+
+    desk = front_desk_principal(conn, configured(conn))
+    if (not desk or desk["stream_id"] != delivery["to_stream_id"]
+            or desk["session_generation"] != delivery["proof_generation"]):
+        raise VerbError(INPUT_STALE, "primary desk changed before input", phase="not_started")
+    saved = conn.execute(
+        """UPDATE v2_outbound_notices SET metadata=json_set(metadata, '$.input_reserved', 1)
+           WHERE notice_id=? AND tell_id=? AND kind=? AND lease_owner=? AND lease_until>?
+             AND recipient_stream_id=? AND json_extract(metadata, '$.recipient_generation')=?
+             AND delivered_at IS NULL AND terminal_at IS NULL
+             AND COALESCE(json_extract(metadata, '$.input_reserved'), 0)=0""",
+        (tell_id, tell_id, NOTICE_KIND, owner, time.time(), desk["stream_id"], desk["session_generation"]),
+    )
+    if saved.rowcount != 1:
+        raise VerbError(INPUT_STALE, "notice claim changed before input", phase="not_started")
 
 
 class WarningRate:

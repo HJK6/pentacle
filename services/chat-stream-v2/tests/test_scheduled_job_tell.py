@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from sessions import VerbError
+from test_outbound_notices import _stored_notice
 from test_wmi_brief_digest_ingress import DigestHarness
 from test_wmi_brief_tell_principal import FD, Peer, dispatch
 
@@ -58,20 +58,17 @@ def test_refusal_then_one_verified_warning(jobs, tmp_path, job):
             assert ready["type"] == "ready", ready
             accepted = await dispatch(harness.server, peer, warning(actor, jobs[actor]))
             assert accepted["type"] == f"{WARNING}.ok", accepted
-            assert accepted["submission_confirmed"] is True
-            assert len(harness.tmux.pastes) == 1
+            assert accepted["status"] == "accepted"
+            assert not harness.tmux.pastes
 
             retry = warning(actor, jobs[actor], request_id="retry-request")
             again = await dispatch(harness.server, peer, retry)
-            assert again["tell_id"] == accepted["tell_id"]
-            assert len(harness.tmux.pastes) == 1
+            assert again["notice_id"] == accepted["notice_id"]
+            assert not harness.tmux.pastes
 
-            row = (await harness.store.get_tell_delivery(accepted["tell_id"]))["delivery"]
-            assert row["from_stream_id"] == actor
-            assert row["to_stream_id"] == FD
-            assert row["sender_verified"] is True
-            assert row["sender_kind"] == "service"
-            assert row["sender_service_id"] == actor
+            row = await _stored_notice(harness.store, accepted["notice_id"])
+            assert row["source_stream_id"] == actor
+            assert row["recipient_stream_id"] == harness.composite.config.stream_id
 
     asyncio.run(run())
 
@@ -102,10 +99,7 @@ def test_job_cannot_target_a_seat_or_use_operator_commands(jobs, tmp_path):
     asyncio.run(run())
 
 
-def test_job_retries_after_unbound_desk_and_refused_delivery(jobs, tmp_path, monkeypatch):
-    async def refuse_paste(_name, _text):
-        raise VerbError("paste_failed", "fixture refuses before input", phase="not_started")
-
+def test_warning_survives_when_desk_is_unbound(jobs, tmp_path):
     async def run():
         path = tmp_path / "queue.db"
         actor, token = next(iter(jobs.items()))
@@ -113,8 +107,11 @@ def test_job_retries_after_unbound_desk_and_refused_delivery(jobs, tmp_path, mon
             harness.sessions.assistant.front_desk = harness.composite
             peer = Peer()
             assert (await dispatch(harness.server, peer, hello(actor, token)))["type"] == "ready"
-            refused = await dispatch(harness.server, peer, warning(actor, token))
-            assert refused.get("error_code") == "warning_delivery_pending", refused
+            accepted = await dispatch(harness.server, peer, warning(actor, token))
+            assert accepted["status"] == "accepted"
+            notice_id = accepted["notice_id"]
+            assert await harness.store.claim_outbound_notice(notice_id, owner="fixture", lease_s=20) is None
+            assert (await _stored_notice(harness.store, notice_id))["attempts"] == 0
             assert not await harness.store.claim_composite_tells(name=harness.composite.config.name)
             assert not harness.tmux.pastes
 
@@ -122,20 +119,11 @@ def test_job_retries_after_unbound_desk_and_refused_delivery(jobs, tmp_path, mon
             harness.sessions.assistant.front_desk = harness.composite
             peer = Peer()
             assert (await dispatch(harness.server, peer, hello(actor, token)))["type"] == "ready"
-            with monkeypatch.context() as patch:
-                patch.setattr(harness.tmux, "paste", refuse_paste)
-                refused = await dispatch(harness.server, peer, warning(actor, token))
-            assert refused["type"] == f"{WARNING}.error", refused
-            assert refused["error_code"] == "paste_failed", refused
-            assert not harness.tmux.pastes
-            delivered = await dispatch(harness.server, peer, warning(actor, token))
-            assert delivered["type"] == f"{WARNING}.ok", delivered
             replayed = await dispatch(harness.server, peer, warning(actor, token))
-            assert replayed["tell_id"] == delivered["tell_id"]
-            assert len(harness.tmux.pastes) == 1
-            row = (await harness.store.get_tell_delivery(delivered["tell_id"]))["delivery"]
-            assert row["from_stream_id"] == row["sender_service_id"] == actor
-            assert row["sender_kind"] == "service" and row["sender_verified"] is True
+            assert replayed["notice_id"] == notice_id
+            claimed = await harness.store.claim_outbound_notice(notice_id, owner="fixture", lease_s=20, force=True)
+            assert claimed["recipient_stream_id"] == FD
+            assert not harness.tmux.pastes
 
     asyncio.run(run())
 
@@ -153,7 +141,7 @@ def test_jobs_have_separate_fault_keys_and_rate_budgets(jobs, tmp_path):
                     first, first_token, request_id=f"warning-{number}", receipt=f"receipts/{number}.json",
                 ))
                 assert result["type"] == f"{WARNING}.ok", result
-                accepted.append(result["tell_id"])
+                accepted.append(result["notice_id"])
             limited = await dispatch(harness.server, peer, warning(first, first_token, receipt="receipts/6.json"))
             assert limited["error_code"] == "system_producer_rate_limited"
 
@@ -164,8 +152,8 @@ def test_jobs_have_separate_fault_keys_and_rate_budgets(jobs, tmp_path):
             assert (await dispatch(harness.server, other, hello(second, second_token)))["type"] == "ready"
             distinct = await dispatch(harness.server, other, warning(second, second_token, receipt="receipts/0.json"))
             assert distinct["type"] == f"{WARNING}.ok", distinct
-            assert distinct["tell_id"] not in accepted
-            assert len(harness.tmux.pastes) == 7
+            assert distinct["notice_id"] not in accepted
+            assert not harness.tmux.pastes
 
     asyncio.run(run())
 

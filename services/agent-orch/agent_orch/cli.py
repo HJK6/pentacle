@@ -2153,14 +2153,15 @@ def job_warning(args: argparse.Namespace) -> int:
     except ServiceCredentialUnavailable:
         raise
     except Exception:
-        print("agent-orch job-warning: warning delivery unconfirmed", file=sys.stderr)
+        print("agent-orch job-warning: warning acceptance unconfirmed", file=sys.stderr)
         return 1
     if not isinstance(reply, dict):
         print("agent-orch job-warning: warning receipt unconfirmed", file=sys.stderr)
         return 1
     if reply.get("type") == "scheduled_job.warning.ok":
-        tell_id = reply.get("tell_id")
-        if not isinstance(tell_id, str) or not re.fullmatch(r"scheduled-warning-[a-f0-9]{64}", tell_id):
+        notice_id = reply.get("notice_id")
+        if (reply.get("status") != "accepted" or not isinstance(notice_id, str)
+                or not re.fullmatch(r"scheduled-warning-[a-f0-9]{64}", notice_id)):
             print("agent-orch job-warning: warning receipt unconfirmed", file=sys.stderr)
             return 1
         print(json.dumps(reply, separators=(",", ":")))

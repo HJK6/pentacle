@@ -4,7 +4,9 @@ Unattended jobs can submit a warning to the current primary desk using a
 dedicated file-backed service identity. The daemon derives the sender from the
 credential and chooses the desk from its primary binding.
 
-Governance ruling: necessity=attribute retried scheduler warnings to their actual job; reused substrate=service hello and the composite tell ledger; authority=approved scheduled sender scope
+The warning verb uses service hello and the daemon's existing outbound notice
+queue. The job submits a warning and keeps retry custody until the daemon
+commits the notice.
 
 ## Enrollment
 
@@ -38,17 +40,24 @@ agent-orch job-warning --fault operation-refused --when 2030-01-01T00:00:00Z \
 ```
 
 Reuse the same fields after refusal or an uncertain response. A successful
-response has type `scheduled_job.warning.ok` and a `tell_id`. The job keeps
-retry custody while the primary desk lacks a live binding or delivery is refused.
-The job can use exit status 64 to recognize a refused connection or daemon
-drain and apply its established outage fallback. Other failures leave the
-local warning pending.
+response has type `scheduled_job.warning.ok`, status `accepted`, and a
+`notice_id`. Acceptance means the notice is durable. The notice dispatcher
+selects the current primary desk before input, including after a rebind. Once a
+generation has possible input, the dispatcher checks evidence at that original
+generation. A failure before the input reservation leaves the notice eligible
+for another attempt.
 
-The daemon allows six attempts per job each minute. It renders the warning
-itself and uses the composite tell ledger to deduplicate by job, fault,
-occurrence and receipt. A configured job can call this warning operation
-only. That operation delivers to the desk's pane and has no operator
-notification, assistant publication or session-management action.
+The daemon allows six attempts per job each minute. It renders the warning and
+deduplicates notice acceptance by job, fault, occurrence and receipt.
+Identical retries return the original notice ID. Changed contents for an
+existing key are refused. The notice record and its delivery receipt identify
+the verified job.
+
+Exit status 64 identifies a refused connection or daemon drain. A job may
+use its configured desk email fallback on that status, while keeping the
+same warning pending for the daemon. Other failures leave the warning pending
+without calling the outage fallback. Each enrolled identity can submit desk
+warnings only.
 
 Install the daemon and CLI before configuring jobs. Read back both versions and
 the approved enrollment metadata. Prove one attributed warning with a fresh

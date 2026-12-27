@@ -25,6 +25,7 @@ import unicodedata
 from typing import Any, Callable
 
 from message_envelopes import build_notice_body
+from scheduled_job_producer import NOTICE_KIND as SCHEDULED_JOB_WARNING
 from submission_events import RULING_NOT_PENDING
 
 log = logging.getLogger(__name__)
@@ -468,7 +469,8 @@ def _retarget_front_desk_notice_conn(
 
     Only a notice addressed to a proved primary-bound seat qualifies: a
     front-desk digest, a child report, or an advisor/ruling result or
-    authority loss/restoration notice. It moves only while no attempt
+    authority loss/restoration notice. Scheduled warnings start at the logical
+    desk and also follow this binding. A notice moves only while no attempt
     evidence exists for its tell id; an uncertain attempt stays fenced to its
     recorded target. Error alerts keep their own superseded-binding rebind;
     question answers and ordinary seat notices keep their producer binding.
@@ -486,6 +488,12 @@ def _retarget_front_desk_notice_conn(
     metadata = json.loads(row.get("metadata") or "{}")
     if not isinstance(metadata, dict):
         return None
+    job_warning = row["kind"] == SCHEDULED_JOB_WARNING
+    if job_warning:
+        if metadata.get("input_reserved"):
+            return None
+        if not front_desk:
+            return "defer"
     if row["kind"] in outcome_custody.KINDS:
         return outcome_custody.claim(conn, row, metadata)
     from thread_promise_refusals import KIND, retarget
@@ -545,12 +553,13 @@ def _retarget_front_desk_notice_conn(
             principal = {"stream_id": recipient[0], "session_generation": recipient[1]}
     elif not front_desk:
         return None
-    if not (tracking or completion or report
+    if not (tracking or completion or report or job_warning
             or row["kind"] in {"assistant_lane_ruling_result", "operator_close_children",
                                "gate_queue", "screen_lease_contended"}
             or (row["kind"] == "lane_digest" and metadata.get("front_desk_digest"))):
         return None
-    if not tracking and ((not completion and row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk))
+    if not tracking and ((not (completion or job_warning)
+                          and row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk))
             or conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone()):
         return None
     if principal is None:
@@ -560,9 +569,10 @@ def _retarget_front_desk_notice_conn(
             principal = None
     if principal is None:
         return "defer"  # Never paste a logical FD notice into an obsolete seat.
-    keys = [key for key in ("root_generation", "authority_generation") if key in metadata]
+    keys = (["recipient_generation"] if job_warning else
+            [key for key in ("root_generation", "authority_generation") if key in metadata])
     if row["recipient_stream_id"] == principal["stream_id"] and all(
-            metadata[key] == principal["session_generation"] for key in keys):
+            metadata.get(key) == principal["session_generation"] for key in keys):
         return None
     metadata.setdefault("front_desk_retargeted_from", []).append(row["recipient_stream_id"])
     for key in keys:
@@ -4624,6 +4634,32 @@ class _RoutingStoreMixin:
                     outcome_custody.hold(conn, notice, outcome_claim)
                 return coalesce_notice_conn(conn, notice, watch_fact)
         return await self.submit(_op)
+
+    async def enqueue_scheduled_job_warning(
+        self, notice_id: str, logical_desk: str, job: str, body: str,
+    ) -> None:
+        """Commit one warning, using immutable contents to recognize a replay."""
+        from sessions import VerbError
+
+        marked = build_notice_body(notice_id, body)
+
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                prior = conn.execute(
+                    """SELECT notice_id, kind, source_stream_id, body
+                       FROM v2_outbound_notices WHERE dedupe_key=?""", (notice_id,),
+                ).fetchone()
+                if prior is not None:
+                    if tuple(prior) != (notice_id, SCHEDULED_JOB_WARNING, job, marked):
+                        raise VerbError("warning_key_conflict", "warning key was used with different contents")
+                    return
+                _insert_outbound_notice_conn(
+                    conn, notice_id=notice_id, kind=SCHEDULED_JOB_WARNING, dedupe_key=notice_id,
+                    recipient_stream_id=logical_desk, tell_id=notice_id, source_stream_id=job, body=marked,
+                )
+
+        await self.submit(_op)
 
     async def list_outbound_notice_ids(
         self,

@@ -6,6 +6,7 @@ import json
 import pytest
 
 from server import Server
+from test_outbound_notices import _stored_notice
 from test_scheduled_job_tell import hello, warning
 from test_wmi_brief_digest_ingress import DigestHarness
 from test_wmi_brief_tell_principal import COMPOSITE, OPS, Peer, dispatch
@@ -50,6 +51,8 @@ def test_enrolled_identity_with_another_role_suffix_retains_job_scope(tmp_path, 
             assert (await dispatch(harness.server, peer, hello(actor, token)))["type"] == "ready"
             reply = await dispatch(harness.server, peer, warning(actor, token))
             assert reply["type"] == "scheduled_job.warning.ok", reply
-            assert len(harness.tmux.pastes) == 1
+            assert reply["status"] == "accepted"
+            assert (await _stored_notice(harness.store, reply["notice_id"]))["source_stream_id"] == actor
+            assert not harness.tmux.pastes
 
     asyncio.run(run())
