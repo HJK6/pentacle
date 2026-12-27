@@ -241,3 +241,41 @@ async def test_hourly_problem_only_for_the_bound_desk(tmp_path, case, monkeypatc
             await tick(6 * 3600)
             assert sum(tags.ROLLING in row["body"] for row in await review_notices(h)) == count
         assert not h.phones.sent
+
+
+async def test_legacy_off_without_audit_is_seen_once(tmp_path):
+    async with daemon(tmp_path) as h:
+        h.desk, h.phones = await prepared(h)
+        # Prior versions could save an explicit off without recording an audit row.
+        await h.store.put(tags.ROLLING, "off")
+        await h.store.put(tags.CLOSE_CHECK, "on")
+        assert not await audit(h)
+        h.ledger.questions_path = str(tmp_path / "questions.db")
+        with closing(NotificationStore(h.ledger.questions_path)):
+            before = datetime.now(timezone.utc)
+            await restart(h)
+            rows = await audit(h)
+            assert len(rows) == 1, "missing first observation of an existing off"
+            row, = rows
+            seen = tags.instant(row["created_at"])
+            assert before <= seen <= datetime.now(timezone.utc)
+            assert (row["old_value"], row["new_value"]) == ("off", "off")
+            assert row["ruling_message_id"] is None and row["actor_generation"] is None
+            assert row["actor"].startswith("system:")
+            unknown = "original reason and time are unknown"
+            assert "first seen" in row["reason"].lower() and unknown in row["reason"].lower()
+            await restart(h)
+            assert await h.store.get(tags.ROLLING) == "off" and not (await preview(h))["enabled"]
+            await events.drain(h.ledger, seen + timedelta(seconds=3599))
+            assert not await review_notices(h)
+            due = seen + timedelta(hours=1)
+            await events.drain(h.ledger, due)
+            await restart(h)
+            await events.drain(h.ledger, due)
+            notice, = await review_notices(h)
+            assert notice["recipient_stream_id"] == h.desk["stream_id"]
+            assert json.loads(notice["metadata"])["root_generation"] == h.desk["session_generation"]
+            body = notice["body"].lower()
+            assert tags.ROLLING in body and unknown in body
+            assert "first seen" in body and row["created_at"] in notice["body"]
+            assert await audit(h) == rows and not h.phones.sent
