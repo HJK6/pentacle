@@ -1649,7 +1649,7 @@ class ThreadLedger:
                             item["question_context"] = context["questions"]
                             item["waiting_for_operator"] = context["waiting"]
                             if read_promises:
-                                thread_rolling.project(conn, self, [item], auth)
+                                thread_rolling.project(conn, self, [item], auth, include_recap=True)
                 return result
             if action in thread_subscription.ACTIONS:
                 return thread_subscription.request(conn, self.composite, action, args, actor=actor)

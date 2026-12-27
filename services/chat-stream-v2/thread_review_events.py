@@ -427,9 +427,17 @@ def evaluate(conn, ledger, row, now):
 
     identity = row["thread_id"]
     if not visible(conn, ledger, identity):
-        conn.execute("""UPDATE v2_thread_review_jobs SET dirty=0,reason=NULL,deadline=NULL,quiet_due=NULL,
+        conn.execute("""UPDATE v2_thread_review_jobs SET dirty=0,reason=NULL,deadline=NULL,quiet_due=NULL,recap_due=NULL,
             waiting_for_idle=0,suggestion=NULL
             WHERE thread_id=?""", (identity,))
+        return
+    # A recap-only wake refreshes open readers through drain's normal
+    # notification. Never claim a reminder or advance the desk checkpoint.
+    stamp = tags.timestamp(now)
+    if (not row["dirty"] and row["recap_due"] and row["recap_due"] <= stamp
+            and not any(due and due <= stamp for due in (row["quiet_due"], row["deadline"]))):
+        conn.execute("UPDATE v2_thread_review_jobs SET recap_due=NULL,recap_checked_at=? WHERE thread_id=?",
+                     (stamp, identity))
         return
     desk = binding(conn, ledger)
     owner = holder(conn, identity)
@@ -473,15 +481,17 @@ def evaluate(conn, ledger, row, now):
                 WHERE notice_id=? AND terminal_at IS NOT NULL""", (notice_key(identity, kind, cause),)).fetchone():
             if _needed(conn, ledger, job(conn, identity), "failed", cause, desk):
                 notice(conn, identity, desk, "failed", cause, "Lead delivery failed. Read thread due --json.")
-    conn.execute("UPDATE v2_thread_review_jobs SET dirty=0 WHERE thread_id=?", (identity,))
+    # Remember the completed check independently of any later reminder or desk deadline.
+    conn.execute("UPDATE v2_thread_review_jobs SET dirty=0,recap_checked_at=? WHERE thread_id=?",
+                 (tags.timestamp(now), identity))
 
 
 async def drain(ledger, now=None):
     """The filing consumer resumes committed work. Only an actual deadline wakes a settled row."""
     now = now or datetime.now(timezone.utc)
-    query = """SELECT * FROM v2_thread_review_jobs WHERE (dirty=1 OR deadline<=? OR quiet_due<=?)
+    query = """SELECT * FROM v2_thread_review_jobs WHERE (dirty=1 OR deadline<=? OR quiet_due<=? OR recap_due<=?)
         AND (retry_at IS NULL OR retry_at<=?) ORDER BY failures, rowid LIMIT ?"""
-    params = (tags.timestamp(now),) * 3 + (PAGE,)
+    params = (tags.timestamp(now),) * 4 + (PAGE,)
 
     retry_final = """SELECT rowid,* FROM v2_thread_review_finals WHERE retry_at<=? ORDER BY rowid LIMIT ?"""
     final_params = now.timestamp(), PAGE
