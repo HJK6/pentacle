@@ -123,7 +123,7 @@ class QueuedSendNow:
         self.verify_executable = verify_executable or self._verify_executable
         self.source_snapshot = source_snapshot or self._source_snapshot
         self.reconcile_task = None
-        # The reconciler already owns boot and idle recovery for this feature.
+        # Periodic maintenance owns boot and idle recovery for this feature.
         self.commit_wake = CommitWake(boot=False)
         self.closed = False
         self.tick_lock = asyncio.Lock()

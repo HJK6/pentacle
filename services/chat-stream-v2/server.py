@@ -7311,6 +7311,7 @@ class Server:
             str(msg.get("reason") or ""),
             expected_generation=expected_generation,
             close_kind=close_kind,
+            explicit_request=True,
             requires_idle=requires_idle,
             operator_override=operator_override,
             operator_confirm=msg.get("operator_confirm") is True

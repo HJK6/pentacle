@@ -1360,13 +1360,6 @@ async def run(args: argparse.Namespace) -> int:
     screen_lease = ScreenLease(store, [args.local_host, *peers], env_binding=assistant_composite._env_binding)
     server.handlers.update(screen_lease.wire_handlers())
 
-    async def reconcile_callbacks():
-        callbacks = [event_push.check_pin_drift, watch_wake.tick,
-                     capacity_retry.tick, account_runtime.tick, queued_send_now.tick]
-        if server.assistant_restore is not None:
-            callbacks.append(server.assistant_restore.tick)
-        await run_reconcile_callbacks(*callbacks)
-
     reconciler = SessionReconciler(
         sessions,
         hosts,
@@ -1377,7 +1370,8 @@ async def run(args: argparse.Namespace) -> int:
         config=ReconcileConfig.from_env(),
         outbound=outbound,
         spawnctl=spawnctl,
-        on_reconcile_tick=reconcile_callbacks,
+        # Fleet watches consume the observations from this pass.
+        on_reconcile_tick=lambda: run_reconcile_callbacks(watch_wake.tick),
     )
     attach_reconciler_reactions(reconciler)
     server.reconciler = reconciler
@@ -1568,7 +1562,7 @@ async def run(args: argparse.Namespace) -> int:
     # loop, durable store, and initial inventory are live, so boot-SHA capture
     # cannot widen an existing readiness window. The value is captured once and
     # later compared read-only against the deploy-owned kv target on verdicts
-    # and reconciler passes.
+    # and maintenance ticks.
     startup_phase_started = time.monotonic()
     event_push.set_daemon_sha(await asyncio.to_thread(_resolve_runtime_sha))
     server.runtime_sha = event_push.daemon_sha
@@ -1717,7 +1711,20 @@ async def run(args: argparse.Namespace) -> int:
     # from SSH-unreachable and only the former can cross the death threshold.
     if not args.disable_reconciler:
         rcfg = reconciler.cfg
+
+        async def maintenance_loop():
+            # A presence pass can take minutes. One task owns these periodic
+            # calls, with no overlap or catch-up bursts after a slow tick.
+            callbacks = [event_push.check_pin_drift, capacity_retry.tick,
+                         account_runtime.tick, queued_send_now.tick]
+            if server.assistant_restore is not None:
+                callbacks.append(server.assistant_restore.tick)
+            while True:
+                await run_reconcile_callbacks(*callbacks)
+                await asyncio.sleep(rcfg.interval_s)
+
         tasks.append(asyncio.create_task(reconciler.run_forever(), name="reconciler"))
+        tasks.append(asyncio.create_task(maintenance_loop(), name="maintenance"))
         log.info("reconciler: every %.0fs, cap %d rows/pass, threshold %d checks",
                  rcfg.interval_s, rcfg.max_rows_per_pass, rcfg.threshold_checks)
         tasks.append(asyncio.create_task(watch_wake.run_forever(), name="watch-wake"))
