@@ -282,7 +282,7 @@ def test_timeout_is_not_a_thread_withdrawal(tmp_path, monkeypatch):
     journey(tmp_path, monkeypatch, body)
 
 
-def test_lead_post_title_only_on_authorized_reads(tmp_path, monkeypatch):
+def test_lead_post_title_only_on_authorized_history(tmp_path, monkeypatch):
     async def body(s):
         key = "publication:" + s.post["publication_key"]
         ordinary = await history(s.reader)
