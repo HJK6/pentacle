@@ -24,6 +24,39 @@ test('ignores unrelated notifications and malformed frames', () => {
   assert.deepEqual(index.values(), []);
 });
 
+function openView() {
+  return { notification_id: 'notice', producer: 'agent_question.v1', state: 'open', question: {
+    question_id: 'request', producer_stream_id: 'host:seat', state: 'open', card: { v: 1, kind: 'input', subkind: 'secret_view', secret_view: {
+      store: 'ssm', name: '/example/name', asker_stream_id: 'host:seat', asker_generation: 'generation',
+      asker_display_name: 'Agent', created_at: 1000, expires_at: 1600,
+    } },
+  } };
+}
+
+test('view receipts are retained only for cards seen open in this window', () => {
+  const index = createQuestionNotifications();
+  const open = openView();
+  const closed = { ...open, state: 'answered', question: { ...open.question, state: 'answered', answer: { text: 'Shown' } } };
+  index.ingest([closed]);
+  assert.deepEqual(index.secretViewValues(), []);
+  const current = createQuestionNotifications();
+  current.ingest([open]);
+  current.ingest([closed]);
+  assert.equal(current.secretViewValues()[0].question.answer.text, 'Shown');
+  current.ingest([open]);
+  assert.equal(current.secretViewValues()[0].question.state, 'answered');
+});
+
+test('a view receipt cannot replace the request identity or public source', () => {
+  const index = createQuestionNotifications();
+  const open = openView();
+  index.ingest([open]);
+  index.ingest([{ ...open, state: 'answered', question: { ...open.question, state: 'answered',
+    card: { ...open.question.card, secret_view: { ...open.question.card.secret_view, name: '/example/other' } }, answer: { text: 'Shown' } } }]);
+  assert.equal(index.secretViewValues()[0].question.state, 'open');
+  assert.equal(index.secretViewValues()[0].question.card.secret_view.name, '/example/name');
+});
+
 // A stored secret card that no longer validates: the daemon serves its notification without the question and
 // leaves it out of prompt.list(open), so the merge has nothing to rebuild a plain question from. Before, the
 // open list carried its envelope and the merge rebuilt a plain question with a text box and Later.

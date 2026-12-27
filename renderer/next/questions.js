@@ -239,6 +239,7 @@ function buildQuestionPlacement({ inventory, notifications, sessions, laneReads 
   const now = Date.now();
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   for (const notification of uniqueOpenNotifications(notifications, isOpenDurableQuestion)) {
+    if (notification.question?.card && (notification.question.card.subkind === 'secret_view' || Object.hasOwn(notification.question.card, 'secret_view'))) continue;
     const returnAt = futureQuestionSnooze(notification.question, now);
     const item = {
       id: questionId(notification),

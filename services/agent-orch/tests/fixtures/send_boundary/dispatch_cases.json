@@ -3617,6 +3617,17 @@
     "not_applicable": null
   },
   {
+    "command": "secret show",
+    "argv": [
+      "secret",
+      "show",
+      "/example/demo"
+    ],
+    "handler": "agent_orch.cli.secret_show_command",
+    "network_entry": "prompt_ask_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread status",
     "argv": [
       "thread-ledger",

@@ -1347,3 +1347,9 @@ summary.thread-event-head::-webkit-details-marker{display:none}
 .assistant-thread-address-error{color:var(--amber);font-size:12.5px;padding:4px 8px}
 
 .assistant-thread-delivery:not([hidden]){display:flex;flex-direction:column;gap:22px;padding-bottom:14px}
+.slot-chat-secret-view { min-width: 0; max-width: 100%; }
+.slot-chat-secret-view .nq-title { margin: 0; }
+.slot-chat-secret-view dt { width: 96px; }
+.slot-chat-secret-view dd { min-width: 0; }
+.slot-chat-secret-view code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.slot-chat-secret-view .sv-phone-line { display: flex; gap: 8px; align-items: center; color: var(--muted); }

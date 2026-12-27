@@ -37,6 +37,25 @@ function mount() {
 
 const flush = async () => { for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
+test('unreadable phone-only view never falls back to an answer control', () => {
+  const notification = {
+    notification_id: 'view-notice', producer: 'agent_question.v1', state: 'open',
+    title: 'See a secret', body: 'Open Pentacle on your phone to see it.',
+    question: { question_id: 'view-request', producer_stream_id: 'host:agent', state: 'open',
+      response_mode: 'free_text', allow_custom: true, options: [],
+      card: { v: 2, kind: 'input', subkind: 'secret_view' } },
+  };
+  const model = durableQuestionOptionBModel(notification);
+  assert.equal(model.free_text, false);
+  assert.equal(model.canSkip, false);
+  assert.equal(model._unavailable, true);
+  const { dom, document } = mount();
+  const questions = createQuestions({ document, notifications: [notification] });
+  questions.mountList(document.getElementById('list'));
+  assert.equal(document.querySelector('textarea, input, .next-question-send, .next-question-skip'), null);
+  questions.dispose(); dom.window.close();
+});
+
 // One natural answer per card: the arguments `notification.resolve` must receive.
 const NATURAL = {
   routine: { act: (document) => { document.querySelector('.next-question-option').click(); document.querySelector('.next-question-send').click(); }, expect: { selections: ['start'], submit: true } },

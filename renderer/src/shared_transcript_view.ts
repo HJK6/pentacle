@@ -47,7 +47,7 @@ import type {
   ChatVideo,
   DesignLink,
 } from 'pentacle-chat-core';
-import { chatVideoAttachment, chatVideoDurationLabel, chatVideoSizeLabel, splitFencedText, buildDesignPath, isDesignLink, buildWebTranscriptDisplayBody, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parsePentacleQuestionAnswerText, interpretPentacleEvent, MESSAGE_DUTY_LABELS } from 'pentacle-chat-core';
+import { chatVideoAttachment, chatVideoDurationLabel, chatVideoSizeLabel, splitFencedText, buildDesignPath, isDesignLink, buildWebTranscriptDisplayBody, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parsePentacleQuestionAnswerText, interpretPentacleEvent, MESSAGE_DUTY_LABELS, parseSecretViewNotification } from 'pentacle-chat-core';
 import { validVoiceMetadata } from './voice_metadata';
 
 // Chrome colors are a DESKTOP concern (legacy `chat_ui_state.js#hostChrome`),
@@ -74,6 +74,8 @@ export type TranscriptRenderOptions = {
   allowQueuedSendNow?: boolean;
   allowFailedDiscard?: boolean;
   resolvedQuestions?: readonly ResolvedQuestionRecord[];
+  secretViewQuestions?: readonly unknown[];
+  threadId?: string | null;
   assistantThreadLabels?: ReadonlyMap<string, AssistantThreadLabel>;
 };
 
@@ -131,6 +133,7 @@ export function withResolvedQuestionAnswers(items: readonly PentacleTranscriptIt
   for (const record of ordered) {
     const id = record.notification_id;
     const question = record.question;
+    if ((question as { card?: { subkind?: string } } | undefined)?.card?.subkind === 'secret_view') continue;
     const answer = question?.answer;
     if (!id || !answer || echoed.has(id) || seen.has(id) || record.state === 'open' || question?.state === 'open') continue;
     seen.add(id);
@@ -836,6 +839,21 @@ function renderTranscriptItemBodyHtml(
 ): string {
   const rule = String(item.displayRule || '');
 
+  if (item.secretView) {
+    const { state, name } = item.secretView;
+    const status = state === 'pending' ? 'Open Pentacle on your phone to see it.'
+      : state === 'shown' ? 'Shown on your phone' : state === 'declined' ? 'Not shown'
+        : state === 'failed' ? 'Could not get this secret. Nothing was shown.' : 'Expired';
+    const done = state === 'shown' || state === 'declined';
+    const icon = (path: string) => `<svg aria-hidden="true" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path d="${path}"/></svg>`;
+    const line = `<div data-view-status class="${done ? 'nq-done-label' : state === 'failed' ? 'nq-feedback-error' : 'sv-phone-line'}">${state === 'pending' ? icon('M6 2H18V22H6ZM10 19H14') : state === 'shown' ? icon('M4 12L10 18L20 6') : ''}${status}</div>`;
+    return `<article class="slot-chat-row"><div class="slot-chat-secret-view next-question-card nq-inline${done ? ' is-sent' : ''}" aria-label="Secret"><div class="nq-form">
+      <div class="nq-kind">${icon('M5 10H19V21H5ZM8 10V7a4 4 0 0 1 8 0V10')}SECRET</div>
+      ${done ? line : '<p class="nq-title">See a secret</p>'}
+      <dl class="nq-facts nq-secret-facts"><div><dt>AWS parameter</dt><dd><code class="nq-secret-name">${escapeHtml(name)}</code></dd></div></dl>
+      ${done ? '' : line}</div></div></article>`;
+  }
+
   // hidden:* / draft:composer never render. The shared selector already drops
   // hidden rows before they reach transcriptItems, but guard defensively so a
   // future selector change can't leak a row through this path.
@@ -1054,7 +1072,20 @@ export function renderTranscriptTimelineHtml(
   options = { ...options, streamId: detail?.streamId || options.streamId,
     sessionGeneration: detail?.sessionGeneration ?? options.sessionGeneration,
     allowQueuedSendNow: detail?.sessionKind !== 'assistant_composite' && options.allowQueuedSendNow !== false };
-  const items = withResolvedQuestionAnswers(detail?.transcriptItems || [], options.resolvedQuestions);
+  const viewNotificationIds = new Set((options.secretViewQuestions || []).flatMap((record: any) =>
+    record?.question?.card?.subkind === 'secret_view' && typeof record.notification_id === 'string' ? [record.notification_id] : []));
+  const items = withResolvedQuestionAnswers(detail?.transcriptItems || [], options.resolvedQuestions)
+    .filter(item => !(item.eventCase === 'agent-question-answer' && item.notificationId && viewNotificationIds.has(item.notificationId)));
+  const seenViews = new Set<string>();
+  for (const record of options.secretViewQuestions || []) {
+    const view = parseSecretViewNotification(record, options.streamId || '', options.threadId, options.sessionGeneration);
+    if (!view || seenViews.has(view.id)) continue;
+    seenViews.add(view.id);
+    const timestamp = new Date(view.createdAt * 1000).toISOString();
+    const row: PentacleTranscriptItem = { id: `secret-view:${view.id}`, timestamp, timestampLabel: '', label: '', tone: 'assistant', provider: '', source: 'durable-question', text: '', kind: 'SYSTEM', isUser: false, eventCase: 'secret-view', displayRule: 'bubble:assistant', secretView: { name: view.name, state: view.state } };
+    const at = items.findIndex(item => Date.parse(item.timestamp || '') > Date.parse(timestamp));
+    items.splice(at < 0 ? items.length : at, 0, row);
+  }
   if (!items.length) return '';
   const rows = items.map(item => ({ item, display: displayForItem(item, options) }));
   const output: string[] = [];

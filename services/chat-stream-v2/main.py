@@ -734,7 +734,9 @@ def _attach_server_reactions(server: Server) -> None:
         return await home_profiles.home_dashboard_visibility(server.thread_ledger, auth, person, hidden)
 
     from thread_direct import native_access
+    from _shared import secret_view
     server.hooks = ServerHooks(
+        secret_view_enabled=secret_view.switch_on,
         direct_access=native_access,
         on_broadcast_failed=broadcast_failed,
         on_scoped_blob_uploaded=scoped_blob_uploaded,
@@ -1190,6 +1192,9 @@ async def run(args: argparse.Namespace) -> int:
         _composite.work_lanes_changed = _work_lanes_changed
         _composite.work_lane_metadata_changed = work_lanes.request_emit
     notify.consent_snapshot = server._consent_notifications_for_msg
+    # Secret view cards: an approval key active now, from the consent table and the credential registry.
+    from secret_view_keys import active_key_reader
+    notify.secret_view_keys = active_key_reader(server.store, server.operator_credential_registry)
     spawnctl.consent_notify = notify
     server.handlers.update(notify.wire_handlers())
 

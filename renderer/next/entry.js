@@ -249,6 +249,7 @@ const chatWindow = createChatWindow({
   },
   actions: { cc },
   extras: {
+    secretViewQuestions: () => questionNotifications.secretViewValues(),
     laneTargets: laneNameTargets,
     assistantLabels: assistantLabels.labels,
     paintMedia(element) {
@@ -1942,7 +1943,7 @@ questionsControl = createQuestions({ document, cc, buildId: config.buildId, lane
   onOpenSpec: (specId, placement) => { closePopover(); if (placement?.laneId) { openLaneTarget(placement.laneId, placement.goalId); lanesControl?.openSpec(placement.laneId, placement.goalId, specId); } },
   onOpenChat: streamId => { closePopover(); openChat(streamId); } });
 let laneRenderPending = false;
-questionsControl.subscribe(snapshot => { shellBridge?.publish({ questions: snapshot.openCount }); questionsButton.dataset.count = String(snapshot.openCount); questionsButton.setAttribute('aria-label', snapshot.openCount ? `Questions (${snapshot.openCount})` : 'Questions'); if (lanesControl && !laneRenderPending) { laneRenderPending = true; queueMicrotask(() => { laneRenderPending = false; lanesControl?.render(); }); } });
+questionsControl.subscribe(snapshot => { shellBridge?.publish({ questions: snapshot.openCount }); questionsButton.dataset.count = String(snapshot.openCount); questionsButton.setAttribute('aria-label', snapshot.openCount ? `Questions (${snapshot.openCount})` : 'Questions'); if (lanesControl && !laneRenderPending) { laneRenderPending = true; queueMicrotask(() => { laneRenderPending = false; lanesControl?.render(); render(); }); } });
 lanesControl = mountLanesCard(lanesFace, { getState: () => ({ inventory: laneInventory, current: laneInventoryCurrent }), reads: laneReads, questions: questionsControl,
   updates: { getFeed: laneFeed.getFeed, subscribe: laneFeed.subscribe }, visible: () => !lanesCard.hidden && seatFace === 'lanes',
   navigation: { onClose: () => { state.layout = layout.shut(state.layout, 'lanes', innerWidth); syncLayout(); } } });

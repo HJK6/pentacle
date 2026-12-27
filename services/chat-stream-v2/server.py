@@ -529,6 +529,7 @@ class ServerHooks:
     home_sender: Callable[[str], str | None] = _ignore
     home_profile: Callable[[Callable[[], str | None] | None], Awaitable[dict[str, Any] | None]] = _ignore_async
     dashboard_visibility: Callable[[dict[str, Any], Any, Any], Awaitable[dict[str, Any]]] | None = None
+    secret_view_enabled: Callable[[], bool] = lambda: False
 
 
 # Frames about threads in the assistant chat. Only an unscoped, registered operator receives them.
@@ -2298,6 +2299,12 @@ class Server:
                 request_type=request.get("type") if isinstance(request, dict) else None,
                 request_id=request_id,
             )
+        except Exception as exc:
+            # A secret reveal's reply holds the value: a failed write is logged by its type alone, never
+            # raised on to the task's unretrieved-exception log with its text. The card stays used.
+            if not (isinstance(request, dict) and request.get("type") == "secret.reveal"):
+                raise
+            log.warning("secret.reveal reply not sent error=%s", type(exc).__name__)
         finally:
             if send_started is not None and request_id:
                 send_counter.emit("send_outer_reply", {
@@ -3214,6 +3221,8 @@ class Server:
                 "upload_blob_init", "upload_blob_chunk",
                 "upload_prompt_blob_init", "upload_prompt_blob_chunk",
                 *(f"chat_video.{action}" for action in ("begin", "append", "finish", "get", "cancel")),
+                # Bind both steps to the signing phone connection.
+                "secret.reveal_open", "secret.reveal",
             }:
                 dispatch_msg["_client_websocket"] = websocket
         if verb != "hello":
@@ -4799,7 +4808,8 @@ class Server:
                    if self.error_alerts is not None
                    and self._operator_authenticated(websocket)
                    and not (msg.get("_auth_context") or {}).get("token_verified") else {}),
-                **({"consent_enrollment_offer_v1": True, "consent_open_v1": True} if (
+                **({"consent_enrollment_offer_v1": True, "consent_open_v1": True,
+                    **({"secret_reveal_v2": True} if self.hooks.secret_view_enabled() else {})} if (
                     consent_ready and self._consent_expiry_task is not None and not self._consent_expiry_task.done()
                     and self._operator_authenticated(websocket)
                     and self._connection_trust[websocket].client_kind == "pentacle-mobile"

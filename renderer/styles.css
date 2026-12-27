@@ -2627,6 +2627,23 @@ body.web-sidebar-narrow .grid.maximized .grid-cell.narrow-active {
   user-select: text;
 }
 
+.slot-chat-secret-view {
+  min-width: 0;
+  max-width: 94%;
+  padding: 14px;
+  border: 1px solid var(--machine-border, #2f6ca5);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+.slot-chat-secret-view .nq-form { display: flex; flex-direction: column; gap: 12px; }
+.slot-chat-secret-view .nq-kind, .slot-chat-secret-view [data-view-status] { display: flex; align-items: center; gap: 7px; }
+.slot-chat-secret-view .nq-kind { font-size: 11px; letter-spacing: .07em; color: var(--machine-color); }
+.slot-chat-secret-view .nq-title { font-weight: 600; margin: 0; }
+.slot-chat-secret-view dl { margin: 0; }
+.slot-chat-secret-view dl div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px; }
+.slot-chat-secret-view dd { margin: 0; }
+.slot-chat-secret-view code { white-space: pre-wrap; overflow-wrap: anywhere; }
+
 .slot-chat-activity {
   max-width: 94%;
   display: flex;

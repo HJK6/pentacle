@@ -685,6 +685,11 @@ function indexDurableQuestionNotification(notification) {
   const merged = mergeDurableQuestionNotification(previous, notification);
   if (!merged) return false;
   state.durableQuestionNotificationsById[id] = merged;
+  const card = merged.question?.card;
+  if (card && (card.subkind === 'secret_view' || Object.hasOwn(card, 'secret_view'))) {
+    state.secretViewRecordsById ||= {};
+    if (isOpenDurableQuestionNotification(merged) || state.secretViewRecordsById[id]) state.secretViewRecordsById[id] = merged;
+  }
   state.questionMutationGen = (state.questionMutationGen || 0) + 1;
   (state.questionMutations ||= new Map()).set(id, state.questionMutationGen);
   if (!isOpenDurableQuestionNotification(merged)) {
@@ -697,7 +702,11 @@ function getOpenQuestionsForStream(streamId) {
   const wanted = String(streamId || '').trim();
   if (!wanted) return [];
   return Object.values(state.durableQuestionNotificationsById || {})
-    .filter(notification => isOpenDurableQuestionNotification(notification) && durableQuestionSurfacesInStream(notification, wanted))
+    .filter(notification => {
+      const card = notification.question?.card;
+      return (!card || (card.subkind !== 'secret_view' && !Object.hasOwn(card, 'secret_view')))
+        && isOpenDurableQuestionNotification(notification) && durableQuestionSurfacesInStream(notification, wanted);
+    })
     .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) || durableQuestionNotificationId(a).localeCompare(durableQuestionNotificationId(b)));
 }
 
@@ -4078,6 +4087,7 @@ function renderSlotChat(slot) {
       allowQueuedSendNow: detail?.sessionKind !== 'assistant_composite' && window.PentacleChatStore?.getState?.()?.sessions?.find(item => item.stream_id === streamId)?.capabilities?.queued_send_now === true,
       allowReplies: !isCompositeSlot(slot) && !!session.assistantDirect,
       resolvedQuestions: resolvedQuestionsForStream(streamId),
+      secretViewQuestions: Object.values(state.secretViewRecordsById || {}),
     })
     : '') || '';
   const historyStatus = chatHistoryStatus({

@@ -226,9 +226,11 @@ def test_the_parser_takes_env_pairs_and_the_command_after_two_dashes():
 
 def test_there_is_no_verb_that_prints_a_value(capsys):
     parser = cli.build_parser()
-    for verb in ("get", "show", "print", "cat"):
+    for verb in ("get", "print", "cat"):
         with pytest.raises(SystemExit):
             parser.parse_args(["secret", verb, "n"])
+    # `show` only asks for a card on the operator's phone; it never opens the store (test_secret_show.py).
+    assert parser.parse_args(["secret", "show", "n"]).func is cli.secret_show_command
     capsys.readouterr()
 
 

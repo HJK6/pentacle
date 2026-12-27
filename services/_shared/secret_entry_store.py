@@ -145,6 +145,20 @@ class SsmSecretStore:
             raise SecretStoreError("the secret store could not be read")
         return found
 
+    def get_parameter(self, path: str) -> str:
+        """One parameter by its exact path, decrypted: the secret view read. No version or label selector."""
+        pin_library_loggers()
+        failed = False
+        try:
+            return self.client.get_parameter(Name=path, WithDecryption=True)["Parameter"]["Value"]
+        except BaseException as exc:  # noqa: BLE001 - the library's text may hold the value
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, SecretStoreError)):
+                raise
+            failed = True
+        if failed:
+            raise SecretStoreError("the secret store could not be read")
+        return ""
+
     def get_fields(self, name: str) -> dict[str, str]:
         """Every field of one name, decrypted. An unknown name is an empty mapping."""
         path = name_prefix(name, self.prefix)

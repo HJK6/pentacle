@@ -72,6 +72,51 @@ function makeSession(over: Record<string, unknown> = {}): Record<string, unknown
 
 const STREAM = 'hostc:codex-hostc-1';
 
+test('phone-only view renders authenticated records in the matching chat without controls', () => {
+  const record = { notification_id: 'notice', producer: 'agent_question.v1', state: 'open', question: {
+    question_id: 'request', producer_stream_id: STREAM, state: 'open', response_mode: 'single_choice', options: [{ label: 'Don’t show', value: 'not_shown' }],
+    card: { v: 1, kind: 'input', subkind: 'secret_view', secret_view: {
+      store: 'ssm', name: '/example/name', asker_stream_id: STREAM, asker_generation: 'generation',
+      asker_display_name: 'Agent', created_at: 1000, expires_at: 1600,
+    } },
+  } };
+  const detail = { streamId: STREAM, sessionGeneration: 'generation', transcriptItems: [] } as never;
+  const render = (source: unknown, threadId?: string) => {
+    const dom = new JSDOM(renderTranscriptTimelineHtml(detail, CHROME, { secretViewQuestions: [source], threadId }));
+    return dom.window.document;
+  };
+  for (const [state, answer, expected] of [
+    ['open', null, 'Open Pentacle on your phone to see it.'],
+    ['answered', { text: 'Shown' }, 'Shown on your phone'],
+    ['answered', { selections: ['not_shown'] }, 'Not shown'],
+    ['answered', { text: 'Failed' }, 'Could not get this secret. Nothing was shown.'],
+    ['expired', null, 'Expired'],
+  ] as const) {
+    const doc = render({ ...record, state: state === 'open' ? 'open' : state, question: { ...record.question, state, answer } });
+    const card = doc.querySelector('.slot-chat-secret-view');
+    assert.equal(card?.querySelector('code')?.textContent, '/example/name');
+    assert.equal(card?.querySelector('[data-view-status]')?.textContent, expected);
+    assert.equal(card?.querySelector('button, input, textarea, a'), null);
+  }
+  const longest = ('/' + 'z'.repeat(128)).repeat(10);
+  const card = record.question.card;
+  const longDoc = render({ ...record, question: { ...record.question,
+    card: { ...card, secret_view: { ...card.secret_view, name: longest } } } });
+  assert.equal(longDoc.querySelector('.slot-chat-secret-view code')?.textContent, longest);
+  assert.equal(longDoc.querySelector('.slot-chat-secret-view a'), null);
+  assert.equal(render({ ...record, producer: 'untrusted' }).querySelector('.slot-chat-secret-view'), null);
+  assert.equal(render(JSON.stringify(record)).querySelector('.slot-chat-secret-view'), null);
+  assert.equal(render({ ...record, question: { ...record.question, producer_stream_id: 'other:agent' } }).querySelector('.slot-chat-secret-view'), null);
+  const threadRecord = { ...record, question: { ...record.question, origin_thread_id: 'thread-1' } };
+  assert.equal(render(threadRecord).querySelector('.slot-chat-secret-view'), null);
+  assert.equal(render(threadRecord, 'thread-2').querySelector('.slot-chat-secret-view'), null);
+  assert.ok(render(threadRecord, 'thread-1').querySelector('.slot-chat-secret-view'));
+  const homeRecord = { ...threadRecord, surfaced_to_stream_id: 'host:home', question: { ...threadRecord.question, assistant_home: true } };
+  const homeDetail = { streamId: 'host:home', transcriptItems: [] } as never;
+  assert.match(renderTranscriptTimelineHtml(homeDetail, CHROME, { secretViewQuestions: [homeRecord] }), /slot-chat-secret-view/);
+  assert.doesNotMatch(renderTranscriptTimelineHtml(homeDetail, CHROME, { secretViewQuestions: [{ ...homeRecord, surfaced_to_stream_id: 'host:other' }] }), /slot-chat-secret-view/);
+});
+
 function newDom() {
   const dom = new JSDOM('<!doctype html><html><body><div id="c"></div></body></html>');
   return { dom, container: dom.window.document.getElementById('c') as unknown as HTMLElement };

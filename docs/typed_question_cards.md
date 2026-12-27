@@ -28,7 +28,7 @@ An operator question is a title, a body and up to five options. A **typed card**
 
 Types are strict: numbers are finite JSON numbers (not strings or booleans), every list holds the stated count, text is a single trimmed non-empty line, and a key not listed is refused. Limits count Unicode code points.
 
-Kind rules: `input` uses `free_text` and no options (the one exception is the subkind `secret`, below); every other kind uses `single_choice` (`decision` may use `multi_choice`, without `recommended`); `routine` has exactly two options; `review` has exactly one, the approval, and a report review exactly three, `accept`, `reject` and `feedback` in that order, without `recommended`; an `action` without `input` gives its done option first.
+Kind rules: `input` uses `free_text` and no options (except for `secret` and `secret_view` below); every other kind uses `single_choice` (`decision` may use `multi_choice`, without `recommended`); `routine` has exactly two options; `review` has exactly one, the approval, and a report review exactly three, `accept`, `reject` and `feedback` in that order, without `recommended`; an `action` without `input` gives its done option first.
 
 ## Blocks
 
@@ -188,6 +188,16 @@ Refusals use the usual shape with a rule that begins `secret_`: `secret_required
 **Using it.** `agent-orch secret run <name> --env VAR=<field id> [--env …] -- <command …>` reads the named fields from the store and runs the command on the seat's own host with each in its environment, and nowhere else: not its arguments, not the seat's environment. The command gets no terminal. Its standard output and standard error are passed through with every value, its base64 and URL-encoded forms and, for a card with two fields, the base64 of `<first>:<second>`, replaced by `[secret]`, also when split across two writes. A value under 8 characters is still replaced, and `secret run` prints once that a value this short cannot be hidden reliably. The exit status is returned. `agent-orch secret list` prints names, field ids and the time saved. No verb prints a value.
 
 **What this does not protect.** An agent that deliberately calls the store with the host's own keys can read the value; so can one that reads the running command's environment (`/proc/<pid>/environ`, or `ps eww` on macOS), the files a command leaves behind when it caches a token, or a child process that inherits the environment; a command can transform a value and print it, which scrubbing does not catch. An agent on the machine that runs the web host can read the operator's own connection credential and so could call `secret.put` as the operator. A browser or system password manager may offer to save the field's value, and a pasted value stays on the clipboard. The stronger boundary is `spec_pentacle__agent_unreadable_secrets_2026_12`.
+
+## View a stored parameter on the phone
+
+An agent with an operator chat can run `agent-orch secret show /example/demo/wifi-password`. Only supply the full SSM name. A hidden worker asks its parent. The current desk uses its verified Home binding. The name is public metadata. The command returns a request ID and a requested status. The daemon checks the name without querying AWS, so the request gives no indication of whether the parameter exists.
+
+The wire card is `{"v":1,"kind":"input","subkind":"secret_view","secret_view":{"store":"ssm","name":"/example/demo/wifi-password"}}`. Names start with a slash and have two to ten segments of one to 128 ASCII letters, digits, underscores, dots or hyphens. A segment cannot be `.` or `..`. The reserved `/aws/` prefix is refused. Entered parameters use their full paths too. The service supplies the title, body, asker stream ID, generation, display name and integer epoch seconds for creation and expiry. The deadline is ten minutes from the original request, including any time held for a ruling.
+
+The existing question transport carries a single-choice record with one fixed decline (`not_shown`) for closing the card and no custom answer. Only one card may be open per requester. Both clients render the card inside the requesting chat. Web has no reveal action. The daemon rejects other answers, voice bindings, notes, snoozes, skips, dismissals and entry saves on this card. Only the service can record a receipt. A cancelled biometric check leaves the request open. After an authorized read, the outcome is Shown or Failed. Unused cards expire. A second read needs a fresh request.
+
+The phone checks the exact name on the card before asking for fresh Face ID. The value remains local to the display for up to sixty seconds. Hide, backgrounding, disconnection, leaving the chat or locking drops it from the display. The operator must treat screenshots and screen recording as sensitive. See [approval and rollout](REMOTE_AUTH.md#phone-only-secret-viewing) for release conditions and limits.
 
 ## Web
 

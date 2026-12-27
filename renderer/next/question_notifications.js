@@ -6,6 +6,9 @@ const { durableQuestionNotificationId, mergeDurableQuestionNotification } = requ
 // notification frames. Keep the same merge and stale-open rules as app.js.
 function createQuestionNotifications(onChange = () => {}, options = {}) {
   const records = new Map();
+  // A terminal receipt is kept only after this window has seen its open card.
+  const seenViews = new Set();
+  const viewRecords = new Map();
   const identities = new Map();
   const versions = new Map();
   let version = 0;
@@ -80,6 +83,8 @@ function createQuestionNotifications(onChange = () => {}, options = {}) {
         const notificationId = item.notification_id;
         const producer = item.producer_stream_id || envelope?.producer_stream_id;
         if (!notificationId || !producer || !envelope) incomplete = true;
+        // View cards require the authenticated notification's audience and thread metadata.
+        else if (envelope.card && (envelope.card.subkind === 'secret_view' || Object.hasOwn(envelope.card, 'secret_view'))) continue;
         else if (!terminalNotifications.has(notificationId) && !terminalQuestions.has(id)) {
           add(applySnooze({ notification_id: notificationId, producer: 'agent_question.v1', state: 'open',
             title: envelope.title, body: envelope.body, answer_to_stream_id: producer,
@@ -97,6 +102,7 @@ function createQuestionNotifications(onChange = () => {}, options = {}) {
           && (record.question?.state == null || record.question.state === 'open');
         if (id && open && !listed.has(id) && (versions.get(notificationId) || 0) <= startedAt) {
           records.delete(notificationId);
+          if (viewRecords.get(notificationId)?.question?.state === 'open') viewRecords.delete(notificationId);
           identities.delete(id);
           retiredQuestions.add(id);
         }
@@ -117,14 +123,19 @@ function createQuestionNotifications(onChange = () => {}, options = {}) {
     const previous = records.get(id);
     const state = record?.state || record?.question?.state;
     if ((!state || state === 'open') && retiredQuestions.has(questionId(record))) return false;
+    const merged = mergeDurableQuestionNotification(previous, record);
+    if (!merged) return false;
     if (state && state !== 'open') {
       terminalNotifications.add(id);
       const qid = questionId(record) || questionId(previous);
       if (qid) terminalQuestions.add(qid);
     }
-    const merged = mergeDurableQuestionNotification(previous, record);
-    if (!merged) return false;
     records.set(id, applySnooze(merged, record.question));
+    const card = merged.question?.card;
+    if (card && (card.subkind === 'secret_view' || Object.hasOwn(card, 'secret_view'))) {
+      if (merged.state === 'open' && merged.question?.state === 'open') seenViews.add(id);
+      if (seenViews.has(id)) viewRecords.set(id, merged);
+    }
     if (startedAt === undefined) versions.set(id, ++version);
     return true;
   }
@@ -144,7 +155,7 @@ function createQuestionNotifications(onChange = () => {}, options = {}) {
       if (item) ingest([item]);
     } else if (Array.isArray(payload?.notifications)) ingest(payload.notifications, startedAt);
   }
-  return { frame, ingest, values, refreshIdentities, readVersion: () => version, readFailed: () => readFailed };
+  return { frame, ingest, values, secretViewValues: () => [...viewRecords.values()], refreshIdentities, readVersion: () => version, readFailed: () => readFailed };
 }
 
 module.exports = { createQuestionNotifications };

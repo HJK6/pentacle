@@ -240,6 +240,10 @@ class AgentOrchArgumentParser(argparse.ArgumentParser):
         if self.prog.endswith(" account") or getattr(self, "_account_parse_selected", False):
             sys.stderr.write(f"{self.prog}: invalid account command input\n")
             self.exit(2)
+        # `secret show` likewise: a rejected field, path or name must never be echoed back.
+        if self.prog.endswith(" secret show") or getattr(self, "_secret_show_parse_selected", False):
+            sys.stderr.write(f"{self.prog}: invalid secret show input\n")
+            self.exit(2)
         super().error(message)
 
     def parse_known_args(self, args: list[str] | None = None, namespace: argparse.Namespace | None = None):
@@ -250,21 +254,31 @@ class AgentOrchArgumentParser(argparse.ArgumentParser):
             root = getattr(self, "_account_root_parser", None)
             if root is not None:
                 root._account_parse_selected = True
+        if self.prog.endswith(" secret show"):
+            root = getattr(self, "_secret_show_root_parser", None)
+            if root is not None:
+                root._secret_show_parse_selected = True
         return super().parse_known_args(args, namespace)
 
     def parse_args(self, args: list[str] | None = None, namespace: argparse.Namespace | None = None) -> argparse.Namespace:
-        account_parser = None
+        account_parser = secret_parser = None
         for action in self._actions:
             if isinstance(action, argparse._SubParsersAction):
                 account_parser = action.choices.get("account")
+                secret_parser = action.choices.get("secret")
                 break
         self._account_parse_selected = False
+        self._secret_show_parse_selected = False
         if account_parser is not None:
             account_parser._account_root_parser = self
+        for action in getattr(secret_parser, "_actions", ()):
+            if isinstance(action, argparse._SubParsersAction) and "show" in action.choices:
+                action.choices["show"]._secret_show_root_parser = self
         try:
             parsed = super().parse_args(args, namespace)
         finally:
             self._account_parse_selected = False
+            self._secret_show_parse_selected = False
         if getattr(parsed, "command", None) == "report" and getattr(parsed, "terminate", False) and parsed.status == "progress":
             self.error("report: --terminate is incompatible with --status=progress")
         if getattr(parsed, "command", None) == "await":
@@ -3421,6 +3435,12 @@ def secret_run_command(args: argparse.Namespace) -> int:
 
 def secret_list_command(args: argparse.Namespace) -> int:
     return secret_cli.list_command(args)
+
+
+def secret_show_command(args: argparse.Namespace) -> int:
+    from . import secret_show_cli
+    return secret_show_cli.show_command(args, ask_once=prompt_ask_once,
+                                        load_config=load_config, credential_unavailable=ServiceCredentialUnavailable)
 
 
 def _is_secret_card_ask(args: argparse.Namespace) -> bool:
@@ -7943,6 +7963,10 @@ def build_parser() -> argparse.ArgumentParser:
     secret_run_parser.set_defaults(func=secret_run_command)
     secret_list_parser = secret_sub.add_parser("list", help="Names, field ids and the time saved; never a value.")
     secret_list_parser.set_defaults(func=secret_list_command)
+    secret_show_parser = secret_sub.add_parser(
+        "show", help="Ask to see one AWS parameter on the phone with Face ID.")
+    secret_show_parser.add_argument("name", metavar="PARAMETER_NAME", help="Full SSM name including the leading slash.")
+    secret_show_parser.set_defaults(func=secret_show_command)
 
     prompt_status_parser = prompt_sub.add_parser("status")
     prompt_status_parser.add_argument("question_id")
