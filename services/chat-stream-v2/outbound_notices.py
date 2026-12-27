@@ -25,6 +25,7 @@ import uuid
 import outcome_custody
 import scheduled_job_producer
 from account_notices import NOTICE_KINDS as ACCOUNT_NOTICE_KINDS, PRIMARY_KINDS as ACCOUNT_PRIMARY_NOTICE_KINDS
+from receipt_proof import STALE_RECIPIENT
 from thread_promise_refusals import KIND as PROMISE_REFUSAL
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES, PROOF_TERMINAL_BOUND_S
 from message_envelopes import build_message_envelope, build_notice_body
@@ -917,6 +918,14 @@ class OutboundNoticeQueue:
             if code == "thread_reply_superseded":
                 await self._terminal(row, code, "check the current reply duty", failure_code=code)
                 return "terminal"
+            if kind == "thread_review_notice" and code == STALE_RECIPIENT and row["attempts"] == 1:
+                from thread_review_events import OFF_REMINDER
+
+                # A pane can disappear before or after reservation. Only the
+                # former can release this hour's warning to the new desk.
+                if (metadata.get("review") == OFF_REMINDER and getattr(exc, "extra", {}).get("phase") == "not_started"
+                        and await self.store.get_tell_delivery(row["tell_id"]) is None):
+                    code = kind + "_stale"
             if (kind in self._input_checks or kind == "thread_review_notice") and code == kind + "_stale":
                 await self._terminal(row, code, "no longer due")
                 return "terminal"
