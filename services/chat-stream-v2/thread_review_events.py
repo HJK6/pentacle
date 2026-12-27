@@ -17,6 +17,8 @@ import thread_tags as tags
 
 log = logging.getLogger(__name__)
 NOTICE = "thread_review_notice"
+OFF_REMINDER = "review_off"
+SYSTEM = "system:thread-review"
 PAGE = 32
 
 
@@ -179,14 +181,65 @@ def preview(conn, ledger):
                 text=f"{len(identities)} open, {len(handoffs)} pending Home handoffs")
 
 
-def activate(conn, ledger, expected):
-    """One pass per real off→on transition. Restart retains the same work and deadlines."""
-    if not coverage.activation(conn) or not ledger.questions_path:
+def _sources_ready(conn, ledger):
+    try:
+        if not ledger.questions_path or not coverage.activation(conn):
+            return False
+        with tags.open_questions(ledger.questions_path) as db:
+            db.execute("SELECT question_id,state,origin_thread_id FROM agent_questions LIMIT 0")
+        return True
+    except status.SOURCE_ERRORS:
+        # The question store may finish starting after the ledger.
+        return False
+
+
+def _default_ready(conn, ledger):
+    return (coverage.rolling_unset(conn) and ledger.composite_stream
+            and all(tags.setting(conn, key) == "on" for key in tags.ROLLING_REQUIRES)
+            and _sources_ready(conn, ledger))
+
+
+def start_default(conn, ledger):
+    """Choose the default and seed existing work in the same writer transaction."""
+    if not _default_ready(conn, ledger):
+        return False
+    coverage.record_setting(conn, tags.ROLLING, SYSTEM, None, "on", reason="Review prerequisites ready")
+    tags.set_setting(conn, tags.ROLLING, "on")
+    _reconcile(conn, ledger)
+    return True
+
+
+def _saved_off(conn):
+    return conn.execute("SELECT 1 FROM kv WHERE k=? AND v='off'", (tags.ROLLING,)).fetchone() is not None
+
+
+def _off_record(conn):
+    # An optional ruling can audit an already-off value. Keep the original clock.
+    return conn.execute("""SELECT * FROM v2_thread_status_setting_audit
+        WHERE setting=? AND new_value='off' AND audit_id > (
+            SELECT coalesce(max(audit_id), 0) FROM v2_thread_status_setting_audit
+            WHERE setting=? AND new_value='on')
+        ORDER BY audit_id LIMIT 1""", (tags.ROLLING, tags.ROLLING)).fetchone()
+
+
+def restore_setting(conn, ledger):
+    # Older versions could persist an off without auditing the first explicit choice.
+    if _saved_off(conn) and _off_record(conn) is None:
+        coverage.record_setting(conn, tags.ROLLING, SYSTEM, None, "off",
+                                reason="First seen off. Original reason and time are unknown.")
+    start_default(conn, ledger)
+
+
+def activate(conn, ledger, expected, *, require_preview=True):
+    if not _sources_ready(conn, ledger):
         raise ValueError("thread_review_prerequisites")
-    with tags.open_questions(ledger.questions_path) as db:
-        db.execute("SELECT question_id,state,origin_thread_id FROM agent_questions LIMIT 0")
+    return _reconcile(conn, ledger, expected, require_preview=require_preview)
+
+
+def _reconcile(conn, ledger, expected=None, *, require_preview=False):
+    """One pass per real off→on transition. Restart retains the same work and deadlines."""
     plan = preview(conn, ledger)
-    if expected != plan["digest"]:
+    if require_preview and expected != plan["digest"]:
         raise ValueError("thread_review_preview_changed")
     for identity in plan["open_ids"]:
         changed(conn, identity, "cutover")
@@ -335,6 +388,25 @@ def notice_key(identity, kind, cause):
     return NOTICE + ":" + hashlib.sha256(json.dumps([identity, kind, cause], sort_keys=True).encode()).hexdigest()
 
 
+def _off_problem(conn, now):
+    if not _saved_off(conn):
+        return None
+    row = _off_record(conn)
+    if not row:
+        return None
+    stamp = row["created_at"]
+    hours = (now - tags.instant(stamp)) // timedelta(hours=1)
+    if hours < 1:
+        return None
+    # Queue only the current hour. A new off after recovery starts a new series.
+    cause = [row["audit_id"], hours]
+    if row["actor"] == SYSTEM:
+        body = f"{tags.ROLLING} is off. First seen at {stamp}. Original reason and time are unknown."
+    else:
+        body = f"{tags.ROLLING} has been off since {stamp}. {row['reason']}"
+    return cause, body
+
+
 def notice(conn, identity, recipient, kind, cause, body):
     from outbound_notices import ensure_notice_marker
     from store_routing import _insert_outbound_notice_conn
@@ -346,8 +418,9 @@ def notice(conn, identity, recipient, kind, cause, body):
     if conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=?", (key,)).fetchone():
         return
     stream, generation = recipient
+    text = body if kind == OFF_REMINDER else f"Thread {identity}: {body}"
     _insert_outbound_notice_conn(conn, notice_id=key, kind=NOTICE, dedupe_key=key, tell_id=key,
-        recipient_stream_id=stream, body=ensure_notice_marker(key, f"Thread {identity}: {body}"),
+        recipient_stream_id=stream, body=ensure_notice_marker(key, text),
         metadata={"root_generation": generation, "thread_id": identity, "review": kind, "cause": cause})
 
 
@@ -416,7 +489,12 @@ def check_input(ledger, owner, conn, key, delivery):
             AND lease_owner=? AND delivered_at IS NULL AND terminal_at IS NULL""", (key, NOTICE, owner)).fetchone()
         meta = json.loads(notice_row[0])
         recipient = (delivery["to_stream_id"], delivery["notification_answer_generation"])
-        if _needed(conn, ledger, job(conn, meta["thread_id"]), meta["review"], meta["cause"], recipient):
+        if meta["review"] == OFF_REMINDER:
+            problem = _off_problem(conn, datetime.now(timezone.utc))
+            if (problem and problem[0] == meta["cause"] and key == notice_key(None, OFF_REMINDER, problem[0])
+                    and recipient == binding(conn, ledger)):
+                return
+        elif _needed(conn, ledger, job(conn, meta["thread_id"]), meta["review"], meta["cause"], recipient):
             return
     except status.SOURCE_ERRORS:
         pass
@@ -498,14 +576,24 @@ async def drain(ledger, now=None):
     final_params = now.timestamp(), PAGE
 
     def pending(conn):
-        return enabled(conn) and (conn.execute(query, params).fetchone() is not None
-                                  or conn.execute(retry_final, final_params).fetchone() is not None)
+        if enabled(conn):
+            return (conn.execute(query, params).fetchone() is not None
+                    or conn.execute(retry_final, final_params).fetchone() is not None)
+        problem = _off_problem(conn, now)
+        if not problem:
+            return _default_ready(conn, ledger)
+        key = notice_key(None, OFF_REMINDER, problem[0])
+        return not conn.execute("SELECT 1 FROM v2_thread_review_notice_claims WHERE notice_id=?", (key,)).fetchone()
 
     def write(conn):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             if not enabled(conn):
-                return
+                problem = _off_problem(conn, now)
+                if problem:
+                    notice(conn, None, binding(conn, ledger), OFF_REMINDER, *problem)
+                    return False
+                return start_default(conn, ledger)
             from thread_status_reminders import _explicit_final
             for final in conn.execute(retry_final, final_params).fetchall():
                 conn.execute("SAVEPOINT resume_final")
@@ -534,6 +622,7 @@ async def drain(ledger, now=None):
                     log.warning("subsystem=thread_review action=check_unavailable thread=%s", row["thread_id"])
                 finally:
                     conn.execute("RELEASE check_thread")
+            return True
 
     def turns(conn):
         if not enabled(conn):
@@ -544,6 +633,5 @@ async def drain(ledger, now=None):
     from thread_status_reminders import turn_ended
     for turn in await ledger.store.read_feature(turns):
         await turn_ended(ledger, *turn, resume=True)
-    if await ledger.store.read_feature(pending):
-        await ledger.write(write)
+    if await ledger.store.read_feature(pending) and await ledger.write(write):
         await ledger._notify_origins()

@@ -1188,6 +1188,7 @@ class ThreadLedger:
                 thread_review_events.initialize(conn)
                 if tags.setting(conn, tags.FILING) == "on":
                     tags.ensure_filing_started(conn)
+                thread_review_events.restore_setting(conn, self)
                 suffix = tags.tag_argument(conn)
                 certified = thread_public_append.receiver_ready(conn)
             self.store.no_reply_final_suffix = suffix
@@ -1789,8 +1790,11 @@ class ThreadLedger:
                         raise ValueError(UNAUTHORIZED)
                     if name in operator_settings:
                         thread_record.operator(self, auth)
-                    if name in DESK_SETTINGS and value != tags.setting(conn, name):
-                        thread_status_enforcement.record_setting(conn, name, actor, generation, tags.setting_value(name, value))
+                    if name in DESK_SETTINGS and thread_status_enforcement.setting_changed(conn, name, value):
+                        reason = args.get("reason") if name == tags.ROLLING else None
+                        thread_status_enforcement.record_setting(
+                            conn, name, actor, generation, tags.setting_value(name, value),
+                            reason=reason.strip() if isinstance(reason, str) and reason.strip() else "Direct operator setting")
                 if name == tags.PROTECTED_HOME:
                     value = thread_home.configure(conn, self, tags.setting_value(name, value), args, actor, external)
                 if name == tags.SHARED_HOME_HISTORY and value == "on" and tags.setting(conn, tags.PROTECTED_HOME) == "off":
@@ -1802,7 +1806,8 @@ class ThreadLedger:
                 activating_review = name == tags.ROLLING and value == "on" and not thread_review_events.enabled(conn)
                 value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))
                 if activating_review:
-                    count = thread_review_events.activate(conn, self, args.get("expected_review"))
+                    count = thread_review_events.activate(
+                        conn, self, args.get("expected_review"), require_preview=role != "desk" or "expected_review" in args)
                     return {"name": name, "value": value, "reconciled": count, "text": f"{name} {value}, {count} queued"}
                 if activating_status:
                     thread_status_enforcement.activate(conn)
@@ -1812,6 +1817,8 @@ class ThreadLedger:
                     # Stop new effects. Retained rows remain evidence.
                     import home_discussion
                     home_discussion.switched_off(conn, self.composite_stream)
+                if name in tags.ROLLING_REQUIRES or name == tags.KINDS:
+                    thread_review_events.start_default(conn, self)
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
                     text += (" — classify pending inputs before first reply" if value == "on" else
