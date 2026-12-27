@@ -141,12 +141,74 @@ def _current(conn, ledger, identity, row):
     return _question(identity, saved, row["dismissed"])
 
 
-def project(conn, ledger, items, auth):
+def _recap_sources(conn, ledger, identity, actor, facts):
+    from thread_ledger import timeline_key
+    from thread_milestones import _visible
+
+    # A saved reference is evidence only while it still resolves, in this
+    # thread and for this operator. Status-only Home access cannot authorize a fold.
+    expected = [item["source"] for item in facts if item["source"]]
+    subjects = {tuple(source[k] for k in status.SOURCE_FIELDS) for source in expected}
+    rows = status._rows(conn, identity, actor, subjects=list(subjects), own=True)
+    resolved = {}
+    for row in rows:
+        if not _visible(conn, row, actor):
+            return
+        source = status._resolve_row(conn, ledger, identity, actor, row, strict=True)
+        if source is None:
+            return
+        resolved[tuple(source[k] for k in status.SOURCE_FIELDS)] = source
+    if any(resolved.get(tuple(source[k] for k in status.SOURCE_FIELDS)) != source for source in expected):
+        return
+    messages = (*coverage.INPUT_KINDS, "publication", "direct_reply")
+    return sorted((source for source in resolved.values() if source["subject_kind"] in messages), key=timeline_key)
+
+
+def _recap(conn, ledger, identity, actor):
+    from thread_remaining import _activity_rows, _last_substantive, _scan
+
+    job = events.job(conn, identity)
+    if (not job or job["dirty"] or job["retry_at"] or job["waiting_for_idle"]
+            or job["question_needed"] or job["feedback"] or not events.visible(conn, ledger, identity)):
+        return
+    history, _ = status._history(conn, identity)
+    _, _, decisions, replaced, progress = status._fold(history)
+    if not progress or "result" not in progress:
+        return
+    # A check or idea can replace a decision without becoming an active
+    # decision itself. Its predecessor's progress cannot describe that change.
+    if replaced and any(fact["sequence"] > progress["sequence"] and fact.get("supersedes") in decisions
+                        for fact in history):
+        return
+    status._preview_text(progress)
+    # The quiet clock is about conversation, never the time of a progress save.
+    # Rows already settled before upgrade carry no explicit check time.
+    checked = datetime.now(timezone.utc)
+    if job["recap_checked_at"]:
+        checked = max(checked, tags.instant(job["recap_checked_at"]))
+    latest = _last_substantive(conn, identity, _activity_rows(conn, ledger, identity, actor))
+    if latest is None or latest + review.QUIET > checked:
+        return
+    missing, awaiting = _scan(conn, ledger, identity, actor, history)
+    if missing or awaiting or coverage.pending(
+            conn, ledger, identity, actor, history, strict=True, limit=1, review_history=True):
+        return
+    active = [fact for seq, fact in decisions.items() if seq not in replaced and fact["kind"] == "decision"]
+    sources = _recap_sources(conn, ledger, identity, actor, [*active, progress])
+    if not sources:
+        return
+    # Preserve outstanding replies and snoozed or undelivered cards, including merged origins.
+    lifecycle.check_close(conn, identity, ledger.questions_path, None)
+    result = dict(summary=progress["result"], owner=progress["owner"], next=progress["next"], sources=sources)
+    return dict(result, revision=digest([identity, result]))
+
+
+def project(conn, ledger, items, auth, *, include_recap=False):
     """Optional projection. A missing authority or unreadable source never creates a choice."""
     if not events.enabled(conn):
         return
     try:
-        thread_record.operator(ledger, auth)
+        actor = thread_record.operator(ledger, auth)
         # The ordinary overview already filtered protected Home rows.
         private = {row[0] for row in conn.execute("SELECT thread_id FROM v2_thread_direct_starts")}
         visible = {item["thread_id"]: item for item in items
@@ -170,9 +232,13 @@ def project(conn, ledger, items, auth):
                 record = reviews.get(identity)
                 if review._kept_open(record):
                     data["hold"] = _hold(conn, ledger, identity, record)
-                elif (not ids[identity] and not item.get("waiting") and not item.get("waiting_for_operator")
-                      and (proposal := _current(conn, ledger, identity, proposals.get(identity)))):
-                    data["proposal"] = proposal
+                elif not ids[identity] and not item.get("waiting") and not item.get("waiting_for_operator"):
+                    if proposal := _current(conn, ledger, identity, proposals.get(identity)):
+                        data["proposal"] = proposal
+                    elif include_recap and not item.get("held"):
+                        recap = _recap(conn, ledger, identity, actor)
+                        if recap and thread_record.operator(ledger, auth) == actor:
+                            data["recap"] = recap
             except status.SOURCE_ERRORS:
                 continue
 

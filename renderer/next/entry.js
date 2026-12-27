@@ -40,6 +40,7 @@ const { trackScroll } = require('./scroll_activity');
 const { createShellBridge } = require('./shell_bridge');
 const { promiseMarkers } = require('./promise_markers');
 const { createThreadPopover } = require('./thread_popover');
+const { rememberBoundary } = require('./history_boundary');
 const { decodeThreadTimelineKey, readAssistantHistoryPage } = require('./threads_read_model');
 const { createChatWindow, chatFor, renderLedgerHistory, setDashboardBoards, paneFor, selecting, atLatest, moveTo, transcriptPlace, restoreTranscriptPlace } = require('./chat');
 const { createChatHistory } = require('./chat_history');
@@ -158,8 +159,8 @@ root.classList.add('next-shell');
 root.innerHTML = '<div class="version-notice" role="status" hidden></div><div class="next-app"><div class="stage"></div><nav class="rail" aria-label="Navigation"></nav></div>';
 const versionNotice = root.querySelector('.version-notice');
 function renderVersionNotice() {
-  const copy = { app_too_old: 'This Pentacle desktop is too old for your daemon. Update Pentacle desktop.',
-    daemon_too_old: 'Your Pentacle daemon is too old for this desktop. Update the daemon.' }[laneConnection.error] || '';
+  const copy = { app_too_old: 'Your daemon requires a newer version of Pentacle Web. Update Pentacle Web.',
+    daemon_too_old: 'Pentacle Web requires a newer version of your daemon. Update the daemon.' }[laneConnection.error] || '';
   versionNotice.textContent = copy;
   versionNotice.hidden = !copy;
 }
@@ -234,7 +235,8 @@ const chatWindow = createChatWindow({
       return { home: element === assistantInner,
         thread: bound ? { id: threadContext.id, receipts: threadContext.receipts, summary: model?.summary, hue: model?.hue,
           ...(linked && { exchanges: model.exchanges, exchangeVersion: threadContext.exchangeVersion,
-            hasOlder: model.hasOlder, loadingOlder: model.timelineLoading, coverNative: actions.coverNative, onOlder: actions.onOlder }) } : null };
+            hasOlder: model.hasOlder, retryHistory: model.retryHistory, loadingOlder: model.timelineLoading,
+            coverNative: actions.coverNative, onOlder: actions.onOlder }) } : null };
     },
   },
   actions: { cc },
@@ -470,13 +472,17 @@ function bindThread(control, id, chat, receipts) {
 }
 function updateThreadSummary(control, id, model, actions) {
   if (control !== activeThread || id !== threadContext?.id) return;
-  if (JSON.stringify(threadContext.summaryModel?.exchanges) !== JSON.stringify(model.exchanges))
+  const prior = threadContext.summaryModel;
+  const pagingChanged = model.homeStream && (prior?.hasOlder !== model.hasOlder
+    || prior?.retryHistory !== model.retryHistory || prior?.timelineLoading !== model.timelineLoading);
+  if (JSON.stringify(prior?.exchanges) !== JSON.stringify(model.exchanges))
     threadContext.exchangeVersion = model.exchanges?.length ? {} : undefined;
   threadContext.summaryModel = model;
   threadContext.summaryActions = actions;
   const seat = threadSeat(), stream = threadStream();
   if (seat && stream && cards[seat].id === stream) {
     const card = cards[seat]; card.updateThreadSummary(model, actions);
+    if (pagingChanged) paintRows(card.transcript, stream);
     chatFor(card.transcript).setQuestions(questionsControl, { threadId: id, questions: model.questions, review: model.review, verify: actions.verifyQuestion });
     chatWindow.updateNativeSummary(card.transcript, stream, model.summary, model.hue);
     if (currentPicture?.exchange === threadContext && ![...card.transcript.querySelectorAll(pictures.selector)]
@@ -1547,12 +1553,16 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
   closeButton.textContent = 'Back to conversation';
   const body = node('div', 'thread threads-history', frame);
   const older = node('button', 'threads-older', body);
-  older.textContent = 'Load earlier messages';
   older.hidden = true;
   const transcript = node('div', 'thread-inner', body);
   const entries = new Map();
   const markers = promiseMarkers(cc, window);
-  let cursor, loading = false, checkingScope = false, rendered;
+  let boundary = null, loading = false, checkingScope = false, rendered;
+  function accept(page) {
+    boundary = rememberBoundary(boundary, page);
+    older.hidden = boundary.state === 'finished';
+    older.textContent = boundary.state === 'unknown' ? 'Retry earlier history' : 'Load earlier messages';
+  }
   function matchesScope(current) {
     return current?.namespace === scope.namespace && current.connectionGeneration === scope.connectionGeneration;
   }
@@ -1587,7 +1597,7 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
     images.hydrate(transcript);
     markLinks(transcript);
     markers.showHistory(transcript, 'home', streamId, rows);
-    if (!rows.length && cursor === null) chatFor(transcript).clear('Earlier history unavailable');
+    if (!rows.length && (anchorKey === null || boundary?.state === 'finished')) chatFor(transcript).clear('Earlier history unavailable');
   }
   const reader = { streamId, transcript, refresh, checkScope, close: () => { entries.clear(); if (dialog.open) dialog.close(); } };
   earlierAssistantReader = reader;
@@ -1612,35 +1622,43 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
     } catch { reader.close(); }
   });
   async function load() {
-    if (!dialog.open || loading || cursor === null || anchorKey === null) return;
+    if (!dialog.open || loading || boundary?.state === 'finished' || anchorKey === null) return;
     loading = true;
     older.disabled = true;
+    const cursor = boundary?.cursor;
+    const first = !cursor;
     try {
-      const first = cursor === undefined;
-      const reply = await cc.threadHomeHistory(scope.namespace, sourceId, cursor ?? null, first ? anchorKey : undefined);
+      let reply;
+      try {
+        reply = await cc.threadHomeHistory(scope.namespace, sourceId, cursor ?? null, first ? anchorKey : undefined);
+      } catch (error) {
+        // Only an explicit timeout is safe to retry after a scoped RPC fails.
+        if (error?.code !== 'thread_read_timeout') throw error;
+      }
       const current = await cc.threadScopeGet();
       if (!dialog.open || earlierAssistantReader !== reader) return;
-      if (!matchesScope(current)) {
+      if (!matchesScope(current)) { reader.close(); return; }
+      if (reply === undefined) { accept(); return; }
+      if (reply?.error_code || reply?.type !== 'thread_ledger.assistant.home.history.ok'
+          || reply.source_thread_id !== sourceId || reply.stream_id !== streamId) {
         reader.close(); return;
       }
-      const page = readAssistantHistoryPage(reply, sourceId, streamId, first ? anchorKey : undefined);
-      if (cursor && JSON.stringify(page.nextKey) === JSON.stringify(cursor)) throw new Error('History cursor did not advance');
+      let page;
+      try {
+        page = readAssistantHistoryPage(reply, sourceId, streamId, first ? anchorKey : undefined, cursor);
+      } catch {
+        // A rejected continuation cannot move the anchor or replace authorized rows.
+        accept(); return;
+      }
       const top = body.scrollTop, height = body.scrollHeight;
       for (const entry of page.entries) entries.set(JSON.stringify(entry.identity), entry);
-      cursor = page.nextKey;
-      older.hidden = cursor === null;
+      accept(page);
       rendered = undefined;
       refresh();
       if (first && anchorKey) body.scrollTop = body.scrollHeight;
       else if (!first) body.scrollTop = top + body.scrollHeight - height;
     } catch {
-      if (!dialog.open || earlierAssistantReader !== reader) return;
-      markers.clear();
-      entries.clear();
-      older.hidden = true;
-      cursor = null;
-      rendered = undefined;
-      refresh();
+      if (earlierAssistantReader === reader) reader.close();
     } finally {
       loading = false;
       older.disabled = false;
@@ -1648,10 +1666,8 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
   }
   older.onclick = () => void load();
   dialog.showModal();
-  if (anchorKey === null) {
-    cursor = null;
-    refresh();
-  } else void load();
+  if (anchorKey === null) refresh();
+  else void load();
 }
 async function openProtectedThreadLink(session) {
   const threadId = pendingThreadLink;

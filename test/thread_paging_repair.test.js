@@ -25,11 +25,11 @@ function setup(t) {
     if (p.type === 'thread_ledger.thread.show') return { type: 'thread_ledger.thread.show.ok', ...item };
     const all = Array.from({ length: latest }, (_, i) => row(latest - i));
     const start = p.after_key ? all.findIndex(r => JSON.stringify(key(r)) === JSON.stringify(p.after_key)) + 1 : 0;
-    return wire(all.slice(start, start + 50));
+    return { ...wire(all.slice(start, start + 50)), has_more: start + 50 < all.length };
   };
   session = createFixtureReadAdapter({ request, getInventory: () => ({ inventory: { lanes: [{ lane_id: 'lane-a', title: 'Known lane' }] }, inventoryCurrent: true }),
     onChange: s => view?.update(s.list.map(x => x.id !== s.selected ? x : { ...x, ...(s.context || {}), history: s.history,
-      hasOlder: s.started && s.nextKey !== null, loadingOlder: s.loading })) });
+      hasOlder: s.hasOlder, loadingOlder: s.loading })) });
   view = mountThreads(root, { onSelect: id => id ? void session.select(id) : session.deselect(), onOlder: () => void session.loadOlder() });
   t.after(() => view.destroy());
   return { root, session, calls, setLatest: n => { latest = n; } };
@@ -155,5 +155,6 @@ test('first refresh from empty history retains the cursor to earlier arrivals', 
   older.click();
   await flush();
   assert.deepEqual(f.calls.at(-1).after_key, key(row(22)));
+  assert.equal(older.hidden, true);
   assert.deepEqual(f.session.snapshot().history.map(e => +e.text), Array.from({ length: 71 }, (_, i) => i + 1));
 });

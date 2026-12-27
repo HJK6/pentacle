@@ -41,9 +41,10 @@ At 600 px and wider, the icon rail starts on the left. **Settings → Sidebar**
 moves it to the top or back to the left. Like Theme, that choice is saved in
 this browser profile. Pane placement, widths and open cards reset on reload.
 
-The stage has room for up to two main panes plus Lanes. Choose a chat from
-**Chats** to show it beside the last-used pane, replacing the other pane as
-needed. Choosing a chat already visible just uses it in place. Both chats have
+The stage has room for up to two main panes plus Lanes. Select the chat named
+in a question's heading to show it beside the last-used pane, replacing the
+other pane as needed. A chat already visible is just used in place. To change
+the chat in a pane, select its title and choose from the chat list. Both chats have
 their own draft and transcript position. A reader who has scrolled up returns to the same rendered message and offset when the pane width changes, with the previous scroll offset as a fallback if that message is no longer present. Mode belongs to the card and resets
 to thread when it changes chats. Closing a card does not close its session. Starting a recording in another pane stops and discards the
 previous recording. A dashboard link opens beside the chat that contains it.
@@ -54,7 +55,7 @@ when there is not. Escape, another press of the mark, or a press outside the
 overlay dismisses it. **Put [Assistant name] on the page** returns it to the
 stage, replacing the chat not used last when both chats were showing, or
 dismissing the open card when a narrow desktop cannot fit it beside the
-Assistant. Its session stays in Chats. The Assistant comes back automatically if the last open section closes. When beside a chat or dashboard, the Assistant can fill the stage and return with the full-screen control or Escape. Drag the Assistant’s rail mark to either half of the stage to place it there; a short press still switches it normally.
+Assistant. Its session stays open. The Assistant comes back automatically if the last open section closes. When beside a chat or dashboard, the Assistant can fill the stage and return with the full-screen control or Escape. Drag the Assistant’s rail mark to either half of the stage to place it there; a short press still switches it normally.
 
 Drag a section's header with the primary pointer to rearrange it. The side
 strips dock a section to a half; the top strip makes the Assistant, a chat or dashboard
@@ -67,9 +68,8 @@ Lanes. The Lanes card is 480 px wide inside the 492 px it is allotted, and it op
 ### Chat tools in Next
 
 Use a chat's title to switch it in place. The adjacent copy icon copies its agent ID. When more than one machine is known, a quiet machine mark identifies the host. Picking the chat already in the
-other card swaps the two sessions without moving their seats. The rail still
-opens chats with its existing placement rules. Both lists show working and
-unread state and reveal Rename and Delete on hover or keyboard focus. An open
+other card swaps the two sessions without moving their seats. The chat list shows working and
+unread state and reveals Rename and Delete on hover or keyboard focus. An open
 chat's header also shows Rename and Delete, beside Status, Terminal, full screen
 and close. Rename edits the title in place. It saves on Enter or blur, and
 Escape cancels. Delete asks in the row or the header before closing the actual
@@ -225,7 +225,7 @@ slot used by Design. The outlined thumbnail closes the card when clicked again;
 another thumbnail replaces it. Desktop Picture uses the fluid stage and defaults to even widths with
 its source chat. Close returns to the prior chat placement, including a
 full-screen chat. The dim assistant logo brings the assistant chat beside Picture;
-choosing a chat from the rail ends the picture arrangement. When room is
+opening a thread or a question's linked chat ends the picture arrangement. When room is
 tight the picture is in front and the chat waits behind it. The full-screen
 control is available only at 600 CSS pixels and above; Escape leaves full
 screen. Lanes retain their own state.

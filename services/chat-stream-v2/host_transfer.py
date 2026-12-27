@@ -10,6 +10,41 @@ import store_host_transfer as journal
 from sessions import VerbError
 
 
+class ActorFence:
+    """One seat's commands. Used whole, it admits one command at a time.
+
+    A tell or send that waits at another pane holds only `commands`, and a
+    reply to the operator holds only `replies`, so that reply is not kept
+    waiting by them. Every other holder, transfer and handoff included, takes
+    both in this order and so still excludes both.
+    """
+
+    def __init__(self):
+        self.commands, self.replies = asyncio.Lock(), asyncio.Lock()
+
+    def locked(self):
+        return self.commands.locked() or self.replies.locked()
+
+    async def acquire(self):
+        await self.commands.acquire()
+        try:
+            await self.replies.acquire()
+        except BaseException:
+            self.commands.release()
+            raise
+        return True
+
+    def release(self):
+        self.replies.release()
+        self.commands.release()
+
+    async def __aenter__(self):
+        await self.acquire()
+
+    async def __aexit__(self, *_exc):
+        self.release()
+
+
 class HostTransfer:
     def __init__(self, server):
         self.server=server
@@ -21,7 +56,7 @@ class HostTransfer:
         self.stopping=False
 
     def actor_lock(self, actor):
-        return self.actor_locks.setdefault(tuple(actor), asyncio.Lock())
+        return self.actor_locks.setdefault(tuple(actor), ActorFence())
 
     async def read(self,cid):
         return await self.store.submit(lambda c: journal.load(c,cid))

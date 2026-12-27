@@ -1,6 +1,7 @@
 """Find missing next steps from authored facts, without deriving any authority to close."""
 
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 import json
 
 import thread_leads
@@ -18,6 +19,12 @@ def initialize(conn):
         conn.execute("ALTER TABLE v2_thread_review_jobs ADD COLUMN quiet_due TEXT")
     if "waiting_for_idle" not in columns:
         conn.execute("ALTER TABLE v2_thread_review_jobs ADD COLUMN waiting_for_idle INTEGER NOT NULL DEFAULT 0")
+    if "recap_checked_at" not in columns:
+        conn.execute("ALTER TABLE v2_thread_review_jobs ADD COLUMN recap_checked_at TEXT")
+    if "recap_due" not in columns:
+        conn.execute("ALTER TABLE v2_thread_review_jobs ADD COLUMN recap_due TEXT")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_review_recap
+        ON v2_thread_review_jobs(recap_due) WHERE recap_due IS NOT NULL""")
     # An idle transition can occur while the process is down.
     if tags.setting(conn, tags.ROLLING) == "on":
         conn.execute("UPDATE v2_thread_review_jobs SET dirty=1 WHERE waiting_for_idle=1")
@@ -84,7 +91,20 @@ def _scan(conn, ledger, identity, actor, history):
     return missing, awaiting_delivery
 
 
-def _last_activity(conn, ledger, identity, actor):
+def _acknowledgment(conn, identity, row):
+    # A query mark alone may describe a real question. Only ignore a whole,
+    # short acknowledgment already classified by the lead.
+    if len(row["opening_words"]) >= 160:
+        return False
+    text = row["opening_words"].casefold().rstrip("!.")
+    if text not in {"thanks", "thank you", "ok", "okay", "got it", "understood"}:
+        return False
+    return conn.execute(f"""SELECT 1 FROM {coverage.TABLE} WHERE thread_id=?
+        AND {tags.SUBJECT_MATCH} AND classification='query'""",
+        (identity, *(row[key] for key in status.SOURCE_FIELDS))).fetchone() is not None
+
+
+def _activity_rows(conn, ledger, identity, actor):
     """Use filed message time, never tag, retry, save or lane update time."""
     kinds = (*coverage.INPUT_KINDS, "answer", "direct_reply", "publication")
     for row in status._rows(conn, identity, actor, kinds=kinds, own=True):
@@ -106,7 +126,14 @@ def _last_activity(conn, ledger, identity, actor):
         elif row["author"] != "operator" or review.TEST_CHAT.match(row["subject_stream"]):
             continue
         if status._resolve_row(conn, ledger, identity, actor, row, strict=True):
-            return tags.instant(row["happened_at"])
+            yield row
+
+
+def _last_substantive(conn, identity, rows):
+    for row in rows:
+        if row["subject_kind"] in coverage.INPUT_KINDS and _acknowledgment(conn, identity, row):
+            continue
+        return tags.instant(row["happened_at"])
 
 
 def _snooze(conn, ledger, identity, now):
@@ -154,13 +181,15 @@ def required(conn, ledger, identity, actor, kind, cause):
 
 
 def reconcile(conn, ledger, identity, desk, owner, now):
-    """An existing rolling job gets one quiet deadline, separate from desk checkpoints."""
+    """Keep reminder and recap wake times independent of the desk checkpoint."""
     import thread_review_events as events
     import thread_status_reminders as reminders
 
-    def schedule(at=None, *, wait_for_idle=False):
-        conn.execute("UPDATE v2_thread_review_jobs SET quiet_due=?,waiting_for_idle=? WHERE thread_id=?",
-                     (tags.timestamp(at) if at else None, wait_for_idle, identity))
+    def schedule(at=None, *, wait_for_idle=False, recap_due=None):
+        conn.execute("""UPDATE v2_thread_review_jobs SET quiet_due=?,waiting_for_idle=?,recap_due=?
+                        WHERE thread_id=?""",
+                     (tags.timestamp(at) if at else None, wait_for_idle,
+                      tags.timestamp(recap_due) if recap_due else None, identity))
 
     schedule()
     if review._kept_open(review._record(conn, identity), now):
@@ -176,12 +205,24 @@ def reconcile(conn, ledger, identity, desk, owner, now):
         if conn.execute("""SELECT 1 FROM v2_outbound_notices WHERE notice_id=?
                 AND delivered_at IS NULL AND terminal_at IS NOT NULL""", (claim,)).fetchone():
             events.notice(conn, identity, desk, "failed", claim, "Reminder delivery failed. Read thread due --json.")
-    latest = _last_activity(conn, ledger, identity, actor)
+    rows = _activity_rows(conn, ledger, identity, actor)
+    latest = next(rows, None)
     if latest is None:
         return
-    due = latest + review.QUIET
+    due = tags.instant(latest["happened_at"]) + review.QUIET
     if due > now:
-        schedule(due)
+        # An acknowledgment can move the reminder past the recap. Reuse the
+        # same activity scan and schedule only a distinct, future refresh.
+        recap_due = None
+        if any(fact["kind"] == "progress" for fact in history):
+            try:
+                last = _last_substantive(conn, identity, chain((latest,), rows))
+                if last and now < last + review.QUIET < due:
+                    recap_due = last + review.QUIET
+            except status.SOURCE_ERRORS:
+                # Unavailable older evidence must not suppress a reminder.
+                pass
+        schedule(due, recap_due=recap_due)
         return
     if awaiting_delivery:
         # Filing can precede consumption in the notification store. Delivery
@@ -195,7 +236,8 @@ def reconcile(conn, ledger, identity, desk, owner, now):
             events.notice(conn, identity, desk, "no_lead", key, "No live lead. Read remaining work in thread status.")
         return
     stream, generation = owner
-    items = coverage.pending(conn, ledger, identity, stream, history, unclaimed=True, limit=None, strict=True)
+    items = coverage.pending(conn, ledger, identity, stream, history, unclaimed=True, limit=None, strict=True,
+                             review_history=True)
     actionable = bool(items or missing.keys() - claimed.keys())
     if (actionable or awaiting_delivery) and working(ledger, stream):
         # Idle wakes only a deferred job, even without a qualifying final.

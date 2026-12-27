@@ -25,8 +25,19 @@ const question = ({ request_id, ...request }) => JSON.stringify(Object.keys(requ
 function recording(state) {
   const asked = new Map(), replies = new Map();
   for (const line of fs.readFileSync(path.join(recorded, state, 'frames.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)) {
-    if (line.dir === 'in') asked.set(line.frame.request_id, question(line.frame));
-    else if (asked.has(line.frame.request_id)) replies.set(asked.get(line.frame.request_id), line.frame);
+    if (line.dir === 'in') asked.set(line.frame.request_id, line.frame);
+    else if (asked.has(line.frame.request_id)) replies.set(question(asked.get(line.frame.request_id)), line.frame);
+  }
+  // These recordings predate has_more. Their exact empty continuation proves
+  // the end of each full timeline even though its last row still has a key.
+  for (const request of asked.values()) {
+    if (request.type !== 'thread_ledger.timeline' || request.anchor_key || request.after_key) continue;
+    const page = replies.get(question(request));
+    if (page?.type !== 'thread_ledger.timeline.ok' || Object.hasOwn(page, 'has_more')) continue;
+    const end = replies.get(question({ ...request, after_key: page.next_key }));
+    assert.equal(end?.type, page.type);
+    assert.deepEqual(end.entries, []);
+    page.has_more = false;
   }
   return { replies, expected: JSON.parse(fs.readFileSync(path.join(recorded, state, 'expected.json'), 'utf8')) };
 }
@@ -74,7 +85,7 @@ function splitHistory(replies, at, after = null) {
   const cut = reply.entries.findIndex(row => row.subject_id === at) + 1;
   assert.ok(cut > 0 && cut < reply.entries.length);
   const cursor = key(reply.entries[cut - 1]);
-  replies.set(question(first), { ...reply, entries: reply.entries.slice(0, cut), next_key: cursor });
+  replies.set(question(first), { ...reply, entries: reply.entries.slice(0, cut), next_key: cursor, has_more: true });
   replies.set(question({ ...first, after_key: cursor }), { ...reply, entries: reply.entries.slice(cut) });
   return cursor;
 }
@@ -1007,8 +1018,10 @@ test('undo and a new agent in the same show remove the older combined messages o
   assert.deepEqual(page.leads, ['localhost:seat-b', 'localhost:seat-c']);
   assert.deepEqual(page.revisions.map(r => r.slice(0, 12)), ['d4a6a37b2388', 'e369f5c432ab']);
   await onlyB(page, 'undone');
-  // B's oldest event (3) is newer than A's (1). Only the empty page after 3 completes the loaded range.
-  assert.deepEqual(page.frames.slice(start).filter(f => f.type === timeline).map(f => f.after_key?.[1]), [undefined, 'b-2', '3']);
+  // B's oldest event (3) is newer than A's (1). The second page now proves
+  // the end itself, so no third request or retry control is needed.
+  assert.deepEqual(page.frames.slice(start).filter(f => f.type === timeline).map(f => f.after_key?.[1]), [undefined, 'b-2']);
+  assert.equal(page.host.querySelector('.threads-older').hidden, true);
 });
 
 test('a new agent in an ordinary thread preserves every paint and adds no history requests', async t => {

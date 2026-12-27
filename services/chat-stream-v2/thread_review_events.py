@@ -247,14 +247,14 @@ def obligations(conn, ledger, identity, actor):
     import thread_reply_duty
     import thread_work
 
-    if not coverage.scoped(conn, ledger, identity, ("open",)) or not coverage.activation(conn):
+    if not coverage.scoped(conn, ledger, identity, ("open",), review_history=True) or not coverage.activation(conn):
         raise ValueError(coverage.UNAVAILABLE)
     tags.archived_event_table(conn)
     coverage.require_records(conn, identity, actor, status._rows(
         conn, identity, actor, kinds=coverage.INPUT_KINDS, own=True))
     records, _ = status._history(conn, identity)
     seen = thread_points.visible(conn, ledger, identity, actor, records, strict=True)
-    pending = coverage.pending(conn, ledger, identity, actor, records, limit=None, strict=True)
+    pending = coverage.pending(conn, ledger, identity, actor, records, limit=None, strict=True, review_history=True)
     sources = registry.thread_source_ids(conn, identity)
     held = sum(len(thread_reply_duty.show(conn, ledger.composite_stream, key)[0]["held"]) for key in sources)
     from thread_organization import waiting
@@ -315,7 +315,7 @@ def omissions(conn, ledger, identity, actor, *, failed=False):
         FROM {coverage.TABLE} c LEFT JOIN v2_outbound_notices n ON n.notice_id=c.reminder_claim
         WHERE c.thread_id=? AND {condition}""", (identity,))}
     return coverage.pending(conn, ledger, identity, actor, status._history(conn, identity)[0],
-                            subjects=flagged, limit=None, strict=True) if flagged else []
+                            subjects=flagged, limit=None, strict=True, review_history=True) if flagged else []
 
 
 def binding(conn, ledger):
@@ -362,7 +362,8 @@ def holder(conn, identity):
 
 
 def _pending(conn, ledger, identity, actor):
-    return coverage.pending(conn, ledger, identity, actor, status._history(conn, identity)[0], limit=None, strict=True)
+    return coverage.pending(conn, ledger, identity, actor, status._history(conn, identity)[0],
+                            limit=None, strict=True, review_history=True)
 
 
 def _claim(conn, identity, source):
@@ -427,9 +428,17 @@ def evaluate(conn, ledger, row, now):
 
     identity = row["thread_id"]
     if not visible(conn, ledger, identity):
-        conn.execute("""UPDATE v2_thread_review_jobs SET dirty=0,reason=NULL,deadline=NULL,quiet_due=NULL,
+        conn.execute("""UPDATE v2_thread_review_jobs SET dirty=0,reason=NULL,deadline=NULL,quiet_due=NULL,recap_due=NULL,
             waiting_for_idle=0,suggestion=NULL
             WHERE thread_id=?""", (identity,))
+        return
+    # A recap-only wake refreshes open readers through drain's normal
+    # notification. Never claim a reminder or advance the desk checkpoint.
+    stamp = tags.timestamp(now)
+    if (not row["dirty"] and row["recap_due"] and row["recap_due"] <= stamp
+            and not any(due and due <= stamp for due in (row["quiet_due"], row["deadline"]))):
+        conn.execute("UPDATE v2_thread_review_jobs SET recap_due=NULL,recap_checked_at=? WHERE thread_id=?",
+                     (stamp, identity))
         return
     desk = binding(conn, ledger)
     owner = holder(conn, identity)
@@ -473,15 +482,17 @@ def evaluate(conn, ledger, row, now):
                 WHERE notice_id=? AND terminal_at IS NOT NULL""", (notice_key(identity, kind, cause),)).fetchone():
             if _needed(conn, ledger, job(conn, identity), "failed", cause, desk):
                 notice(conn, identity, desk, "failed", cause, "Lead delivery failed. Read thread due --json.")
-    conn.execute("UPDATE v2_thread_review_jobs SET dirty=0 WHERE thread_id=?", (identity,))
+    # Remember the completed check independently of any later reminder or desk deadline.
+    conn.execute("UPDATE v2_thread_review_jobs SET dirty=0,recap_checked_at=? WHERE thread_id=?",
+                 (tags.timestamp(now), identity))
 
 
 async def drain(ledger, now=None):
     """The filing consumer resumes committed work. Only an actual deadline wakes a settled row."""
     now = now or datetime.now(timezone.utc)
-    query = """SELECT * FROM v2_thread_review_jobs WHERE (dirty=1 OR deadline<=? OR quiet_due<=?)
+    query = """SELECT * FROM v2_thread_review_jobs WHERE (dirty=1 OR deadline<=? OR quiet_due<=? OR recap_due<=?)
         AND (retry_at IS NULL OR retry_at<=?) ORDER BY failures, rowid LIMIT ?"""
-    params = (tags.timestamp(now),) * 3 + (PAGE,)
+    params = (tags.timestamp(now),) * 4 + (PAGE,)
 
     retry_final = """SELECT rowid,* FROM v2_thread_review_finals WHERE retry_at<=? ORDER BY rowid LIMIT ?"""
     final_params = now.timestamp(), PAGE

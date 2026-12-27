@@ -169,7 +169,7 @@ def require_desk(conn, ledger, inputs, actor, generation):
             raise ValueError("assistant_classify_provenance_unverified")
 
 
-def scoped(conn, ledger, identity, states):
+def scoped(conn, ledger, identity, states, *, review_history=False):
     if (not enabled(conn) or tags.setting(conn, tags.APPEND_V2) != "on"
             or tags.setting(conn, tags.EVOLUTION) != "off"):
         return False
@@ -179,9 +179,27 @@ def scoped(conn, ledger, identity, states):
         return False
     current = registry._show(conn, ledger.composite_stream, identity)
     # A survivor counts its own inputs. The threads merged into it were settled first.
-    return (current["state"] in states and current["canonical_thread_id"] == identity
-            and current["merged_into"] is None
-            and organization._home_filing_sources(conn, ledger, identity)[0] == identity)
+    if (current["state"] not in states or current["canonical_thread_id"] != identity
+            or current["merged_into"] is not None):
+        return False
+    try:
+        return organization._home_filing_sources(conn, ledger, identity)[0] == identity
+    except ValueError as exc:
+        if not review_history or str(exc) != "thread_public_append_unauthorized":
+            raise
+        from thread_chat import closed_source
+        from thread_public_append import _public_sources
+
+        # A single confirmed closed Plus origin can supply rolling review history.
+        if registry.thread_source_ids(conn, identity) != [identity] or not closed_source(conn, identity):
+            raise
+        registration = conn.execute("""SELECT c.stream_id FROM v2_thread_chats c
+            JOIN v2_thread_filing_state f ON f.subject_id=c.thread_id AND f.subject_stream=c.stream_id
+            WHERE c.thread_id=? AND f.source='plus_started'""", (identity,)).fetchone()
+        if not registration or thread_direct.reserved_name(registration[0]):
+            raise
+        checker = getattr(ledger, "public_append_standing_checker", None)
+        return _public_sources(conn, ledger, identity, checker, history=True) == [identity]
 
 
 def ordinary_scope(conn, ledger, identity, *, states=("open",)):
@@ -418,10 +436,10 @@ def record_lead(conn, ledger, identity, actor, generation, marks, accepted, hist
 
 
 def pending(conn, ledger, identity, actor, history, *, subjects=None, unclaimed=False, available=None,
-            states=("open",), limit=10, strict=False):
+            states=("open",), limit=10, strict=False, review_history=False):
     from thread_status import SOURCE_FIELDS, _rows
 
-    if not (scoped(conn, ledger, identity, states) if strict
+    if not (scoped(conn, ledger, identity, states, review_history=review_history) if strict
             else ordinary_scope(conn, ledger, identity, states=states)):
         return []
     start = activation(conn)

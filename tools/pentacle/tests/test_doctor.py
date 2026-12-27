@@ -203,6 +203,21 @@ class DoctorTest(unittest.TestCase):
             self.assertNotIn("UNKNOWN_KEY_SEED", json.dumps(value))
             self.assertNotIn("CONFIG_VALUE_SEED", json.dumps(value))
 
+    def test_empty_provider_paths_warn_and_skipped_reply_is_explicit(self):
+        snap = object.__new__(Snapshot)
+        snap.daemon_url = "ws://127.0.0.1:1/"
+        for flags in ([], ["--claude-bin", "", "--codex-bin", ""]):
+            with self.subTest(flags=flags):
+                snap.daemon_process = d.Process(12, ["python", "main.py", *flags], Path("/install"), {})
+                checks = evaluate({**self.facts(), "providers.executables": snap.provider_status()})
+                provider = next(c for c in checks if c["id"] == "providers.executables")
+                self.assertEqual(provider["status"], "warn")
+                for flag in ("--claude-bin", "--codex-bin"):
+                    self.assertIn(flag, provider["fix"])
+        with patch("pentacle.cli.version_text"), contextlib.redirect_stdout(io.StringIO()) as out:
+            doctor_text({"identity": {}, "checks": checks, "summary": {"warn": 1}})
+        self.assertIn("doctor --live", out.getvalue())
+
     def test_provider_stdout_and_stderr_are_not_findings(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

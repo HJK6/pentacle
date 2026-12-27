@@ -24,7 +24,8 @@ const { renderLedgerDelivery } = require('./chat');
 
 // The web bridge deliberately collapses rejected scoped RPCs to
 // thread_unavailable. This includes denials whose daemon detail is private.
-const readDenied = value => ['thread_unavailable', 'thread_ledger_unauthorized', 'thread_not_found', 'thread_disabled']
+const readDenied = value => ['thread_unavailable', 'thread_ledger_unauthorized', 'thread_not_found', 'thread_disabled',
+  'thread_public_read_unauthorized', 'thread_direct_unauthorized']
   .includes(value?.code ?? value?.error_code);
 const bindingPair = value => [value?.stream_id, value?.generation];
 const filingBindingKey = show => show && JSON.stringify([show.state, bindingPair(show.lead), bindingPair(show.chat),
@@ -102,9 +103,10 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
     const exchanges = native && lastShow?.chat && state.latestAccepted && !state.denied && !state.error
       ? state.history.filter(row => homeEntry(row, lastShow.stream_id) && row.fullText && !row.sourceMissing
         && (row.kind === 'input' || row.kind === 'reply')) : [];
-    return { generation: summaryGeneration, review, designs, mark, hue: state.context?.hue ?? overview?.hue, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'), hasOlder: state.started && state.nextKey !== null,
+    return { generation: summaryGeneration, review, designs, mark, hue: state.context?.hue ?? overview?.hue, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'),
+      hasOlder: state.hasOlder, retryHistory: state.retryHistory,
       ...(native && { exchanges, homeStream: lastShow?.stream_id }),
-      timelineStarted: state.started, timelineLoading: state.loading, timelineError: !!state.error,
+      timelineStarted: state.started, timelineComplete: state.timelineComplete, timelineLoading: state.loading, timelineError: !!state.error,
       waiting: overview?.waiting === true || ids.length > 0,
       questions: questionRows.filter(row => (!state.historyHidden || row.origin_thread_id === state.selected)
         && ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1)
@@ -686,7 +688,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
       history: native ? state.history.filter(row => !homeEntry(row, lastShow?.stream_id)) : state.history,
       sends, latestAccepted: state.latestAccepted,
       historyError: !!state.error && !combined,
-      historyRevoked: state.denied, historyPosition: state.cachedPosition, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
+      historyRevoked: state.denied, historyPosition: state.cachedPosition, hasOlder: state.hasOlder, loadingOlder: state.loading,
     }), { filingOnly });
     if (state.selected && selectedAuthorized(state.selected)) onSummary?.(state.selected, summaryModel(state), summaryActions);
   }

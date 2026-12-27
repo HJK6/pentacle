@@ -90,8 +90,8 @@ browser profile. Start Web in a foreground terminal on the machine itself.
 Open **Threads** at the printed `http://127.0.0.1:<port>` address. Enter
 `pair` followed by the entire 32-character ID from that browser in the Web
 terminal. Only confirm an ID you can see in your own browser. It expires in
-two minutes. Once the terminal says **Threads paired**, reopen **Threads**.
-If **+** is unavailable, check provider readiness and the existing
+two minutes. Once the terminal says `[web] Threads paired`, reopen **Threads**.
+If **New thread** is unavailable, check the operator connection and the existing
 [thread settings](../docs/thread-ledger.md).
 
 The browser stores a non-exportable signing key in IndexedDB. Web saves a
@@ -231,7 +231,7 @@ on the viewer's browser rather than on the host machine. The host still refuses
 `WEB_UNSUPPORTED` channels as a safety net:
 
 - **`context-menu`** is a browser action. Use the chat header or the
-  Chats list for Rename and Delete.
+  chat list that its title opens for Rename and Delete.
 - **`meeting:open` / `meeting:close`** → a "not available in web mode" toast
   when the mic feature is on; neither opens a native meeting window.
 - **`mic:start-server`** → explicit local-service recovery when the host profile
@@ -318,6 +318,25 @@ with `403 origin_refused` — there is no allowance for clients that omit it, so
 scripts send the canonical `Origin`. No cookie is ever set, and an old
 `pentacle_web` cookie is ignored. `--auth tailscale` refuses to start with a
 non-loopback `--bind`, with `--token-file`, or without `--origin` / `--allow-login`.
+
+**Before adding a second login**, list the client kinds connected to `/cc`.
+Have each writer finish or copy drafts and save pictures, then close old tabs.
+An older tab retries silently on refusal. Its ordinary chat text stays visible
+for copying until reload, but reload loses in-memory drafts and attachments.
+
+With multiple distinct logins, `/cc` requires the Web page protocol
+(`pentacle-page-v1`) or a short verification (`pentacle-check-v1`).
+Keep WebSocket subprotocol forwarding enabled. A page pins the opaque tag
+from its first verified upgrade. It covers its contents when hidden or
+disconnected, checks again on return to focus and before chat delivery,
+and keeps unsent messages for the original login. Another login can open
+a fresh page. A silent login change on an idle visible page is noticed
+only at the next check. Blur alone leaves the page visible.
+
+The tags live only in the Web host process. Finish drafts before restarting
+the host, since an old shared page cannot recover after its tag expires.
+This protects the open page's drafts. It does not isolate accounts on the
+host or confer access to operator features.
 
 Because the proxy reaches the host over plain HTTP, the same-origin gate on
 `mic:start-server` and `mic:request` takes the scheme from

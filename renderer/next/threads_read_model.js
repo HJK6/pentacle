@@ -7,6 +7,7 @@ const {
   hasThreadAppendTarget, threadEntryBody, threadEntryPresentation, decodeThreadMilestone,
 } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { readRolling } = require('./thread_review');
+const { validTime, advances } = require('./thread_timeline_key');
 const { groupThreadsByLane } = require('../../pentacle-chat-core/src/services/threadLaneGroups.ts');
 const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMarks.ts');
 const { threadListStatusFacts, threadDetailStatusFacts } = require('../../pentacle-chat-core/src/services/threadStatusFacts.ts');
@@ -62,16 +63,21 @@ function readThreadList(reply, { inventory, inventoryCurrent = false } = {}) {
   });
 }
 
-function readTimelinePage(reply) {
-  return presentTimelinePage(decodeThreadTimeline(reply), true);
+function readTimelinePage(reply, cursor) {
+  return presentTimelinePage(decodeThreadTimeline(reply), true, cursor);
 }
 
-function readAssistantHistoryPage(reply, sourceId, streamId, anchorKey) {
-  return presentTimelinePage(decodeAssistantHomeHistory(reply, sourceId, streamId, anchorKey));
+function readAssistantHistoryPage(reply, sourceId, streamId, anchorKey, cursor) {
+  return presentTimelinePage(decodeAssistantHomeHistory(reply, sourceId, streamId, anchorKey), false, cursor);
 }
 
-function presentTimelinePage(page, threadMedia = false) {
+function presentTimelinePage(page, threadMedia, cursor) {
   if (!page) throw new TypeError('Invalid thread timeline response or cursor');
+  if (cursor && page.entries.some(row => !advances(cursor,
+    [row.happened_at, row.subject_id, row.subject_kind, row.subject_stream])))
+    throw new TypeError('Timeline cursor did not advance');
+  const known = page.complete !== false && page.history_limited !== true
+    && (!page.next_key || validTime(page.next_key[0]));
   return {
     entries: page.entries.map(row => {
       const body = threadEntryBody(row), presentation = threadEntryPresentation(row);
@@ -103,6 +109,8 @@ function presentTimelinePage(page, threadMedia = false) {
       };
     }),
     nextKey: page.next_key && page.next_key.slice(),
+    hasOlder: known && page.next_key !== null && page.has_more === true,
+    exhausted: known && (page.has_more === false || (page.next_key === null && page.has_more === undefined)),
   };
 }
 

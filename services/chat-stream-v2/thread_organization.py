@@ -229,24 +229,61 @@ def filing(conn, identity):
             "color_key": (resolve_hue(hue[0]) if hue else None) or "gray", "mark": identity}
 
 
-def _desk_reassigned_plus(conn, ledger, identity, original):
-    """Prove metadata custody without transferring the original Chat or its send rights."""
-    import thread_chat
-
+def _desk_plus_assignment(conn, ledger, identity, original_stream):
+    """Find the current desk that wrote the latest exact lead assignment."""
     lead = thread_leads.current_assignment(conn, identity)
-    if not lead or lead["stream_id"] == original["stream_id"]:
-        return False
+    if not lead or lead["stream_id"] == original_stream:
+        return None
     if not thread_leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity):
-        return False
+        return None
     desk = ledger.composite.owed.binding(conn)
     if not desk.get("stream_id") or not desk.get("generation"):
-        return False
+        return None
     assigned = conn.execute("""SELECT 1 FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
         WHERE e.thread_id=? AND e.sequence=? AND e.operation='lead_set'
           AND e.actor=? AND e.actor_generation=? AND l.lead_stream_id=? AND l.lead_generation=?""",
         (identity, lead["assignment_sequence"], desk["stream_id"], desk["generation"],
          lead["stream_id"], lead["generation"])).fetchone()
-    return bool(assigned and thread_chat.visible_seat(conn, ledger.composite_stream, original))
+    return desk if assigned else None
+
+
+def _desk_reassigned_plus(conn, ledger, identity, original):
+    """Prove metadata custody without transferring the original Chat or its send rights."""
+    import thread_chat
+
+    return bool(_desk_plus_assignment(conn, ledger, identity, original["stream_id"])
+                and thread_chat.visible_seat(conn, ledger.composite_stream, original))
+
+
+def _closed_status_origin(conn, ledger, identity, actor, generation):
+    """The single confirmed Plus origin of an already authorized status successor."""
+    import thread_chat
+    import thread_direct
+    import thread_public_append as native
+
+    sources, missing = native._source_scope(conn, ledger, identity)
+    if (sources != [identity] or len(missing) != 1 or not ledger.composite.enabled
+            or thread_direct.reserved_name(actor) or thread_direct.membership(conn, actor) is not None
+            or thread_leads.handoff_in_flight(conn, actor, generation)):
+        return None
+    chat = thread_chat._plus(conn, identity)
+    if not chat:
+        return None
+    stream = chat["stream_id"]
+    if (thread_direct.reserved_name(stream) or thread_direct.membership(conn, stream) is not None
+            or not thread_chat._closed(conn, chat)):
+        return None
+    if not conn.execute("""SELECT 1 FROM v2_thread_filing_state
+            WHERE source='plus_started' AND subject_stream=? AND subject_id=?
+            AND NOT EXISTS (SELECT 1 FROM v2_thread_former_chats
+                WHERE thread_id=? AND (stream_id<>? OR spawn_key<>?))""",
+            (stream, identity, identity, stream, chat["spawn_key"])).fetchone():
+        return None
+    desk = _desk_plus_assignment(conn, ledger, identity, stream)
+    if not desk or not thread_leads.seat_active(conn, desk["stream_id"], desk["generation"]):
+        return None
+    native._nonstanding_sources(conn, sources, getattr(ledger, "public_append_standing_checker", None))
+    return chat
 
 
 def _home_filing_sources(conn, ledger, identity):
