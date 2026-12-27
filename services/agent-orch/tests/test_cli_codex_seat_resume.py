@@ -22,3 +22,23 @@ def test_parent_can_request_native_codex_resume(monkeypatch, tmp_path):
     args.resume = "11111111-2222-3333-4444-555555555556"
     assert cli.spawn(args) == 0
     assert captured["payload"]["idempotency_key"] != key
+
+
+def test_codex_resume_distinguishes_defaults_from_an_explicit_choice(monkeypatch, tmp_path, capsys):
+    captured = _install_capture(monkeypatch, tmp_path)
+    args = _resume_args(tmp_path, provider="codex", top_level=True)
+    assert cli.spawn(args) == 0
+    implicit = captured["payload"]
+    assert implicit["requested_model"] is None and implicit["requested_effort"] is None
+    assert "using the codex default" not in capsys.readouterr().err
+
+    args.effort = implicit["effort"]
+    assert cli.spawn(args) == 0
+    effort_only = captured["payload"]
+    assert effort_only["requested_model"] is None and effort_only["requested_effort"] == args.effort
+
+    args.model = implicit["model"]
+    assert cli.spawn(args) == 0
+    named = captured["payload"]
+    assert named["model"] == args.model
+    assert len({request["idempotency_key"] for request in (implicit, effort_only, named)}) == 3

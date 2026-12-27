@@ -19,11 +19,11 @@ NAME = "review-child"
 PARENT = "host-a:front-desk"
 
 
-async def retained(store, account, path, *, name=NAME, closed=True, renumbered=False):
+async def retained(store, account, path, *, name=NAME, closed=True, renumbered=False, **settings):
     """``renumbered``: the volume had another device number when the file was bound."""
     row = await store.open_session(HOST, name, provider="codex", parent_stream_id=PARENT,
                                    role="qa", account_binding=account.public(), pane_pid="41",
-                                   observer_binding={"executable": account.executable})
+                                   observer_binding={"executable": account.executable}, **settings)
     stat = path.stat()
     assert await store.bind_observer_transcript(
         row["stream_id"], generation=row["session_generation"], pane_pid="41",
@@ -338,4 +338,77 @@ def test_dotted_resume_pretrusts_only_the_retained_directory(tmp_path, explicit_
                 await ctl.spawn(msg, HOST)
         finally:
             store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("peer", [False, True], ids=["local", "peer"])
+@pytest.mark.parametrize("choice", [
+    "implicit", "effort", "named", "legacy", "missing", "missing-effort", "invalid", "retired", "unsupported",
+])
+def test_codex_resume_model_choice(tmp_path, peer, choice):
+    from _shared.spawn_profiles import resolve_fresh_spawn
+
+    async def run():
+        store, runtime = await setup()
+        try:
+            account, path = fixture_paths(tmp_path)
+            await runtime.run(lambda registry: registry.register(account))
+            settings = dict(effective_model="gpt-6.3-astra", effective_effort="high")
+            if choice == "missing":
+                settings.pop("effective_model")
+            if choice == "missing-effort":
+                settings.pop("effective_effort")
+            if choice == "retired":
+                settings["effective_model"] = "gpt-6.1-sol"
+            if choice == "invalid":
+                settings["effective_effort"] = "unknown"
+            await retained(store, account, path, **settings)
+            tmux = ResumeTmux()
+
+            class Peer:
+                async def ensure_reachable(self, host, what):
+                    assert host == HOST and what == "spawn"
+
+                def tmux_for(self, host):
+                    assert host == HOST
+                    return tmux
+
+                async def run_command(self, host, executable, *args, **kwargs):
+                    assert host == HOST and executable == "python3"
+                    probe = subprocess.run([sys.executable, *args], capture_output=True, text=True, **kwargs)
+                    return probe.returncode, probe.stdout
+
+            machine = launch.local_machine(HOST, cwd=str(tmp_path), codex_bin=account.executable)
+            ctl = SpawnCtl(store, runtime.sessions, tmux=tmux, machine=machine)
+            if peer:
+                ctl.hosts = Peer()
+            ctl.account_runtime = runtime
+            commands = _install_successful_spawn(ctl, runtime.sessions, tmux)
+            model = "gpt-6-luna" if choice == "named" else None
+            effort = "low" if choice in ("effort", "named") else None
+            msg = resolve_fresh_spawn(provider="codex", host=HOST, model=model, effort=effort)
+            if choice == "unsupported":
+                effort = "unsupported"
+            if choice not in ("legacy", "named"):
+                msg.update(requested_model=None, requested_effort=effort)
+            msg.update(host=HOST, resume_session_id=RESUME_ID, request_id="resume-choice", _auth_context=AUTH)
+            origin = "host-b" if peer else HOST
+            if choice in ("missing", "missing-effort", "invalid", "retired", "unsupported"):
+                with pytest.raises(VerbError, match="--model.*--effort"):
+                    await ctl.spawn(msg, origin)
+                assert not commands
+                assert (await store.fetch_session(HOST, NAME))["status"] == "closed"
+                return
+            expected = ((msg["model"], msg["effort"]) if choice in ("legacy", "named")
+                        else ("gpt-6.3-astra", effort or "high"))
+            reply = await ctl.spawn(msg, origin)
+            command, = commands
+            argv, _, _ = json.loads(subprocess.check_output(["/bin/sh", "-c", command], text=True))
+            assert argv[argv.index("-m") + 1] == expected[0]
+            assert f"model_reasoning_effort={expected[1]}" in argv
+            row = reply["session"]
+            assert (row["effective_model"], row["effective_effort"]) == expected
+        finally:
+            store.stop()
+
     asyncio.run(run())

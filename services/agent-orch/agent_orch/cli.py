@@ -1277,6 +1277,9 @@ def _derive_default_idempotency_key(
     if payload.get("provider") == "codex" and payload.get("resume_session_id"):
         canonical["resume_session_id"] = payload["resume_session_id"]
         canonical["account"] = payload.get("account")
+        if "requested_model" in payload:
+            canonical["requested_model"] = payload["requested_model"]
+            canonical["requested_effort"] = payload.get("requested_effort")
     if payload.get("provider") == "cursor" and payload.get("resume_session_id"):
         # Two different resumes never share a key; a retry of one does.
         canonical["resume_session_id"] = payload["resume_session_id"]
@@ -1514,8 +1517,8 @@ def spawn(args: argparse.Namespace) -> int:
                     )
         else:
             resolved_spawn = resolve_fresh_spawn(provider=provider, model=model, effort=effort, host=host)
-            if model is None and not (provider == "cursor" and resume_session_id is not None):
-                # A Cursor resume without --model keeps the chat's stored model.
+            if model is None and not (provider in {"cursor", "codex"} and resume_session_id is not None):
+                # Cursor and Codex resumes without --model keep the stored model.
                 print(
                     "agent-orch spawn: WARNING: no --model given; using the "
                     f"{resolved_spawn['provider']} default "
@@ -1675,6 +1678,10 @@ def spawn(args: argparse.Namespace) -> int:
             payload["spec_ids"] = spec_ids
     if resume_session_id is not None:
         payload["resume_session_id"] = resume_session_id
+        if provider == "codex" and model is None:
+            # Distinguish omitted flags from an explicit choice matching the defaults.
+            payload["requested_model"] = None
+            payload["requested_effort"] = effort
         if provider == "cursor":
             # Null when --model was omitted: the daemon then keeps the chat's stored model.
             payload["requested_model"] = model

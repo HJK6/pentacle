@@ -100,6 +100,7 @@ from _shared.spawn_profiles import (  # noqa: E402
     boot_limits,
     resolve_handoff,
     require_spawnable,
+    resolve_fresh_spawn,
     resolve_spawn,
     validate_v2,
 )
@@ -2993,6 +2994,11 @@ class SpawnCtl:
             **({"_cursor_resume": (resume_prior_row.get("observer_binding") or {}).get("cursor")}
                if resume_prior_row and resume_prior_row.get("provider") == "cursor" else {}),
         }
+        # Older clients send only resolved values. Preserve their literal choice.
+        if (resume_prior_row and provider_hint == "codex"
+                and msg.get("requested_model", msg.get("model")) is None):
+            launch_msg["_codex_resume_settings"] = (
+                resume_prior_row.get("effective_model"), resume_prior_row.get("effective_effort"))
         # Cap decisions do not relaunch or invalidate a known admitted receipt.
         # A pending intent with no account admission still runs current checks.
         if idempotency_key:
@@ -4549,6 +4555,21 @@ class SpawnCtl:
                 )
         except SpawnProfileError as exc:
             raise VerbError(exc.code, str(exc)) from exc
+
+        if retained := msg.pop("_codex_resume_settings", None):
+            # Validate the wire tuple above, then use the verified seat for admission and launch.
+            model, effort = retained
+            override = msg.get("requested_effort", requested_effort if "requested_model" not in msg else None)
+            guidance = "Cannot resume with these Codex settings. Give --model and --effort explicitly."
+            settings = retained if override is None else (*retained, override)
+            if not all(isinstance(value, str) and value.strip() for value in settings):
+                raise VerbError("resume_model_unavailable", guidance)
+            try:
+                resolved = resolve_fresh_spawn(provider="codex", model=model, effort=effort, host=host)
+                if override is not None:
+                    resolved = resolve_spawn(provider="codex", model=model, effort=override, host=host)
+            except SpawnProfileError as exc:
+                raise VerbError(exc.code, guidance) from exc
 
         provider = resolved["provider"]
         model = resolved["model"]
