@@ -7,6 +7,7 @@ import json
 import pytest
 
 from _shared.notifications_store import NotificationStore
+from outbound_notices import OutboundNoticeQueue
 from sessions import VerbError
 import thread_review_events as events
 import thread_tags as tags
@@ -280,3 +281,74 @@ async def test_legacy_off_without_audit_is_seen_once(tmp_path):
             assert tags.ROLLING in body and unknown in body
             assert "first seen" in body and row["created_at"] in notice["body"]
             assert await audit(h) == rows and not h.phones.sent
+
+
+@pytest.mark.parametrize("delivered_first", [False, True], ids=["unsent", "delivered"])
+async def test_off_reminder_desk_handoff(tmp_path, monkeypatch, delivered_first):
+    async with live(tmp_path, preview=False) as h:
+        await change(h, "off")
+        start = tags.instant((await audit(h))[-1]["created_at"])
+        now = start + timedelta(hours=1)
+        received = []
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+
+        class Transport:
+            async def tell(self, message):
+                target = (message["to_stream_id"], message["_notification_answer_generation"])
+                delivery = dict(to_stream_id=target[0], notification_answer_generation=target[1])
+                await h.store.read_feature(lambda c: message["_thread_work_check"](
+                    c, message["_outbound_notice_id"], delivery))
+                received.append(target)
+                return {"delivery_status": "delivered"}
+
+        monkeypatch.setattr(events, "datetime", Clock)
+        queue = OutboundNoticeQueue(h.store, Transport())
+        queue.thread_ledger = h.ledger
+        await events.drain(h.ledger, now)
+        original, = await review_notices(h)
+        key = original["notice_id"]
+        if delivered_first:
+            assert await queue.deliver_now(key)
+        replacement = await rotate(h)
+        if not delivered_first:
+            assert not await queue.deliver_now(key)
+            stale, = await review_notices(h)
+            assert stale["terminal_reason"] == "thread_review_notice_stale"
+            assert not received
+
+        expected = h.desk if delivered_first else replacement
+        for second in (3601, 3602, 7199):
+            now = start + timedelta(seconds=second)
+            await events.drain(h.ledger, now)
+            for row in await review_notices(h):
+                if not row["terminal_at"] and not row["delivered_at"]:
+                    assert await queue.deliver_now(row["notice_id"])
+            assert received == [(expected["stream_id"], expected["session_generation"])]
+        assert not h.phones.sent
+
+
+async def test_pending_defer_keeps_one_checkpoint_across_reactivation(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        due = datetime.now(timezone.utc) + timedelta(days=1)
+        stamp = tags.timestamp(due)
+        card = await suggest(h, {"kind": "defer", "reason": "Await parts", "due_at": stamp})
+        assert card["due_at"] == (await read_job(h))["deadline"] == stamp
+        await change(h, "off")
+        await restart(h)
+        await change(h, "on")
+        assert (await read_job(h))["deadline"] == stamp
+        with pytest.raises(ValueError, match="thread_revision_conflict"):
+            await send(h, tap(card))
+        await events.drain(h.ledger, due - timedelta(seconds=1))
+        assert not await review_notices(h)
+        await events.drain(h.ledger, due)
+        await restart(h)
+        await events.drain(h.ledger, due + timedelta(minutes=1))
+        notice, = await review_notices(h)
+        meta = json.loads(notice["metadata"])
+        assert (meta["review"], meta["cause"], meta["thread_id"]) == ("deadline", stamp, h.thread)
+        assert not h.phones.sent
