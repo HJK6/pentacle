@@ -3171,13 +3171,16 @@ class Server:
                                                         'await_report','notification.await','request_stream_events',
                                                         'event.push','await_spawn'} and not unlocked_read:
                 fence = self.host_transfer.actor_lock(actor)
-                # A reply to the operator does not wait for this seat's tell at
-                # another pane, nor the tell for the reply. Replies keep their own
+                # A reply to the operator does not wait for this seat's tell or send
+                # at another pane, nor they for the reply. Replies keep their own
                 # order, and every other command still excludes both. A note that
                 # cites a tell waits as before, so the cited tell has settled.
                 if verb in _REPLY_VERBS and not str(dispatch_msg.get("ref") or "").startswith("tell:"):
                     fence = fence.replies
                 elif verb == "tell" and "advisor_rule_message_id" not in dispatch_msg:
+                    fence = fence.commands
+                elif verb == "send" and auth.get("operator_authenticated") is not True:
+                    # With operator authority a send can be the input a reply then answers.
                     fence = fence.commands
                 async with fence:
                     await self.store.require_current_actor(*actor)

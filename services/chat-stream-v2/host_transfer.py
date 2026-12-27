@@ -13,10 +13,10 @@ from sessions import VerbError
 class ActorFence:
     """One seat's commands. Used whole, it admits one command at a time.
 
-    A tell that waits at another pane holds only `commands`, and a reply to
-    the operator holds only `replies`, so that reply is not kept waiting by the
-    tell. Every other holder, transfer and handoff included, takes both in this
-    order and so still excludes both.
+    A tell or send that waits at another pane holds only `commands`, and a
+    reply to the operator holds only `replies`, so that reply is not kept
+    waiting by them. Every other holder, transfer and handoff included, takes
+    both in this order and so still excludes both.
     """
 
     def __init__(self):
