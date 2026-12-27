@@ -184,7 +184,10 @@ def test_service_error_diagnostic_is_one_sanitized_line(monkeypatch, capsys):
 @pytest.mark.parametrize("fields, code", [
     ({"submission_confirmed": True, "tell_id": "scheduled-warning-" + "1" * 64}, 1),
     ({"status": "accepted"}, 1),
-    ({"status": "accepted", "notice_id": "scheduled-warning-" + "1" * 64}, 0),
+    ({"status": "accepted", "notice_id": "scheduled-warning-" + "1" * 64}, 1),
+    ({"status": "accepted", "notice_id": "scheduled-warning-" + hashlib.sha256(
+        b'["scheduled-job:fixture","operation-refused","2030-01-01T00:00:00Z","receipts/fixture.json"]',
+    ).hexdigest()}, 0),
 ])
 def test_job_warning_requires_a_durable_receipt(monkeypatch, capsys, fields, code):
     monkeypatch.setattr(os, "environ", {"AGENT_ORCH_STREAM_ID": "scheduled-job:fixture"})

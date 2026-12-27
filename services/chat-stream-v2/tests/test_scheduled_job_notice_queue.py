@@ -46,6 +46,39 @@ async def _expire_lease(store):
     await store.submit(expire)
 
 
+def test_warning_reclaims_desk_after_account_control_closes_claimed_seat(tmp_path, monkeypatch):
+    async def journey(h):
+        panes = _panes(h, monkeypatch)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        await _enqueue(h, queue)
+        deliver = h.comms.deliver_outbound_notice
+
+        async def close_before_route(message, **kwargs):
+            if message["stream_id"] == SEAT_A:
+                await h.move_to_b()
+                host, _, name = SEAT_A.partition(":")
+                closed = await h.store.mark_closed(
+                    host, name, close_kind="account_control", reason="fixture closure",
+                    closed_at="2026-12-27T17:52:00Z", pane_status="pane_dead",
+                    expected_generation=h.gen[SEAT_A],
+                )
+                assert closed["status"] == "closed"
+                await h.sessions.refresh()
+            return await deliver(message, **kwargs)
+
+        monkeypatch.setattr(h.comms, "deliver_outbound_notice", close_before_route)
+        await queue.drain_once(force=True)
+        refused = await _stored_notice(h.store, KEY)
+        assert refused["terminal_at"] is None, refused["terminal_reason"]
+        assert refused["last_error"] == "seat_closed_by_account_control"
+        assert await h.store.get_tell_delivery(KEY) is None
+        await queue.drain_once(force=True)
+        assert _inputs(panes, SEAT_A) == []
+        assert len([line for line in _inputs(panes, SEAT_B) if ACTOR in line]) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 @pytest.mark.parametrize("when", ["before-claim", "after-load"])
 def test_warning_follows_current_desk_before_input(tmp_path, monkeypatch, when):
     async def journey(h):

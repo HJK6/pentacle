@@ -2159,9 +2159,9 @@ def job_warning(args: argparse.Namespace) -> int:
         print("agent-orch job-warning: warning receipt unconfirmed", file=sys.stderr)
         return 1
     if reply.get("type") == "scheduled_job.warning.ok":
-        notice_id = reply.get("notice_id")
-        if (reply.get("status") != "accepted" or not isinstance(notice_id, str)
-                or not re.fullmatch(r"scheduled-warning-[a-f0-9]{64}", notice_id)):
+        key = (identity.stream_id, args.fault, args.when, args.receipt)
+        digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode("ascii")).hexdigest()
+        if reply.get("status") != "accepted" or reply.get("notice_id") != f"scheduled-warning-{digest}":
             print("agent-orch job-warning: warning receipt unconfirmed", file=sys.stderr)
             return 1
         print(json.dumps(reply, separators=(",", ":")))

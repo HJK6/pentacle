@@ -866,7 +866,9 @@ class OutboundNoticeQueue:
                     return outcome
             code = str(getattr(exc, "code", "") or "")
             reason = str(exc)[:400]
-            if job_warning and code in {scheduled_job_producer.INPUT_STALE, "unknown_session"}:
+            if job_warning and code in {
+                scheduled_job_producer.INPUT_STALE, "unknown_session", "seat_closed_by_account_control",
+            }:
                 await self.store.fail_outbound_notice(
                     row["notice_id"], owner=self.owner, error=code,
                     next_attempt_at=time.time() + NOTICE_INTERVAL_S,
