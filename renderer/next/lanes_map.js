@@ -150,14 +150,43 @@ function createLanesMap({ doc = globalThis.document, mark, reduced = () => false
   const projectMark = (entry, size, on, ring) => mark({ project: entry.project, entry, size, on, ring, quiet: !on });
   const laneMark = (entry, size, on, ring) => mark({ lane: entry.lanes[0] && entry.lanes[0].source, entry, size, on, ring, quiet: !on });
 
+  // Replacing a button between pointerdown and pointerup loses the browser's click.
+  // Keep unchanged buttons and their hit targets attached, in the new frame's order.
+  function paint(layer) {
+    const key = ({ dataset }) => dataset.lane != null ? `lane:${dataset.lane}`
+      : dataset.proj != null ? `project:${dataset.proj}` : `more:${dataset.more}`;
+    const buttons = new Map([...layer.querySelectorAll('button')].map(button => [key(button), button]));
+    const retained = new Map();
+    for (const child of [...root.children]) {
+      const next = child.localName === 'button' && buttons.get(key(child));
+      // A minute can turn during a move. Refresh both readings in place so a
+      // stationary button stays pressed even when its age changes.
+      if (next && child.getAttribute('aria-label') !== next.getAttribute('aria-label')) {
+        const age = child.querySelector('.age'), updated = next.querySelector('.age');
+        if (age && updated) {
+          age.firstChild.data = updated.textContent;
+          child.setAttribute('aria-label', next.getAttribute('aria-label'));
+        }
+      }
+      if (next && child.isEqualNode(next)) retained.set(next, child);
+      else child.remove();
+    }
+    let cursor = root.firstChild;
+    for (const part of [...layer.children]) {
+      const child = retained.get(part) || part;
+      if (child === cursor) cursor = cursor.nextSibling;
+      else root.insertBefore(child, cursor);
+    }
+  }
+
   function draw() {
     if (!states) return;
     const frame = mapFrame(states, from, to, t, { reduced: reduced() });
     const { plan } = frame;
     root.style.width = `${width}px`;
     root.style.height = `${plan.height}px`;
-    root.replaceChildren();
-    const svg = svgEl(doc, 'svg', { class: 'next-lanes-links', 'aria-hidden': 'true', width, height: plan.height, viewBox: `0 0 ${width} ${plan.height}` }, root);
+    const layer = doc.createDocumentFragment();
+    const svg = svgEl(doc, 'svg', { class: 'next-lanes-links', 'aria-hidden': 'true', width, height: plan.height, viewBox: `0 0 ${width} ${plan.height}` }, layer);
     svgEl(doc, 'circle', { class: 'orb', cx: plan.cx, cy: plan.cy, r: plan.radius }, svg);
     if (plan.outerRadius) svgEl(doc, 'circle', { class: 'orb outer', cx: plan.cx, cy: plan.cy, r: plan.outerRadius, 'data-testid': 'next-lanes-map-outer' }, svg);
     // The single ring of a fleet with no projects has a faint ellipse round it, as on the phone.
@@ -171,20 +200,20 @@ function createLanesMap({ doc = globalThis.document, mark, reduced = () => false
       }, svg);
     }
     for (const item of frame.names) {
-      const name = el(doc, 'span', 'next-lanes-arc', root);
+      const name = el(doc, 'span', 'next-lanes-arc', layer);
       name.textContent = item.title;
       name.style.cssText = `left:${item.x}px;top:${item.y}px;opacity:${item.opacity}`;
     }
-    const hub = el(doc, 'button', 'next-lanes-hub', root);
+    const hub = el(doc, 'button', 'next-lanes-hub', layer);
     hub.type = 'button';
     hub.dataset.testid = 'next-lanes-map-hub';
     hub.setAttribute('aria-label', 'Close project');
     hub.tabIndex = open ? 0 : -1;
     hub.style.cssText = `left:${plan.cx}px;top:${plan.cy}px;width:${plan.hub}px;height:${plan.hub}px`;
     hub.appendChild(lamp(doc, Math.round(plan.hub * 0.6)));
-    for (const node of frame.nodes) drawNode(node, plan);
+    for (const node of frame.nodes) drawNode(node, plan, layer);
     for (const place of frame.chips) {
-      const chip = el(doc, 'button', `next-lanes-node rim next-lanes-more ${place.tone}`, root);
+      const chip = el(doc, 'button', `next-lanes-node rim next-lanes-more ${place.tone}`, layer);
       chip.type = 'button';
       chip.dataset.more = place.ids.join(' ');
       chip.dataset.testid = `next-lanes-map-more-${place.tone}`;
@@ -193,6 +222,7 @@ function createLanesMap({ doc = globalThis.document, mark, reduced = () => false
       chip.style.cssText = `left:${place.x}px;top:${place.y}px;width:${OUTER_SIZE}px;height:${OUTER_SIZE}px;opacity:${place.opacity}`;
       if (place.back) stepBack(chip);
     }
+    paint(layer);
     root.dataset.open = t === 1 ? open : 'moving';
   }
 
@@ -204,9 +234,9 @@ function createLanesMap({ doc = globalThis.document, mark, reduced = () => false
     button.setAttribute('aria-hidden', 'true');
   }
 
-  function drawNode(node, plan) {
+  function drawNode(node, plan, layer) {
     const { entry } = node, on = isBusy(entry.cls), inner = node.ring === 'in';
-    const button = el(doc, 'button', `next-lanes-node${inner ? '' : ' rim'}${on ? ' on' : ''}${node.isProject ? ' proj' : ''}${node.size === 52 ? ' big' : ''}`, root);
+    const button = el(doc, 'button', `next-lanes-node${inner ? '' : ' rim'}${on ? ' on' : ''}${node.isProject ? ' proj' : ''}${node.size === 52 ? ' big' : ''}`, layer);
     const word = nodeWord(node, now());
     // The needs-you mark is spoken in the place's name, which replaces its children's (F8).
     const asks = entry.question && on ? ', Needs you' : '';

@@ -61,3 +61,65 @@ test('moves (committed fleets): a move cut off halfway by another ends whole, an
     }
   }
 });
+
+test('an outer lane keeps the pressed mark through a project switch and the final frame', () => {
+  const rig = motionRig(RING_FLEETS['the rings fleet'](), 440);
+  try {
+    rig.map.move('pa');
+    rig.jump(600);
+    rig.map.move('pb');
+    const lane = [...rig.drawn().values()].find(el => el.dataset.lane && el.classList.contains('rim') && !el.disabled);
+    const mark = lane.querySelector('.mark');
+    lane.focus();
+    mark.dispatchEvent(new rig.dom.window.MouseEvent('mousedown', { bubbles: true }));
+    for (const at of [660, 830, 1200]) {
+      rig.jump(at);
+      assert.equal(rig.drawn().get(lane.dataset.lane), lane);
+      assert.equal(lane.querySelector('.mark'), mark);
+      assert.equal(rig.doc.activeElement, lane);
+    }
+    mark.dispatchEvent(new rig.dom.window.MouseEvent('mouseup', { bubbles: true }));
+    mark.click();
+    assert.deepEqual(rig.pressed, [lane.dataset.lane]);
+  } finally {
+    rig.map.destroy();
+    rig.dom.window.close();
+  }
+});
+
+test('a stationary inner lane keeps the pressed mark when its age changes during an outer move', () => {
+  const { JSDOM } = require('jsdom');
+  const { createLanesMap } = require('../renderer/next/lanes_map');
+  const dom = new JSDOM('<body></body>');
+  const doc = dom.window.document;
+  const entries = RING_FLEETS['two outer projects']();
+  const start = Date.parse(entries.find(entry => entry.id === 'w0').stamp);
+  let elapsed = 0, frame;
+  const pressed = [];
+  const map = createLanesMap({
+    doc, mark: () => doc.createElement('i'), onLane: id => pressed.push(id),
+    now: () => start + 119900 + elapsed, stamp: () => elapsed, schedule: fn => { frame = fn; },
+  });
+  try {
+    doc.body.appendChild(map.el);
+    map.update(entries, 440);
+    map.move('pq');
+    const current = () => map.el.querySelector('button[data-lane="w0"]');
+    const lane = current(), mark = lane.querySelector('.next-lanes-ring i');
+    assert.equal(lane.querySelector('.age').textContent, '1m ago');
+    lane.focus();
+    mark.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true }));
+    elapsed = 200;
+    frame(elapsed);
+    assert.equal(current().querySelector('.age').textContent, '2m ago');
+    assert.match(current().getAttribute('aria-label'), /2m ago/);
+    assert.equal(mark.isConnected, true, 'the age update must keep the pressed mark attached');
+    assert.equal(doc.activeElement, lane);
+    mark.dispatchEvent(new dom.window.MouseEvent('mouseup', { bubbles: true }));
+    mark.click();
+    assert.deepEqual(pressed, ['w0']);
+  } finally {
+    map.destroy();
+    dom.window.close();
+  }
+});
