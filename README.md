@@ -4,21 +4,23 @@ Run coding agents on one machine or several. Pentacle keeps their chats,
 terminals, questions and work history in one workspace. **Zephyr**, Pentacle’s
 built-in assistant, can delegate work, follow up and bring decisions back to you.
 
-[Watch the 45-second demo](https://pentacle.bot/#demo) to see Zephyr coordinate
-two agents building offline maps. Follow a conversation in a thread, check
-progress in Lanes and decide when the app should download maps.
+[Watch the one-minute demo](https://pentacle.bot/#demo). Follow a simulated
+music app project from the first idea through design review. The demo uses
+a custom assistant name. New assistants default to Zephyr.
+
+[Install Pentacle](#quick-start) · [Fix setup problems](#setup-help) · [Upgrade](UPGRADE.md) · [Release notes](https://github.com/HJK6/pentacle/releases)
 
 ## Explore the workspace
 
-Open **Chats** to start a session or return to one. Choose **Terminal** in
+Use **Threads** to start or revisit a conversation. Choose **Terminal** in
 a chat to see its live terminal. On a wide screen you can put two main panes
-side by side and keep **Lanes** open alongside them. On a phone, switch
+side by side and keep the lanes panel open alongside them. On a phone, switch
 between sections. [Workspace controls](docs/WEB_NEXT.md#arrange-the-desktop-workspace)
 cover placement, resizing and full screen.
 
 | To do this | Start here |
 | --- | --- |
-| See what is running or blocked | Open [Lanes](docs/web_work_lanes.md) and select a lane to inspect its goals and work items. Projects group related lanes. |
+| See what is running or blocked | Open **Atlas** and select a [lane](docs/web_work_lanes.md) to inspect its goals and work items. Projects group related lanes. |
 | Give a decision or review a design | Open [Questions](docs/typed_question_cards.md#web). Use [Dashboards](docs/dashboards_view.md) for the Design library and other views available on the host. |
 | Review an agent’s report | [Reports](docs/report_assets.md) can include sections and tables. [Version 2 reviews](docs/typed_question_cards.md#version-2-review) support comments, section decisions and partial submissions when enabled. |
 | Follow a topic across messages | Use the [thread ledger](docs/thread-ledger.md) to read a timeline by goal, lane or chat. With named threads enabled, use `agent-orch thread-ledger timeline --thread <thread-id>`. The assistant can [start an idea thread with a planner](docs/thread-ledger.md#start-a-new-idea-with-a-planner). |
@@ -44,13 +46,14 @@ For agent-assisted setup, give your coding agent [AGENT_SETUP.md](AGENT_SETUP.md
 It holds the full setup checklist. Keep your provider account ready; sign-in
 and device approvals may need you.
 
-For a fresh single-machine install, clone the repository, select the latest
-stable release and run the remaining commands from the repository root.
+These steps set up one computer. For an existing installation, follow
+[the upgrade guide](UPGRADE.md) to preserve your settings and conversations.
 
 **Prerequisites.** Use macOS or Linux, Git, Node.js 22.12+, Python 3.11+, tmux, and at
 least one signed-in agent CLI (`claude` or `codex`). On Windows, run the commands inside WSL, including the Node host. For a Windows-native host attaching to WSL, see [terminal transport](docs/desktop_config.md#connection-and-terminal-transport).
 
-**Get the latest stable release.** Clone the repository:
+**Get the latest stable release.** Use a full Git clone. Version checks and
+upgrades need its history. GitHub’s source ZIP lacks that history.
 
 ```sh
 git clone https://github.com/HJK6/pentacle.git
@@ -58,9 +61,8 @@ cd pentacle
 ```
 
 Then check out the latest stable commit named in the release list on `main`.
-If no stable release is published yet, the command says so, changes nothing and
-exits non-zero; staying on `main` means running a development build. `bin/pentacle
-version` shows which one you have.
+If the command fails, stop before installing. Staying on `main` means running
+a development build.
 
 ```sh
 remote="${PENTACLE_RELEASE_REMOTE:-https://github.com/HJK6/pentacle.git}"
@@ -68,6 +70,12 @@ git fetch "$remote" main &&
 stable=$(git show FETCH_HEAD:releases/manifest.json | python3 -c 'import json,sys; r=json.load(sys.stdin)["releases"]; print(r[-1]["commit"] if r else "")') &&
 if [ -n "$stable" ]; then git checkout --detach "$stable"; else echo "No stable Pentacle release is published yet; nothing was changed. Staying on main means a development build." >&2; false; fi
 ```
+
+Run `bin/pentacle version` and continue with **step 1 in the README in your
+checkout**. The page on GitHub can describe changes ahead of your release.
+**On 2.0.0**, skip the old Chats menu instructions. This release lacks local
+Threads pairing. After setup, use `bin/pentacle doctor --live` to verify
+a provider reply and `bin/pentacle update --check` to look for an upgrade.
 
 **1. Install dependencies and copy the example configuration.**
 
@@ -97,8 +105,8 @@ python services/chat-stream-v2/tools/operator_auth_cli.py issue --client-kind pe
 **3. Start the daemon** in one terminal. `local` is the host identity in the
 example config; provider binaries come from your PATH and transcripts stay in
 each provider's native directory. Pick another port here and in the config if
-7791 is taken. Run `claude` once in your workspace folder (`$HOME/workspace`)
-and accept its trust question, before the first chat.
+7791 is taken. If you use Claude, run `claude` in `$HOME/workspace` first
+and review its folder trust prompt. Codex-only installs skip the Claude trust prompt and still start the daemon.
 
 ```sh
 python services/chat-stream-v2/main.py --host 127.0.0.1 --port 7791 \
@@ -123,19 +131,44 @@ and select **+** to start a conversation. Reuse the same browser profile
 after restarting. [Local pairing](server/README.md#local-threads) explains
 how to change browsers and what happens to private drafts.
 
-Open **Chats → New chat**, pick a provider and model, choose `local` if asked for a machine, then select **Start chat**. Keep the daemon
-running while any client is open. To reach Pentacle Web from other devices,
+In **New thread**, choose your signed-in provider and model, then select
+**Start thread**. Send a short message and wait for the reply. Reload the page
+and reopen the thread to check that the conversation is still there.
+
+Keep the daemon running while any client is open.
+To reach Pentacle Web from other devices,
 put it behind `tailscale serve` with Tailscale identity; [web host
 setup](server/README.md) covers `--auth`, `--origin`, `--allow-login` and the
-security boundary. For a phone, install
-[Pentacle Mobile](https://github.com/HJK6/pentacle-mobile) against the same
-daemon.
+security boundary. Developers can also build
+[Pentacle Mobile](https://github.com/HJK6/pentacle-mobile#manual-quick-start)
+from source and enroll it with the same daemon.
 
-With the virtual environment active, run `bin/pentacle doctor` for read-only checks. A web host with sign-in on hides its health, so doctor warns that the web build is unverified. The optional `bin/pentacle doctor --live` creates and closes a short provider conversation. Use
-`bin/pentacle version` for identities and [UPGRADE.md](UPGRADE.md) for upgrades.
+With the virtual environment active, run `bin/pentacle doctor` for read-only
+checks. The optional `bin/pentacle doctor --live` creates and closes a short
+provider chat. See [setup help](#setup-help) or give your agent
+[UPGRADE.md](UPGRADE.md) to check for updates and guide an upgrade.
 The optional [daemon unit guide](services/chat-stream-v2/deploy/daemon/README.md)
 uses `--state-dir`, unlike this quick start's `--db` path. Keep an existing
 install's own store paths when adopting a unit.
+
+## Setup help
+
+From the checkout with the virtual environment active, run `bin/pentacle doctor`.
+Fix the first failed check, then run it again. If `live.reply` was skipped,
+Doctor has not checked a provider reply.
+
+| What you see | Next step |
+| --- | --- |
+| Threads unavailable | Check `bin/pentacle version`. For releases with [local pairing](server/README.md#local-threads), open Web in a foreground terminal on the host and pair in your browser. |
+| No local provider or no reply | Check `providers.executables`. Sign in to your CLI, check Claude folder trust if applicable and restart your daemon with the CLI on your PATH. |
+| Port in use or `daemon.reachable` fails | Check for an existing daemon first. If you change its port, match it in the private config and restart Web. |
+| Web works but `web.reachable` warns about sign-in | Sign-in hides build health. See [upgrade preparation](UPGRADE.md) before upgrading. |
+| Version unknown | Use the full clone above for a ZIP install. In a shallow clone, run `git fetch --unshallow`. Retry `bin/pentacle update --check` when online. |
+| Upgrade stopped | Keep the saved plan and backups. Follow [UPGRADE.md](UPGRADE.md) for the failed step or rollback. |
+
+Still stuck? Use the [install issue form](https://github.com/HJK6/pentacle/issues/new?template=install-problem.md)
+with `bin/pentacle version` and `bin/pentacle doctor --json`. Keep config,
+tokens, logs and transcripts private.
 
 ## Configuration
 

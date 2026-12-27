@@ -1,5 +1,11 @@
 # Upgrade an installed Pentacle
 
+Give your agent this file and ask it to run `bin/pentacle update --check`
+first. If your install already matches the latest stable release from a
+fresh check, stop there. If an update is available, review the notes and
+required actions before starting. Keep the [setup help](README.md#setup-help)
+handy for Doctor findings.
+
 Your agent follows this checklist from the top directory of the install. The
 supported shell is Bash. Run each fenced block as written in its own Bash
 process. The recorded plan carries state between steps; leave it in place until

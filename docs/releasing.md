@@ -111,16 +111,20 @@ export PENTACLE_RELEASE_REMOTE="$R/release.git"
 ### Pass (a): fresh install
 
 In `$R/a`, follow the README quick start exactly: clone, the select block (it
-must check out C2), steps 1 to 4 with the rehearsal ports. Then record:
+must check out C2), steps 1 to 4 with the rehearsal ports. Replace `WEB` in
+both commands with the chosen Web port. Then record:
 
 ```sh
-bin/pentacle version --json
+bin/pentacle version --json --web-url http://127.0.0.1:WEB
 bin/pentacle doctor --live --json --web-url http://127.0.0.1:WEB --release-remote "$PENTACLE_RELEASE_REMOTE"
 ```
 
 It passes when `version` reports the new version with daemon and web commits
 equal to C2, and doctor exits 0 with `live.reply` ok and zero failed and zero
-warning checks.
+warning checks. Also follow the Web steps in a clean browser profile. Check
+the labels in README and AGENT_SETUP against the installed controls. Send
+a message, read the reply, restart Web and reopen the same conversation in
+that profile. A CLI reply alone cannot verify this path.
 
 ### Pass (b): upgrade from the tested start
 
@@ -187,3 +191,6 @@ bin/pentacle version                  # Installed: X.Y.Z <C2>
 git rev-parse 'vX.Y.Z^{commit}'       # equals the manifest commit
 gh release view vX.Y.Z
 ```
+
+Verify the public quick start selects this version and that the tagged setup
+guides work without unreleased features.

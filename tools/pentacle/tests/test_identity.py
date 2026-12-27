@@ -10,11 +10,42 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from pentacle.cli import version_text
+from pentacle.cli import main, version_text
 from pentacle.install import atomic_json, identity, release_manifest
 
 
 class IdentityTest(unittest.TestCase):
+    def test_update_check_distinguishes_current_cached_and_unavailable(self):
+        head = "a" * 40
+        release = {"version": "2.0.0", "commit": head, "tested_update_from": []}
+        for source, expected in [("fetched", "Up to date"), ("cache", "online release status unknown"),
+                                 ("none", "git fetch --unshallow")]:
+            with self.subTest(source=source):
+                manifest = {"source": source, "release_remote": "official", "fetched_at": "2026-01-01T00:00:00Z",
+                            "data": None if source == "none" else {"releases": [release]}}
+                out = io.StringIO()
+                with patch("pentacle.update.release_manifest", return_value=manifest), \
+                     patch("pentacle.update.commit", return_value=head), patch("pentacle.install.commit", return_value=head), \
+                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    code = main(["update", "--check"])
+                self.assertEqual(code, 2 if source == "none" else 0)
+                self.assertIn(expected, out.getvalue())
+                self.assertNotIn("Directly tested starting point", out.getvalue())
+                if source != "fetched":
+                    self.assertNotIn("up to date", out.getvalue().lower())
+
+    def test_source_archive_explains_how_to_install(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest = release_manifest(root, "unused", fetch=False)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                version_text(identity(root, manifest, None, None))
+            self.assertIn("git clone", out.getvalue())
+            self.assertNotIn("development unknown", out.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main(["update", "--check", "--install", folder, "--release-remote", folder]), 2)
+            self.assertIn("git clone", err.getvalue())
+
     def test_cache_is_private_bound_to_source_and_contains_no_remote_credentials(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -10,6 +10,12 @@ from pathlib import Path
 from .releases import OFFICIAL_REMOTE
 
 
+NO_CHECKOUT = ("No Git checkout found. Check the install path and Git installation. "
+               "For a source archive, use git clone as shown in the README.")
+NO_MANIFEST = ("Could not verify the release list. Check the release source and network. "
+               "For a shallow clone, run git fetch --unshallow and retry.")
+
+
 def common(parser):
     for flag in ("install", "config", "daemon-url", "web-url", "release-remote"):
         parser.add_argument("--" + flag, default=argparse.SUPPRESS)
@@ -36,12 +42,17 @@ def parser():
 
 def version_text(value):
     installed = value["install"]
-    version = installed["version"] or "development"
+    unknown = value["manifest"]["source"] == "none"
+    version = installed["version"] or ("unverified" if unknown or not installed["commit"] else "development")
     print(f"Installed: {version} {installed['commit'] or 'unknown'}")
     print(f"Daemon: {value['daemon']['commit'] or 'unknown'}")
     print(f"Web: {value['web']['build_commit'] or 'unknown'} (build {value['web']['build_id'] or 'unknown'})")
     print(f"Latest stable: {value['latest']['version'] or 'unknown'}")
     print(f"Release source: {installed['release_remote']}; manifest {value['manifest']['source']}")
+    if not installed["commit"]:
+        print(NO_CHECKOUT)
+    elif unknown:
+        print(NO_MANIFEST)
     stamp = value["manifest"]["fetched_at"]
     if stamp:
         print(f"Manifest fetched: {stamp}")
@@ -66,6 +77,8 @@ def doctor_text(value):
         if check["fix"]:
             print(f"    Fix: {check['fix']}")
     print("\n" + ", ".join(f"{count} {status}" for status, count in value["summary"].items()))
+    if any(c["id"] == "live.reply" and c["status"] == "skip" for c in value["checks"]):
+        print("Reply not verified. After setup, bin/pentacle doctor --live opens and closes a short provider chat.")
 
 
 def main(argv=None, *, default_install=None):

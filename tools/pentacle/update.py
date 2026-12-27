@@ -18,13 +18,16 @@ from .stores import Refused, backup, load_plan
 
 
 def selection(root, remote):
+    from .cli import NO_CHECKOUT, NO_MANIFEST
+    head = commit(root)
+    if head is None:
+        raise Refused(NO_CHECKOUT)
     manifest = release_manifest(root, remote)
+    if manifest["source"] == "none":
+        raise Refused(NO_MANIFEST)
     entries = (manifest.get("data") or {}).get("releases", [])
     if not entries:
         raise Refused("No stable release is available. Run pentacle version to inspect the release source.")
-    head = commit(root)
-    if head is None:
-        raise Refused("The install must be a Git checkout.")
     target = entries[-1]
     installed = next((entry for entry in entries if entry["commit"] == head), None)
     names = {head, installed["version"] if installed else None}
@@ -61,6 +64,9 @@ def check(args, root):
         print(json.dumps(value))
     else:
         version_text(value)
+        if head == target["commit"]:
+            print("Up to date." if manifest["source"] == "fetched" else "Installed version matches the cached release.")
+            return 0
         print("Directly tested starting point: " + ("yes" if tested else "no"))
         if not ancestor(root, head, target["commit"]):
             print("The installed commit is not an ancestor of the latest release.")

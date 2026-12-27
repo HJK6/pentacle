@@ -19,16 +19,15 @@ install/configure one and request the account login when needed. Phone signing,
 trust and unlock actions may require the owner. These are setup prerequisites,
 not tasks the agent should pretend it completed.
 
-## Ask the owner during setup
+## Optional preferences
 
-Early in setup, ask the owner these simple questions and apply the answers:
+Use the defaults through the first reply unless the owner already has preferences.
+Afterwards the owner can choose any of the following.
 
 - Keep **Zephyr** as the name of the built-in assistant or choose another name?
 - Do you want to connect a **ChatGPT "Dot"** agent for large assignments?
 - Do you want to change the app **icons or colours** from the shipped defaults?
 - What do you want to **call your machines** (display names)?
-
-Keep the defaults if the owner has no preference.
 
 ## Agent checklist
 
@@ -41,8 +40,9 @@ Keep the defaults if the owner has no preference.
    clone, select the latest stable release with its block (stop and tell the
    owner if it reports that none is published), then Node.js 22.12+, Python 3.11+,
    tmux, dependencies and provider paths. Use a
-   private workspace outside this checkout. Run `claude` once in that workspace folder
-   and accept its trust question, before the first chat. For mobile-only use, the daemon
+   private workspace outside this checkout. Read the selected version’s README.
+   For Claude, have the owner review the folder trust prompt in that workspace.
+   Skip this for Codex-only installs. For mobile-only use, the daemon
    needs the Python dependencies, tmux and provider CLI; the web host is optional.
    For a fresh installation with Zephyr, use the [assistant setup steps](#name-and-bootstrap-your-own-assistant)
    in place of steps 3 and 4, then continue at step 5. Confirm a reply from
@@ -54,9 +54,12 @@ Keep the defaults if the owner has no preference.
    record how to stop and restart it. The optional [daemon unit guide](services/chat-stream-v2/deploy/daemon/README.md)
    uses `--state-dir`, unlike the README's `--db` path. An existing install must
    keep its own store paths when adopting a unit.
-4. **Set up Pentacle Web.** Issue its daemon credential, build it with
-   `npm run build:web` and serve it with `node server` as in the README (behind `tailscale serve` with identity auth for
-   remote use — see [server/README.md](server/README.md)); open the URL in a
+
+4. **Set up Pentacle Web.** Issue the daemon credential for Web, then build
+   with `npm run build:web` as in the README. Choose one way to start Web.
+   For remote use, follow the [host guide](server/README.md) for Tailscale
+   identity. For local use, have the owner run the README’s `node server`
+   command in a local foreground terminal. Open the URL in a
    browser or install it as a PWA. Open `/` and confirm you can use
    [the workspace controls](docs/WEB_NEXT.md#arrange-the-desktop-workspace).
    Read [config reference](docs/desktop_config.md). For multiple hosts,
@@ -67,15 +70,22 @@ Keep the defaults if the owner has no preference.
    and enable features.usage only with the daemon limits collector configured.
    Machine-stat cards come from daemon hosts.stats frames (hosts payload); machineStats is ignored.
    Preserve the private overlay and existing saved Settings during upgrades.
+
+   For local Web on releases with [local Threads pairing](server/README.md#local-threads),
+   have the owner open Threads and type the browser’s pairing command into
+   that same local terminal. An agent, SSH or tmux cannot confirm it.
+   On 2.0.0, skip local pairing. Doctor can still check a provider reply.
+
 5. **Set up mobile if requested.** Clone
    [pentacle-mobile](https://github.com/HJK6/pentacle-mobile), then follow its
    [mobile setup guide](https://github.com/HJK6/pentacle-mobile/blob/main/AGENT_SETUP.md).
    Configure an endpoint the device can reach and issue its single-use link on
    the daemon host using `services/chat-stream-v2/tools/mobile_enrollment_cli.py`.
    Read [network access](docs/REMOTE_AUTH.md) before changing the listener.
-6. **Verify real use.** Confirm the daemon stays running. In each requested
+6. **Verify real use.** Confirm the daemon stays running. For each requested
    client, create a session on `local`, send a short message and observe the
-   provider reply in the actual terminal or mobile transcript. Passing unit
+   provider reply in the actual terminal or mobile transcript. If local Threads
+   is unavailable on 2.0.0, report the browser check as blocked. Passing unit
    tests or launching a window alone does not establish a connected setup.
    Do not repeat the repository's full test suites just to install the app.
    The final `bin/pentacle doctor --live` check creates and closes a short
@@ -100,7 +110,7 @@ verify them using the guide's acceptance checks.
 
 ## If a step fails
 
-Use the error to narrow the next action: a refused socket needs a running,
+Start with [setup help](README.md#setup-help). A refused socket needs a running,
 reachable daemon; an authentication error needs the matching client credential;
 an unavailable provider needs a working provider CLI and login. A physical
 phone's `localhost` is the phone itself. Check these before rebuilding clients.

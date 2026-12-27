@@ -43,6 +43,14 @@ CHECKS = [
 
 # Further fixed outcomes of one check: fact value -> (status, finding, fix).
 VARIANTS = {
+    "providers.executables": {
+        "unconfigured": ("warn", "No local provider executable is configured.",
+                         "For local chat, sign in to a provider and restart the daemon with --claude-bin or --codex-bin."),
+    },
+    "source.release": {
+        "unknown": ("warn", "Could not verify the installed release.",
+                    "Check the release source and Git history, then run bin/pentacle update --check."),
+    },
     "live.reply": {
         "claude_folder_trust_required": ("fail", "Claude requires folder trust for this workspace before it can start.",
                                          "Run claude once in your workspace folder and accept its trust question, before the first chat."),
@@ -246,6 +254,8 @@ class Snapshot:
         origin = d.run(["git", "-C", self.root, "remote", "get-url", "origin"])
         facts["source.remote"] = "ok" if origin.returncode == 0 and origin.stdout.strip() == OFFICIAL_REMOTE else "warn"
         facts["source.release"] = "ok" if self.identity["install"]["version"] else "warn"
+        if self.manifest["source"] == "none":
+            facts["source.release"] = "unknown"
         recent = self.manifest["source"] == "fetched" or (self.manifest["source"] == "cache" and self.manifest["age_days"] <= 7)
         facts["source.latest"] = "ok" if recent and self.identity["latest"]["commit"] == head and head else "warn"
         if facts["prereq.node"] == "ok":
@@ -303,6 +313,8 @@ class Snapshot:
         if proc is None:
             return "fail"
         providers = [proc.option(name) for name in ("--claude-bin", "--codex-bin", "--gemini-bin", "--cursor-agent-bin")]
+        if not any(providers):
+            return "unconfigured"
         status = "ok"
         for value in filter(None, providers):
             path = Path(value)

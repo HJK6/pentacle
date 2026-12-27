@@ -23,6 +23,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - The Design library checks the typeface, size and colour of marked text against the app theme. It flags screens that have no marked text.
 - Web question cards let you type your own answer or add a note to your choices in either order. Routine approvals and actions wait for Send. Code entry stays separate. Pictures open large, and the prompt command explains special answer fields and warns about older phones.
 - You can play an agent’s video in a chat or thread on the web, skip to another part, or save a copy. You can see its length and file size before you play it.
+- Doctor now warns when the local daemon has no provider configured. Version and update checks explain missing Git history and distinguish a current release from cached information.
 - On a local installation, pair the browser in the Web terminal to open Threads. A paired browser can reconnect without pairing again.
 - When a Home exchange is linked to a thread, you can see it alongside the lead’s chat on the web.
 - When the assistant takes over a reply from the thread lead, the question and answer stay in the same thread. Correcting a mistaken link still removes them from the wrong thread.
