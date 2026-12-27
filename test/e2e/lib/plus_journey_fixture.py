@@ -64,11 +64,14 @@ class PlusJourney:
                             (tags.APPEND_V2, "on"), (tags.EVOLUTION, "off")):
             await self.ledger.request("setting.set", dict(name=name, value=value), OPERATOR)
 
+        # This filing target has no work of its own. Keep it open through
+        # inventory reconciliation, reconnect and reload.
         def lane(conn):
             with conn:
                 conn.execute("""INSERT OR IGNORE INTO v2_assistant_composite_lanes
-                    (lane_id,stream_id,phase,title,work_state,created_at,updated_at)
-                    VALUES (?,?,'execution',?,'active','2026-01-01','2026-01-01')""",
+                    (lane_id,stream_id,phase,title,work_state,parked_at,parked_reason,created_at,updated_at)
+                    VALUES (?,?,'execution',?,'paused','2026-01-01T00:00:00Z',
+                            'Reserved for Plus filing','2026-01-01','2026-01-01')""",
                              (LANE, self.ledger.composite_stream, LANE_TITLE))
         await self.store.submit(lane)
         opened = await self.chat("web-gate-plus")
