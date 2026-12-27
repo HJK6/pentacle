@@ -8,19 +8,20 @@ from thread_reply_duty import UNANSWERED_AFTER_SECONDS
 
 from store_assistant_binding import _seat_conn
 from store_routing import thread_route_id
-import store_work_lanes
 import thread_composite
 import thread_direct
 import thread_leads
 import thread_record
 import thread_registry
+import thread_staffing
 import thread_subscription
 import thread_work
 import thread_tags as tags
+import work_lane_vacancy
 
 WORK = "thread-work:"
 HELP = "thread-help:"
-ASSIGNMENT = HELP + "assignment:"
+ASSIGNMENT = work_lane_vacancy.ASSIGNMENT
 SECURITY = "thread_work_security_refused"
 SECURITY_CODES = frozenset({SECURITY, "thread_public_append_unauthorized", "thread_direct_unauthorized",
                             "thread_ledger_unauthorized"})
@@ -49,7 +50,7 @@ def authorized_attempt(conn, thread, key, assignment):
             and meta.get("root_generation") == assignment["generation"])
 
 
-def _decision(conn, ledger, row):
+def _decision(conn, ledger, row, scan):
     """Compute the only admissible notice, both on scan and at the tell boundary."""
     thread = row["stream_id"].removeprefix("thread:")
     key = row["input_request_id"]
@@ -65,16 +66,6 @@ def _decision(conn, ledger, row):
 
     def escalate(reason, episode):
         desk = thread_subscription._desk_recipient(conn, ledger.composite, filing_required=False)
-        if reason in {"no_assignment", "assignment_lost"}:
-            if store_work_lanes.open_accountable_lane_conn(conn, effective):
-                return None
-            # The incident belongs to the binding event, not whichever request
-            # happened to reach the scan first.
-            identity = f"{ASSIGNMENT}{effective}:{episode}"
-            return identity, desk, (
-                f"Thread {effective} needs an assignee. Check the assignment and arrange a successor. "
-                "The successor must read pending requests and verify prior results before continuing.\n"
-                f"agent-orch thread-ledger thread show {effective} --json")
         # Keep the decision even without a desk. In particular, a refusal
         # must still reach terminal settlement when the desk is offline.
         action = ("Stop. Do not reroute this request." if reason == SECURITY else
@@ -100,16 +91,15 @@ def _decision(conn, ledger, row):
         lead = thread_leads.current_assignment(conn, thread, key)
     except thread_leads.ThreadLeadError:
         return escalate("assignment_unavailable", "binding")
-    if not lead:
-        episode = conn.execute("""SELECT max(sequence) FROM v2_thread_events WHERE thread_id=?
-            AND operation IN ('opened','lead_cleared','reopened','merge_undo_open')""", (effective,)).fetchone()[0]
-        return escalate("no_assignment", episode)
+    # Independent of which pending request happened to be scanned first,
+    # the staffing sweep owns one alert for the whole binding incident.
+    if not lead or scan.problem(lead):
+        return
     sequence = lead["assignment_sequence"]
     recipient = lead["stream_id"], lead["generation"]
-    seat = _seat_conn(conn, recipient[0]) if thread_leads.seat_active(conn, *recipient) else None
-    if not seat or seat["pane_status"] != "pane_alive" or seat.get("presumed_dead_at") or seat.get("offline_since_ts"):
-        binding = thread_leads.current_assignment(conn, effective)
-        return escalate("assignment_lost", binding["assignment_sequence"])
+    seat = _seat_conn(conn, recipient[0])
+    if not seat or seat["pane_status"] != "pane_alive":
+        return escalate("assignment_unavailable", sequence)
     if seat["provider"] not in {"claude", "codex"}:
         return escalate("provider_unavailable", sequence)
     identity = _work_id(key, sequence)
@@ -144,15 +134,12 @@ def _decision(conn, ledger, row):
     return identity, recipient, body
 
 
-def _schedule(conn, ledger, row):
-    decision = _decision(conn, ledger, row)
+def _schedule(conn, decision, subject):
     if not decision:
         return
     identity, recipient, body = decision
     if not recipient or _notice(conn, identity):
         return
-    subject = (("thread_event", "", identity.rsplit(":", 1)[1]) if identity.startswith(ASSIGNMENT)
-               else ("operator_message", row["stream_id"], row["input_request_id"]))
     thread_subscription.notify(conn, identity, subject, recipient, body, kind="thread_delivery",
                                event=(subject[0], ""), path="thread_work")
 
@@ -171,13 +158,20 @@ async def tick(ledger):
     def visit(conn):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
+            scan = thread_staffing.Scan(conn, ledger)
+            for base, episode, decision in scan.changes():
+                if decision:
+                    _schedule(conn, decision, ("thread_event", "", str(episode)))
+                else:
+                    work_lane_vacancy.advance(conn, base)
             last = conn.execute("""SELECT position,reply_state FROM v2_thread_filing_state
                 WHERE source=? AND subject_stream=? AND subject_id=''""", (CURSOR, ledger.composite_stream)).fetchone()
             start, stop = last or (0, conn.execute(f"SELECT max(event_id) {pending}").fetchone()[0])
             rows = conn.execute(f"""SELECT {FIELDS} {pending} AND event_id>? AND event_id<=?
                 ORDER BY event_id LIMIT ?""", (start, stop, PAGE + 1)).fetchall()
             for row in rows[:PAGE]:
-                _schedule(conn, ledger, row)
+                _schedule(conn, _decision(conn, ledger, row, scan),
+                          ("operator_message", row["stream_id"], row["input_request_id"]))
             if len(rows) > PAGE:
                 conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,reply_state,position)
                     VALUES (?,?,?,?) ON CONFLICT(source,subject_stream,subject_id) DO UPDATE
@@ -187,7 +181,11 @@ async def tick(ledger):
                 conn.execute("DELETE FROM v2_thread_filing_state WHERE source=? AND subject_stream=?",
                              (CURSOR, ledger.composite_stream))
 
-    if await ledger.store.read_feature(lambda conn: conn.execute(f"SELECT 1 {pending} LIMIT 1").fetchone()):
+    def has_work(conn):
+        return (conn.execute(f"SELECT 1 {pending} LIMIT 1").fetchone()
+                or next(thread_staffing.Scan(conn, ledger).changes(), None))
+
+    if await ledger.store.read_feature(has_work):
         await ledger.write(visit)
 
 
@@ -204,7 +202,6 @@ def record_stop(conn, notice, code):
     # Use only typed refusal evidence, never a provider error string. Latch
     # on the pending source in the same transaction as terminal settlement.
     if code == STALE:
-        import work_lane_vacancy
         work_lane_vacancy.record_superseded(conn, notice)
     elif code in SECURITY_CODES and notice["notice_id"].startswith(WORK):
         _, stream, key = json.loads(notice["metadata"])["thread_subject"]
@@ -227,18 +224,16 @@ def check_input(ledger, owner, conn, tell_id, delivery):
             "SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (tell_id,)).fetchone():
         raise VerbError(MISSING, MISSING, phase="not_started")
     _, stream, key = meta["thread_subject"]
+    scan = thread_staffing.Scan(conn, ledger)
     if tell_id.startswith(ASSIGNMENT):
-        # Any remaining request sustains this incident, even when the first
-        # one was answered while its desk alert was waiting for delivery.
         event = conn.execute("SELECT thread_id FROM v2_thread_events WHERE sequence=?", (key,)).fetchone()
-        sources = thread_registry.thread_source_ids(conn, event[0]) if event else []
-        rows = thread_record.pending_rows(conn, sources, 0, 1, skip_stop=True)
-        row = rows[0] if rows else None
+        incident = event and scan.incident(event[0])
+        decision = incident and incident[3]
     else:
         row = conn.execute(f"""SELECT {FIELDS} FROM {TABLE}
             WHERE route_id=? AND stream_id=? AND input_request_id=? AND {thread_record.OUTSTANDING}""",
             (thread_route_id(key), stream, key)).fetchone()
-    decision = row and _decision(conn, ledger, row)
+        decision = row and _decision(conn, ledger, row, scan)
     target = delivery["to_stream_id"], delivery["notification_answer_generation"]
     if (not decision or decision[:2] != (tell_id, target)
             or ensure_notice_marker(tell_id, decision[2]) != notice["body"]):

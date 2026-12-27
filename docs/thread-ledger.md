@@ -1206,6 +1206,19 @@ Posting requires the setting below. The assignment grants no access to the
 thread list or registry changes. An advisor who leads a thread keeps the
 advisor's reads.
 
+The periodic return check also looks for staffing gaps across open
+discussions, even when no request is pending. It skips private direct
+threads, Home and handoffs still in progress. The desk gets one alert
+when a lead is missing, its seat is lost, or the current account has
+a confirmed refusal or exhausted usage. Idle time and missing or stale
+usage readings do not establish a loss. A lane vacancy already reported
+to the desk needs no second thread alert.
+
+The daemon rechecks the assignment and recipient before delivery.
+A new assignment or a confirmed recovery allows a later loss to alert
+again. The desk chooses the replacement. This check never starts a seat,
+changes a thread's state or transfers work.
+
 Use `--full` with a thread timeline to read operator messages and chat replies
 with line breaks intact. All thread readers can use it. The daemon reads
 operator routes through the paired history reader and replies by chat and
