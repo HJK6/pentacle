@@ -171,7 +171,7 @@ def test_private_tmux_terminal_pane_refuses_anchor_and_preserves_foreign_sentine
                 await asyncio.sleep(min(0.1, max(0.0, deadline - loop.time())))
             dead, terminal = out.rstrip("\n").split("|", 1)
             assert dead == "1"
-            if terminal != "|":
+            if live["server_version"] != "3.4" or terminal != "|":
                 assert (terminal == "0|" if exit_kind == "status" else
                         terminal.startswith("|") and len(terminal) > 1), out
             assert await tmux.has_session("v2-owned")  # retained dead pane, not missing session
