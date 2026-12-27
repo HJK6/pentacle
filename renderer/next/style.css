@@ -1151,6 +1151,8 @@ html[data-rail=top] .popover.threads-popover .threads-list{max-height:calc(100dv
 .threads-merge-preview,.threads-review-notice,.threads-review-date,.threads-review-hold{margin:8px 0;color:var(--dim);font-size:14px;line-height:1.5;overflow-wrap:anywhere}
 .threads-merge-preview{display:grid;gap:2px}.threads-merge-preview strong{color:var(--text)}
 .threads-review-notice{color:var(--accent)}
+.thread-recap{display:grid;gap:3px;padding:10px 12px;border-radius:10px;background:var(--raised);color:var(--dim);font-size:14px;line-height:1.45;overflow-wrap:anywhere;white-space:pre-wrap}
+.thread-recap strong{color:var(--text);font-weight:600}
 .threads-review-hint{margin:6px 0;color:var(--dim);font-size:12.5px;line-height:1.4}
 .threads-decision .nq-footer-main>.next-question-send:only-child{margin-inline-start:auto}
 @media(max-width:599px){.threads-pending-head{padding:12px}.threads-pending-list{padding:0 12px 24px}.threads-pending-answer{margin:0 0 10px}}

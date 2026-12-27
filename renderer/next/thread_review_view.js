@@ -23,7 +23,14 @@ function button(host, cls, label, action) {
 function mountThreadDecision(host, controller, context) {
   const { threadId, review, threadScope } = context;
   if (!review) return controller.mountCards(host, context);
-  const { proposal, hold, notice, back, sendReview } = review;
+  const { proposal, hold, notice, back, sendReview, recap } = review;
+  if (recap) {
+    const note = add(host, 'section', 'thread-recap');
+    add(note, 'small', '', 'Recap');
+    add(note, 'strong', '', localizeUtcInText(recap.summary));
+    if (recap.owner) add(note, 'span', '', 'Owner · ' + recap.owner);
+    if (recap.next) add(note, 'span', '', 'Next · ' + localizeUtcInText(recap.next));
+  }
   if (back) button(host, 'threads-review-link', '‹ All pending', back);
   if (notice) add(host, 'p', 'threads-review-notice', notice).setAttribute('role', 'status');
   if (hold) {
