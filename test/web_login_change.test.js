@@ -43,7 +43,7 @@ async function page(t, allow = [first, second], failFirst = false) {
   });
   process.env.HOME = dir;
   fs.writeFileSync(profile, "module.exports={chatStream:{localHost:'fixture',hosts:['local']},features:{mic:false}};");
-  const headers = () => ({ origin, 'x-forwarded-proto': 'https', 'x-forwarded-for': '100.80.1.2', 'tailscale-user-login': login });
+  const headers = () => ({ origin, 'x-forwarded-proto': 'https', 'x-forwarded-for': 'fd7a:115c:a1e0::1234:5678', 'tailscale-user-login': login });
   server = await main(['--profile', profile, '--port', '0', '--auth', 'tailscale',
     '--allow-login', allow.join(','), '--origin', origin], { buildId: 'fixture', files: new Map([['next/index.html', Buffer.from('<!--PENTACLE_CONFIG-->')]]) });
   const delivered = [], upgrades = [], completed = [];
