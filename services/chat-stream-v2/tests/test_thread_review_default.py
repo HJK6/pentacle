@@ -352,3 +352,100 @@ async def test_pending_defer_keeps_one_checkpoint_across_reactivation(tmp_path):
         meta = json.loads(notice["metadata"])
         assert (meta["review"], meta["cause"], meta["thread_id"]) == ("deadline", stamp, h.thread)
         assert not h.phones.sent
+
+
+@pytest.mark.parametrize("case", ["staging", "reactivated", "delivered", "reserved", "lease-lost"])
+async def test_off_warning_transport_handoff(tmp_path, monkeypatch, case):
+    from comms import Comms, _session_identity
+    from receipt_proof import STALE_RECIPIENT
+    from test_right_recipient import Panes
+    from tmux_transport import RECIPIENT
+
+    async with live(tmp_path, preview=False) as h:
+        await change(h, "off")
+        now = tags.instant((await audit(h))[-1]["created_at"]) + timedelta(hours=1)
+        panes, sent, errors = Panes(), [], []
+        old = h.desk["stream_id"]
+        host, name = h.server.sessions.split(old)
+        replacement = None
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+
+        async def retire():
+            nonlocal replacement
+            replacement = await rotate(h)
+            await h.store.mark_closed(host, name, closed_at=tags.timestamp(now), pane_status="pane_dead",
+                                      close_kind="session_close", expected_generation=h.desk["session_generation"])
+            panes.reopen(name)
+
+        class Transport:
+            sessions, store = h.server.sessions, h.store
+
+            async def tell(self, message):
+                target = message["to_stream_id"]
+                session = await h.store.fetch_session(*self.sessions.split(target))
+                route = dict(final_target=target, recipient=_session_identity(session))
+                recipient = Comms._fixed_recipient(self, message, route)
+                generation = message["_notification_answer_generation"]
+
+                async def reserve():
+                    envelope = dict(payload_digest="test", reply={}, delivery=dict(
+                        to_stream_id=target, notification_answer_generation=generation))
+                    await h.store.put_tell_delivery(message["tell_id"], envelope,
+                                                    thread_work_check=message["_thread_work_check"])
+
+                token = RECIPIENT.set(recipient)
+                try:
+                    await panes.paste(recipient.name, message["message"], before_body=reserve)
+                except VerbError as exc:
+                    errors.append(exc.code)
+                    raise
+                finally:
+                    RECIPIENT.reset(token)
+                sent.append((target, generation))
+                return {"delivery_status": "delivered"}
+
+        monkeypatch.setattr(events, "datetime", Clock)
+        queue = OutboundNoticeQueue(h.store, Transport())
+        queue.thread_ledger = h.ledger
+        await events.drain(h.ledger, now)
+        row, = await review_notices(h)
+        key = row["notice_id"]
+        if case == "lease-lost":
+            assert await h.store.claim_outbound_notice(key, owner="lost", lease_s=30)
+
+            def expire(conn):
+                with conn:
+                    conn.execute("UPDATE v2_outbound_notices SET lease_until=0 WHERE notice_id=?", (key,))
+
+            await h.store.submit(expire)
+            await retire()
+            assert not await queue.deliver_now(key)
+            assert not errors and not sent
+        elif case == "delivered":
+            assert await queue.deliver_now(key)
+            await retire()
+        else:
+            # Lose the original recipient either side of the real reservation.
+            panes.at = "paste-buffer" if case == "reserved" else "load-buffer"
+            panes.after = case != "reserved"
+            panes.swap = retire
+            assert not await queue.deliver_now(key)
+            assert errors == [STALE_RECIPIENT] and not sent
+            assert (await h.store.get_tell_delivery(key) is not None) == (case == "reserved")
+        assert replacement
+        if case == "reactivated":
+            await change(h, "on", caller=replacement)
+        first_hour = now
+        for seconds in (1, 2, 3599):
+            now = first_hour + timedelta(seconds=seconds)
+            await events.drain(h.ledger, now)
+            for notice in await review_notices(h):
+                if not notice["terminal_at"] and not notice["delivered_at"]:
+                    await queue.deliver_now(notice["notice_id"])
+            expected = {"delivered": h.desk, "staging": replacement}.get(case)
+            assert sent == ([(expected["stream_id"], expected["session_generation"])] if expected else [])
+        assert not h.phones.sent
