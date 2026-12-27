@@ -71,8 +71,8 @@ class SecretViewNotify:
         old = await self._db.call("get_agent_question", qid)
         card = envelope["card"]
         view = card["secret_view"]
+        previous = old.get("envelope") if old else held
         if old is not None or held is not None:
-            previous = old.get("envelope") if old else held
             original = ((previous or {}).get("card") or {}).get("secret_view") or {}
             if (original.get("asker_stream_id") != producer or original.get("asker_generation") != generation
                     or any(original.get(k) != view.get(k) for k in sv.ASK_KEYS)):
@@ -86,6 +86,14 @@ class SecretViewNotify:
         written = {k: envelope.get(k) for k in (
             "schema_version", "question_id", "producer_stream_id", "producer_session_generation",
             "producer_provider", "spec_id", "dedup_key", "response_mode")}
+        # Keep the submitted address for replay comparison. The audience comes
+        # from desk validation on admission and stays fixed on ordinary or held retries.
+        for field in ("home_message_ids", "home_people"):
+            if field in envelope:
+                written[field] = envelope[field]
+        routing = previous if previous is not None else envelope
+        if "_home_recipients" in routing:
+            written["_home_recipients"] = routing["_home_recipients"]
         written.update(card={"v": 1, "kind": "input", "subkind": sv.SUBKIND, "secret_view": view},
                        options=[dict(sv.DECLINE)], title=sv.TITLE, body=sv.BODY, ttl_seconds=None,
                        created_at=datetime.fromtimestamp(view["created_at"], timezone.utc).isoformat())
