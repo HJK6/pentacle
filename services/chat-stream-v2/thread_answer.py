@@ -101,7 +101,7 @@ def _drop(conn, ledger, args, auth):
         raise ValueError("thread_request_invalid")
     reason = record.text(args.get("reason")).strip()
     registry.require_enabled(conn)
-    source, saved, _ = _source(conn, ledger, identity, key)
+    source, saved, _ = _source(conn, ledger, identity, key, reply=True)
     if args.get("dispatch_id") != source.route_id:
         raise ValueError("thread_reply_invalid")
     if not composite._admission_proven(conn, saved, source):
