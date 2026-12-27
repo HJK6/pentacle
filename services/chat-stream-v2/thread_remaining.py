@@ -236,7 +236,8 @@ def reconcile(conn, ledger, identity, desk, owner, now):
             events.notice(conn, identity, desk, "no_lead", key, "No live lead. Read remaining work in thread status.")
         return
     stream, generation = owner
-    items = coverage.pending(conn, ledger, identity, stream, history, unclaimed=True, limit=None, strict=True)
+    items = coverage.pending(conn, ledger, identity, stream, history, unclaimed=True, limit=None, strict=True,
+                             review_history=True)
     actionable = bool(items or missing.keys() - claimed.keys())
     if (actionable or awaiting_delivery) and working(ledger, stream):
         # Idle wakes only a deferred job, even without a qualifying final.

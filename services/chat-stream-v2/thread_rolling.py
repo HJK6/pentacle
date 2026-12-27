@@ -190,7 +190,8 @@ def _recap(conn, ledger, identity, actor):
     if latest is None or latest + review.QUIET > checked:
         return
     missing, awaiting = _scan(conn, ledger, identity, actor, history)
-    if missing or awaiting or coverage.pending(conn, ledger, identity, actor, history, strict=True, limit=1):
+    if missing or awaiting or coverage.pending(
+            conn, ledger, identity, actor, history, strict=True, limit=1, review_history=True):
         return
     active = [fact for seq, fact in decisions.items() if seq not in replaced and fact["kind"] == "decision"]
     sources = _recap_sources(conn, ledger, identity, actor, [*active, progress])
