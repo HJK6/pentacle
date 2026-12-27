@@ -266,7 +266,7 @@ def _source_scope(conn, ledger, identity):
     return sources, missing
 
 
-def ordinary_sources(conn, ledger, identity, *, allow_home=False, history=False):
+def ordinary_sources(conn, ledger, identity, *, allow_home=False, history=False, reply=False):
     """Require an immutable positive origin for every linked thread source."""
     sources, missing = _source_scope(conn, ledger, identity)
     for source, key, opening in missing:
@@ -276,7 +276,8 @@ def ordinary_sources(conn, ledger, identity, *, allow_home=False, history=False)
         reviewed_home = allow_home and reviewed_open(conn, ledger.composite_stream, source, opening)
         if (not reviewed_home and not proven(conn, ledger, source, key, opening)
                 and not (len(sources) == 1 and source == identity
-                         and (manual_source(conn, ledger.composite_stream, identity, history=history)
+                         and (manual_source(conn, ledger.composite_stream, identity, history=history,
+                                            reply_ledger=ledger if reply else None)
                               or history and closed_source(conn, identity)))):
             raise ValueError("thread_public_append_unauthorized")
     return sources
@@ -367,12 +368,12 @@ def _definitely_not_started(conn, reservation, receipts, *, composite_route=None
         return False
 
 
-def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False, history=False):
+def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False, history=False, reply=False):
     if not allow_home:
         from thread_home import require_ordinary
 
         require_ordinary(conn, identity)
-    sources = ordinary_sources(conn, ledger, identity, allow_home=allow_home, history=history)
+    sources = ordinary_sources(conn, ledger, identity, allow_home=allow_home, history=history, reply=reply)
     if not allow_home:
         require_ordinary(conn, *sources)
     return _nonstanding_sources(conn, sources, is_standing)

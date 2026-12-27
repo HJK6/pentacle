@@ -1577,7 +1577,9 @@ class ThreadLedger:
                                                  register_detached=(lambda c, source, assigned: thread_home.register_detached_source(
                                                      c, self, self.composite_stream, source, assigned)) if splitting else None,
                                                  questions_path=self.questions_path, report_error=report_error,
-                                                 guard=lambda c, thread: thread_review.guard_close(c, self, thread, actor))
+                                                 guard=lambda c, thread: thread_review.guard_close(
+                                                     c, self, thread, actor,
+                                                     desk_finish=cleanup is not None and action == "thread.finish"))
                 if action == "thread.lead.set" and role == "desk":
                     thread_chat.register_lead(conn, dict(result, stream_id=self.composite_stream))
                 if cleanup is not None:
