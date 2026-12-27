@@ -101,10 +101,12 @@ def main() -> int:
     transcript = None
     pending: list[str] = []
     for raw in sys.stdin:
-        # A bracketed paste spans lines until ESC[201~; fold it into one submission.
-        if pending or ("\x1b[200~" in raw and "\x1b[201~" not in raw):
+        # A restart can leave a paste in the composer before Enter. Its close
+        # and the next paste's open can share a line. Wait for the last open
+        # to close before recording the submission, preserving interior lines.
+        if pending or "\x1b[200~" in raw:
             pending.append(raw)
-            if "\x1b[201~" not in raw:
+            if "\x1b[201~" not in raw.rsplit("\x1b[200~", 1)[-1]:
                 continue
             raw, pending = "".join(pending), []
         text = _ESC.sub("", raw).replace("\r", "").strip()
