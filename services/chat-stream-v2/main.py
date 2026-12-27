@@ -623,6 +623,7 @@ def assemble_server(**kwargs) -> Server:
     from host_transfer import HostTransfer
     from household import Household
     from retro_guidance_rpc import RetroGuidance
+    import scheduled_job_producer
     from seat_token_telemetry import SeatTokenTelemetry
     from start_threads import StartThreads
     import thread_chat
@@ -636,6 +637,7 @@ def assemble_server(**kwargs) -> Server:
     from work_wait_retirement import retire
     from work_waits import check_reader
     server = Server(**kwargs)
+    scheduled_job_producer.register(server)
     server.token_telemetry = server.token_telemetry or SeatTokenTelemetry()
     if server.store is not None:
         server.lane_rulings = AssistantLaneRulings(server)

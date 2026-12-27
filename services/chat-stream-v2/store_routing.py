@@ -4629,37 +4629,24 @@ class _RoutingStoreMixin:
                     recipient_stream_id=recipient_stream_id, tell_id=tell_id, body=body,
                     source_stream_id=source_stream_id, episode_id=episode_id,
                     metadata=metadata, created_at=created_at)
+                if kind == SCHEDULED_JOB_WARNING:
+                    from sessions import VerbError
+
+                    conn.execute("BEGIN IMMEDIATE")
+                    prior = conn.execute(
+                        "SELECT * FROM v2_outbound_notices WHERE dedupe_key=?", (dedupe_key,),
+                    ).fetchone()
+                    if prior is not None:
+                        immutable = ("notice_id", "kind", "source_stream_id", "body", "tell_id")
+                        if any(prior[field] != notice[field] for field in immutable):
+                            raise VerbError("warning_key_conflict", "warning key was used with different contents")
+                        return {**dict(prior), "created": False}
+                    return _insert_outbound_notice_conn(conn, **notice)
                 if outcome_claim is not None:
                     conn.execute("BEGIN IMMEDIATE")
                     outcome_custody.hold(conn, notice, outcome_claim)
                 return coalesce_notice_conn(conn, notice, watch_fact)
         return await self.submit(_op)
-
-    async def enqueue_scheduled_job_warning(
-        self, notice_id: str, logical_desk: str, job: str, body: str,
-    ) -> None:
-        """Commit one warning, using immutable contents to recognize a replay."""
-        from sessions import VerbError
-
-        marked = build_notice_body(notice_id, body)
-
-        def _op(conn: sqlite3.Connection) -> None:
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                prior = conn.execute(
-                    """SELECT notice_id, kind, source_stream_id, body
-                       FROM v2_outbound_notices WHERE dedupe_key=?""", (notice_id,),
-                ).fetchone()
-                if prior is not None:
-                    if tuple(prior) != (notice_id, SCHEDULED_JOB_WARNING, job, marked):
-                        raise VerbError("warning_key_conflict", "warning key was used with different contents")
-                    return
-                _insert_outbound_notice_conn(
-                    conn, notice_id=notice_id, kind=SCHEDULED_JOB_WARNING, dedupe_key=notice_id,
-                    recipient_stream_id=logical_desk, tell_id=notice_id, source_stream_id=job, body=marked,
-                )
-
-        await self.submit(_op)
 
     async def list_outbound_notice_ids(
         self,

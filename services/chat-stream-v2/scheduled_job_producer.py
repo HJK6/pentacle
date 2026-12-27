@@ -5,8 +5,12 @@ import json
 import os
 import re
 import stat
+import time
 from datetime import datetime
 from pathlib import Path
+
+from message_envelopes import build_notice_body
+from sessions import VerbError
 
 
 VERB = "scheduled_job.warning"
@@ -92,11 +96,41 @@ def build_warning(message: dict, actor: str) -> tuple[str, str] | None:
     return notice_id, body
 
 
+def register(server):
+    rate = WarningRate()
+
+    async def accept(msg):
+        auth = msg.get("_auth_context") or {}
+        actor = auth.get("service_actor")
+        if auth.get("service_authenticated") is not True or not reserved(actor):
+            raise VerbError("system_producer_auth_required", "verified scheduled job required")
+        warning = build_warning({key: value for key, value in msg.items() if not key.startswith("_")}, actor)
+        if warning is None:
+            raise VerbError("system_producer_payload_invalid", "invalid scheduled job warning")
+        desk = server._front_desk_composite()
+        if desk is None:
+            raise VerbError("assistant_tell_unauthorized", "primary desk unavailable")
+        if not rate.admit(actor, time.monotonic()):
+            raise VerbError("system_producer_rate_limited", "scheduled job warning rate exceeded")
+        notice_id, body = warning
+        await server.store.enqueue_outbound_notice(
+            notice_id=notice_id, kind=NOTICE_KIND, dedupe_key=notice_id, tell_id=notice_id,
+            recipient_stream_id=desk.config.stream_id, source_stream_id=actor,
+            body=build_notice_body(notice_id, body),
+        )
+        return {
+            "type": f"{VERB}.ok", "request_id": msg["request_id"],
+            "status": "accepted", "notice_id": notice_id,
+        }
+
+    def read_token(path):
+        return (private_text(path, 4096) or "").strip() or None
+
+    server.register_file_service(VERB, owns=reserved, sources=load, read_token=read_token, handler=accept)
+
+
 def reserve_input(owner, conn, tell_id, delivery):
     """Fence the claimed desk and mark possible input in the tell's transaction."""
-    import time
-
-    from sessions import VerbError
     from store_lifecycle_authority import configured, front_desk_principal
 
     desk = front_desk_principal(conn, configured(conn))

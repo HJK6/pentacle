@@ -5,7 +5,6 @@ import json
 
 import pytest
 
-from server import Server
 from test_outbound_notices import _stored_notice
 from test_scheduled_job_tell import hello, warning
 from test_wmi_brief_digest_ingress import DigestHarness
@@ -33,7 +32,12 @@ def test_other_producer_config_does_not_enroll_a_scheduled_job(tmp_path, monkeyp
     monkeypatch.setenv(key, str(private_file(tmp_path / "service.json", json.dumps(config))))
     monkeypatch.delenv("PENTACLE_SCHEDULED_JOB_PRODUCERS_CONFIG", raising=False)
 
-    assert actor not in Server._file_token_sources()
+    async def run():
+        async with DigestHarness(tmp_path / "auth.db") as harness:
+            reply = await dispatch(harness.server, Peer(), hello(actor, "fixture-other-service"))
+            assert reply["error_code"] == "system_producer_auth_required", reply
+
+    asyncio.run(run())
 
 
 def test_enrolled_identity_with_another_role_suffix_retains_job_scope(tmp_path, monkeypatch):
