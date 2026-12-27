@@ -90,8 +90,8 @@ browser profile. Start Web in a foreground terminal on the machine itself.
 Open **Threads** at the printed `http://127.0.0.1:<port>` address. Enter
 `pair` followed by the entire 32-character ID from that browser in the Web
 terminal. Only confirm an ID you can see in your own browser. It expires in
-two minutes. Once the terminal says **Threads paired**, reopen **Threads**.
-If **+** is unavailable, check provider readiness and the existing
+two minutes. Once the terminal says `[web] Threads paired`, reopen **Threads**.
+If **New thread** is unavailable, check the operator connection and the existing
 [thread settings](../docs/thread-ledger.md).
 
 The browser stores a non-exportable signing key in IndexedDB. Web saves a
@@ -231,7 +231,7 @@ on the viewer's browser rather than on the host machine. The host still refuses
 `WEB_UNSUPPORTED` channels as a safety net:
 
 - **`context-menu`** is a browser action. Use the chat header or the
-  Chats list for Rename and Delete.
+  chat list that its title opens for Rename and Delete.
 - **`meeting:open` / `meeting:close`** → a "not available in web mode" toast
   when the mic feature is on; neither opens a native meeting window.
 - **`mic:start-server`** → explicit local-service recovery when the host profile

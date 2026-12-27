@@ -58,7 +58,7 @@ Keep the defaults if the owner has no preference.
    `npm run build:web` and serve it with `node server` as in the README (behind `tailscale serve` with identity auth for
    remote use — see [server/README.md](server/README.md)); open the URL in a
    browser or install it as a PWA. Open `/` and confirm you can use
-   [Chats and the workspace controls](docs/WEB_NEXT.md#arrange-the-desktop-workspace).
+   [the workspace controls](docs/WEB_NEXT.md#arrange-the-desktop-workspace).
    Read [config reference](docs/desktop_config.md). For multiple hosts,
    populate hostNames/hostColors and exact chatStream.hostMap aliases; verify
    the local badge. The public [microphone service](mic-server/README.md) includes the runnable

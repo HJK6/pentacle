@@ -7,12 +7,14 @@ Each timeline is derived from the ledger and its source records.
 
 ## Follow an idea
 
-On a fresh install, open **Threads**, choose **+**, then choose a provider.
+On a fresh install, open **Threads** and choose **New thread** (the plus
+button on the phone). Choose a provider and a model, then choose
+**Start thread** (**Start agent** on the phone).
 Only your explicit choice starts a Chat. You can do this without setting
 up an assistant. On the local Web app, pair the browser first.
 
-If **+** is missing, check the operator connection and read the effective
-settings with the operator CLI.
+If **New thread** is missing, check the operator connection and read the
+effective settings with the operator CLI.
 
 ```sh
 agent-orch thread-ledger setting get thread.tags.kinds
@@ -202,7 +204,7 @@ Retry with the original question or asset ID.
 
 ### Open an empty agent chat
 
-On an authenticated overview with `chat_spawn: true`, the plus button
+On an authenticated overview with `chat_spawn: true`, **New thread**
 opens the Chat picker. The service checks the operator and settings
 again before launch and when binding the ready session.
 Send `thread_ledger.thread.spawn` with
@@ -230,7 +232,7 @@ can include `chat_resume` with `thread_id`, `stream_id`, `previous_generation`
 and `generation`. After multiple resumes it also supplies `earlier_generations`,
 a nonempty array ordered from the opening generation up to but excluding
 `previous_generation`. Every step must be a verified resume of the same
-native **+** Chat with consecutive history and adjoining receipt intervals.
+native Plus Chat with consecutive history and adjoining receipt intervals.
 Missing evidence or a lead transfer prevents the entire proof. A client can
 replace a saved receipt only when its generation is in that verified sequence,
 the stream matches, and the current Chat and qualified lead still match in
