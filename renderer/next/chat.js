@@ -281,7 +281,9 @@ function mountChat(host, conversation = {}) {
   const paintFacts = () => paintSourceLines(host, paintedSummary, ledgerRow, ledgerWords, paintedHue);
   function ledgerNote(thread) {
     const error = thread.historyError ? '<div class="next-history-note threads-entry-label" role="status">History unavailable.</div>' : '';
-    const older = '<button type="button" class="next-history-earlier threads-older" data-chat-control-key="older"' + (!thread.hasOlder ? ' hidden' : '') + (thread.loadingOlder ? ' disabled' : '') + '>Show earlier messages</button>';
+    const label = thread.retryHistory ? 'Retry thread history' : 'Show earlier messages';
+    const older = '<button type="button" class="next-history-earlier threads-older" data-chat-control-key="older"'
+      + (!thread.hasOlder && !thread.retryHistory ? ' hidden' : '') + (thread.loadingOlder ? ' disabled' : '') + '>' + label + '</button>';
     return older + error;
   }
   let ledgerThread = null;
@@ -536,7 +538,10 @@ function createChatWindow({ source, actions, extras, env }) {
   function historyNote(id, detail, status, thread) {
     if (status.message) return `<div class="next-history-note" role="status">${status.message}${status.retry
       ? '<button type="button" class="next-history-retry">Retry</button>' : ''}</div>`;
-    if (!(detail?.remainingCount > 0) && !historyReads.hasOlder(id) && !thread?.hasOlder) return '';
+    if (!(detail?.remainingCount > 0) && !historyReads.hasOlder(id) && !thread?.hasOlder) {
+      return thread?.retryHistory && !thread.loadingOlder
+        ? '<button type="button" class="next-history-earlier">Retry thread history</button>' : '';
+    }
     return historyReads.loadingOlder(id) || thread?.loadingOlder ? '<div class="next-history-note" role="status">Loading earlier messages…</div>'
       : '<button type="button" class="next-history-earlier">Show earlier messages</button>';
   }
@@ -796,7 +801,7 @@ function createChatWindow({ source, actions, extras, env }) {
     if (!remaining()) {
       if (!historyReads.hasOlder(id)) {
         const thread = source.context(element, id).thread;
-        if (thread?.hasOlder && !thread.loadingOlder) await thread.onOlder();
+        if ((thread?.hasOlder || thread?.retryHistory) && !thread.loadingOlder) await thread.onOlder();
         return;
       }
       // A chat switch resets the pane; a request from before it must not touch the pane after it.

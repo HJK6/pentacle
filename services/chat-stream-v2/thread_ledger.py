@@ -377,6 +377,17 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     return rows
 
 
+def _timeline_page(read_rows, *args, limit, **filters):
+    """Look past the last visible key in the same authorized, filtered read."""
+    # Leave invalid limits to the existing validator, including booleans.
+    window = limit + 1 if type(limit) is int and 0 < limit < 2**63 - 1 else limit
+    rows = read_rows(*args, limit=window, **filters)
+    more = len(rows) > limit
+    if more:
+        rows.pop()
+    return rows, more
+
+
 def _home_history_rows(conn, ledger, stream, owner, identity, auth, *, limit, after_key=None, anchor_key=None):
     if (tags.setting(conn, tags.SHARED_HOME_HISTORY) != "on"
             or not thread_home.earlier_source(conn, stream, owner, identity)):
@@ -1434,10 +1445,11 @@ class ThreadLedger:
                         if row:
                             resolved["ledger_anchor"] = timeline_key(row)
                     return resolved
-                rows = _home_history_rows(conn, self, stream, owner, identity, auth, limit=args.get("limit", 50),
-                                          after_key=args.get("after_key"), anchor_key=args.get("anchor_key"))
+                rows, more = _timeline_page(
+                    _home_history_rows, conn, self, stream, owner, identity, auth, limit=args.get("limit", 50),
+                    after_key=args.get("after_key"), anchor_key=args.get("anchor_key"))
                 enrich_timeline(conn, self, rows, identity, "operator", auth, True)
-                return {"stream_id": stream, "source_thread_id": identity,
+                return {"stream_id": stream, "source_thread_id": identity, "has_more": more,
                         "entries": rows, "next_key": timeline_key(rows[-1]) if rows else None}
             if action == thread_start.STATUS:
                 return thread_start.status(conn, self, args, auth)
@@ -1785,11 +1797,12 @@ class ThreadLedger:
                                                or entry_kind not in tags.SUBJECT_KINDS | {
                                                    "lane_update", "delivery", "failure", "thread_event"}):
                     raise ValueError("thread_entry_kind_invalid")
-                rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
-                                     after_key=args.get("after_key"), anchor_key=anchor, subjects=[subject] if subject else None,
-                                     kinds=(entry_kind,) if entry_kind else None, actor=actor,
-                                     work=role == "seat" and target[0] == "thread",
-                                     exchanges=role in {"operator", "desk"})
+                rows, result["has_more"] = _timeline_page(
+                    timeline_rows, conn, target, limit=args.get("limit", 50), before=args.get("before"),
+                    after_key=args.get("after_key"), anchor_key=anchor, subjects=[subject] if subject else None,
+                    kinds=(entry_kind,) if entry_kind else None, actor=actor,
+                    work=role == "seat" and target[0] == "thread",
+                    exchanges=role in {"operator", "desk"})
                 public_operator = None
                 if full and role == "operator" and any(
                         row["subject_kind"] in {"direct_message", "direct_reply"} for row in rows):

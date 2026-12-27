@@ -152,7 +152,8 @@ function renderThreadStatusContent(root, model, {
   const statusComplete = decisionsOnly
     ? state.decisionsLoaded && !state.decisionsError && !state.loadingDecisions && !state.moreDecisions
     : state.eventsLoaded && !state.error && !state.loading && !state.moreEvents;
-  const timelineComplete = model.timelineStarted && !model.timelineLoading && !model.timelineError && !model.hasOlder;
+  const timelineComplete = model.timelineStarted && !model.timelineLoading && !model.timelineError
+    && !model.hasOlder && model.timelineComplete !== false;
   if (!history.length && statusComplete && timelineComplete) log.append(node('p', 'thread-status-notice', 'No events yet'));
   for (const item of history) {
     const row = item.row;
@@ -207,6 +208,7 @@ function renderThreadStatusContent(root, model, {
     root.append(node('p', 'thread-status-notice', 'History unavailable'), button('thread-status-link', 'Retry thread history', onOlder));
   } else if (model.timelineLoading) root.append(node('p', 'thread-status-notice', 'Loading thread events…'));
   else if (model.hasOlder) root.append(button('thread-status-link', 'More thread events', onOlder));
+  else if (model.retryHistory) root.append(button('thread-status-link', 'Retry thread history', onOlder));
   else if (model.timelineStarted === false) root.append(node('p', 'thread-status-notice', 'History has not loaded'), button('thread-status-link', 'Retry thread history', onOlder));
 
   const f = state.freshness;

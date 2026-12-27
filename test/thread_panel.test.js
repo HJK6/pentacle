@@ -250,7 +250,10 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
       options.beforeSend(); frames.push(frame);
       if (frame.type === 'thread_ledger.thread.list') return typeof list === 'function' ? list() : list;
       if (frame.type === 'thread_ledger.thread.show') return show(frame);
-      if (frame.type === 'thread_ledger.timeline') return timeline(frame);
+      if (frame.type === 'thread_ledger.timeline') {
+        const page = await timeline(frame);
+        return page?.type === 'thread_ledger.timeline.ok' ? { has_more: false, ...page } : page;
+      }
       if (frame.type === 'assistant.owed.checkins') return {type:'assistant.owed.checkins.ok',as_of:'2030-01-01T10:00:00Z',checkins:[]};
       return { type: prefix + '.ok', thread_id: threadId, request_id: options.requestId,
         ...(frame.type === pendingV2 ? { pending: [], next_key: null } : {}), ...await reply(frame) };
@@ -308,9 +311,9 @@ test('blank composer recovers the first message by ID after losing its thread ID
   assert.equal(restored.button('New thread'), undefined);
 });
 
-function timelinePage(entries) {
+function timelinePage(entries, hasMore = false) {
   const last = entries.at(-1);
-  return { ...wire.timeline, entries, next_key: last
+  return { ...wire.timeline, entries, has_more: hasMore, next_key: last
     ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
 }
 
@@ -342,9 +345,8 @@ test('Chat presentation applies to a newly opened lead-only thread and to older 
       return { state: 'saved', dispatch_id: 'first' };
     },
     timeline({ after_key: after }) {
-      if (after?.[1] === '63') return timelinePage([]);
       if (after) return timelinePage([lead, opening]);
-      return timelinePage(refreshed ? [warning, cleared, replaced, message, literal] : [message, literal]);
+      return timelinePage(refreshed ? [warning, cleared, replaced, message, literal] : [message, literal], true);
     },
   });
   await page.edit(wire.show.title);
@@ -357,9 +359,8 @@ test('Chat presentation applies to a newly opened lead-only thread and to older 
   const before = [...history.querySelectorAll('[data-transcript-key]')].map(row => row.dataset.transcriptKey);
   earlier.click(); await flush();
   assert.deepEqual([...history.querySelectorAll('[data-transcript-key]')].map(row => row.dataset.transcriptKey), before);
-  assert.equal(earlier.hidden, false);
-  earlier.click(); await flush();
-  assert.deepEqual(page.calls('thread_ledger.timeline').at(-1).after_key, timelinePage([opening]).next_key);
+  assert.deepEqual(page.calls('thread_ledger.timeline').at(-1).after_key, timelinePage([literal]).next_key);
+  assert.equal(page.calls('thread_ledger.timeline').filter(call => call.after_key).length, 1);
   assert.equal(earlier.hidden, true);
   refreshed = true; await page.refresh();
   assert.match(history.textContent, /Thread lead changed/);
@@ -458,7 +459,7 @@ test('a fresh browser labels only the undelivered message through paging, reconn
       if (dropped) throw Object.assign(new Error('fixture timeout'), { code: 'thread_read_timeout' });
       if (thread === other) return timelinePage([{ ...delivered, subject_stream: 'thread:' + other }]);
       if (after) return timelinePage(after[1] === 'undelivered' ? [] : [unknown, failed]);
-      return timelinePage([delivered]);
+      return timelinePage([delivered], true);
     } };
   const exact = page => {
     const [label, ...rest] = failedLabels(page);
@@ -2676,7 +2677,7 @@ test('published thread Design renders the shared button, exact screen and PNG fa
 
 test('selected detail reads supplemental status, revalidates the linked question and opens only an exact source', async t => {
   const dom = new JSDOM('<div id="host"></div>'), namespace = 'a'.repeat(64), store = storeFixture(), sourceCalls = [], opened = [];
-  const threadId = wire.show.thread_id, date = '2026-12-22T17:30:00Z';
+  const threadId = wire.show.thread_id, date = '2026-12-19T17:30:00Z';
   const source = { happened_at: date, subject_id: 'older-request', subject_kind: 'direct_message', subject_stream: 'example:chat' };
   const objective = { sequence: 1, kind: 'objective', text: 'Review the result', saved_at: date, source };
   const absentSource = { ...source, subject_id: 'absent-request' };
@@ -2734,7 +2735,7 @@ test('ledger conversation prepends an older photo page around a lead change with
   const photo = { ...wire.timeline.entries[1], subject_id: 'early-photo', request_id: 'early-photo', happened_at: '2026-12-22T18:30:00Z', text: 'Older photo', attachments: [{ key: 'a'.repeat(64), mime: 'image/png' }] };
   const oldReply = { ...wire.timeline.entries[0], subject_id: 'early-reply', request_id: 'early-photo', happened_at: '2026-12-22T18:30:10Z', text: 'Older reply' };
   const lead = threadEvent('lead_set', 20, 'fixture:new @ new-generation replaces fixture:old @ old-generation', '2026-12-22T19:00:00Z');
-  const page = await recordPanel(t, { timeline: ({ after_key: after }) => after ? timelinePage([lead, oldReply, photo]) : timelinePage([newer]) });
+  const page = await recordPanel(t, { timeline: ({ after_key: after }) => after ? timelinePage([lead, oldReply, photo]) : timelinePage([newer], true) });
   const history = page.doc.querySelector('.thread-inner');
   assert.match(history.textContent, /Newer reply/);
   page.button('Show earlier messages').click(); await flush();
@@ -2777,7 +2778,7 @@ test('a retained photo send keeps its original time across reopen and joins an e
   const echo = { ...wire.timeline.entries[1], subject_id: 'old-photo-echo', request_id: sent.request_id, happened_at: originalTime,
     text: sent.input, attachments: sent.attachments };
   const reopened = await recordPanel(t, { store: first.store, show: withMedia,
-    timeline: ({ after_key: after }) => after ? timelinePage([echo]) : timelinePage([recent]),
+    timeline: ({ after_key: after }) => after ? timelinePage([echo]) : timelinePage([recent], true),
     reply: frame => frame.type === lookupV2 ? { original_request_id: sent.request_id, state: 'unknown' } : {} });
   const rows = () => [...reopened.doc.querySelectorAll('.threads-history [data-transcript-key]')];
   assert.match(rows()[0].textContent, /Old photo/); assert.match(rows()[1].textContent, /Recent reply/);
@@ -2805,8 +2806,8 @@ for (const skew of ['ahead', 'behind']) test(`confirmed ${skew} clock ignores de
     if (frame.type === appendV2) return new Promise(resolve => { finish = resolve; });
     if (frame.type === lookupV2) return { state: 'unknown', original_request_id: frame.original_request_id };
   }, timeline: ({ after_key }) => {
-    if (after_key) return timelinePage([phase === 'echo' ? voiceOrderEcho(sent, '2026-12-22T17:30:00Z') : old]);
-    if (phase === 'initial') return timelinePage([neighbor]);
+    if (after_key) return timelinePage([phase === 'echo' ? voiceOrderEcho(sent, '2026-12-22T17:30:00Z') : old], phase !== 'echo');
+    if (phase === 'initial') return timelinePage([neighbor], true);
     return new Promise((resolve, reject) => latest.push({ resolve, reject }));
   } });
   await page.send('Confirmed input'); [sent] = page.calls(appendV2);
@@ -2818,7 +2819,7 @@ for (const skew of ['ahead', 'behind']) test(`confirmed ${skew} clock ignores de
   assert.equal(projected().length, 1);
   assert.equal(voiceOrderRows(page).at(-1), projected()[0], 'confirmed projection always stays last');
   assert.doesNotMatch(projected()[0].textContent, /00:43|18:30/);
-  latest[0].resolve(timelinePage([neighbor])); await earlierRead;
+  latest[0].resolve(timelinePage([neighbor], true)); await earlierRead;
   assert.equal(projected().length, 1, 'earlier-issued newest response cannot retire it');
   page.button('Show earlier messages').click(); await flush();
   assert.equal(projected().length, 1, 'older-only response cannot retire it');
@@ -2826,7 +2827,7 @@ for (const skew of ['ahead', 'behind']) test(`confirmed ${skew} clock ignores de
   assert.equal(projected().length, 1, 'failed latest read proves nothing');
   const afterReceipt = page.refresh(); await flush();
   assert.equal(latest.length, 3);
-  latest[2].resolve(timelinePage([neighbor])); await afterReceipt;
+  latest[2].resolve(timelinePage([neighbor], true)); await afterReceipt;
   assert.equal(projected().length, 0, 'a successful newest page issued after receipt retires off-page projection');
   phase = 'echo'; page.button('Show earlier messages').click(); await flush();
   assert.equal(projected().length, 1, 'the exact older row appears only on its page');
@@ -2844,7 +2845,7 @@ test('a confirmed send is absent on reopening until its exact older page is load
   const [sent] = first.calls(appendV2);
   await first.close(); pendingLatest?.(timelinePage([neighbor])); await flush();
   const resumed = await recordPanel(t, { store: first.store, timeline: ({ after_key }) => after_key
-    ? timelinePage([voiceOrderEcho(sent, '2026-12-22T18:30:00Z')]) : timelinePage([neighbor]) });
+    ? timelinePage([voiceOrderEcho(sent, '2026-12-22T18:30:00Z')]) : timelinePage([neighbor], true) });
   assert.equal(voiceOrderTexts(resumed).filter(row => row.includes(sent.input)).length, 0);
   resumed.button('Show earlier messages').click(); await flush();
   assert.equal(voiceOrderTexts(resumed).filter(row => row.includes(sent.input)).length, 1);
@@ -2904,7 +2905,7 @@ test('a cold answered message appears only with its authorized older page', asyn
   await box.records.accept(intent, { type: appendV2 + '.ok', thread_id: threadId, request_id: intent.request_id, state: 'answered', dispatch_id: 'settled' });
   const neighbor = voiceOrderReply('2026-12-23T00:41:00Z', 'Newer reply');
   const page = await recordPanel(t, { store, timeline: ({after_key}) => timelinePage(after_key
-    ? [voiceOrderEcho(intent, '2026-12-22T18:30:00Z')] : [neighbor]) });
+    ? [voiceOrderEcho(intent, '2026-12-22T18:30:00Z')] : [neighbor], !after_key) });
   assert.equal(voiceOrderTexts(page).filter(row => row.includes(intent.input)).length, 0);
   page.button('Show earlier messages').click(); await flush();
   assert.equal(voiceOrderTexts(page).filter(row => row.includes(intent.input)).length, 1);

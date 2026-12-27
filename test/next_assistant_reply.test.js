@@ -1820,7 +1820,7 @@ async function openExchange(t, timeline) {
   s.window.cc.threadTimeline = async (_, id, after) => {
     const entries = id === THREAD ? timeline(after?.[1]) : [];
     const last = entries.at(-1);
-    return { ...wire.timeline, entries, next_key: last
+    return { ...wire.timeline, entries, has_more: !!last && timeline(last.subject_id).length > 0, next_key: last
       ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
   };
   s.$(`[data-assistant-thread-open="${THREAD}"]`).click();

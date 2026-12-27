@@ -1,11 +1,13 @@
 'use strict';
 
-const { decodeThreadShow, decodeThreadTimelineKey, hasThreadAppendTarget } = require('../pentacle-chat-core/src/services/threadTimeline.ts');
+const { decodeThreadShow, decodeThreadTimeline, decodeAssistantHomeHistory,
+  decodeThreadTimelineKey, hasThreadAppendTarget } = require('../pentacle-chat-core/src/services/threadTimeline.ts');
 const { acceptsThreadMedia, canWriteThreadRecord, threadRecordLookup, threadPendingLookup, startLookup, openingRefusal,
   closedRevision, matchesRecordTarget } = require('../pentacle-chat-core/src/services/threadRecord.ts');
 const { runScopedThreadOperation } = require('./thread_scope');
 const { dispatchAuthorizedAppend } = require('./thread_append_guard');
 const { isCurrentCommandTimeout } = require('../main/command_timeout');
+const { validTime, advances } = require('../renderer/next/thread_timeline_key');
 const present = value => typeof value === 'string' && value.length > 0;
 
 // Web-only scoped routes. The picker can only start an empty, daemon-bound Chat.
@@ -168,11 +170,52 @@ function createThreadRpc({ client, authority } = {}) {
     const target = kind === 'home' ? { home_stream_id: id } : { thread_id: id };
     return read(event.sender, scope, { type: 'assistant.owed.checkins', ...target }, 'assistant.owed.checkins');
   }
+  // A legacy cursor identifies the last row even at the end. Probe once, in
+  // the original scope and stream, and never merge the probe into the page.
+  async function historyPage(sender, scope, frame) {
+    const socket = client._ws, generation = client._socketGeneration;
+    const check = () => {
+      if (!current(sender, scope) || socket !== client._ws || generation !== client._socketGeneration)
+        throw new Error('Thread scope unavailable');
+    };
+    const reply = await read(sender, scope, frame, frame.type);
+    check();
+    if (!reply || reply.error_code) return reply;
+    const unknown = () => ({ ...reply, has_more: false, complete: false });
+    if (reply.history_limited === true || reply.complete === false) return unknown();
+    if (Object.hasOwn(reply, 'has_more')) return reply;
+    const home = frame.type === 'thread_ledger.assistant.home.history';
+    const decode = (value, anchor) => home
+      ? present(reply.stream_id) && decodeAssistantHomeHistory(value, frame.thread_id, reply.stream_id, anchor)
+      : decodeThreadTimeline(value);
+    const key = decode(reply, frame.anchor_key)?.next_key;
+    if (!key) return reply;
+    if (!validTime(key[0])) return unknown();
+    const continuation = { ...frame, after_key: key.slice(), limit: 1 };
+    delete continuation.anchor_key;
+    let more;
+    try {
+      const probe = await read(sender, scope, continuation, frame.type);
+      if (probe?.error_code) throw probe;
+      const page = decode(probe);
+      if (page && probe.history_limited !== true && probe.complete !== false) {
+        if (!page.entries.length) more = false;
+        else if (page.entries.length === 1 && advances(key, page.next_key)) more = true;
+      }
+    } catch (error) {
+      // Never let a denial turn into an apparently successful cached read.
+      if (['thread_unavailable', 'thread_ledger_unauthorized', 'thread_not_found', 'thread_disabled',
+        'thread_public_read_unauthorized', 'thread_direct_unauthorized'].includes(error?.error_code ?? error?.code))
+        throw error;
+    }
+    check();
+    return more === undefined ? unknown() : { ...reply, has_more: more };
+  }
   function timeline(event, scope, threadId, afterKey, includeMilestones) {
     if (!present(threadId) || (afterKey != null && (!Array.isArray(afterKey) || afterKey.length !== 4
       || afterKey.some(value => typeof value !== 'string')))) throw new TypeError('Thread unavailable');
-    return read(event.sender, scope, { type: 'thread_ledger.timeline', thread: threadId, full: true,
-      ...(afterKey ? { after_key: afterKey.slice() } : {}), ...(includeMilestones === true ? { include_milestones: true } : {}) }, 'thread_ledger.timeline');
+    return historyPage(event.sender, scope, { type: 'thread_ledger.timeline', thread: threadId, full: true,
+      ...(afterKey ? { after_key: afterKey.slice() } : {}), ...(includeMilestones === true ? { include_milestones: true } : {}) });
   }
   function threadSummary(event, scope, threadId, requestId, before, decisions) {
     if (![threadId, requestId].every(present) || (before != null && (!Number.isSafeInteger(before) || before <= 0))
@@ -232,8 +275,8 @@ function createThreadRpc({ client, authority } = {}) {
       throw new TypeError('Thread unavailable');
     }
     const type = 'thread_ledger.assistant.home.history';
-    return read(event.sender, scope, { type, thread_id: threadId,
-      ...(afterKey ? { after_key: afterKey.slice() } : anchorKey ? { anchor_key: anchorKey.slice() } : {}) }, type);
+    return historyPage(event.sender, scope, { type, thread_id: threadId,
+      ...(afterKey ? { after_key: afterKey.slice() } : anchorKey ? { anchor_key: anchorKey.slice() } : {}) });
   }
   function status(event, scope, threadId, originalRequestId, requestId) {
     if (![threadId, originalRequestId, requestId].every(present) || originalRequestId === requestId) throw new TypeError('Thread unavailable');

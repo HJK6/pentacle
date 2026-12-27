@@ -2222,6 +2222,28 @@ repeat, even when several entries share one timestamp and after a `rebuild`.
 `--before` stays strictly earlier by timestamp alone, so it skips entries tied
 with the last one seen.
 
+Both `thread_ledger.timeline` and `thread_ledger.assistant.home.history`
+return `has_more`. It is true only when an additional row matches the
+same access rules and filters beyond the page. A final nonempty page
+still carries `next_key`. Web shows “Load earlier” in Chat and Status
+only with positive evidence. If an older service omits the flag, Web
+may request one row after that exact key in the same scope. The probe
+must return a strictly older row in timeline order. It never advances
+the displayed cursor.
+
+Chat, Status and the earlier Home archive track the oldest accepted
+source key for the current selection and scope. A shorter refresh that
+overlaps newer rows preserves the result at that key. An unchanged refresh
+leaves an older page request in flight. A failed detail read or a background
+timeline timeout alone does not reopen a confirmed end. A revision can add
+older rows to a plain thread. If the refreshed page stops short of the old
+end, Web offers a retry. When a history read or probe leaves the boundary
+uncertain, shorter polls cannot restore it. Choose Retry to read from the
+retained position. The archive stays open and keeps authorized rows when
+a continuation fails validation.
+A confirmed end removes any obsolete tail. A denial or change of scope
+clears the reader.
+
 A request entry's pointer carries the request's delivery decisions as soon as
 the request is filed; it does not wait for `rebuild`.
 

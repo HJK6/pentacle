@@ -1784,7 +1784,7 @@ test('the assistant keeps the direct composer and draft across the Threads switc
     [['fixture:assistant', 'What is next?']]);
 });
 
-async function openEarlierHome(t, ledgerOnly = false) {
+async function openEarlierHome(t, ledgerOnly = false, historyPage) {
   const stream = 'fixture:assistant', source = 'thr-earlier', message = 'earlier-message';
   const kind = ledgerOnly ? 'thread_event' : 'operator_message';
   const row = { subject_kind: kind, subject_stream: ledgerOnly ? '' : stream, subject_id: message,
@@ -1814,8 +1814,9 @@ async function openEarlierHome(t, ledgerOnly = false) {
       threadHomeResolve: (...args) => { resolutions.push(args); return resolution; },
       async threadHomeHistory(...args) {
         calls.push(args);
-        return { type: 'thread_ledger.assistant.home.history.ok', stream_id: stream,
-          source_thread_id: source, entries: [row], next_key: anchor };
+        const first = { type: 'thread_ledger.assistant.home.history.ok', stream_id: stream,
+          source_thread_id: source, entries: [row], next_key: anchor, has_more: false };
+        return historyPage ? historyPage(first, calls.length) : first;
       },
     });
   });
@@ -1841,6 +1842,36 @@ test('the earlier ledger reader sends the resolved anchor instead of starting at
   scroller.scrollTop = 0;
   shell.$('.assistant-earlier-history button').click();
   assert.equal(scroller.scrollTop, 240);
+});
+
+test('the open Home archive can retry a rejected continuation without losing the anchor', async t => {
+  const { shell, calls, anchor, row } = await openEarlierHome(t, false, (first, attempt) => {
+    if (attempt === 1) return { ...first, has_more: true };
+    const entry = { ...first.entries[0], subject_id: 'another-message',
+      happened_at: attempt === 2 ? '2026-12-21T08:01:00Z' : '2026-12-21T07:59:00Z',
+      text: attempt === 2 ? 'Wrong side of cursor' : 'Older archive message' };
+    return { ...first, entries: [entry],
+      next_key: [entry.happened_at, entry.subject_id, entry.subject_kind, entry.subject_stream] };
+  });
+  const dialog = shell.$('.assistant-earlier-history');
+  const control = pattern => [...dialog.querySelectorAll('button')].find(b =>
+    !b.hidden && !b.disabled && pattern.test(b.textContent));
+  control(/Load earlier messages/).click();
+  await flush();
+  assert.deepEqual(calls[1][2], anchor);
+  assert.ok(dialog.open && dialog.isConnected);
+  assert.doesNotMatch(dialog.textContent, /Wrong side of cursor/);
+  const retry = control(/retry/i);
+  assert.ok(retry, 'rejected archive page must offer a retry without closing');
+  assert.ok(dialog.textContent.includes(row.text));
+  retry.click();
+  await flush();
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2], calls[1]);
+  assert.equal(shell.$('.assistant-earlier-history'), dialog);
+  assert.ok(dialog.textContent.includes(row.text));
+  assert.match(dialog.textContent, /Older archive message/);
+  assert.equal(control(/retry|Load earlier messages/i), undefined);
 });
 
 test('the earlier ledger reader removes live overlap and clears on daemon disconnect', async t => {
@@ -2194,7 +2225,7 @@ test('lead-only thread counts new messages while reading and uses Chat’s scrol
       async threadTimeline(_scope, _id, after) {
         const rows = !after ? entries : after[1] === metadata.subject_id ? [] : [metadata];
         const last = rows.at(-1);
-        return { ...threadWire.timeline, entries: rows,
+        return { ...threadWire.timeline, entries: rows, has_more: !after,
           next_key: last ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
       },
     });
