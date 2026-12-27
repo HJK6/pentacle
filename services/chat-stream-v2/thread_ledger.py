@@ -400,7 +400,7 @@ def _home_history_rows(conn, ledger, stream, owner, identity, auth, *, limit, af
     return rows
 
 
-def _read_full_text(conn, row, identity, public_operator):
+def _read_full_text(conn, row, direct_reader):
     kind, stream, key = row["subject_kind"], row["subject_stream"], row["subject_id"]
     try:
         if kind == "operator_message":
@@ -408,8 +408,8 @@ def _read_full_text(conn, row, identity, public_operator):
             text = entry.text if entry is not None else None
         elif row["entry_kind"] == "publication" and kind == "publication":
             text = tags.publication_text(conn, stream, key)
-        elif public_operator and kind in {"direct_message", "direct_reply"}:
-            text = thread_public_append.timeline_body(conn, identity, row)
+        elif direct_reader and kind in {"direct_message", "direct_reply"}:
+            text = direct_reader(row)
             if text is None:
                 return
         else:
@@ -451,7 +451,7 @@ def _undelivered(conn, ledger, rows, auth):
     return found
 
 
-def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_operator=None, *, byte_budget=None):
+def enrich_timeline(conn, ledger, rows, identity, role, auth, full, direct_reader=None, *, byte_budget=None):
     checked = set()
     undelivered = _undelivered(conn, ledger, rows, auth) if full and role == "operator" else ()
     summary_rows = []
@@ -478,7 +478,7 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                     conn, ledger, ("operator_message", stream, row["request_id"]), role, auth, history=True):
                 checked.add(stream)
         if full:
-            _read_full_text(conn, row, identity, public_operator)
+            _read_full_text(conn, row, direct_reader)
             if (row.get("full_text") and not row.get("source_missing")
                     and row["subject_kind"] in ("operator_message", "direct_message")):
                 if byte_budget is None:
@@ -1805,14 +1805,14 @@ class ThreadLedger:
                     kinds=(entry_kind,) if entry_kind else None, actor=actor,
                     work=role == "seat" and target[0] == "thread",
                     exchanges=role in {"operator", "desk"})
-                public_operator = None
+                direct_reader = None
                 if full and role == "operator" and any(
                         row["subject_kind"] in {"direct_message", "direct_reply"} for row in rows):
                     try:
-                        public_operator = thread_public_append.timeline_operator(conn, self, target[1], auth)
+                        direct_reader = thread_public_append.timeline_reader(conn, self, target[1], auth)
                     except SOURCE_READ_ERRORS:
                         pass  # Unverified public origin or audience keeps the compact projection.
-                enrich_timeline(conn, self, rows, target[1], role, auth, full, public_operator)
+                enrich_timeline(conn, self, rows, target[1], role, auth, full, direct_reader)
                 if anchor is not None and (len(rows) != 1 or tuple(timeline_key(rows[0])) != anchor
                                            or rows[0].get("full_text") is not True):
                     raise ValueError("thread_ledger_source_unavailable")

@@ -2675,6 +2675,71 @@ test('published thread Design renders the shared button, exact screen and PNG fa
   } finally { dom.window.close(); }
 });
 
+for (const loaded of [true, false]) for (const compactKind of ['direct_message', 'direct_reply']) {
+  test(`combined Status keeps the ${loaded ? 'loaded' : 'off-page'} ${compactKind} preview inert and opens the full source`, async t => {
+    const message = { subject_kind: 'direct_message', subject_stream: 'example:first', subject_id: 'request-a',
+      happened_at: '2026-12-20T03:00:01Z' };
+    const reply = { subject_kind: 'direct_reply', subject_stream: 'example:second', subject_id: '42',
+      happened_at: '2026-12-20T03:00:02Z' };
+    const [compact, full] = compactKind === 'direct_message' ? [message, reply] : [reply, message];
+    const words = 'Read the entire plan. ' + 'Bring a sample. '.repeat(24) + 'Keep the final copy.';
+    const rows = [reply, message].map(source => ({
+      ...source, entry_kind: source.subject_kind, author: source === message ? 'operator' : source.subject_stream,
+      source_missing: false, detail: '', pointer: {}, opening_words: source === compact ? 'Only the opening' : 'Read the entire plan.',
+      ...(source === full ? { full_text: true, text: words }
+        : source === reply ? { full_text: false, text: 'Only the opening' } : {}),
+    }));
+    // Loaded rows must work with an older Status response. Off-page availability comes from the reference.
+    const saved_at = '2026-12-20T03:00:04Z';
+    const decisions = [
+      { sequence: 2, kind: 'decision', active: true, saved_at, choice: 'Use the sample', reason: 'Keep the colour consistent',
+        source: loaded ? compact : { ...compact, full_text: false } },
+      { sequence: 1, kind: 'decision', active: true, saved_at, choice: 'Keep a copy',
+        source: loaded ? full : { ...full, full_text: true } },
+    ];
+    const page = await recordPanel(t, {
+      timeline: frame => frame.anchor_key ? { ...timelinePage(rows.filter(row => row.full_text)), request_id: frame.request_id }
+        : timelinePage(loaded || frame.after_key ? rows : wire.timeline.entries.slice(0, 2), !loaded && !frame.after_key),
+      reply: frame => frame.type === 'thread_ledger.thread.status' ? {
+        current: { objective: null, checks: [], decisions, progress: null }, events: decisions, next_before: null,
+        freshness: { objective_present: false, last_visible_save_at: saved_at, progress_at: null, operator_messages_since_save: 0 },
+      } : {},
+    });
+    const { doc } = page;
+    const env = doc.defaultView;
+    env.requestAnimationFrame = fn => { fn(); return 1; };
+    env.HTMLElement.prototype.getBoundingClientRect = function () {
+      return this.matches('.threads-history,[data-transcript-key]') ? { top: 0, bottom: 100, height: 100, width: 100 }
+        : { top: 0, bottom: 0, height: 0, width: 0 };
+    };
+    const history = doc.querySelector('.threads-history');
+    if (loaded) {
+      assert.match(history.textContent, /Only the opening/);
+      assert.equal(history.querySelector('.threads-entry-label').textContent, 'Preview');
+      const line = history.querySelector('.thread-event-line[data-sequence="2"]');
+      assert.ok(line.textContent.includes(decisions[0].choice));
+      assert.equal(line.querySelector('summary'), null);
+    } else assert.ok(!history.textContent.includes(words));
+    page.button('Status').click(); await flush();
+    const record = sequence => doc.querySelector(`[data-summary-row="record:${sequence}"]`);
+    record(2).querySelector('.thread-status-event-copy').click();
+    assert.ok(record(2).textContent.includes(decisions[0].choice));
+    assert.ok(record(2).textContent.includes(decisions[0].reason));
+    assert.equal(record(2).querySelector('.thread-status-link'), null);
+    record(1).querySelector('.thread-status-event-copy').click();
+    const link = record(1).querySelector('.thread-status-link');
+    assert.equal(link.textContent, 'Show in thread');
+    link.click(); await flush(); await flush();
+    const highlighted = doc.querySelector('.thread-source-highlight');
+    assert.ok(highlighted.textContent.includes(words));
+    assert.equal(highlighted.querySelector('[data-copy-text]').dataset.copyText, words);
+    const anchors = page.calls('thread_ledger.timeline').filter(frame => frame.anchor_key);
+    assert.deepEqual(anchors.map(frame => frame.anchor_key), loaded ? [] : [
+      [full.happened_at, full.subject_id, full.subject_kind, full.subject_stream],
+    ]);
+  });
+}
+
 test('selected detail reads supplemental status, revalidates the linked question and opens only an exact source', async t => {
   const dom = new JSDOM('<div id="host"></div>'), namespace = 'a'.repeat(64), store = storeFixture(), sourceCalls = [], opened = [];
   const threadId = wire.show.thread_id, date = '2026-12-19T17:30:00Z';
@@ -2688,7 +2753,7 @@ test('selected detail reads supplemental status, revalidates the linked question
   const cc = { async threadScopeGet() { return { namespace, connectionGeneration: '1' }; },
     async threadList() { return { ...wire.list, threads: wire.list.threads.map(row => ({ ...row, waiting: true })) }; },
     async threadShow() { return { ...wire.show, waiting_for_operator: waiting }; },
-    async threadTimeline(_scope, _id, after) { timelines++; return after ? timelinePage([exactRow]) : wire.timeline; },
+    async threadTimeline(_scope, _id, after) { timelines++; return after ? timelinePage([exactRow]) : { ...wire.timeline, has_more: true }; },
     async threadSummary(scope, id, requestId) {
       assert.equal(scope, namespace); assert.equal(id, threadId);
       if (denied) throw Object.assign(new Error('Unavailable'), { code: 'thread_unavailable' });
@@ -3618,3 +3683,139 @@ test('a refused message that is resumed with one more picture is a new message w
   assert.deepEqual(by.sent(page), [['again', 'a.png'], ['again', 'a.png', 'b.png']]);
   assert.equal(new Set(page.calls(appendV2).map(frame => frame.request_id)).size, 2);
 });
+
+for (const subject_kind of ['direct_message', 'direct_reply']) for (const outdated of [true, false]) {
+  test(`Status direct source ${subject_kind} ${outdated ? 'becomes compact during the jump' : 'is unavailable on an older peer'}`, async t => {
+    const source = { subject_kind, subject_stream: 'example:first', subject_id: '42', happened_at: '2026-12-20T03:00:01Z' };
+    const preview = { ...source, entry_kind: subject_kind, author: subject_kind === 'direct_message' ? 'operator' : source.subject_stream,
+      source_missing: false, detail: '', pointer: {}, opening_words: 'Short opening' };
+    const saved_at = '2026-12-20T03:00:04Z';
+    const decisions = [{ sequence: 1, kind: 'decision', active: true, saved_at, choice: 'Keep a sample',
+      reason: 'Check the colour', source: outdated ? { ...source, full_text: true } : source }];
+    const page = await recordPanel(t, {
+      timeline(frame) {
+        if (frame.anchor_key) return { ...timelinePage([outdated
+          ? { ...preview, full_text: true, text: 'Short opening with an earlier ending.' } : preview]), request_id: frame.request_id };
+        return timelinePage(frame.after_key ? [preview] : wire.timeline.entries.slice(0, 2), !frame.after_key);
+      },
+      reply: frame => frame.type === 'thread_ledger.thread.status' ? {
+        current: { objective: null, checks: [], decisions, progress: null }, events: decisions, next_before: null,
+        freshness: { objective_present: false, last_visible_save_at: saved_at, progress_at: null, operator_messages_since_save: 0 },
+      } : {},
+    });
+    const { doc } = page, env = doc.defaultView;
+    env.requestAnimationFrame = fn => { fn(); return 1; };
+    env.HTMLElement.prototype.getBoundingClientRect = function () {
+      return this.matches('.threads-history,[data-transcript-key]') ? { top: 0, bottom: 100, height: 100, width: 100 }
+        : { top: 0, bottom: 0, height: 0, width: 0 };
+    };
+    page.button('Status').click(); await flush();
+    const record = doc.querySelector('[data-summary-row="record:1"]');
+    record.querySelector('.thread-status-event-copy').click();
+    const calls = () => page.calls('thread_ledger.timeline');
+    assert.equal(calls().filter(frame => frame.anchor_key).length, 0);
+    doc.querySelector('[data-summary-row="record:1"] .thread-status-link').click(); await flush(); await flush();
+    assert.deepEqual(calls().filter(frame => frame.anchor_key).map(frame => frame.anchor_key), [
+      [source.happened_at, source.subject_id, source.subject_kind, source.subject_stream],
+    ]);
+    assert.equal(calls().filter(frame => frame.after_key).length, outdated ? 1 : 0);
+    if (outdated) assert.match(doc.querySelector('.threads-history').textContent, /Short opening/);
+    assert.doesNotMatch(doc.body.textContent, /earlier ending/);
+    assert.equal(doc.querySelectorAll('.thread-source-highlight').length, 0);
+    assert.match(doc.querySelector('.thread-status-panel').textContent, /Source unavailable/);
+    assert.match(doc.querySelector('.thread-status-panel').textContent, /Check the colour/);
+  });
+}
+
+for (const combined of [false, true]) {
+  test(`Status opens the live Chat source first in ${combined ? 'a combined' : 'an ordinary'} thread`, async t => {
+    const saved_at = '2026-12-20T03:00:04Z';
+    const source = { subject_kind: 'direct_message', subject_stream: originalChat.stream_id,
+      subject_id: 'chat-input', happened_at: '2026-12-20T03:00:02Z' };
+    const other = { ...source, subject_stream: 'fixture:older', happened_at: '2026-12-20T03:00:01Z' };
+    const compact = key => ({ ...key, entry_kind: key.subject_kind, author: 'operator', source_missing: false,
+      detail: '', pointer: {}, opening_words: 'Short ledger entry' });
+    const fact = (sequence, ref) => ({ sequence, kind: 'decision', active: true, saved_at,
+      choice: 'Keep sample ' + sequence, reason: 'Check the colour', source: combined ? { ...ref, full_text: false } : ref });
+    const decisions = combined ? [fact(2, source), fact(1, other)] : [fact(2, source)];
+    const jumps = [];
+    let binding;
+    const page = await recordPanel(t, {
+      mount: (host, options) => mountThreadPanel(host, { ...options,
+        onBinding: (_id, chat) => { binding = chat; },
+        async jumpNativeSource(id, key, _control, valid) {
+          if (!valid() || key.subject_stream !== binding?.stream_id) return false;
+          jumps.push([id, key.subject_stream, key.subject_id]); return true;
+        },
+      }),
+      show: () => ({ ...wire.show, lead: originalChat, chat: originalChat, append_target: null }),
+      timeline: () => timelinePage((combined ? [source, other] : [source]).map(compact)),
+      reply: frame => frame.type === 'thread_ledger.thread.status' ? {
+        current: { objective: null, checks: [], decisions, progress: null }, events: decisions, next_before: null,
+        freshness: { objective_present: false, last_visible_save_at: saved_at, progress_at: null, operator_messages_since_save: 0 },
+      } : {},
+    });
+    assert.equal(binding.stream_id, originalChat.stream_id);
+    page.button('Status').click(); await flush();
+    const open = sequence => {
+      const row = page.doc.querySelector(`[data-summary-row="record:${sequence}"]`);
+      row.querySelector('.thread-status-event-copy').click();
+      return page.doc.querySelector(`[data-summary-row="record:${sequence}"] .thread-status-link`);
+    };
+    if (combined) assert.equal(open(1), null);
+    const link = open(2);
+    assert.ok(link, 'the native Chat still owns this source');
+    link.click(); await flush();
+    assert.deepEqual(jumps, [[threadId, source.subject_stream, source.subject_id]]);
+    assert.equal(page.calls('thread_ledger.timeline').filter(frame => frame.anchor_key).length, 0);
+  });
+}
+
+// Status pages toward a source only on proof of older rows. A kept cursor alone proves nothing.
+for (const boundary of ['more', 'end', 'unknown']) {
+  test(`Status source paging ${boundary === 'more' ? 'finds a target arriving on the final page'
+    : boundary === 'end' ? 'reads nothing past the end although the cursor is retained'
+      : 'reads nothing older while the boundary is unknown'}`, async t => {
+    const source = { subject_kind: 'direct_message', subject_stream: 'example:first', subject_id: 'request-a',
+      happened_at: '2026-12-20T03:00:01Z' };
+    const words = 'Read the entire plan. Keep the final copy.';
+    const row = { ...source, entry_kind: 'direct_message', author: 'operator', source_missing: false, detail: '', pointer: {},
+      opening_words: 'Read the entire plan.', full_text: true, text: words };
+    const saved_at = '2026-12-20T03:00:04Z';
+    const decisions = [{ sequence: 1, kind: 'decision', active: true, saved_at, choice: 'Keep a copy',
+      source: { ...source, full_text: true } }];
+    const first = timelinePage(wire.timeline.entries.slice(0, 2), boundary === 'more');
+    const page = await recordPanel(t, {
+      timeline(frame) {
+        if (frame.anchor_key) return { ...timelinePage([row]), request_id: frame.request_id };
+        if (frame.after_key) return timelinePage([row]);
+        return boundary === 'unknown' ? { ...first, complete: false } : first;
+      },
+      reply: frame => frame.type === 'thread_ledger.thread.status' ? {
+        current: { objective: null, checks: [], decisions, progress: null }, events: decisions, next_before: null,
+        freshness: { objective_present: false, last_visible_save_at: saved_at, progress_at: null, operator_messages_since_save: 0 },
+      } : {},
+    });
+    const { doc } = page, env = doc.defaultView;
+    env.requestAnimationFrame = fn => { fn(); return 1; };
+    env.HTMLElement.prototype.getBoundingClientRect = function () {
+      return this.matches('.threads-history,[data-transcript-key]') ? { top: 0, bottom: 100, height: 100, width: 100 }
+        : { top: 0, bottom: 0, height: 0, width: 0 };
+    };
+    assert.ok(!doc.querySelector('.threads-history').textContent.includes(words));
+    page.button('Status').click(); await flush();
+    doc.querySelector('[data-summary-row="record:1"] .thread-status-event-copy').click();
+    doc.querySelector('[data-summary-row="record:1"] .thread-status-link').click(); await flush(); await flush();
+    const calls = page.calls('thread_ledger.timeline');
+    assert.deepEqual(calls.filter(frame => frame.anchor_key).map(frame => frame.anchor_key), [
+      [source.happened_at, source.subject_id, source.subject_kind, source.subject_stream],
+    ]);
+    assert.deepEqual(calls.filter(frame => frame.after_key).map(frame => frame.after_key),
+      boundary === 'more' ? [first.next_key] : []);
+    if (boundary === 'more') assert.ok(doc.querySelector('.thread-source-highlight').textContent.includes(words));
+    else {
+      assert.equal(doc.querySelectorAll('.thread-source-highlight').length, 0);
+      assert.match(doc.querySelector('.thread-status-panel').textContent, /Source unavailable/);
+    }
+  });
+}

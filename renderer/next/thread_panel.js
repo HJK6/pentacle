@@ -121,8 +121,15 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
     const exchanges = native && lastShow?.chat && state.latestAccepted && !state.denied && !state.error
       ? state.history.filter(row => homeEntry(row, lastShow.stream_id) && row.fullText && !row.sourceMissing
         && (row.kind === 'input' || row.kind === 'reply')) : [];
+    // Rebuild from this selection on every refresh. Status needs only the exact keys of previews.
+    const compactSources = new Set(state.history.filter(row => row.preview)
+      .map(row => JSON.stringify([row.happenedAt, row.subjectId, row.subjectKind, row.subjectStream])));
+    // The bound Chat opens its own messages from the native transcript, whatever the ledger holds.
+    const chatStream = native && lastShow?.chat ? lastShow.chat.stream_id : null;
     return { generation: summaryGeneration, review, designs, mark, hue: state.context?.hue ?? overview?.hue, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'),
       hasOlder: state.hasOlder, retryHistory: state.retryHistory,
+      isCompactSource: source => compactSources.has(JSON.stringify(sourceKey(source))),
+      isChatSource: source => chatStream !== null && source.subject_stream === chatStream,
       ...(native && { exchanges, homeStream: lastShow?.stream_id }),
       timelineStarted: state.started, timelineComplete: state.timelineComplete, timelineLoading: state.loading, timelineError: !!state.error,
       waiting: overview?.waiting === true || ids.length > 0,
@@ -215,11 +222,14 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
     while (valid()) {
       const before = session.snapshot();
       if (ledgerSourceId(before.history, source)) return true;
-      if (!before.started || !before.nextKey || before.loading || before.error) return false;
+      // Only proof of older rows permits a read. A kept cursor may also mean the end or an unknown.
+      if (!before.started || before.hasOlder !== true || !before.nextKey || before.loading || before.error) return false;
       const cursor = JSON.stringify(before.nextKey);
       await session.loadOlder();
       const after = session.snapshot();
-      if (!valid() || after.error || JSON.stringify(after.nextKey) === cursor) return false;
+      if (!valid() || after.error) return false;
+      // A read that leaves the cursor in place may still have brought the row.
+      if (JSON.stringify(after.nextKey) === cursor) return !!ledgerSourceId(after.history, source);
     }
     return false;
   }
