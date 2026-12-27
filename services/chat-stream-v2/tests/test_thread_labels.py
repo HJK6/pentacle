@@ -109,7 +109,9 @@ def same(page, read, threads):
     """History repeats a question's only thread and a publication's current title."""
     if read["direction"] == "for":
         return read == {"direction": "for", "thread_ids": page.get("thread_ids") or [page["thread_id"]]}
-    return page == {**read, "title": threads[read["thread_id"]]["title"]}
+    thread = threads[read["thread_id"]]
+    color = {"color_key": thread["color_key"]} if thread["home_lane"] else {}
+    return page == {**read, "title": thread["title"], **color}
 
 
 def journey(tmp_path, monkeypatch, body):
@@ -129,7 +131,9 @@ def test_first_classification_preserves_labels_unless_it_replaces_a_link(tmp_pat
         async with scene(h, tmp_path, monkeypatch, prior_tag=prior_tag) as s:
             assert direction(await history(s.reader, include_thread_origins=True))["one"]["thread_id"] == s.first
             expected = {"type": CHANGED, "stream_id": COMPOSITE_CHAT}
-            if not prior_tag:
+            if prior_tag:
+                expected["affected_seqs"] = [s.one]
+            else:
                 expected["refresh_only"] = True
             assert frames(s.reader, s.filing_start) == [expected]
     _run(tmp_path, run, front_desk=True)
@@ -206,6 +210,78 @@ async def rename(s, identity, title):
     return await rpc(s.h, "thread.rename", thread_id=identity, title=title)
 
 
+def test_live_publication_uses_the_same_proof_as_history_per_reader(tmp_path, monkeypatch):
+    async def body(s):
+        key = "publication:" + s.post["publication_key"]
+        expected = direction(await history(s.reader, include_thread_origins=True))[key]
+        assert expected == {"direction": "from", "thread_id": s.first, "title": "First"}
+        await s.settled()
+
+        def delivered(client):
+            return [frame for frame in map(json.loads, client.received)
+                    if frame.get("type") == "chat.event" and frame["event"].get("message_id") == key]
+
+        # The stored event is not a source of display authority. Re-broadcast
+        # through the ordinary fanout with an obsolete value and a scoped peer.
+        plain = next(e for e in await history(s.reader) if e["message_id"] == key)
+        assert "thread_origin" not in plain["raw"]
+        contaminated = {**plain, "raw": {**plain["raw"], "thread_origin": {**expected, "title": "Unverified"}}}
+        await s.h.server.broadcast({"type": "chat.event", "event": contaminated})
+        await s.settled()
+        assert delivered(s.scoped)
+        assert all("thread_origin" not in frame["event"]["raw"] for frame in delivered(s.scoped))
+        for client in (s.reader, s.other):
+            posts = delivered(client)
+            assert len(posts) == 2
+            assert [frame["event"]["raw"].get("thread_origin") for frame in posts] == [expected, expected]
+            assert all(frame.get("thread_origins_v1") is True for frame in posts)
+
+        # A caller cannot transplant a real occurrence onto different content,
+        # or use a marker to bypass projection. Live sends never page history.
+        def no_page(*args):
+            raise AssertionError("History sweep on live send")
+
+        monkeypatch.setattr(s.h.ledger, "read_assistant_thread_origins", no_page)
+        await s.h.server.broadcast({"type": "chat.event", "thread_origins_v1": True,
+                                    "event": {**contaminated, "text": "Different text"}})
+        await s.settled()
+        for client in (s.reader, s.other, s.scoped):
+            last = delivered(client)[-1]
+            assert last["event"]["text"] == "Different text"
+            assert "thread_origins_v1" not in last and "thread_origin" not in last["event"]["raw"]
+
+        # A credential withdrawn while queued cannot share the other viewer's proof.
+        ws = next(w for w, trust in s.h.server._connection_trust.items() if trust.credential_id == s.credential)
+        async with s.h.server._client_send_locks[ws]:
+            await s.h.server.broadcast({"type": "chat.event", "event": contaminated})
+            s.h.server.operator_credential_registry.revoke(s.credential)
+        await s.settled()
+        assert "thread_origin" not in delivered(s.reader)[-1]["event"]["raw"]
+        assert delivered(s.other)[-1]["event"]["raw"]["thread_origin"] == expected
+        assert "thread_origin" not in delivered(s.scoped)[-1]["event"]["raw"]
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_timeout_is_not_a_thread_withdrawal(tmp_path, monkeypatch):
+    async def body(s):
+        key = "publication:" + s.post["publication_key"]
+        expected = await history(s.reader)
+        assert key in direction(await history(s.reader, include_thread_origins=True))
+
+        def expired(*args):
+            raise TimeoutError("Optional read deadline")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(origins, "_annotate", expired)
+            page = await history(s.reader, include_thread_origins=True)
+            final = json.loads(s.reader.received[-1])
+        assert page == expected
+        assert final["type"] == "request_stream_events.ok"
+        assert final.get("thread_origins_incomplete") is True
+        assert key in direction(await history(s.reader, include_thread_origins=True))
+    journey(tmp_path, monkeypatch, body)
+
+
 def test_lead_post_title_only_on_authorized_history(tmp_path, monkeypatch):
     async def body(s):
         key = "publication:" + s.post["publication_key"]
@@ -216,7 +292,7 @@ def test_lead_post_title_only_on_authorized_history(tmp_path, monkeypatch):
         assert live
         scoped = await history(s.scoped, include_thread_origins=True)
         assert any(event["message_id"] == key for event in scoped)
-        for event in ordinary + scoped + live:
+        for event in ordinary + scoped:
             assert not {"thread", "thread_origin"}.intersection(event.get("raw") or {})
         page = direction(await history(s.reader, include_thread_origins=True))
         assert page["one"] == {"direction": "for", "thread_id": s.first}
@@ -270,6 +346,44 @@ async def file(s, lane, expected, **fields):
     return await rpc(s.h, "thread.file", s.desk, thread_id=s.first, home_lane=lane, expected_filing=expected, **fields)
 
 
+@pytest.mark.parametrize("change", ["input", "publication", "merge"])
+def test_one_known_change_never_retires_unrelated_rows(tmp_path, monkeypatch, change):
+    async def body(s):
+        h = s.h
+        post = "publication:" + s.post["publication_key"]
+        notice = {"type": CHANGED, "stream_id": COMPOSITE_CHAT}
+        original = h.store.read_feature
+
+        async def busy_reader(fn, **kwargs):
+            if kwargs.get("deadline_s") == 0.25:
+                raise TimeoutError("Secondary reader busy")
+            return await original(fn, **kwargs)
+
+        if change == "input":
+            monkeypatch.setattr(h.store, "read_feature", busy_reader)
+            _, received = await s.notices(lambda: rpc(
+                h, "tag.remove", none_reason="Correction", subject="operator_message:one",
+                stream=COMPOSITE_CHAT, tag="thread:" + s.first))
+            notice["affected_seqs"] = [s.one]
+        elif change == "publication":
+            _, received = await s.notices(lambda: rpc(
+                h, "tag.add", subject=post, stream=COMPOSITE_CHAT, tag="thread:" + s.second))
+            notice["refresh_only"] = True
+        else:
+            await answered(s)
+            await rpc(h, "thread.lead.clear", s.desk, thread_id=s.first)
+            _, received = await s.notices(lambda: move(s, "merge", "merge"))
+            notice["affected_thread_id"] = s.first
+        page = direction(await history(s.reader, include_thread_origins=True))
+        assert page["two"]["thread_id"] == s.second
+        if change == "merge":
+            assert post not in page
+        else:
+            assert page[post]["thread_id"] == s.first
+        assert received == [[notice], [notice], []]
+    journey(tmp_path, monkeypatch, body)
+
+
 def test_labels_follow_every_change_and_only_names_and_lanes_send_the_notice(tmp_path, monkeypatch):
     async def body(s):
         from _shared.lane_hues import LANE_HUE_KEYS
@@ -316,8 +430,12 @@ def test_labels_follow_every_change_and_only_names_and_lanes_send_the_notice(tmp
             _, received = await s.notices(change)
             assert [len(sent) for sent in received] == [count, count, 0], name
             notice = {"type": CHANGED, "stream_id": COMPOSITE_CHAT}
-            if name in ("rename", "filed", "tag added"):
+            if name == "merged":
+                notice["affected_thread_id"] = s.first
+            if name in ("rename", "filed", "tag added", "undone"):
                 notice["refresh_only"] = True
+            if name == "tag removed":
+                notice["affected_seqs"] = [s.one]
             assert received == [[notice] * count, [notice] * count, []], name
             answer = await read(s.reader, s.one, post, reply)
             assert shows(answer), (name, answer)

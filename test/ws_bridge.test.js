@@ -257,3 +257,20 @@ test('supplemental thread reads recheck the originating sender namespace on resp
     assert.equal(JSON.stringify(a.frames).includes('private source'), false);
   }
 });
+
+test('an interrupted supplemental show does not report withdrawal to a current reader', async () => {
+  for (const error_code of ['thread_ledger_source_unavailable', 'server_overloaded']) {
+    const method = 'thread-ledger:show';
+    let current = true;
+    const bridge = createWsBridge({table:{[method]:{mode:'invoke',async handler(){throw {error_code};}}},
+      logger:{warn(){}},authorizeScopedResponse:()=>current});
+    const socket = fakeSocket('reader');
+    bridge.addSocket(socket);
+    const send = id => bridge.handleMessage(socket,JSON.stringify({id,method,args:['scope','id','composite_v2','refresh']}));
+    await send(1);
+    assert.equal(socket.frames[0].error.code,'thread_read_interrupted');
+    current = false;
+    await send(2);
+    assert.equal(socket.frames[1].error.code,'thread_unavailable');
+  }
+});

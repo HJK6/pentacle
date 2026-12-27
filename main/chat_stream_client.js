@@ -40,8 +40,8 @@ const HISTORY_ANSWERS = new Set(['request_stream_events.chunk', 'request_stream_
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const { nullLimits, validatedLimits, limitsHealthFromFrame } = require('./limits_contract');
 
-// Origin facts are private to an exact authorized history RPC. Ordinary
-// frames and the shared host cache keep the underlying chat event only.
+// Ordinary frames and the shared host cache keep the underlying chat event
+// only. Authorized delivery adds the proof back at the reader boundary.
 // The daemon keeps these copies of an event's source for its own proofs. No renderer reads
 // them, and they are most of a tool result's size.
 const UNREAD_RAW_COPIES = ['source_record', 'legacy_input_events', 'tool_content'];
@@ -1180,7 +1180,7 @@ try {
   }
 
   // `deliver` receives the page for the renderer that asked; without it every renderer gets the page.
-  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins, originsOnly } = {}, deliver = undefined) {
+  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins, originsOnly, atomicThreadOrigins } = {}, deliver = undefined) {
     const stream_id = String(streamId || '');
     const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
     const origins = includeThreadOrigins === true && !generation && this._primaryHistoryStream() === stream_id;
@@ -1188,7 +1188,7 @@ try {
     const originSessionGeneration = this._sessions.find(session => session.stream_id === stream_id)?.session_generation;
     try {
       const reply = await this.requestStreamEventsRaw({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins: origins });
-      if (reply?.ok === false) return reply;
+      if (reply?.ok === false) return { ok: false, error: reply.error };
       const answered = Array.isArray(reply?.events) ? reply.events : [];
       // A row that names no chat is left out, but it still counts for where the page ends.
       const received = answered.filter(event => event?.stream_id);
@@ -1201,7 +1201,8 @@ try {
       const events = received.map(rendererEvent);
       const complete = reply?.complete === true && Array.isArray(reply.events);
       let originEvents;
-      if (origins && complete && socketGeneration === this._socketGeneration && this._primaryHistoryStream() === stream_id
+      const incomplete = reply?.thread_origins_incomplete === true;
+      if (origins && complete && !incomplete && !reply.history_limited && socketGeneration === this._socketGeneration && this._primaryHistoryStream() === stream_id
         && reply.stream_id === stream_id
         && this._sessions.find(session => session.stream_id === stream_id)?.session_generation === originSessionGeneration
         && (!originSessionGeneration || reply.session_generation === originSessionGeneration)
@@ -1215,13 +1216,16 @@ try {
         }));
       }
       const merged = this._mergeStreamEvents(events);
-      // An origin refresh walks pages the renderer already holds; it needs only their origins.
-      if (events.length > 0 && originsOnly !== true) this._forwardFrame({ type: 'stream_events', stream_id, events }, deliver);
+      // A new page and its evidence cross the browser's scope check in one
+      // response. Older pages of the Web app still expect a separate push.
+      const paired = (atomicThreadOrigins ?? origins) === true && originsOnly !== true;
+      if (!paired && events.length > 0 && originsOnly !== true) this._forwardFrame({ type: 'stream_events', stream_id, events }, deliver);
       // A limited answer is short because the daemon held back, not because history ends.
       const limited = reply?.history_limited === true;
       const exhausted = !limited && answered.length < effectiveLimit;
       return { ok: true, stream_id, count: merged, received: answered.length, complete, exhausted,
         nextBeforeDaemonSeq: answered.length ? Math.min(...answered.map(event => Number(event?.daemon_seq)).filter(Number.isFinite)) : null,
+        ...(paired && { events }), ...(origins && incomplete && { threadOriginsIncomplete: true }),
         ...(originEvents && { originEvents }), ...(limited && { historyLimited: true }),
         ...(reply?.session_generation && { sessionGeneration: reply.session_generation }) };
     } catch (err) {
@@ -1738,7 +1742,7 @@ try {
     this._limitsHealth = _validatedLimitsHealth;
   }
 
-  _failHandshake(ws, error) {
+  _failHandshake(ws, error, timedOut = false) {
     if (ws !== this._ws || this._handshakeState === 'failed') return;
     const message = String(error?.code || error?.message || error || 'operator_auth_v2_required');
     this._handshakeState = 'failed';
@@ -1749,7 +1753,7 @@ try {
     this._isAlive = false;
     this._clearWelcomeTimer();
     this._rejectPending(message);
-    this._forwardFrame({ connected: false, error: message });
+    this._forwardFrame({ connected: false, error: message, ...(!timedOut && { threadOriginsDenied: true }) });
     try { ws.terminate(); } catch (_) {}
     this._scheduleReconnect();
   }
@@ -1764,7 +1768,20 @@ try {
   _forwardFrame(msg, emit = this._emitFrame) {
     if (!emit) return;
     const frame = { ...msg, state_version: this._stateVersion };
-    if (frame.type === 'chat.event') frame.event = rendererEvent(frame.event);
+    delete frame.thread_origins_v1;
+    delete frame.threadOriginNamespace;
+    if (frame.type === 'chat.event') {
+      const event = msg.event;
+      frame.event = rendererEvent(event);
+      if (msg.thread_origins_v1 === true && event?.kind === 'ASSIST_TEXT' && !event.client_origin
+        && Number.isSafeInteger(event.daemon_seq) && event.daemon_seq > 0 && typeof event.message_id === 'string' && event.message_id
+        && event.raw?.assistant_composite === true && event.raw.thread_origin?.direction === 'from'
+        && event.stream_id && this._primaryHistoryStream() === event.stream_id
+        && (!event.session_generation || event.session_generation === this._sessions.find(row => row.stream_id === event.stream_id)?.session_generation)) {
+        frame.thread_origins_v1 = true;
+        frame.event = { ...frame.event, raw: { ...frame.event.raw, thread_origin: event.raw.thread_origin } };
+      }
+    }
     if (Array.isArray(frame.events)) frame.events = frame.events.map(rendererEvent);
     delete frame.originEvents;
     emit(frame);
@@ -1834,7 +1851,7 @@ try {
       this._handshakeState = 'await_welcome';
       this._clearWelcomeTimer();
       this._welcomeTimer = setTimeout(() => {
-        this._failHandshake(ws, operatorAuthError('operator_auth_v2_required'));
+        this._failHandshake(ws, operatorAuthError('operator_auth_v2_required'), true);
       }, OPERATOR_AUTH_V2_WELCOME_TIMEOUT_MS);
       this._pendingHandshakeLimitsUpdate = null;
       if (this._socketGeneration > 0) {

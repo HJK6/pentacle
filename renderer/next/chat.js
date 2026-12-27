@@ -93,7 +93,7 @@ const { decorateSendLines, decorateAgentRows } = require('./chat_status');
 const { linkAssistantNames } = require('./lane_links');
 const { promiseMarkers, withPromiseReceipts } = require('./promise_markers');
 const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, rowsFrom } = require('./chat_history');
-const { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceLines, repaintKeepingLines } = require('./thread_sources');
+const { ledgerSourceId, ledgerJumpId, nativeSourceId, renderedSourceRow, paintSourceLines, repaintKeepingLines } = require('./thread_sources');
 
 // Chat views resolve the same bundled renderer from their document. No
 // conversation adapter supplies a renderer or alternate DOM representation.
@@ -435,7 +435,7 @@ function mountChat(host, conversation = {}) {
       paintedSummary = summary; paintedHue = hue;
       holdingPlace(scroller, host, paintFacts);
     },
-    findSource: ledgerRow,
+    findSource: source => renderedSourceRow(host, '', ledgerJumpId(paintedHistory, source)),
     setQuestions, clearQuestions, findQuestion, openQuestion,
     destroy() {
       if (destroyed) return;

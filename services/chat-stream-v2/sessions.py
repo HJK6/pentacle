@@ -1876,6 +1876,12 @@ class Sessions:
         except Exception:
             return [{"kind": "disposition", "status": "unknown"}]
 
+    async def _guard_thread_receiver(self, sid: str) -> None:
+        # Public dispatch takes this same lifecycle lock to create a hold.
+        # Consult the writer while the lock still covers termination and close.
+        if self.hooks.close_blocked is not None and await self.hooks.close_blocked(sid):
+            raise VerbError("thread_receiver_pending", "Waiting for receiver confirmation")
+
     async def close(
         self,
         host: str,
@@ -1897,6 +1903,7 @@ class Sessions:
         guarded: bool = False,
         operator_guard: bool = False,
         automatic: bool = False,
+        explicit_request: bool = False,
     ) -> dict[str, Any]:
         """Serialize one lifecycle operation for this host/session name.
 
@@ -1916,6 +1923,9 @@ class Sessions:
 
         `automatic` marks a close nobody asked for. It only tells the attendance
         check to put the close off when the state of an item is unread.
+
+        `explicit_request` identifies the close verb, including a deferred
+        request. Internal cleanup also uses this method without that verb.
 
         A caller that validated a specific generation (e.g. the reconciler
         self-close sweep, which authorizes a close from a generation-scoped
@@ -2040,6 +2050,7 @@ class Sessions:
                         attribution = {**attribution, "close_warnings": warnings}
                     result = await self._close_locked(
                         host, session_name, reason,
+                        explicit_request=explicit_request,
                         expected_generation=expected_generation, close_kind=close_kind,
                         requires_idle=requires_idle, requires_hidden=requires_hidden,
                         operator_override=operator_override,
@@ -2080,6 +2091,7 @@ class Sessions:
         session_name: str,
         reason: str = "",
         *,
+        explicit_request: bool = False,
         expected_generation: str | None = None,
         close_kind: str = "session_close",
         requires_idle: bool = False,
@@ -2118,6 +2130,7 @@ class Sessions:
         if self.hosts is not None and not self.hosts.is_local(host):
             return await self._close_remote(
                 host, session_name, reason,
+                explicit_request=explicit_request,
                 expected_generation=expected_generation, close_kind=close_kind,
                 requires_idle=requires_idle, requires_hidden=requires_hidden,
                 operator_override=operator_override,
@@ -2154,11 +2167,7 @@ class Sessions:
             if expected_generation is not None and current_generation != expected_generation:
                 return await self._stale_close_result(sid, row)
             expected_generation = current_generation
-        # Ordinary close and handoff both enter here with the same lifecycle
-        # lock public dispatch needs to create a hold. Check on the writer
-        # before any termination. The lock covers the durable close as well.
-        if self.hooks.close_blocked is not None and await self.hooks.close_blocked(sid):
-            raise VerbError("thread_receiver_pending", "Waiting for receiver confirmation")
+        await self._guard_thread_receiver(sid)
         # Hidden-only fence, under the lifecycle lock: fail closed if the
         # authoritative row is no longer hidden (a set_visibility flip after the
         # sweep's pre-lock recheck). Refuse, never kill.
@@ -2555,6 +2564,7 @@ class Sessions:
         session_name: str,
         reason: str,
         *,
+        explicit_request: bool,
         expected_generation: str | None = None,
         close_kind: str = "session_close",
         requires_idle: bool = False,
@@ -2618,6 +2628,10 @@ class Sessions:
         # the authoritative row is no longer hidden. Refuse, never kill.
         if requires_hidden and str((row or {}).get("visibility") or "default") != "hidden":
             return self._visibility_fenced_result(row)
+        # Refuse before any peer I/O, including probes for offline retirement.
+        # A writer rejection after the peer kill would be too late.
+        if explicit_request:
+            await self._guard_thread_receiver(sid)
         manager_close = close_kind == "manager_close"
         pane_gone = False
         if manager_close or allow_absent_pane or guarded:

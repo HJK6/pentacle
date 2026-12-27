@@ -1,4 +1,4 @@
-"""Finite continuation of proven Codex capacity stops on the existing reconcile pass."""
+"""Finite continuation of proven Codex capacity stops on the maintenance timer."""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
@@ -247,7 +247,7 @@ class CapacityRetry:
         await self._transaction(reserve)
 
     async def tick(self):
-        # The reconciler is the only production caller. Coalesce any overlapping sweep.
+        # Coalesce any overlapping sweep.
         if self._tick_running:
             return
         self._tick_running = True

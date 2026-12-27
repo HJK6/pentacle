@@ -146,7 +146,7 @@ def _checked(conn, identity):
     return value == "on" or identity in value.split(",")
 
 
-def guard_close(conn, ledger, identity, actor, *, consent=False):
+def guard_close(conn, ledger, identity, actor, *, consent=False, desk_finish=False):
     """Refuse a finish or merge while the thread's points are unsettled. Runs inside that transaction."""
     from thread_review_events import enabled, guard_home, job
 
@@ -175,14 +175,14 @@ def guard_close(conn, ledger, identity, actor, *, consent=False):
     if not _checked(conn, identity) or not enforcement.enabled(conn):
         return
     try:
-        missing = _missing(conn, ledger, identity, actor)
+        missing = _missing(conn, ledger, identity, actor, review_history=desk_finish)
     except (RetentionError, sqlite3.Error, OSError, KeyError, TypeError) as exc:
         raise ValueError(enforcement.UNAVAILABLE) from exc
     if missing:
         raise ValueError(f"{UNSETTLED}: {identity} " + "; ".join(missing))
 
 
-def _missing(conn, ledger, identity, actor):
+def _missing(conn, ledger, identity, actor, *, review_history=False):
     """What is unsettled. A record that cannot be read would look settled, so each lookup is strict."""
     from thread_status import _history, _rows
     from thread_review_events import enabled
@@ -190,7 +190,7 @@ def _missing(conn, ledger, identity, actor):
     rolling = enabled(conn)
     states = ("open", "parked", "finished") if rolling else ("open", "parked")
     try:
-        if not enforcement.scoped(conn, ledger, identity, states):
+        if not enforcement.scoped(conn, ledger, identity, states, review_history=review_history):
             if rolling:
                 from thread_direct import audience
                 if audience(conn, identity) is None:
@@ -208,7 +208,8 @@ def _missing(conn, ledger, identity, actor):
     missing = []
     if unfiled := points.open_points(seen):
         missing.append("not filed " + ", ".join(point["id"] for point in unfiled))
-    if pending := enforcement.pending(conn, ledger, identity, actor, records, states=states, strict=True):
+    if pending := enforcement.pending(conn, ledger, identity, actor, records, states=states, strict=True,
+                                      review_history=review_history):
         missing.append("messages not saved " + ", ".join(item["source"]["subject_id"] for item in pending))
     record = _record(conn, identity)
     if (unplaced := _unplaced(record, seen)) is not None:

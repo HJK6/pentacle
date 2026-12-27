@@ -57,9 +57,8 @@ async function open(t: Pick<TestContext, 'after'>, count: number, { chats = [CHA
     Object.assign(read, { ok: reply.ok === true && !reply.historyLimited, rows: reply.received ?? 0, bytes: sent + Buffer.byteLength(JSON.stringify(reply)) });
     return structuredClone(reply);
   } };
-  const replace = store.replaceThreadOrigins?.bind(store);
-  store.replaceThreadOrigins = (id: string, page: any) => { origins.push(page && page.length); return replace(id, page); };
   const history = createChatHistory({ store, cc, onChange() { if (repaint) setImmediate(() => history.focus(chats)); }, logger: { warn() {}, info() {} }, inUse,
+    onOriginsChanged: (_id: string, page: any) => origins.push(page && page.length),
     primary: () => primary && store.getState().sessions.find(session => session.stream_id === primary),
     setTimer: (fn: () => void, ms: number) => { timers.push({ at: now + ms, fn }); } });
   // The page renders after every change of the store, and each render names the chats on screen.
@@ -506,13 +505,13 @@ test('a reconnect the page never saw as a drop reads the gap too', async t => {
 
 test('the assistant keeps the labels of all its rows after a small page', async t => {
   const s = await open(t, 30, { primary: CHAT });
-  let shown = 0;
-  s.answers.edit = (frame, asked) => { if (asked.include_thread_origins) shown = s.seqs().length; return frame; };
+  const shown: number[] = [];
+  s.answers.edit = (frame, asked) => { if (asked.include_thread_origins) shown.push(s.seqs().length); return frame; };
   await s.drop(20);
   assert.deepEqual(shape(s.reads), [[16, null, 16], [64, 35, 34]]);
-  assert.equal(s.labels.length, 1);
-  assert.equal(shown, 50, 'the labels are read when their rows are there');
-  assert.equal(s.origins.at(-1), 50, 'the labels of all rows, not of the small page');
+  assert.equal(s.labels.length, 0, 'no duplicate repair for windows the gap walk proved');
+  assert.deepEqual(shown, [30, 46], 'both reads opt in while fetching the page itself');
+  assert.deepEqual(s.origins, [16, 34], 'the two accepted windows cover the whole transcript');
 });
 
 test('the top row of a window stays, wherever new rows come in below it', () => {

@@ -406,7 +406,109 @@ def reconcile_manual_change(conn, parent, after, through, limit, *, probe):
                                           sequence=sequence, probe=probe)
 
 
-def manual_source(conn, parent, identity, *, history=False):
+def _desk_decisions(conn, composite, changes):
+    """Walk successful rebinds back from the live pair to each assignment's exact time."""
+    from store_assistant_binding import RESTORE_ACTOR
+
+    def holder(binding):
+        stream, generation, revision = binding["stream_id"], binding["generation"], binding["revision"]
+        if not stream or not generation or type(revision) is not int or revision < 0:
+            raise ValueError("incomplete desk binding")
+        return stream, generation, revision
+
+    name = composite.config.name
+    pair = holder(composite.owed.binding(conn))
+    if any(b[0] < a[0] for a, b in zip(changes, changes[1:])):
+        return False
+
+    # A daemon restore has no binding_name. Only the exact episode can supply it.
+    audits = conn.execute("""SELECT a.created_at,a.binding_name,a.actor_stream_id,a.actor_generation,
+            a.old_binding_json,a.new_binding_json,r.stream_id AS restored_stream,
+            r.generation AS old_generation,r.last_generation AS new_generation,
+            r.expected_revision AS restored_revision,
+            count(*) OVER (PARTITION BY CASE WHEN json_valid(a.new_binding_json)
+                THEN json_extract(a.new_binding_json,'$.revision') END) AS revision_count
+        FROM v2_assistant_rebind_audit a LEFT JOIN v2_assistant_restore_episode r
+          ON a.binding_name IS NULL AND a.request_id='assistant-restore:' || r.episode_id
+        WHERE a.outcome='ok' AND (a.binding_name=? OR (a.binding_name IS NULL AND r.name=?))
+        ORDER BY a.audit_id DESC""", (name, name))
+    upper = None
+    for audit in audits:
+        boundary = tags.instant(audit["created_at"])
+        if upper is not None and boundary >= upper:
+            return False
+        new = holder(json.loads(audit["new_binding_json"]))
+        old = holder(json.loads(audit["old_binding_json"]))
+        # The oldest required revision can have a second record beyond the end of the walk.
+        if audit["revision_count"] != 1 or new != pair or new[2] != old[2] + 1:
+            return False
+        if audit["binding_name"] is None and (
+                audit["actor_stream_id"] != RESTORE_ACTOR or audit["actor_generation"] != old[1]
+                or new[0] != old[0] or new[1] == old[1]
+                or (audit["restored_stream"], audit["old_generation"], audit["restored_revision"]) != old
+                or audit["new_generation"] != new[1]):
+            return False
+        # Only a strictly later event belongs to this interval. Never guess a tie.
+        while changes and changes[-1][0] > boundary:
+            if changes.pop()[1:] != pair[:2]:
+                return False
+        if not changes:
+            return True
+        if changes[-1][0] == boundary:
+            return False
+        pair, upper = old, boundary
+    return pair[2] == 0 and all(change[1:] == pair[:2] for change in changes)
+
+
+def _reply_successor(conn, ledger, identity, proof, chat):
+    """A v2 request belongs to the thread. It never opens the successor's Chat."""
+    from store_work_lanes import _binding_streams_conn, _is_composite, _protected, _session_conn
+
+    current = thread_leads.current_assignment(conn, identity)
+    if not current:
+        return False
+    previous = (chat["stream_id"], chat["generation"])
+    decisions = []
+    sequence = None
+    for event in conn.execute(f"""SELECT b.sequence,b.operation,b.actor,b.actor_generation,b.created_at,
+            l.previous_stream_id,l.previous_generation,l.lead_stream_id,l.lead_generation
+        FROM v2_thread_events b LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+        LEFT JOIN v2_thread_lead_events l USING(sequence)
+        WHERE b.thread_id=? AND b.sequence>=? AND {thread_leads.BINDING_DECISION}
+        ORDER BY b.sequence""", (identity, proof["position"])):
+        sequence = event["sequence"]
+        target = event["lead_stream_id"], event["lead_generation"]
+        if (event["operation"] != "lead_set" or not all(target)
+                or (event["previous_stream_id"], event["previous_generation"]) != previous
+                or target[0] in (chat["stream_id"], ledger.composite_stream)
+                or thread_direct.reserved_name(target[0]) or thread_direct.membership(conn, target[0])):
+            return False
+        if event["actor"] == thread_resume.ACTOR:
+            if (event["actor_generation"] is not None or target[0] != previous[0]
+                    or target[1] == previous[1]):
+                return False
+        else:
+            if not event["actor_generation"] or target[0] == previous[0]:
+                return False
+            decisions.append((tags.instant(event["created_at"]), event["actor"], event["actor_generation"]))
+        previous = target
+
+    sid, generation = previous
+    if (len(decisions) < 2 or current != dict(stream_id=sid, generation=generation, assignment_sequence=sequence)
+            or not _desk_decisions(conn, ledger.composite, decisions)):
+        return False
+    row = _session_conn(conn, sid)
+    return bool(row and row["provider"] in {"codex", "claude"} and row["pane_status"] == "pane_alive"
+                and row["visibility"] in {"default", "visible", "hidden"}
+                and not row["offline_since_ts"] and not row["presumed_dead_at"]
+                and not _is_composite(row) and not _protected(row) and not row["_fd_backend"]
+                and sid not in _binding_streams_conn(conn, ledger.composite._env_binding())
+                and not thread_leads.handoff_in_flight(conn, sid, generation)
+                and thread_leads.seat_active(conn, sid, generation)
+                and thread_leads.lead_may_read(conn, sid, generation, identity))
+
+
+def manual_source(conn, parent, identity, *, history=False, reply_ledger=None):
     chat = _plus(conn, identity)
     if not chat or thread_direct.membership(conn, chat["stream_id"]):
         return False
@@ -428,7 +530,17 @@ def manual_source(conn, parent, identity, *, history=False):
         (*chat["stream_id"].split(":", 1), chat["generation"], proof["happened_at"])).fetchone()
     original = dict(stream_id=proof["lead_stream_id"], generation=proof["lead_generation"])
     lead = thread_resume.successor(conn, identity, proof["position"], original)
-    return closed and lead and _live_lead(conn, parent, identity, lead)
+    if not closed:
+        return False
+    if lead:
+        return _live_lead(conn, parent, identity, lead)
+    if reply_ledger is None:
+        return False
+    try:
+        return _reply_successor(conn, reply_ledger, identity, proof, chat)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        # Incomplete or malformed authority history cannot support a transfer.
+        return False
 
 
 def register_existing(conn, item, binding):

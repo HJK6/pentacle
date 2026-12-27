@@ -204,7 +204,7 @@ class AssistantRestore:
             return True
 
     async def tick(self) -> None:
-        """Reconciler callback: never blocks the reconcile pass.
+        """Start at most one restore attempt per maintenance tick.
 
         A resume waits for the seat's boot-ready proof (up to minutes), so the
         work runs in one tracked background task; a pass that finds it still
@@ -223,7 +223,7 @@ class AssistantRestore:
     async def _run(self, trigger: str) -> None:
         try:
             await self.advance(trigger)
-        except Exception:  # noqa: BLE001 - a restore crash must not break the reconciler
+        except Exception:  # noqa: BLE001 - report failures from the background task
             log.exception("assistant restore pass failed name=%s", self.name)
 
     async def drain(self) -> None:

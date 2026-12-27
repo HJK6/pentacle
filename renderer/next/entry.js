@@ -202,16 +202,24 @@ const assistantLabels = createAssistantThreadLabels({ cc,
   primary: () => assistantSession()?.stream_id, items: assistantItems, visibleItems: visibleAssistantItems, onChange: paintAssistantLabels,
   nativeAvailable: binding => visibleChats().some(row => row.stream_id === binding.stream_id && row.session_generation === binding.generation),
   seats: () => visibleChats().map(row => `${row.stream_id} ${row.session_generation} ${row.display_name || row.title}`).sort().join('\n'),
-  onDenied: () => historyReads.fenceOrigins(),
-  onScopeLost: () => { clearAssistantQuote(); void checkReplyAccount(); },
+  onDenied: id => historyReads.denyThread(id),
+  onScopeLost: () => { historyReads.loseOrigins(); mountThreadPopover.retireScope(); void checkReplyAccount(); },
 });
 let refreshAssistantBrowse = false;
 const historyReads = createChatHistory({ cc, store, primary: assistantSession,
   inUse: () => state.layout.last === 'assistant' ? assistantSession()?.stream_id : state.layout[state.layout.last],
-  onOriginsChanged: (id, evidence) => {
-    if (evidence === null) { assistantLabels.clear(); clearAssistantQuote(); refreshAssistantBrowse = true; }
+  readerCurrent: assistantLabels.readerCurrent,
+  onRefresh: () => { assistantLabels.suspend(); refreshAssistantBrowse = true; },
+  onOriginsChanged: (id, evidence, order, withdrawal) => {
+    if (withdrawal) {
+      assistantLabels.acceptHistory(id, [], order);
+      if (assistantQuote) {
+        const [, , parent, thread, , answer] = JSON.parse(assistantQuote.key);
+        if (thread === withdrawal.threadId || withdrawal.sequences?.has(parent) || withdrawal.sequences?.has(answer)) clearAssistantQuote();
+      }
+    } else if (evidence === null) { assistantLabels.clear(); clearAssistantQuote(); refreshAssistantBrowse = true; }
     else {
-      assistantLabels.acceptHistory(id, evidence);
+      assistantLabels.acceptHistory(id, evidence, order);
       const refresh = refreshAssistantBrowse;
       refreshAssistantBrowse = false;
       void assistantLabels.request(refresh);
@@ -545,8 +553,6 @@ function disconnectLocalThreads(namespace, revoked) {
       for (const record of records.values()) record.pictures?.drop(record.pictures.items);
     }
   }
-  assistantLabels.clear();
-  clearAssistantQuote();
 }
 const addressedDrafts = new Map();
 const addressNotice = node('div', 'assistant-thread-address-error', assistantComposer);
@@ -586,6 +592,8 @@ function checkReplyAccount() { if (sentReplies.size || addressedThread) void ask
 async function askAccount() {
   let scope = null;
   try { scope = await cc.threadScopeGet?.(); } catch (_) { return; }
+  if (scope && !assistantLabels.readerCurrent(scope.namespace)) historyReads.loseOrigins();
+  if (scope === null && cc.webConnectionState?.()?.open !== false && assistantLabels.labels().size) historyReads.loseOrigins();
   if (!scope) return;
   drafts.name(scope.namespace);
   releaseReplies(reply => reply.scope.namespace !== scope.namespace);
@@ -732,17 +740,26 @@ async function addressAssistantReply(id, messageId) {
   const failed = () => {
     if (ticket !== addressRevision) return;
     showAddressNotice('Thread unavailable. Select it again.');
-    assistantLabels.clear(); void assistantLabels.request(true);
+    assistantLabels.suspend(id); void assistantLabels.request(true);
   };
   if (usesHomeComposer()) { if (messageId) addressHomeReply(label, messageId); else failed(); return; }
   const home = assistantSession()?.stream_id;
   let start, route;
   try {
     start = await cc.threadScopeGet();
-    if (!sameScope(start, label.scope)) { failed(); return; }
-    route = replyRoute(decodeThreadShow(await cc.threadShow(start.namespace, id, 'composite_v2', 'refresh'), id), id);
-    if (!sameScope(start, await cc.threadScopeGet())) { failed(); return; }
-  } catch (_) { failed(); return; }
+    if (!sameScope(start, label.scope)) { failed(); void assistantLabels.checkScope(); return; }
+    const show = decodeThreadShow(await cc.threadShow(start.namespace, id, 'composite_v2', 'refresh'), id);
+    if (!sameScope(start, await cc.threadScopeGet())) { failed(); void assistantLabels.checkScope(); return; }
+    if (ticket !== addressRevision || assistantLabels.labels().get(id) !== label) return;
+    if (!show || show.canonical_thread_id !== id || show.merged_into !== null || show.state === 'unregistered' || !show.filing) {
+      assistantLabels.withdraw(id); failed(); return;
+    }
+    route = replyRoute(show, id);
+  } catch (error) {
+    if (ticket === addressRevision && assistantLabels.labels().get(id) === label && error?.code === 'thread_unavailable')
+      assistantLabels.withdraw(id);
+    failed(); return;
+  }
   if (ticket !== addressRevision || assistantSession()?.stream_id !== home) return;
   if (usesHomeComposer() || assistantLabels.labels().get(id) !== label || !route || JSON.stringify(route) !== JSON.stringify(label.route)) { failed(); return; }
   if (recordingInTheWay()) return; // Started during the lookup.
@@ -1923,16 +1940,17 @@ questionsControl.mountCard(questionsFace, { onClose: () => setLanesVisible(false
 store.subscribe(() => { questionsControl.update({ sessions: sessions() }); render(); checkSentReplies(); });
 laneListeners.add(() => {
   questionsControl.update({ inventory: laneInventory }); lanesControl?.render();
-  if (!laneInventoryCurrent) historyReads.invalidateOrigins();
-  else assistantLabels.inventoryChanged();
+  if (laneInventoryCurrent) assistantLabels.inventoryChanged();
   render();
 });
 mountThreadPopover.subscribeBrowse?.(assistantLabels.browseChanged);
 laneReads.subscribe(() => render());
 let recoveryEpoch = null; let recoveryPending = false; let readySignals = 0;
 cc.onChatStreamFrame(frame => {
+  if (frame?.threadOriginsDenied) historyReads.loseOrigins();
+  else if (frame?.type === '__reconnect' || frame?.connected === false) assistantLabels.suspend();
   beforeStoreFrame(frame);
-  store.applyFrame(frame);
+  if (frame?.type !== 'chat.event' || !historyReads.applyLive(frame)) store.applyFrame(frame);
   applyLaneFrame(frame);
   const reconnected = frame?.type === '__reconnect';
   if (reconnected || (frame?.connected === false && !laneConnection.connected)) earlierAssistantReader?.close();
@@ -1940,17 +1958,12 @@ cc.onChatStreamFrame(frame => {
   historyReads.setConnected(laneConnection.connected);
   if (reconnected) historyReads.reconnected();
   if (frame?.type === 'assistant.thread_origins.changed') {
-    historyReads.invalidateOrigins(frame.stream_id, frame.refresh_only === true);
+    historyReads.invalidateOrigins(frame.stream_id, frame.refresh_only === true, frame);
     threadsControl?.refreshReview?.();
     activeThread?.refreshReview?.();
   }
   if (frame?.type === 'session.inventory') void assistantLabels.sessionsChanged();
-  if (frame?.type === 'pong' && assistantLabels.labels().size) {
-    const scope = assistantLabels.scope();
-    void cc.threadScopeGet?.().then(current => {
-      if (assistantLabels.scope() === scope && !sameScope(scope, current)) historyReads.invalidateOrigins();
-    }).catch(() => historyReads.invalidateOrigins());
-  }
+  if ((frame?.type === 'pong' || reconnected) && assistantLabels.labels().size) void assistantLabels.checkScope();
 
   questionNotifications.frame(frame);
   questionsControl?.assetFrame(frame);
@@ -1982,7 +1995,9 @@ async function loadSnapshot() {
     }
     if (snapshot?.connected && recoveryEpoch !== null && current?.epoch === recoveryEpoch) {
       const unresolved = Object.values(store.getState().optimisticSends || {}).filter(send => ['queued','dispatched','indeterminate'].includes(send.status));
-      for (const id of new Set(unresolved.map(send => send.stream_id))) { const result = await cc.requestStreamEvents({ streamId:id, limit:1 }); if (!result?.ok) return; }
+      for (const id of new Set(unresolved.map(send => send.stream_id))) {
+        if (!(await historyReads.recoverSend(id))?.ok) return;
+      }
       if (cc.webConnectionState?.()?.epoch === recoveryEpoch) {
         store.webHostReady?.(recoveryEpoch); recoveryEpoch = null;
         const restore = reconnectThread; reconnectThread = null;
@@ -2000,6 +2015,8 @@ async function loadSnapshot() {
 }
 cc.onDisconnect?.(({ epoch, localNamespace, revoked }) => {
   chatWindow.clearMarkers();
+  if (revoked) historyReads.loseOrigins();
+  else assistantLabels.suspend();
   if (localNamespace) disconnectLocalThreads(localNamespace, revoked);
   // A label over the assistant composer waits for the reconnect: only another account ends it.
   if (addressedThread && !addressedThread.messageId) refuseAddress(addressedThread);

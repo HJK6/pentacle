@@ -114,6 +114,15 @@ each scan, and removed folders leave the cache. Missing/ambiguous observations
 retain the existing 300-second settle default (`WORK_INDEX_SETTLE_S`). Sweep
 duration is logged as `work index phase=worktree_sweep duration_s=...`.
 
+## Periodic maintenance
+
+Pin drift, capacity retries, account checks, queued sends and configured desk
+restore run in sequence even while session reconciliation is still in progress.
+The first round starts with the background tasks. Each round waits
+`PENTACLE_RECONCILER_INTERVAL_S` (default 60 seconds) before the next.
+`--disable-reconciler` also disables these periodic checks. Queued sends
+still respond to commit events.
+
 ## Private configuration
 
 `PENTACLE_MACHINES_FILE` selects a private machine JSON file; `PENTACLE_MACHINES_JSON` supplies the same shape inline. [machines.example.json](machines.example.json) demonstrates a single local machine. Set executable locations and working directories for your machine. `projects_root` must point to the actual Claude `.claude/projects` directory. A daemon's `--local-host` must match its machine name and the host used by clients.
@@ -256,6 +265,13 @@ the key because a successful tmux send does not prove that the provider stopped
 its turn. Installed mobile clients that lack selected-generation propagation
 receive `generation_required` for remote targets until their separate client
 release; this daemon release does not claim mobile remote interrupt support.
+
+## Closing a thread receiver
+
+If a thread message still awaits receiver confirmation, an explicit `close`
+returns `thread_receiver_pending` and leaves the seat open. The daemon checks
+before contacting a remote host, even for an operator-confirmed close.
+Wait for delivery confirmation before retrying the close.
 
 ## Approved close deferral
 

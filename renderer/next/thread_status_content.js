@@ -174,7 +174,11 @@ function renderThreadStatusContent(root, model, {
     const dot = node('span', 'thread-status-dot');
     dot.setAttribute('aria-hidden', 'true');
     if (isObjective) { dot.className += ' is-objective'; dot.append(objectiveMark(doc)); }
-    const toggle = row.reason || row.source;
+    const direct = row.source?.subject_kind === 'direct_message' || row.source?.subject_kind === 'direct_reply';
+    // An older Status response can omit availability. Keep its exact lookup unless the loaded row is compact.
+    const showSource = row.source && (!direct || model.isChatSource?.(row.source)
+      || (row.source.full_text !== false && !model.isCompactSource?.(row.source)));
+    const toggle = row.reason || showSource;
     const copy = item.question
       ? button('thread-status-event-copy', '', () => onQuestion(item.question.id))
       : toggle ? button('thread-status-event-copy', '', () => onToggle(item.key))
@@ -189,7 +193,7 @@ function renderThreadStatusContent(root, model, {
     if (isOpen && toggle) {
       const detail = node('div', 'thread-status-event-detail');
       if (row.reason) detail.append(node('p', '', row.reason));
-      if (row.source) detail.append(button('thread-status-link', 'Show in thread', () => onSource(row.source)));
+      if (showSource) detail.append(button('thread-status-link', 'Show in thread', () => onSource(row.source)));
       element.append(detail);
     }
     if (availableDesign) {

@@ -11,6 +11,13 @@ function ledgerSourceId(entries, source) {
   const key = threadChatEntryKey(matches[0]);
   return entries.filter(row => threadChatEntryKey(row) === key).length === 1 ? key : null;
 }
+// Status jumps only to a direct row that is full now. A compact one still carries its fact line.
+function ledgerJumpId(entries, source) {
+  const { threadChatEntryKey } = require('./chat');
+  const key = ledgerSourceId(entries, source);
+  const direct = source.subject_kind === 'direct_message' || source.subject_kind === 'direct_reply';
+  return key && direct && entries.find(row => threadChatEntryKey(row) === key).preview ? null : key;
+}
 function nativeSourceId(items, stream, source) {
   if (source.subject_stream !== stream) return null;
   const matches = items.filter(item => {
@@ -137,4 +144,4 @@ function repaintKeepingLines(host, repaint) {
     last.set(line.dataset.after, line);
   }
 }
-module.exports = { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceLines, repaintKeepingLines };
+module.exports = { ledgerSourceId, ledgerJumpId, nativeSourceId, renderedSourceRow, paintSourceLines, repaintKeepingLines };

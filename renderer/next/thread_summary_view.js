@@ -19,7 +19,8 @@ function mountThreadStatus(root, { head, body, onOpen = () => {}, onFilter = () 
   const attention = node('span', 'thread-status-chip-attention'); attention.setAttribute('aria-hidden', 'true');
   const cross = node('span', 'thread-status-chip-close', '×'); cross.setAttribute('aria-hidden', 'true');
   chip.append(attention, node('span', '', 'Status'), cross);
-  (head || root.querySelector('header') || root).append(chip);
+  const header = head || root.querySelector('header') || root;
+  header.insertBefore(chip, header.querySelector(':scope > button[aria-label="Close"]'));
   const panel = node('aside', 'thread-status-panel'); panel.setAttribute('aria-label', 'Thread status');
   const tools = node('div', 'thread-status-tools');
   const backButton = button('thread-status-link', '‹ Back', () => back());

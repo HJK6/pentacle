@@ -68,7 +68,16 @@ async def test_clean_return_before_shutdown_emits_fact_without_traceback(caplog)
 
 @pytest.mark.asyncio
 async def test_shutdown_cancellation_emits_nothing(caplog):
-    sink, watch, task = await _watched("outbound-notices", asyncio.Event().wait())
+    await _assert_shutdown_cancellation_emits_nothing(caplog, "outbound-notices")
+
+
+@pytest.mark.asyncio
+async def test_maintenance_shutdown_cancellation_emits_nothing(caplog):
+    await _assert_shutdown_cancellation_emits_nothing(caplog, "maintenance")
+
+
+async def _assert_shutdown_cancellation_emits_nothing(caplog, name):
+    sink, watch, task = await _watched(name, asyncio.Event().wait())
     with caplog.at_level(logging.INFO, logger="chat_streamd_v2.feature_task_watch"):
         await asyncio.sleep(0)
         task.cancel()

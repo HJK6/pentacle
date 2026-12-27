@@ -753,6 +753,40 @@ def _message_count(conn, ledger, identity, actor, frontier, saved_at):
         return None
 
 
+def _combined_direct(conn, identity, role, subjects):
+    return (role == "operator" and any(s[0] in {"direct_message", "direct_reply"} for s in subjects)
+            and len(registry.thread_source_ids(conn, identity)) > 1)
+
+
+def _display_source(source, combined):
+    # Reserve the larger boolean before fitting the frame. Only confirmation
+    # on a fresh snapshot may turn it on. Never modify the saved reference.
+    if combined and source and source["subject_kind"] in {"direct_message", "direct_reply"}:
+        return dict(source, full_text=False)
+    return source
+
+
+def _confirm_links(conn, ledger, identity, auth, records, rows):
+    from thread_public_append import timeline_reader
+
+    try:
+        read_body = timeline_reader(conn, ledger, identity, auth)
+    except SOURCE_ERRORS:
+        return
+    available = {}
+    for record in records:
+        source = record and record["source"]
+        if not source or "full_text" not in source:
+            continue
+        subject = tuple(source[field] for field in SOURCE_FIELDS)
+        if subject not in available:
+            try:
+                available[subject] = isinstance(read_body(rows[subject]), str)
+            except SOURCE_ERRORS:
+                available[subject] = False
+        source["full_text"] = available[subject]
+
+
 def read(conn, ledger, args, role, actor, generation, auth):
     from server import WS_MAX_SIZE
 
@@ -769,6 +803,7 @@ def read(conn, ledger, args, role, actor, generation, auth):
     subjects = {tuple(record["source"][field] for field in SOURCE_FIELDS)
                 for record in records if record["source"] is not None}
     resolved = _resolve_sources(conn, ledger, identity, actor, subjects)
+    combined = _combined_direct(conn, identity, role, subjects)
     visible = {}
     for record in records:
         source = record["source"]
@@ -776,7 +811,7 @@ def read(conn, ledger, args, role, actor, generation, auth):
             subject = tuple(source[field] for field in SOURCE_FIELDS)
             if resolved.get(subject) != source:
                 continue
-        item = dict(record)
+        item = dict(record, source=_display_source(source, combined))
         if item["kind"] == "decision":
             item["active"] = item["sequence"] not in superseded
         visible[item["sequence"]] = item
@@ -855,9 +890,15 @@ def confirm(conn, ledger, identity, role, actor, generation, auth, result):
             source = record["source"]
             subject = tuple(source[field] for field in SOURCE_FIELDS)
             sources[subject] = source
-    verified = _resolve_sources(conn, ledger, identity, actor, sources)
-    if any(verified.get(subject) != saved for subject, saved in sources.items()):
-        raise ValueError("thread_status_source_unavailable")
+    combined = _combined_direct(conn, identity, role, sources)
+    rows = {tuple(row[field] for field in SOURCE_FIELDS): row
+            for row in _rows(conn, identity, actor, subjects=list(sources))}
+    for subject, saved in sources.items():
+        row = rows.get(subject)
+        if not row or _display_source(_resolve_row(conn, ledger, identity, actor, row), combined) != saved:
+            raise ValueError("thread_status_source_unavailable")
+    if combined:
+        _confirm_links(conn, ledger, identity, auth, records, rows)
     if result.get("remaining_work_sources"):
         import thread_remaining
         from thread_review_events import enabled, visible as reviewable

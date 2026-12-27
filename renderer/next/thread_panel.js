@@ -4,6 +4,7 @@ const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/thre
 const { createImageAttachments } = require('./image_attachments');
 const { acceptedDesigns, reviewDesign, retainedScreens } = require('./thread_design');
 const { ledgerSourceId } = require('./thread_sources');
+const { validTime } = require('./thread_timeline_key');
 const { createThreadSummarySession } = require('./thread_summary_session');
 const { decodeThreadSource, sourceKey } = require('../../pentacle-chat-core/src/services/threadSummary.ts');
 const { readRolling, createReviewActions } = require('./thread_review');
@@ -30,6 +31,18 @@ const readDenied = value => ['thread_unavailable', 'thread_ledger_unauthorized',
 const bindingPair = value => [value?.stream_id, value?.generation];
 const filingBindingKey = show => show && JSON.stringify([show.state, bindingPair(show.lead), bindingPair(show.chat),
   bindingPair(show.append_target ?? show.lead), show.lead_qualifies]);
+
+// Only the contextual show can supply text. No timeline or read-state inference.
+function quietRecap(show) {
+  const recap = show.rolling.recap;
+  const text = value => typeof value === 'string' && !!value.trim();
+  if (show.state !== 'open' || show.waiting || show.waiting_for_operator?.length || show.held?.length
+    || show.rolling.hold || show.rolling.proposal || show.rolling.question_ids.length
+    || !text(recap?.revision) || !text(recap.summary) || typeof recap.owner !== 'string' || typeof recap.next !== 'string'
+    || !Array.isArray(recap.sources) || !recap.sources.length || !recap.sources.every(source =>
+      text(source?.subject_kind) && text(source.subject_stream) && text(source.subject_id) && validTime(source.happened_at))) return;
+  return { revision: recap.revision, summary: recap.summary, owner: recap.owner, next: recap.next };
+}
 
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
 function questionIds(show) {
@@ -65,6 +78,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
   let questionRows = [], questionShow = null, questionEpoch = 0, questionReadKey = null, catalog = null, catalogEpoch = 0, hiddenDesigns = new Set();
   let actionEpoch = 0, summaryGeneration = 0, questionPending = null;
   let summaryBinding = null, reviewNotice = null;
+  let recapBinding = null, recapShow = null;
   const selectedAuthorized = id => {
     const selected = boundary.current();
     const connection = cc.webConnectionState?.();
@@ -84,6 +98,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
     onChange: () => publishSummary(),
   });
   function clearSummary(id = null) {
+    recapBinding = recapShow = null;
     questionRows = []; questionShow = null; questionReadKey = null; questionEpoch++; questionPending = null; summaryBinding = null;
     catalog = null; catalogEpoch++; hiddenDesigns.clear(); actionEpoch++; summaryGeneration++;
     summarySession.clear(id);
@@ -96,15 +111,25 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
     const facts = !state.denied && selectedAuthorized(state.selected) && readRolling(questionShow);
     const origin = view?.pendingOrigin?.();
     const notice = reviewNotice?.id === state.selected ? reviewNotice?.message : null;
+    const recap = facts && !state.historyHidden && !state.error && !overview?.waiting
+      && recapShow?.thread_id === state.selected && recapShow === questionShow && quietRecap(recapShow);
     const review = facts?.hold || facts?.proposal || notice || origin
-      ? { hold: facts?.hold, proposal: facts?.proposal, ...origin, notice, sendReview: summaryActions.sendReview } : undefined;
+      ? { hold: facts?.hold, proposal: facts?.proposal, ...origin, notice, sendReview: summaryActions.sendReview }
+      : recap ? { recap } : undefined;
     const designs = acceptedDesigns(state.history, catalog).filter(candidate => !hiddenDesigns.has(JSON.stringify([candidate.questionId, candidate.revisionId])));
     const mark = overview?.mark ?? (state.selected && selectedAuthorized(state.selected) ? threadMarks([state.selected]).get(state.selected) : undefined);
     const exchanges = native && lastShow?.chat && state.latestAccepted && !state.denied && !state.error
       ? state.history.filter(row => homeEntry(row, lastShow.stream_id) && row.fullText && !row.sourceMissing
         && (row.kind === 'input' || row.kind === 'reply')) : [];
+    // Rebuild from this selection on every refresh. Status needs only the exact keys of previews.
+    const compactSources = new Set(state.history.filter(row => row.preview)
+      .map(row => JSON.stringify([row.happenedAt, row.subjectId, row.subjectKind, row.subjectStream])));
+    // The bound Chat opens its own messages from the native transcript, whatever the ledger holds.
+    const chatStream = native && lastShow?.chat ? lastShow.chat.stream_id : null;
     return { generation: summaryGeneration, review, designs, mark, hue: state.context?.hue ?? overview?.hue, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'),
       hasOlder: state.hasOlder, retryHistory: state.retryHistory,
+      isCompactSource: source => compactSources.has(JSON.stringify(sourceKey(source))),
+      isChatSource: source => chatStream !== null && source.subject_stream === chatStream,
       ...(native && { exchanges, homeStream: lastShow?.stream_id }),
       timelineStarted: state.started, timelineComplete: state.timelineComplete, timelineLoading: state.loading, timelineError: !!state.error,
       waiting: overview?.waiting === true || ids.length > 0,
@@ -197,11 +222,14 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
     while (valid()) {
       const before = session.snapshot();
       if (ledgerSourceId(before.history, source)) return true;
-      if (!before.started || !before.nextKey || before.loading || before.error) return false;
+      // Only proof of older rows permits a read. A kept cursor may also mean the end or an unknown.
+      if (!before.started || before.hasOlder !== true || !before.nextKey || before.loading || before.error) return false;
       const cursor = JSON.stringify(before.nextKey);
       await session.loadOlder();
       const after = session.snapshot();
-      if (!valid() || after.error || JSON.stringify(after.nextKey) === cursor) return false;
+      if (!valid() || after.error) return false;
+      // A read that leaves the cursor in place may still have brought the row.
+      if (JSON.stringify(after.nextKey) === cursor) return !!ledgerSourceId(after.history, source);
     }
     return false;
   }
@@ -560,6 +588,12 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
             filingBinding = signature; filingBindingTicket = filingTicket;
             const previousQuestions = questionMembership(questionShow);
             questionShow = decoded ? result : null;
+            // Keep the existing note mounted during revalidation only when
+            // the accepted binding and the entire projection are unchanged.
+            const unchanged = recapShow?.rolling?.recap
+              && JSON.stringify(recapShow.rolling.recap) === JSON.stringify(questionShow?.rolling?.recap);
+            recapShow = filingTicket === filingShowEpoch && signature && signature === recapBinding
+              && (filingOnly || unchanged) ? questionShow : null;
             if (selectedAuthorized(payload.thread_id)) {
               publishSummary();
               if (previousQuestions !== questionMembership(questionShow)) void refreshQuestions();
@@ -620,6 +654,12 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
             selectionLocked = true;
             onBinding?.(payload.thread_id, binding.chat, result.promise_receipts);
           }
+          if (filingTicket === filingShowEpoch && questionShow === result) {
+            const verified = native ? binding.chat : !result.chat && !binding.change;
+            recapBinding = verified ? signature : null;
+            recapShow = recapBinding ? result : null;
+            if (result.rolling?.recap) publishSummary();
+          }
         }
         return result;
       }
@@ -638,6 +678,12 @@ async function mountThreadPanel(host, { cc, boundary, questionController, review
       // Its result must not revoke the newer read's facts or selection.
       const olderShow = factsTicket !== null && factsAcceptedShow?.ticket > factsTicket;
       if (!disposed && !superseded && !olderShow && (filingTicket === null || filingTicket >= filingBindingTicket)) {
+        // Keep the question controller intact on a failed refresh. A late
+        // success from an older request cannot restore this revision.
+        if (showRequest && filingTicket === filingShowEpoch && now.threadId === payload.thread_id) {
+          recapShow = null;
+          publishSummary();
+        }
         if (factsTicket !== null && factsTicket === factsShowEpoch) {
           factsAcceptedShow = null; session.invalidateDetailFacts();
         }

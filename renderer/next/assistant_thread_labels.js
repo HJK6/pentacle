@@ -3,7 +3,7 @@
 const { decodeThreadShow, hasThreadAppendTarget } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { canWriteThreadRecord } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMarks.ts');
-const { filingHue } = require('./thread_filing');
+const { filingHue, laneHue } = require('./thread_filing');
 const { readThreadContext } = require('./threads_read_model');
 
 const sameScope = (a, b) => !!a?.namespace && a.namespace === b?.namespace && a.connectionGeneration === b?.connectionGeneration;
@@ -37,7 +37,9 @@ function targets(items) {
 }
 
 async function readOrNull(read) {
-  try { return await read(); } catch (_) { return null; }
+  try { return await read(); } catch (error) {
+    return ['thread_read_timeout', 'disconnected'].includes(error?.code) ? undefined : null;
+  }
 }
 
 function unavailable(row) {
@@ -50,49 +52,74 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
   visibleItems = (_id, rows) => rows, nativeAvailable = () => true, seats = () => '', onDenied = () => {}, onScopeLost = () => {} }) {
   let labels = new Map(), epoch = 0, pending = null, wanted = false, refresh = false;
   let scope = null, browseRevision = 0, labelledSeats = null, checkingScope = false;
-  let viewport = null, readAllVisible = false;
+  let viewport = null, readAllVisible = false, namespace;
   const titles = new Map();
   function publish(next) { labels = next; onChange(); }
+  function readerCurrent(value) {
+    if (value === undefined) return true; // Older hosts have no namespace on the frame.
+    if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) return false;
+    namespace ||= value;
+    return value === namespace;
+  }
+  // Pause capabilities immediately. An interrupted check says nothing about
+  // a name already authorized for this reader.
+  function suspend(threadId) {
+    epoch++;
+    const next = new Map(labels);
+    let changed = false;
+    for (const [id, label] of labels) {
+      if ((threadId && id !== threadId) || (!label.writable && !label.scope && !label.route)) continue;
+      next.set(id, { ...label, writable: false, route: null, scope: null });
+      changed = true;
+    }
+    if (changed) publish(next);
+  }
   function clear() {
     epoch++; titles.clear(); wanted = false; refresh = false; scope = null;
     viewport = null; readAllVisible = false;
     if (labels.size) publish(new Map());
   }
-  function withdraw(id) {
+  function withdraw(id, explicit = false) {
     const known = titles.delete(id);
     const next = new Map(labels);
     if (next.delete(id)) publish(next);
-    else if (!known) return;
-    onDenied();
+    else if (!explicit && !known && !targets(items(primary())).has(id)) return;
+    onDenied(id);
   }
   function loseAccess() {
     const hadLabels = labels.size || titles.size;
     clear();
-    if (hadLabels) { onDenied(); onScopeLost(); }
+    if (hadLabels || items(primary()).some(row => row.threadOrigin)) onScopeLost();
   }
-  function acceptHistory(id, evidence = []) {
+  function acceptHistory(id, evidence = [], order = 0) {
     if (id !== primary()) return;
     // Only the reducer's accepted rows carry this evidence. Show the link
     // immediately, independently of the slower check for a reply route.
-    epoch++;
+    // A scoped withdrawal repaints from the remaining rows without
+    // cancelling an independent denial already in flight.
+    if (evidence.length) epoch++;
     const rows = items(id), linked = targets(rows);
     const page = new Set(evidence.map(row => row.daemon_seq).filter(Number.isSafeInteger));
-    const named = new Set();
+    const named = new Set(), colorsRemoved = new Set();
     for (const { threadOrigin: origin, daemonSeq } of rows) {
       if (origin?.direction !== 'from' || !origin.title) continue;
       named.add(origin.threadId);
       // Paging elsewhere must not restore a previously withdrawn name.
-      if (page.size ? page.has(daemonSeq) : evidence.length) titles.set(origin.threadId, origin.title);
+      if ((page.size ? page.has(daemonSeq) : evidence.length) && !(titles.get(origin.threadId)?.order > order)) {
+        if (!origin.colorKey && titles.get(origin.threadId)?.hue) colorsRemoved.add(origin.threadId);
+        titles.set(origin.threadId, { title: origin.title, hue: origin.colorKey && laneHue(origin.colorKey), order });
+      }
     }
     const next = new Map([...labels].filter(([key]) => linked.has(key)));
     for (const key of titles.keys()) if (!named.has(key)) {
       titles.delete(key);
       next.delete(key);
     }
-    for (const [key, title] of titles) {
+    for (const [key, { title, hue }] of titles) {
       const existing = next.get(key);
-      if (existing?.title !== title)
-        next.set(key, { id: key, title, mark: existing?.mark || threadMarks([key]).get(key), hue: existing?.hue || '', writable: false });
+      const color = colorsRemoved.has(key) ? 'neutral' : hue || existing?.hue || '';
+      if (existing?.title !== title || existing?.hue !== color)
+        next.set(key, { id: key, title, mark: existing?.mark || threadMarks([key]).get(key), hue: color, writable: false });
     }
     publish(next);
   }
@@ -102,7 +129,7 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
     const inventory = getInventory(), next = new Map(labels);
     let changed = false;
     for (const [id, label] of labels) {
-      if (!label.filing) continue;
+      if (!label.filing || titles.get(id)?.hue || !inventory.inventoryCurrent) continue;
       const hue = filingHue(label.filing, inventory);
       if (hue === label.hue) continue;
       next.set(id, { ...label, hue });
@@ -142,14 +169,14 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
         if (!requested.length && (!all || !titles.size)) continue;
         const start = await readOrNull(() => cc.threadScopeGet?.());
         if (ticket !== epoch || primary() !== id) continue;
-        if (!start) { loseAccess(); continue; }
-        if (scope && !sameScope(scope, start)) { loseAccess(); continue; }
+        if (!validReader(start)) continue;
+        if (scope && !sameScope(scope, start)) { scope = start; suspend(); wanted = readAllVisible = true; continue; }
         scope = start;
         if (!requested.length) { labelledSeats = seatsNow; continue; }
         const rows = await readOrNull(() => readBrowse({ getInventory, refresh: fresh }));
         const browseTicket = browseRevision;
         if (ticket !== epoch || primary() !== id) continue;
-        if (!Array.isArray(rows)) { loseAccess(); continue; }
+        if (!Array.isArray(rows)) { suspend(); await checkScope(); continue; }
         const projected = new Map(rows.map(row => [row.id, row]));
         // A cached redaction matters even for a post now outside the viewport.
         for (const row of rows) if (unavailable(row) && labels.has(row.id)) withdraw(row.id);
@@ -163,17 +190,22 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
           // A redacted shared row has no authorized contextual filing. An old
           // origin must not give it a label or quote while history refreshes.
           if (row && unavailable(row)) return null;
-          if (row && !needsReply) return { ...row, title: titles.get(threadId) ?? row.title, writable: false };
+          const bundled = titles.get(threadId);
+          if (row && !needsReply) return { ...row, title: bundled?.title ?? row.title, hue: bundled?.hue || row.hue, writable: false };
           let show;
           try { show = decodeThreadShow(await cc.threadShow(start.namespace, threadId, 'composite_v2', 'refresh'), threadId); }
-          catch (_) { return denied(); }
+          catch (error) {
+            if (error?.code === 'thread_unavailable' || error?.message === 'Thread unavailable') return denied();
+            const old = labels.get(threadId);
+            return old && { ...old, writable: false, route: null, scope: null };
+          }
           if (!show || show.canonical_thread_id !== threadId || show.merged_into !== null || show.state === 'unregistered') return denied();
           const context = readThreadContext(show, threadId, getInventory());
           if (!context.filing) return denied();
           const candidate = needsReply ? replyRoute(show, threadId) : null;
           const route = candidate?.kind === 'native' && !nativeAvailable(candidate.binding) ? null : candidate;
-          return { id: threadId, title: titles.get(threadId) ?? row?.title ?? context.title, filing: row?.filing ?? context.filing,
-            hue: filingHue(row?.filing ?? context.filing, getInventory()),
+          return { id: threadId, title: bundled?.title ?? row?.title ?? context.title, filing: row?.filing ?? context.filing,
+            hue: bundled?.hue || filingHue(row?.filing ?? context.filing, getInventory()),
             mark: row?.mark || threadMarks([threadId]).get(threadId), writable: !!route, route, scope: start };
         }
         // Both workers share one iterator, even if another refresh is requested.
@@ -185,16 +217,17 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
             const needsReply = visible().get(threadId);
             if (needsReply === undefined) { viewport.delete(threadId); continue; }
             const label = await read(threadId, needsReply);
-            if (label) accepted.set(threadId, label);
+            if (label && currentRead() && visible().get(threadId) === needsReply) accepted.set(threadId, label);
           }
         }
         // Even an unexpected failure must drain both slots before a new batch.
         const results = await Promise.allSettled([worker(), worker()]);
         if (ticket !== epoch || primary() !== id) continue;
-        if (results.some(result => result.status === 'rejected')) { loseAccess(); continue; }
+        if (results.some(result => result.status === 'rejected')) { suspend(); continue; }
         const end = await readOrNull(() => cc.threadScopeGet?.());
         if (ticket !== epoch || primary() !== id) continue;
-        if (!sameScope(start, end)) { loseAccess(); continue; }
+        if (!validReader(end)) continue;
+        if (!sameScope(start, end)) { suspend(); continue; }
         if (browseTicket !== browseRevision) { wanted = readAllVisible = true; continue; }
         const current = targets(items(id));
         // Keep authorized history names outside this viewport. A denial has
@@ -204,7 +237,7 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
         labelledSeats = seatsNow;
         publish(next);
       }
-    })().catch(loseAccess).finally(() => { pending = null; if (wanted) request(false, !readAllVisible); });
+    })().catch(() => suspend()).finally(() => { pending = null; if (wanted) request(false, !readAllVisible); });
     return pending;
   }
   function browseChanged(change) {
@@ -214,8 +247,12 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
       // loss of context retires a label before the new projection is ready.
       for (const row of change.rows || []) if (unavailable(row)) withdraw(row.id);
     } else if (change?.threadId && (change.kind === 'deny' || change.kind === 'source')) {
-      withdraw(change.threadId);
+      withdraw(change.threadId, true);
       epoch++;
+      return;
+    } else if (change?.kind === 'reset' || change?.kind === 'reconnect') {
+      suspend();
+      if (change.kind === 'reconnect') void request(true);
       return;
     } else {
       loseAccess();
@@ -229,26 +266,29 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
   async function sessionsChanged() {
     if (!labels.size) return;
     if (seats() !== labelledSeats) {
-      // A changed seat invalidates a reply destination, not the name proven
-      // on an authorized history row. A socket or scope change clears both.
-      epoch++;
-      const next = new Map();
-      for (const [id, label] of labels) if (titles.has(id))
-        next.set(id, { id, title: titles.get(id), mark: label.mark, hue: label.hue, writable: false });
-      publish(next);
+      suspend();
       void request(true);
       return;
     }
+    await checkScope();
+  }
+  function validReader(current) {
+    if (current === undefined || cc.webConnectionState?.()?.open === false) { suspend(); return false; }
+    if (!current?.namespace || !readerCurrent(current.namespace)) { loseAccess(); return false; }
+    return true;
+  }
+  async function checkScope() {
     if (checkingScope) return;
     checkingScope = true;
     const ticket = epoch;
-    let current = null;
-    try { current = await cc.threadScopeGet?.(); } catch (_) { /* unknown counts as lost */ }
+    const current = await readOrNull(() => cc.threadScopeGet?.());
     checkingScope = false;
-    if (ticket !== epoch || sameScope(scope, current)) return;
-    loseAccess(); void request(true);
+    if (ticket !== epoch || !validReader(current) || sameScope(scope, current)) return;
+    scope = current;
+    suspend(); void request(true);
   }
-  return { labels: () => labels, request, acceptHistory, viewportChanged, inventoryChanged, clear, browseChanged, sessionsChanged, scope: () => scope };
+  return { labels: () => labels, request, acceptHistory, viewportChanged, inventoryChanged, clear, browseChanged,
+    sessionsChanged, checkScope, readerCurrent, suspend, withdraw, loseAccess, scope: () => scope };
 }
 
 module.exports = { createAssistantThreadLabels, replyRoute, sameScope };

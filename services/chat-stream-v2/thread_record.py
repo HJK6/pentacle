@@ -189,7 +189,7 @@ MEDIA_PROTOCOL = "thread_media_v1"
 def advertise(conn, ledger, current, auth):
     try:
         operator(ledger, auth)
-        composite._sources(conn, ledger, current["thread_id"])
+        composite._sources(conn, ledger, current["thread_id"], reply=True)
         current["pending_protocol"] = PROTOCOL
         if (current["state"] == "finished" and not current.get("merged_into")
                 and tags.setting(conn, tags.APPEND_V2) == "on"):
@@ -201,10 +201,23 @@ def advertise(conn, ledger, current, auth):
     current.update(append_protocol=PROTOCOL, append_target=None, media_protocol=MEDIA_PROTOCOL)
 
 
+class ReplySource(composite.ThreadSource):
+    """Check the same thread on admission and when verifying the saved USER event."""
+
+    def require_sources(self, conn):
+        composite._sources(conn, self.ledger, self.identity, reply=True)
+
+
 @dataclass(frozen=True)
-class Destination(composite.ThreadSource):
+class Destination(ReplySource):
     auth: dict = field(repr=False)
     decision: dict | None = field(default=None, kw_only=True)
+
+    def require_sources(self, conn):
+        if self.decision is not None:
+            composite.ThreadSource.require_sources(self, conn)
+        else:
+            super().require_sources(conn)
 
     def metadata(self):
         result = {"admission_mode": "thread_v2", "thread_id": self.identity, "parent": self.composite}
@@ -378,7 +391,7 @@ def read(conn, ledger, action, args, auth):
     fields = ("original_request_id",) if action == STATUS else ("limit", "after_key")
     identity, request = _fields(args, *fields)
     registry.require_enabled(conn)
-    sources = composite._sources(conn, ledger, identity)
+    sources = composite._sources(conn, ledger, identity, reply=True)
     result = {"thread_id": identity, "request_id": request}
     stream = "thread:" + identity
     if action == STATUS:
