@@ -37,9 +37,10 @@ def test_dispatch_table_covers_parser_and_preargparse_report_route():
 
 @pytest.mark.parametrize("row", [row for row in CASES if row["network_entry"]], ids=lambda row: row["command"])
 def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_path, capsys, row):
+    identity = row.get("identity", "amaterasu:wmi-pg-dailybackup")
     monkeypatch.setattr(os, "environ", {
         "HOME": str(tmp_path), "AGENT_ORCH_HOST_ID": "fixture",
-        "AGENT_ORCH_STREAM_ID": "amaterasu:wmi-pg-dailybackup",
+        "AGENT_ORCH_STREAM_ID": identity,
         "AGENT_ORCH_STREAM_TOKEN_FILE": str(tmp_path / "missing-service-file"),
         "AGENT_ORCH_TOKEN": "OPERATOR-must-not-appear",
     })
@@ -120,8 +121,12 @@ def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_p
         assert not output.out
         assert len(output.err.splitlines()) == 1
         assert "service credential unavailable" in output.err
-        assert "amaterasu:wmi-pg-dailybackup" in output.err
-        assert str(tmp_path / "missing-service-file") in output.err
+        assert identity in output.err
+        if b.is_scheduled_job_identity(identity):
+            assert "AGENT_ORCH_STREAM_TOKEN_FILE" in output.err
+            assert str(tmp_path / "missing-service-file") not in output.err
+        else:
+            assert str(tmp_path / "missing-service-file") in output.err
 
 
 @pytest.mark.parametrize("apply", [False, True], ids=["preview", "apply"])
