@@ -248,7 +248,7 @@ test('only verified local sockets identify their namespace on disconnect and 400
   assert.deepEqual(await cc.threadScopeGet(), { namespace, connectionGeneration: '4' });
   close({ epoch: 4, code: 4003 });
   assert.deepEqual(events, [{ epoch: 2, localNamespace: namespace, revoked: false },
-    { epoch: 3, localNamespace: namespace, revoked: true }, { epoch: 4 }]);
+    { epoch: 3, localNamespace: namespace, revoked: true }, { epoch: 4, revoked: true }]);
 });
 
 test('local disconnect hides native thread edits while keeping ordinary Chat drafts', () => {
