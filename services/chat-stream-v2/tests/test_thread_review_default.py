@@ -354,9 +354,9 @@ async def test_pending_defer_keeps_one_checkpoint_across_reactivation(tmp_path):
         assert not h.phones.sent
 
 
-@pytest.mark.parametrize("case", ["staging", "reactivated", "delivered", "reserved", "lease-lost"])
+@pytest.mark.parametrize("case", ["staging", "reactivated", "delivered", "released", "ambiguous", "lease-lost"])
 async def test_off_warning_transport_handoff(tmp_path, monkeypatch, case):
-    from comms import Comms, _session_identity
+    from comms import Comms, EventWatermark, _session_identity
     from receipt_proof import STALE_RECIPIENT
     from test_right_recipient import Panes
     from tmux_transport import RECIPIENT
@@ -368,6 +368,9 @@ async def test_off_warning_transport_handoff(tmp_path, monkeypatch, case):
         old = h.desk["stream_id"]
         host, name = h.server.sessions.split(old)
         replacement = None
+        panes.reopen(name)
+        original_pane = panes.active[name]
+        reservations = []
 
         class Clock(datetime):
             @classmethod
@@ -381,25 +384,31 @@ async def test_off_warning_transport_handoff(tmp_path, monkeypatch, case):
                                       close_kind="session_close", expected_generation=h.desk["session_generation"])
             panes.reopen(name)
 
-        class Transport:
-            sessions, store = h.server.sessions, h.store
+            if case == "ambiguous":
+                raise VerbError("paste_failed", "lost response after paste", phase="body_maybe_pasted")
 
-            async def tell(self, message):
+        class Transport(Comms):
+            # Synthetic hosts and panes, real Comms.tell reservation and settlement.
+            async def _route(self, message):
                 target = message["to_stream_id"]
-                session = await h.store.fetch_session(*self.sessions.split(target))
-                route = dict(final_target=target, recipient=_session_identity(session))
-                recipient = Comms._fixed_recipient(self, message, route)
+                session = await self.store.fetch_session(*self.sessions.split(target))
+                return dict(final_target=target, original_target=target, forwarded=False,
+                            hops=[target], recipient=_session_identity(session)), message["message"]
+
+            async def _deliver_tell(self, message, tell_id, route, body, digest):
+                target = route["final_target"]
+                recipient = self._fixed_recipient(message, route)
                 generation = message["_notification_answer_generation"]
 
                 async def reserve():
-                    envelope = dict(payload_digest="test", reply={}, delivery=dict(
-                        to_stream_id=target, notification_answer_generation=generation))
-                    await h.store.put_tell_delivery(message["tell_id"], envelope,
-                                                    thread_work_check=message["_thread_work_check"])
+                    await self._prepare_answer_input(message, route, body, EventWatermark(target, 0, "reachable"))
+                    receipt = await self.store.get_tell_delivery(tell_id)
+                    delivery = receipt["delivery"]
+                    reservations.append((target, delivery["delivery_status"], delivery["submission_attempts"]))
 
                 token = RECIPIENT.set(recipient)
                 try:
-                    await panes.paste(recipient.name, message["message"], before_body=reserve)
+                    await panes.paste(recipient.name, body, before_body=reserve)
                 except VerbError as exc:
                     errors.append(exc.code)
                     raise
@@ -409,7 +418,7 @@ async def test_off_warning_transport_handoff(tmp_path, monkeypatch, case):
                 return {"delivery_status": "delivered"}
 
         monkeypatch.setattr(events, "datetime", Clock)
-        queue = OutboundNoticeQueue(h.store, Transport())
+        queue = OutboundNoticeQueue(h.store, Transport(h.store, h.server.sessions, h.ctl))
         queue.thread_ledger = h.ledger
         await events.drain(h.ledger, now)
         row, = await review_notices(h)
@@ -430,12 +439,16 @@ async def test_off_warning_transport_handoff(tmp_path, monkeypatch, case):
             await retire()
         else:
             # Lose the original recipient either side of the real reservation.
-            panes.at = "paste-buffer" if case == "reserved" else "load-buffer"
-            panes.after = case != "reserved"
+            reserved = case in ("released", "ambiguous")
+            panes.at = "paste-buffer" if reserved else "load-buffer"
+            panes.after = case != "released"
             panes.swap = retire
             assert not await queue.deliver_now(key)
-            assert errors == [STALE_RECIPIENT] and not sent
-            assert (await h.store.get_tell_delivery(key) is not None) == (case == "reserved")
+            ambiguous = case == "ambiguous"
+            assert errors == ["paste_failed" if ambiguous else STALE_RECIPIENT] and not sent
+            assert reservations == ([(old, "proof_unavailable", 0)] if reserved else [])
+            assert (await h.store.get_tell_delivery(key) is not None) == ambiguous
+            assert len(panes.typed[original_pane]) == int(ambiguous)
         assert replacement
         if case == "reactivated":
             await change(h, "on", caller=replacement)
@@ -446,6 +459,9 @@ async def test_off_warning_transport_handoff(tmp_path, monkeypatch, case):
             for notice in await review_notices(h):
                 if not notice["terminal_at"] and not notice["delivered_at"]:
                     await queue.deliver_now(notice["notice_id"])
-            expected = {"delivered": h.desk, "staging": replacement}.get(case)
+            expected = {"delivered": h.desk, "staging": replacement, "released": replacement}.get(case)
             assert sent == ([(expected["stream_id"], expected["session_generation"])] if expected else [])
+            new_name = h.server.sessions.split(replacement["stream_id"])[1]
+            inputs = panes.typed.get(panes.active.get(new_name), [])
+            assert sum(tags.ROLLING in item for item in inputs) == int(expected == replacement)
         assert not h.phones.sent

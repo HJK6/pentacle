@@ -921,8 +921,8 @@ class OutboundNoticeQueue:
             if kind == "thread_review_notice" and code == STALE_RECIPIENT and row["attempts"] == 1:
                 from thread_review_events import OFF_REMINDER
 
-                # A pane can disappear before or after reservation. Only the
-                # former can release this hour's warning to the new desk.
+                # A stale recipient can stop staging or settle a zero-attempt
+                # reservation as unsent. A retained receipt still fences retry.
                 if (metadata.get("review") == OFF_REMINDER and getattr(exc, "extra", {}).get("phase") == "not_started"
                         and await self.store.get_tell_delivery(row["tell_id"]) is None):
                     code = kind + "_stale"
