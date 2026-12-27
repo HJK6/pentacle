@@ -2390,7 +2390,16 @@ class SpawnCtl:
         reset = actor_context.set(actor)
         try:
             if actor and all(actor) and lock_factory is not None:
-                async with lock_factory(actor):
+                fence = lock_factory(actor)
+                # A plain launch holds the command side only, so the seat's reply to the
+                # operator does not wait for a boot. A handoff or resume changes a seat's
+                # generation and a protected role its authority: those keep the whole fence.
+                protected = getattr(getattr(self.sessions, "assistant", None), "roles", ())
+                if not (msg.get("handoff") or msg.get("handoff_from_stream_id")
+                        or msg.get("resume_session_id") is not None
+                        or isinstance(msg.get("role"), str) and msg["role"] in protected):
+                    fence = getattr(fence, "commands", fence)
+                async with fence:
                     await self.store.require_current_actor(*actor)
                     return await self._spawn_guarded(msg, local_host, admission=admission)
             return await self._spawn_guarded(msg, local_host, admission=admission)
