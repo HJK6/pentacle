@@ -55,7 +55,7 @@ If `pending-replies` lists the message under `home_decisions_required`, give a `
 4. Read `agent-orch thread-ledger setting get thread.new_idea.planner --json`. Its value is `provider/model/effort`, sometimes with an account as a fourth field. Start a planner with those as `--provider`, `--model` and `--effort`: `agent-orch spawn --role planner --no-self-close-on-completion --thread <id>`. Add `--account` only when the value has a fourth field. Never invent an account. The brief holds the operator's message in full, the thread id and title, "You lead this thread." and "Do not read the thread or speak until the desk tells you the binding succeeded. Tell the desk when you are ready."
 5. When the seat is active, run `agent-orch thread-ledger thread lead set <id> --stream <planner>`. Only on success tell the planner to open with a post.
 
-Resolve a refused or failed launch. Until the planner has spoken, the follow-up is yours.
+`spawn.pending_ruling` is not a failure. The seat is starting while your advisor looks at it. Keep the spawn key and the candidate stream from the answer, go on with step 5 once the planner reports ready, and never launch a second one. Resolve a refused or failed launch. Until the planner has spoken, the follow-up is yours.
 
 **Later messages.** Tag each by subject. A message about one thread goes to its lead. For a message about two threads use both tags, answer it yourself and inform both leads. A message that comes back in a return notice is yours to answer.
 
