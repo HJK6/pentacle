@@ -11,8 +11,8 @@ default. A permission or busy-device error keeps the choice. Check the
 browser’s site permissions or release the microphone in the other app,
 then retry.
 
-[Microphone preferences](../renderer/next/microphone.js) use
-`pentacle.next.mic` in browser storage. The [chat composer](../renderer/next/composer.js)
-and [review dictation](../renderer/next/question_dictation.js) use the
-[browser recorder](../renderer/web_voice.js). The [room microphone](room_mic_conversation.md)
+[Microphone preferences](https://github.com/HJK6/pentacle-web/blob/main/renderer/next/microphone.js) use
+`pentacle.next.mic` in browser storage. The [chat composer](https://github.com/HJK6/pentacle-web/blob/main/renderer/next/composer.js)
+and [review dictation](https://github.com/HJK6/pentacle-web/blob/main/renderer/next/question_dictation.js) use the
+[browser recorder](https://github.com/HJK6/pentacle-web/blob/main/renderer/web_voice.js). The [room microphone](room_mic_conversation.md)
 is a separate service.

@@ -12,7 +12,7 @@ The browser chat surface is organized around a small shared state contract. The 
 | renderer | mounts HTML, handles user input, and emits accessibility state |
 | host adapter | supplies configuration, theme, and the WebSocket RPC bridge |
 
-`renderer/web_cc.js` supplies `window.cc` over the same-origin `/cc`
+[The Web bridge](https://github.com/HJK6/pentacle-web/blob/main/renderer/web_cc.js) supplies `window.cc` over the same-origin `/cc`
 WebSocket. The Node web host uses `main/cc_handlers.js` and a shared daemon
 connection; the browser does not read the host credential file.
 
@@ -59,7 +59,7 @@ Every time the transcript shows is in the zone of the device viewing it, with no
 
 ### Lazy history recovery
 
-The active [history reader](../renderer/next/chat_history.js) fetches
+The active [history reader](https://github.com/HJK6/pentacle-web/blob/main/renderer/next/chat_history.js) fetches
 visible streams and retries failed or incomplete reads. A complete empty
 read shows **No messages yet.** See [history and reconnect behavior](WEB_NEXT.md#chat-history-and-message-formatting).
 

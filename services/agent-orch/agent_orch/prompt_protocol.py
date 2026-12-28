@@ -281,7 +281,7 @@ def build_envelope(
     }
     if card is not None:
         envelope["card"] = card
-        if card.get("kind") == "input" and card.get("subkind") == "secret":
+        if card.get("kind") == "input" and card.get("subkind") in ("secret", "secret_view"):
             # A secret question is never a text box: the key is absent, not false.
             del envelope["allow_custom"]
     return envelope

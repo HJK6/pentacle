@@ -12,7 +12,7 @@ attaches a PTY to an existing session through its configured local or remote
 transport. Closing an attachment does not kill the daemon session. The renderer
 runs in the browser without Node integration; browser APIs handle clipboard,
 downloads and external HTTP(S) links. The host retains daemon credentials and
-strips them from browser configuration. Follow [web host security](../server/README.md#security--auth-and---bind)
+strips them from browser configuration. Follow [web host security](https://github.com/HJK6/pentacle-web#start-a-local-host)
 for authentication and routable binds.
 
 The public dashboard demo is standalone. The [optional microphone service](../mic-server/README.md) requires separate setup. A private dashboard hub, machine-specific deployment and organization-specific automation are outside this distribution. Their presence in older architecture notes does not supply an integration. Keep their feature flags disabled until you implement/configure their adapters. The public window scheduler supports inline prompts; blob-backed scheduled prompts and installation attestations are explicitly rejected before persistence. Recovered unsupported rows fail closed. Authenticated operator schedule inventory includes bounded inline-prompt previews.

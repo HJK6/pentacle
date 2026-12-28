@@ -4,7 +4,7 @@ Pure functions build the ``work_lanes.inventory`` frame from stored lane rows
 (``Store.work_lane_rows``) and the in-memory session presence
 (``sessions.list_open()``).  ``WorkLanesInventory`` is the signature-deduped
 emitter beside ``InventoryEmitter``.  Wire contract:
-``docs/web_work_lanes.md`` and ``pentacle-chat-core/tests/fixtures/work-lanes-inventory.json``.
+``docs/reference/web_work_lanes.md`` and ``pentacle-chat-core/tests/fixtures/work-lanes-inventory.json``.
 """
 from __future__ import annotations
 

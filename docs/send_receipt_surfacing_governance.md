@@ -57,26 +57,26 @@ provider limits, timeouts and generic busy errors. Disconnect, replacement,
 result or shutdown cancels the backoff; no uncertain send is retried by a timer.
 Delivery captions describe delivery only: Sent or Queued is not model completion.
 
-The counted browser/restart acceptance uses a fresh output directory, the
-provisioned daemon Python, Chrome and tmux:
+Use the [Web verification instructions](https://github.com/HJK6/pentacle-web/blob/main/IMPORT.md#verification)
+at the revision in `releases/web.commit`. Set `DAEMON` to the clean checkout
+of the daemon pinned by Web. Run the following in the Web checkout.
 
 ```bash
-node test/e2e/send_refusal_gate.cjs OUTPUT_DIRECTORY /path/to/provisioned/python
+node test/e2e/web_gate.js "$DAEMON" --scenario browser-send-recovery --scenario host-restart-restores-input
 ```
 
-It owns loopback services, a private tmux namespace and a native-format counted
-provider counterpart. It causes a real pre-handler admission refusal, loses the
-accepted reply at a transport proxy, waits over 60 real seconds, restarts only
-the scratch daemon on the same database, and clicks the real row's Retry. The
-external submission counter spans both processes. JSON/DOM/PNG receipts and
-source/asset hashes stay in the output directory; plaintext operator token and
-owned runtime resources are removed. `--red` records the expected unpatched
-refusal failure and is for a baseline checkout, not candidate acceptance.
+The first scenario counts provider submissions and checks the committed
+message and reply after reconnect and reload. The second restarts both the
+daemon and Web host and checks the open document and draft.
 
 ### Web-host connection recovery
 
 When an unresolved send loses its browser-to-web-host connection, the local transport marks that exact failure with its connection epoch. The row stays **Delivery uncertain**. After the current authenticated connection has merged a connected daemon snapshot, the renderer reconciles the original request once for that web epoch. It preserves request/input IDs, text, attachments, reply/voice metadata and an explicit Send urgently flag. Existing receipts or matching USER history settle the same row. Missing receipt evidence never creates a new identity.
 
-This path is separate from daemon reconnect generations and from the bounded pre-admission overload retry. Repeated readiness callbacks coalesce; manual Retry joins an in-flight reconciliation; late receipts win. No generic web RPC is replayed. Automatic recovery uses the existing30-minute reconnect bound; an older unresolved row keeps explicit original-ID Retry. Queued records provider admission, not assistant completion.
+This path is separate from daemon reconnect generations and from the bounded pre-admission overload retry. Repeated readiness callbacks coalesce; manual Retry joins an in-flight reconciliation; late receipts win. No generic web RPC is replayed. Automatic recovery uses the existing 30-minute reconnect bound; an older unresolved row keeps explicit original-ID Retry. Queued records provider admission, not assistant completion.
 
-Real acceptance: `node test/e2e/web_host_recovery_gate.cjs <fresh-output> <provisioned-python>` with `PHASE2_KIND=ordinary`, `composite` or `urgent`. Each counted run loses a real ACK, waits over60seconds, restarts the isolated web host and daemon on persisted stores and checks one original provider submission/USER row under the same IDs. Urgent additionally checks one initial Escape and no second Escape on reconciliation. `--manual-overlap` clicks the actual Retry while automatic recovery is in flight; `--before-admission` drops the first browser request before it reaches the host. `--quick` is development-only and does not satisfy the real elapsed-time acceptance. The provider is a controlled native-format counterpart; its counter survives both process restarts. No production store or provider is used.
+Run `node scripts/run-tests.js test/next_send_recovery.test.js test/next_send_recovery_page.test.js`
+in the same Web checkout to exercise the interval before a receipt arrives.
+These tests simulate a lost answer and check how a connected daemon read or
+a stored receipt affects resubmission. The browser scenarios above exercise
+recovery after a committed send. Keep the two results separate.

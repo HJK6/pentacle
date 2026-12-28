@@ -34,7 +34,7 @@ Exercise reconnect, delayed replies, duplicate frames, daemon restart, resource 
 
 ## Chat history states
 
-The [history reader](../renderer/next/chat_history.js) refetches visible
+The [history reader](https://github.com/HJK6/pentacle-web/blob/main/renderer/next/chat_history.js) refetches visible
 conversations after reconnect. A complete read with no events shows
 **No messages yet.** Failed or incomplete reads retry after 1, 2, 4, 8 and
 16 seconds. See [history and message formatting](WEB_NEXT.md#chat-history-and-message-formatting)
@@ -45,27 +45,16 @@ A page never reloads automatically.
 
 ### Fixture coverage
 
-The following checks exercise the retained renderer fixture. For the
-served app, use the [workspace scenarios](WEB_NEXT.md).
-
-The isolated browser regression is `test/e2e/web_chat_history_retention_gate.cjs`:
-run it after `npm run build:web` with:
+Use [Pentacle Web’s verification guide](https://github.com/HJK6/pentacle-web/blob/main/IMPORT.md#verification)
+to prepare a clean Web build, the matching daemon checkout and an isolated
+browser environment. From the Web checkout, run the focused scenarios with
+the absolute path to that daemon checkout.
 
 ```sh
-PENTACLE_TEST_BROWSER=/path/to/chrome node test/e2e/web_chat_history_retention_gate.cjs /temporary/evidence
+node test/e2e/web_gate.js "$DAEMON" --scenario root-chat-history --scenario next-chat-history-window
+node test/e2e/web_gate.js "$DAEMON" --scenario browser-send-recovery
 ```
 
-`test/e2e/web_chat_history_paging_gate.cjs` proves "Load earlier messages" pages
-older daemon history (`request_stream_events` with `before_daemon_seq`, 500-event
-windows) to the first message of a chat larger than the newest-events window and the
-store's per-stream cap; the store lifts that cap only for an attached, paged chat.
-`PENTACLE_GATE_EXPECT_LEGACY=1` records the pre-fix RED.
-
-The hermetic CLI `test/e2e/web_gate.js` includes the retention check
-in the existing Public checks workflow. It uses a loopback fixture daemon and
-actual Chrome/CDP, forces reconnect and unrelated-stream cache pressure, checks
-reopen/reload, and advertises changed builds to the old page while preserving
-an unsent draft/image. Its retry probe fails one state read. JSON/screenshots,
-asset/config/harness hashes and cleanup receipts bind the result. No live
-provider or operator stream is contacted. The ten-minute poll is accelerated
-only in the harness, identically for baseline and candidate.
+Check the scenario verdicts and cleanup records. Retain the evidence for
+history paging, reconnects and send recovery. Run the full browser gate
+before release.

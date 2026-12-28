@@ -1,7 +1,7 @@
 {
   "name": "pentacle",
   "version": "2.0.0",
-  "description": "Local-first agent orchestration and web workspace.",
+  "description": "Local agent orchestration, chat daemon and command-line tools.",
   "license": "MIT",
   "private": true,
   "repository": {
@@ -13,33 +13,17 @@
   },
   "homepage": "https://github.com/HJK6/pentacle#readme",
   "scripts": {
-    "build:renderer": "esbuild renderer/src/chat_core_entry.ts --bundle --format=iife --target=chrome134 --outfile=renderer/dist/chat_core.bundle.js",
-    "build:cosmic-tokens": "esbuild renderer/src/cosmic_tokens_entry.ts --bundle --format=iife --target=chrome134 --outfile=renderer/dist/cosmic_tokens.bundle.js",
-    "build:cosmic-components": "esbuild renderer/src/cosmic_components_entry.ts --bundle --format=iife --target=chrome134 --outfile=renderer/dist/cosmic_components.bundle.js",
-    "prestart": "npm run build:renderer && npm run build:cosmic-tokens && npm run build:cosmic-components",
-    "build:web": "node scripts/build-web.js --minify",
-    "web": "npm run build:web && node server",
-    "test": "node scripts/run-tests.js \"test/*.test.js\" \"test/*.test.ts\"",
-    "postinstall": "node scripts/prepare-native.js"
+    "test": "node scripts/run-tests.js \"test/*.test.js\" \"test/*.test.ts\""
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.1028.0",
     "@aws-sdk/client-s3": "^3.1030.0",
     "@aws-sdk/client-sqs": "^3.1030.0",
     "@aws-sdk/lib-dynamodb": "^3.1028.0",
-    "@xterm/addon-fit": "^0.10.0",
-    "@xterm/addon-unicode11": "^0.9.0",
-    "@xterm/addon-webgl": "0.18.0",
-    "@xterm/xterm": "^5.5.0",
     "ajv": "8.17.1",
     "chat-core": "file:./pentacle-chat-core",
     "pentacle-chat-core": "file:./pentacle-chat-core",
-    "ssh2": "^1.17.0",
-    "three": "0.180.0",
     "ws": "^8.20.0"
-  },
-  "optionalDependencies": {
-    "node-pty": "^1.0.0"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",

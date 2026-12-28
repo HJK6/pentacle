@@ -188,7 +188,7 @@ def register(subparsers, handler):
                        help="Place of a named spec or goal: now,LEAD_STREAM or next, later, parked. Repeat for each")
     place.add_argument("--next-check", help="UTC time to look at the thread again")
     place.add_argument("--review-json", dest="review", type=_review,
-                       help="Desk outcome with kind, reason and required evidence. See docs/thread-ledger.md")
+                       help="Desk outcome with kind, reason and required evidence. See docs/reference/thread-ledger.md")
     place.add_argument("--show-first-message-id", help="Explicit operator requirement to review before finish")
     pin = place.add_mutually_exclusive_group()
     pin.add_argument("--keep-open", action="store_true", default=None, help="Keep the thread open until cleared")

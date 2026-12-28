@@ -62,10 +62,10 @@ an ID before its later answer. Ordered reconnect backfill uses the same sequence
 deduplication. The service owns fallback policy; an endpoint error never alters
 chat state.
 
-Focused checks:
+The [room microphone checks](https://github.com/HJK6/pentacle-web/blob/main/IMPORT.md#room-microphone-checks)
+and their two loopback tools live with the Web client. Run the speaker checks here.
 
 ```sh
-node --test test/wake_delivery.test.js test/room_mic_delivery.test.js test/room_mic_turns.test.js
 python3 -m unittest discover -s test -p test_voice_reply.py
 ```
 

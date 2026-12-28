@@ -62,40 +62,26 @@ agent-orch list
 agent-orch reconcile status --json
 ```
 
-Create one ordinary session through New Chat, send `hello from fixture`, observe the provider reply, and close it. An enrolled operator credential is required to grant the protected assistant role; an ordinary seat token is insufficient. Use generated request ids when scripting the flow.
+An enrolled operator credential is required to grant the protected assistant role; an ordinary seat token is insufficient. Use generated request ids when scripting the flow.
 
-## 5. Run the web client
+## 5. Run the Web client
 
-Save this JavaScript module as `/tmp/pentacle-example/pentacle.config.js`.
-The web host connects to the separately started daemon; session working
-directories and provider paths belong to the daemon configuration. See the
-[shared configuration reference](desktop_config.md) for client settings and
-the [web host guide](../server/README.md) for server flags and authentication.
-
-```js
-module.exports = {
-  appName: 'PentacleExample',
-  features: { chatUi: true },
-  chatStream: {
-    url: 'ws://127.0.0.1:7791',
-    localHost: 'local',
-    hosts: ['local'],
-  },
-};
-```
-
-Build and serve the web client from the repository root:
+For the guided single-machine install, follow [agent setup](../AGENT_SETUP.md).
+For a development checkout, use the Web revision tested with this daemon.
+From the root of a clean core checkout with no existing Web sibling:
 
 ```sh
-npm run build:web
-PENTACLE_CONFIG=/tmp/pentacle-example/pentacle.config.js node server --bind 127.0.0.1 --port 7795
+bin/install-web
 ```
 
-Open the printed URL in a browser. A browser that supports web-app installation
-can add Pentacle to its app launcher; the installed PWA uses the same served web
-client and daemon. A credentialed daemon requires its explicit
-private `chatStream.tokenPath`; keep that file outside the repository and follow
-the [web host authentication guide](../server/README.md).
+Read **Start a local host** in that checkout's README. Keep the private host
+descriptor, daemon credential and browser login separate. The server, browser
+assets and Web tests now live in [Pentacle Web](https://github.com/HJK6/pentacle-web).
+Use the daemon checkout for sessions, provider setup and the CLI.
+
+After starting Web, sign in and follow [the pairing instructions](../README.md#quick-start)
+in the local terminal. Open **Threads**, choose **+**, then **Start thread**.
+Send a short message and check the reply. Reopen the thread to check its history.
 
 ## 6. Test optional adapters
 
@@ -122,19 +108,16 @@ The shared service suite (`services/_shared/tests`) is not part of the v2 gate
 tiers; public CI and the opt-in pre-push hook run it next to the agent-orch suite.
 
 Use the activated environment from step 4, or its explicit `.venv-dev/bin/python`.
-For the standard Web gate, run `npm run build:web` then
-`node test/e2e/web_gate.js --python .venv-dev/bin/python`; the system Python
-may not have the installed daemon dependencies.
+For the [installed client check](E2E_HARNESS.md#installed-client-seam), build
+the pinned sibling as in step 5. The core gate runs the browser against the
+candidate daemon and checks cleanup on interruption.
 
-Evidence should contain only synthetic fixture ids, result summaries, and the candidate identifier. Remove temporary stores after the run.
-
-The [own-assistant gate](../test/e2e/own_assistant_bootstrap_gate.py) invokes the actual bootstrap with fresh state/registry, unique tmux socket, native-format provider counterpart, candidate publish CLI and real Chrome browser. After dependencies and the Web build:
-
-```sh
-python3 test/e2e/own_assistant_bootstrap_gate.py --output-dir /tmp/pentacle-own-assistant-proof
-```
-
-The output directory must be fresh. Set `PENTACLE_TEST_BROWSER` to Chrome/Chromium if public detection cannot find it. The gate does not overwrite HOME or CODEX_HOME, inherit caller/production tokens/endpoints, install services or contact paid providers. It checks a correlated visible reply, name, exact backend generation, duplicate publication, stale-generation refusal and restart readback. It owns daemon/web/browser/tmux cleanup and removes plaintext fixture credentials in `finally`; retain raw failure receipts for classification. PASS proves installation mechanics, not provider login, real model availability, physical phone or microphone hardware.
+For the independent Web suite use the exact daemon from the Web checkout's
+`config/pentacle-daemon-pin.json`. The separate cold-start scenario is
+`own-assistant-current-app`. Run it from the Web checkout with
+`node test/e2e/web_gate.js /absolute/path/to/pinned-daemon --scenario own-assistant-current-app`.
+It uses isolated state, a synthetic provider and a real browser. Keep the
+synthetic result, revision and cleanup report. Never retain login material.
 
 ## 8. Pushing safely
 

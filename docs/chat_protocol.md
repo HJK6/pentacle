@@ -1,6 +1,13 @@
 # Pentacle chat-stream protocol
 
-This document is a public compatibility summary for the websocket service. Frames are UTF-8 JSON objects. Daemon-specific invariants and CLI command semantics belong to their respective READMEs.
+To connect a client, follow the [independent client walkthrough](#independent-client-walkthrough)
+with a disposable daemon. Check the [handshake](#handshake) before sending a
+message. After reconnecting, [read missed events](#event-backfill) before
+resuming live updates.
+
+WebSocket frames are UTF-8 JSON objects. For server configuration, see
+[the daemon](../services/chat-stream-v2/README.md). For command syntax, see
+[agent-orch](../services/agent-orch/README.md#commands).
 
 ## Transport and correlation
 
@@ -50,7 +57,7 @@ clients may ignore them:
 - `thread_ledger.labels.read`, advertised by the snapshot capability
   `thread_labels_v1` to an unscoped registered operator, reads the thread names
   and colors of loaded history rows
-  ([Read the ledger](thread-ledger.md#read-the-ledger)).
+  ([Read the ledger](reference/thread-ledger.md#read-the-ledger)).
 - `session_generation` on `request_stream_events` success frames
   ([Event backfill](#event-backfill)), advertised by the snapshot capability
   `history_session_generation: true`.
@@ -229,10 +236,10 @@ image-wrapper, working-state and tool suppression rules still apply.
 
 The web sidebar's one-line row preview comes from `last_text` only; the tmux pane
 line in a session's presence `preview` never appears in a row. It is plain text: `sanitizeSidebarDetail`
-in `renderer/chat_ui_state.js` drops emphasis, code-span ticks, link syntax and
+in [Pentacle Web](https://github.com/HJK6/pentacle-web/blob/main/renderer/chat_ui_state.js) drops emphasis, code-span ticks, link syntax and
 heading, list, quote and fence markers, keeping the words, and joins lines. The
-`sidebar-preview-plain-text` web gate scenario checks it against a seeded
-Markdown message. The chat view keeps full Markdown.
+[sidebar preview tests](https://github.com/HJK6/pentacle-web/blob/main/test/sidebar_preview_last_text.test.js)
+cover Markdown and missing text. The chat view keeps full Markdown.
 
 The captured synthetic provider-ingestion fixture is
 `pentacle-chat-core/tests/fixtures/summary-fallback-frames.json`. Core tests replay
@@ -705,7 +712,7 @@ existing serial merge gate on the final clean committed candidate.
 ### Web composer recording
 
 Open a chat at `/` and choose **Record voice message**. The
-[composer](../renderer/next/composer.js) uses the [browser recorder](../renderer/web_voice.js)
+[composer](https://github.com/HJK6/pentacle-web/blob/main/renderer/next/composer.js) uses the [browser recorder](https://github.com/HJK6/pentacle-web/blob/main/renderer/web_voice.js)
 and [selected microphone](web_mic_source.md). One capture can be active
 on the page. Finish or cancel before starting another. The composer
 shows recording time and level, then a pending message during transcription.
@@ -728,7 +735,7 @@ verb. It does not introduce a second backend. A nonempty trimmed transcript
 replaces the pending row with ordinary optimistic text carrying
 `meta.voice.duration_s`; no audio attachment is sent to the agent.
 
-The [shared transcript renderer](../renderer/src/shared_transcript_view.ts)
+The [shared transcript renderer](https://github.com/HJK6/pentacle-web/blob/main/renderer/src/shared_transcript_view.ts)
 shows a green mic glyph and green mono 9 px duration beneath the sent text.
 It reads validated `item.voice` metadata for optimistic, echoed and historical
 user rows, so the caption is reconstructed after reload when the daemon returns

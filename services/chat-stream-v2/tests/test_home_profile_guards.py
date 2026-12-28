@@ -185,3 +185,38 @@ def test_desk_card_replays_with_its_source_but_cannot_be_readdressed(tmp_path, m
             assert result["type"] == "prompt.error"
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("address", ["message", "named", "unaddressed"])
+def test_view_card_keeps_the_verified_home_on_replay(tmp_path, monkeypatch, address):
+    from test_secret_reveal import ViewStore, _view_ask
+    from test_thread_assets import services
+
+    async def check(h, first, second, unnamed):
+        async with operator(h, second) as writer:
+            _, home = await say(h, writer, "second-input")
+        h.ledger.questions_path = str(tmp_path / "notifications.db")
+        async with services(h, tmp_path) as (notify, _):
+            notify._assistant_binding = h.composite.binding
+            notify._assistant_stream_id = COMPOSITE_CHAT
+            notify._secret_view_enabled = lambda: True
+            store = notify._secret_view_store = ViewStore()
+            ask = dict(_view_ask(producer=SEAT_A, generation=h.gen[SEAT_A]), thread_id=home, _auth_context=h.desk)
+            route = {"message": {"home_message_ids": ["second-input"]},
+                     "named": {"home_people": ["Brook"]}, "unaddressed": {}}[address]
+            ask["envelope"].update(route, _home_recipients=["River", "Brook"])
+            initial = await notify.prompt(ask)
+            assert initial["type"] == "prompt.ask.ok", initial.get("error_code")
+            expected = ["Brook"] if route else None
+            assert initial["notification"].get("home_people") == expected, "wrong Home for view card"
+            again = await notify.prompt(ask)
+            assert again["type"] == "prompt.ask.ok"
+            assert again["notification"]["notification_id"] == initial["notification"]["notification_id"]
+            assert again["notification"].get("home_people") == expected
+            changed = dict(ask["envelope"], home_people=["River"])
+            changed.pop("home_message_ids", None)
+            retry = await notify.prompt(dict(ask, envelope=changed))
+            assert retry["type"] == "prompt.error", "view card changed audience on retry"
+            assert store.reads == []
+
+    paired(tmp_path, monkeypatch, check)

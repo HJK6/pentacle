@@ -80,13 +80,13 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(target.is_dir())
 
     def test_service_failure_rolls_back_new_web_and_service_directories(self):
-        def fake_web(root, cache, cleanup):
+        def fake_node(root, cache, cleanup):
             setup.reserve(root / "node_modules", cleanup)
 
         with (patch.object(setup, "ROOT", self.root),
               patch.object(setup.Path, "home", return_value=self.root),
               patch.object(setup.shutil, "which", return_value="uv"),
-              patch.object(setup, "prepare_web", side_effect=fake_web),
+              patch.object(setup, "prepare_node", side_effect=fake_node),
               patch.object(setup, "run", side_effect=OSError("venv failed")),
               self.assertRaisesRegex(OSError, "venv failed")):
             setup.main()
@@ -96,12 +96,12 @@ class SetupTests(unittest.TestCase):
     def test_each_input_is_required_and_invalidates_the_seed(self, _versions):
         with self.assertRaises(FileNotFoundError):
             setup.cache_key(self.root)
-        for name in setup.WEB_INPUTS:
+        for name in setup.NODE_INPUTS:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("initial")
         key = setup.cache_key(self.root)
-        for name in setup.WEB_INPUTS:
+        for name in setup.NODE_INPUTS:
             (self.root / name).write_text("changed")
             self.assertNotEqual(key, setup.cache_key(self.root))
             (self.root / name).write_text("initial")

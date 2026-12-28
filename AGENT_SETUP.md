@@ -38,7 +38,7 @@ Afterwards the owner can choose any of the following.
    working credential unnecessarily.
 2. **Prepare the daemon host.** Follow [Quick start](README.md#quick-start):
    clone, select the latest stable release with its block (stop and tell the
-   owner if it reports that none is published), then Node.js 22.12+, Python 3.11+,
+   owner if it reports that none is published), then Node.js 22.x (22.18 or later), Python 3.11+,
    tmux, dependencies and provider paths. Use a
    private workspace outside this checkout. Read the selected version’s README.
    For Claude, have the owner review the folder trust prompt in that workspace.
@@ -55,14 +55,16 @@ Afterwards the owner can choose any of the following.
    uses `--state-dir`, unlike the README's `--db` path. An existing install must
    keep its own store paths when adopting a unit.
 
-4. **Set up Pentacle Web.** Issue the daemon credential for Web, then build
-   with `npm run build:web` as in the README. Choose one way to start Web.
-   For remote use, follow the [host guide](server/README.md) for Tailscale
-   identity. For local use, have the owner run the README’s `node server`
-   command in a local foreground terminal. Open the URL in a
-   browser or install it as a PWA. Open `/` and confirm you can use
-   [the workspace controls](docs/WEB_NEXT.md#arrange-the-desktop-workspace).
-   Read [config reference](docs/desktop_config.md). For multiple hosts,
+4. **Set up Pentacle Web.** Follow [Quick start](README.md#quick-start)
+   in the selected release. The `bin/install-web` command builds the exact
+   `releases/web.commit` in `../pentacle-web`. Prepare the private descriptor
+   and profile from that Web checkout. Use the existing daemon credential
+   and a separate Web login. For local use the owner starts Web once in a
+   local foreground terminal, signs in, verifies the served commit at
+   `/api/health` and pairs from Threads in that same terminal. An agent,
+   SSH or tmux cannot confirm pairing. For Tailscale identity follow the
+   [Web instructions](https://github.com/HJK6/pentacle-web) instead.
+   For multiple hosts,
    populate hostNames/hostColors and exact chatStream.hostMap aliases; verify
    the local badge. The public [microphone service](mic-server/README.md) includes the runnable
    `mic-server/mic_server.py` entrypoint and starts with capture off. Keep mic disabled
@@ -70,11 +72,6 @@ Afterwards the owner can choose any of the following.
    and enable features.usage only with the daemon limits collector configured.
    Machine-stat cards come from daemon hosts.stats frames (hosts payload); machineStats is ignored.
    Preserve the private overlay and existing saved Settings during upgrades.
-
-   For local Web on releases with [local Threads pairing](server/README.md#local-threads),
-   have the owner open Threads and type the browser’s pairing command into
-   that same local terminal. An agent, SSH or tmux cannot confirm it.
-   On 2.0.0, skip local pairing. Doctor can still check a provider reply.
 
 5. **Set up mobile if requested.** Clone
    [pentacle-mobile](https://github.com/HJK6/pentacle-mobile), then follow its
@@ -91,7 +88,7 @@ Afterwards the owner can choose any of the following.
    The final `bin/pentacle doctor --live` check creates and closes a short
    provider conversation. Use `--config`, `--daemon-url` and
    `--web-url` for non-default endpoints. Follow [UPGRADE.md](UPGRADE.md) for later upgrades.
-7. **Finish with a short handover.** Report the installed source revision,
+7. **Finish with a short handover.** Report both source revisions,
    config paths, daemon endpoint, start/stop commands and the observed reply.
    Keep tokens and enrollment links out of the report. If an owner login,
    signing or device action remains, name that exact step and resume after it;

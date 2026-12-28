@@ -58,6 +58,7 @@ import thread_subscription
 import thread_source_events as source_events
 import thread_source_audit
 import thread_tags as tags
+import thread_turns
 import thread_work
 import thread_status
 import thread_status_enforcement
@@ -442,7 +443,7 @@ def _undelivered(conn, ledger, rows, auth):
             continue
         if stream not in sources:
             try:
-                thread_composite._sources(conn, ledger, stream.removeprefix("thread:"), history=True)
+                thread_composite._sources(conn, ledger, stream.removeprefix("thread:"))
                 sources[stream] = True
             except SOURCE_READ_ERRORS:
                 sources[stream] = False
@@ -470,12 +471,11 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, direct_reade
                         FROM v2_assistant_composite_publications WHERE stream_id=? AND event_id=?
                         ORDER BY reply_to_message_id""", (row["subject_stream"], ref[1]))]
                     if len(links) > 1 and all(thread_record.authorize_subject(
-                            conn, ledger, ("operator_message", row["subject_stream"], m), role, auth,
-                            history=True) for m in links):
+                            conn, ledger, ("operator_message", row["subject_stream"], m), role, auth) for m in links):
                         row["reply_to_message_ids"] = links
             stream = row["subject_stream"]
             if stream not in checked and row.get("request_id") and thread_record.authorize_subject(
-                    conn, ledger, ("operator_message", stream, row["request_id"]), role, auth, history=True):
+                    conn, ledger, ("operator_message", stream, row["request_id"]), role, auth):
                 checked.add(stream)
         if full:
             _read_full_text(conn, row, direct_reader)
@@ -1165,6 +1165,7 @@ class ThreadLedger:
                 thread_answer.initialize(conn)
                 thread_reconciliation.initialize(conn)
                 thread_chat.initialize(conn)
+                thread_turns.initialize(conn)
                 thread_public_append.initialize(conn)
                 organization.initialize(conn)
                 thread_status.initialize(conn)
@@ -1375,6 +1376,9 @@ class ThreadLedger:
 
     def _authorize(self, conn, action, auth):
         role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
+        if (role == "operator" and not auth.get("operator_authority_source")
+                and (action in WRITES or "credential_id" in auth)):
+            thread_record.operator(self, auth)
         if action in thread_subscription.ACTIONS and role not in {"operator", "desk"}:
             raise ValueError(UNAUTHORIZED)
         if action in thread_request.ACTIONS or action in thread_status.ACTIONS:
@@ -1635,9 +1639,7 @@ class ThreadLedger:
                                                  register_detached=(lambda c, source, assigned: thread_home.register_detached_source(
                                                      c, self, self.composite_stream, source, assigned)) if splitting else None,
                                                  questions_path=self.questions_path, report_error=report_error,
-                                                 guard=lambda c, thread: thread_review.guard_close(
-                                                     c, self, thread, actor,
-                                                     desk_finish=cleanup is not None and action == "thread.finish"))
+                                                 guard=lambda c, thread: thread_review.guard_close(c, self, thread, actor))
                 if action == "thread.lead.set" and role == "desk":
                     thread_chat.register_lead(conn, dict(result, stream_id=self.composite_stream))
                 if cleanup is not None:
@@ -1668,8 +1670,8 @@ class ThreadLedger:
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)
                     thread_record.guard_merge(conn, self, identity, args["survivor_id"])
-                if action == "thread.lead.set" and role == "desk" and lead != result.get("lead"):
-                    thread_chat.record_manual_change(conn, result, lead)
+                if action in ("thread.lead.set", "thread.lead.clear") and lead != result.get("lead"):
+                    thread_chat.file_replaced(conn, identity)
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,
                                                             result["thread_id"], actor, generation)
@@ -1866,19 +1868,27 @@ class ThreadLedger:
                                                or entry_kind not in tags.SUBJECT_KINDS | {
                                                    "lane_update", "delivery", "failure", "thread_event"}):
                     raise ValueError("thread_entry_kind_invalid")
+                direct_reader = turns = None
+                if role == "operator" and target[0] == "thread":
+                    try:
+                        direct_reader, turns = thread_public_append.timeline_reader(conn, self, target[1], auth)
+                    except SOURCE_READ_ERRORS:
+                        pass  # Unverified public origin or audience keeps the compact projection.
+
+                def read_rows(*read, limit, **filters):
+                    stored = timeline_rows(*read, limit=limit, **filters)
+                    if not turns or subject or entry_kind not in (None, "direct_reply"):
+                        return stored
+                    before, after = filters["before"], filters["after_key"]
+                    return thread_turns.merged(stored, turns.rows(
+                        limit, before=before and _date(before), after_key=after and _after_key(after)), limit)
+
                 rows, result["has_more"] = _timeline_page(
-                    timeline_rows, conn, target, limit=args.get("limit", 50), before=args.get("before"),
+                    read_rows, conn, target, limit=args.get("limit", 50), before=args.get("before"),
                     after_key=args.get("after_key"), anchor_key=anchor, subjects=[subject] if subject else None,
                     kinds=(entry_kind,) if entry_kind else None, actor=actor,
                     work=role == "seat" and target[0] == "thread",
                     exchanges=role in {"operator", "desk"})
-                direct_reader = None
-                if full and role == "operator" and any(
-                        row["subject_kind"] in {"direct_message", "direct_reply"} for row in rows):
-                    try:
-                        direct_reader = thread_public_append.timeline_reader(conn, self, target[1], auth)
-                    except SOURCE_READ_ERRORS:
-                        pass  # Unverified public origin or audience keeps the compact projection.
                 enrich_timeline(conn, self, rows, target[1], role, auth, full, direct_reader)
                 if anchor is not None and (len(rows) != 1 or tuple(timeline_key(rows[0])) != anchor
                                            or rows[0].get("full_text") is not True):
@@ -1910,6 +1920,7 @@ class ThreadLedger:
                               input_source_coverage={"groups": input_groups}, delivery_coverage=coverage,
                               request_coverage=thread_request.audit(conn, since),
                               starts_without_thread=start_threads.audit(conn, delivery_since),
+                              agent_turns=thread_turns.audit(conn),
                               delivery_entries="enabled" if tags.setting(conn, tags.FILING) == "on" else "disabled",
                               memory_cursor=spec_change_cursor(conn))
                 lines = _audit_lines(categories, waiting) + _peer_audit_lines(placement)
@@ -1919,6 +1930,7 @@ class ThreadLedger:
                 lines.extend(_delivery_audit_lines(coverage))
                 lines.extend(thread_request.audit_lines(result["request_coverage"]))
                 lines.extend(start_threads.audit_lines(result["starts_without_thread"]))
+                lines.append("agent turns: " + ", ".join(f"{count} {name}" for name, count in result["agent_turns"].items()))
                 for surface, comparison in result["delivery_cutover"].items():
                     retired = f", {comparison['retired']} retired" if comparison["retired"] else ""
                     lines.append(f"resolver active {surface}: {comparison['admitted']} admissions, "

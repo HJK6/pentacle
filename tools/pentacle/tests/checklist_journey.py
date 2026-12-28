@@ -8,6 +8,7 @@ import json
 import os
 import plistlib
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -22,10 +23,12 @@ from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(SOURCE / "tools"))
-from pentacle import discovery as d
+from pentacle import discovery as d, rules
 from pentacle.install import atomic_json
 
-BASELINE = "5c6d154117dbde29ea34556e349fd825e490d2b4"
+BASELINE = "798c71bdc7015e5f04a73cf79389c7e946fcc566"
+WEB_SOURCE = Path(os.environ.get("PENTACLE_WEB_GATE_CONSUMER_ROOT") or SOURCE.parent / "pentacle-web").resolve()
+WEB_REMOTE = "https://github.com/HJK6/pentacle-web.git"
 OFFICIAL = "https://github.com/HJK6/pentacle.git"
 NO_RELEASE = "No stable Pentacle release is published yet"
 
@@ -66,6 +69,7 @@ class Journey:
         self.env = {"HOME": str(self.home), "PATH": str(self.python.parent) + os.pathsep + os.environ.get("PATH", os.defpath),
                     "LANG": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"}
         self.candidate = d.run(["git", "-C", SOURCE, "rev-parse", "HEAD"]).stdout.strip()
+        self.web_commit = (SOURCE / "releases/web.commit").read_text().strip()
         self.blocks = re.findall(r"```bash\n(.*?)\n\s*```", (SOURCE / "UPGRADE.md").read_text(), flags=re.S)
         self.blocks = ["\n".join(line[3:] if line.startswith("   ") else line for line in block.splitlines()) + "\n" for block in self.blocks]
         assert len(self.blocks) == 9, "The reviewed checklist has exactly nine fenced Bash blocks"
@@ -79,7 +83,7 @@ class Journey:
             (harness / Path(name).name).write_bytes(data)
             hashes[name] = hashlib.sha256(data).hexdigest()
         atomic_json(harness / "hashes.json", hashes)
-        atomic_json(self.evidence / "identity.json", {"candidate": self.candidate, "baseline": BASELINE,
+        atomic_json(self.evidence / "identity.json", {"candidate": self.candidate, "baseline": BASELINE, "web_commit": self.web_commit,
                     "platform": sys.platform, "python": sys.version, "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                     "checklist_sha256": hashlib.sha256((SOURCE / "UPGRADE.md").read_bytes()).hexdigest(),
                     "readme_sha256": hashlib.sha256((SOURCE / "README.md").read_bytes()).hexdigest(), "fixture": str(self.root)})
@@ -102,10 +106,10 @@ class Journey:
     def git(self, *args, cwd=None):
         return self.run(["git", *args], cwd=cwd).stdout.strip()
 
-    def setup(self, baseline):
+    def setup_bundled(self):
         self.home.mkdir(parents=True)
         self.git("clone", "--no-hardlinks", "--no-checkout", SOURCE, self.checkout, cwd=self.root)
-        self.git("checkout", "--detach", BASELINE if baseline else self.candidate)
+        self.git("checkout", "--detach", BASELINE)
         self.git("remote", "set-url", "origin", "https://github.com/HJK6/pentacle.git")
         self.run([sys.executable, "-m", "venv", self.python.parent.parent])
         self.install_and_build()
@@ -165,6 +169,8 @@ args=sys.argv[1:]
 with open({str(self.git_calls)!r},'a') as out: out.write(json.dumps(args)+'\\n')
 verb=args[2:] if args[:1]==['-C'] else args
 if verb[:1]==['fetch'] and verb[1] not in {[str(self.release), str(self.empty_release)]!r}: sys.exit(93)
+if verb[:1]==['clone'] and {WEB_REMOTE!r} in args:
+    args=[{str(WEB_SOURCE)!r} if v=={WEB_REMOTE!r} else v for v in args]
 if verb[:1]==['clone'] and {OFFICIAL!r} in args:
     # Keep the directory name the official URL would give.
     args=[{str(self.release)!r} if v=={OFFICIAL!r} else v for v in args]+(['pentacle'] if args[-1]=={OFFICIAL!r} else [])
@@ -184,7 +190,7 @@ os.execv({real_git!r},[{real_git!r},*args])
         parent = self.root / "install space"; parent.mkdir()
         self.checkout = parent / "pentacle"
         self.python = self.checkout / ".venv/bin/python"
-        self.config = self.home / ".config/pentacle/pentacle.config.js"
+        self.config = self.home / ".config/pentacle/host.json"
         self.token = self.home / ".config/pentacle/desktop.token"
         self.env["PATH"] = os.pathsep.join([self.env["PATH"].split(os.pathsep, 1)[0], str(provider), str(self.tmux.parent),
                                             str(self.python.parent), *self.env["PATH"].split(os.pathsep)[1:]])
@@ -219,12 +225,69 @@ os.execv({real_git!r},[{real_git!r},*args])
         cases.append({"case": "populated release list", "from": tip, "selected": self.candidate})
         atomic_json(self.evidence / "readme-select.json", cases)
         self.readme_block(2)
-        # Port isolation only: the copied example config names the default daemon port.
-        config = self.config.read_text()
-        assert "ws://127.0.0.1:7791" in config
-        self.config.write_text(config.replace("ws://127.0.0.1:7791", self.daemon_url))
+        memory = rules.memory_root(self.env)
+        for name in (*rules.SHARED, *rules.PRIVATE):
+            assert (memory / name).read_bytes() == (self.checkout / "process" / name).read_bytes()
         self.readme_block(3)
+        self.configure_web()
         self.capture_commands()
+
+    @property
+    def web_checkout(self):
+        return self.checkout.parent / "pentacle-web"
+
+    def create_login(self, private):
+        self.login = private / "login.token"
+        self.login.write_text(secrets.token_urlsafe(32))
+        self.login.chmod(0o600)
+
+    def configure_web(self, *, reuse_login=False):
+        """Supply the Web guide's local example using disposable files and ports."""
+        assert self.git("rev-parse", "HEAD", cwd=self.web_checkout) == self.web_commit
+        private = self.home / ".config/pentacle"
+        private.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in ("catalog", "design"):
+            (private / name).mkdir()
+        if not reuse_login:
+            self.create_login(private)
+        profile = private / "profile.js"
+        profile.write_text("module.exports = " + json.dumps({
+            "chatStream": {"url": self.daemon_url, "hosts": ["local"], "localHost": "local",
+                           "tokenPath": str(self.token)},
+            "dashboards": {"catalogRoot": str(private / "catalog"), "designLibraryRoot": str(private / "design")}
+        }) + ";\n")
+        profile.chmod(0o600)
+        self.descriptor = private / "host.json"
+        atomic_json(self.descriptor, {"bind": "127.0.0.1", "port": d.endpoint_port(self.web_url),
+                    "origin": self.web_url, "identity": "token", "credential": str(self.token),
+                    "token_file": str(self.login), "profile": str(profile)})
+
+    def verify_signed_in_web(self, expected, *, bundled=False):
+        # New isolated request context for the fixture only. No browser state or secrets in logs.
+        script = r"""
+const {request} = require('playwright');
+(async () => {
+  const client = await request.newContext({baseURL: process.argv[1]});
+  try {
+    const token = require('fs').readFileSync(0, 'utf8');
+    const login = await client.post('/login', {form:{token}, maxRedirects:0});
+    if (login.status() !== 302) throw Error();
+    const page = await client.get('/', {maxRedirects:0});
+    if (!page.ok() || !page.headers()['content-type']?.includes('text/html')) throw Error();
+    const health = await client.get('/api/health', {maxRedirects:0});
+    const {ok, build_commit, release_sha, build_id} = await health.json();
+    if (!health.ok() || ok !== true) throw Error();
+    console.log(JSON.stringify({build_commit, release_sha, build_id}));
+  } finally { await client.dispose(); }
+})().catch(() => {process.exitCode = 1;});
+"""
+        response = self.run(["node", "-e", script, self.web_url], cwd=self.checkout if bundled else self.web_checkout,
+                            input=self.login.read_text(), timeout=45, secret=True)
+        value = json.loads(response.stdout)
+        assert value["build_commit"] == value["release_sha"] == expected
+        assert re.fullmatch(r"[0-9a-f]{16}", value["build_id"])
+        atomic_json(self.evidence / f"health-{len(self.records)}.json", value)
+        return value["build_commit"]
 
     def assert_stable(self):
         assert self.git("rev-parse", "HEAD") == self.candidate, "The select block did not check out the stable commit"
@@ -240,14 +303,12 @@ os.execv({real_git!r},[{real_git!r},*args])
     def capture_commands(self):
         """The exact argv and environment the README daemon and web blocks start."""
         shadow = {4: 'python() { printf "%s\\0" "$(command -v python)" "$@"; }\n',
-                  5: 'npm() { :; }\nnode() { printf "%s\\0" "PENTACLE_CONFIG=${PENTACLE_CONFIG-}" "$(command -v node)" "$@"; }\n'}
+                  5: 'node() { if [ "$2" != --validate-desktop-config ]; then printf "%s\\0" "$(command -v node)" "$@"; fi; }\n'}
         captured = {}
         for index, kind in ((4, "daemon"), (5, "web")):
             result = self.run(["bash", "-c", shadow[index] + self.readme_text(index)], env=self.process_env)
             captured[kind] = result.stdout.split("\0")[:-1]
-        config = captured["web"].pop(0)
-        assert config == "PENTACLE_CONFIG=" + str(self.config)
-        self.process_env["PENTACLE_CONFIG"] = str(self.config)
+        assert captured["web"][1:] == ["server", "--config", str(self.descriptor)]
         self.commands = captured
         atomic_json(self.evidence / "readme-commands.json", {"daemon_options": captured["daemon"][2::2], "web_options": captured["web"][2::2]})
 
@@ -277,22 +338,31 @@ os.execv({real_git!r},[{real_git!r},*args])
         self.git("checkout", "-B", "main", self.candidate, cwd=self.release)
         self.git("config", "user.name", "Example Agent", cwd=self.release)
         self.git("config", "user.email", "agent@example.invalid", cwd=self.release)
-        entry = {"version": "2.0.0", "commit": self.candidate, "date": "2026-11-14", "changelog_sections": ["2026-11-13"],
+        entry = {"version": "3.0.0", "commit": self.candidate, "date": "2026-11-14", "changelog_sections": ["2026-11-13"],
                  "tested_update_from": [BASELINE], "required_actions": ["Confirm the fixture checklist action."], "evidence_sha256": "a" * 64}
         atomic_json(self.release / "releases/manifest.json", {"schema_version": 1, "releases": [entry]})
         self.git("add", "releases/manifest.json", cwd=self.release)
         self.git("commit", "-qm", "Fixture release record", cwd=self.release)
 
     def start(self, launchers=False):
-        for kind in ("web", "daemon"):
+        for kind in ("daemon", "web"):
             self.start_one(kind, launchers)
         self.wait_ready()
 
     def start_one(self, kind, launchers=False):
-        command = [self.plan / f"start-{kind}.sh"] if launchers else self.commands[kind]
-        env = {} if launchers else self.process_env
+        split_web = kind == "web" and (self.checkout / "releases/web.commit").is_file()
+        cwd = self.web_checkout if split_web else self.checkout
+        if split_web and launchers:
+            # The bundled launcher belongs to the previous installation only.
+            command = [shutil.which("node"), "server", "--config", self.descriptor]
+            env = {key: self.process_env[key] for key in ("HOME", "PATH", "CHAT_STREAM_STUB_ROOT")}
+        else:
+            upgraded = kind == "daemon" and (self.checkout / "releases/web.commit").is_file()
+            launcher = "start-upgraded-daemon.sh" if upgraded else f"start-{kind}.sh"
+            command = [self.plan / launcher] if launchers else self.commands[kind]
+            env = {} if launchers else self.process_env
         with (self.evidence / (kind + ".log")).open("a") as log:
-            child = subprocess.Popen(list(map(str, command)), cwd=self.checkout, env=env, stdout=log, stderr=subprocess.STDOUT,
+            child = subprocess.Popen(list(map(str, command)), cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
                                      start_new_session=True)
         self.children.append(child); self.active[kind] = child
 
@@ -300,8 +370,11 @@ os.execv({real_git!r},[{real_git!r},*args])
         head = self.git("rev-parse", "HEAD")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            welcome = d.welcome(self.daemon_url, timeout=2); web = d.health(self.web_url, timeout=2)
-            if welcome and welcome.get("runtime_sha") == head and web:
+            welcome = d.welcome(self.daemon_url, timeout=2)
+            state, web = d.web_health(self.web_url, timeout=2)
+            login_required = head == self.candidate or "--token-file" in self.commands["web"]
+            ready = state == "challenge" if login_required else web and web.get("build_commit") == head
+            if welcome and welcome.get("runtime_sha") == head and ready:
                 return
             if any(child.poll() is not None for child in self.active.values()):
                 raise RuntimeError("An owned service exited before readiness")
@@ -329,11 +402,14 @@ os.execv({real_git!r},[{real_git!r},*args])
         self.stream = None if mode == "close" else value["stream"]
         return value
 
-    def block(self, index, expected=0, prepare_env=False, remote=None):
+    def block(self, index, expected=0, prepare_env=False, remote=None, verified_web=None):
         env = dict(self.env)
         if prepare_env:
             env.update(PENTACLE_CONFIG=str(self.config), PENTACLE_DAEMON_URL=self.daemon_url,
                        PENTACLE_WEB_URL=self.web_url, PENTACLE_RELEASE_REMOTE=str(remote or self.release), PENTACLE_KEEP_ENV="CHAT_STREAM_STUB_ROOT")
+        if verified_web:
+            assert index in (1, 2) and prepare_env
+            env["PENTACLE_VERIFIED_WEB_COMMIT"] = verified_web
         return self.run(["bash"], input=self.blocks[index], env=env, expected=expected)
 
     def doctor(self, *, live=False, env=None, expected=0):
@@ -391,9 +467,29 @@ os.execv({real_git!r},[{real_git!r},*args])
             with closing(sqlite3.connect(path)) as db:
                 assert db.execute("SELECT value FROM doctor_rehearsal").fetchall() == [("before-upgrade",)]
 
-    def rehearsal(self):
-        self.setup(baseline=True)
+    def verify_live_reply(self):
+        result = self.block(7)
+        assert re.search(r"^\s*live\.reply\s+ok\b", result.stdout, re.M), "Doctor did not verify a provider reply"
+
+    def rehearsal(self, *, bundled_login=False):
+        self.setup_bundled()
+        memory = self.home / "operator memory"
+        self.process_env[rules.MEMORY] = str(memory)
+        for name in rules.SHARED:
+            old = self.checkout / "process" / name
+            if old.is_file():
+                (memory / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(old, memory / name)
+        for name in rules.PRIVATE:
+            (memory / name).parent.mkdir(parents=True, exist_ok=True)
+            (memory / name).write_text("fixture preference\n")
+        original_rules = rules.read_files(memory)
+        if bundled_login:
+            self.create_login(self.config.parent)
+            original_login = self.login.read_bytes()
+            self.commands["web"].extend(["--token-file", self.login])
         self.start()
+        observed = self.verify_signed_in_web(BASELINE, bundled=True) if bundled_login else None
         original_config = self.config.read_bytes()
         self.seed_stores()
         self.client("spawn", "REHEARSAL_BEFORE_UPGRADE")
@@ -408,15 +504,25 @@ os.execv({real_git!r},[{real_git!r},*args])
         assert refused.returncode != 0 and NO_RELEASE in refused.stderr and before == after, "Block 1 must stop unchanged on an empty release list"
         atomic_json(self.evidence / "empty-release-block-1.json", {"returncode": refused.returncode, "unchanged": True})
         self.block(0, prepare_env=True)
-        refused = self.block(1, expected=2, prepare_env=True)
+        refused = self.block(1, expected=2, prepare_env=True, verified_web=observed)
         assert "Confirm the fixture checklist action." in refused.stderr
         assert not (self.checkout / ".pentacle-deploy/upgrade-current").exists()
         self.block(3, expected=2)
         assert self.block(4, expected=None).returncode != 0
         assert self.git("rev-parse", "HEAD") == BASELINE
-        self.block(2, prepare_env=True)
+        if bundled_login:
+            self.block(2, expected=2, prepare_env=True)
+            assert not (self.checkout / ".pentacle-deploy/upgrade-current").exists()
+        # Preparation can run in a shell without the old venv's installed CLI.
+        self.run([sys.executable, "-I", "-B", "-c",
+                  "import sys; sys.path.insert(0, '.pentacle-deploy/upgrade-helper/tools'); "
+                  "from pentacle.rules import body; assert body(b'---\\nid: test\\n---\\nhello') == 'hello'"])
+        self.block(2, prepare_env=True, verified_web=observed)
         self.plan = Path((self.checkout / ".pentacle-deploy/upgrade-current").read_text().strip())
         plan = d.read_json(self.plan / "plan.json")
+        web_launcher = (self.plan / "start-web.sh").read_bytes()
+        if bundled_login:
+            assert plan["web"]["argv"][-2:] == ["--token-file", str(self.login)]
         atomic_json(self.evidence / "prepared-plan.json", plan)
         atomic_json(self.evidence / "prepare-expectations.json", {"stores": list(map(str, self.stores)), "python": str(self.python)})
         plan_stores = list(map(Path, plan["stores"]))
@@ -436,28 +542,41 @@ os.execv({real_git!r},[{real_git!r},*args])
         hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in copies]
         for index in (4, 5, 6):
             self.block(index)
+        updated = rules.read_files(memory)
+        for name in rules.PRIVATE:
+            assert updated[name] == original_rules[name]
+        for name in rules.SHARED:
+            suffix = original_rules[rules.PRIVATE[2]] if name == rules.SHARED[2] else b""
+            assert updated[name] == (self.checkout / "process" / name).read_bytes() + suffix
+        self.configure_web(reuse_login=bundled_login)
         self.start(launchers=True)
-        self.block(7)
+        self.verify_signed_in_web(self.web_commit)
+        self.verify_live_reply()
         assert self.config.read_bytes() == original_config
         assert self.run([self.tmux, "list-sessions", "-F", "#{session_name}"]).stdout == original_sessions
         self.client("inspect", "REHEARSAL_BEFORE_UPGRADE")
         self.client("send", "REHEARSAL_AFTER_UPGRADE")
         self.read_seeds(self.stores)
-        assert d.health(self.web_url)["build_commit"] == self.candidate
         # Mac's kernel launcher and the language runtimes may synthesize their
         # own variables; no unapproved caller environment may be inherited.
         for kind in ("daemon", "web"):
             proc = d.listener(self.daemon_url if kind == "daemon" else self.web_url)
             assert proc is not None
             assert "CHAT_STREAM_STUB_ROOT" in proc.env
-            allowed = set(plan[kind]["environment"]) | {"__PYVENV_LAUNCHER__", "__CF_USER_TEXT_ENCODING", "LC_CTYPE", "_", "SHLVL", "PWD"}
+            allowed = set(plan[kind].get("upgraded_environment", plan[kind]["environment"])) | {"__PYVENV_LAUNCHER__", "__CF_USER_TEXT_ENCODING", "LC_CTYPE", "_", "SHLVL", "PWD"}
             atomic_json(self.evidence / (kind + "-environment-names.json"), {"recorded": plan[kind]["environment"],
                         "observed": sorted(proc.env), "runtime_synthesized": sorted(set(proc.env) - set(plan[kind]["environment"]))})
             assert set(proc.env) <= allowed, "Launcher inherited an unapproved environment name"
         self.stop()
         self.block(8)
+        assert rules.read_files(memory) == original_rules
+        assert (self.plan / "start-web.sh").read_bytes() == web_launcher
         self.start(launchers=True)
         assert self.git("rev-parse", "HEAD") == BASELINE
+        if bundled_login:
+            assert self.login.read_bytes() == original_login
+            self.verify_signed_in_web(BASELINE, bundled=True)
+        self.verify_live_reply()
         self.client("inspect", "REHEARSAL_BEFORE_UPGRADE")
         self.client("send", "REHEARSAL_AFTER_ROLLBACK")
         assert hashes == [hashlib.sha256(path.read_bytes()).hexdigest() for path in copies]
@@ -483,19 +602,23 @@ os.execv({real_git!r},[{real_git!r},*args])
         assert not (self.checkout / ".pentacle-deploy/upgrade-current").exists()
         atomic_json(self.evidence / "rehearsal.json", {"status": "passed", "candidate": self.candidate,
                     "stores": len(plan_stores), "seeded_stores": 3, "copy_hashes": hashes, "exact_bash_blocks": len(self.blocks), "upgrade_reply": True,
-                    "rollback_reply": True, "retained_history": True, "explicit_restore": True})
+                    "rollback_reply": True, "retained_history": True, "explicit_restore": True,
+                    "bundled_login": bundled_login, "original_launcher_unchanged": True,
+                    "rules_upgraded_and_restored": True, "private_rules_preserved": True})
 
     def install(self):
         self.readme_setup()
         self.readme_start()
+        self.verify_signed_in_web(self.web_commit)
         healthy = self.doctor(live=True)
-        assert healthy["summary"]["fail"] == 0
+        assert healthy["summary"]["fail"] == 0 and healthy["checks"][-1]["status"] == "ok"
         expected = {key: "ok" for key in (
             "prereq.os", "prereq.node", "prereq.python", "prereq.tmux", "prereq.git",
             "source.clean", "source.remote", "source.release", "source.latest", "deps.node", "deps.python", "deps.cli",
             "daemon.reachable", "daemon.commit", "daemon.process", "daemon.service", "web.reachable", "web.commit",
-            "config.readable", "config.warnings", "config.permissions", "providers.executables")}
-        expected.update({"workspace.roots": "skip", "live.reply": "skip"})
+            "config.readable", "config.permissions", "providers.executables")}
+        expected.update({"workspace.roots": "skip", "live.reply": "skip", "web.build": "ok",
+                         "web.reachable": "warn", "web.commit": "skip"})
         cases = []
 
         def check(name, changes=None, env=None):
@@ -506,7 +629,7 @@ os.execv({real_git!r},[{real_git!r},*args])
             atomic_json(self.evidence / "fault-status-table.json", cases)
             if actual.get("deps.node") != want.get("deps.node"):
                 # Package names only: the npm error lines that explain the dependency verdict.
-                listing = subprocess.run(["npm", "ls", "--all", "--json"], cwd=self.checkout, env=env or self.env,
+                listing = subprocess.run(["npm", "ls", "--all", "--json"], cwd=self.web_checkout, env=env or self.env,
                                          capture_output=True, text=True, timeout=300)
                 (self.evidence / "deps-node-diagnosis.log").write_text(
                     f"returncode {listing.returncode}\n" + "\n".join(line for line in listing.stderr.splitlines() if line.startswith("npm error"))[:20000])
@@ -516,12 +639,13 @@ os.execv({real_git!r},[{real_git!r},*args])
         check("healthy")
         self.stop()
         self.start()
+        self.verify_signed_in_web(self.web_commit)
         check("restarted by the captured README commands")
         tools = self.root / "fault tools"; tools.mkdir()
         node = tools / "node"
         node.write_text("#!/bin/sh\necho v18.0.0\n"); node.chmod(0o700)
         check("old Node", {"prereq.node": "fail", "deps.node": "skip", "config.readable": "skip",
-                           "config.warnings": "skip", "config.permissions": "skip"},
+                           "config.permissions": "skip"},
               {**self.env, "PATH": str(tools) + os.pathsep + self.env["PATH"]})
         node.unlink()
         # Keep the existing tools available while making only tmux absent.
@@ -534,7 +658,7 @@ os.execv({real_git!r},[{real_git!r},*args])
         tracked.write_bytes(original + b"\nFixture modified file\n")
         check("modified source", {"source.clean": "fail"})
         tracked.write_bytes(original)
-        package = self.checkout / "node_modules/ws"; hidden = self.root / "hidden package"
+        package = self.web_checkout / "node_modules/ws"; hidden = self.root / "hidden package"
         package.rename(hidden)
         check("missing Node dependency", {"deps.node": "fail"})
         hidden.rename(package)
@@ -586,27 +710,21 @@ os.execv({real_git!r},[{real_git!r},*args])
         check("unit naming another checkout", {"daemon.service": "fail"})
         unit_path.unlink()
         self.stop_one("web")
-        build = self.checkout / "renderer/dist/web/build-commit.json"; original_build = build.read_bytes()
+        build = self.web_checkout / "renderer/dist/web/build-commit.json"; original_build = build.read_bytes()
         build.write_text(json.dumps({"schema_version": 1, "build_commit": BASELINE}))
         self.start_one("web"); self.wait_ready()
-        check("stale web build", {"web.commit": "fail"})
-        self.stop_one("web"); build.write_bytes(original_build)
-        sign_in = self.root / "web login token"
-        sign_in.write_text(hashlib.sha256(os.urandom(32)).hexdigest()); sign_in.chmod(0o600)
-        first_web = list(self.commands["web"])
-        self.commands["web"] = [*first_web, "--token-file", sign_in]
+        self.verify_signed_in_web(BASELINE)
+        check("stale web build", {"web.build": "fail"})
+        self.stop_one("web")
+        build.write_bytes(original_build)
         self.start_one("web")
-        deadline = time.monotonic() + 60
-        while d.web_health(self.web_url, timeout=2)[0] != "challenge":
-            assert time.monotonic() < deadline and self.active["web"].poll() is None, "Sign-in web host did not answer"
-            time.sleep(0.2)
-        check("sign-in web host", {"web.reachable": "warn", "web.commit": "skip"})
-        self.stop_one("web"); self.commands["web"] = first_web
-        self.start_one("web"); self.wait_ready()
+        self.wait_ready()
+        self.verify_signed_in_web(self.web_commit)
+        check("restored signed-in web host")
         original_config = self.config.read_bytes()
-        # Appended, so it works for the README's commented example config too.
-        self.config.write_bytes(original_config + b"\nmodule.exports.UNKNOWN_KEY_SEED='CONFIG_VALUE_SEED';\n")
-        check("unknown config key", {"config.warnings": "warn"})
+        self.config.write_bytes(original_config + b"invalid")
+        check("malformed Web descriptor", {"config.readable": "fail",
+                                           "config.permissions": "skip"})
         self.config.write_bytes(original_config)
         self.token.chmod(0o644)
         check("readable token", {"config.permissions": "fail"})
@@ -643,12 +761,16 @@ os.execv({real_git!r},[{real_git!r},*args])
         token = self.token.read_bytes(); provider = self.provider.read_bytes()
         self.token.write_text("TOKEN_SEED")
         self.provider.write_text("#!/bin/sh\necho PROVIDER_STDOUT_SEED\necho PROVIDER_STDERR_SEED >&2\nexit 1\n")
+        profile = Path(json.loads(original_config)["profile"])
+        original_profile = profile.read_bytes()
         for broken in (False, True):
             if broken:
-                self.config.write_text("console.log('CONFIG_VALUE_SEED');console.error('THROWN_SEED');throw Error('THROWN_SEED')")
+                self.config.write_text("throw Error('THROWN_SEED')")
             else:
-                self.config.write_text("module.exports=" + json.dumps({"UNKNOWN_KEY_SEED": "CONFIG_VALUE_SEED", "localHostId": "local",
-                    "chatStream": {"url": self.daemon_url + "/?URL_QUERY_SEED", "hosts": ["local"], "tokenPath": str(self.token)}}) + ";\n")
+                data = json.loads(original_profile.decode().removeprefix("module.exports = ").strip().removesuffix(";"))
+                data["UNKNOWN_KEY_SEED"] = "CONFIG_VALUE_SEED"
+                profile.write_text("module.exports = " + json.dumps(data) + ";\n")
+                assert d.config(self.checkout, self.config) is not None
             for json_output in (False, True):
                 args = [self.python, self.checkout / "bin/pentacle", "doctor", "--config", self.config,
                         "--daemon-url", self.daemon_url + "/?URL_QUERY_SEED", "--web-url", self.web_url,
@@ -660,6 +782,7 @@ os.execv({real_git!r},[{real_git!r},*args])
                 import pwd
                 for marker in [*markers, pwd.getpwuid(os.getuid()).pw_name, socket.gethostname()]:
                     assert marker not in result.stdout + result.stderr, "Doctor leaked a seeded or identity value"
+        profile.write_bytes(original_profile)
         self.config.write_bytes(original_config); self.token.write_bytes(token); self.provider.write_bytes(provider)
         atomic_json(self.evidence / "install.json", {"status": "passed", "candidate": self.candidate, "faults": len(cases) - 1,
                     "live_reply": healthy["checks"][-1]["status"]})
@@ -698,16 +821,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["rehearsal", "diagnostic", "install"])
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--bundled-login", action="store_true", help="Keep a 2.0.0 token login through upgrade and rollback")
     args = parser.parse_args()
+    if args.bundled_login and args.mode != "rehearsal":
+        parser.error("--bundled-login requires rehearsal")
     journey = Journey(args.evidence)
     try:
         if args.mode == "install":
             journey.install()
         elif args.mode == "rehearsal":
-            journey.rehearsal()
+            journey.rehearsal(bundled_login=args.bundled_login)
         else:
-            journey.setup(baseline=False)
-            journey.start()
+            journey.readme_setup()
+            journey.readme_start()
+            journey.verify_signed_in_web(journey.web_commit)
             journey.doctor(live=True)
         return 0
     except Exception as error:

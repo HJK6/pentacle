@@ -413,13 +413,6 @@ test('summary-write failure is nonzero despite a passing test', () => {
   } finally { fs.rmSync(dir, {recursive: true, force: true}); }
 });
 
-test('microphone fixture owns its WebSocket implementation even without a global', () => {
-  const preload = path.join(root, fixture('remove_global_websocket.cjs'));
-  const result = invoke(['test/web_mic_adapter.test.js'], ['--file-timeout-ms', '5000'], { NODE_OPTIONS: `--require=${JSON.stringify(preload)}` });
-  assert.equal(result.status, 0, result.output);
-  assert.equal(result.summary.files[0].status, 'pass');
-});
-
 test('a reported cleanup survivor makes the whole run fail despite exit zero', async () => {
   let now = 0;
   const fakeSpawn = () => {

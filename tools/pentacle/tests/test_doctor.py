@@ -189,8 +189,15 @@ class DoctorTest(unittest.TestCase):
     def test_config_loader_stdout_stderr_and_exception_are_contained(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            # Use the real project config loader with an actual throwing config.
-            source_root = Path(__file__).resolve().parents[3]
+            # Reproduce the bundled loader boundary even when core no longer ships Web.
+            source_root = root / "bundled"
+            source_root.mkdir()
+            (source_root / "config-loader.js").write_text("""
+exports.loadConfig = () => {
+  const config = require(process.env.PENTACLE_CONFIG);
+  return {config, warnings: [{code: 'unknown-top-level', key: Object.keys(config)[0]}]};
+};
+""")
             config = root / "private.js"
             config.write_text("console.log('CONFIG_VALUE_SEED'); console.error('STDERR_SEED'); throw Error('THROWN_SEED');")
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:

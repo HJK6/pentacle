@@ -438,15 +438,18 @@ rollback using retained preimages and installed version directories. Unsetting
 
 ## Validation
 
-Run `npm run prestart && npm test`, `npm run build:web`, and
-`node test/e2e/web_gate.js` from the repository root. Catalog, visibility, hosted
+In [Pentacle Web](https://github.com/HJK6/pentacle-web), follow the
+[development instructions](https://github.com/HJK6/pentacle-web#development)
+to build and test with the pinned daemon. Run
+`node test/e2e/web_gate.js /absolute/path/to/pinned-daemon --scenario real-page-dashboard-catalog`
+for the browser check. Catalog, visibility, hosted
 panel and auth tests cover the shared fixtures, mixed ordering, URL policy and
 server-derived mode. Browser coverage must include fresh and cached catalogs:
 identity opens permitted URLs; token/unknown mode produces no hosted navigation,
 iframe URL assignment or opener call. Include identity-to-token/unknown
 reload/reconnect and invalidated asynchronous decisions.
 
-The `dashboard_catalog` scenario exercises catalog discovery, report retrieval,
+The `real-page-dashboard-catalog` scenario exercises catalog discovery, report retrieval,
 versioned adapter files/SRI, hosted navigation and preserved chat state. Adapter
 unit tests use synthetic frame events and timers; they do not establish browser
 isolation or deployed app rendering. Use the hermetic gate, never production,

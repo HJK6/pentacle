@@ -13,9 +13,9 @@ expected-head merge and separate merged-SHA/main readbacks.
 
 | Previous step | Supported replacement and preserved coverage |
 | --- | --- |
-| npm ci / npm run prestart / npm test | `Supported npm tests`: `gate_env.py run --target npm-test`; same lockfile, prestart build and three default runner globs. |
+| npm ci / npm run prestart / npm test | `gate_env.py run --target npm-test` runs the retained core suites. The Web workflow builds the host assets and runs Web units. |
 | Python service requirements + editable CLI install | Per-target owned Python 3.13 venv from the same requirements and editable declaration; no ambient pip install. |
-| Web mode E2E gate | `--target web-gate`: existing prestart/build:web, real `web_gate.js` (including ancillary browser journeys), then `node --test test/e2e/web_gate_interrupt.test.js`. |
+| Web mode E2E gate | `--target web-gate` runs the pinned Web client against the candidate daemon, including interruption checks. The Web workflow owns the full browser suite. |
 | Daemon unit | Six `v2-unit-ci-shard` partitions keep whole files together. |
 | Daemon smoke | `v2-smoke` runs once after all unit partitions pass. |
 | CLI tests | `--target cli-pytest --select tests`: complete existing `services/agent-orch/tests`, prepared interpreter, existing PYTHONPATH. |

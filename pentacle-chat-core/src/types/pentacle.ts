@@ -504,6 +504,17 @@ export interface PentacleQuestionCardSecret {
   fields: PentacleQuestionCardSecretField[];
 }
 
+/** Public metadata for one daemon-issued phone-only view request. */
+export interface PentacleQuestionCardSecretView {
+  store: 'ssm';
+  name: string;
+  asker_stream_id: string;
+  asker_generation: string;
+  asker_display_name: string;
+  created_at: number;
+  expires_at: number;
+}
+
 // The optional `card` object of a question envelope. Clients validate it strictly
 // (`parseQuestionCard` in the app) and show the generic card for anything unreadable.
 export interface PentacleQuestionCard {
@@ -518,6 +529,7 @@ export interface PentacleQuestionCard {
   design?: PentacleQuestionCardDesign;
   report?: PentacleQuestionCardReport;
   secret?: PentacleQuestionCardSecret;
+  secret_view?: PentacleQuestionCardSecretView;
 }
 
 export interface PentacleAgentQuestionPayload {

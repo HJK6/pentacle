@@ -17,6 +17,7 @@ import thread_direct
 import thread_public_append
 import thread_composite
 import thread_turn_boundary
+import thread_turns
 from receipt_proof import find_bound_event
 from store_work_index import effective_membership_ids_conn
 from thread_placement import ASSIGNMENT
@@ -570,14 +571,14 @@ class ThreadLedgerFiling:
             through = self.chat_through
             if through is None:
                 through = conn.execute("SELECT coalesce(max(sequence),0) FROM v2_thread_lead_events").fetchone()[0]
-            cursor, ready = thread_chat.reconcile_manual_change(conn, parent, after, through, PAGE_SIZE, probe=True)
+            cursor, ready = thread_chat.reconcile(conn, parent, after, through, PAGE_SIZE, probe=True)
             return cursor, through, ready
 
         def write(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if tags.setting(conn, tags.FILING) == "on":
-                    thread_chat.reconcile_manual_change(conn, parent, after, through, PAGE_SIZE, probe=False)
+                    thread_chat.reconcile(conn, parent, after, through, PAGE_SIZE, probe=False)
 
         cursor, through, ready = await self.ledger.store.read_feature(check)
         self.chat_after, self.chat_through = (cursor, through) if 0 < cursor < through else (0, None)
@@ -1059,6 +1060,10 @@ class ThreadLedgerFiling:
                     checked[source] = await self._ask_source(source)
                 except Exception:
                     log.exception("subsystem=thread_filing source=%s action=page_failed", source)
+            try:
+                await thread_turns.tick(self.ledger)
+            except Exception:
+                log.exception("subsystem=thread_filing source=turns action=page_failed")
             try:
                 await self._ask_chat_changes()
             except Exception:

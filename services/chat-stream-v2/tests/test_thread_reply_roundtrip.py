@@ -1,4 +1,4 @@
-"""A closed Plus thread can carry a reply through the desk changes it can prove."""
+"""A thread keeps its replies through changes of lead and of desk."""
 import json
 import uuid
 
@@ -15,6 +15,7 @@ from test_thread_labels import app_reply, replies
 from test_thread_plus_manual import Pane, assert_closed, seat, show
 from test_thread_record import rpc
 from test_thread_registry import command
+from test_thread_reply_ambiguity import forget_opening
 from test_thread_reply_successors import FINAL, assignments, closed_origin, first_transfer
 from test_thread_spawn import SpawnCtl, _native_machine, clients, operator, prepare
 from test_thread_work_notice import drain, notices
@@ -30,10 +31,7 @@ ANSWER = "The legend matches."
 
 
 async def swap(h, *, foreign=False):
-    """Use a real named rebind. In the negative case only another assistant has that proof."""
-    name = h.composite.config.name
-    other = "second"
-    assert name != other
+    """Use a real named rebind. The foreign one is audited for another assistant only."""
     await h.store.open_session(
         *NEXT.split(":"), provider="codex", role="lead", visibility="default",
         pane_status="pane_alive", bootstrap_state="ready", effective_model="gpt-6.1-sol",
@@ -45,12 +43,12 @@ async def swap(h, *, foreign=False):
     proof = await h.store.rebind_assistant(
         env_binding=h.composite._env_binding(), actor_stream_id=NEXT, actor_generation=generation,
         target_stream_id=NEXT, target_generation=generation, request_id="swap", expected_revision=0,
-        authorized_spec_ids=frozenset({SPEC}), name=other if foreign else name)
+        authorized_spec_ids=frozenset({SPEC}), name="second" if foreign else h.composite.config.name)
     assert proof["old_binding"]["generation"] == h.gen[SEAT_A]
     assert proof["new_binding"]["revision"] == 1
     if foreign:
-        # Same pairs and revision, but no audited transition for this composite.
-        await h.store.recover_assistant_binding(name=name, target_stream_id=NEXT, target_generation=generation)
+        await h.store.recover_assistant_binding(name=h.composite.config.name, target_stream_id=NEXT,
+                                                target_generation=generation)
     live = await h.composite.load_binding()
     assert (live["stream_id"], live["generation"], live["revision"]) == (NEXT, generation, 1)
     return seat(h, NEXT)
@@ -107,7 +105,7 @@ async def roundtrip(h, client, tid, last, prior):
     current = await show(client, tid)
     assert current["lead"] == dict(stream_id=FINAL, generation=h.gen[FINAL])
     assert "chat" not in current and "chat_resume" not in current
-    assert (await show(client, tid, legacy=True))["append_target"] is None
+    assert (await show(client, tid, legacy=True))["append_target"] == current["lead"]
     assert await replies(h, [tid]) == [True], "missing reply after desk swap"
     assert app_reply(current) and current["append_protocol"] == "composite_v2"
     assert current["append_target"] is None
@@ -140,13 +138,14 @@ async def stopped(h, client, tid, prior, saved):
     assert await replies(h, [tid]) == [False]
     await assert_closed(client, tid)
     await former_refused(h, tid, prior, saved["dispatch_id"])
+    before = h.inputs_at(FINAL)
     for _ in range(2):
         await return_due(h.composite)
         row = await h.store.read_feature(lambda c: dict(lookup(c, "followup")))
         assert row["dispatch_id"] == saved["dispatch_id"]
         assert row["error_code"] == SECURITY and row["answered_by_event_id"] is None
     assert not any(n["notice_id"].startswith(WORK) for n in await notices(h))
-    assert h.inputs_at(FINAL) == 0
+    assert h.inputs_at(FINAL) == before == 0
 
 
 @pytest.mark.parametrize("case", ["visible", "hidden", "restore", "foreign-actor", "foreign-binding", "former"])
@@ -164,8 +163,6 @@ def test_reply_roundtrip(tmp_path, monkeypatch, case):
             initial_desk = (SEAT_A, h.gen[SEAT_A])
             tid, _, _ = await closed_origin(h, client, filing, monkeypatch, desk)
             await first_transfer(h, client, machine, tid, desk)
-            valid = case in ("visible", "hidden", "restore")
-            saved = None if valid else await save(client, tid)
             if case == "former":
                 await command(h, "lead.clear", tid, caller=desk)
             if case == "foreign-actor":
@@ -196,9 +193,12 @@ def test_reply_roundtrip(tmp_path, monkeypatch, case):
             assert last[1:3] == (desk["stream_id"], desk["session_generation"])
             assert last[1:3] != initial_desk
             assert last[3:5] == middle[5:] == (SENDER, h.gen[SENDER])
-            if valid:
+            if case != "foreign-binding":
                 await roundtrip(h, client, tid, last[0], resume[0])
-            else:
-                await stopped(h, client, tid, resume[0], saved)
+                return
+            # The opening keeps the thread whatever the desk's record says. Without it the same change opens nothing.
+            saved = await save(client, tid)
+            await h.store.submit(lambda c: forget_opening(c, tid))
+            await stopped(h, client, tid, resume[0], saved)
 
     _run(tmp_path, journey, front_desk=True)

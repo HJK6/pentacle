@@ -213,6 +213,34 @@ def open_stores(proc: Process | None) -> list[Path]:
     return sorted(stores)
 
 
+def separate_web(root: Path) -> bool:
+    return (root / "releases/web.commit").exists() or (
+        (root / "releases/manifest.json").is_file() and not (root / "server/index.js").is_file()
+    )
+
+
+def web_descriptor(path: Path):
+    """Read connection fields as data. Web owns full validation at startup."""
+    host = read_json(path)
+    try:
+        profile = Path(host["profile"])
+        credential = Path(host["credential"])
+        if not profile.is_absolute() or not credential.is_absolute():
+            return None
+        match = re.fullmatch(r"module\.exports = (.*);\s*", profile.read_text(encoding="utf-8"), re.S)
+        if not match:
+            return None
+        stream = json.loads(match[1])["chatStream"]
+        url = stream["url"]
+        if not isinstance(url, str) or not url.startswith(("ws://", "wss://")):
+            return None
+        if stream["tokenPath"] != host["credential"] or "token" in stream:
+            return None
+        return {"path": str(path), "daemon_url": url, "token_path": str(credential)}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 CONFIG_SCRIPT = r"""
 const {loadConfig} = require(process.argv[1]);
 try {
@@ -226,6 +254,8 @@ try {
 
 
 def config(root: Path, path: Path) -> dict | None:
+    if separate_web(root):
+        return web_descriptor(path)
     result = run(["node", "-e", CONFIG_SCRIPT, root / "config-loader.js", root],
                  cwd=root, env={**os.environ, "PENTACLE_CONFIG": str(path)})
     if result.returncode:

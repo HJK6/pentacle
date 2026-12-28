@@ -36,6 +36,23 @@
     "role": "assistant"
   },
   {
+    "id": "agent_rules_assistant_conversation_baseline",
+    "path": "agents/assistant_conversation_baseline.md",
+    "title": "Assistant procedures",
+    "type": "agent-rules",
+    "canonical": true,
+    "updated_at": "2026-12-28",
+    "source_path": "agents/assistant_conversation_baseline.md",
+    "tags": [
+      "pentacle",
+      "process"
+    ],
+    "summary": "Assistant procedures.",
+    "related": [],
+    "status": "stable",
+    "role": "assistant"
+  },
+  {
     "id": "agent_rules_documentation_baseline",
     "path": "agents/documentation_baseline.md",
     "title": "Documentation baseline",
@@ -218,6 +235,54 @@
       "process"
     ],
     "summary": "Set up the full process.",
+    "related": [],
+    "status": "stable"
+  },
+  {
+    "id": "reference_private_advisor",
+    "path": "agents/private/advisor.md",
+    "title": "Private advisor preferences",
+    "type": "reference",
+    "canonical": false,
+    "updated_at": "2026-12-28",
+    "source_path": "agents/private/advisor.md",
+    "tags": [
+      "pentacle",
+      "process"
+    ],
+    "summary": "Private advisor preferences.",
+    "related": [],
+    "status": "stable"
+  },
+  {
+    "id": "reference_private_desk",
+    "path": "agents/private/desk.md",
+    "title": "Private desk preferences",
+    "type": "reference",
+    "canonical": false,
+    "updated_at": "2026-12-28",
+    "source_path": "agents/private/desk.md",
+    "tags": [
+      "pentacle",
+      "process"
+    ],
+    "summary": "Private desk preferences.",
+    "related": [],
+    "status": "stable"
+  },
+  {
+    "id": "reference_private_planner",
+    "path": "agents/private/planner.md",
+    "title": "Private planner preferences",
+    "type": "reference",
+    "canonical": false,
+    "updated_at": "2026-12-28",
+    "source_path": "agents/private/planner.md",
+    "tags": [
+      "pentacle",
+      "process"
+    ],
+    "summary": "Private planner preferences.",
     "related": [],
     "status": "stable"
   },

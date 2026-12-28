@@ -10,7 +10,7 @@ Not covered yet:
 - **Windows without systemd in WSL.** There is no Task Scheduler unit.
 - **Restoring the assistant.** After a reboot the daemon is back, but a protected
   assistant whose pane died still needs the explicit recovery in
-  [`docs/assistant.md`](../../../../docs/assistant.md). The daemon does not restart it.
+  [binding and recovery](../../../../docs/reference/assistant.md#binding-readback-and-recovery). The daemon does not restart it.
 
 ## Before you install
 

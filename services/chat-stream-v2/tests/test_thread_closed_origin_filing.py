@@ -1,9 +1,8 @@
-"""Filing and custody for a closed original Chat with a desk-assigned lead."""
+"""The current lead files for a thread whose original Chat is closed. Custody decides, never the change before it."""
 
 import pytest
 
 import test_send_semantics
-import thread_chat
 import thread_direct
 import thread_registry
 from sessions import VerbError
@@ -13,7 +12,7 @@ from test_thread_direct import close_lead, direct, install_fake_launcher, start_
 from test_thread_lane_filing import request, snapshot
 from test_thread_lead_resume import resume
 from test_thread_overlap import restart
-from test_thread_plus_manual import Pane, assert_closed, die, seat, show
+from test_thread_plus_manual import Pane, die, seat, show
 from test_thread_record import rpc
 from test_thread_registry import OPERATOR, command
 from test_thread_spawn import (SPAWN, SpawnCtl, _native_machine, choice, clients, enable,
@@ -23,24 +22,10 @@ from v2_runtime import iso_now
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
 LANE = "wl-closed"
-REFUSED_SOURCE = "thread_public_append_unauthorized"
 REFUSED_CUSTODY = "thread_ledger_unauthorized"
-# The original Chat is closed with evidence and the last assignment is the current desk's.
-GRANTED = ["hidden", "hidden-unresumed", "visible", "last-desk"]
-REFUSED = {"no-evidence": REFUSED_SOURCE, "retired-lead": REFUSED_CUSTODY,
-           "stale-desk": REFUSED_SOURCE, "operator-last": REFUSED_SOURCE}
+GRANTED = ["hidden", "hidden-unresumed", "visible", "last-desk", "no-evidence", "stale-desk", "operator-last"]
 HOME = dict(kind="lane", id=LANE)
 PROGRESS = [dict(kind="progress", result="Decision filed.", next="Nothing further.", owner="Thread lead")]
-
-
-def unrelated(source):
-    """Status writes other than filing a point and progress. An ordinary lead may save each one."""
-    return {"objective": dict(kind="objective", text="A different objective.", source=source),
-            "decision": dict(kind="decision", choice="Another decision.", source=source),
-            "placed-decision": dict(kind="decision", choice="A decision with a home.", source=source, home=HOME),
-            "check": dict(kind="check", check_id="links", text="Links both ways.", state="open", source=source),
-            "idea": dict(kind="idea", text="Show them on cards.", source=source),
-            "mark": dict(kind="mark", classification="decision", source=source)}
 
 
 def lane(conn, stream):
@@ -59,7 +44,7 @@ def written(conn, tid):
 
 
 def transfer(conn, tid):
-    """The send-right transfer record and the Chat registration. Filing must leave both alone."""
+    """The filed closure of a replaced Chat and the Chat registration. Status writes leave both alone."""
     registration = [tuple(row) for row in conn.execute("""SELECT thread_id,spawn_key,stream_id,generation
         FROM v2_thread_chats WHERE thread_id=?""", (tid,))]
     changes = [tuple(row) for row in conn.execute("""SELECT subject_stream,position,happened_at
@@ -67,7 +52,7 @@ def transfer(conn, tid):
     return registration, changes
 
 
-@pytest.mark.parametrize("case", [*GRANTED, *REFUSED])
+@pytest.mark.parametrize("case", [*GRANTED, "retired-lead"])
 def test_closed_origin_filing(tmp_path, monkeypatch, case):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "closed.db")))
@@ -127,31 +112,16 @@ def test_closed_origin_filing(tmp_path, monkeypatch, case):
             await h.sessions.refresh()
             closed = await h.store.fetch_session(*sid.split(":"))
             assert closed["status"] == "closed"
-            assert await h.store.read_feature(lambda c: thread_chat.closed_source(c, tid)) is (case != "no-evidence")
 
             desk, lead = seat(h, SEAT_A), seat(h, SEAT_B)
             if case != "visible":
                 await h.store.update_session(*SEAT_B.split(":"), visibility="hidden")
                 await h.sessions.refresh()
             if case == "last-desk":
-                # An earlier operator assignment neither grants nor disqualifies.
                 await command(h, "lead.set", tid, stream=SENDER)
             await command(h, "lead.set", tid, caller=desk, stream=SEAT_B)
             row = await rpc(h, "thread.show", lead, thread_id=tid, include_context=True)
             assert row["lead_qualifies"] and row["lead"] == dict(stream_id=SEAT_B, generation=h.gen[SEAT_B])
-            chat_before = await h.store.read_feature(lambda c: transfer(c, tid))
-            (registered_tid, spawn_key, registered_stream, registered_generation), = chat_before[0]
-            assert (registered_tid, registered_stream, registered_generation) == (tid, sid, chat["generation"])
-            assert spawn_key.startswith("thread-chat-")
-            if case == "visible":
-                assignment = await h.store.read_feature(lambda c: c.execute("""SELECT e.sequence
-                    FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
-                    WHERE e.thread_id=? AND e.operation='lead_set' AND e.actor=? AND e.actor_generation=?
-                      AND l.lead_stream_id=? AND l.lead_generation=? ORDER BY e.sequence DESC LIMIT 1""",
-                    (tid, SEAT_A, h.gen[SEAT_A], SEAT_B, h.gen[SEAT_B])).fetchone()[0])
-                assert chat_before[1] == [(sid, assignment, closed["closed_at"])]
-            else:
-                assert chat_before[1] == []
             actor = lead
             if case == "retired-lead":
                 await close_lead(h, dict(stream_id=SEAT_B, generation=h.gen[SEAT_B]))
@@ -160,7 +130,6 @@ def test_closed_origin_filing(tmp_path, monkeypatch, case):
                                                         target_generation=h.gen[SENDER])
                 await h.composite.load_binding()
             elif case == "operator-last":
-                # The desk's earlier grant does not cover a later assignment by anyone else.
                 await command(h, "lead.set", tid, stream=SENDER)
                 actor = seat(h, SENDER)
 
@@ -168,108 +137,43 @@ def test_closed_origin_filing(tmp_path, monkeypatch, case):
             origin = [("origin", sid, original["generation"])]
             quiet = h.inputs_at(sid), h.inputs_at(SEAT_B)
 
-            async def home_lane_refused():
-                with pytest.raises(VerbError, match=REFUSED_SOURCE):
-                    await rpc(h, "thread.file", lead, **request(tid, LANE, row["filing"]["sequence"]))
-                shown = await rpc(h, "thread.show", lead, thread_id=tid, include_context=True)
-                assert shown["filing"] == row["filing"]
-
-            if case in REFUSED:
+            if case == "retired-lead":
                 for key, changes in (("file", file_point), ("progress", PROGRESS)):
-                    with pytest.raises(VerbError, match=REFUSED[case]):
-                        await rpc(h, "thread.update", actor, thread_id=tid, key=key, changes=changes)
-                if case == "operator-last":
                     with pytest.raises(VerbError, match=REFUSED_CUSTODY):
-                        await rpc(h, "thread.update", lead, thread_id=tid, key="former", changes=file_point)
+                        await rpc(h, "thread.update", actor, thread_id=tid, key=key, changes=changes)
                 assert await h.store.read_feature(lambda c: written(c, tid)) == ([], origin)
                 assert quiet == (h.inputs_at(sid), h.inputs_at(SEAT_B))
                 return
+            if case == "operator-last":
+                with pytest.raises(VerbError, match=REFUSED_CUSTODY):
+                    await rpc(h, "thread.update", lead, thread_id=tid, key="former", changes=file_point)
 
             # The successor reads the original's open point unchanged.
-            assert (await rpc(h, "thread.status", lead, thread_id=tid))["open_points"] == [known]
-            if case != "visible":
-                await home_lane_refused()
-                for name, extra in unrelated(source).items():
-                    for key, changes in ((name, [extra]), ("mixed-" + name, [*file_point, *PROGRESS, extra])):
-                        with pytest.raises(VerbError, match=f"{REFUSED_SOURCE}|{REFUSED_CUSTODY}"):
-                            await rpc(h, "thread.update", lead, thread_id=tid, key=key, changes=changes)
-            assert await h.store.read_feature(lambda c: written(c, tid)) == ([], origin)
-
-            # Keep the point filing reachable on frozen Train C after the progress-only refusal.
-            progress_only = None
-            progress_refused = None
-            if case == "hidden":
-                try:
-                    progress_only = await rpc(h, "thread.update", lead, thread_id=tid, key="progress", changes=PROGRESS)
-                except VerbError as exc:
-                    if exc.code != REFUSED_SOURCE:
-                        raise
-                    progress_refused = exc.code
-                    assert await h.store.read_feature(lambda c: written(c, tid)) == ([], origin)
-                else:
-                    status = await rpc(h, "thread.status", lead, thread_id=tid)
-                    assert status["open_points"] == [known]
-                    assert status["current"]["progress"]["result"] == PROGRESS[0]["result"]
-                    assert status["current"]["progress"]["source"] is None
-                    assert await h.store.read_feature(lambda c: written(c, tid)) == (
-                        [], [*origin, ("progress", SEAT_B, h.gen[SEAT_B])])
-
-            shown_before = await rpc(h, "thread.show", lead, thread_id=tid, include_context=True)
-            # Use the operator reply to check append routing around the lead's filing.
-            operator_before = await show(client, tid)
-            if case != "visible":
-                assert operator_before["append_protocol"] == "composite_v1"
-            filed = await rpc(h, "thread.update", lead, thread_id=tid, key="file", changes=file_point)
-            operator_after = await show(client, tid)
+            assert (await rpc(h, "thread.status", actor, thread_id=tid))["open_points"] == [known]
+            filed = await rpc(h, "thread.update", actor, thread_id=tid, key="file", changes=file_point)
             assert filed["changed"] == 0
             assert filed["points"] == [dict(change=0, id=known["id"], point=known["point"])]
-            if case == "visible":
-                for reply in (operator_before, operator_after):
-                    assert reply["append_protocol"] == "composite_v2"
-                    assert "append_target" in reply and reply["append_target"] is None
-                    assert reply.get("chat") is None
-                    assert reply.get("chat_resume") is None
-                    assert reply["lead"] == row["lead"]
-            else:
-                assert operator_before["append_protocol"] == operator_after["append_protocol"] == "composite_v1"
-                for key in ("append_target", "chat_resume"):
-                    assert (key in operator_before, operator_before.get(key)) == (
-                        key in operator_after, operator_after.get(key))
-            if case == "hidden":
-                assert progress_refused is None and progress_only is not None, (
-                    f"Progress-only save failed before filing: {progress_refused}")
-                moved = progress_only
-                batch_keys = ["progress", "file"]
-            else:
-                moved = await rpc(h, "thread.update", lead, thread_id=tid, key="progress", changes=PROGRESS)
-                batch_keys = ["file", "progress"]
+            moved = await rpc(h, "thread.update", actor, thread_id=tid, key="progress", changes=PROGRESS)
             assert moved["changed"] == 1
-            after = await rpc(h, "thread.status", lead, thread_id=tid)
+            after = await rpc(h, "thread.status", actor, thread_id=tid)
             assert after["open_points"] == []
             assert after["current"]["objective"]["source"] == known["source"]
             assert after["current"]["progress"]["result"] == "Decision filed."
-            assert after["current"]["progress"]["source"] is None
-            point, = (await command(h, "points", caller=lead, source=source))["points"]
+            writer = actor["stream_id"], actor["session_generation"]
+            point, = (await command(h, "points", caller=actor, source=source))["points"]
             assert (point["point"], point["source"], point["home"], point["filed_by"]) == (
-                known["point"], known["source"], HOME, SEAT_B)
+                known["point"], known["source"], HOME, writer[0])
             assert await h.store.read_feature(lambda c: written(c, tid)) == (
-                [(known["point"], "lane", LANE, SEAT_B, h.gen[SEAT_B])],
-                [*origin, *((key, SEAT_B, h.gen[SEAT_B]) for key in batch_keys)])
+                [(known["point"], "lane", LANE, *writer)], [*origin, ("file", *writer), ("progress", *writer)])
+            placed = await rpc(h, "thread.file", actor, **request(tid, LANE, row["filing"]["sequence"]))
+            assert placed["home_lane"] == LANE
 
-            if case != "visible":
-                await home_lane_refused()
-            shown = await rpc(h, "thread.show", lead, thread_id=tid, include_context=True)
-            assert shown["filing"] == row["filing"]
+            shown = await show(client, tid)
+            assert shown["append_protocol"] == "composite_v2" and "chat" not in shown and "chat_resume" not in shown
             with pytest.raises(VerbError, match=REFUSED_CUSTODY):
-                await rpc(h, "thread.finish", lead, thread_id=tid)
+                await rpc(h, "thread.finish", actor, thread_id=tid)
             with pytest.raises(VerbError, match=REFUSED_CUSTODY):
                 await rpc(h, "thread.update", desk, thread_id=tid, key="desk", changes=PROGRESS)
-            if case == "visible":
-                assert shown_before["lead"] == shown["lead"] == row["lead"]
-            else:
-                await assert_closed(client, tid)
-            assert await h.store.read_feature(lambda c: transfer(c, tid)) == chat_before
-            assert await h.store.read_feature(lambda c: thread_chat.closed_source(c, tid))
             # Nothing was typed into the original Chat or the lead while filing.
             assert quiet == (h.inputs_at(sid), h.inputs_at(SEAT_B))
 

@@ -8,7 +8,6 @@ import sqlite3
 import pytest
 
 import test_send_semantics
-import thread_chat
 import thread_direct
 import thread_remaining
 import thread_review_events as events
@@ -118,11 +117,9 @@ def run_closed_origin(tmp_path, monkeypatch, verify, *, unclassified=False):
 
                 def origin(conn):
                     chat, = conn.execute("SELECT stream_id,generation FROM v2_thread_chats WHERE thread_id=?", (tid,))
-                    return (tuple(chat), thread_chat.closed_source(conn, tid), thread_direct.audience(conn, tid),
-                            conn.execute("""SELECT count(*) FROM v2_thread_filing_state
-                                WHERE source='plus_change' AND subject_id=?""", (tid,)).fetchone()[0])
+                    return (tuple(chat), thread_direct.audience(conn, tid))
 
-                assert await h.store.read_feature(origin) == ((sid, h.gen[sid]), True, None, 0)
+                assert await h.store.read_feature(origin) == ((sid, h.gen[sid]), None)
                 await verify(h, ledger, tid, desk, lead, open_item["obligations"] if unclassified else checkpoint)
 
     _run(tmp_path, journey, front_desk=True)

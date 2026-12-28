@@ -87,14 +87,14 @@ async def finish(h, client, desk, tid, point, case):
         row = await h.store.fetch_session(*FINAL.split(":"))
         assert row["offline_since_ts"] == since and row["closed_at"] is None and row["pane_status"] == "pane_alive"
         assert (await show(client, tid))["lead"] == dict(stream_id=FINAL, generation=h.gen[FINAL])
-        assert await replies(h, [tid]) == [False]
+        assert await replies(h, [tid]) == [True]
     elif case == "reassigned":
         await command(h, "lead.set", tid, caller=desk, stream=SENDER)
         assert (await show(client, tid))["lead"] == dict(stream_id=SENDER, generation=h.gen[SENDER])
     elif case == "cleared":
         await command(h, "lead.clear", tid, caller=desk)
         assert not (await show(client, tid)).get("lead")
-        assert await replies(h, [tid]) == [False]
+        assert await replies(h, [tid]) == [True]
     with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
         await cleanup(h, desk, key="invalid", identity=tid, ruling_message_id="absent")
     revision = (await command(h, "show", tid))["revision"]

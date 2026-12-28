@@ -26,11 +26,6 @@
 // dashboardHub: { url: 'http://127.0.0.1:7777' }, // default absent; optional external adapter
 // dashboards: { catalogSpecId: 'example__dashboard_catalog', catalogRoot: '/path/to/dashboard-catalogs' },
 //   // default absent; runtime dashboard catalog (spec id of your catalog asset; web host file root)
-// Legacy hosts.js helper inputs (public main uses hosts/tmux instead):
-// localTmux: 'tmux', // helper default /opt/homebrew/bin/tmux on macOS, tmux elsewhere
-// localSsh: { host: '127.0.0.1', port: 2222, user: 'operator', tmux: 'tmux' }, // default absent
-// localWsl: { distro: 'Ubuntu', user: null, tmux: 'tmux' }, // helper defaults shown
-// peers: [{ id: 'workstation', host: 'host.example', user: 'operator', port: 22, tmux: 'tmux' }], // default []
 // Runtime-only get-config fields: hostIds, isClient, hostname, platform,
 // configError and configWarnings are derived by main; do not set them here.
 // agents.<provider>: label defaults to provider label; startupMessage is absent;

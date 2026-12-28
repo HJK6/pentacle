@@ -1,9 +1,15 @@
 # Per-stream token accounting
 
-`agent-orch list` and `agent-orch inspect` expose a `usage` snapshot. The daemon
-collects native usage from each bound **local** provider transcript. These are
-token counts, not prices, quota debits, or current-context estimates. Read each
-stream once; its additional spec associations are not additional usage.
+To check one agent, find its stream with `agent-orch list`. Run
+`agent-orch inspect <stream> --json` and read `session.usage.tokens`.
+A null field means there is no valid observation yet. Zero is a measurement.
+If [coverage is incomplete](#reading-a-snapshot), treat the count as a lower bound.
+
+Count each stream once, even if it belongs to several work items. These counters
+measure tokens. See [percent history](#percent-history) for provider limits or
+[rollup](#rollup-and-calibration) to combine observations.
+
+## Provider counters
 
 | Provider | Snapshot token field | Meaning |
 |---|---|---|
@@ -301,7 +307,7 @@ the satellite's batch queued. `dry_run` validates and classifies in a rolled
 back transaction and writes no history. Timestamps are stored as UTC ISO-8601
 with `Z` (millisecond precision, omitted when zero).
 
-**Exporters.** The satellite tail and Thoth-local ingest emit provenance for
+**Exporters.** The satellite tail and local daemon ingest emit provenance for
 live spans through one `ProvenanceSink` (`usage_provenance.py`); cross-span
 context resets whenever a tail binds another file or native session. The
 satellite attaches pending items within a byte budget (events take
@@ -364,14 +370,14 @@ the per-native-session identities.
 
 ## Percent history
 
-`usage_history.jsonl` beside `sessions.db` on Thoth is append-only. Each line
+`usage_history.jsonl` beside `sessions.db` on the daemon host is append-only. Each line
 has exactly `observed_at`, `probed_at`, `host`, `provider`, `account_id`,
 `window_kind`, `window_minutes`, `pct`, `resets_at`, `source`, and every value
 comes from one observation:
 
 | `source` | Writer | Account | `observed_at` |
 |---|---|---|---|
-| `cache` | usage collector (Thoth `~/.claude.json`), `agent-orch usage --host <satellite>` | OAuth `organizationUuid` only when `cachedUsageUtilization.accountUuid == oauthAccount.accountUuid` in the same read, else null | `fetchedAtMs` (exact ms); a missing or invalid value writes no line |
+| `cache` | usage collector (local `~/.claude.json`), `agent-orch usage --host <satellite>` | OAuth `organizationUuid` only when `cachedUsageUtilization.accountUuid == oauthAccount.accountUuid` in the same read, else null | `fetchedAtMs` (exact ms); a missing or invalid value writes no line |
 | `probe` | usage collector's existing Claude scrape and Codex app-server probe | null | `probed_at`; display only, excluded from fitting |
 | `rollout` | daemon, from Codex `rate_limit` items | `creator_account_id` or null | rollout record time; `probed_at` is daemon receipt; `host` is the authenticated pusher |
 
@@ -382,16 +388,14 @@ a 300-minute and a 10080-minute window are separate lines. The writer drops a
 repeated observation: rollout lines by `(provider, account_id, window_kind,
 window_minutes, resets_at, pct)` with the first `observed_at` kept, cache lines
 by the same snapshot; consumers apply the same tuple. The readback writes only
-where `sessions.db` sits beside the file (Thoth). The Codex probe contract is
+where `sessions.db` sits beside the file. The Codex probe contract is
 unchanged. Volume is about 300 lines a day; no rotation.
 
 ## Per-host collector and the observation tuple
 
-Every execution host (Thoth, Amaterasu, Merlin) runs the same usage-state
-collector, so each host's reading is refreshed on its own cadence instead of only
-when someone uses the Claude CLI there. Thoth keeps its launchd job at 300 s;
-Amaterasu (systemd user timer, `OnUnitActiveSec=600`) and Merlin (launchd,
-`StartInterval` 600) are rendered by `services/chat-stream-v2/deploy/install_usage_collector.py`
+Each host runs its own usage collector on a schedule. On satellite hosts,
+`services/chat-stream-v2/deploy/install_usage_collector.py` renders a systemd
+user timer or launchd job
 from `deploy/satellite/`. The install, the schedule enable and the release are
 separate steps: `--install` writes the units and a rollback preimage and activates
 nothing, `--verify` runs the rendered command once, `--enable` starts the schedule,
@@ -452,12 +456,12 @@ re-check the login account.
 ## Rollup and calibration
 
 `agent-orch usage rollup` runs `services/chat-stream-v2/tools/usage_rollup.py`
-on Thoth (stdlib, Python 3.9+). The CLI finds the tool under the services root
+on the daemon host. The CLI finds the tool under the services root
 that `_shared` was imported from: the checkout's `services/`, or
 `<release>/app/services` in a fleet release. `PENTACLE_USAGE_ROLLUP_TOOL`
 overrides the path. It reads `sessions.db`, `sessions_archive.db`,
 `notifications.db` and `usage_history.jsonl` with `mode=ro`, plus work-item
-frontmatter under `~/agent-workspace/triforce-memory/work`. Its only write is
+frontmatter under the work directory selected with `--work-root`. Its only write is
 `--calibrate` output. It never changes admission, attribution storage or the
 daemon. It covers Claude and Codex; Codex is reconciled per native session
 first (see **Codex** below).
@@ -777,7 +781,7 @@ history lines, or a `provider: codex` config account) carries
 `reconciliation`, `reconciliation_masses`, `completeness`, `measured_coverage`
 and its own `reported_only` lines.
 
-**Private config.** Real account ids live only on Thoth in
+**Private config.** Store real account IDs privately on the daemon host in
 `~/.local/share/pentacle-stream/calibration_config.json`, which must be mode
 0600 and outside the repository; anything else is refused. Labels must be
 non-identifying role names (for example `fleet_only`, `shared`), because

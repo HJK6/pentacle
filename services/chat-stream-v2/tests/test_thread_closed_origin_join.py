@@ -1,4 +1,4 @@
-"""A hidden successor can file a real decision without gaining reply authority."""
+"""A hidden successor files a real decision, and the operator can still reply."""
 
 from datetime import timedelta
 
@@ -62,7 +62,6 @@ def test_hidden_successor_recap_after_filing_and_quiet(tmp_path, monkeypatch):
     async def verify(h, ledger, tid, desk, lead, checkpoint):
         known = await point(h, ledger, tid, lead)
         authority = await h.store.read_feature(lambda c: transfer(c, tid))
-        assert not authority[1]
         saved = await rpc(h, "thread.update", lead, thread_id=tid, key="file-map",
                           changes=batch(known["point"]))
         assert saved["changed"] == 1
@@ -80,7 +79,7 @@ def test_hidden_successor_recap_after_filing_and_quiet(tmp_path, monkeypatch):
 
         def pending(conn, *, unclaimed=False):
             history, _ = events.status._history(conn, tid)
-            return coverage.pending(conn, ledger, tid, actor, history, strict=True, review_history=True,
+            return coverage.pending(conn, ledger, tid, actor, history, strict=True,
                                     unclaimed=unclaimed, limit=1)
 
         latest = await h.store.read_feature(
@@ -97,7 +96,7 @@ def test_hidden_successor_recap_after_filing_and_quiet(tmp_path, monkeypatch):
         assert job["quiet_due"] is None and job["recap_checked_at"] == tags.timestamp(due)
         row = await show(h, tid, append_protocol="composite_v2")
         assert row["state"] == "open" and not row.get("held") and not row.get("waiting_for_operator")
-        assert row["append_protocol"] == "composite_v1" and not row.get("append_target")
+        assert row["append_protocol"] == "composite_v2"
         assert "recap" not in (await rpc(h, "thread.show", lead, thread_id=tid,
                                         include_context=True)).get("rolling", {})
         if outstanding:

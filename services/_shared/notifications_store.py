@@ -38,6 +38,7 @@ limit. ``open`` rows are never pruned.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import numbers
@@ -53,6 +54,9 @@ from typing import Any, Callable, Iterable
 from .question_card import (QUESTION_SKIP_TEXT, SAVED_AS, SECRET_DECLINE_VALUE, is_secret_answer_text,
                             CardFormatError, is_secret_card, validate_question_card)
 from .notification_errors import ErrorNotificationMixin, init_schema as init_error_schema
+from . import secret_view as _secret_view
+from .secret_view_store import (SecretViewStoreMixin, asked_audit, closing_audit,
+                                init_schema as init_secret_view_schema)
 
 
 DEFAULT_DB_PATH = Path.home() / ".local/share/pentacle-stream/notifications.db"
@@ -679,10 +683,41 @@ def _legacy_choice_text(envelope: dict, text: str) -> bool:
     return card["kind"] in ("approval", "decision", "check", "action") and card.get("subkind") != "code"
 
 
+def _is_secret_view_question(question: dict | None) -> bool:
+    envelope = (question or {}).get("envelope")
+    return isinstance(envelope, dict) and _secret_view.is_secret_view_card(envelope.get("card"))
+
+
+_SECRET_VIEW_COMMIT = object()
+
+
+def _normalize_secret_view_answer(question_id: str, answer: dict[str, Any]) -> dict[str, Any]:
+    """The close action can decline. Only the release transaction may record a display outcome."""
+    if answer.get("_secret_view_release") is not _SECRET_VIEW_COMMIT:
+        canonical = {"schema_version": 1, "question_id": question_id, "answer": _secret_view.DECLINE_VALUE}
+        if (answer.get("selections") != [_secret_view.DECLINE_VALUE]
+                or answer.get("value") not in (None, _secret_view.DECLINE_VALUE, canonical)
+                or any(answer.get(k) is not None for k in ("text", "note", "custom_text"))):
+            raise InvalidNotification("only the fixed decline is allowed")
+        kept = {key: answer[key] for key in _SECRET_ANSWER_RECORD_KEYS if key in answer}
+        return {**kept, "selections": [_secret_view.DECLINE_VALUE], "note": None, "value": canonical, "choice": True}
+    text = answer.get("text")
+    if (text not in (_secret_view.SHOWN, _secret_view.FAILED)
+            or answer.get("selections") not in (None, [])
+            or any(answer.get(k) is not None for k in ("value", "custom_text", "note"))):
+        raise InvalidNotification("a secret view cannot be answered")
+    kept = {key: answer[key] for key in _SECRET_ANSWER_RECORD_KEYS if key in answer}
+    return {**kept, "selections": [], "text": text, "note": None}
+
+
 def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(answer, dict):
         raise InvalidNotification("answer must be an object")
     response_mode = _agent_question_response_mode(question)
+    if _is_secret_view_question(question) or answer.get("_secret_view_release") is _SECRET_VIEW_COMMIT:
+        if not _is_secret_view_question(question):
+            raise InvalidNotification("only a secret view question is answered by a release")
+        return _normalize_secret_view_answer(question["question_id"], answer)
     if _is_secret_question(question):
         return _normalize_secret_answer(question, answer)
     note = answer.get("note")
@@ -843,7 +878,7 @@ def _notification_resolution_payload(
     return payload
 
 
-class NotificationStore(ErrorNotificationMixin):
+class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
     """SQLite-backed durable notification store.
 
     Thread-safe via a single ``threading.Lock`` around the connection. The
@@ -943,6 +978,7 @@ class NotificationStore(ErrorNotificationMixin):
                 if column not in columns:
                     self._conn.execute(ddl)
             init_error_schema(self._conn)
+            init_secret_view_schema(self._conn)
             # Partial unique index: at most one OPEN notification per
             # (producer, dedup_key). Resolved rows are exempt so a new dedup
             # row can be created after the open one is resolved.
@@ -1081,6 +1117,33 @@ class NotificationStore(ErrorNotificationMixin):
 
         ``now`` (ISO string) is injectable for tests.
         """
+        with self._lock:
+            self._require_open()
+            record = self._create_notification_locked(
+                producer=producer, title=title, body=body, severity=severity, dedup_key=dedup_key,
+                actions=actions, ttl_seconds=ttl_seconds, answer_to_stream_id=answer_to_stream_id,
+                notification_id=notification_id, now=now,
+                refuse_privileged_dedup_refresh=refuse_privileged_dedup_refresh)
+            self._conn.commit()
+            return record
+
+    def _create_notification_locked(
+        self,
+        *,
+        producer: str,
+        title: str,
+        body: str | None = None,
+        severity: str = "info",
+        dedup_key: str | None = None,
+        actions: Iterable[dict] | None = None,
+        ttl_seconds: int | None = None,
+        answer_to_stream_id: str | None = None,
+        notification_id: str | None = None,
+        now: str | None = None,
+        refuse_privileged_dedup_refresh: bool = False,
+    ) -> dict:
+        """`create_notification` without its lock and commit: the caller holds the lock and commits,
+        so the notification can be written in one transaction with its question."""
         if not producer:
             raise InvalidNotification("producer must be non-empty")
         if not title:
@@ -1104,101 +1167,97 @@ class NotificationStore(ErrorNotificationMixin):
         if ttl_seconds is not None:
             expires_at = _iso_z(_parse_iso(ts) + timedelta(seconds=ttl_seconds))
 
-        with self._lock:
-            self._require_open()
-            if dedup_key is not None:
-                existing = self._conn.execute(
-                    "SELECT notification_id, first_fired_at, firing_count, firing_history, "
-                    "last_resurfaced_at, actions, answer_to_stream_id, "
-                    "EXISTS(SELECT 1 FROM agent_questions q "
-                    "WHERE q.notification_id = notifications.notification_id) AS question_bound "
-                    "FROM notifications WHERE producer = ? AND dedup_key = ? AND state = ?",
-                    (producer, dedup_key, STATE_OPEN),
-                ).fetchone()
-                if existing is not None:
-                    if refuse_privileged_dedup_refresh:
-                        try:
-                            existing_actions = json.loads(existing["actions"] or "[]")
-                        except (TypeError, ValueError):
-                            existing_actions = ["malformed"]
-                        if (
-                            existing_actions
-                            or existing["answer_to_stream_id"]
-                            or existing["question_bound"]
-                        ):
-                            raise InvalidNotification(
-                                "refusing privileged notification dedup refresh"
-                            )
-                    existing_id = existing["notification_id"]
-                    history, history_json = _append_firing_history(existing["firing_history"], ts)
-                    first_fired_at = existing["first_fired_at"] or history[0]
-                    firing_count = int(existing["firing_count"] or 0) + 1
-                    should_resurface = _resurface_due(existing["last_resurfaced_at"], ts)
-                    last_resurfaced_at = ts if should_resurface else existing["last_resurfaced_at"]
-                    self._conn.execute(
-                        """
-                        UPDATE notifications
-                        SET title = ?, body = ?, severity = ?, actions = ?,
-                            updated_at = ?, answer_to_stream_id = ?,
-                            first_fired_at = ?, last_fired_at = ?,
-                            firing_count = ?, firing_history = ?,
-                            last_resurfaced_at = ?
-                        WHERE notification_id = ?
-                        """,
-                        (
-                            title,
-                            body,
-                            severity,
-                            actions_json,
-                            ts,
-                            answer_to_stream_id,
-                            first_fired_at,
-                            ts,
-                            firing_count,
-                            history_json,
-                            last_resurfaced_at,
-                            existing_id,
-                        ),
-                    )
-                    self._conn.commit()
-                    refreshed = self._get_locked(existing_id)
-                    refreshed["should_resurface"] = should_resurface
-                    return refreshed
+        if dedup_key is not None:
+            existing = self._conn.execute(
+                "SELECT notification_id, first_fired_at, firing_count, firing_history, "
+                "last_resurfaced_at, actions, answer_to_stream_id, "
+                "EXISTS(SELECT 1 FROM agent_questions q "
+                "WHERE q.notification_id = notifications.notification_id) AS question_bound "
+                "FROM notifications WHERE producer = ? AND dedup_key = ? AND state = ?",
+                (producer, dedup_key, STATE_OPEN),
+            ).fetchone()
+            if existing is not None:
+                if refuse_privileged_dedup_refresh:
+                    try:
+                        existing_actions = json.loads(existing["actions"] or "[]")
+                    except (TypeError, ValueError):
+                        existing_actions = ["malformed"]
+                    if (
+                        existing_actions
+                        or existing["answer_to_stream_id"]
+                        or existing["question_bound"]
+                    ):
+                        raise InvalidNotification(
+                            "refusing privileged notification dedup refresh"
+                        )
+                existing_id = existing["notification_id"]
+                history, history_json = _append_firing_history(existing["firing_history"], ts)
+                first_fired_at = existing["first_fired_at"] or history[0]
+                firing_count = int(existing["firing_count"] or 0) + 1
+                should_resurface = _resurface_due(existing["last_resurfaced_at"], ts)
+                last_resurfaced_at = ts if should_resurface else existing["last_resurfaced_at"]
+                self._conn.execute(
+                    """
+                    UPDATE notifications
+                    SET title = ?, body = ?, severity = ?, actions = ?,
+                        updated_at = ?, answer_to_stream_id = ?,
+                        first_fired_at = ?, last_fired_at = ?,
+                        firing_count = ?, firing_history = ?,
+                        last_resurfaced_at = ?
+                    WHERE notification_id = ?
+                    """,
+                    (
+                        title,
+                        body,
+                        severity,
+                        actions_json,
+                        ts,
+                        answer_to_stream_id,
+                        first_fired_at,
+                        ts,
+                        firing_count,
+                        history_json,
+                        last_resurfaced_at,
+                        existing_id,
+                    ),
+                )
+                refreshed = self._get_locked(existing_id)
+                refreshed["should_resurface"] = should_resurface
+                return refreshed
 
-            nid = notification_id or str(uuid.uuid4())
-            self._conn.execute(
-                """
-                INSERT INTO notifications (
-                    notification_id, created_at, updated_at, producer, severity,
-                    title, body, dedup_key, state, actions, resolution,
-                    ttl_seconds, expires_at, resolved_at, answer_to_stream_id,
-                    first_fired_at, last_fired_at, firing_count, firing_history,
-                    last_resurfaced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    nid,
-                    ts,
-                    ts,
-                    producer,
-                    severity,
-                    title,
-                    body,
-                    dedup_key,
-                    STATE_OPEN,
-                    actions_json,
-                    ttl_seconds,
-                    expires_at,
-                    answer_to_stream_id,
-                    ts,
-                    ts,
-                    1,
-                    history_json,
-                    ts,
-                ),
-            )
-            self._conn.commit()
-            return self._get_locked(nid)
+        nid = notification_id or str(uuid.uuid4())
+        self._conn.execute(
+            """
+            INSERT INTO notifications (
+                notification_id, created_at, updated_at, producer, severity,
+                title, body, dedup_key, state, actions, resolution,
+                ttl_seconds, expires_at, resolved_at, answer_to_stream_id,
+                first_fired_at, last_fired_at, firing_count, firing_history,
+                last_resurfaced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                nid,
+                ts,
+                ts,
+                producer,
+                severity,
+                title,
+                body,
+                dedup_key,
+                STATE_OPEN,
+                actions_json,
+                ttl_seconds,
+                expires_at,
+                answer_to_stream_id,
+                ts,
+                ts,
+                1,
+                history_json,
+                ts,
+            ),
+        )
+        return self._get_locked(nid)
 
     # ------------------------------------------------------------------
     # Read
@@ -1294,12 +1353,19 @@ class NotificationStore(ErrorNotificationMixin):
         origin_thread_id: str | None = None,
         actions: Iterable[dict] | None = None,
         severity: str = "info",
+        expire_check: Callable[[], str | None] | None = None,
         now: str | None = None,
     ) -> dict:
         """Create or refresh a durable ``agent_question.v1`` prompt.
 
         ``question_id`` is the stable public key. An already-answered question
         is returned as-is; an open question refreshes its linked notification.
+        With ``expire_check`` (a secret view card) the notification, the question,
+        its `asked` audit row and, when the check names a reason, its expiry and
+        closing audit row are
+        written in one transaction, and the check runs under the store lock at
+        that write: a card whose deadline passed, or whose switch was turned off,
+        while it waited is created already expired and is never open for anyone.
         """
         actions = list(actions or [])
         question_id = _require_text(envelope.get("question_id"), "question_id")
@@ -1378,20 +1444,19 @@ class NotificationStore(ErrorNotificationMixin):
             envelope["created_at"] = existing.get("created_at") or envelope.get("created_at")
             envelope["answered_at"] = None
             envelope["answer"] = None
-        with self._lock:
-            self._require_open()
+        def conflict_check() -> None:
             conflicting = self._conn.execute(
                 "SELECT question_id FROM agent_questions "
                 "WHERE dedup_key = ? AND state = ? AND question_id != ?",
                 (dedup_key, QUESTION_STATE_OPEN, question_id),
             ).fetchone()
-        if conflicting is not None:
-            raise InvalidNotification(
-                "dedup_key already belongs to open question_id: "
-                f"{conflicting['question_id']}"
-            )
+            if conflicting is not None:
+                raise InvalidNotification(
+                    "dedup_key already belongs to open question_id: "
+                    f"{conflicting['question_id']}"
+                )
 
-        record = self.create_notification(
+        notification_fields = dict(
             producer="agent_question.v1",
             title=title,
             body=body,
@@ -1402,18 +1467,17 @@ class NotificationStore(ErrorNotificationMixin):
             answer_to_stream_id=answer_to_stream_id,
             now=ts,
         )
-        notification_id = str(record["notification_id"])
-        created_at = str(envelope.get("created_at") or ts)
-        envelope = dict(envelope)
-        envelope["created_at"] = created_at
-        envelope["updated_at"] = ts
-        envelope["dedup_key"] = None if is_handoff_approval else dedup_key
-        envelope["answer"] = None
-        envelope["answered_at"] = None
-        envelope_json = json.dumps(envelope, separators=(",", ":"), sort_keys=True)
 
-        with self._lock:
-            self._require_open()
+        def write_question(record: dict) -> None:
+            notification_id = str(record["notification_id"])
+            created_at = str(envelope.get("created_at") or ts)
+            written = dict(envelope)
+            written["created_at"] = created_at
+            written["updated_at"] = ts
+            written["dedup_key"] = None if is_handoff_approval else dedup_key
+            written["answer"] = None
+            written["answered_at"] = None
+            envelope_json = json.dumps(written, separators=(",", ":"), sort_keys=True)
             self._conn.execute(
                 """
                 INSERT INTO agent_questions (
@@ -1452,11 +1516,46 @@ class NotificationStore(ErrorNotificationMixin):
                     envelope_json,
                 ),
             )
-            self._conn.commit()
+
+        def written_question() -> dict | None:
             question = self._get_agent_question_locked(question_id)
             if question is not None and is_handoff_approval:
                 question["dedup_key"] = None
             return question
+
+        if expire_check is not None:
+            with self._lock:
+                self._require_open()
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    conflict_check()
+                    if self._conn.execute(
+                            "SELECT 1 FROM agent_questions q JOIN secret_view_audit a ON a.question_id=q.question_id "
+                            "WHERE q.producer_stream_id=? AND q.state='open' AND a.outcome='asked' LIMIT 1",
+                            (producer_stream_id,)).fetchone():
+                        raise InvalidNotification("secret_view_already_open")
+                    record = self._create_notification_locked(**notification_fields)
+                    write_question(record)
+                    asked_audit(self._conn, envelope)
+                    reason = expire_check()
+                    if reason is not None:
+                        self._expire_notification_and_question_locked(
+                            str(record["notification_id"]), now=ts, extra={"reason": reason})
+                    self._conn.commit()
+                except BaseException:
+                    self._conn.rollback()
+                    raise
+                return written_question()
+
+        with self._lock:
+            self._require_open()
+            conflict_check()
+        record = self.create_notification(**notification_fields)
+        with self._lock:
+            self._require_open()
+            write_question(record)
+            self._conn.commit()
+            return written_question()
 
     def thread_cards_consumed(self, cards):
         """Each proof names one bound publication. Consumed is terminal."""
@@ -1772,25 +1871,91 @@ class NotificationStore(ErrorNotificationMixin):
         elif state == QUESTION_STATE_EXPIRED:
             envelope["expired_at"] = now
             envelope["expiry"] = payload
-        self._conn.execute(
-            """
-            UPDATE agent_questions
-            SET state = ?, updated_at = ?, answered_at = ?, envelope = ?, answer = ?
-            WHERE question_id = ? AND state = ?
-            """,
-            (
-                state,
-                now,
-                now if state == QUESTION_STATE_DISMISSED else None,
-                json.dumps(envelope, separators=(",", ":"), sort_keys=True),
-                json.dumps(payload, separators=(",", ":"), sort_keys=True)
-                if state == QUESTION_STATE_DISMISSED
-                else None,
-                question["question_id"],
-                QUESTION_STATE_OPEN,
-            ),
-        )
+        view_expiry = state == QUESTION_STATE_EXPIRED and _is_secret_view_question(question)
+        with self._secret_view_savepoint_locked(view_expiry):
+            self._conn.execute(
+                """
+                UPDATE agent_questions
+                SET state = ?, updated_at = ?, answered_at = ?, envelope = ?, answer = ?
+                WHERE question_id = ? AND state = ?
+                """,
+                (
+                    state,
+                    now,
+                    now if state == QUESTION_STATE_DISMISSED else None,
+                    json.dumps(envelope, separators=(",", ":"), sort_keys=True),
+                    json.dumps(payload, separators=(",", ":"), sort_keys=True)
+                    if state == QUESTION_STATE_DISMISSED
+                    else None,
+                    question["question_id"],
+                    QUESTION_STATE_OPEN,
+                ),
+            )
+            if view_expiry:
+                # Every way a secret view card expires (its deadline, the switch, the asker gone or replaced)
+                # passes here, so it ends with its one closing row, in the same transaction.
+                closing_audit(self._conn, question, "expired")
         return self._get_agent_question_locked(str(question["question_id"]))
+
+    @contextlib.contextmanager
+    def _secret_view_savepoint_locked(self, applies: bool):
+        """For a secret view card's expiry only: everything inside happens with its closing row or not at all.
+        A failure (the closing row cannot be written) undoes the changes made inside, on this connection, and
+        is raised; a later commit cannot keep them without their row. Anything else runs as it always has.
+
+        The savepoint never commits by itself. With no transaction open, a plain one is begun first, as the
+        first write would have begun it, so the rows commit at the caller's own commit together with the other
+        rows of its batch; if that transaction is ours and the inside fails, it is rolled back whole."""
+        if not applies:
+            yield
+            return
+        began = not self._conn.in_transaction
+        if began:
+            self._conn.execute("BEGIN")
+        name = f"secret_view_{uuid.uuid4().hex}"
+        self._conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield
+        except BaseException:
+            if began:
+                self._conn.rollback()
+            else:
+                self._conn.execute(f"ROLLBACK TO {name}")
+                self._conn.execute(f"RELEASE {name}")
+            raise
+        self._conn.execute(f"RELEASE {name}")
+
+    def secret_view_open_questions(self, *, producer=None) -> list[dict]:
+        """The open secret view questions, for their sweep. It only reads, and a row it cannot read is not one,
+        so it never fails on a question of any other kind."""
+        with self._lock:
+            self._require_open()
+            found: list[dict] = []
+            sql = f"SELECT {', '.join(AGENT_QUESTION_COLUMNS)} FROM agent_questions WHERE state = ?"
+            args = [QUESTION_STATE_OPEN]
+            if producer is not None:
+                sql += " AND producer_stream_id = ?"
+                args.append(producer)
+            for row in self._conn.execute(sql, args).fetchall():
+                try:
+                    question = _question_row_to_dict(row)
+                except Exception:  # noqa: BLE001
+                    continue
+                if _is_secret_view_question(question):
+                    found.append(question)
+            return found
+
+    def _is_open_secret_view_pair_locked(self, notification_id: str) -> bool:
+        """Whether the open question paired with this notification is a secret view card. It never raises and
+        writes nothing: a row it cannot read is not one, and its path runs exactly as before."""
+        try:
+            row = self._conn.execute(
+                "SELECT state, envelope FROM agent_questions WHERE notification_id = ?", (notification_id,),
+            ).fetchone()
+            return (row is not None and row["state"] == QUESTION_STATE_OPEN
+                    and _is_secret_view_question({"envelope": json.loads(row["envelope"])}))
+        except Exception:  # noqa: BLE001
+            return False
 
     def reconcile_agent_questions_with_terminal_notifications(
         self, *, now: str | None = None
@@ -1821,7 +1986,9 @@ class NotificationStore(ErrorNotificationMixin):
                     }
                 action_kind = str(resolution.get("action_kind") or "")
                 if action_kind == "resolved" and "text" not in resolution:
-                    state = QUESTION_STATE_DISMISSED
+                    # A secret view question is never dismissed: such a pair closes as expired, with its row.
+                    state = (QUESTION_STATE_EXPIRED if self._is_open_secret_view_pair_locked(notification_id)
+                             else QUESTION_STATE_DISMISSED)
                 elif action_kind == "expired" or notification.get("state") == STATE_EXPIRED:
                     state = QUESTION_STATE_EXPIRED
                 else:
@@ -1870,6 +2037,10 @@ class NotificationStore(ErrorNotificationMixin):
         }
         if extra:
             system_resolution.update(extra)
+        with self._secret_view_savepoint_locked(self._is_open_secret_view_pair_locked(notification_id)):
+            return self._expire_pair_locked(notification_id, system_resolution, now)
+
+    def _expire_pair_locked(self, notification_id: str, system_resolution: dict[str, Any], now: str) -> bool:
         row = self._conn.execute(
             "SELECT state FROM notifications WHERE notification_id = ?",
             (notification_id,),
@@ -1900,12 +2071,41 @@ class NotificationStore(ErrorNotificationMixin):
         )
         return transitioned
 
+    def _expire_secret_views_of_owner_locked(self, source: str, source_generation: str, now: str) -> list[str]:
+        """Expire the open secret view cards this exact seat asked. They are bound to the generation that
+        asked and never follow a successor; each ends with its `expired` audit row, in the caller's transaction.
+        Only a secret view card is written. A row whose envelope cannot be read is left to the caller's own
+        rules, so this never fails a transfer that would otherwise complete."""
+        expired: list[str] = []
+        for row in self._conn.execute(
+                "SELECT q.notification_id,q.producer_session_generation,q.envelope FROM agent_questions q"
+                " JOIN notifications n ON n.notification_id=q.notification_id"
+                " WHERE q.producer_stream_id=? AND q.state=? AND n.state=?",
+                (source, QUESTION_STATE_OPEN, STATE_OPEN)).fetchall():
+            try:
+                envelope = json.loads(row["envelope"])
+                view = isinstance(envelope, dict) and _secret_view.is_secret_view_card(envelope.get("card"))
+            except Exception:  # noqa: BLE001 - not readable as a secret view card
+                continue
+            if not view:
+                continue
+            generation = row["producer_session_generation"] or envelope.get("producer_session_generation")
+            if generation and generation != source_generation:
+                continue
+            if self._expire_notification_and_question_locked(
+                    row["notification_id"], now=now, extra={"reason": "secret_view_asker_changed"}):
+                expired.append(row["notification_id"])
+        return expired
+
     def transfer_open_questions_for_handoff(
         self, source: str, source_generation: str, successor: str, successor_generation: str,
+        *, expired_into: list[str] | None = None,
     ) -> list[str]:
         """Move ordinary OPEN question/card pairs atomically, preserving identity.
 
-        Terminal answers and generation-bound approval/proxy authority never move.
+        Terminal answers and generation-bound approval/proxy authority never move. A secret view card
+        is expired with its audit row instead, in the same transaction; its notification id is added to
+        ``expired_into`` once that transaction has committed, for the caller to broadcast.
         The caller holds both seats' lifecycle fences until predecessor retirement.
         """
         if not all((source, source_generation, successor, successor_generation)) or source == successor:
@@ -1915,6 +2115,7 @@ class NotificationStore(ErrorNotificationMixin):
             self._require_open()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                expired = self._expire_secret_views_of_owner_locked(source, source_generation, _iso_now())
                 rows = self._conn.execute(
                     "SELECT q.question_id,q.notification_id,q.producer_session_generation,q.envelope,"
                     " n.answer_to_stream_id FROM agent_questions q JOIN notifications n"
@@ -1934,7 +2135,8 @@ class NotificationStore(ErrorNotificationMixin):
                         except ValueError:
                             context = None
                     if (envelope.get("_assistant_composite_question_proxy") is True
-                            or isinstance(context, dict) and context.get("schema") == "HandoffModelChangeApprovalV1"):
+                            or isinstance(context, dict) and context.get("schema") == "HandoffModelChangeApprovalV1"
+                            or _secret_view.is_secret_view_card(envelope.get("card"))):
                         continue
                     if row["answer_to_stream_id"] != source:
                         raise InvalidNotification("handoff question/card owner mismatch")
@@ -1954,6 +2156,8 @@ class NotificationStore(ErrorNotificationMixin):
             except BaseException:
                 self._conn.rollback()
                 raise
+        if expired_into is not None:
+            expired_into.extend(expired)
         return moved
 
     def _host_transfer_rows_locked(self, part: dict):
@@ -1972,7 +2176,8 @@ class NotificationStore(ErrorNotificationMixin):
                 except ValueError:
                     context = None
             if (row['origin_thread_id'] is not None or envelope.get('_assistant_composite_question_proxy') is True
-                    or isinstance(context, dict) and context.get('schema') == 'HandoffModelChangeApprovalV1'):
+                    or isinstance(context, dict) and context.get('schema') == 'HandoffModelChangeApprovalV1'
+                    or _secret_view.is_secret_view_card(envelope.get('card'))):
                 yield row, None, None
                 continue
             if row['answer_to_stream_id'] != part['source']:
@@ -1992,19 +2197,25 @@ class NotificationStore(ErrorNotificationMixin):
             return {(p['source'], p['source_generation'], row['question_id']): envelope is not None
                     for p in parts for row, envelope, _ in self._host_transfer_rows_locked(p)}
 
-    def project_host_transfers(self, parts: list[dict]) -> int:
+    def project_host_transfers(self, parts: list[dict], *, expired_into: list[str] | None = None) -> int:
         """Idempotent projection of committed exact-generation custody.
 
         Ordinary questions retain their id, state and accepted answer. Consent
         and proxy questions carry separate authority and are never transferred.
+        A secret view card is bound to the generation that asked: it is expired
+        with its audit row, never transferred, and its notification id is added
+        to ``expired_into`` once the projection has committed.
         The session journal, not this projection, is the authority record.
         """
         changed = 0
+        expired: list[str] = []
         with self._lock:
             self._require_open()
             self._conn.execute('BEGIN IMMEDIATE')
             try:
                 for part in parts:
+                    expired += self._expire_secret_views_of_owner_locked(part['source'], part['source_generation'],
+                                                                         _iso_now())
                     for row, envelope, resolution in self._host_transfer_rows_locked(part):
                         if envelope is None:
                             continue
@@ -2024,6 +2235,8 @@ class NotificationStore(ErrorNotificationMixin):
             except BaseException:
                 self._conn.rollback()
                 raise
+        if expired_into is not None:
+            expired_into.extend(expired)
         return changed
 
     def expire_open_question(self, notification_id: str, *, reason: str, now: str | None = None) -> bool:
@@ -2227,9 +2440,14 @@ class NotificationStore(ErrorNotificationMixin):
         answer_source: dict[str, Any] | None = None,
         before_report_answer: Callable[[dict], None] | None = None,
         report_preflight: bool = False,
+        secret_view_release: Callable[[sqlite3.Connection], None] | None = None,
+        decline_credential_id: str | None = None,
         now: str | None = None,
     ) -> dict:
         """Resolve an ``open`` notification via an operator/system action.
+
+        ``secret_view_release`` is the daemon's own release of a secret view card (never wire data): it
+        records Shown or Failed inside the transaction that spends the approval.
 
         Raises ``NotificationNotFound`` if the row is missing and
         ``NotificationTerminalState`` if it is already resolved. ``action_kind``
@@ -2296,6 +2514,9 @@ class NotificationStore(ErrorNotificationMixin):
             ).fetchone()
             if row is None:
                 raise NotificationNotFound(notification_id)
+            if (secret_view_release is None and selections != [_secret_view.DECLINE_VALUE]
+                    and self._is_open_secret_view_pair_locked(notification_id)):
+                raise InvalidNotification("only the fixed decline is allowed")
             if row["state"] != STATE_OPEN:
                 if report_preflight:
                     raise NotificationTerminalState(row["state"])
@@ -2350,7 +2571,8 @@ class NotificationStore(ErrorNotificationMixin):
                     question = _question_row_to_dict(question_row)
                     response_mode = _agent_question_response_mode(question)
                     if text is not None:
-                        if response_mode != "free_text" and not _is_secret_question(question):
+                        if (response_mode != "free_text" and not _is_secret_question(question)
+                                and secret_view_release is None):
                             raise InvalidNotification("text is only valid for free_text questions")
                         normalized_answer = _normalize_agent_question_answer(
                             question,
@@ -2366,6 +2588,7 @@ class NotificationStore(ErrorNotificationMixin):
                                 "text": text,
                                 "note": note,
                                 **({"source": answer_source} if answer_source is not None else {}),
+                                **({"_secret_view_release": _SECRET_VIEW_COMMIT} if secret_view_release is not None else {}),
                             },
                         )
                     else:
@@ -2397,6 +2620,9 @@ class NotificationStore(ErrorNotificationMixin):
                     question = _question_row_to_dict(question_row)
                     normalized_answer = _normalize_agent_question_answer(question,
                         {**v2_answer_delivery["_answer"], "at": ts, "by": by, **actor_provenance})
+            if secret_view_release is not None and (normalized_answer is None
+                                                    or normalized_answer.get("text") not in (_secret_view.SHOWN, _secret_view.FAILED)):
+                raise InvalidNotification("invalid secret view outcome")
             canonical_selections = _canonical_selections(question, selections)
             if selections is not None:
                 resolution["selections"] = canonical_selections
@@ -2479,12 +2705,25 @@ class NotificationStore(ErrorNotificationMixin):
                         ),
                     )
                 elif action_kind == "resolved" and text is None and custom_text is None:
+                    dismissed = question
+                    if dismissed is None:  # a bare dismissal reads no question above; read it here
+                        found = self._conn.execute(
+                            f"SELECT {', '.join(AGENT_QUESTION_COLUMNS)} FROM agent_questions WHERE notification_id = ?",
+                            (notification_id,)).fetchone()
+                        dismissed = _question_row_to_dict(found) if found is not None else None
+                    if _is_secret_view_question(dismissed):
+                        # Four outcomes only: a secret view card is withdrawn through its audited expiry.
+                        raise InvalidNotification("a secret view question is never dismissed")
                     self._terminalize_agent_question_for_notification_locked(
                         notification_id,
                         state=QUESTION_STATE_DISMISSED,
                         resolution=resolution,
                         now=ts,
                     )
+                if secret_view_release is not None:
+                    secret_view_release(self._conn)
+                elif _is_secret_view_question(question):
+                    closing_audit(self._conn, question, "declined", credential_id=decline_credential_id)
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
@@ -2826,6 +3065,7 @@ class NotificationStore(ErrorNotificationMixin):
             for row in rows:
                 if _parse_iso(row["expires_at"]) <= now_dt:
                     expired_ids.append(row["notification_id"])
+            skipped: list[str] = []
             for nid in expired_ids:
                 system_resolution = {
                     "by": "system",
@@ -2839,20 +3079,30 @@ class NotificationStore(ErrorNotificationMixin):
                 resolution_json = json.dumps(
                     system_resolution
                 )
-                self._conn.execute(
-                    """
-                    UPDATE notifications
-                    SET state = ?, resolution = ?, resolved_at = ?, updated_at = ?
-                    WHERE notification_id = ?
-                    """,
-                    (STATE_EXPIRED, resolution_json, ts, ts, nid),
-                )
-                self._terminalize_agent_question_for_notification_locked(
-                    nid,
-                    state=QUESTION_STATE_EXPIRED,
-                    resolution=system_resolution,
-                    now=ts,
-                )
+                view = self._is_open_secret_view_pair_locked(nid)
+                try:
+                    with self._secret_view_savepoint_locked(view):
+                        self._conn.execute(
+                            """
+                            UPDATE notifications
+                            SET state = ?, resolution = ?, resolved_at = ?, updated_at = ?
+                            WHERE notification_id = ?
+                            """,
+                            (STATE_EXPIRED, resolution_json, ts, ts, nid),
+                        )
+                        self._terminalize_agent_question_for_notification_locked(
+                            nid,
+                            state=QUESTION_STATE_EXPIRED,
+                            resolution=system_resolution,
+                            now=ts,
+                        )
+                except Exception:
+                    if not view:
+                        raise
+                    # A secret view card whose closing row cannot be written stays open, untouched, for its own
+                    # sweep; every other card of this sweep expires as it would without it.
+                    skipped.append(nid)
+            expired_ids = [nid for nid in expired_ids if nid not in skipped]
             if expired_ids:
                 self._conn.commit()
         return expired_ids

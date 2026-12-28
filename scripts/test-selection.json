@@ -90,8 +90,15 @@
       "select": [],
       "files": [
         "scripts/gate_web.py",
-        "test/e2e/web_gate.js",
-        "test/e2e/web_gate_interrupt.test.js"
+        "scripts/lib/web_checkout.py",
+        "releases/web.commit",
+        "scripts/design-web-styles.cjs",
+        "lib/design_web.json",
+        "test/e2e/lib/next_chat_tools_fixture.py",
+        "test/e2e/lib/thread_promises_fixture.py",
+        "test/e2e/lib/plus_journey_fixture.py",
+        "test/e2e/lib/seed_web_gate.py",
+        "test/e2e/lib/web_gate_daemon.py"
       ]
     }
   ],
@@ -115,7 +122,8 @@
         "services/chat-stream-v2/tests/test_event_push*.py",
         "services/chat-stream-v2/tests/test_session*.py",
         "services/chat-stream-v2/tests/test_store*.py",
-        "services/chat-stream-v2/satellite.py"
+        "services/chat-stream-v2/satellite.py",
+        "releases/web.commit"
       ],
       "targets": [
         {
@@ -132,11 +140,9 @@
         {
           "target": "npm-test",
           "select": [
-            "test/chat_reconnect_replay.test.ts",
             "test/chat_core_drift_guard.test.js"
           ],
           "files": [
-            "test/chat_reconnect_replay.test.ts",
             "test/chat_core_drift_guard.test.js"
           ]
         },
@@ -145,11 +151,13 @@
           "select": [],
           "files": [
             "scripts/gate_web.py",
-            "test/e2e/web_gate.js",
-            "test/e2e/web_gate_interrupt.test.js",
-            "test/e2e/lib/installed_client_seam_scenario.js",
+            "scripts/lib/web_checkout.py",
+            "releases/web.commit",
+            "scripts/design-web-styles.cjs",
+            "lib/design_web.json",
+            "test/e2e/lib/next_chat_tools_fixture.py",
+            "test/e2e/lib/thread_promises_fixture.py",
             "test/e2e/lib/plus_journey_fixture.py",
-            "test/e2e/lib/plus_journey_scenario.js",
             "test/e2e/lib/seed_web_gate.py",
             "test/e2e/lib/web_gate_daemon.py"
           ]
@@ -157,11 +165,11 @@
       ],
       "covered_behavior": [
         "Client contract probe checks wire sequence/content completeness, replay and inventory shape using fixtures and a disposable daemon.",
-        "Root consumer tests exercise reconnect/replay and chat-core drift; web-gate runs the existing browser journey and interrupt contract.",
+        "Core tests check shared code portability. The pinned Web checkout owns adapter drift and reconnect tests. The integration gate exercises the candidate daemon with that client and verifies interruption cleanup.",
         "The default web-gate installed-client-seam scenario feeds real candidate Store/ingest summary/list/history/update/inventory and reconnect/replay through the browser transport/model/DOM; multiline Markdown, committed identity/order, duplicate delivery and preview/history flicker are asserted."
       ],
       "missing_coverage": [
-        "Installed versions require evidence-backed build/source inventory, isolated pinned web assets via PENTACLE_WEB_GATE_CONSUMER_ROOT and explicit same-run mobile transport/model replay receipts. The default selection covers candidate web only; no native rendering, mobile auth/timing or arbitrary historical-version matrix is certified.",
+        "The installed version still requires live build evidence. Testing the pinned client does not certify mobile or arbitrary historical clients.",
         "Root npm-test does not run pentacle-chat-core/tests or its test/typecheck scripts; Public checks frontend runs npm --prefix pentacle-chat-core test in a separate required step. No gate-env target for that native suite is declared here.",
         "Selected tests do not establish every changed renderer assertion or every producer/consumer combination."
       ]
@@ -201,7 +209,7 @@
       "missing_coverage": [
         "No real provider authentication, installed SDK/version matrix, subscription or live quota journey is exercised by selection.",
         "Provider account/startup tests do not cover every CLI consumer or fleet enrollment transition.",
-        "Installed Codex native plus candidate spawn/send/reply requires a separately authorized isolated provisioned home and candidate endpoint: see docs/PROVIDER_STARTUP_SEAM.md and the explicit spawn_fleet_smoke.py URL HOST --provider-tuple PATH --token-path PATH command. This deterministic target does not execute or qualify that live tuple. No live gate target exists in this selector schema."
+        "Installed Codex native plus candidate spawn/send/reply requires a separately authorized isolated provisioned home and candidate endpoint: see docs/internal/PROVIDER_STARTUP_SEAM.md and the explicit spawn_fleet_smoke.py URL HOST --provider-tuple PATH --token-path PATH command. This deterministic target does not execute or qualify that live tuple. No live gate target exists in this selector schema."
       ]
     },
     "satellite_transition": {

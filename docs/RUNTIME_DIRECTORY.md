@@ -2,9 +2,12 @@
 
 PENTACLE_RUNTIME_DIR selects only the directory containing desktop-runtime.json. Unset or empty preserves exactly path.join(os.homedir(), '.pentacle'); a relative override remains relative to the process working directory. Other state, token and cache paths are unchanged.
 
-main/runtime_paths.js resolves at use time so an in-process host can set isolation after importing the client. The handshake writer preserves recursive mkdir and the exact JSON.stringify({ sha, pid, connected_at }) + newline bytes. Override write failures identify PENTACLE_RUNTIME_DIR, the target, and the original OS code/cause. There is no fallback to the real home. Default-path errors retain their original behavior.
+[The Web runtime resolver](https://github.com/HJK6/pentacle-web/blob/main/main/runtime_paths.js) resolves at use time so an in-process host can set isolation after importing the client. The handshake writer preserves recursive mkdir and the exact JSON.stringify({ sha, pid, connected_at }) + newline bytes. Override write failures identify PENTACLE_RUNTIME_DIR, the target, and the original OS code/cause. There is no fallback to the real home. Default-path errors retain their original behavior.
 
-At base c56afde5eb4c49f6f021f9e67f5691221999a221, tracked source has one production writer and no production reader. The runner's synthetic marker fixture uses the shared path resolver for writing and reading; the parent test's hard-coded historic-path sentinel is deliberately retained as an independent oracle. No unused production reader was invented.
+The marker writer and its isolation tests live in Pentacle Web. The daemon
+repository checks the assigned directory directly in
+`test/fixtures/runner_home_probe.js`. Its parent test also checks the historic
+marker path to detect writes outside the temporary home.
 
 ## Test isolation
 

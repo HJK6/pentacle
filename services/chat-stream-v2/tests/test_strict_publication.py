@@ -737,7 +737,7 @@ def test_strict_off_strips_note_reason_like_note_type():
 def test_other_notes_query_is_documented_and_lists_reasons():
     import pathlib
     import strict_publication
-    doc = (pathlib.Path(__file__).resolve().parents[3] / "docs" / "assistant.md").read_text()
+    doc = (pathlib.Path(__file__).resolve().parents[3] / "docs" / "reference" / "assistant.md").read_text()
     assert strict_publication.OTHER_NOTES_SQL in " ".join(doc.split())
     async def body(h):
         await _seed_note_refs(h)

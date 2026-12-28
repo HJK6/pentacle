@@ -210,9 +210,21 @@ jobs:
         fi
     - name: Source integrity after setup
       run: python3 services/chat-stream-v2/tools/source_integrity.py --root "${GITHUB_WORKSPACE}"
+    - name: Build the pinned Web client in an isolated checkout
+      run: |
+        web="$RUNNER_TEMP/pentacle-web"
+        pin=$(cat releases/web.commit)
+        [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+        git init -q "$web"
+        git -C "$web" fetch --depth=1 https://github.com/HJK6/pentacle-web.git "$pin"
+        git -C "$web" checkout --detach FETCH_HEAD
+        test "$(git -C "$web" rev-parse HEAD)" = "$pin"
+        npm --prefix "$web" ci
+        npm --prefix "$web" run build:web
+        echo "PENTACLE_WEB_GATE_CONSUMER_ROOT=$web" >> "$GITHUB_ENV"
     - name: Web mode E2E gate
       run: python3 scripts/gate_env.py run --profile pentacle --workspace "${RUNNER_TEMP}/gate-env/${GITHUB_JOB}" --evidence-dir
-        "${RUNNER_TEMP}/gate-evidence/${GITHUB_JOB}/web" --target web-gate --spec ci-public-checks --series "ci-${GITHUB_RUN_ID}-web"
+        "${RUNNER_TEMP}/gate-evidence/${GITHUB_JOB}/web" --target web-gate --pass-env PENTACLE_WEB_GATE_CONSUMER_ROOT --spec ci-public-checks --series "ci-${GITHUB_RUN_ID}-web"
         --purpose acceptance --attempt-manifest "${RUNNER_TEMP}/gate-evidence/${GITHUB_JOB}/attempt-manifest.json"
     - name: Source integrity at gate end
       run: python3 services/chat-stream-v2/tools/source_integrity.py --root "${GITHUB_WORKSPACE}"
@@ -457,6 +469,17 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends --allow-downgrades "${missing[@]}"
           for package in "${missing[@]}"; do echo "installed $package: $(command -v "${package%%=*}")"; done
         fi
+    - name: Check out the pinned Web source for the installation tests
+      run: |
+        web="$RUNNER_TEMP/pentacle-web"
+        pin=$(cat releases/web.commit)
+        [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+        git init -q "$web"
+        git -C "$web" fetch --depth=1 https://github.com/HJK6/pentacle-web.git "$pin"
+        git -C "$web" checkout --detach FETCH_HEAD
+        test "$(git -C "$web" rev-parse HEAD)" = "$pin"
+        # Both journeys install and build the selected source in their own checkout.
+        echo "PENTACLE_WEB_GATE_CONSUMER_ROOT=$web" >> "$GITHUB_ENV"
     - name: Installed doctor and exact upgrade checklist
       run: |
         python3 tools/pentacle/tests/checklist_journey.py install --evidence "${RUNNER_TEMP}/gate-evidence/${GITHUB_JOB}/shareability-install"

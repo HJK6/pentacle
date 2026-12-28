@@ -183,20 +183,6 @@ def authorize_write(conn, ledger, identity, role, actor, generation):
         raise ValueError(UNAUTHORIZED)
 
 
-def _authorize_update(conn, ledger, identity, role, actor, generation, requested):
-    try:
-        authorize_write(conn, ledger, identity, role, actor, generation)
-    except ValueError as exc:
-        if (str(exc) != "thread_public_append_unauthorized" or not isinstance(requested, list) or not requested
-                or any(not isinstance(change, dict) or change.get("kind") not in ("filing", "progress")
-                       for change in requested)):
-            raise
-        origin = organization._closed_status_origin(conn, ledger, identity, actor, generation)
-        if origin is None:
-            raise
-        return origin
-
-
 def _rows(conn, identity, actor, *, subjects=None, kinds=None, own=False):
     from thread_ledger import timeline_rows
 
@@ -209,40 +195,6 @@ def _rows(conn, identity, actor, *, subjects=None, kinds=None, own=False):
 def resolve_source(conn, ledger, identity, actor, subject, *, own=False):
     rows = _rows(conn, identity, actor, subjects=[subject], own=own)
     return _resolve_row(conn, ledger, identity, actor, rows[0]) if rows else None
-
-
-def _closed_origin_source(conn, ledger, identity, actor, origin, subject):
-    """Resolve a filed input and tie its receipt to the Plus opening or a verified resume."""
-    import thread_native
-    import thread_resume
-
-    kind, stream, key = subject
-    if (kind, stream) != ("direct_message", origin["stream_id"]):
-        return None
-    rows = _rows(conn, identity, actor, subjects=[subject], own=True)
-    if not rows or rows[0]["author"] != "operator":
-        return None
-    row = rows[0]
-    source = _resolve_row(conn, ledger, identity, actor, row, strict=True)
-    pointer = row["pointer"]
-    if source is None or pointer.get("tell_id") or type(pointer.get("receipt_rowid")) is not int:
-        return None
-    receipts = tags.receipt_rows(conn, key, stream).fetchall()
-    claim = thread_native.winning_claim(conn, receipts)
-    if not claim or claim["actor_trusted"] != 1:
-        return None
-    principal = claim["actor_stream_id"] or ""
-    if (not principal.startswith("operator:") or not principal.removeprefix("operator:")
-            or not any(receipt["receipt_rowid"] == pointer["receipt_rowid"]
-                       and receipt["receipt_id"] == claim["receipt_id"] for receipt in receipts)):
-        return None
-    admitted = thread_native.admission(conn, stream, receipts, claim=claim, read_only=True)
-    if not admitted or (admitted["thread_id"], admitted["registration"]) != (identity, origin["spawn_key"]):
-        return None
-    previous = thread_resume.predecessors(conn, identity, stream, origin["sequence"] + 1,
-                                          origin["initial_generation"], origin["generation"])
-    if previous is not None and admitted["generation"] in (*previous, origin["generation"]):
-        return source
 
 
 def _resolve_sources(conn, ledger, identity, actor, subjects):
@@ -605,7 +557,7 @@ def update(conn, ledger, args, role, actor, generation):
     if set(args) - TRANSPORT_FIELDS != {"thread_id", "key", "changes"}:
         raise ValueError(INVALID)
     identity, key = args["thread_id"], args["key"]
-    closed_origin = _authorize_update(conn, ledger, identity, role, actor, generation, args["changes"])
+    authorize_write(conn, ledger, identity, role, actor, generation)
     if (not isinstance(key, str) or not re.fullmatch(r"[^\s]{1,120}", key)
             or tags.REASON_CONTROL.search(key)):
         raise ValueError(INVALID)
@@ -641,11 +593,7 @@ def update(conn, ledger, args, role, actor, generation):
         source = fact.get("source")
         if source is not None:
             # A thread merged into this one keeps its own facts. Nothing is written across.
-            subject = _source_identity(source)
-            if closed_origin is None:
-                fact["source"] = resolve_source(conn, ledger, identity, actor, subject, own=True)
-            else:
-                fact["source"] = _closed_origin_source(conn, ledger, identity, actor, closed_origin, subject)
+            fact["source"] = resolve_source(conn, ledger, identity, actor, _source_identity(source), own=True)
             if fact["source"] is None:
                 raise ValueError("thread_status_source_unavailable")
         else:
@@ -678,7 +626,7 @@ def update(conn, ledger, args, role, actor, generation):
             changes.append(prior)
         if kind in points.CHANGES:
             facts[index] = prior
-    _authorize_update(conn, ledger, identity, role, actor, generation, args["changes"])
+    authorize_write(conn, ledger, identity, role, actor, generation)
     enforcement.record_lead(conn, ledger, identity, actor, generation, marks, changes, records)
     first = previous + 1 if changes else None
     last = previous + len(changes) if changes else None
@@ -686,7 +634,7 @@ def update(conn, ledger, args, role, actor, generation):
                  (identity, key, actor, generation, digest, first, last, saved_at,
                   _json(frontier), _json(changes)))
     filed = points.save(conn, ledger, identity, key, actor, generation, args["changes"], facts,
-                        [*records, *changes], saved_at, closed_origin=closed_origin)
+                        [*records, *changes], saved_at)
     return _receipt(identity, {"first_sequence": first, "last_sequence": last}, filed)
 
 
@@ -770,7 +718,7 @@ def _confirm_links(conn, ledger, identity, auth, records, rows):
     from thread_public_append import timeline_reader
 
     try:
-        read_body = timeline_reader(conn, ledger, identity, auth)
+        read_body, _ = timeline_reader(conn, ledger, identity, auth)
     except SOURCE_ERRORS:
         return
     available = {}

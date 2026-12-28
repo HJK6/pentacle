@@ -1,0 +1,274 @@
+"""The thread owns its history: each text of the agent that led it is filed once, with its assignment and exact run.
+
+Filing decides eligibility while the evidence exists. A read only takes stored rows and can still withhold them."""
+from datetime import timedelta
+from itertools import islice
+import json
+
+from store_work_lanes import _binding_streams_conn, _is_composite, _protected
+import thread_chat
+import thread_direct
+import thread_leads
+import thread_tags as tags
+
+PAGE = 500
+# Events of a run can be saved late. After this long without one its period is complete.
+SETTLED = "-1 hour"
+NEAR = timedelta(seconds=2)
+SPOKEN = """CASE WHEN json_valid(event_json) THEN json_extract(event_json,'$.kind')='ASSIST_TEXT'
+    AND COALESCE(json_extract(event_json,'$.raw.is_sidechain'),0)=0
+    AND trim(COALESCE(json_extract(event_json,'$.text'),''))<>'' END"""
+
+
+def initialize(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_turn_periods (
+        assignment_sequence INTEGER PRIMARY KEY REFERENCES v2_thread_events(sequence),
+        thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id), stream_id TEXT NOT NULL, generation TEXT NOT NULL,
+        birth TEXT, cursor INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'open',
+        filed INTEGER NOT NULL DEFAULT 0, withheld INTEGER NOT NULL DEFAULT 0, unproven INTEGER NOT NULL DEFAULT 0)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_turns (
+        event_id INTEGER PRIMARY KEY,
+        assignment_sequence INTEGER NOT NULL REFERENCES v2_thread_turn_periods(assignment_sequence),
+        thread_id TEXT NOT NULL, stream_id TEXT NOT NULL, happened_at TEXT NOT NULL, opening_words TEXT NOT NULL,
+        session_created_at TEXT NOT NULL, written_at TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_thread_turns_page ON v2_thread_turns(assignment_sequence,happened_at)")
+    # A run is marked in the transaction that hides it or gives it a role, and keeps the mark for good. Its birth
+    # names it, because a new run rewrites the same row. Which roles are protected is the reader's question.
+    if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='v2_run_marks'").fetchone():
+        return
+    conn.execute("""CREATE TABLE v2_run_marks (stream_id TEXT NOT NULL, birth TEXT NOT NULL, mark TEXT NOT NULL,
+        PRIMARY KEY(stream_id,birth,mark)) WITHOUT ROWID""")
+    mark = """INSERT OR IGNORE INTO v2_run_marks
+        SELECT {0}host||':'||{0}session_name,{0}created_at,'hidden' {1} COALESCE({0}visibility,'default') NOT IN ('default','visible')
+        UNION ALL SELECT {0}host||':'||{0}session_name,{0}created_at,'role:'||{0}role {1} COALESCE({0}role,'')<>''"""
+    for name, event in (("opened", "INSERT"), ("changed", "UPDATE OF visibility,role,created_at")):
+        conn.execute(f"CREATE TRIGGER v2_run_marks_{name} AFTER {event} ON sessions BEGIN {mark.format('NEW.', 'WHERE')}; END")
+    # An older run has only its last state. A change before this table existed left no record.
+    conn.execute(mark.format("", "FROM sessions WHERE"))
+
+
+def _vetoed(conn, stream, birth):
+    """What the operator may not read from this run, whatever became of it or took its name later."""
+    marks = {row[0] for row in conn.execute("SELECT mark FROM v2_run_marks WHERE stream_id=? AND birth=?", (stream, birth))}
+    return bool("hidden" in marks or any(_protected({"role": mark[5:]}) for mark in marks if mark.startswith("role:"))
+                or _is_composite({"stream_id": stream}) or stream in _binding_streams_conn(conn, None)
+                or thread_direct.reserved_name(stream) or thread_direct.membership(conn, stream) is not None)
+
+
+def readable(conn, identity, stream, generation, birth):
+    """The live Chat shows its own transcript."""
+    lead = thread_leads.current_lead(conn, identity)
+    live = (lead == dict(stream_id=stream, generation=generation) and thread_leads.seat_active(conn, stream, generation)
+            and conn.execute("SELECT 1 FROM v2_thread_chats WHERE thread_id=? AND stream_id=? AND generation=?",
+                             (identity, stream, generation)).fetchone())
+    return not live and not _vetoed(conn, stream, birth)
+
+
+# -- filing --------------------------------------------------------------------
+
+
+def _periods(conn, parent):
+    """Assignments of operator-opened threads that have no record yet."""
+    return [row for row in conn.execute("""SELECT e.sequence,e.thread_id,l.lead_stream_id,l.lead_generation
+        FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence) JOIN v2_threads t USING(thread_id)
+        WHERE t.stream_id=? AND e.operation='lead_set' AND l.lead_stream_id<>'' AND l.lead_generation<>''
+          AND NOT EXISTS (SELECT 1 FROM v2_thread_turn_periods p WHERE p.assignment_sequence=e.sequence)
+          AND EXISTS (SELECT 1 FROM v2_thread_chats c WHERE c.thread_id=e.thread_id AND c.spawn_key GLOB 'thread-chat-*')
+        ORDER BY e.sequence""", (parent,)) if thread_chat.operator_opened(conn, row["thread_id"])]
+
+
+def _run(conn, period):
+    """The run's birth, end and seat, or None when they can no longer be proved."""
+    stream, generation = period["stream_id"], period["generation"]
+    seat, _ = thread_chat.session_row(conn, stream)
+    if not seat or seat["session_generation"] != generation or not seat["created_at"]:
+        return None
+    runs = conn.execute("""SELECT generation,created_at,closed_at FROM v2_session_generation_history
+        WHERE host=? AND session_name=?""", stream.split(":", 1)).fetchall()
+    # Events carry only the seat's birth in full seconds. Another run born that close cannot be told apart.
+    birth = tags.instant(seat["created_at"])
+    if any(r["generation"] != generation and abs(tags.instant(r["created_at"]) - birth) < NEAR for r in runs):
+        return None
+    closed = next((r["closed_at"] for r in runs if r["generation"] == generation), None) or seat["closed_at"]
+    after = conn.execute(f"""SELECT b.created_at FROM v2_thread_events b LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+        WHERE b.thread_id=? AND b.sequence>? AND {thread_leads.BINDING_DECISION} ORDER BY b.sequence LIMIT 1""",
+        (period["thread_id"], period["assignment_sequence"])).fetchone()
+    start = conn.execute("SELECT created_at FROM v2_thread_events WHERE sequence=?",
+                         (period["assignment_sequence"],)).fetchone()[0]
+    ends = [tags.instant(end) for end in (closed, after and after[0]) if end]
+    return seat, tags.instant(start), min(ends, default=None)
+
+
+def _events(conn, period, birth, limit):
+    """Saved texts after the cursor. The archive keeps the event ID, so a copy in both places is one event."""
+    found = {}
+    for table in ["main.session_event_tail", *filter(None, [tags.archived_event_table(conn)])]:
+        for row in conn.execute(f"""SELECT event_id,event_ts,event_json,session_created_at FROM {table} WHERE stream_id=?
+                AND session_created_at=? AND event_id>? AND {SPOKEN} ORDER BY event_id LIMIT ?""",
+                (period["stream_id"], birth, period["cursor"], limit)):
+            found.setdefault(row["event_id"], row)
+    return [found[key] for key in sorted(found)][:limit]
+
+
+def _file(conn, period):
+    """File one page and move the cursor in the same transaction. True asks for another page."""
+    run = _run(conn, period)
+    if run is None:
+        # Without a known birth these are the texts of the whole name. Which run each belongs to cannot be proved.
+        count = conn.execute(f"""SELECT count(*) FROM main.session_event_tail WHERE stream_id=? AND event_id>?
+            AND session_created_at=COALESCE(?,session_created_at) AND {SPOKEN}""",
+            (period["stream_id"], period["cursor"], period["birth"])).fetchone()[0]
+        conn.execute("UPDATE v2_thread_turn_periods SET state=?,unproven=? WHERE assignment_sequence=?",
+                     ("done" if period["birth"] and not count else "unproven", count, period["assignment_sequence"]))
+        return False
+    seat, start, end = run
+    newest = max(period["cursor"], _newest(conn, period, seat["created_at"]))
+    events = _events(conn, period, seat["created_at"], PAGE)
+    # A run that retention moved away before the marks existed still has its last state.
+    hidden = (_vetoed(conn, period["stream_id"], seat["created_at"]) or _protected(dict(seat))
+              or seat["visibility"] not in ("default", "visible"))
+    withheld, now = 0, tags.timestamp()
+    for event in events:
+        try:
+            when = tags.instant(event["event_ts"])
+        except (TypeError, ValueError):
+            withheld += 1
+            continue
+        if when < start or end is not None and when >= end:
+            continue
+        if hidden:
+            withheld += 1
+            continue
+        words = " ".join(json.loads(event["event_json"])["text"].split())[:160]
+        conn.execute("INSERT OR IGNORE INTO v2_thread_turns VALUES (?,?,?,?,?,?,?,?)", (
+            event["event_id"], period["assignment_sequence"], period["thread_id"], period["stream_id"], tags.timestamp(when),
+            words, event["session_created_at"], now))
+    more = len(events) == PAGE
+    cursor = events[-1]["event_id"] if more else newest
+    conn.execute("""UPDATE v2_thread_turn_periods SET birth=?,cursor=?,withheld=withheld+?,state=?,
+        filed=(SELECT count(*) FROM v2_thread_turns t WHERE t.assignment_sequence=v2_thread_turn_periods.assignment_sequence)
+        WHERE assignment_sequence=?""", (seat["created_at"], cursor, withheld, "open" if more or not _over(conn, end) else "done",
+                                         period["assignment_sequence"]))
+    return more
+
+
+def _newest(conn, period, birth):
+    return max(conn.execute(f"SELECT max(event_id) FROM {table} WHERE stream_id=? AND session_created_at=?",
+                            (period["stream_id"], birth)).fetchone()[0] or 0
+               for table in ["main.session_event_tail", *filter(None, [tags.archived_event_table(conn)])])
+
+
+def _due(conn, period):
+    """Whether a period has something to file or to settle, without reading a text."""
+    run = _run(conn, period)
+    if run is None or not period["cursor"]:
+        return True
+    seat, _, end = run
+    return _over(conn, end) or conn.execute("""SELECT 1 FROM main.session_event_tail WHERE stream_id=?
+        AND session_created_at=? AND event_id>? LIMIT 1""",
+        (period["stream_id"], seat["created_at"], period["cursor"])).fetchone() is not None
+
+
+def _over(conn, end):
+    return end is not None and bool(conn.execute("SELECT julianday(?)<julianday('now',?)",
+                                                 (tags.timestamp(end), SETTLED)).fetchone()[0])
+
+
+def _open(conn):
+    return conn.execute("SELECT * FROM v2_thread_turn_periods WHERE state='open' ORDER BY assignment_sequence").fetchall()
+
+
+async def tick(ledger):
+    """The backfill is this same step from the start of each period. The event's own ID makes a repeat harmless."""
+    parent = ledger.composite_stream
+
+    def due(conn):
+        return (_periods(conn, parent),
+                [period["assignment_sequence"] for period in _open(conn) if _due(conn, period)])
+
+    def register(conn):
+        conn.executemany("""INSERT OR IGNORE INTO v2_thread_turn_periods(assignment_sequence,thread_id,stream_id,generation)
+            VALUES (?,?,?,?)""", map(tuple, _periods(conn, parent)))
+
+    def page(conn, sequence):
+        period = conn.execute("SELECT * FROM v2_thread_turn_periods WHERE assignment_sequence=? AND state='open'",
+                              (sequence,)).fetchone()
+        return bool(period) and _file(conn, period)
+
+    async def write(step, *args):
+        def operation(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return tags.setting(conn, tags.FILING) == "on" and step(conn, *args)
+        return await ledger.write(operation, settle_on_cancel=True)
+
+    fresh, waiting = await ledger.store.read_feature(due)
+    if fresh:
+        await write(register)
+        _, waiting = await ledger.store.read_feature(due)
+    for sequence in waiting:
+        # One page of one period at a time, so a long history never holds the writer.
+        while await write(page, sequence):
+            pass
+
+
+def audit(conn):
+    """Totals only, for every caller. A run, thread or lead named here would tell what a read withholds."""
+    return dict(conn.execute("""SELECT COALESCE(sum(filed),0) AS filed,COALESCE(sum(withheld),0) AS withheld,
+        COALESCE(sum(unproven),0) AS unproven FROM v2_thread_turn_periods""").fetchone())
+
+
+# -- the operator's read ---------------------------------------------------------
+
+
+class Turns:
+    """The caller has proved the operator and the audience of every member."""
+
+    def __init__(self, conn, members):
+        self.conn = conn
+        self.members = json.dumps(sorted(members))
+        periods = conn.execute("""SELECT assignment_sequence,thread_id,stream_id,generation,birth FROM v2_thread_turn_periods
+            WHERE birth IS NOT NULL AND thread_id IN (SELECT value FROM json_each(?))""", (self.members,)).fetchall()
+        self.allowed = json.dumps([p["assignment_sequence"] for p in periods
+                                   if readable(conn, p["thread_id"], p["stream_id"], p["generation"], p["birth"])])
+
+    def rows(self, limit, *, before=None, after_key=None):
+        """One exact page in the timeline's own order and key. An ordinary filing of the same answer replaces its turn."""
+        where, params = "", []
+        if before is not None:
+            where, params = " AND t.happened_at<?", [before]
+        if after_key is not None:
+            happened, *subject = after_key
+            where += """ AND (t.happened_at<? OR (t.happened_at=?
+                AND (CAST(t.event_id AS TEXT),'direct_reply',t.stream_id)>(?,?,?)))"""
+            params += [happened, happened, *subject]
+        return [_row(row) for row in self.conn.execute(f"""SELECT t.* FROM v2_thread_turns t
+            WHERE t.assignment_sequence IN (SELECT value FROM json_each(?)) {where}
+              AND NOT EXISTS (SELECT 1 FROM v2_thread_tags g WHERE g.subject_kind='direct_reply' AND g.target_kind='thread'
+                AND g.subject_stream=t.stream_id AND g.subject_id=CAST(t.event_id AS TEXT))
+              AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends a WHERE a.reply_event_id=t.event_id)
+            ORDER BY t.happened_at DESC,CAST(t.event_id AS TEXT),t.stream_id LIMIT ?""",
+            (self.allowed, *params, limit))]
+
+    def text(self, row):
+        """The saved text of a filed turn, also after its answer was filed the ordinary way."""
+        if row["subject_kind"] == "direct_reply" and row["subject_id"].isdecimal() and self.conn.execute(
+                """SELECT 1 FROM v2_thread_turns WHERE event_id=? AND stream_id=?
+                AND assignment_sequence IN (SELECT value FROM json_each(?))""",
+                (int(row["subject_id"]), row["subject_stream"], self.allowed)).fetchone():
+            event = tags.bound_event(self.conn, int(row["subject_id"]))
+            if event and event["stream_id"] == row["subject_stream"]:
+                return json.loads(event["event_json"]).get("text")
+
+
+def _row(turn):
+    return dict(subject_kind="direct_reply", subject_stream=turn["stream_id"], subject_id=str(turn["event_id"]),
+                entry_kind="direct_reply", happened_at=turn["happened_at"], author=turn["stream_id"],
+                opening_words=turn["opening_words"], detail="", source_missing=False, written_at=turn["written_at"],
+                pointer={"event_id": turn["event_id"], "session_created_at": turn["session_created_at"]})
+
+
+def merged(stored, turns, limit):
+    """Both pages are complete up to their limit, so their first rows together are the next page."""
+    rows = sorted([*stored, *turns], key=lambda row: (row["subject_id"], row["subject_kind"], row["subject_stream"]))
+    return list(islice(sorted(rows, key=lambda row: row["happened_at"], reverse=True), limit))

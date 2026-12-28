@@ -1,41 +1,50 @@
-"""The oldest desk boundary consulted for an operator reply must be unique."""
-from contextlib import closing
+"""An ambiguous desk record neither gives nor takes the operator's thread. Only its saved opening counts."""
 import json
-import sqlite3
-from types import SimpleNamespace
 
-from store_assistant_binding import ASSISTANT_REBIND_AUDIT_DDL, ASSISTANT_RESTORE_EPISODE_DDL
-from thread_chat import _desk_decisions
-from thread_tags import instant
+import pytest
+
+import thread_public_append
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+from test_thread_plus_manual import Pane, assert_closed, assert_open, seat
+from test_thread_registry import command
+from test_thread_spawn import SPAWN, SpawnCtl, _native_machine, choice, clients, enable, operator, prepare
 
 
-def test_oldest_desk_boundary_requires_one_transition():
-    # Both lead changes were made after revision one. A backwards walk can
-    # account for every lead before examining the second row for that revision.
-    old = dict(stream_id="host:desk", generation="old", revision=0)
-    new = dict(stream_id="host:next", generation="current", revision=1)
-    composite = SimpleNamespace(config=SimpleNamespace(name="fixture"),
-                                owed=SimpleNamespace(binding=lambda conn: new))
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_oldest_desk_boundary_requires_one_transition(tmp_path, monkeypatch):
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        h.composite.thread_ledger = ledger
+        monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(h.store, h.sessions, tmux=Pane(), machine=_native_machine(tmp_path)))
+        async with clients(h, tmp_path) as (_, (_, phone)), operator(h, phone) as client:
+            await enable(h)
+            tid = (await client.rpc(SPAWN, request_id="plus", **choice()))["thread_id"]
+            await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
 
-    def authorized(conn):
-        return _desk_decisions(conn, composite, [
-            (instant(stamp), new["stream_id"], new["generation"])
-            for stamp in ("2026-12-26T03:00:00Z", "2026-12-26T04:00:00Z")])
+            def twice(conn):
+                # Two successful transitions claim the same desk revision, both before the lead was set.
+                old = dict(stream_id=SEAT_A, generation="old", revision=0)
+                new = dict(stream_id=SEAT_A, generation=h.gen[SEAT_A], revision=1)
+                with conn:
+                    for request, stamp in (("first", "2026-12-26T01:00:00Z"), ("second", "2026-12-26T02:00:00Z")):
+                        conn.execute("""INSERT INTO v2_assistant_rebind_audit
+                            (request_id,payload_digest,actor_stream_id,actor_generation,old_binding_json,
+                             new_binding_json,outcome,created_at,binding_name) VALUES (?,?,?,?,?,?,'ok',?,?)""",
+                            (request, "fixture", SEAT_A, h.gen[SEAT_A], json.dumps(old), json.dumps(new), stamp,
+                             h.composite.config.name))
+            await h.store.submit(twice)
+            await assert_open(client, tid)
 
-    with closing(sqlite3.connect(":memory:")) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute(ASSISTANT_REBIND_AUDIT_DDL)
-        conn.execute(ASSISTANT_RESTORE_EPISODE_DDL)
+            await h.store.submit(lambda conn: forget_opening(conn, tid))
+            await assert_closed(client, tid)
+            with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
+                await h.store.submit(lambda conn: thread_public_append.ordinary_sources(conn, ledger, tid))
+            assert h.inputs_at(SEAT_B) == 0
 
-        def transition(request, stamp):
-            conn.execute("""INSERT INTO v2_assistant_rebind_audit
-                (request_id,payload_digest,actor_stream_id,actor_generation,old_binding_json,
-                 new_binding_json,outcome,created_at,binding_name)
-                VALUES (?,?,?,?,?,?,'ok',?,?)""",
-                (request, "fixture", new["stream_id"], new["generation"], json.dumps(old),
-                 json.dumps(new), stamp, composite.config.name))
+    _run(tmp_path, journey, front_desk=True)
 
-        transition("first", "2026-12-26T01:00:00Z")
-        assert authorized(conn)
-        transition("second", "2026-12-26T02:00:00Z")
-        assert not authorized(conn), "ambiguous oldest desk boundary accepted"
+
+def forget_opening(conn, identity):
+    """The same thread, lead and desk, without the record that the operator opened it."""
+    with conn:
+        assert conn.execute("DELETE FROM v2_thread_chats WHERE thread_id=?", (identity,)).rowcount == 1

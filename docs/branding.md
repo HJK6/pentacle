@@ -1,5 +1,8 @@
 # Pentacle branding
 
+Use the [Pentacle Web checkout](https://github.com/HJK6/pentacle-web) selected
+by `releases/web.commit` for the Web paths and commands below.
+
 Web icons use the mobile app's actual launcher and adaptive derivatives from
 [the public mobile repository](https://github.com/HJK6/pentacle-mobile/tree/cfccc24c6b3a7315f43c24aa9100ce7287909325/assets/images).
 `renderer/assets/mobile-icon-sources.json` pins their commit, paths and SHA256s.

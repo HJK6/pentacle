@@ -1,6 +1,28 @@
 # Chat stream daemon
 
-The daemon launches configured Claude/Codex CLI sessions in tmux, ingests their native JSONL transcripts, persists session and coordination state, and serves WebSocket clients. It includes the `agent-orch` coordination RPCs, assets, schedules, notifications and authenticated web/mobile transport.
+The daemon runs agent sessions, stores their messages and serves WebSocket clients.
+
+For a first installation, follow [Quick start](../../README.md#quick-start).
+For another machine, [configure the host](../../docs/agent_orchestration_setup.md#machines-file)
+and check [Web and mobile credentials](#web-and-mobile-credentials).
+If a client cannot connect, check [startup](#connecting-during-startup) and
+[connection diagnostics](../../docs/connection-diagnostics.md).
+
+## Private configuration
+
+`PENTACLE_MACHINES_FILE` selects a private machine JSON file; `PENTACLE_MACHINES_JSON` supplies the same shape inline. [machines.example.json](machines.example.json) demonstrates a single local machine. Set executable locations and working directories for your machine. `projects_root` must point to the actual Claude `.claude/projects` directory. A daemon's `--local-host` must match its machine name and the host used by clients.
+
+Without peer configuration, the daemon runs locally. To keep specs and QA records outside the checkout, configure the documented memory root for the orchestration CLI and daemon. Do not put transcripts, credentials, runtime databases or real work receipts in the public source tree.
+
+`python services/chat-stream-v2/main.py --help` lists runtime options. `--port 0 --db :memory:` is useful for a temporary probe; ephemeral sessions alone do not isolate every optional service database. The web gate explicitly sets separate session, notification, asset and blob paths and uses its own tmux socket.
+
+Use `tools/daemon_identity_cli.py` to print the candidate release SHA,
+database schema version, and supported wire-protocol range. The daemon's first
+`welcome` frame carries the same schema and protocol identity with its runtime
+SHA. A legacy hello that omits `protocol_version` remains accepted; a peer that
+declares a version outside the advertised range is refused before hello state
+is recorded.
+## Assistant launch checks
 
 Covered assistant commissions run non-mutating admission preflight before
 creating a ruling, enqueueing its notice or launching/reserving a provider.
@@ -123,20 +145,6 @@ The first round starts with the background tasks. Each round waits
 `--disable-reconciler` also disables these periodic checks. Queued sends
 still respond to commit events.
 
-## Private configuration
-
-`PENTACLE_MACHINES_FILE` selects a private machine JSON file; `PENTACLE_MACHINES_JSON` supplies the same shape inline. [machines.example.json](machines.example.json) demonstrates a single local machine. Set executable locations and working directories for your machine. `projects_root` must point to the actual Claude `.claude/projects` directory. A daemon's `--local-host` must match its machine name and the host used by clients.
-
-Without peer configuration, the daemon runs locally. To keep specs and QA records outside the checkout, configure the documented memory root for the orchestration CLI and daemon. Do not put transcripts, credentials, runtime databases or real work receipts in the public source tree.
-
-`python services/chat-stream-v2/main.py --help` lists runtime options. `--port 0 --db :memory:` is useful for a temporary probe; ephemeral sessions alone do not isolate every optional service database. The web gate explicitly sets separate session, notification, asset and blob paths and uses its own tmux socket.
-
-Use `tools/daemon_identity_cli.py` to print the candidate release SHA,
-database schema version, and supported wire-protocol range. The daemon's first
-`welcome` frame carries the same schema and protocol identity with its runtime
-SHA. A legacy hello that omits `protocol_version` remains accepted; a peer that
-declares a version outside the advertised range is refused before hello state
-is recorded.
 ## Waiting for notification answers
 
 `notification.await` holds the host-transfer lock only while projecting committed
@@ -442,7 +450,7 @@ include a durable operator-activity fence. Pending child spawns, verified child
 custody, external close rulings,
 generation checks and process-death checks remain in force. An offline host
 records a generation-fenced retirement intent rather than claiming process
-death. See [Fleet lifecycle authority](../../docs/assistant.md#fleet-lifecycle-authority).
+death. See [Fleet lifecycle authority](../../docs/reference/assistant.md#fleet-lifecycle-authority).
 
 ## Tests and supported integrations
 
@@ -836,7 +844,7 @@ not idle-timeout claims. This detector belongs to local `Ingest`; satellite
 `event.push` ownership must be inspected separately when investigating a remote
 session.
 
-The [process ownership contract and consumer dispositions](../../docs/PROCESS_OWNERSHIP.md)
+The [process ownership contract and consumer dispositions](../../docs/internal/PROCESS_OWNERSHIP.md)
 cover restore/replay, capture, reap, ingest, occupancy and input/capacity probes,
 including each retained availability refusal and the alternate-rendering clock
 fences. Persisted producer renderings and exact binding CAS snapshots remain

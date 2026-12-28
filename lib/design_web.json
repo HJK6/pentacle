@@ -1,0 +1,62 @@
+{
+  "dark": {
+    "title": {
+      "font": "system-ui",
+      "weight": 500,
+      "size": 13.5,
+      "color": "#a2aca7"
+    },
+    "body": {
+      "font": "system-ui",
+      "weight": 400,
+      "size": 15,
+      "color": "#edf1ef"
+    },
+    "button": {
+      "font": "system-ui",
+      "weight": 600,
+      "size": 15,
+      "color": "#05130d"
+    }
+  },
+  "light": {
+    "title": {
+      "font": "system-ui",
+      "weight": 500,
+      "size": 13.5,
+      "color": "#434d47"
+    },
+    "body": {
+      "font": "system-ui",
+      "weight": 400,
+      "size": 15,
+      "color": "#171c19"
+    },
+    "button": {
+      "font": "system-ui",
+      "weight": 600,
+      "size": 15,
+      "color": "#f6f8f5"
+    }
+  },
+  "cosmic": {
+    "title": {
+      "font": "Rajdhani",
+      "weight": 500,
+      "size": 13.5,
+      "color": "#a9cdbd"
+    },
+    "body": {
+      "font": "system-ui",
+      "weight": 400,
+      "size": 15,
+      "color": "#e6fff2"
+    },
+    "button": {
+      "font": "Rajdhani",
+      "weight": 600,
+      "size": 15,
+      "color": "#06140b"
+    }
+  }
+}

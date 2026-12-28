@@ -23,10 +23,9 @@ ANSWER = "thread.answer.v2"
 STOP = "thread_work_security_refused"
 
 
-def _source(conn, ledger, identity, key, *, reply=False):
+def _source(conn, ledger, identity, key):
     assigned, _ = thread_work.owner(conn, identity, "request:" + key)
-    source_type = record.ReplySource if reply and assigned == identity else composite.ThreadSource
-    source = source_type(ledger, identity, key)
+    source = composite.ThreadSource(ledger, identity, key)
     source.require_sources(conn)
     if assigned != identity:
         composite._sources(conn, ledger, assigned)
@@ -49,7 +48,7 @@ def _request(conn, ledger, args, auth, *, final=False):
     assignment = thread_leads.current_assignment(conn, identity, key, settling=final)
     if assignment != dict(writer, assignment_sequence=sequence) or not thread_leads.seat_active(conn, **writer):
         raise ValueError("thread_lead_unverified")
-    source, saved, assigned = _source(conn, ledger, identity, key, reply=True)
+    source, saved, assigned = _source(conn, ledger, identity, key)
     if saved["error_code"] == STOP:
         raise ValueError(STOP)
     if saved["error_code"] == "dropped" or (not final and saved["answered_by_event_id"] is not None):
@@ -104,7 +103,7 @@ def _drop(conn, ledger, args, auth):
         raise ValueError("thread_request_invalid")
     reason = record.text(args.get("reason")).strip()
     registry.require_enabled(conn)
-    source, saved, _ = _source(conn, ledger, identity, key, reply=True)
+    source, saved, _ = _source(conn, ledger, identity, key)
     if args.get("dispatch_id") != source.route_id:
         raise ValueError("thread_reply_invalid")
     if not composite._admission_proven(conn, saved, source):
@@ -232,7 +231,7 @@ def pending(conn, ledger, args, auth):
         binding = thread_leads.current_assignment(conn, origin, key, settling=True)
         if not binding or binding != dict(writer, assignment_sequence=binding["assignment_sequence"]):
             continue
-        source, route, assigned = _source(conn, ledger, origin, key, reply=True)
+        source, route, assigned = _source(conn, ledger, origin, key)
         if composite._admission_proven(conn, route, source):
             add("saved", origin, binding, route, tags.live_tags(conn, ("operator_message", source.stream, key)))
     stream = ledger.composite_stream

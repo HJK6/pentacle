@@ -18,7 +18,7 @@ KINDS = ("approval", "decision", "action", "input", "check", "review")
 SUBKINDS = {
     "approval": ("spend", "send", "limit", "permission", "routine"),
     "action": ("code",),
-    "input": ("secret",),
+    "input": ("secret", "secret_view"),
     "review": ("report",),
 }
 DEADLINE_MAX = 60
@@ -321,6 +321,31 @@ def _secret(value: Any) -> None:
         _fail(f"{field}.fields", "secret_field_secret", "at least one field must be secret")
 
 
+def _secret_view(value: Any) -> None:
+    from _shared import secret_view as sv
+
+    if (not isinstance(value, dict) or value.get("store") != "ssm"
+            or not sv.valid_parameter_path(value.get("name"))):
+        _fail("card.secret_view", "secret_view_source", "requires one full SSM parameter name")
+    if set(value) == sv.ASK_KEYS:
+        return
+    if (set(value) != sv.ASK_KEYS | sv.DAEMON_KEYS
+            or any(not isinstance(value[k], str) or not value[k].strip() for k in
+                   ("asker_stream_id", "asker_generation", "asker_display_name"))
+            or not _STREAM_ID_RE.fullmatch(value["asker_stream_id"])
+            or type(value["created_at"]) is not int or type(value["expires_at"]) is not int
+            or value["created_at"] <= 0 or value["expires_at"] - value["created_at"] != sv.LIFETIME_MAX_S):
+        _fail("card.secret_view", "secret_view_identity", "invalid daemon card metadata")
+
+
+def _check_secret_view_envelope(card: dict, response_mode: str, options: list) -> None:
+    if set(card) != {"v", "kind", "subkind", "secret_view"}:
+        _fail("card", "secret_view_shape", "requires only the secret source")
+    from _shared import secret_view as sv
+    if response_mode != "single_choice" or options != [sv.DECLINE]:
+        _fail("options", "secret_view_options", "this card accepts only the fixed decline")
+
+
 def _design(value: Any) -> None:
     field = "card.design"
     if isinstance(value, dict) and "current" in value:
@@ -462,8 +487,14 @@ def _check_kind_rules(card: dict, response_mode: str, options: list) -> None:
     if report and "report" not in card:
         _fail("card.report", "card_report_required", "a report review names the report under review")
     secret = kind == "input" and subkind == "secret"
+    view = kind == "input" and subkind == "secret_view"
     if "secret" in card and not secret:
         _fail("card.secret", "secret_forbidden", "is only for an input card of subkind secret")
+    if "secret_view" in card and not view:
+        _fail("card.secret_view", "secret_view_forbidden", "is only for an input card of subkind secret_view")
+    if view:
+        _check_secret_view_envelope(card, response_mode, options)
+        return
     if secret:
         _check_secret_envelope(card, response_mode, options)
     elif kind == "input":
@@ -516,7 +547,8 @@ def validate_question_card(card: Any, *, response_mode: str, options: list) -> d
     if "kind" not in card:
         _fail("card.kind", "card_missing_key", "is required")
     _object(card, "card", required=("v", "kind"), optional=(
-        "subkind", "recommended", "deadline", "blocks", "blocks_after", "input", "design", "report", "secret"))
+        "subkind", "recommended", "deadline", "blocks", "blocks_after", "input", "design", "report", "secret",
+        "secret_view"))
     _check_options(options, response_mode)
     _check_kind_rules(card, response_mode, options)
     if "deadline" in card:
@@ -529,6 +561,8 @@ def validate_question_card(card: Any, *, response_mode: str, options: list) -> d
         _input(card["input"])
     if "secret" in card:
         _secret(card["secret"])
+    if "secret_view" in card:
+        _secret_view(card["secret_view"])
     if "design" in card:
         _design(card["design"])
     if "report" in card:
