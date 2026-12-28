@@ -132,9 +132,14 @@ class FdCell:
         return self.cell.sql("SELECT * FROM v2_assistant_composite_tell_queue")
 
     def held(self, text: str) -> list[dict[str, Any]]:
-        """Front-desk digest holds (the live delivery of a peer tell to assistant)."""
+        """Messages the front-desk digest still holds (the live delivery of a peer tell to assistant).
+
+        A held message also appears in the body of the digest that will carry it.
+        That row is no second message, and a hold that digest delivered is over.
+        """
         return self.cell.sql("SELECT notice_id, kind, recipient_stream_id, created_at, delivered_at, terminal_at "
-                             "FROM v2_outbound_notices WHERE body LIKE ?", (f"%{text}%",))
+                             "FROM v2_outbound_notices WHERE kind='front_desk_held' AND terminal_at IS NULL "
+                             "AND body LIKE ?", (f"%{text}%",))
 
     def keep_db(self) -> None:
         """Copy the daemon DB into the evidence directory (sqlite online backup)."""

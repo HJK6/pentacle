@@ -156,6 +156,20 @@ def _parse_macos_fd_output(output: str, pid: int) -> int | None:
     return count if selected else None
 
 
+# The daemon settings a soak run sets for itself. Every other one in the caller's
+# environment belongs to an installed service: tmux on such a host carries that
+# service's settings into each new shell.
+OWN_SETTINGS = frozenset({
+    "PENTACLE_FORCE_LIVE_DAEMON", "PENTACLE_HOST_ID", "PENTACLE_SOAK_SOCKET_ROOT", "PENTACLE_TMUX_BELT",
+})
+
+
+def own_environment() -> dict[str, str]:
+    """The caller's environment without the settings of an installed service."""
+    return {name: value for name, value in os.environ.items()
+            if name in OWN_SETTINGS or not name.startswith(("PENTACLE_", "AGENT_ORCH_"))}
+
+
 class TmuxNamespace:
     """One run-owned tmux server addressed by a short private socket name."""
 
@@ -181,7 +195,7 @@ class TmuxNamespace:
             encoding="utf-8",
         )
         # A caller env built from scratch (the contract tier's) still carries the belt.
-        self._env = carry_belt(dict(os.environ if env is None else env))
+        self._env = carry_belt(own_environment() if env is None else dict(env))
         self._env.pop("TMUX", None)
         self.wrapper = tmp_path / f"tmux-{name}"
         self.wrapper.write_text(
