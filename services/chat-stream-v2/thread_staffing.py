@@ -12,7 +12,6 @@ import thread_registry
 import thread_replace
 import thread_review_events
 import thread_subscription
-import thread_tags
 import work_lane_vacancy
 
 
@@ -67,14 +66,8 @@ class Scan:
             return "The lead's account is out of usage."
         return False
 
-    @cached_property
-    def enabled(self):
-        return "thread" in thread_tags.routing_kinds(self.conn)
-
     def incident(self, thread):
         conn, ledger = self.conn, self.ledger
-        if not self.enabled:
-            return
         if thread_replace.pending(conn, thread):
             return  # The replacement finds the next lead or asks the desk itself.
         try:
@@ -99,15 +92,13 @@ class Scan:
             thread_public_append.desk_cleanup_sources(conn, ledger, thread)
         except ValueError:
             return
-        desk = thread_subscription._desk_recipient(conn, ledger.composite, filing_required=False)
+        desk = thread_subscription._desk_recipient(conn, ledger.composite)
         body = (f"Thread {thread} needs an assignee. {reason} Check the assignment and arrange a successor. "
                 "The successor must read pending requests and verify prior results before continuing.\n"
                 f"agent-orch thread-ledger thread show {thread} --json")
         return base, identity, episode, (identity, desk, body)
 
     def changes(self):
-        if not self.enabled:
-            return
         rows = self.conn.execute(thread_registry.CURRENT, (self.ledger.composite_stream,))
         for row in rows:
             if row["state"] != "open":

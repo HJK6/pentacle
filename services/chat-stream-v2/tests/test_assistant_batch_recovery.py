@@ -17,9 +17,7 @@ from test_thread_publish_tags import prepare_ledger, require_tags
 async def prepare(h):
     await prepare_ledger(h)
     await require_tags(h)
-    for name, value in (("thread.tags.kinds", "goal,lane,management,issue,idea,general_question"),
-                        ("thread.first_reply_enforcement", "on")):
-        await h.ledger.request("setting.set", {"name": name, "value": value}, OPERATOR)
+    await h.ledger.request("setting.set", {"name": "thread.first_reply_enforcement", "value": "on"}, OPERATOR)
 
 
 def test_voice_first_and_turn_end_recover_only_ordinary_inputs():

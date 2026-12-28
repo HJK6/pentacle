@@ -57,7 +57,6 @@ async def exercise(root, *, reuse=False):
             await h.ledger.initialize()
             assert h.ledger.available, h.ledger.init_error
             await configure(h)
-            await h.ledger.request("setting.set", {"name": thread_tags.FILING, "value": "on"}, OPERATOR)
             h.thread = await opened(h, "Shipping schedule")
             await command(h, "lead.set", h.thread, stream=LEAD)
             queue.thread_filing = ThreadLedgerFiling(h.ledger)

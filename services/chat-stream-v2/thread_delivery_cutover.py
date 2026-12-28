@@ -218,8 +218,7 @@ def _record_desk_timing(conn, surface, subject, decision, legacy, **facts):
 
 def desk_notice_timing(conn, row, metadata, desk, old):
     """Resolve only timing for an already addressed, source-backed desk notice."""
-    # The caller's filing cache is read before this write; filing may have turned off since.
-    if tags.setting(conn, tags.FILING) != "on" or row["recipient_stream_id"] != desk[0]:
+    if row["recipient_stream_id"] != desk[0]:
         return None
     from store_work_lanes import _session_conn
     from thread_source_events import _notice, _notice_placement, outbound_subjects
@@ -372,8 +371,6 @@ def inline_notice_source(message):
 
 
 def inline_desk_timing(conn, source, desk, old):
-    if tags.setting(conn, tags.FILING) != "on":
-        return None
     from store_work_lanes import _session_conn
 
     target = _session_conn(conn, desk[0])

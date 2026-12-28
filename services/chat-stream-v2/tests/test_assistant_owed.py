@@ -25,6 +25,10 @@ def run(tmp_path, body):
     asyncio.run(go())
 
 
+# A primary publication with no goal or lane; tags are always required.
+UNFILED = {'tags': ['none'], 'none_reason': 'No work lane applies'}
+
+
 def reply(h,r,**fields):
     return dict(type='assistant.publish',request_id='publish:'+r['dispatch_id'],composite_stream_id=ASSISTANT,
         dispatch_id=r['dispatch_id'],reply_to_message_id=r['input_identity'],publish_kind='prose',response_state='final',

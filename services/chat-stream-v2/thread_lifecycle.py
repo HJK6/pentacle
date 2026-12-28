@@ -376,8 +376,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
         decision.update(_return(conn, stream, identity, args))
         if action == "thread.defer":
             from thread_direct import audience
-            decision["retains_staffing"] = (tags.setting(conn, tags.APPEND_V2) == "on"
-                                             and audience(conn, identity) is None)
+            decision["retains_staffing"] = audience(conn, identity) is None
         if managed(conn, identity) and not decision.get("retains_staffing"):
             # A managed return cannot release the only conversational owner.
             # The existing scheduled deferral retains its lead.

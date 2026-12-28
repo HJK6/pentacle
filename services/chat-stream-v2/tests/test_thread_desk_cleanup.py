@@ -2,7 +2,7 @@
 import pytest
 
 import thread_tags as tags
-from test_assistant_owed import ROOT, auth, owed, reply
+from test_assistant_owed import ROOT, UNFILED, auth, owed, reply
 from test_thread_brief import LANE
 from test_thread_filing import run_with_questions, seed_question
 from test_thread_organization import lanes
@@ -15,7 +15,7 @@ async def setup(h):
     await h.store.submit(lanes)
     await h.ledger.request("setting.set", {"name": tags.APPEND_V2, "value": "on"}, OPERATOR)
     approval = await h.route("operator-approval")
-    await h.composite.publish(reply(h, approval), actor_stream_id=ROOT)
+    await h.composite.publish(reply(h, approval, **UNFILED), actor_stream_id=ROOT)
     tid = (await command(h, "open", caller=auth(h), title="Filed"))["thread_id"]
     await command(h, "file", tid, caller=auth(h), home_lane=LANE, expected_filing=0)
     return tid
@@ -32,7 +32,7 @@ def test_off_desk_cleanup_is_revision_bound_and_preserves_open_promise(tmp_path)
         desk = auth(h)
         route = await h.route("request-a")
         await tag(h, "request-a", tid)
-        result = await h.composite.publish(reply(h, route, owes="relay"), actor_stream_id=ROOT)
+        result = await h.composite.publish(reply(h, route, owes="relay", **UNFILED), actor_stream_id=ROOT)
         key = result["owed_id"]
         args = dict(await request(h, tid), due_at="2099-01-01T00:00:00Z")
         for _ in range(2):
@@ -126,7 +126,7 @@ def test_publication_only_promise_and_due_return(tmp_path):
     run(tmp_path, body)
 
 
-@pytest.mark.parametrize("mode", ["home", "private", "standing", "append_off", "old_generation"])
+@pytest.mark.parametrize("mode", ["home", "private", "standing", "old_generation"])
 def test_protected_destinations_and_authority_cannot_use_cleanup(tmp_path, mode):
     from test_assistant_owed import ASSISTANT
     async def body(h):
@@ -145,8 +145,6 @@ def test_protected_destinations_and_authority_cannot_use_cleanup(tmp_path, mode)
         await h.store.submit(change)
         if mode == "standing":
             h.ledger.public_append_standing_checker = lambda conn, identity: identity == tid
-        if mode == "append_off":
-            await h.ledger.request("setting.set", {"name": tags.APPEND_V2, "value": "off"}, OPERATOR)
         if mode == "old_generation":
             desk = dict(desk, session_generation="superseded")
         with pytest.raises(ValueError):

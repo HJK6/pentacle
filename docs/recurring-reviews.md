@@ -174,8 +174,8 @@ For operator decisions the authenticated operator enrolls with `audience` set
 to `operator` and the primary assistant's `composite`. Reconcile prior work
 first. Only after separate authorization may the operator use `grant` with
 the same `composite`, boolean `enabled` and `evidence`. Use false to revoke.
-Seat credentials never grant this permission. The legacy cutoff, append and
-protected Home switches must be on. A missing or changed Home blocks delivery.
+Seat credentials never grant this permission. The legacy cutoff and protected
+Home switches must be on. A missing or changed Home blocks delivery.
 
 Only when the operator must decide, the current desk writes one focused
 question and the minimum supporting evidence. Omit unrelated findings and

@@ -663,7 +663,7 @@ def configure(conn, ledger, value, args, actor, external):
             conn.execute("DELETE FROM v2_thread_events WHERE thread_id=? AND sequence=?", (owner, opening))
             conn.execute("DELETE FROM v2_threads WHERE thread_id=? AND stream_id=?", (owner, stream))
     if value == "on" and not prior:
-        if tags.setting(conn, tags.LEGACY_CUTOFF) != "on" or tags.setting(conn, tags.APPEND_V2) != "on":
+        if tags.setting(conn, tags.LEGACY_CUTOFF) != "on":
             raise ValueError("assistant_home_writer_unavailable")
         plan = census(conn, ledger, external=external)
         live = plan["eligible"]

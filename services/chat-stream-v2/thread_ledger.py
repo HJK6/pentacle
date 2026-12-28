@@ -210,7 +210,7 @@ def _find_subject(conn, args, role, actor, *, correcting=False, questions_path=N
 def progress(conn):
     positions = {row["source"]: row["happened_at"] for row in conn.execute(
         "SELECT source,happened_at FROM v2_thread_filing_state WHERE subject_stream='' AND subject_id=''")}
-    paused = tags.setting(conn, tags.FILING) != "on"
+    paused = False
     sources = (*SOURCES, peer.TELL_CURSOR) if peer.TELL_CURSOR in positions else SOURCES
     reached = {source: positions.get(source) for source in sources}
     reached[SPEC_CHANGES] = spec_change_cursor(conn)[2]
@@ -1061,13 +1061,7 @@ class ThreadLedger:
 
     async def handoff_blocked(self):
         """A failed boot cannot verify thread leads, even if old tables survived."""
-        if self.init_error is None:
-            return False
-        # Routing lives in core kv. Read in writer order under the spawn lifecycle lock.
-        try:
-            return await self.write(lambda conn: "thread" in tags.routing_kinds(conn))
-        except sqlite3.Error:
-            return True  # Cannot establish that this installation excludes threads.
+        return self.init_error is not None
 
     async def retry_archive_closes(self, stream_id=None):
         await thread_archive.sweep(self, stream_id)
@@ -1246,8 +1240,8 @@ class ThreadLedger:
                 start_threads.initialize(conn)
                 initialize_notice_cursor(conn)
                 thread_review_events.initialize(conn)
-                if tags.setting(conn, tags.FILING) == "on":
-                    tags.ensure_filing_started(conn)
+                # Fresh stores get their started and direct_input_started rows.
+                tags.ensure_filing_started(conn)
                 thread_review_events.restore_setting(conn, self)
                 suffix = tags.tag_argument(conn)
                 certified = thread_public_append.receiver_ready(conn)
@@ -1256,7 +1250,7 @@ class ThreadLedger:
             self.thread_home = tags.setting(conn, tags.LEGACY_CUTOFF) == "on"
             self.protected_home = tags.setting(conn, tags.PROTECTED_HOME) != "off"
             self.shared_home_history = tags.setting(conn, tags.SHARED_HOME_HISTORY) == "on"
-            self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
+            self.subscriber_timing = True
             self.start_required = tags.setting(conn, tags.START_REQUIRE) == "on"
             return certified
         try:
@@ -1391,7 +1385,7 @@ class ThreadLedger:
                 raise VerbError(code, thread_archive.words(code), thread_id=msg.get("thread_id")) from exc
             raise VerbError(code, str(exc)) from exc
         if (action == "rebuild"
-                or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.KINDS, tags.ROLLING}):
+                or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.ROLLING}):
             await self._notify_origins()
         return {"type": msg["type"] + ".ok", **result}
 
@@ -1691,8 +1685,7 @@ class ThreadLedger:
                 finish = (thread_finish_notice.latest(conn, identity)
                           if action == "thread.finish" and role == "desk" else None)
                 desk_merge = (role == "desk" and action in ("thread.merge", thread_work.UNDO)
-                              and "ruling_id" not in args and (tags.setting(conn, tags.APPEND_V2) == "on"
-                              or tags.setting(conn, tags.ASSET_WRITES) == "on"))
+                              and "ruling_id" not in args)
                 if action == "thread.merge" and thread_review_events.enabled(conn):
                     # Merging requires a direct operator decision or an existing
                     # exact legacy ruling. A desk preview cannot authorize it.
@@ -1798,9 +1791,6 @@ class ThreadLedger:
                 kinds = tags.routing_kinds(conn)
                 if action == "tag.remove":
                     live = tags.live_tags(conn, entry.subject)
-                    if "thread" not in kinds and any(
-                            t[0] == "thread" and tags.tag_text(t) == args.get("tag") for t in live):
-                        kinds.append("thread")
                 target = tags.parse_tag(args.get("tag"), kinds)
                 if target[0] == "thread":
                     thread_home.require_ordinary(conn, target[1])
@@ -1810,7 +1800,7 @@ class ThreadLedger:
                     raise ValueError("thread_tag_invalid")
                 primary_subject = (entry.subject[0] in {"operator_message", "publication"}
                                    and entry.subject[1] == self.composite_stream)
-                require_reason = primary_subject and tags.setting(conn, tags.REQUIRED) == "on"
+                require_reason = primary_subject
                 none_reason = None
                 if action == "tag.add":
                     if target == tags.NONE and require_reason and "none_reason" not in args:
@@ -1890,7 +1880,7 @@ class ThreadLedger:
                     # Stop new effects. Retained rows remain evidence.
                     import home_discussion
                     home_discussion.switched_off(conn, self.composite_stream)
-                if name in tags.ROLLING_REQUIRES or name == tags.KINDS:
+                if name in tags.ROLLING_REQUIRES:
                     thread_review_events.start_default(conn, self)
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
@@ -1987,7 +1977,7 @@ class ThreadLedger:
                               request_coverage=thread_request.audit(conn, since),
                               starts_without_thread=start_threads.audit(conn, delivery_since),
                               agent_turns=thread_turns.audit(conn),
-                              delivery_entries="enabled" if tags.setting(conn, tags.FILING) == "on" else "disabled",
+                              delivery_entries="enabled",
                               memory_cursor=spec_change_cursor(conn))
                 lines = _audit_lines(categories, waiting) + _peer_audit_lines(placement)
                 lines.extend(_report_audit_lines(reports))
@@ -2070,8 +2060,6 @@ class ThreadLedger:
                         from thread_promise_refusals import record
                         record(conn, getattr(self.composite, "owed", None), action, args, auth, exc)
                     raise
-                if action == "setting.set" and result["name"] in {tags.REQUIRED, tags.KINDS}:
-                    self.store.no_reply_final_suffix = tags.tag_argument(conn)
                 if action == "setting.set" and result["name"].startswith("message.summary."):
                     self.store.summary_rule = message_summaries.rule(conn, self.composite_stream)
                 if action == "setting.set" and result["name"] == tags.LEGACY_CUTOFF:
@@ -2080,8 +2068,6 @@ class ThreadLedger:
                     self.protected_home = result["value"] != "off"
                 if action == "setting.set" and result["name"] == tags.SHARED_HOME_HISTORY:
                     self.shared_home_history = result["value"] == "on"
-                if action == "setting.set" and result["name"] in {tags.FILING, tags.KINDS}:
-                    self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 if action == "setting.set" and result["name"] == tags.START_REQUIRE:
                     self.start_required = result["value"] == "on"
                 return result

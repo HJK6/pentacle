@@ -12,7 +12,7 @@ from sessions import VerbError
 
 def switched(c):
     return all(thread_tags.setting(c, name) == "on" for name in
-               (thread_tags.LEGACY_CUTOFF, thread_tags.APPEND_V2, thread_tags.PROTECTED_HOME))
+               (thread_tags.LEGACY_CUTOFF, thread_tags.PROTECTED_HOME))
 
 
 def grant(c, rid, data, operator, actor, now):

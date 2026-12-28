@@ -61,8 +61,6 @@ def test_direct_seat_corrects_new_tags_and_flags_only_its_own_subjects(tmp_path)
 
         event_id = await h.store.submit(seed)
         ledger = h.ledger
-        await ledger.request("setting.set", {"name": "thread.tags.kinds",
-                             "value": "goal,lane,management,idea,issue,custom"}, OPERATOR)
         args = {"subject": "direct_message:owned"}
         for tag in ("management", "idea", "issue"):
             added = (await ledger.request("tag.add", args | {"tag": tag}, caller))["episode"]
@@ -106,7 +104,6 @@ def test_last_tag_removal_requires_reason_under_required(tmp_path):
         await h.route("owned")
         caller = auth(h)
         ledger = h.ledger
-        await ledger.request("setting.set", {"name": "thread.tags.kinds", "value": "goal,lane,issue"}, OPERATOR)
         await ledger.request("setting.set", {"name": "thread.tags.required", "value": "on"}, OPERATOR)
         args = {"subject": "operator_message:owned"}
         await ledger.request("tag.add", args | {"tag": "goal:" + GOAL}, caller)
@@ -181,9 +178,10 @@ def test_action_table_preserves_setter_and_retirement(tmp_path):
         import thread_tags as tags
         await h.route("input")
         ledger = h.ledger
-        async def change(action, value, caller=None):
+        async def change(action, value, caller=None, collapses=False):
             subject = {"subject": "operator_message:input"}
-            result = await ledger.request("tag." + action, subject | {"tag": value}, caller or auth(h))
+            reason = {"none_reason": "No goal or lane"} if collapses or action == "add" and value == "none" else {}
+            result = await ledger.request("tag." + action, subject | {"tag": value} | reason, caller or auth(h))
             history = (await ledger.request("tags", subject, OPERATOR))["episodes"]
             live = {(row["target_kind"], row["target_id"]) for row in history if row["retired_at"] is None}
             assert not history or live and (tags.NONE not in live or live == {tags.NONE})
@@ -200,10 +198,10 @@ def test_action_table_preserves_setter_and_retirement(tmp_path):
         assert second["id"] != first["id"]
         await change("add", "none")
         await change("add", "lane:" + LANE)
-        last_none = await change("remove", "lane:" + LANE)
+        last_none = await change("remove", "lane:" + LANE, collapses=True)
         assert last_none["target_kind"] == "none"
         with pytest.raises(ValueError, match="thread_tag_invalid"):
-            await change("remove", "none")
+            await change("remove", "none", collapses=True)
         result = await ledger.request("tags", {"subject": "operator_message:input"}, OPERATOR)
         episodes = result["episodes"]
         assert [row["id"] for row in episodes if row["retired_at"] is None] == [last_none["id"]]
@@ -216,8 +214,6 @@ def test_action_table_preserves_setter_and_retirement(tmp_path):
         assert [(row["target_kind"], row["target_id"]) for row in episodes] == [
             tags.NONE, ("goal", GOAL), ("goal", "epic_second"), ("goal", GOAL),
             tags.NONE, ("lane", LANE), tags.NONE]
-        await ledger.request("setting.set", {"name": tags.KINDS, "value": "goal,lane,project"}, OPERATOR)
-        assert (await change("add", "project:project.related:123"))["target_kind"] == "project"
     run(tmp_path, body)
 
 
@@ -321,7 +317,7 @@ def test_every_ledger_command_follows_the_authority_table(tmp_path):
             "audit": ({}, False, True),
             "brief": ({"goal": GOAL}, False, True),
             "setting.get": ({"name": "thread.filing.enabled"}, False, True),
-            "setting.set": ({"name": "thread.filing.enabled", "value": "off"}, False, False),
+            "setting.set": ({"name": "thread.filing.enabled", "value": "on"}, False, False),
             "rebuild": ({}, False, False),
         }
         for command, (args, seat_allowed, advisor_allowed) in call_matrix.items():

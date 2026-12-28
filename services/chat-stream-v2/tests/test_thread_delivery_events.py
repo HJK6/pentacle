@@ -467,84 +467,65 @@ def test_record_only_send_keeps_backend_transcript_without_a_wake(tmp_path):
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_attachment_keeps_one_exact_wire_with_filing_off_and_on(tmp_path, monkeypatch):
+def test_attachment_keeps_one_exact_wire_and_files_its_decisions(tmp_path, monkeypatch):
     import time
-    from types import SimpleNamespace
 
-    import front_desk_digest
-    import store_routing
     import thread_tags as tags
     from test_thread_brief import OPERATOR
     from thread_delivery_events import audit
 
     monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
-    # Keep daemon-generated batch markers constant across the independent runs.
-    monkeypatch.setattr(front_desk_digest, "secrets", SimpleNamespace(token_hex=lambda count: "a" * (count * 2)))
-    local_timestamp = tags.timestamp
-    captured = local_timestamp()
-    monkeypatch.setattr(tags, "timestamp", lambda value=None: local_timestamp(value) if value else captured)
-    monkeypatch.setattr(store_routing, "_routing_iso_now", lambda: captured)
-    wires = {}
 
-    def run_case(enabled):
-        async def journey(h):
-            ledger, filing = await setup_filing(h, enabled=enabled)
-            monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_A)
-            inputs = []
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_A)
+        inputs = []
 
-            async def paste(name, text, *, on_enter=None):
-                assert name == SEAT_A.split(":", 1)[1]
-                inputs.append(text)
-                if on_enter:
-                    on_enter(time.monotonic())
-                await h.store.append_session_event(SEAT_A, {
-                    "kind": "USER", "provider": "claude", "text": text, "timestamp": tags.timestamp(),
-                    "raw": {"jsonl_record_uuid": "delivery-trigger"},
-                }, identity="delivery-trigger", limit=100)
+        async def paste(name, text, *, on_enter=None):
+            assert name == SEAT_A.split(":", 1)[1]
+            inputs.append(text)
+            if on_enter:
+                on_enter(time.monotonic())
+            await h.store.append_session_event(SEAT_A, {
+                "kind": "USER", "provider": "claude", "text": text, "timestamp": tags.timestamp(),
+                "raw": {"jsonl_record_uuid": "delivery-trigger"},
+            }, identity="delivery-trigger", limit=100)
 
-            monkeypatch.setattr(h.tmux, "paste", paste)
-            digest = h.composite.front_desk_digest
-            held = await h.tell(tell_id="context", text="Quiet context")
-            member_id = held["front_desk_hold_id"]
-            assert inputs == []
-            await digest.tick()
-            batch_id, = digest.offers
-            await filing.tick()
-            wake = await h.tell(tell_id="wake-trigger", text="GATE Immediate action")
-            assert wake["submission_confirmed"]
-            await digest.tick()
-            await filing.tick()
+        monkeypatch.setattr(h.tmux, "paste", paste)
+        digest = h.composite.front_desk_digest
+        held = await h.tell(tell_id="context", text="Quiet context")
+        member_id = held["front_desk_hold_id"]
+        assert inputs == []
+        await digest.tick()
+        batch_id, = digest.offers
+        await filing.tick()
+        wake = await h.tell(tell_id="wake-trigger", text="GATE Immediate action")
+        assert wake["submission_confirmed"]
+        await digest.tick()
+        await filing.tick()
 
-            wire, = inputs
-            assert "GATE Immediate action" in wire and "Quiet context" in wire
-            wires[enabled] = wire.encode("utf-8")
-            decisions = await _decisions(h)
-            if not enabled:
-                assert decisions == {}
-                return
-            assert set(decisions) == {member_id, batch_id, "tell:wake-trigger"}
-            trigger = decisions["tell:wake-trigger"][1]
-            batch = decisions[batch_id][1]
-            member = decisions[member_id][1]
-            assert (trigger["disposition"], trigger["outcome"]) == ("immediate", "delivered")
-            assert (batch["disposition"], batch["outcome"], batch["path"]) == ("next_wake", "delivered", "genuine_wake")
-            assert batch["member_notice_ids"] == [member_id]
-            assert batch["trigger_receipt_id"] == "wake-trigger"
-            assert batch["proof"]["proof_event_id"] == trigger["proof"]["proof_event_id"]
-            assert (member["disposition"], member["outcome"], member["carrier_notice_id"]) == (
-                "next_wake", "delivered", batch_id,
-            )
-            coverage = await h.store.read_feature(audit)
-            assert sum(group["total"] for group in coverage["groups"] if group["unit"] == "physical") == 1
-            assert sum(group["total"] for group in coverage["groups"] if group["unit"] == "logical") == 2
-            await ledger.request("rebuild", {}, OPERATOR)
-            assert await _decisions(h) == decisions
+        wire, = inputs
+        assert "GATE Immediate action" in wire and "Quiet context" in wire
+        decisions = await _decisions(h)
+        assert set(decisions) == {member_id, batch_id, "tell:wake-trigger"}
+        trigger = decisions["tell:wake-trigger"][1]
+        batch = decisions[batch_id][1]
+        member = decisions[member_id][1]
+        assert (trigger["disposition"], trigger["outcome"]) == ("immediate", "delivered")
+        assert (batch["disposition"], batch["outcome"], batch["path"]) == ("next_wake", "delivered", "genuine_wake")
+        assert batch["member_notice_ids"] == [member_id]
+        assert batch["trigger_receipt_id"] == "wake-trigger"
+        assert batch["proof"]["proof_event_id"] == trigger["proof"]["proof_event_id"]
+        assert (member["disposition"], member["outcome"], member["carrier_notice_id"]) == (
+            "next_wake", "delivered", batch_id,
+        )
+        coverage = await h.store.read_feature(audit)
+        assert sum(group["total"] for group in coverage["groups"] if group["unit"] == "physical") == 1
+        assert sum(group["total"] for group in coverage["groups"] if group["unit"] == "logical") == 2
+        await ledger.request("rebuild", {}, OPERATOR)
+        assert await _decisions(h) == decisions
 
-        _run(tmp_path / str(enabled), journey, digest=True, front_desk=True)
-
-    run_case(False)
-    run_case(True)
-    assert wires[False] == wires[True]
+    _run(tmp_path, journey, digest=True, front_desk=True)
 
 
 def test_tell_late_proof_replaces_pending_outcome_after_restart(tmp_path, monkeypatch):
@@ -920,13 +901,9 @@ def test_pre_fix_ordinary_queue_receipts_have_a_separate_bounded_count(tmp_path,
     _run(tmp_path, journey, front_desk=True, digest=True)
 
 
-def test_deliveries_between_filing_enable_and_first_tick_are_filed(tmp_path):
-    import thread_tags as tags
-    from test_thread_brief import OPERATOR
-
+def test_deliveries_before_the_first_filing_tick_are_filed(tmp_path):
     async def journey(h):
-        ledger, filing = await setup_filing(h, enabled=False)
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
+        ledger, filing = await setup_filing(h, tick=False)
         confirmed = await h.tell(tell_id="first-confirmed", text="GATE Before first tick")
         held = await h.tell(tell_id="first-held", text="Quiet admission before first tick")
         assert confirmed["submission_confirmed"] and h.inputs_at(SEAT_A) == 1
@@ -1138,7 +1115,6 @@ def test_file_backed_record_only_rebuild_uses_hot_and_archived_events(tmp_path, 
 
     async def journey(h):
         h.store.lifecycle_front_desk = front_desk_spec(h.composite)
-        await h.ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         backend = AssistantComposite(h.store, config=AssistantCompositeConfig(
             enabled=True, name="hidden", stream_id="fixture:hidden", astra_stream_id=ROOT,
         ))

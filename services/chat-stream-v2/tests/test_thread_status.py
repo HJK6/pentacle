@@ -164,7 +164,7 @@ async def test_proof_validation_and_atomic_failure(tmp_path):
         assert accepted["first_sequence"] == 1
         with pytest.raises(ValueError, match="thread_status_key_conflict"):
             await update(h, "same-key", [dict(objective, text="Changed")])
-        await tag(h, "valid", h.thread, "remove")
+        await tag(h, "valid", h.thread, "remove", none_reason="No work lane applies")
         after = await read(h)
         assert after["current"]["objective"] is None and after["events"] == []
         assert after["freshness"]["objective_present"] is None
@@ -206,8 +206,8 @@ async def test_history_page_and_supersession_do_not_resurrect_lost_source(tmp_pa
             with pytest.raises(ValueError, match="thread_status_invalid"):
                 await read(h, before=invalid)
 
-        await tag(h, "replacement", h.thread, "remove")
-        await tag(h, "met", h.thread, "remove")
+        await tag(h, "replacement", h.thread, "remove", none_reason="No work lane applies")
+        await tag(h, "met", h.thread, "remove", none_reason="No work lane applies")
         hidden = await read(h)
         assert hidden["current"]["decisions"] == [] and hidden["current"]["checks"] == []
         assert hidden["freshness"]["operator_messages_since_save"] is None
@@ -224,7 +224,6 @@ async def test_freshness_follows_distinct_operator_occurrences_and_coverage(tmp_
     async with daemon(tmp_path) as h:
         await public_thread(h)
         h.store.lifecycle_front_desk = front_desk_spec(h.composite)
-        await h.ledger.request("setting.set", {"name": "thread.filing.enabled", "value": "on"}, OPERATOR)
         filing = ThreadLedgerFiling(h.ledger)
         await filing.tick()
         goal = await input_source(h, "goal")
@@ -240,10 +239,8 @@ async def test_freshness_follows_distinct_operator_occurrences_and_coverage(tmp_
         after = await read(h)
         assert after["freshness"]["operator_messages_since_save"] == 2
         assert after["freshness"]["last_visible_save_at"] == before["freshness"]["last_visible_save_at"]
-        await tag(h, "first", h.thread, "remove")
+        await tag(h, "first", h.thread, "remove", none_reason="No work lane applies")
         assert (await read(h))["freshness"]["operator_messages_since_save"] == 1
-        await h.ledger.request("setting.set", {"name": "thread.filing.enabled", "value": "off"}, OPERATOR)
-        assert (await read(h))["freshness"]["operator_messages_since_save"] is None
 
 
 @pytest.mark.asyncio
@@ -303,7 +300,7 @@ async def test_exact_ordinary_anchor_never_returns_an_adjacent_row(tmp_path):
             await h.ledger.request("timeline", args, moves.auth(h.source))
         with pytest.raises(ValueError, match="thread_ledger_source_unavailable"):
             await h.ledger.request("timeline", args | {"anchor_key": [anchor[0], "absent", *anchor[2:]]}, OPERATOR)
-        await tag(h, "first", h.thread, "remove")
+        await tag(h, "first", h.thread, "remove", none_reason="No work lane applies")
         with pytest.raises(ValueError, match="thread_ledger_source_unavailable"):
             await h.ledger.request("timeline", args, OPERATOR)
 
@@ -496,7 +493,7 @@ async def test_source_and_lead_rechecked_after_read_snapshot(tmp_path, monkeypat
             result = await original(fn, **kwargs)
             if not changed and isinstance(result, dict) and "freshness" in result:
                 changed = True
-                await tag(h, "goal", h.thread, "remove")
+                await tag(h, "goal", h.thread, "remove", none_reason="No work lane applies")
             return result
 
         with monkeypatch.context() as patch:
@@ -713,7 +710,7 @@ async def test_list_projects_only_current_proven_progress(tmp_path):
         expected = "🎵" * 159 + "…"
         assert (await list_status_row(h))["status_preview"] == expected
         await update(h, "list-removed", [{"kind": "progress", "outcome": "Newest hidden", "source": progress}])
-        await tag(h, "list-progress", h.thread, "remove")
+        await tag(h, "list-progress", h.thread, "remove", none_reason="No work lane applies")
         assert "status_preview" not in await list_status_row(h)
         assert (await read(h))["current"]["progress"] is None
 

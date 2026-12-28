@@ -468,20 +468,6 @@ def test_rebuild_does_not_pull_old_history_into_shadow_or_replace_observers(tmp_
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_shadow_records_nothing_while_filing_is_disabled(tmp_path):
-    from thread_delivery_shadow import TABLE
-
-    async def journey(h):
-        ledger, filing = await setup_filing(h, enabled=False)
-        assert (await h.tell(tell_id="filing-off", text="GATE Filing paused"))["submission_confirmed"]
-        assert await filing.tick() == {}
-        assert ledger.shadow.task is None
-        assert await h.store.read_feature(lambda conn: conn.execute(f"SELECT count(*) FROM {TABLE}").fetchone()[0]) == 0
-        assert h.inputs_at(SEAT_A) == 1
-
-    _run(tmp_path, journey, front_desk=True)
-
-
 @pytest.mark.parametrize("kind,detail,role,timing", [
     ("notice", "guidelines", "desk", "immediate"),
     ("notice", "fleet_snapshot", "desk", "immediate"),
@@ -669,9 +655,7 @@ async def test_active_tracking_observation_keeps_reason_and_audits(tmp_path, mon
         await adopt(harness, kind="stale")
         ledger = ThreadLedger(harness.store, harness.composite, shadow=DeliveryShadow())
         await ledger.initialize()
-        for switch in ("thread.filing.enabled", "thread.delivery.subscriptions.enabled"):
-            await ledger.request("setting.set", {"name": switch, "value": "on"}, OPERATOR)
-        # Filing admits only entries from the enable second on; the fixture clock was read before setup took time.
+        # Filing admits only entries from the ledger start second on; the fixture clock was read before setup took time.
         tracking_clock[0] = int(time.time())
         record_recipient_input(harness, monkeypatch)
         await seed_blocked(harness, tracking_clock[0])

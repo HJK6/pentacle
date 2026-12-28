@@ -32,8 +32,6 @@ def add_event(conn, kind, when, transcript="fixture-transcript", *, stream=ROOT,
 
 
 def initialize_start(conn):
-    import thread_tags
-    thread_tags.set_setting(conn, thread_tags.FILING, "on")
     conn.execute("UPDATE v2_thread_filing_state SET happened_at=? WHERE source='started'", (START,))
 
 
@@ -124,7 +122,7 @@ def insert_lane_event(conn, identity, *, lane="wl-example", status="completed", 
         (identity, lane, operation, identity, json.dumps(payload), happened, update_kind, publication))
 
 
-def test_filing_sources_are_isolated_paused_and_resumable(tmp_path, monkeypatch):
+def test_filing_sources_are_isolated_and_resumable(tmp_path, monkeypatch):
     async def body(h):
         import thread_filing
         import thread_tags as tags
@@ -135,7 +133,6 @@ def test_filing_sources_are_isolated_paused_and_resumable(tmp_path, monkeypatch)
         def seed(conn):
             with conn:
                 initialize_start(conn)
-                tags.set_setting(conn, tags.FILING, "off")
                 insert_receipt(conn, 1, request="older", at="2025-12-31T23:59:00Z")
                 for index in (2, 3, 4):
                     insert_receipt(conn, index, request="same-request")
@@ -152,10 +149,6 @@ def test_filing_sources_are_isolated_paused_and_resumable(tmp_path, monkeypatch)
         await h.store.submit(seed)
         queue = OutboundNoticeQueue(h.store)
         queue.thread_filing = thread_filing.ThreadLedgerFiling(h.ledger)
-        await queue.drain_once()
-        paused = await ledger.request("timeline", {"lane": LANE}, OPERATOR)
-        assert paused["paused"] and paused["entries"] == []
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         native = thread_filing.read_page
         def fail_once(conn, source, position, **kwargs):
             if source == "lane_events":
@@ -166,8 +159,9 @@ def test_filing_sources_are_isolated_paused_and_resumable(tmp_path, monkeypatch)
             await queue.drain_once()
             from test_assistant_owed import reply
             route = await h.route("publish-while-source-fails")
-            receipt = await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
-            assert receipt["tags"] == [] and not receipt["duplicate"]
+            receipt = await h.composite.publish(reply(h, route, tags=["none"], none_reason="No work lane applies"),
+                                                actor_stream_id=ROOT)
+            assert receipt["tags"] == ["none"] and not receipt["duplicate"]
         partial = await ledger.request("timeline", {"lane": LANE}, OPERATOR)
         assert [row["entry_kind"] for row in partial["entries"]] == ["lane_update"]
         row = partial["entries"][0]
@@ -387,12 +381,6 @@ def test_upcoming_rows_are_visible_only_after_outbox_position_advances(tmp_path)
         assert snapshot["reached"]["lane_events"] == "2026-01-02T00:00:00.000000Z"
         assert "lane_events reached 2026-01-02T00:00:00.000000Z" in snapshot["text"]
         assert {row["subject_id"] for row in snapshot["entries"]} == {f"completion-{n}" for n in range(1, 201)}
-        setting = {"name": "thread.filing.enabled"}
-        await ledger.request("setting.set", setting | {"value": "off"}, OPERATOR)
-        assert await filing.tick() == {}
-        paused = await ledger.request("timeline", args, OPERATOR)
-        assert paused["paused"] and paused["entries"] == snapshot["entries"] and "paused" in paused["text"]
-        await ledger.request("setting.set", setting | {"value": "on"}, OPERATOR)
         assert (await filing.tick())["lane_events"] == 1
         assert (await ledger.request("timeline", args, OPERATOR))["entries"][0]["subject_id"] == "latest"
     run(tmp_path, body)
@@ -408,8 +396,6 @@ def test_work_lane_update_publishes_and_files_with_requirement_on(tmp_path):
         ledger = ThreadLedger(env.store, env.composite)
         await ledger.initialize()
         env.composite.thread_ledger = ledger
-        for name in ("thread.filing.enabled", "thread.tags.required"):
-            await ledger.request("setting.set", {"name": name, "value": "on"}, OPERATOR)
         lane = (await env.adopt(key="stream:tagged-lane"))["lane"]
         result = await env.op("update", {"kind": "milestone", "source_id": "fixture-milestone",
                                          "summary": "A synthetic milestone landed"},
@@ -435,7 +421,7 @@ def run_filing_off(tmp_path, body):
     import thread_tags as tags
 
     async def setup(h):
-        # Ledger initialization would otherwise record the first activation.
+        # The stored value is ignored. Its row keeps existing receipts in the first second.
         await h.store.put(tags.FILING, "off")
         await prepare_ledger(h)
         await body(h)
@@ -510,7 +496,9 @@ def test_first_enable_uses_one_inclusive_second_for_every_source(tmp_path, monke
                 original = tags.timestamp
                 with monkeypatch.context() as patch:
                     patch.setattr(tags, "timestamp", lambda stamp=None: original(stamp or precise))
-                    tags.set_setting(conn, tags.FILING, "on")
+                    # Filing starts at ledger startup; restart it at the fixture's cutoff.
+                    conn.execute("DELETE FROM v2_thread_filing_state WHERE source IN ('started','direct_input_started')")
+                    tags.ensure_filing_started(conn)
                 sources(103, "cutoff-after", LANDING)
                 insert_receipt(conn, 104, request="first-before-cutoff", at="2026-01-02T01:00:00Z")
                 if positions_reset:

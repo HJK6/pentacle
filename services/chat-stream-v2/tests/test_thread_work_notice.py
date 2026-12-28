@@ -449,7 +449,7 @@ def test_periodic_scan_reaches_an_unrelated_later_request(tmp_path, monkeypatch)
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_unassigned_alert_without_filing(tmp_path, monkeypatch):
+def test_unassigned_alert_survives_a_ledger_restart(tmp_path, monkeypatch):
     import test_send_semantics
     from store import Store
     from test_thread_overlap import restart
@@ -459,7 +459,6 @@ def test_unassigned_alert_without_filing(tmp_path, monkeypatch):
 
     async def journey(h):
         await setup(h, lead=None)
-        await rpc(h, "setting.set", name="thread.filing.enabled", value="off")
         await return_due(h.composite)
         h.composite.thread_ledger, _ = await restart(h, h.ledger)
         await return_due(h.composite)
@@ -525,7 +524,7 @@ def test_revocation_at_input_stops_reassignment_even_when_desk_is_temporarily_ab
         await return_due(h.composite)
         with monkeypatch.context() as boundary:
             boundary.setattr(h.ledger, "public_append_standing_checker", lambda conn, source: True, raising=False)
-            boundary.setattr(thread_subscription, "_desk_recipient", lambda conn, composite, *, filing_required: None)
+            boundary.setattr(thread_subscription, "_desk_recipient", lambda conn, composite: None)
             await drain(h)
         assert not h.tmux.inputs
         await bind(h, SENDER)

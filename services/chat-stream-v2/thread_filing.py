@@ -580,8 +580,7 @@ class ThreadLedgerFiling:
         def write(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                if tags.setting(conn, tags.FILING) == "on":
-                    thread_chat.reconcile(conn, parent, after, through, PAGE_SIZE, probe=False)
+                thread_chat.reconcile(conn, parent, after, through, PAGE_SIZE, probe=False)
 
         cursor, through, ready = await self.ledger.store.read_feature(check)
         self.chat_after, self.chat_through = (cursor, through) if 0 < cursor < through else (0, None)
@@ -594,8 +593,6 @@ class ThreadLedgerFiling:
         import thread_native
 
         def missed(conn):
-            if tags.setting(conn, tags.FILING) != "on":
-                return None
             return [(stream, request) for _, stream, request, history in thread_native.unfiled_sends(conn)
                     if any(_send_late_proof(row) for row in history)]
 
@@ -629,8 +626,6 @@ class ThreadLedgerFiling:
         def write(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                if tags.setting(conn, tags.FILING) != "on":
-                    return 0, ""
                 start = conn.execute("SELECT happened_at FROM v2_thread_filing_state WHERE source='started'").fetchone()
                 if start is None:
                     return 0, ""
@@ -649,8 +644,6 @@ class ThreadLedgerFiling:
         return count
 
     def _source_decision(self, conn, source, *, probe=False):
-        if tags.setting(conn, tags.FILING) != "on":
-            return None
         start = conn.execute(
             "SELECT happened_at FROM v2_thread_filing_state WHERE source='started'").fetchone()
         if start is None:
@@ -774,8 +767,6 @@ class ThreadLedgerFiling:
 
     def _replies_decision(self, conn, start, end, now, *, probe=False, rest=None):
         """Decide a page of waiting sends. `rest` holds the undecided ones; those without news are passed over."""
-        if tags.setting(conn, tags.FILING) != "on":
-            return [], [], end
         rows, end = self._waiting_page(conn, start, end)
         changes = []
         if rows:
@@ -837,8 +828,6 @@ class ThreadLedgerFiling:
 
     @staticmethod
     def _spec_change_decision(conn):
-        if tags.setting(conn, tags.FILING) != "on":
-            return None
         start = conn.execute(
             "SELECT happened_at FROM v2_thread_filing_state WHERE source='started'",
         ).fetchone()
@@ -901,7 +890,7 @@ class ThreadLedgerFiling:
         return count
 
     def _answers_decision(self, conn, start, end, *, probe=False):
-        if self.ledger.questions_path is None or tags.setting(conn, tags.FILING) != "on":
+        if self.ledger.questions_path is None:
             return [], (0, 0, None)
         if end is None:
             end = conn.execute("SELECT max(position) FROM v2_thread_filing_state WHERE source='question_wait'").fetchone()[0]
@@ -952,7 +941,7 @@ class ThreadLedgerFiling:
         return count
 
     def _peer_ingress_page(self, conn, now, after, end, *, probe=False):
-        if tags.setting(conn, tags.FILING) != "on" or not store_lifecycle_authority.configured(conn):
+        if not store_lifecycle_authority.configured(conn):
             return False, after, end
         start = peer.activation(conn)
         if start is None:
@@ -1041,18 +1030,7 @@ class ThreadLedgerFiling:
         if not self.ledger.available:
             return {}
 
-        def enabled(conn):
-            return tags.setting(conn, tags.FILING) == "on"
-
         async with self.lock:
-            try:
-                if not await self.ledger.store.read_feature(enabled):
-                    # The desk still needs the hourly off reminder while filing is down.
-                    await self._drain_review(now)
-                    return {}
-            except Exception:
-                # The source questions and writer checks still own their decisions.
-                pass
             now = now or datetime.now(timezone.utc)
             checked = {}
             # Answers may only use questions filed on an earlier pass.

@@ -87,8 +87,6 @@ def authorize_subject(conn, ledger, subject, role, auth):
 
 
 def _appendable(conn, current, *, proactive=False):
-    if tags.setting(conn, tags.APPEND_V2) != "on":
-        raise ValueError("thread_append_v2_disabled")
     # Only an incoming operator request can start a temporary wake.
     if (not proactive and current and current["state"] == "parked"
             and lifecycle.projection(conn, current["thread_id"])["return"]):
@@ -103,8 +101,6 @@ def home_group(conn, ledger, stream, actor, key):
     """File primary input with its existing conversation. The desk binding owns delivery."""
     if not ledger or ledger.composite_stream != stream or not actor.startswith("operator:"):
         raise ValueError("thread_writer_upgrade_required")
-    if tags.setting(conn, tags.APPEND_V2) != "on":
-        raise ValueError("thread_append_v2_disabled")
     if tags.setting(conn, tags.PROTECTED_HOME) != "off":
         return thread_home.admit(conn, ledger, stream, actor, key)
     # Only the daemon's prior admission identifies the group. A title grants no authority.
@@ -191,8 +187,7 @@ def advertise(conn, ledger, current, auth):
         operator(ledger, auth)
         composite._sources(conn, ledger, current["thread_id"])
         current["pending_protocol"] = PROTOCOL
-        if (current["state"] == "finished" and not current.get("merged_into")
-                and tags.setting(conn, tags.APPEND_V2) == "on"):
+        if current["state"] == "finished" and not current.get("merged_into"):
             current["closed_protocol"] = PROTOCOL
             current["media_protocol"] = MEDIA_PROTOCOL
         _appendable(conn, current)

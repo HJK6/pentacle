@@ -141,7 +141,7 @@ async def test_fact_labels_activation_boundary_and_mark_conflict(tmp_path):
         assert item["source"]["subject_id"] == "informational" and item["classification"] is None
         await update(h, "query", [{"kind": "mark", "source": later, "classification": "query"}])
         assert (await read(h, caller=auth(h.source)))["pending"] == []
-        await tag(h, "mixed", h.thread, "remove")
+        await tag(h, "mixed", h.thread, "remove", none_reason="No work lane applies")
         assert (await read(h, caller=auth(h.source)))["pending"] == []
         await tag(h, "mixed", h.thread)
         assert (await read(h, caller=auth(h.source)))["pending"] == []

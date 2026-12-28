@@ -15,7 +15,6 @@ LEADS = "v2_thread_lane_row_leads"
 NOTICE_KIND = "thread_delivery"  # The one outbox carrier for resolver deliveries.
 ACTIONS = frozenset({"request", "rows.list", "rows.set", "rows.remove"})
 WRITES = frozenset({"request", "rows.set", "rows.remove"})
-OFF = "thread_request_off: Requests are off. Tell your lane lead, or the front desk if you have none, as before."
 UNAUTHORIZED = "thread_ledger_unauthorized"
 FLOOR = ("request", "blocked")
 ROW_KINDS = frozenset({"request"})
@@ -125,8 +124,6 @@ def _validate(args):
 def file(conn, composite, args, *, role, actor, generation):
     if role == "operator" or not generation:
         raise ValueError("thread_request_sender_required")
-    if tags.setting(conn, tags.FILING) != "on" or tags.setting(conn, tags.REQUEST_DELIVERY) != "on":
-        raise ValueError(OFF)
     words, identity, blocked = _validate(args)
     if (saved := _row(conn, identity, actor)) is not None:
         if (saved["words"], bool(saved["blocked"])) != (words, blocked):

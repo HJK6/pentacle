@@ -104,7 +104,6 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
 
             await store.submit(queue_prior_completion)
             await ledger.initialize()
-            await ledger.request("setting.set", {"name": "thread.filing.enabled", "value": "on"}, OPERATOR)
             peer = {"token_verified": True, "stream_id": f"{HOST}:lane-lead",
                     "session_generation": fixture.sessions.get(f"{HOST}:lane-lead")["session_generation"]}
             # A normal lead may read its own timeline, but cannot change the primary desk preference.

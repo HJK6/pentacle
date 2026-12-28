@@ -204,8 +204,6 @@ def write_lead_clear(conn, thread_id, previous, actor, actor_generation):
 
 
 def follow_seat(conn, from_sid, from_gen, to_sid, to_gen):
-    if "thread" not in tags.routing_kinds(conn):
-        return None
     thread_id = lead_thread_of(conn, from_sid)
     if thread_id is None:
         return None

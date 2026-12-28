@@ -11,7 +11,7 @@ from test_handoff_custody import FencedComms, notice
 from test_thread_lead_delivery import latest, mode, records
 from test_thread_lead_moves import (SOURCE, SUCCESSOR, assert_recorded, handoff, journey, move,
                                     prepare_transfer, reopen_source, seat, set_lead, write_conflict)
-from test_thread_registry import BASE, command, configure, opened, tag
+from test_thread_registry import command, opened, tag
 
 
 async def queue_input(h, key="first", *, thread=None):
@@ -102,7 +102,7 @@ def test_copy_follows_at_commit_and_next_message_uses_successor(tmp_path, monkey
 
 
 @pytest.mark.parametrize("path", ["handoff", "transfer"])
-@pytest.mark.parametrize("case", ["replaced", "mode_off", "kind_off", "stale"])
+@pytest.mark.parametrize("case", ["replaced", "mode_off", "stale"])
 def test_copy_can_only_follow_its_own_thread_and_generation(tmp_path, case, path):
     async def run():
         async with journey(tmp_path) as h:
@@ -111,8 +111,6 @@ def test_copy_can_only_follow_its_own_thread_and_generation(tmp_path, case, path
                 await reopen_source(h)
                 await set_lead(h)
                 second = await queue_input(h, "next")
-            elif case == "kind_off":
-                await configure(h, BASE)
             else:
                 replacement = await seat(h, "replacement")
                 await command(h, "lead.set", h.thread, stream=replacement[0])
@@ -126,9 +124,7 @@ def test_copy_can_only_follow_its_own_thread_and_generation(tmp_path, case, path
                 metadata={"root_generation": h.source[1]})
             target = await move(h, path)
             assert address(await notice(h.store, "ordinary")) == target
-            expected = [("ordinary", *target)]
-            if case != "kind_off":
-                expected.insert(0, (second["notice_id"], *target))
+            expected = [(second["notice_id"], *target), ("ordinary", *target)]
             if case != "stale":
                 row = await notice(h.store, first)
                 assert row["terminal_at"] and row["terminal_reason"] == "lead_did_not_follow"
@@ -138,7 +134,6 @@ def test_copy_can_only_follow_its_own_thread_and_generation(tmp_path, case, path
                 assert row["terminal_at"]
                 assert row["metadata"].get("terminal_transport_code", row["terminal_reason"]) == "unknown_session"
             else:
-                await configure(h)
                 assert (await latest(h))["copy"]["reason"] == "lead_did_not_follow"
     asyncio.run(run())
 
@@ -243,7 +238,6 @@ def test_without_a_custody_move_the_original_recipient_stands(tmp_path, case):
 def test_real_queue_evidence_and_audit_across_handoff(tmp_path, monkeypatch, proof):
     from comms import Comms
     from notification_answer_fixture import Provider
-    from test_thread_brief import OPERATOR
     from thread_delivery_shadow import DeliveryShadow
     from thread_filing import ThreadLedgerFiling
     import thread_shadow_audit
@@ -253,7 +247,6 @@ def test_real_queue_evidence_and_audit_across_handoff(tmp_path, monkeypatch, pro
         async with journey(tmp_path) as h:
             shadow = DeliveryShadow()
             await shadow.start(h.ledger)
-            await h.ledger.request("setting.set", {"name": thread_tags.FILING, "value": "on"}, OPERATOR)
             filing = ThreadLedgerFiling(h.ledger)
             provider = Provider(h.store, host="node-a")
             pasted = []

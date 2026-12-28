@@ -54,30 +54,21 @@ the daemon uses a different address. Keep this login out of daemon and agent env
 export OPERATOR_CREDENTIAL="$HOME/pentacle-private/operator.token"
 export AGENT_ORCH_TOKEN="$(cat "$OPERATOR_CREDENTIAL")"
 agent-orch thread-ledger setting get thread.tags.kinds
-agent-orch thread-ledger setting get thread.append.v2.enabled
-agent-orch thread-ledger setting get thread.filing.enabled
 ```
 
-Stop if the first read fails. Check the file and address before changing anything.
-Save the current settings so you can restore them. On a fresh install the list
-includes `thread` and both switches are on. For older installs, check
-[how saved settings work](reference/thread-ledger.md#thread-settings) and restore append
-and filing if needed. For an explicit `off`, use
-`agent-orch thread-ledger setting set thread.append.v2.enabled on` or
-`agent-orch thread-ledger setting set thread.filing.enabled on` as appropriate.
-If `thread` is missing, add it with the first command in step 3 and recheck both switches before continuing.
+Stop if the read fails. Check the file and address before changing anything.
+The list includes `thread` and is marked retired. Tag kinds, required tags, append,
+filing and requests are [fixed settings](reference/thread-ledger.md#thread-settings).
+Save your other current settings so you can restore them.
 
 ### 3. Enable automatic threads
 
-Use the same operator shell. Keep your existing kinds in the first command,
-including any custom ones. Run these five commands in order.
+Use the same operator shell. Run these three commands in order.
 
 ```sh
-agent-orch thread-ledger setting set thread.tags.kinds goal,lane,management,idea,issue,general_question,thread
 agent-orch thread-ledger setting set thread.first_reply_enforcement on
 agent-orch thread-ledger setting set thread.delivery.lead.mode on
 agent-orch thread-ledger setting set thread.lead.publish.mode reply
-agent-orch thread-ledger setting set thread.tags.required on
 ```
 
 Check which planner the assistant will request.
@@ -117,14 +108,13 @@ Tell the assistant to stop opening threads automatically. Reopen the operator sh
 as in step 2. To return to the default modes, run the following in order.
 
 ```sh
-agent-orch thread-ledger setting set thread.tags.required off
 agent-orch thread-ledger setting set thread.first_reply_enforcement off
 agent-orch thread-ledger setting set thread.lead.publish.mode off
 agent-orch thread-ledger setting set thread.delivery.lead.mode off
 ```
 
 Restore any settings that differed from these defaults, including the previous
-kinds and planner choice. Close the shell.
+planner choice. Close the shell.
 Set `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0` and restart the daemon to stop
 future deliveries. The switch cannot erase instructions a running agent already received.
 You can still use **New thread** with the [manual prerequisites](thread-ledger.md#start-one-yourself).

@@ -132,7 +132,8 @@ def test_ledger_outage_still_records_links_with_the_publication(tmp_path):
         d1 = land(state, tmp_path, "L1")
         result = cli("assistant", "publish", "--request-id", "publish:" + d1, "--composite-stream-id", COMPOSITE,
                      "--dispatch-id", d1, "--reply-to-message-id", "L1", "--publish-kind", "prose", "--response-state", "final",
-                     "--message", "Working on it", "--owes", "result", "--owes-spec", GUIDE, "--owes-shipped", TEXTING)
+                     "--message", "Working on it", "--owes", "result", "--owes-spec", GUIDE, "--owes-shipped", TEXTING,
+                     "--tag", "none", "--none-reason", "No work lane applies")
         assert [(r["spec_id"], r["requirement"]) for r in query(tmp_path, "SELECT spec_id,requirement FROM v2_assistant_owed_links "
                 "WHERE owed_id=? ORDER BY spec_id", (result["owed_id"],))] == [(GUIDE, "accepted"), (TEXTING, "shipped")]
 

@@ -411,7 +411,7 @@ def _led_thread(conn, ledger, stream):
     """The open thread that this agent leads, when only an operation may hand it over."""
     from store_work_lanes import _session_conn
 
-    if not stream or "thread" not in tags.routing_kinds(conn):
+    if not stream:
         return None
     identity, seat = thread_leads.lead_thread_of(conn, stream), _session_conn(conn, stream)
     lead = identity and thread_leads.current_lead(conn, identity)
@@ -717,7 +717,7 @@ def _settle(conn, row):
 def _ask_desk(ledger, conn, row, error):
     """No living lead can be proven. Keep holding input and ask the desk once."""
     if _move(conn, row, "recovery", error=error):
-        desk = thread_subscription._desk_recipient(conn, ledger.composite, filing_required=False)
+        desk = thread_subscription._desk_recipient(conn, ledger.composite)
         _notify(conn, row, desk, "recovery",
                 f"Thread {row['thread_id']} could not finish changing its agent ({error}). Its new messages wait. "
                 f"Previous agent {row['source_stream']}, new agent {row['successor_stream'] or 'not recorded'}. "

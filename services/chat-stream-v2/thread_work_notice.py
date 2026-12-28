@@ -66,7 +66,7 @@ def _decision(conn, ledger, row, scan):
     token = thread_route_id(key).removeprefix("thread-route-") + ":"
 
     def escalate(reason, episode):
-        desk = thread_subscription._desk_recipient(conn, ledger.composite, filing_required=False)
+        desk = thread_subscription._desk_recipient(conn, ledger.composite)
         # Keep the decision even without a desk. In particular, a refusal
         # must still reach terminal settlement when the desk is offline.
         action = ("Stop. Do not reroute this request." if reason == SECURITY else

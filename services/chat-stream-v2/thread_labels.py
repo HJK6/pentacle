@@ -92,8 +92,6 @@ def _added(held, new):
 def _labels(conn, ledger, stream, rows, auth, request_id):
     """Everything known about the rows before `next_row`, as far as it fits into one answer."""
     result = {"threads": {}, "rows": {}}
-    if "thread" not in tags.routing_kinds(conn):
-        return result
     # Room for the longest `next_row` is always kept, so a label fits or not whatever else is asked for.
     size = _bytes({**_envelope(request_id), **result, "next_row": 2**63 - 1})
     for sequence in rows:

@@ -66,22 +66,19 @@ async def _count(h, table):
     return await h.store.read_feature(read)
 
 
-async def _placed_store(h, *, tables):
-    """Assign the reporter to a member of the bound lane, with or without the ledger tables."""
-    if tables:
-        await setup_filing(h, enabled=False)
-    else:
-        import store_lifecycle_authority
+async def _placed_store(h):
+    """Assign the reporter to a member of the bound lane in a store without the ledger tables."""
+    import store_lifecycle_authority
 
-        h.store.lifecycle_front_desk = store_lifecycle_authority.front_desk_spec(h.composite)
-        await h.store.submit(seed_brief)
+    h.store.lifecycle_front_desk = store_lifecycle_authority.front_desk_spec(h.composite)
+    await h.store.submit(seed_brief)
 
-        def assign(conn):
-            with conn:
-                conn.execute("UPDATE sessions SET assigned_spec_id=? WHERE host || ':' || session_name=?",
-                             (MEMBER, SENDER))
+    def assign(conn):
+        with conn:
+            conn.execute("UPDATE sessions SET assigned_spec_id=? WHERE host || ':' || session_name=?",
+                         (MEMBER, SENDER))
 
-        await h.store.submit(assign)
+    await h.store.submit(assign)
     await _bind_lane_lead(h, SEAT_B)
     frames = []
 
@@ -92,55 +89,43 @@ async def _placed_store(h, *, tables):
     return frames
 
 
-@pytest.mark.parametrize("tables", [True, False], ids=["filing-off-tables", "no-tables"])
-def test_report_journey_with_filing_off_resolves_through_the_parent_row(tmp_path, tables):
-    """Journey: with filing off, a done report, a placed failure and an unbound parent each take the row path."""
+def test_report_journey_without_ledger_tables_resolves_through_the_parent_row(tmp_path):
+    """Journey: without the ledger tables, a done report, a placed failure and an unbound parent each take the row path."""
 
     async def journey(h):
-        frames = await _placed_store(h, tables=tables)
-        assert (await _count(h, "v2_thread_filing_state") is not None) is tables
-        entries = await _count(h, "v2_thread_entries")
+        frames = await _placed_store(h)
+        assert await _count(h, "v2_thread_filing_state") is None
 
         await _parent(h, SEAT_A)
-        done = await _file(h, "filing-off-done")
+        done = await _file(h, "no-ledger-done")
         assert done["durability_ack"]
-        assert await _carriers(h, "filing-off-done") == [
-            ("thread_delivery", SEAT_A, child_report_ready_tell_id("filing-off-done"))]
-        assert done["notice_delivery"]["tell_id"] == child_report_ready_tell_id("filing-off-done")
-        saved = await _admissions(h, "filing-off-done")
-        if tables:
-            parent = saved["delivery_cutover:parent:report"]
-            assert parent["decision"]["seat"] == [SEAT_A, h.gen[SEAT_A]]
-            assert (parent["legacy"], parent["comparison"]) == (None, "retired")
-        else:
-            assert saved is None and "admission" not in done["notice_delivery"]
+        assert await _carriers(h, "no-ledger-done") == [
+            ("thread_delivery", SEAT_A, child_report_ready_tell_id("no-ledger-done"))]
+        assert done["notice_delivery"]["tell_id"] == child_report_ready_tell_id("no-ledger-done")
+        saved = await _admissions(h, "no-ledger-done")
+        assert saved is None and "admission" not in done["notice_delivery"]
 
         # A placed failure reaches the parent and, through the approved floor row, the lane owner.
-        failure = await _file(h, "filing-off-failure", status="error")
+        failure = await _file(h, "no-ledger-failure", status="error")
         assert failure["durability_ack"]
-        subject = ("report", SENDER, "filing-off-failure")
-        assert await _carriers(h, "filing-off-failure") == sorted([
-            ("thread_delivery", SEAT_A, child_report_ready_tell_id("filing-off-failure")),
+        subject = ("report", SENDER, "no-ledger-failure")
+        assert await _carriers(h, "no-ledger-failure") == sorted([
+            ("thread_delivery", SEAT_A, child_report_ready_tell_id("no-ledger-failure")),
             ("thread_delivery", SEAT_B, delivery_id(subject, "lane_owner")),
         ])
-        if tables:
-            assert set(await _admissions(h, "filing-off-failure")) == {
-                "delivery_cutover:parent:report", "delivery_cutover:report_floor:report"}
 
         # An unbound parent gets no pane notice; the client frame and a failure receipt remain.
         await _parent(h, MISSING_PARENT)
-        unbound = await _file(h, "filing-off-unbound")
+        unbound = await _file(h, "no-ledger-unbound")
         assert unbound["durability_ack"]
-        assert await _carriers(h, "filing-off-unbound") == []
-        expected = "report_parent_binding_unavailable" if tables else "report_notice_not_queued"
+        assert await _carriers(h, "no-ledger-unbound") == []
         assert unbound["notice_delivery"] == {
             "delivery_status": "failed", "to_stream_id": MISSING_PARENT,
-            "tell_id": child_report_ready_tell_id("filing-off-unbound"), "error_code": expected,
+            "tell_id": child_report_ready_tell_id("no-ledger-unbound"), "error_code": "report_notice_not_queued",
         }
         assert [frame["report_id"] for frame in frames] == [
-            "filing-off-done", "filing-off-failure", "filing-off-unbound"]
-        # With filing off the only thread writes are the saved admissions.
-        assert await _count(h, "v2_thread_entries") == entries
+            "no-ledger-done", "no-ledger-failure", "no-ledger-unbound"]
+        assert await _count(h, "v2_thread_entries") is None
 
     _run(tmp_path, journey, front_desk=True)
 

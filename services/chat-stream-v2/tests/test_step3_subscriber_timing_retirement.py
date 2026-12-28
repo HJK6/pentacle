@@ -33,14 +33,6 @@ async def _rows(h, source):
     return await h.store.read_feature(read)
 
 
-async def _held(h):
-    def read(conn):
-        return conn.execute("""SELECT count(*) FROM v2_outbound_notices
-            WHERE kind IN ('front_desk_held','lane_digest') OR json_extract(metadata,'$.front_desk_reserved')=1""").fetchone()[0]
-
-    return await h.store.read_feature(read)
-
-
 def test_stored_off_reads_back_retired_and_cannot_be_set(tmp_path):
     """Journey: a store holding off reads back on (retired), and setting off is refused."""
 
@@ -82,52 +74,6 @@ def test_stored_off_at_start_still_takes_the_desk_row(tmp_path, monkeypatch):
         assert admission["decision"]["timing"] == "immediate"
         assert admission["legacy"] == [[SEAT_A, h.gen[SEAT_A]], "immediate"]
         assert "comparison" not in admission
-
-    _run(tmp_path, journey, front_desk=True, digest=True)
-
-
-@pytest.mark.parametrize("producer", ["gate_queue", "guidelines"])
-def test_filing_turned_off_after_the_cache_read_leaves_the_rows(tmp_path, monkeypatch, producer):
-    """Journey: filing turned off after the caller read its cache is re-read inside the timing write."""
-    from assistant_guidelines import AssistantGuidelines, DELIVERY_TOKEN
-    from front_desk_digest import WAKE_TOKEN
-    from outbound_notices import OutboundNoticeQueue
-
-    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
-
-    async def journey(h):
-        ledger, _ = await setup_filing(h)
-        digest = h.composite.front_desk_digest
-        digest.thread_ledger = ledger
-        queue = OutboundNoticeQueue(h.store, h.comms)
-        queue.front_desk_digest = digest
-        queue.thread_ledger = ledger
-        h.comms.guidelines = AssistantGuidelines(h.store, h.composite, None, h.comms)
-        # Setting the default on is still accepted; it lets base run the same journey.
-        await ledger.request("setting.set", {"name": SUBSCRIBER_TIMING, "value": "on"}, OPERATOR)
-
-        def filing_off(conn):
-            with conn:
-                conn.execute("UPDATE kv SET v='off' WHERE k='thread.filing.enabled'")
-
-        # The stored value changes without the setting hook, as if set between the cache read and the write.
-        await h.store.submit(filing_off)
-        assert ledger.subscriber_timing is True
-        if producer == "gate_queue":
-            identity = "gate:gate-filing-race-fixture:quiet_window"
-            await queue.enqueue(kind=producer, dedupe_key=identity, tell_id=identity,
-                                body=f"[pentacle-notice:{identity}]\nGate waiting for its window.",
-                                recipient_stream_id=SEAT_A, metadata={})
-            await queue.deliver_now(identity)
-        else:
-            await h.comms.tell({
-                "to_stream_id": SEAT_A, "from_stream_id": "daemon:guidelines",
-                "text": "[role baseline: assistant]\nFixture guideline update.",
-                "tell_id": "guidelines:filing-race-fixture", "sanitize": True,
-                "_front_desk_wake_token": WAKE_TOKEN, "_guidelines_token": DELIVERY_TOKEN,
-                "_guidelines_role": "front_desk", "_guidelines_generation": h.gen[SEAT_A],
-            })
-        assert await _rows(h, "delivery_cutover:%timing:notice") == []
 
     _run(tmp_path, journey, front_desk=True, digest=True)
 
@@ -193,38 +139,6 @@ def test_stored_off_files_the_lane_blocked_floor_copy(tmp_path, monkeypatch):
         assert [row[0] for row in await h.store.read_feature(copies)] == [SEAT_B]
 
     _run(tmp_path, journey, front_desk=True)
-
-
-@pytest.mark.parametrize("entry", ["rows_next_wake", "typed_subscription", "brief_lead"])
-def test_filing_off_row_edits_and_brief_are_not_gated(tmp_path, entry):
-    """Journey: with filing off, the named C3 entries take the always-on branch and no hold becomes active."""
-
-    async def journey(h):
-        ledger, _ = await setup_filing(h, enabled=False)
-        await _bind_lane_lead(h, SEAT_B)
-        if entry == "rows_next_wake":
-            saved = await ledger.request("rows.set", {
-                "lane": LANE, "kind": "request", "detail": "none", "timing": "next_wake"}, _lead(h))
-            assert saved["row"]["timing"] == "next_wake"
-            with pytest.raises(ValueError, match="thread_request_off"):
-                await ledger.request("request", {"words": "Filing off", "request_id": "off"}, h.peer())
-        elif entry == "typed_subscription":
-            saved = await ledger.request("subscription.set", {
-                "lane": LANE, "kind": "notice", "detail": "reconciler", "timing": "record_only"}, OPERATOR)
-            assert (saved["kind"], saved["detail"], saved["timing"]) == ("notice", "reconciler", "record_only")
-        else:
-            def unset_work_state(conn):
-                with conn:
-                    conn.execute("UPDATE v2_assistant_composite_lanes SET work_state=NULL WHERE lane_id=?", (LANE,))
-
-            await h.store.submit(unset_work_state)
-            text = (await ledger.request("brief", {"lane": LANE}, OPERATOR))["text"]
-            header, = [line for line in text.splitlines() if f"({LANE})" in line and " lead " in line]
-            assert header.endswith(" lead none")
-            assert "no live lead" in text
-        assert await _held(h) == 0
-
-    _run(tmp_path, journey, front_desk=True, digest=True)
 
 
 def test_store_without_ledger_tables_refuses_the_c3_entries(tmp_path, monkeypatch):

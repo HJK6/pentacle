@@ -41,7 +41,6 @@ def test_rollback_before_acceptance_and_reconcile_after(tmp_path, monkeypatch, r
     async def journey(h):
         lane_id, _ = await mapped(h)
         sequence = await bind(h, h.thread, SENDER)
-        await enable(h, "off")
         await mode(h, "off")
         await assets_enabled(h, "off")
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
@@ -64,13 +63,11 @@ def test_rollback_before_acceptance_and_reconcile_after(tmp_path, monkeypatch, r
         async def stage():
             await cutoff(h)
             await mode(h, "on")
-            await enable(h)
             await assets_enabled(h, "on")
             assert await settings() == ("on",) * 4
 
         async def stop():
             await assets_enabled(h, "off")
-            await enable(h, "off")
             await mode(h, "off")
 
         baseline = await settings()
@@ -79,7 +76,8 @@ def test_rollback_before_acceptance_and_reconcile_after(tmp_path, monkeypatch, r
         start = perf_counter()
         await stop()
         await cutoff(h, "off")
-        assert await settings() == baseline == ("off",) * 4
+        # thread.append.v2.enabled is fixed on.
+        assert await settings() == baseline == ("off", "on", "off", "off")
         assert await h.store.get_assistant_composite_route(
             stream_id=COMPOSITE_CHAT, input_identity="old-turn") == original
         elapsed("pre_write_return", start)
@@ -94,9 +92,7 @@ def test_rollback_before_acceptance_and_reconcile_after(tmp_path, monkeypatch, r
             assert asked["type"] == "prompt.ask.ok" and published["type"] == "asset.publish.ok"
             start = perf_counter()
             await stop()
-            assert await settings() == ("on", "off", "off", "off")
-            with pytest.raises(VerbError, match="thread_append_v2_disabled"):
-                await save(h, h.thread, "new")
+            assert await settings() == ("on", "on", "off", "off")
             await check_hold()
             elapsed("post_write_stop", start)
 

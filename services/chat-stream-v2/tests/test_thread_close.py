@@ -11,7 +11,7 @@ from store import Store
 from test_assistant_composite_addressing import SEAT_B, SENDER, _run
 from test_thread_answer import ANSWER, answer, assigned, seat, status
 from test_thread_assets import ask, publish, setup, answer as answer_question, enable as enable_assets
-from test_thread_record import enable, opened, rpc, show
+from test_thread_record import opened, rpc, show
 from test_thread_wake import FUTURE, decide, race
 from test_thread_registry import OPERATOR
 
@@ -25,7 +25,6 @@ def test_close_cannot_discard_an_unanswered_request(tmp_path, monkeypatch, actio
     async def journey(h):
         _, item, _ = await assigned(h)
         identity = item["thread_id"]
-        await enable(h, "off")
         if action == "legacy":
             await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
         before = await show(h, identity)
