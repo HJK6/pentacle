@@ -1,11 +1,30 @@
 [
   {
+    "id": "agent_rules_assistant_authority_baseline",
+    "path": "agents/assistant_authority_baseline.md",
+    "title": "Advisor guidelines",
+    "type": "agent-rules",
+    "canonical": true,
+    "updated_at": "2026-12-28",
+    "source_path": "agents/assistant_authority_baseline.md",
+    "tags": [
+      "pentacle",
+      "process"
+    ],
+    "summary": "Advisor guidelines.",
+    "related": [
+      "agent_rules_assistant_baseline"
+    ],
+    "status": "stable",
+    "role": "assistant_authority"
+  },
+  {
     "id": "agent_rules_assistant_baseline",
     "path": "agents/assistant_baseline.md",
     "title": "Assistant front desk baseline",
     "type": "agent-rules",
     "canonical": true,
-    "updated_at": "2026-10-19",
+    "updated_at": "2026-12-28",
     "source_path": "agents/assistant_baseline.md",
     "tags": [
       "pentacle",
@@ -73,7 +92,7 @@
     "title": "Planner baseline",
     "type": "agent-rules",
     "canonical": true,
-    "updated_at": "2026-10-08",
+    "updated_at": "2026-12-28",
     "source_path": "agents/planner_baseline.md",
     "tags": [
       "pentacle",

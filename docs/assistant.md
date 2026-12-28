@@ -659,6 +659,25 @@ Inspect the returned stream and its effective visibility before reporting a conv
 
 ### Supplying assistant guidelines
 
+Pentacle ships current guidelines for the [assistant](../process/agents/assistant_baseline.md), the [advisor](../process/agents/assistant_authority_baseline.md) and [planners](../process/agents/planner_baseline.md). To have the assistant start threads by itself for new ideas:
+
+1. Make `process/`, or your private copy of it, the memory repository that `agent-orch` uses (`memory_repo_path` in its config or `AGENT_ORCH_MEMORY_REPO`). In a copy you made earlier, replace those three files.
+2. Set `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1` in the daemon environment and restart the daemon.
+3. Turn on the thread settings in this order. Keep any other kinds you already have.
+
+   ```sh
+   agent-orch thread-ledger setting set thread.tags.kinds goal,lane,management,idea,issue,general_question,thread
+   agent-orch thread-ledger setting set thread.first_reply_enforcement on
+   agent-orch thread-ledger setting set thread.delivery.lead.mode on
+   agent-orch thread-ledger setting set thread.lead.publish.mode reply
+   agent-orch thread-ledger setting set thread.tags.required on
+   ```
+
+4. Check `assistant_guidelines` in `agent-orch inspect <assistant stream>`. It names the delivered version and whether it matches the files.
+5. Tell the assistant about a new idea without mentioning threads. It answers, opens a thread and puts a planner in charge.
+
+To stop, set `thread.tags.required` and `thread.first_reply_enforcement` to `off`, then `thread.lead.publish.mode` and `thread.delivery.lead.mode` to `off`. Set the environment value to `0` and restart to stop the delivery.
+
 Guideline delivery is disabled by default. Set
 `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1` in the daemon environment and restart the daemon to enable it;
 set it to `0` and restart the daemon to stop delivery. The seats do not need
