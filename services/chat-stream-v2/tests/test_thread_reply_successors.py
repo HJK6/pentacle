@@ -6,6 +6,7 @@ import uuid
 import pytest
 
 import test_send_semantics
+import thread_direct
 import thread_tags as tags
 from _shared.notifications_store import NotificationStore
 from store import Store
@@ -17,9 +18,10 @@ from test_thread_labels import app_reply, replies
 from test_thread_lane_filing import request
 from test_thread_lead_resume import resume
 from test_thread_overlap import restart
-from test_thread_plus_manual import Pane, seat, show
+from test_thread_plus_manual import Pane, assert_closed, seat, show
 from test_thread_record import rpc
 from test_thread_registry import command
+from test_thread_reply_ambiguity import forget_opening
 from test_thread_review import cleanup, reviewed, switch
 from test_thread_rolling import enable as enable_rolling
 from test_thread_spawn import (HOST, SPAWN, SpawnCtl, _native_machine, choice, clients,
@@ -123,8 +125,9 @@ async def finish(h, client, tid, point, desk, case):
     await rpc(h, "thread.update", seat(h, FINAL), thread_id=tid, key="file",
               changes=[dict(kind="filing", point=point["point"], home=HOME)])
     assert (await reviewed(h, desk, identity=tid))["placed"]
-    if case == "closed-lead":
+    if case == "no-reply":
         await close_lead(h, dict(stream_id=FINAL, generation=h.gen[FINAL]))
+        assert await replies(h, [tid]) == [True]  # A reply is saved and waits for the desk.
     revision = (await command(h, "show", tid))["revision"]
     for _ in range(2):
         result = await cleanup(h, desk, key="agreed", identity=tid, expected_revision=revision)
@@ -137,7 +140,7 @@ async def finish(h, client, tid, point, desk, case):
 
 
 @pytest.mark.parametrize("case", ["second", "visible", "hidden", "operator-middle", "cleared",
-                                  "open-point", "filed", "closed-lead"])
+                                  "private-seat", "wrong-desk", "open-point", "filed", "no-reply"])
 def test_desk_successors(tmp_path, monkeypatch, case):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "successors.db")))
@@ -179,6 +182,32 @@ def test_desk_successors(tmp_path, monkeypatch, case):
                     await h.store.update_session(*FINAL.split(":"), visibility="hidden")
                     await h.sessions.refresh()
                     assert (await h.store.fetch_session(*FINAL.split(":")))["visibility"] == "hidden"
+                if case in ("private-seat", "wrong-desk"):
+                    # Neither an agent of a private conversation nor a former desk can change who receives the replies.
+                    if case == "private-seat":
+                        membership = thread_direct.membership
+                        monkeypatch.setattr(thread_direct, "membership",
+                                            lambda c, sid: "thr-" + "a" * 32 if sid == FINAL else membership(c, sid))
+                    else:
+                        binding = h.ledger.composite.owed.binding
+                        monkeypatch.setattr(h.ledger.composite.owed, "binding",
+                                            lambda c: dict(binding(c), generation="other-generation"))
+                    unchanged = await h.store.read_feature(lambda c: assignments(c, tid))
+                    with pytest.raises(ValueError, match="thread_lead_seat_ineligible" if case == "private-seat"
+                                       else "thread_ledger_unauthorized"):
+                        await command(h, "lead.set", tid, caller=desk, stream=FINAL)
+                    assert await h.store.read_feature(lambda c: assignments(c, tid)) == unchanged
+                    await reply(h, client, tid, SENDER)
+                    if case == "private-seat":
+                        # A thread whose own opening agent is private belongs to nobody's ordinary replies.
+                        monkeypatch.setattr(thread_direct, "membership", lambda c, sid: "thr-" + "a" * 32
+                                            if sid == original["stream_id"] else membership(c, sid))
+                    else:
+                        await h.store.submit(lambda c: forget_opening(c, tid))
+                    assert await replies(h, [tid]) == [False]
+                    await assert_closed(client, tid)
+                    assert h.inputs_at(FINAL) == h.inputs_at(SENDER) == 0
+                    return
                 await command(h, "lead.set", tid, caller=desk, stream=FINAL)
                 assert await h.store.read_feature(lambda c: transfer(c, tid)) == before
                 *_, middle, last = await h.store.read_feature(lambda c: assignments(c, tid))

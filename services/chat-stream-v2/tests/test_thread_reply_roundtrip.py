@@ -12,15 +12,17 @@ from test_assistant_composite_addressing import HOST, SEAT_A, SEAT_B, SENDER, _r
 from test_assistant_recovery_command import SPEC
 from test_thread_direct import close_lead
 from test_thread_labels import app_reply, replies
-from test_thread_plus_manual import Pane, seat, show
+from test_thread_plus_manual import Pane, assert_closed, seat, show
 from test_thread_record import rpc
 from test_thread_registry import command
+from test_thread_reply_ambiguity import forget_opening
 from test_thread_reply_successors import FINAL, assignments, closed_origin, first_transfer
 from test_thread_spawn import SpawnCtl, _native_machine, clients, operator, prepare
 from test_thread_work_notice import drain, notices
 from thread_filing import ThreadLedgerFiling
+from thread_record import lookup
 from thread_reply_duty import return_due
-from thread_work_notice import WORK
+from thread_work_notice import SECURITY, WORK
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 NEXT = f"{HOST}:next-desk"
@@ -28,8 +30,8 @@ QUESTION = "Please check the legend."
 ANSWER = "The legend matches."
 
 
-async def swap(h):
-    """Use a real named rebind."""
+async def swap(h, *, foreign=False):
+    """Use a real named rebind. The foreign one is audited for another assistant only."""
     await h.store.open_session(
         *NEXT.split(":"), provider="codex", role="lead", visibility="default",
         pane_status="pane_alive", bootstrap_state="ready", effective_model="gpt-6.1-sol",
@@ -41,9 +43,12 @@ async def swap(h):
     proof = await h.store.rebind_assistant(
         env_binding=h.composite._env_binding(), actor_stream_id=NEXT, actor_generation=generation,
         target_stream_id=NEXT, target_generation=generation, request_id="swap", expected_revision=0,
-        authorized_spec_ids=frozenset({SPEC}), name=h.composite.config.name)
+        authorized_spec_ids=frozenset({SPEC}), name="second" if foreign else h.composite.config.name)
     assert proof["old_binding"]["generation"] == h.gen[SEAT_A]
     assert proof["new_binding"]["revision"] == 1
+    if foreign:
+        await h.store.recover_assistant_binding(name=h.composite.config.name, target_stream_id=NEXT,
+                                                target_generation=generation)
     live = await h.composite.load_binding()
     assert (live["stream_id"], live["generation"], live["revision"]) == (NEXT, generation, 1)
     return seat(h, NEXT)
@@ -129,7 +134,21 @@ async def roundtrip(h, client, tid, last, prior):
     assert texts.count(QUESTION) == texts.count(ANSWER) == 1 and "Obsolete answer" not in texts
 
 
-@pytest.mark.parametrize("case", ["visible", "hidden", "restore", "operator", "cleared"])
+async def stopped(h, client, tid, prior, saved):
+    assert await replies(h, [tid]) == [False]
+    await assert_closed(client, tid)
+    await former_refused(h, tid, prior, saved["dispatch_id"])
+    before = h.inputs_at(FINAL)
+    for _ in range(2):
+        await return_due(h.composite)
+        row = await h.store.read_feature(lambda c: dict(lookup(c, "followup")))
+        assert row["dispatch_id"] == saved["dispatch_id"]
+        assert row["error_code"] == SECURITY and row["answered_by_event_id"] is None
+    assert not any(n["notice_id"].startswith(WORK) for n in await notices(h))
+    assert h.inputs_at(FINAL) == before == 0
+
+
+@pytest.mark.parametrize("case", ["visible", "hidden", "restore", "foreign-actor", "foreign-binding", "former"])
 def test_reply_roundtrip(tmp_path, monkeypatch, case):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "trip.db")))
@@ -144,16 +163,16 @@ def test_reply_roundtrip(tmp_path, monkeypatch, case):
             initial_desk = (SEAT_A, h.gen[SEAT_A])
             tid, _, _ = await closed_origin(h, client, filing, monkeypatch, desk)
             await first_transfer(h, client, machine, tid, desk)
-            if case == "cleared":
+            if case == "former":
                 await command(h, "lead.clear", tid, caller=desk)
-            if case == "operator":
+            if case == "foreign-actor":
                 await command(h, "lead.set", tid, stream=SENDER)
             else:
                 await command(h, "lead.set", tid, caller=desk, stream=SENDER)
             if case == "restore":
                 desk = await restore(h)
             else:
-                desk = await swap(h)
+                desk = await swap(h, foreign=case == "foreign-binding")
             opened = await h.sessions.open(*FINAL.split(":"), provider="codex", pane_status="pane_alive")
             h.gen[FINAL] = opened["session_generation"]
             if case != "visible":
@@ -166,14 +185,20 @@ def test_reply_roundtrip(tmp_path, monkeypatch, case):
             assert original[1:3] == initial_desk
             assert resume[1:4] == ("thread-resume", None, SEAT_B)
             assert resume[4] == original[6] and resume[5:] == (SEAT_B, h.gen[SEAT_B])
-            assert middle[3:5] == ((None, None) if case == "cleared" else resume[5:])
-            if case == "operator":
+            assert middle[3:5] == ((None, None) if case == "former" else resume[5:])
+            if case == "foreign-actor":
                 assert middle[2] is None
             else:
                 assert middle[1:3] == original[1:3]
             assert last[1:3] == (desk["stream_id"], desk["session_generation"])
             assert last[1:3] != initial_desk
             assert last[3:5] == middle[5:] == (SENDER, h.gen[SENDER])
-            await roundtrip(h, client, tid, last[0], resume[0])
+            if case != "foreign-binding":
+                await roundtrip(h, client, tid, last[0], resume[0])
+                return
+            # The opening keeps the thread whatever the desk's record says. Without it the same change opens nothing.
+            saved = await save(client, tid)
+            await h.store.submit(lambda c: forget_opening(c, tid))
+            await stopped(h, client, tid, resume[0], saved)
 
     _run(tmp_path, journey, front_desk=True)
