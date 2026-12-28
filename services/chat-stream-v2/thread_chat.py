@@ -130,19 +130,6 @@ def plus_operator(conn, identity, actor) -> bool | None:
     return _human_operator(actor) and _plus(conn, identity) is not None
 
 
-def history_chat(conn, identity, stream):
-    """The Chat whose filed turns a thread shows, opened by the operator or registered by the desk.
-
-    The filer alone decides which turns belong to a registered Chat. Its intake position moves
-    when a lead returns, so it says nothing about turns filed before."""
-    chat = _plus(conn, identity) or conn.execute("""SELECT * FROM v2_thread_chats
-        WHERE thread_id=? AND spawn_key=?""", (identity, DESK_CHAT + identity)).fetchone()
-    if chat and chat["stream_id"] == stream:
-        return chat
-    return conn.execute("""SELECT * FROM v2_thread_former_chats
-        WHERE thread_id=? AND stream_id=? ORDER BY rowid DESC LIMIT 1""", (identity, stream)).fetchone()
-
-
 def session_row(conn, stream):
     """The stream's session and whether it was read from the archive. A live row always wins."""
     row = _seat_conn(conn, stream)

@@ -133,7 +133,7 @@ def _reviewed(conn, ledger, manifest):
         yield assignment, events[event], "reviewed:" + _digest(manifest), revisions, preserved
 
 
-def _check_projection(conn, assignment, target, preserved, *, scope=None):
+def _check_projection(conn, assignment, target, preserved):
     """Never replace or broaden an existing projection, even on a reviewed repair."""
     stream, thread = assignment["stream_id"], assignment["thread_id"]
     entry = tags.direct_reply_entry(target)
@@ -146,7 +146,7 @@ def _check_projection(conn, assignment, target, preserved, *, scope=None):
     for key in preserved:
         if (_state(conn, stream, key) or {}).get("reply_state") != "filed":
             raise ValueError("thread_reply_projection_conflict")
-        _, source = native._proof(conn, stream, key, scope=scope)
+        _, source = native._proof(conn, stream, key)
         final = source and native.filing.first_native_final(conn, source, tags.archived_event_table(conn))
         if not final or final["event_id"] != target["event_id"]:
             raise ValueError("thread_reply_projection_conflict")

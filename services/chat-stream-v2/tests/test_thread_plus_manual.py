@@ -50,60 +50,23 @@ async def deny_unverified(h, client, tid, sid, answer, case):
             await rpc(h, "tag.add", subject=subject, stream=sid, tag="thread:" + other)
         previews(await client.rpc("thread_ledger.timeline", thread=other, full=True))
         return
-    if case == "hidden":
-        await h.store.update_session(*sid.split(":"), visibility="hidden")
-    else:
-        def corrupt(conn):
-            with conn:
-                if case == "generation":
-                    conn.execute("UPDATE v2_session_generations SET generation='unrelated' WHERE host=? AND session_name=?",
-                                 sid.split(":"))
-                elif case == "pointer":
-                    # Another real receipt for this very request is still the wrong pointer.
-                    claim = tags.receipt_rows(conn, "first", sid).fetchone()
-                    conn.execute("""UPDATE v2_thread_entries SET pointer_json=json_set(pointer_json,'$.receipt_rowid',?)
-                        WHERE subject_kind='direct_message' AND subject_stream=? AND subject_id='first'""",
-                        (claim["receipt_rowid"], sid))
-                elif case == "reply-pointer":
-                    conn.execute("""UPDATE v2_thread_entries SET pointer_json=json_set(pointer_json,'$.session_created_at','other')
-                        WHERE subject_kind='direct_reply' AND subject_stream=?""", (sid,))
-        await h.store.submit(corrupt)
-    options = {"kind": "direct_reply"} if case == "reply-pointer" else {}
-    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True, **options))
+    await h.store.update_session(*sid.split(":"), visibility="hidden")
+    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
 
 
 async def deny_retained(h, ledger, client, tid, sid, monkeypatch, case):
-    """Damage one piece of the archived newest generation's evidence."""
+    """A hidden or protected session, or a missing archive, keeps the texts closed."""
     def damage(conn):
         import sqlite3
-        host, name = sid.split(":")
-        generation = conn.execute("SELECT generation FROM v2_session_generations WHERE host=? AND session_name=?",
-                                  (host, name)).fetchone()[0]
-        history = {"missing": "DELETE FROM v2_session_generation_history",
-                   "reopened": "UPDATE v2_session_generation_history SET closed_at=NULL",
-                   "closed-earlier": "UPDATE v2_session_generation_history SET closed_at=created_at",
-                   "provider": "UPDATE v2_session_generation_history SET provider='codex'"}.get(case)
-        with conn:
-            if history:
-                assert conn.execute(history + " WHERE generation=?", (generation,)).rowcount == 1
-        change = {"hidden": ("visibility", "hidden"), "protected": ("role", "reserved"),
-                  "row-closed-later": ("closed_at", "2099-01-01T00:00:00.000000Z")}.get(case)
-        if change:
-            archive = sqlite3.connect(conn.history_archive_path)
-            with archive:
-                assert archive.execute(f"UPDATE sessions SET {change[0]}=? WHERE host=? AND session_name=?",
-                                       (change[1], host, name)).rowcount == 1
-            archive.close()
-        elif case == "stale":
-            # The archive still holds the run that closed before the latest one opened.
-            closed = conn.execute("SELECT closed_at FROM v2_session_generation_history WHERE host=? AND session_name=? "
-                                  "AND generation<>?", (host, name, generation)).fetchone()[0]
-            archive = sqlite3.connect(conn.history_archive_path)
-            with archive:
-                archive.execute("UPDATE sessions SET closed_at=? WHERE host=? AND session_name=?", (closed, host, name))
-            archive.close()
-        elif case == "detached":
+        if case == "detached":
             conn.history_archive_path.rename(conn.history_archive_path.with_suffix(".away"))
+            return
+        column, value = {"hidden": ("visibility", "hidden"), "protected": ("role", "reserved")}[case]
+        archive = sqlite3.connect(conn.history_archive_path)
+        with archive:
+            assert archive.execute(f"UPDATE sessions SET {column}=? WHERE host=? AND session_name=?",
+                                   (value, *sid.split(":"))).rowcount == 1
+        archive.close()
     if case == "protected":
         monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "reserved")
     await ledger.write(damage)
@@ -111,30 +74,9 @@ async def deny_retained(h, ledger, client, tid, sid, monkeypatch, case):
     await assert_open(client, tid)
 
 
-async def close_newest(h, pane, sid, *, same_second=False):
-    """The reconciler stamps the session in seconds. The history row is written later, in ms."""
-    def times(conn):
-        return conn.execute("""SELECT h.created_at,h.closed_at,s.closed_at,g.generation FROM v2_session_generations g
-            JOIN v2_session_generation_history h USING(host,session_name,generation)
-            JOIN sessions s USING(host,session_name) WHERE g.host=? AND g.session_name=?""", sid.split(":")).fetchone()
-
-    def next_second():
-        now = int(time.time())
-        while int(time.time()) == now:
-            time.sleep(.01)
-        time.sleep(.05)  # gmtime reads a coarser clock that can still show the last second.
-
-    opened, _, _, generation = await h.store.submit(times)
-    if same_second:
-        stamp = opened[:19] + "Z"
-    else:
-        next_second()
-        stamp = iso_now()
-    next_second()
-    await die(h, pane, dict(stream_id=sid, generation=generation), stamp)
-    opened, history, session, _ = await h.store.submit(times)
-    assert session == stamp and len(stamp) == 20 and history[:19] > stamp[:19]
-    assert (opened[:19] == stamp[:19]) is same_second
+async def close_newest(h, pane, sid):
+    current = await h.store.fetch_session(*sid.split(":"))
+    await die(h, pane, dict(stream_id=sid, generation=current["session_generation"]))
 
 
 async def restore_live_copy(ledger, sid):
@@ -259,14 +201,11 @@ async def send_and_answer(h, client, tid, lead, filing, args):
     "unsent", "retry-claim", "confirmed", "live", "unknown", "closed", "operator", "claimed", "landed",
     "before-claim", "before-reassigned",
     "revived", "lost-b", "stale-b", "detached", "late", "offline-b", "other-origin",
-    "protected", "unlinked", "moved", "hidden", "generation", "pointer", "reply-pointer",
+    "protected", "unlinked", "moved", "hidden",
     "resume", "resume-claim", "resume-missing", "resume-reply", "resume-protected",
-    "resume-generation", "resume-hidden", "resume-later", "resume-pointer",
+    "resume-hidden", "resume-later",
     "reused-name", "resume-retained", "resume-retained-later", "resume-retained-hidden",
-    "resume-retained-protected", "resume-retained-missing", "resume-retained-reopened",
-    "resume-retained-closed-earlier", "resume-retained-row-closed-later", "resume-retained-provider",
-    "resume-retained-detached", "resume-retained-both", "resume-retained-same-second",
-    "resume-retained-stale",
+    "resume-retained-protected", "resume-retained-detached", "resume-retained-both",
     "archive", "archived-first", "legacy", "old-key", "denied", "native-answer",
 ])
 def test_manual_plus(tmp_path, monkeypatch, case):
@@ -489,9 +428,12 @@ def _manual_plus(tmp_path, monkeypatch, case, *, cleared=False):
                 return
             if case == "unlinked":
                 await rpc(h, "tag.remove", subject="direct_message:first", stream=sid, tag="thread:" + tid)
-                previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True, kind="direct_reply"))
+                # The message was taken off the thread. The answer still comes from its lead.
+                page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+                assert not any(row["subject_id"] == "first" for row in page["entries"])
+                full_native(page, sid, str(answer), REPLY)
                 return
-            if case in {"moved", "hidden", "generation", "pointer", "reply-pointer"}:
+            if case in {"moved", "hidden"}:
                 return await deny_unverified(h, client, tid, sid, answer, case)
             if case == "native-answer":
                 full_native(history, sid, str(answer), REPLY)
@@ -500,7 +442,7 @@ def _manual_plus(tmp_path, monkeypatch, case, *, cleared=False):
                 full_native(history, sid, str(answer), REPLY)
             if case.startswith("resume"):
                 await resume_plus(h, client, tid, old, machine)
-                if case in {"resume-generation", "resume-hidden", "resume-pointer"}:
+                if case == "resume-hidden":
                     return await deny_unverified(h, client, tid, sid, answer, case.removeprefix("resume-"))
                 if case in {"resume-later", "resume-retained-later"}:
                     # A retained registration must not turn a stale Chat send into an ordinary send.
@@ -521,7 +463,7 @@ def _manual_plus(tmp_path, monkeypatch, case, *, cleared=False):
                     previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
                     return
                 if case.startswith("resume-retained"):
-                    await close_newest(h, pane, sid, same_second=case == "resume-retained-same-second")
+                    await close_newest(h, pane, sid)
                     page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
                     full_native(page, sid, "first", FIRST)
                     full_native(page, sid, str(answer), REPLY)
@@ -577,41 +519,9 @@ def _manual_plus(tmp_path, monkeypatch, case, *, cleared=False):
     _run(tmp_path, journey, front_desk=True)
 
 
-def file_before_links(conn, sid, tid, answer, keys, block, *, floor):
-    """Leave the rows of a release without native links. The oldest Chats have no registration floor."""
-    with conn:
-        conn.execute("DELETE FROM v2_thread_native_members")
-        conn.execute("DELETE FROM v2_thread_native_finals")
-        if not floor:
-            conn.execute("DELETE FROM v2_thread_filing_state WHERE source='plus_started'")
-        event = tags.bound_event(conn, answer)
-        if not tags.live_tags(conn, ("direct_reply", sid, str(answer))):
-            tags.add_tags(conn, tags.direct_reply_entry(event), [("thread", tid)], origin="default")
-        conn.execute("UPDATE v2_thread_filing_state SET reply_state='filed' WHERE source='reply' AND subject_stream=?"
-                     f" AND subject_id IN ({','.join('?' * len(keys))})", (sid, *keys))
-        if block == "other-final":
-            conn.execute("INSERT INTO v2_thread_native_finals VALUES (?,?,?,'run','selector','another-hash')",
-                         (answer, sid, tid))
-        elif block == "orphan-member":
-            conn.execute("INSERT INTO v2_thread_native_members VALUES (?,'other','receipt',?,'hash',?)",
-                         (sid, answer - 1, answer))
-        elif block == "declared":
-            conn.execute("INSERT INTO v2_thread_native_declarations VALUES (?,?,0,'selector','first','[]')",
-                         (sid, event["session_created_at"]))
-
-
-@pytest.mark.parametrize("prior", ["", "floor", "no-floor"])
-@pytest.mark.parametrize("case", ["other-input", "two-questions", "later-proof", "unrelated", "foreign-proof",
-                                  "early-reply", "same-second", "busy-second",
-                                  "other-final", "orphan-member", "declared",
-                                  "other-birth", "other-sender", "unconfirmed"])
-def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior):
-    """A filed reply is read in full. One filed before native links needs the filer's own rule."""
-    copied = case in {"other-birth", "other-sender", "unconfirmed"}
-    blocked = copied or case in {"other-final", "orphan-member", "declared"}
-    if blocked and not prior or copied and prior == "floor":
-        pytest.skip("only a reply without its own link or strict proof is blocked")
-
+@pytest.mark.parametrize("case", ["other-input", "two-questions", "unrelated", "early-reply", "same-second", "busy-second"])
+def test_closed_chat_keeps_every_answer(tmp_path, monkeypatch, case):
+    """An answer is read in full by its time, whatever else reached the agent or stayed unlinked."""
     async def journey(h):
         _, filing = await prepare(h)
         pane = Pane()
@@ -654,81 +564,28 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
                 for n in range(20):
                     await send(f"z{n:02}")
             await filing.tick()
-            unlinked = case == "other-input" and not prior
-            if prior:
-                await h.store.submit(lambda c: file_before_links(c, sid, tid, answer, keys, case,
-                                                           floor=prior == "floor"))
-            if case == "later-proof" or copied:
-                def split_proof(conn):
-                    # The first landed copy can precede ingest's proof. A later copy carries it.
-                    row, = conn.execute("SELECT rowid,* FROM v2_send_receipts WHERE request_id='first' AND state='landed'"
-                                        " ORDER BY rowid LIMIT 1").fetchall()
-                    copy = {k: row[k] for k in row.keys() if k != "rowid"}
-                    with conn:
-                        if case == "other-birth":
-                            meta = json.loads(copy["meta_json"])
-                            meta["_input_proof"]["proof_session_created_at"] = foreign = "2025-11-15T02:00:00Z"
-                            copy["meta_json"] = json.dumps(meta)
-                            conn.execute("UPDATE session_event_tail SET session_created_at=? WHERE event_id IN (?,?)",
-                                         (foreign, meta["_input_proof"]["proof_event_id"], answer))
-                            conn.execute("UPDATE v2_thread_entries SET pointer_json=json_set(pointer_json,"
-                                         "'$.session_created_at',?) WHERE subject_kind='direct_reply' AND subject_id=?",
-                                         (foreign, str(answer)))
-                        if case == "other-sender":
-                            copy["actor_stream_id"] = "operator:another"
-                        if case == "unconfirmed":
-                            conn.execute("UPDATE v2_send_receipts SET submission_confirmed=0 WHERE rowid=?", (row["rowid"],))
-                        conn.execute(f"INSERT INTO v2_send_receipts({','.join(copy)}) VALUES({','.join('?' * len(copy))})",
-                                     tuple(copy.values()))
-                        conn.execute("UPDATE v2_send_receipts SET meta_json=json_set(meta_json,"
-                                     "'$._input_proof.proof_state','pending','$._input_proof.proof_event_id',NULL)"
-                                     " WHERE rowid=?", (row["rowid"],))
-                await h.store.submit(split_proof)
             await h.store.mark_closed(*sid.split(":"), closed_at=iso_now(), pane_status="pane_dead",
                                       expected_generation=chat["generation"], close_kind="session_close",
                                       death_evidence="terminated")
             await h.sessions.refresh()
-            if case in {"unrelated", "foreign-proof"}:
-                peer = await native_event(h, sid, "Input from elsewhere", "user", "elsewhere")
+            if case == "unrelated":
+                await native_event(h, sid, "Input from elsewhere", "user", "elsewhere")
                 private = await native_event(h, sid, "An answer to someone else. " * 12 + "END-ELSEWHERE",
                                              "assistant", "elsewhere-answer")
                 await rpc(h, "tag.add", subject="direct_reply:" + str(private), stream=sid, tag="thread:" + tid)
-            if case == "foreign-proof":
-                def add_copy(conn):
-                    # A copy that names another run and a later input proves nothing about this question.
-                    row = dict(conn.execute("SELECT * FROM v2_send_receipts WHERE request_id='first' AND state='landed'"
-                                            " ORDER BY rowid DESC LIMIT 1").fetchone())
-                    meta = json.loads(row["meta_json"])
-                    meta["_input_proof"].update(proof_event_id=peer, proof_generation="another-run")
-                    row["meta_json"] = json.dumps(meta)
-                    with conn:
-                        conn.execute(f"INSERT INTO v2_send_receipts({','.join(row)}) VALUES({','.join('?' * len(row))})",
-                                     tuple(row.values()))
-                await h.store.submit(add_copy)
             page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
             for key in keys:
                 full_native(page, sid, key, FIRST)
             # A thread rename can have the same sequence number as the native answer.
             replies = [r for r in page["entries"] if r["subject_kind"] == "direct_reply"
                        and r["subject_stream"] == sid and r["subject_id"] == str(answer)]
-            if unlinked:
-                assert not replies and "END-ANSWER" not in json.dumps(page)
-                return
             row, = replies
             assert row["entry_kind"] == "direct_reply"
-            if blocked:
-                assert not row.get("full_text") and "END-ANSWER" not in json.dumps(page)
-            else:
-                full_native(page, sid, str(answer), REPLY)
-            if case == "two-questions" and not prior:
+            full_native(page, sid, str(answer), REPLY)
+            if case == "two-questions":
                 assert row["reply_to_message_ids"] == keys
-            if prior and case in {"other-input", "two-questions"}:
-                # The text is shown, and nothing claims which question it answered.
-                assert "reply_to_message_ids" not in row
-                assert await h.store.read_feature(lambda c: c.execute(
-                    "SELECT (SELECT count(*) FROM v2_thread_native_finals)+count(*) FROM v2_thread_native_members"
-                ).fetchone()[0]) == 0
-            if case in {"unrelated", "foreign-proof"}:
+            if case == "unrelated":
+                # It came after the agent had stopped leading.
                 row, = [r for r in page["entries"] if r["subject_id"] == str(private)]
                 assert not row.get("full_text") and "END-ELSEWHERE" not in json.dumps(page)
 

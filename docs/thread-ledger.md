@@ -392,19 +392,20 @@ names the new lead in `append_target`. Send that exact pair as
 `expected_lead`. With `composite_v2`, the target is null. A fresh request
 is saved to the thread and the lead receives a reference to read and
 answer. Only the current lead can read and answer it. Without a live lead it
-waits for the desk. Earlier authorized history remains readable in full,
-also after a resumed session closes and moves to the archive. The archived
-session counts only if it closed within the latest run. Otherwise those
-entries show their opening words.
+waits for the desk.
 
-A Plus Chat whose original session has confirmed death evidence keeps its
-history readable in full, with or without a successor lead. The same holds
-for a Chat the desk registered, from its registration on. This grants no
-send. A reply is returned in full when the rule that filed it links it to a
-question filed on the same thread. A reply filed before native links existed is
-shown the same way, for display only: the read names no question, writes
-nothing and settles nothing. Any native final, member or declaration for
-that turn leaves the reply to its own proof.
+The thread owns its history. For a thread that the operator opened, the
+operator's timeline shows every message its agent wrote while it led the
+thread, in full and in time order, read from the saved chats. Each
+assignment covers the time until the next one or until that run closed, so a
+handoff, a crash or a second change removes nothing. This also covers
+threads whose agent changed before this rule. The live Chat still shows its
+own transcript, so the timeline adds its turns only once the Chat has given
+way. An answer that was filed appears once and names the questions it is
+linked to. In a thread that the desk opened, the filed messages and answers of
+its registered Chats are readable in full the same way. Hidden, protected
+and private sessions add nothing, and a turn that someone moved to another
+thread follows its tag. Reading grants no send.
 
 Each of the operator's devices has its own credential. A full timeline read
 returns the same text of an ordinary thread to every unscoped operator

@@ -58,6 +58,7 @@ import thread_subscription
 import thread_source_events as source_events
 import thread_source_audit
 import thread_tags as tags
+import thread_turns
 import thread_work
 import thread_status
 import thread_status_enforcement
@@ -1865,19 +1866,27 @@ class ThreadLedger:
                                                or entry_kind not in tags.SUBJECT_KINDS | {
                                                    "lane_update", "delivery", "failure", "thread_event"}):
                     raise ValueError("thread_entry_kind_invalid")
+                direct_reader = turns = None
+                if role == "operator" and target[0] == "thread":
+                    try:
+                        direct_reader, turns = thread_public_append.timeline_reader(conn, self, target[1], auth)
+                    except SOURCE_READ_ERRORS:
+                        pass  # Unverified public origin or audience keeps the compact projection.
+
+                def read_rows(*read, limit, **filters):
+                    stored = timeline_rows(*read, limit=limit, **filters)
+                    if not turns or subject or entry_kind not in (None, "direct_reply"):
+                        return stored
+                    before, after = filters["before"], filters["after_key"]
+                    return thread_turns.merged(stored, turns.rows(
+                        limit, before=before and _date(before), after_key=after and _after_key(after)), limit)
+
                 rows, result["has_more"] = _timeline_page(
-                    timeline_rows, conn, target, limit=args.get("limit", 50), before=args.get("before"),
+                    read_rows, conn, target, limit=args.get("limit", 50), before=args.get("before"),
                     after_key=args.get("after_key"), anchor_key=anchor, subjects=[subject] if subject else None,
                     kinds=(entry_kind,) if entry_kind else None, actor=actor,
                     work=role == "seat" and target[0] == "thread",
                     exchanges=role in {"operator", "desk"})
-                direct_reader = None
-                if full and role == "operator" and any(
-                        row["subject_kind"] in {"direct_message", "direct_reply"} for row in rows):
-                    try:
-                        direct_reader = thread_public_append.timeline_reader(conn, self, target[1], auth)
-                    except SOURCE_READ_ERRORS:
-                        pass  # Unverified public origin or audience keeps the compact projection.
                 enrich_timeline(conn, self, rows, target[1], role, auth, full, direct_reader)
                 if anchor is not None and (len(rows) != 1 or tuple(timeline_key(rows[0])) != anchor
                                            or rows[0].get("full_text") is not True):

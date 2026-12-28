@@ -228,7 +228,7 @@ def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(
                     page = await client.rpc("thread_ledger.timeline", thread=identity, full=True)
                     assert {r["text"] for r in page["entries"] if r.get("full_text")
                             and r["subject_kind"].startswith("direct_")} == (
-                        {question, answer} if timing in {"continuous", "after-return", "retry"} else
+                        {question, answer} if timing in {"continuous", "after-return", "retry", "unconfirmed-close"} else
                         {question, answer, "later" + question, "later" + answer} if timing == "returned-lead" else set())
 
     _run(tmp_path, journey, front_desk=True)

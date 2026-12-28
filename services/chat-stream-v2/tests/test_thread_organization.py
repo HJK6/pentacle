@@ -341,7 +341,6 @@ def test_desk_registers_only_requested_live_chat_on_initial_filing(tmp_path, alr
 
 @pytest.mark.parametrize("filed", [False, True])
 def test_desk_setting_a_lead_registers_its_visible_chat(tmp_path, filed):
-    import thread_chat
     from test_thread_leads import NEXT, seat, binding
     from test_thread_record import rpc, enable
 
@@ -376,8 +375,10 @@ def test_desk_setting_a_lead_registers_its_visible_chat(tmp_path, filed):
         await command(h, "lead.set", tid, caller=desk, stream=NEXT)
         assert await chat() == binding(second)  # In the same step, also with a message still waiting.
         await h.store.submit(lambda conn: waiting(conn, tid, agent["stream_id"], False))
-        former = await h.store.submit(lambda conn: thread_chat.history_chat(conn, tid, agent["stream_id"])["generation"])
-        assert former == agent["session_generation"]
+        former = await h.store.submit(lambda conn: conn.execute(
+            "SELECT generation FROM v2_thread_former_chats WHERE thread_id=? AND stream_id=?",
+            (tid, agent["stream_id"])).fetchall())
+        assert [row[0] for row in former] == [agent["session_generation"]]
         # The first lead can return. An operator's own assignment registers nothing.
         await command(h, "lead.set", tid, caller=desk, stream=agent["stream_id"])
         assert await chat() == binding(agent)

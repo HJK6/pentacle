@@ -510,283 +510,44 @@ def _matches_reservation(row, reservation):
 
 
 def timeline_reader(conn, ledger, identity, auth):
-    """Prove the whole audience once for this operator read. No proof is reused for sending."""
+    """Prove the whole audience once for this operator read. No proof is reused for sending.
+
+    Returns the reader of filed texts and the turns of the agents that led the thread."""
+    from thread_turns import Turns
+
     thread_direct.operator(auth)
     sources = _public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
     # Only the survivor of a merge shows its members.
-    members = set(sources) if sources[0] == identity else {identity}
-    absorbed = members - {identity}
-    combined = len(members) > 1
+    members = sources if sources[0] == identity else [identity]
+    turns = Turns(conn, members)
 
     def read(row):
-        subject = row["subject_kind"], row["subject_stream"], row["subject_id"]
+        kind, stream, key = subject = row["subject_kind"], row["subject_stream"], row["subject_id"]
         links = tags.live_tags(conn, subject)
+        if not links and kind == "direct_reply":
+            return turns.body(row)  # A turn that was never filed belongs to the thread by its time.
         if len(links) != 1 or links[0][0] != "thread" or links[0][1] not in members:
             return None
         filed = links[0][1]
-        return _timeline_body(conn, filed, row, native_only=filed != identity,
-                              absorbed=absorbed if filed == identity else (), combined=combined)
-
-    return read
-
-
-def _plus_history_source(conn, chat, birth):
-    """Only the original generation contributes history. A newer seat can only veto the read."""
-    from thread_chat import _closed, session_row
-
-    if old := _closed(conn, chat):
-        return old if old["created_at"] == birth else None
-    # The filer witnessed affirmative death before the original session row was replaced.
-    # Generation history records database times in ms. The exact session birth is on the claim.
-    if not conn.execute("""SELECT 1 FROM v2_thread_filing_state
-            WHERE source='plus_change' AND subject_stream=? AND subject_id=?""",
-            (chat["stream_id"], chat["thread_id"])).fetchone():
-        return None
-    current, archived = session_row(conn, chat["stream_id"])
-    if not current:
-        return None
-    # A closing caller stamps the session in seconds just before the history row is written,
-    # so an archived session belongs to the latest run only inside that run's own seconds.
-    proved = conn.execute("""SELECT 1 FROM v2_session_generation_history original
-        JOIN v2_session_generations g USING(host,session_name)
-        JOIN v2_session_generation_history latest
-          ON latest.host=g.host AND latest.session_name=g.session_name AND latest.generation=g.generation
-        WHERE original.host=? AND original.session_name=? AND original.generation=?
-          AND original.provider IN ('claude','codex') AND original.closed_at IS NOT NULL
-          AND julianday(?)<=julianday(original.closed_at)
-          AND original.created_at<=original.closed_at AND original.closed_at<=latest.created_at
-          AND latest.generation<>original.generation AND latest.provider=?
-          AND (?='open')=(latest.closed_at IS NULL) AND ? IN ('default','visible')
-          AND (NOT ? OR (unixepoch(?)>unixepoch(latest.created_at) AND julianday(?)<=julianday(latest.closed_at)))""",
-        (*chat["stream_id"].split(":", 1), chat["generation"], birth, current["provider"], current["status"],
-         current["visibility"], archived, current["closed_at"], current["closed_at"])).fetchone()
-    return current if proved else None
-
-
-def _prior_question(conn, identity, row, event, generation):
-    """Find the filed question behind a reply filed before native links existed.
-
-    For display only. It returns no link and settles nothing, so it can follow the rule that
-    filed the reply where several inputs came before the final. A declared turn is left to its
-    own proof."""
-    import thread_filing as filing
-    from receipt_proof import bound_input_proof
-
-    from thread_native import winning_claim
-
-    stream, birth, event_id = row["subject_stream"], event["session_created_at"], event["event_id"]
-    if not conn.execute(f"""SELECT 1 FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH} AND target_kind='thread'
-            AND target_id=? AND origin='default' AND retired_at IS NULL""",
-            (row["subject_kind"], stream, row["subject_id"], identity)).fetchone():
-        return None
-    archived = tags.archived_event_table(conn)
-    declared = conn.execute("""SELECT MAX(previous) FROM v2_thread_native_declarations
-        WHERE stream=? AND birth=? AND previous<?""", (stream, birth, event_id)).fetchone()[0]
-    if declared is not None:
-        final = filing.first_native_final(conn, dict(event, event_id=declared), archived)
-        if final and final["event_id"] == event_id:
-            return None
-    # The transcript position of each proven input decides the order. Receipt times cannot:
-    # a reply may precede its landed receipt and several inputs may share a second.
-    anchor = "json_extract(r.meta_json,'$._input_proof.proof_event_id')"
-    for message in tags.history_query(conn, f"""SELECT e.subject_id,e.happened_at FROM v2_thread_entries e
-            JOIN v2_thread_tags t USING(subject_kind,subject_stream,subject_id)
-            JOIN v2_send_receipts r ON r.to_stream_id=e.subject_stream AND r.request_id=e.subject_id
-            WHERE e.subject_kind='direct_message' AND e.subject_stream=? AND t.target_kind='thread' AND t.target_id=?
-            AND t.retired_at IS NULL AND {anchor}<?
-            GROUP BY e.subject_id ORDER BY MAX({anchor}) DESC""",
-            (stream, identity, event_id), receipt_stream=stream).fetchall():
-        rows = tags.receipt_rows(conn, message["subject_id"], stream).fetchall()
-        # The proof can be recorded on a later copy, but only a copy of the same claim, sender and run counts.
-        claim = winning_claim(conn, rows)
-        rows = [r for r in rows if claim and r["receipt_id"] == claim["receipt_id"] and r["actor_trusted"] == 1
-                and r["actor_stream_id"] == claim["actor_stream_id"] and bound_input_proof(r, birth, generation)]
-        if not any(r["submission_confirmed"] for r in rows):
-            continue
-        source = filing._proven_input(conn, rows, stream, archived, strict=False)
-        final = source and filing.first_native_final(conn, source, archived)
-        if final and final["event_id"] == event_id:
-            late = tags.instant(row["happened_at"]) > tags.instant(message["happened_at"]) + filing.REPLY_WINDOW
-            return None if late else message["subject_id"]
-        if final and final["event_id"] < event_id:
-            break  # Older questions belong to older replies.
-    return None
-
-
-def _input_before_merge(conn, survivor, absorbed, stream, key):
-    """The receipt was accepted on the original Chat, then filed on its survivor."""
-    import thread_native
-    from store import _send_metadata
-    from thread_chat import history_chat
-
-    rows = tags.receipt_rows(conn, key, stream).fetchall()
-    claim = thread_native.winning_claim(conn, rows)
-    if not claim or not isinstance((_send_metadata(claim) or {}).get("_registered_chat"), dict):
-        return None
-    original = thread_native.admission(conn, stream, rows, claim=claim, read_only=True)
-    if not original or original["thread_id"] not in absorbed:
-        return None
-    source = original["thread_id"]
-    target, joined = thread_registry.thread_membership(conn, source)
-    if target != survivor or not 0 < original["assignment_sequence"] < joined:
-        return None
-    # apply_tag redirects automatic filings at write time. A pre-merge tag
-    # moved later, a manual tag, or a second filing cannot prove that path.
-    filing = conn.execute("""SELECT t.set_at,e.created_at FROM v2_thread_tags t
-        JOIN v2_thread_events e ON e.sequence=? AND e.thread_id=? AND e.operation='merged'
-        WHERE t.subject_kind='direct_message' AND t.subject_stream=? AND t.subject_id=?
-        AND t.target_kind='thread' AND t.target_id=? AND t.origin='default' AND t.set_by='daemon'
-        AND t.set_generation IS NULL AND t.retired_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM v2_thread_tags prior WHERE prior.subject_kind=t.subject_kind
-            AND prior.subject_stream=t.subject_stream AND prior.subject_id=t.subject_id AND prior.id!=t.id)
-        AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends WHERE request_id=t.subject_id)""",
-        (joined, source, stream, key, survivor)).fetchone()
-    if not filing:
-        return None
-    merged_at = tags.instant(filing["created_at"])
-    if not tags.instant(claim["created_at"]) < merged_at < tags.instant(filing["set_at"]):
-        return None
-    chat = history_chat(conn, source, stream)
-    if (chat and chat["thread_id"] == source and chat["stream_id"] == stream
-            and chat["generation"] == original["generation"] and chat["spawn_key"] == original["registration"]):
-        return chat
-
-
-def _plus_body(conn, identity, row, *, absorbed=(), combined=False):
-    """Read only an operator's filed claim on a Chat's thread or its proven native turn."""
-    import thread_native
-    from store_work_lanes import _binding_streams_conn
-    from thread_chat import history_chat
-
-    stream, key = row["subject_stream"], row["subject_id"]
-    if row["source_missing"] or stream in _binding_streams_conn(conn, None):
-        return None
-    chat = history_chat(conn, identity, stream)
-    if not chat and absorbed and row["subject_kind"] == "direct_message":
-        chat = _input_before_merge(conn, identity, absorbed, stream, key)
-    if not chat or chat["stream_id"] != stream:
-        return None
-    if row["subject_kind"] == "direct_message":
-        return _plus_input(conn, chat, key, filed_in=identity, combined=combined)
-    event_id = row["pointer"]["event_id"]
-    event = tags.bound_event(conn, event_id)
-    if (not event or event["stream_id"] != stream or not (entry := tags.direct_reply_entry(event))
-            or entry.pointer != row["pointer"]):
-        return None
-    links = conn.execute("""SELECT m.* FROM v2_thread_native_members m JOIN v2_thread_native_finals f USING(event_id)
-        WHERE m.event_id=? AND f.stream=? AND f.thread_id=? AND f.generation=? AND f.event_hash=?
-        ORDER BY m.request_id""", (event_id, stream, identity, chat["generation"], thread_native.body_hash(event))).fetchall()
-    persisted = bool(links)
-    if not links:
-        # A native row that does not match this read is a conflict. Never read around it.
-        if conn.execute("""SELECT 1 FROM v2_thread_native_finals WHERE event_id=?1
-                UNION ALL SELECT 1 FROM v2_thread_native_members WHERE event_id=?1""", (event_id,)).fetchone():
-            return None
-        plan = thread_native.legacy_singleton(conn, identity, event, read_only=True)
-        if not plan:
-            key = _prior_question(conn, identity, row, event, chat["generation"])
-            return entry.text if key and _plus_input(conn, chat, key, answered_in=event["session_created_at"],
-                                                     combined=combined) is not None else None
-        links = [dict(request_id=k, source_event=v[1], source_hash=v[2]) for k, v in plan[3].items()]
-    scope = event["session_created_at"], chat["generation"]
-    for link in links:
-        key = link["request_id"]
-        if _plus_input(conn, chat, key, combined=combined) is None:
-            return None
-        _, source = thread_native._proof(conn, stream, key, scope=scope)
-        if (source is None or source["event_id"] != link["source_event"]
-                or source["session_created_at"] != event["session_created_at"]
-                or thread_native.body_hash(source) != link["source_hash"]):
-            return None
-        # Another Chat's stream or receipt on a saved member contradicts the proven input.
-        if combined and persisted and (link["stream"] != stream
-                                       or link["receipt_id"] != json.loads(source["event_json"]).get("receipt_id")):
-            return None
-    row["reply_to_message_ids"] = [link["request_id"] for link in links]
-    return entry.text
-
-
-def _plus_input(conn, chat, key, *, answered_in=None, filed_in=None, combined=False):
-    """Read a filed claim. For a reply without links it must be confirmed in the session that answered."""
-    from store import _send_lifecycle_marker, _send_metadata
-    from store_work_lanes import _is_composite, _protected
-
-    # A reply still requires its input on the very same original Chat.
-    stream, identity = chat["stream_id"], filed_in or chat["thread_id"]
-    message = conn.execute("""SELECT e.pointer_json,e.detail FROM v2_thread_entries e
-        JOIN v2_thread_tags t USING(subject_kind,subject_stream,subject_id)
-        WHERE e.subject_kind='direct_message' AND e.subject_stream=? AND e.subject_id=?
-        AND t.target_kind='thread' AND t.target_id=? AND t.origin='default' AND t.retired_at IS NULL
-        AND e.source_missing=0""", (stream, key, identity)).fetchone()
-    if not message or tags.live_tags(conn, ("direct_message", stream, key)) != [("thread", identity)]:
-        return None
-    from thread_native import winning_claim
-    rows = tags.receipt_rows(conn, key, stream).fetchall()
-    claim = winning_claim(conn, rows)
-    if (not claim or claim["state"] != "accepted" or claim["delivery"] != "accepted" or claim["actor_trusted"] != 1
-            or not str(claim["actor_stream_id"]).startswith("operator:") or not claim["receipt_id"]):
-        return None
-    birth, generation = _send_lifecycle_marker(_send_metadata(claim) or {}) or (None, None)
-    if (generation != chat["generation"] or not birth or answered_in not in (None, birth)
-            or not (source := _plus_history_source(conn, chat, birth))
-            or _protected(dict(source)) or _is_composite(dict(source))):
-        return None
-    if combined:
-        # A stamp present on the claim or a later copy must name this original Chat.
-        # Receipts that predate stamps carry none and rest on the other proofs.
-        original = dict(stream_id=stream, generation=chat["generation"], thread_id=chat["thread_id"],
-                        registration=chat["spawn_key"])
-        for copy in rows:
-            stamp = (_send_metadata(copy) or {}).get("_registered_chat")
-            if stamp is not None and (not isinstance(stamp, dict)
-                                      or any(stamp.get(field) != value for field, value in original.items())):
-                return None
-    # The first landing is canonical. Interrupted filings point to the claim even after a late receipt.
-    receipt = claim if message["detail"] == "unanswered" else next((r for r in rows if tags.direct_receipt(r)), None)
-    pointer = json.loads(message["pointer_json"])
-    if (not receipt or receipt["actor_stream_id"] != claim["actor_stream_id"] or receipt["receipt_id"] != claim["receipt_id"]
-            or receipt["display_text"] != claim["display_text"] or type(pointer["receipt_rowid"]) is not int
-            or pointer != {"request_id": key, "receipt_rowid": receipt["receipt_rowid"]}):
-        return None
-    if receipt is not claim:
-        proof = json.loads(receipt["meta_json"])["_input_proof"]
-        if (proof["proof_generation"], proof["proof_session_created_at"]) != (generation, birth):
-            return None
-    if answered_in and not receipt["submission_confirmed"]:
-        return None
-    return receipt["display_text"]
-
-
-def _timeline_body(conn, identity, row, *, native_only, absorbed, combined):
-    kind, stream, key = row["subject_kind"], row["subject_stream"], row["subject_id"]
-    if kind == "direct_message":
-        reservation = conn.execute("""SELECT * FROM v2_thread_public_appends
-            WHERE request_id=? AND lead_stream_id=? AND thread_id=?""",
-            (key, stream, identity)).fetchone()
-        if reservation is None:
-            return _plus_body(conn, identity, row, absorbed=absorbed, combined=combined)
-        if native_only:
-            return None
-        for receipt in tags.receipt_rows(conn, key, stream):
-            if (receipt["submission_confirmed"] == 1 and tags.direct_receipt(receipt)
-                    and _matches_reservation(receipt, reservation)):
-                return receipt["display_text"]
-    elif kind == "direct_reply":
-        event_id = row["pointer"].get("event_id")
-        if type(event_id) is not int or str(event_id) != key:
-            return None
-        if not conn.execute("""SELECT 1 FROM v2_thread_public_appends
+        if kind == "direct_message":
+            reservation = conn.execute("""SELECT * FROM v2_thread_public_appends
+                WHERE request_id=? AND lead_stream_id=? AND thread_id=?""", (key, stream, filed)).fetchone()
+            if reservation is None:
+                return turns.body(row)
+            return next((receipt["display_text"] for receipt in tags.receipt_rows(conn, key, stream)
+                         if receipt["submission_confirmed"] == 1 and tags.direct_receipt(receipt)
+                         and _matches_reservation(receipt, reservation)), None)
+        if kind == "direct_reply" and not conn.execute("""SELECT 1 FROM v2_thread_public_appends
                 WHERE reply_event_id=? AND reply_stream_id=? AND lead_stream_id=?
-                AND thread_id=?""", (event_id, stream, stream, identity)).fetchone():
-            return _plus_body(conn, identity, row, combined=combined)
-        if native_only:
-            return None
-        event = tags.bound_event(conn, event_id)
-        if (event is not None and event["stream_id"] == stream
+                AND thread_id=?""", (row["pointer"].get("event_id"), stream, stream, filed)).fetchone():
+            return turns.body(row)
+        event = kind == "direct_reply" and tags.bound_event(conn, row["pointer"]["event_id"])
+        if (event and event["stream_id"] == stream
                 and event["session_created_at"] == row["pointer"].get("session_created_at")):
             entry = tags.direct_reply_entry(event)
             return entry.text if entry else None
-    return None
+
+    return read, turns
 
 
 def reconcile(conn, ledger, args, auth, *, is_standing=None):
