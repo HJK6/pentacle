@@ -2185,7 +2185,8 @@ class Notify(SecretViewNotify):
         selections = list(msg["selections"]) if isinstance(msg.get("selections"), list) else None
         try:
             return await self._apply_answer_payload(question, envelope, text, selections, provenance,
-                                                    request_id, error, source, preflight, recovering_home_answer)
+                                                    request_id, error, source, preflight, recovering_home_answer,
+                                                    _decline_credential(question, msg))
         except ReviewError as exc:
             if not preflight:
                 await self._resume_pending(exc)
@@ -2195,7 +2196,7 @@ class Notify(SecretViewNotify):
                          message="that chat message already answered another question"), None, None, False
 
     async def _apply_answer_payload(self, question, envelope, text, selections, provenance, request_id, error, source,
-                                    preflight, recovering_home_answer):
+                                    preflight, recovering_home_answer, decline_credential_id):
         qid = str(question.get("question_id") or "")
         if str(envelope.get("response_mode") or "") != "free_text":
             # A choice accepts selected values, nonblank text alone, or both.
@@ -2204,7 +2205,7 @@ class Notify(SecretViewNotify):
             question, client, already = await self._answer_choice(
                 question, value=None, selections=selections,
                 custom_text=choice_text, note=None, actor_provenance=provenance, request_id=request_id,
-                decline_credential_id=_decline_credential(question, msg),
+                decline_credential_id=decline_credential_id,
                 answer_source=source, preflight=preflight, recovering_home_answer=recovering_home_answer)
         else:
             if selections:

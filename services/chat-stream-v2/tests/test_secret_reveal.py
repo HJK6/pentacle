@@ -474,7 +474,7 @@ async def test_one_card_per_asker_and_close_prevents_read(simulated, verb):
     assert (await j.ask(qid="q-second"))["type"] == "prompt.error"
     challenge = (await j.open())["challenge"]
     nid = (await j.question())["notification_id"]
-    msg = j.message(type=verb, notification_id=nid, selections=["not_shown"])
+    msg = j.message(type=verb, notification_id=nid, selections=["not_shown"], credential_id="ignored-client-label")
     response = await (j.notify.prompt(msg) if verb == "prompt.answer" else j.notify.notification(msg))
     assert response["type"] == verb + ".ok"
     assert (await j.question())["answer"]["selections"] == ["not_shown"]
