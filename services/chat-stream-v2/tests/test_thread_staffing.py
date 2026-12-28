@@ -129,7 +129,8 @@ def test_staffing_controls(tmp_path, monkeypatch, case):
             await meter(h, 15)
         await drain(h)
         await sweep(h)
-        assert h.inputs_at(SEAT_A) == int(case == "pending")
+        # A lost agent was replaced here before the desk heard of it. The new one still has to read the thread.
+        assert h.inputs_at(SEAT_A) == int(case in ("pending", "rebind"))
         assert not h.inputs_at(SEAT_B)
     _run(tmp_path, journey, front_desk=True)
 

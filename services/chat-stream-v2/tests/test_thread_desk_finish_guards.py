@@ -49,29 +49,25 @@ async def add_reply_duty(h):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case,error", [
-    ("open_point", "thread_close_unsettled.*not filed"),
-    ("unplaced", "thread_close_unsettled.*not placed by the desk"),
-    ("question", "thread_question_pending"),
-    ("promise", "thread_promise_pending"),
-    ("keep_open", "thread_close_unsettled.*kept open"),
-    ("until", "thread_close_unsettled.*kept open until"),
-    ("preview", "thread_show_first"),
-    ("stale_position", "thread_revision_conflict"),
-    ("stale_revision", "thread_revision_conflict"),
-    ("no_lane", "thread_home_lane_required"),
-    ("unknown_reference", "thread_cleanup_unauthorized"),
-])
-async def test_standing_ruling_respects_current_guards(tmp_path, case, error):
-    await check_guard(tmp_path, case, error)
+@pytest.mark.parametrize("case", ["stale_position", "stale_revision"])
+async def test_a_changed_thread_is_not_finished(tmp_path, case):
+    await check_guard(tmp_path, case)
 
 
 @pytest.mark.asyncio
-async def test_standing_ruling_refuses_pending_reply(tmp_path):
-    await check_guard(tmp_path, "reply", "thread_pending_reply")
+@pytest.mark.parametrize("case,code", [("keep_open", "thread_kept_open"), ("until", "thread_kept_open"),
+                                       ("preview", "thread_show_first")])
+async def test_the_operators_own_hold_is_waited_for(tmp_path, case, code):
+    await check_guard(tmp_path, case, waits=code)
 
 
-async def check_guard(tmp_path, case, error):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["open_point", "unplaced", "no_lane", "no_reference", "question", "promise", "reply"])
+async def test_nothing_else_keeps_the_thread_open(tmp_path, case):
+    await check_guard(tmp_path, case, closed=True)
+
+
+async def check_guard(tmp_path, case, *, waits=None, closed=False):
     async with live(tmp_path, preview=case == "preview") as h:
         await desk_input(h, RULING, "Yes. Send a summary and update the lane.")
         await answered(h)
@@ -109,14 +105,20 @@ async def check_guard(tmp_path, case, error):
             position = before["filing_position"]
             assert position != seen["filing_position"]
         revision = "obsolete" if case == "stale_revision" else seen["revision"]
-        reference = "missing" if case == "unknown_reference" else RULING
-        with pytest.raises(ValueError, match=error):
-            await command(h, "place", h.thread, caller=h.desk, expected_revision=revision,
-                          filing_position=position, places=[], review=dict(FINISH, ruling_message_id=reference))
+        review = {key: value for key, value in FINISH.items() if case != "no_reference" or key != "ruling_message_id"}
+        placing = command(h, "place", h.thread, caller=h.desk, expected_revision=revision,
+                          filing_position=position, places=[], review=review)
+        if waits or closed:
+            result = await placing
+            assert (result["outcome"], result.get("wait_code")) == ("closed" if closed else "waiting", waits)
+        else:
+            with pytest.raises(ValueError, match="thread_revision_conflict"):
+                await placing
         await settle()
-        assert (await show(h))["state"] == "open"
-        assert not h.phones.sent
-        assert not [row for row in await updates(h) if row["kind"] == "milestone"]
+        assert (await show(h))["state"] == ("finished" if closed else "open")
+        assert bool(h.phones.sent) == closed
+        if not closed:
+            assert not [row for row in await updates(h) if row["kind"] == "milestone"]
 
 
 @pytest.mark.usefixtures("virtual_submission_clock")

@@ -2,6 +2,7 @@
 
 import json
 
+import agent_stop
 from store_assistant_binding import _seat_conn
 from store_host_transfer import authority_state, transferred_seats
 import store_work_lanes
@@ -87,6 +88,20 @@ def seat_active(conn, stream_id, generation):
             and authority_state(conn, stream_id, generation) is None)
 
 
+def may_act(conn, stream_id, generation):
+    """An agent that is stopped keeps its place until the desk decides, but it reads and answers nothing."""
+    return seat_active(conn, stream_id, generation) and agent_stop.current(conn, stream_id) is None
+
+
+def gone(conn, lead):
+    """Whether nobody can write as this lead any more: there is none, its run has ended or died, or it is stopped.
+
+    One that is closing, moving, out of reach or without allowance may still come back and write."""
+    seat = _seat_conn(conn, lead["stream_id"]) if lead else None
+    return (not lead or not _seat_open(seat, lead["generation"]) or seat["pane_status"] == "pane_dead"
+            or bool(seat.get("presumed_dead_at")) or agent_stop.current(conn, lead["stream_id"]) is not None)
+
+
 def may_take_thread(conn, stream_id, generation):
     """Whoever sets a lead asks this in the same transaction. A run that is on its way out takes no thread.
 
@@ -130,6 +145,8 @@ def qualified_leads(conn, stream):
         LEFT JOIN v2_session_generations g USING(host,session_name) WHERE s.status='open'""")}
     lanes = {row["accountable_thread_id"]: row for row in store_work_lanes.open_accountable_lanes_conn(conn)}
     moved = transferred_seats(conn)
+    stopped = {row[0] for row in conn.execute(
+        "SELECT stream_id FROM v2_routing_integrity WHERE stop_cause IS NOT NULL AND lifted_at IS NULL")}
     result = {}
     for row in conn.execute(_CURRENT + " AND t.stream_id=?", (stream,)).fetchall():
         try:
@@ -142,7 +159,7 @@ def qualified_leads(conn, stream):
         else:
             accepted = _seat_open(seats.get(sid), generation) and (
                 sid not in moved or authority_state(conn, sid, generation) is None)
-        if accepted:
+        if accepted and sid not in stopped:
             result[row["thread_id"]] = lead
     return result
 
@@ -153,8 +170,8 @@ def lead_may_read(conn, actor, generation, thread_id):
         return False
     expected = {"stream_id": actor, "generation": generation}
     if (lane := store_work_lanes.open_accountable_lane_conn(conn, thread_id)) is not None:
-        return store_work_lanes.lane_executor_conn(conn, lane) == expected
-    return current_lead(conn, thread_id) == expected and seat_active(conn, actor, generation)
+        return store_work_lanes.lane_executor_conn(conn, lane) == expected and may_act(conn, actor, generation)
+    return current_lead(conn, thread_id) == expected and may_act(conn, actor, generation)
 
 
 def handoff_in_flight(conn, stream_id, generation):

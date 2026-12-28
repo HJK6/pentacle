@@ -129,8 +129,7 @@ async def test_explicit_preview_dismiss_recover_and_replay(tmp_path):
             await send(h, tap(card))
         hidden = await state(h)
         assert hidden["proposal"]["dismissed"] and "hold" not in hidden
-        with pytest.raises(ValueError, match="thread_show_first"):
-            await cleanup(h, h.desk)
+        assert (await cleanup(h, h.desk))["wait_code"] == "thread_show_first"
         with pytest.raises(ValueError, match="thread_revision_conflict"):
             await send(h, tap(card, key="stale"))
         restored = await suggest(h)
@@ -198,8 +197,8 @@ async def test_new_admission_invalidates_card_even_before_lead_filing(tmp_path):
             await send(h, tap(card))
         assert (await show(h))["state"] == "open"
         await answered(h)
-        with pytest.raises(ValueError, match="messages not saved"):
-            await suggest(h)
+        # Nobody has saved it yet. That no longer stops the close, the desk takes it over.
+        assert (await suggest(h))["kind"] == "close"
 
 
 @pytest.mark.asyncio
@@ -286,10 +285,9 @@ async def test_current_desk_registers_show_first_before_any_placement(tmp_path):
         status = await command(h, "status", h.thread, caller=h.desk)
         assert status["review"] is None
         assert "proposal" not in await state(h)
-        with pytest.raises(ValueError, match="thread_show_first"):
-            await cleanup(h, h.desk)
-        with pytest.raises(ValueError, match="thread_show_first"):
-            await reviewed(h, h.desk, review=FINISH)
+        assert (await cleanup(h, h.desk))["wait_code"] == "thread_show_first"
+        waits = await reviewed(h, h.desk, review=FINISH)
+        assert (waits["outcome"], waits["wait_code"]) == ("waiting", "thread_show_first")
         assert (await suggest(h))["kind"] == "close"
 
 
@@ -337,8 +335,6 @@ async def test_home_cutover_reserves_both_dispatches_through_exact_final(tmp_pat
         assert set(due["home_dispatch_ids"]) == {"linked", "unbound"}
         assert h.thread not in {item["thread_id"] for item in due["threads"] + due["unknown"]}
         assert not await notice_rows(h) and not await review_notices(h)
-        with pytest.raises(ValueError, match="home_discussion_answer_required"):
-            await cleanup(h, h.desk)
         with pytest.raises(ValueError, match="home_discussion_answer_required"):
             await command(h, "lead.clear", h.thread, caller=h.desk)
         def settle_home(c):
@@ -439,8 +435,6 @@ async def test_missing_card_is_a_private_obligation_until_actual_ask(tmp_path):
                 "or authorized question holder. Pick one destination.") in notice["body"]
         assert "prompt ask" not in notice["body"]
         assert await state(h) == {"question_ids": []}
-        with pytest.raises(ValueError, match="thread_question_required"):
-            await cleanup(h, h.desk)
         h.db.create_agent_question(origin_thread_id=h.thread, envelope={
             "question_id": "choose", "dedup_key": "choose", "producer_stream_id": h.source[0],
             "producer_session_generation": h.source[1], "title": "Where?", "body": "Choose a place.",

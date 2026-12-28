@@ -16,11 +16,12 @@ from test_thread_overlap import restart
 from test_thread_points import index, lookup, numbers, spec
 from test_thread_record import enable, opened
 from test_thread_registry import OPERATOR, command
-from test_thread_review import UNSETTLED, now_at, reviewed, rolling_on, switch
+from test_thread_review import now_at, reviewed, rolling_on, switch
 from test_thread_status import update
 from test_thread_status_enforcement import notice_rows, provider_event
 import thread_status_reminders as reminders
 from thread_filing import ThreadLedgerFiling
+from thread_items import items
 from thread_status import SOURCE_FIELDS
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -56,21 +57,18 @@ async def save(h, source):
 
 
 async def file_and_place(h, point):
-    with pytest.raises(ValueError, match=UNSETTLED + ".*not filed"):
-        await finish(h, "unfiled")
     await update(h, "file", [{"kind": "filing", "point": point, "home": spec()}])
-    with pytest.raises(ValueError, match=UNSETTLED + ".*not placed"):
-        await finish(h, "unplaced")
     assert (await reviewed(h, h.desk, now_at()))["placed"]
 
 
 async def settle_point(h, source):
-    with pytest.raises(ValueError, match=UNSETTLED + ".*messages not saved"):
-        await finish(h, "pending")
+    assert source in await pending(h)
     point = await save(h, source)
+    assert source not in await pending(h)
     assert [item["point"] for item in await lookup(h, source=source)] == [point]
     await file_and_place(h, point)
     assert (await finish(h, "done"))["state"] == "finished"
+    assert "file" not in await items(h)
 
 
 @pytest.mark.parametrize("rolling", [False, True])

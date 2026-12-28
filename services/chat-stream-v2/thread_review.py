@@ -19,6 +19,7 @@ QUIET = timedelta(hours=3)
 INVALID = "thread_place_invalid"
 UNSETTLED = "thread_close_unsettled"
 UNAUTHORIZED = "thread_ledger_unauthorized"
+NOTHING_DUE = "No threads are due."
 STREAM = re.compile(r"[^\s:]+:[^\s]+")
 # Seats the release checks spawn. Sends to them are not the operator's attention.
 TEST_CHAT = re.compile(r"[^:]+:(?:v2-)?fleet-smoke-")
@@ -292,8 +293,7 @@ def _left(conn, ledger, identity, actor, record, started, now):
 
 def due(conn, ledger, args, role, actor, now=None):
     """Computed from the desk's record, the operator's message times and the coverage rows."""
-    from thread_direct import audience
-    from thread_status import TRANSPORT_FIELDS, _history
+    from thread_status import TRANSPORT_FIELDS
 
     if role != "desk":
         raise ValueError(UNAUTHORIZED)
@@ -303,7 +303,22 @@ def due(conn, ledger, args, role, actor, now=None):
         return thread_review_events.preview(conn, ledger)
     if set(args) - TRANSPORT_FIELDS:
         raise ValueError(INVALID)
-    now = now or datetime.now(timezone.utc)
+    import thread_staffing
+
+    # A thread that waits for the desk is due whether or not reviews are on, and it comes first.
+    tasks = thread_staffing.due(conn, ledger, actor)
+    result = _due(conn, ledger, actor, now or datetime.now(timezone.utc))
+    if tasks:
+        lines = [item["text"] for item in tasks]
+        result["text"] = "\n".join(lines if result["text"] == NOTHING_DUE else [*lines, result["text"]])
+    return {"tasks": tasks, **result}
+
+
+def _due(conn, ledger, actor, now):
+    from thread_direct import audience
+    from thread_status import _history
+    import thread_review_events
+
     if thread_review_events.enabled(conn):
         return thread_review_events.due(conn, ledger, actor, now)
     covered = _coverage(conn)
@@ -344,4 +359,4 @@ def due(conn, ledger, args, role, actor, now=None):
     lines = [f"{item['thread_id']} {item['reason']} {item['title']}" for item in threads]
     lines += [f"{item['thread_id']} missed {item['missing_action']} {item['source']['subject_id']}" for item in missed]
     lines += [f"{item['thread_id']} unknown {item['title']}" for item in unknown]
-    return {"threads": threads, "missed": missed, "unknown": unknown, "text": "\n".join(lines) or "No threads are due."}
+    return {"threads": threads, "missed": missed, "unknown": unknown, "text": "\n".join(lines) or NOTHING_DUE}

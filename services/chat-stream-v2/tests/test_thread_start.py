@@ -330,7 +330,7 @@ def test_competing_clients_and_changed_intent(tmp_path, monkeypatch):
                 h.composite.thread_ledger = h.ledger
                 await return_due(h.composite)
                 alert, = await notices(h)
-                assert f"thread show {identity} " in alert["body"]
+                assert f"thread finish {identity} " in alert["body"]
                 sequence = await bind(h, identity)
                 await return_due(h.composite)
                 _, notice = await notices(h)

@@ -62,6 +62,46 @@ def thread_report_work(db, sources, assignments=None, *, busy=False):
                 yield key, False
 
 
+def thread_report_facts(db, sources, assignments=None):
+    """Why each report of these threads is still open. One publication can have several reasons.
+
+    `card` marks a verdict that a consumed question card may already have settled. Only the question store knows."""
+    assignments = assignments or {}
+
+    def fact(origin, publication, kind, card=False):
+        stored = db.execute("SELECT title FROM assets WHERE stream_id=? AND asset_id=?", publication[:2]).fetchone()
+        return dict(thread_id=origin, stream_id=publication[0], asset_id=publication[1], revision=publication[2],
+                    title=stored and stored[0], kind=kind, card=card)
+
+    for origin in sorted(set(sources) | {key[0] for key in assignments}):
+        sending = {tuple(row) for row in db.execute("""SELECT stream_id,asset_id,revision FROM report_submits
+            WHERE delivery='pending' AND json_extract(receipt,'$.origin_thread_id')=?""", (origin,))}
+        found = [fact(origin, key, "submitting") for key in sorted(sending)]
+        for row in db.execute("SELECT * FROM assets WHERE origin_thread_id=?", (origin,)):
+            key = (row["stream_id"], row["asset_id"], row["revision"])
+            if key not in sending and db.execute("""SELECT 1 FROM report_submits WHERE delivery='pending'
+                    AND stream_id=? AND asset_id=? AND revision=? LIMIT 1""", key).fetchone():
+                found.append(fact(origin, key, "submitting"))
+            doc = review.document(row)
+            if doc is None:
+                if row["review_status"] == "pending_review":
+                    found.append(fact(origin, key, "verdict", card=True))
+                    if any(entry["sent_revision"] is None and entry["author"] == "operator"
+                           for entry in review.entries(db, review.row_key(row))):
+                        found.append(fact(origin, key, "unsent"))
+                continue
+            state = review.Review(db, row, doc).snapshot(True)
+            sent = [entry for comment in state["comments"] for entry in (comment, *comment["replies"])
+                    if entry["sent_revision"] is not None]
+            for kind, holds in (("verdict", state["left"]), ("comments", sent), ("unsent", any(state["unsent"].values()))):
+                if holds:
+                    found.append(fact(origin, key, kind))
+        for item in found:
+            work = report_work_id(item["stream_id"], item["asset_id"], item["revision"])
+            if assignments.get((origin, work), origin) in sources:
+                yield item
+
+
 DEFAULT_DB_PATH = Path.home() / ".local/share/pentacle-stream/assets.db"
 DB_PATH_ENV = "PENTACLE_STREAM_ASSETS_DB"
 REVIEW_STATUSES = frozenset({"pending_review", "changes_requested", "approved"})
@@ -459,6 +499,10 @@ class AssetStore:
                     return None
                 cards.append(key)
         return cards
+
+    def thread_report_facts(self, sources, assignments=None):
+        with self._lock:
+            return list(thread_report_facts(self._conn, sources, assignments))
 
     def review_snapshot(self, record, operator):
         with self._lock:

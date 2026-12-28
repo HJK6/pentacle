@@ -703,7 +703,9 @@ def _settle(conn, row):
             _notify(conn, row, tuple(successor.values()), "yours",
                     f"Thread {row['thread_id']} is yours now. Continue from the handoff. Waiting messages follow this one. "
                     f"Read the whole conversation with {_whole(row['thread_id'])} "
-                    f"and its status with agent-orch thread-ledger thread status {row['thread_id']} --json")
+                    f"and its status with agent-orch thread-ledger thread status {row['thread_id']} --json\n"
+                    "Save every decision with its source. When the discussion is over, save its outcome with the source "
+                    "and done: true.")
         return True
     claim = _claim(conn, row)
     if lead == source and _alive(conn, source) and (not claim or claim["status"] == "closed"):

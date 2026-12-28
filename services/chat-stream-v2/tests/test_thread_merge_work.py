@@ -9,6 +9,7 @@ from test_thread_record import APPEND, PENDING, STATUS, opened, rpc, show
 from test_thread_wake import decide
 from test_thread_work_notice import BODY, bind, drain, notices, setup
 from thread_reply_duty import return_due
+from thread_items import items
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
@@ -45,8 +46,8 @@ def test_split_validates_the_complete_set_and_routes_reassigned_work(tmp_path, m
             await split(h, target, "bad", seat(h, SEAT_B))
         desk = seat(h, SEAT_A)
         plan = await split(h, target, "split", desk)
-        items = {item["work_id"]: item for item in plan["work_tags"]}
-        one, two = items["request:first"], items["request:second"]
+        work = {item["work_id"]: item for item in plan["work_tags"]}
+        one, two = work["request:first"], work["request:second"]
         assert one["thread_id"] == h.thread and two["thread_id"] == target
         for bad in (None, [], [one], [one, one], [one, dict(two, thread_id="other")],
                     [one, dict(two, work_id="request:ghost")]):
@@ -65,7 +66,7 @@ def test_split_validates_the_complete_set_and_routes_reassigned_work(tmp_path, m
             page = await rpc(h, PENDING, thread_id=identity, request_id="pending")
             assert [r["request_id"] for r in page["pending"]] == [expected]
             with pytest.raises(VerbError, match="thread_pending_reply"):
-                await decide(h, identity, "finish", "early", evidence="too soon")
+                await decide(h, identity, "retire", "early")
         await bind(h, SENDER)
         await return_due(h.composite)
         rows = await notices(h)
@@ -161,13 +162,15 @@ def test_split_assigns_open_question_and_report_independently(tmp_path, monkeypa
             assert card["origin_thread_id"] == report["origin_thread_id"] == origin
             assert card["handler"]["stream_id"] == SEAT_B and report["handler"]["stream_id"] == SENDER
             with pytest.raises(VerbError, match="thread_question_pending"):
-                await decide(h, target, "finish", "early", evidence="pending")
+                await decide(h, target, "retire", "early")
             await review(assets, "review.set", review_status="approved")
             await h.queue.drain_once(force=True)
             assert (await decide(h, origin, "finish", "finish", evidence="resolved"))["state"] == "finished"
             await answer(notify)
             await h.queue.drain_once(force=True)
             assert h.inputs_at(SEAT_B) == 1 and (await status(notify))["state"] == "consumed"
+            assert (await decide(h, target, "finish", "last", evidence="resolved"))["state"] == "finished"
+            assert not await items(h)
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -206,8 +209,8 @@ def test_split_fences_linked_report_feedback_and_pending_receipts(tmp_path, monk
             assert (await call(assets, "review.get", actor(h, SENDER)))["error_code"] == "asset_unauthorized"
             assert (await call(assets, "review.get", actor(h)))["type"] == "asset.review.get.ok"
             assert (await decide(h, origin, "finish", "finish", evidence="resolved"))["state"] == "finished"
-            with pytest.raises(VerbError, match="thread_(question|report)_pending"):
-                await decide(h, target, "finish", "unfinished", evidence="pending")
+            assert not await items(h)  # The report went with the other thread, and so does its feedback on the way.
+            assert (await decide(h, target, "finish", "unfinished", evidence="pending"))["wait_code"] == "thread_report_pending"
             await h.queue.drain_once(force=True)
             assert h.inputs_at(SEAT_B) == 1 and not h.inputs_at(SENDER)
 
@@ -304,8 +307,8 @@ def test_unassigned_merge_alert_and_pending_pages(tmp_path, monkeypatch):
         await drain(h)
         assert h.inputs_at(SEAT_A) == 1
         with pytest.raises(VerbError, match="thread_pending_reply"):
-            await decide(h, target, "finish", "premature", evidence="original still pending")
-        assert f"thread show {target} " in (await notices(h))[0]["body"]
+            await decide(h, target, "retire", "premature")
+        assert f"thread finish {target} " in (await notices(h))[0]["body"]
         await rpc(h, APPEND, thread_id=target, request_id="second", input="separate item")
         await return_due(h.composite)
         await drain(h)

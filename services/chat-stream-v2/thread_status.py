@@ -8,7 +8,10 @@ import sqlite3
 
 from _shared.advisor_rule import OPERATOR_ORIGIN
 from retention import RetentionError
+import store_work_lanes
+import thread_composite
 import thread_direct
+import thread_duties
 import thread_home
 import thread_leads
 import thread_organization as organization
@@ -118,9 +121,10 @@ def _validate(changes):
                 raise ValueError(INVALID)
             key = None
             texts = ()
-        elif kind == "progress" and fields in ({"result", "next", "owner"}, {"outcome"}):
+        elif kind == "progress" and (fields in ({"result", "next", "owner"}, {"outcome"})
+                                     or fields == {"outcome", "done"} and change["done"] is True and change.get("source")):
             key = ("progress",)
-            texts = fields
+            texts = fields - {"done"}
         else:
             raise ValueError(INVALID)
         for field in texts:
@@ -144,7 +148,7 @@ def _require_current_lead(conn, identity, actor, generation):
     # Check custody before exposing any target-specific errors. A different
     # seat receives the same refusal for an absent, open or closed thread.
     if (not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity)
-            or not thread_leads.seat_active(conn, actor, generation)):
+            or not thread_leads.may_act(conn, actor, generation)):
         raise ValueError(UNAUTHORIZED)
     try:
         if (thread_leads.current_lead(conn, identity) != {"stream_id": actor, "generation": generation}
@@ -174,11 +178,34 @@ def _authorize_read_scope(conn, identity):
         raise ValueError(UNAUTHORIZED)
 
 
+def desk_stands_in(conn, ledger, identity, actor, generation):
+    """The desk acts for an open thread nobody leads, see `thread_leads.gone`, and that has no change of agent on its way."""
+    from thread_replace import pending as replacing
+
+    if (thread_duties.desk(conn, ledger) != {"stream_id": actor, "generation": generation}
+            or registry._show(conn, ledger.composite_stream, identity)["state"] != "open" or replacing(conn, identity)):
+        return False
+    lane = store_work_lanes.open_accountable_lane_conn(conn, identity)
+    leads = (thread_leads.current_lead(conn, identity), lane and store_work_lanes.lane_executor_conn(conn, lane))
+    return all(thread_leads.gone(conn, lead) for lead in leads)
+
+
 def authorize_write(conn, ledger, identity, role, actor, generation):
     registry.require_enabled(conn)
-    if role != "seat":
+    if role == "desk":
+        _authorize_read_scope(conn, identity)
+        current = registry._show(conn, ledger.composite_stream, identity)
+        # After a finish the desk saves as long as something of this thread is still on its list.
+        if (current["state"] == "finished" and current["canonical_thread_id"] == identity
+                and thread_duties.rows(conn, ledger.composite_stream, identity)
+                and thread_composite._sources(conn, ledger, identity)[0] == identity):
+            return
+        if not desk_stands_in(conn, ledger, identity, actor, generation):
+            raise ValueError(UNAUTHORIZED)
+    elif role != "seat":
         raise ValueError(UNAUTHORIZED)
-    _require_current_lead(conn, identity, actor, generation)
+    else:
+        _require_current_lead(conn, identity, actor, generation)
     if organization.require_home_filing_scope(conn, ledger, identity, actor, generation, role=role)[0] != identity:
         raise ValueError(UNAUTHORIZED)
 
@@ -562,6 +589,9 @@ def update(conn, ledger, args, role, actor, generation):
             or tags.REASON_CONTROL.search(key)):
         raise ValueError(INVALID)
     digest = _validate(args["changes"])
+    done = any("done" in change for change in args["changes"])
+    if done and role != "seat":
+        raise ValueError(UNAUTHORIZED)
     prior = conn.execute("""SELECT * FROM v2_thread_status_batches
         WHERE thread_id=? AND retry_key=?""", (identity, key)).fetchone()
     if prior:
@@ -589,7 +619,7 @@ def update(conn, ledger, args, role, actor, generation):
             continue
         if change["kind"] == "filing":
             continue
-        fact = {key: value for key, value in change.items() if key != "home"}
+        fact = {key: value for key, value in change.items() if key not in ("home", "done")}
         source = fact.get("source")
         if source is not None:
             # A thread merged into this one keeps its own facts. Nothing is written across.
@@ -635,6 +665,9 @@ def update(conn, ledger, args, role, actor, generation):
                   _json(frontier), _json(changes)))
     filed = points.save(conn, ledger, identity, key, actor, generation, args["changes"], facts,
                         [*records, *changes], saved_at)
+    if done:
+        import thread_staffing
+        thread_staffing.require_task(conn, identity, thread_staffing.DONE)
     return _receipt(identity, {"first_sequence": first, "last_sequence": last}, filed)
 
 

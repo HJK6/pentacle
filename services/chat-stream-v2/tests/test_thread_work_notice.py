@@ -351,9 +351,6 @@ def test_only_operator_can_drop_the_exact_security_stopped_request(tmp_path, mon
             await rpc(h, ANSWER, seat(h, SENDER), **fields)
         with pytest.raises(VerbError, match="thread_reply_invalid"):
             await rpc(h, ANSWER, **dict(fields, dispatch_id="invalid"))
-        with pytest.raises(VerbError, match="thread_pending_reply"):
-            await decide(h, h.thread, "finish", "blocked-close", evidence="Checked")
-
         result = await rpc(h, ANSWER, **fields)
         assert result["state"] == "dropped" and not result["duplicate"]
         assert (await status(h, saved))["state"] == "dropped" and not await pending(h)
@@ -487,8 +484,8 @@ def test_one_desk_alert_survives_resolution_of_the_first_request_and_later_arriv
         await drain(h)
         assert h.inputs_at(SEAT_A) == 1
         alert, = await notices(h)
-        assert f"Thread {h.thread} needs an assignee." in alert["body"]
-        assert "first" not in alert["body"] and BODY not in str(alert)
+        assert "needs you." in alert["body"] and h.thread in alert["body"]
+        assert " first " not in alert["body"] and BODY not in str(alert)
         await bind(h, SEAT_B)
         await return_due(h.composite)
         await drain(h)

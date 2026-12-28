@@ -928,6 +928,11 @@ def test_thread_stays_open_while_the_duty_is(tmp_path, monkeypatch, acknowledged
     async def body(h, client):
         from sessions import VerbError
         await held(h, client, acknowledged)
+        if action == "thread.finish":
+            # The finish does not wait for the lead. The main chat has its message back at once.
+            assert (await rpc(h, action, thread_id=h.thread))["state"] == "finished"
+            assert await returned(h) == "thread_finished"
+            return
         with pytest.raises(VerbError, match="thread_pending_reply"):
             await rpc(h, action, thread_id=h.thread)
         shown = await rpc(h, "thread.show", thread_id=h.thread)

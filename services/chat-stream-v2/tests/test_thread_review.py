@@ -16,6 +16,7 @@ from test_thread_post_wire import daemon
 from test_thread_registry import OPERATOR, command
 from test_thread_status import input_source, read, update
 from test_thread_status_enforcement import desk_input, finish_turn, notice_rows, provider_event
+from thread_items import items
 
 UNSETTLED = "thread_close_unsettled"
 
@@ -153,83 +154,90 @@ async def test_only_the_current_desk_places_what_it_has_seen(tmp_path):
         assert (await command(h, "place", h.thread, caller=replacement, **args))["placed"] is True
 
 
+async def close(h, desk, path, key="done"):
+    revision = (await command(h, "show", h.thread))["revision"]
+    if path == "cleanup":
+        return await cleanup(h, desk, key=key)
+    if path == "retire":
+        return await command(h, "retire", h.thread, request_id=key, reason="Dropped", expected_revision=revision)
+    return await command(h, "finish", h.thread, request_id=key, reason="Done", evidence="Seen", expected_revision=revision)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["legacy", "governed", "cleanup", "parked"])
-async def test_every_finish_is_refused_until_the_thread_is_settled(tmp_path, path):
+async def test_retiring_is_refused_until_the_thread_is_settled(tmp_path):
     async with daemon(tmp_path) as h:
         desk = await checked(h)
-        await filed_lane(h, desk)
 
-        async def finish():
+        async def retire():
             await answered(h)
-            if path == "cleanup":
-                return await cleanup(h, desk)
-            if path == "governed":
-                revision = (await command(h, "show", h.thread))["revision"]
-                return await command(h, "retire", h.thread, request_id="done", reason="Dropped",
-                                     expected_revision=revision)
-            revision = (await command(h, "show", h.thread))["revision"]
-            return await command(h, "finish", h.thread, request_id="done", reason="Done", evidence="Seen",
-                                 expected_revision=revision)
+            return await close(h, desk, "retire")
 
         source = await input_source(h, "ask", "One thing")
         # Answered, and not yet classified between a precheck and the finish.
         with pytest.raises(ValueError, match=UNSETTLED + ".*messages not saved ask"):
-            await finish()
+            await retire()
         point, = numbers(await update(h, "ask", [{"kind": "decision", "choice": "One", "source": source}]))
+        with pytest.raises(ValueError, match=UNSETTLED + f".*not filed P{point}"):
+            await retire()
+        await update(h, "file", [{"kind": "filing", "point": point, "home": spec()}])
+        with pytest.raises(ValueError, match=UNSETTLED + f".*not placed by the desk spec:{SPEC}"):
+            await retire()
+        await reviewed(h, desk, now_at(), keep_open_until="2099-01-01T00:00:00Z")
+        with pytest.raises(ValueError, match=UNSETTLED + ".*kept open until 2099"):
+            await retire()
+        await reviewed(h, desk, now_at(), keep_open=False)
+        assert (await retire())["state"] == "finished"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["operator", "cleanup", "parked"])
+async def test_every_finish_gives_the_desk_what_is_not_settled(tmp_path, path):
+    async with daemon(tmp_path) as h:
+        desk = await checked(h)
+        await filed_lane(h, desk)
+        source = await input_source(h, "ask", "One thing")
+        point, = numbers(await update(h, "ask", [{"kind": "decision", "choice": "One", "source": source}]))
+        await input_source(h, "later", "Another thing")
+        await answered(h)
         if path == "parked":
             revision = (await command(h, "show", h.thread))["revision"]
             await command(h, "park", h.thread, request_id="park", reason="Wait", due_at="2099-01-01T00:00:00Z",
                           expected_revision=revision)
-        with pytest.raises(ValueError, match=UNSETTLED + f".*not filed P{point}"):
-            await finish()
-        if path == "parked":
-            revision = (await command(h, "show", h.thread))["revision"]
-            await command(h, "reopen", h.thread, request_id="reopen", reason="Go", expected_revision=revision)
-            await command(h, "lead.set", h.thread, stream=h.source[0])
-        await update(h, "file", [{"kind": "filing", "point": point, "home": spec()}])
-        with pytest.raises(ValueError, match=UNSETTLED + f".*not placed by the desk spec:{SPEC}"):
-            await finish()
-        await reviewed(h, desk, now_at(), keep_open_until="2099-01-01T00:00:00Z")
-        with pytest.raises(ValueError, match=UNSETTLED + ".*kept open until 2099"):
-            await finish()
-        await reviewed(h, desk, now_at(), keep_open=False)
-        assert (await finish())["state"] == "finished"
+        assert (await close(h, desk, path))["state"] == "finished"
+        left = await items(h)
+        assert set(left) == {"file"} and json.loads(left["file"]["source_ids"]) == ["later", f"P{point}"]
 
 
 @pytest.mark.asyncio
-async def test_unfiled_legacy_finish_runs_the_same_check(tmp_path):
+async def test_only_a_checked_thread_leaves_something_to_save(tmp_path):
     async with daemon(tmp_path) as h:
         await checked(h)
         await input_source(h, "ask", "One thing")
-        with pytest.raises(ValueError, match=UNSETTLED):
-            await command(h, "finish", h.thread)
-        assert (await command(h, "show", h.thread))["state"] == "open"
         with pytest.raises(ValueError, match="thread_close_check_disable_first"):
             await switch(h, tags.STATUS_ENFORCEMENT, "off")
         # Only the named trial thread is checked, and off checks none.
+        await answered(h)
         await switch(h, tags.CLOSE_CHECK, "thr-" + "0" * 32)
-        assert (await command(h, "finish", h.thread))["state"] == "finished"
+        assert (await command(h, "finish", h.thread))["state"] == "finished" and not await items(h)
+        revision = (await command(h, "show", h.thread))["revision"]
+        await command(h, "reopen", h.thread, request_id="again", reason="Go on", expected_revision=revision)
+        await switch(h, tags.CLOSE_CHECK, h.thread)
+        assert (await command(h, "finish", h.thread))["state"] == "finished" and set(await items(h)) == {"file"}
 
 
 @pytest.mark.asyncio
-async def test_counting_off_or_check_off_refuses_nothing(tmp_path):
+async def test_with_counting_off_nothing_is_left_to_save(tmp_path):
     async with daemon(tmp_path) as h:
         await checked(h)
         await input_source(h, "ask", "One thing")
+        await answered(h)
 
         def counting_off(conn):
             with conn:
                 tags_row = (tags.STATUS_ENFORCEMENT, "off")
                 conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", tags_row)
         await h.store.submit(counting_off)
-        assert (await command(h, "finish", h.thread))["state"] == "finished"
-        await command(h, "reopen", h.thread)
-        await switch(h, tags.STATUS_ENFORCEMENT, "on")
-        with pytest.raises(ValueError, match=UNSETTLED):
-            await command(h, "finish", h.thread)
-        await switch(h, tags.CLOSE_CHECK, "off")
-        assert (await command(h, "finish", h.thread))["state"] == "finished"
+        assert (await command(h, "finish", h.thread))["state"] == "finished" and not await items(h)
         for value in ("on,off", "thr-1", "", "maybe"):
             with pytest.raises(ValueError, match="thread_setting_invalid"):
                 await switch(h, tags.CLOSE_CHECK, value)
@@ -344,9 +352,6 @@ async def test_merge_waits_for_both_sides_and_keeps_every_origin(tmp_path):
         fresh = await input_source(h, "fresh", "After the merge")
         await answered(h)
         assert [item["source"]["subject_id"] for item in (await read(h, caller=auth(h.source)))["pending"]] == ["fresh"]
-        with pytest.raises(ValueError, match=UNSETTLED):
-            await command(h, "finish", survivor, request_id="done", reason="Done", evidence="Seen",
-                          expected_revision=(await command(h, "show", survivor))["revision"])
         await update(h, "fresh", [{"kind": "idea", "text": "C", "source": fresh, "home": spec()}])
         await reviewed(h, desk, now_at())
 
@@ -577,8 +582,8 @@ async def test_evidence_that_cannot_be_read_refuses_and_is_unknown(tmp_path, mon
             result = await command(h, "due", caller=desk)
             assert h.thread in {item["thread_id"] for item in result["unknown"]}
         assert (await command(h, "show", h.thread))["state"] == "open"
-        with pytest.raises(ValueError, match=UNSETTLED + ".*not filed P2"):
-            await command(h, "finish", h.thread)
+        assert (await command(h, "finish", h.thread))["state"] == "finished"
+        assert json.loads((await items(h))["file"]["source_ids"]) == ["P2"]
         assert h.thread not in {item["thread_id"] for item in (await command(h, "due", caller=desk))["unknown"]}
 
 

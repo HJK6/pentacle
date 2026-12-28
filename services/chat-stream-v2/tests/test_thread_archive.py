@@ -2,21 +2,24 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 import test_send_semantics
 import thread_archive
+import thread_replace
+import thread_tags as tags
 from reconciler import SessionReconciler
 from sessions import VerbError
 from store import Store
 from test_advisor_rule_forward import operator
-from test_assistant_composite_addressing import HOST, SEAT_B, SENDER, _run
+from test_assistant_composite_addressing import HOST, SEAT_A, SEAT_B, SENDER, _run
 from test_question_contract_d3 import _ask
 from test_seat_busy_background import FIXTURES
-from test_thread_answer import answer, assigned, seat, ANSWER
-from test_thread_assets import ask, enable as enable_assets, publish, services, setup
+from test_thread_answer import assigned, seat
+from test_thread_assets import enable as enable_assets, services
 from test_thread_direct import prepare
 from test_thread_overlap import restart
 from test_thread_record import enable, opened, rpc
@@ -283,7 +286,7 @@ def test_what_waits_after_the_request_holds_the_close_until_it_is_settled(tmp_pa
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_a_question_outside_the_thread_blocks_the_archive_too(tmp_path, monkeypatch):
+def test_an_agent_with_a_question_of_its_own_stays_until_it_is_settled(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
@@ -291,8 +294,10 @@ def test_a_question_outside_the_thread_blocks_the_archive_too(tmp_path, monkeypa
         h.ledger.questions_path = str(tmp_path / "notifications.db")
         async with services(h, tmp_path) as (notify, _), desk(h, tmp_path, monkeypatch) as d:
             assert (await notify.prompt({**_ask("q-own", producer=SEAT_B), "_auth_context": seat(h)}))["type"] == "prompt.ask.ok"
-            await refused(d.web, await show(d.web, identity), "thread_question_pending")
-            assert not d.closed and await owed(h) == 0
+            # The question ends with its agent, so it is not the thread that waits for it but the close.
+            item = await show(d.web, identity)
+            assert await archive(d.web, item) == done(item, "closing")
+            assert not d.closed and await owed(h) == 1
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -350,40 +355,21 @@ def test_an_owed_close_survives_a_restart_and_ends_only_that_agent(tmp_path, mon
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_an_unanswered_message_blocks_the_archive_and_history_stays(tmp_path, monkeypatch):
+def test_an_unanswered_message_passes_to_the_desk_and_history_stays(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
-        _, saved, sequence = await assigned(h)
+        _, saved, _ = await assigned(h)
         async with desk(h, tmp_path, monkeypatch) as d:
             item = await show(d.web, saved["thread_id"])
-            assert await refused(d.web, item, "thread_pending_reply") == "A message on this thread still waits for its answer."
-            assert not d.closed and await owed(h) == 0
-            await rpc(h, ANSWER, seat(h), request_id="final", **answer(saved, sequence))
-            item = await show(d.web, saved["thread_id"])
-            # The refused request left nothing behind, so its key can be used again.
             assert await archive(d.web, item) == done(item, "closed")
+            row, = await h.store.read_feature(lambda conn: conn.execute(
+                "SELECT source_id,state,due_at,label FROM v2_assistant_owed").fetchall())
+            assert row["source_id"] == f"{saved['thread_id']}:request:{saved['request_id']}" and row["state"] == "open"
+            assert row["due_at"] and row["label"].startswith("Answer the message: Question")
             for client in (d.web, d.phone):
                 page = await client.rpc("thread_ledger.timeline", thread=saved["thread_id"], full=True)
-                assert {"Question", "Answer"} <= {e.get("text") for e in page["entries"]}, page["entries"]
-
-    _run(tmp_path, journey, front_desk=True)
-
-
-@pytest.mark.parametrize("kind", ["question", "report"])
-def test_an_open_question_or_report_blocks_the_archive(tmp_path, monkeypatch, kind):
-    monkeypatch.chdir(tmp_path)
-
-    async def journey(h):
-        async with setup(h, tmp_path, monkeypatch) as (identity, notify, assets):
-            if kind == "question":
-                assert (await notify.prompt(ask(h, identity)))["type"] == "prompt.ask.ok"
-            else:
-                assert (await assets.asset(publish(h, identity)))["type"] == "asset.publish.ok"
-            async with desk(h, tmp_path, monkeypatch) as d:
-                item = await show(d.web, identity)
-                reason = await refused(d.web, item, "thread_" + kind + "_pending")
-                assert "still waits for" in reason and not d.closed
+                assert "Question" in {e.get("text") for e in page["entries"]}, page["entries"]
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -394,14 +380,10 @@ def test_a_running_model_change_withdraws_the_offer_and_blocks_the_archive(tmp_p
     async def journey(h):
         identity = await led(h)
 
-        def guard(_, thread):
-            if thread == identity:
-                raise ValueError("thread_replacement_pending")
-
         async with desk(h, tmp_path, monkeypatch) as d:
             item = await show(d.web, identity)
-            monkeypatch.setattr(thread_archive, "thread_replace", SimpleNamespace(
-                guard=guard, pending=lambda _, thread: thread == identity or None))
+            change = {"deadline": tags.timestamp(datetime.now(timezone.utc) + timedelta(minutes=1))}
+            monkeypatch.setattr(thread_replace, "pending", lambda _, thread: change if thread == identity else None)
             assert "archive_protocol" not in await show(d.web, identity)
             assert "changing its agent" in await refused(d.web, item, "thread_replacement_pending")
             assert not d.closed
@@ -424,5 +406,34 @@ def test_only_the_operator_gets_the_offer_and_the_request(tmp_path, monkeypatch)
             for changes in ({"expected_lead": {}}, {"expected_revision": ""}, {"extra": True}):
                 await refused(d.web, item, "thread_archive_request_invalid", **changes)
             assert not d.closed
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("who", ["operator", "desk", "lead"])
+def test_the_record_of_the_stop_names_who_finished_the_thread(tmp_path, monkeypatch, who):
+    from test_thread_record import APPEND
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        identity = await led(h)
+        async with desk(h, tmp_path, monkeypatch) as d:
+            if who == "operator":
+                await archive(d.web, await show(d.web, identity))
+            elif who == "desk":
+                await rpc(h, "thread.finish", seat(h, SEAT_A), thread_id=identity, reason="Settled")
+            else:
+                await enable(h)
+                await rpc(h, APPEND, thread_id=identity, request_id="close", input="Close this and yourself")
+                await rpc(h, "thread.finish", seat(h, SEAT_B), thread_id=identity, reason="Settled",
+                          operator_source="close", final="All done.")
+            assert d.closed == [NAME] and await status(h) == "closed" and await owed(h) == 0
+            row = await h.store.read_feature(lambda conn: tuple(conn.execute(
+                "SELECT actor_kind,closed_by,auth_kind FROM v2_close_audit WHERE stream_id=?", (SEAT_B,)).fetchone()))
+        assert row[1].startswith("operator:") == (who == "operator")
+        assert row == {"operator": ("operator", row[1], "operator_authenticated"),
+                       "desk": (h.sessions.assistant.manager_kind, SEAT_A, "token_verified"),
+                       "lead": ("self", SEAT_B, "token_verified")}[who]
 
     _run(tmp_path, journey, front_desk=True)

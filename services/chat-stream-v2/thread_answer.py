@@ -8,6 +8,7 @@ import thread_reply_duty as duty
 
 import thread_composite as composite
 import thread_direct
+import thread_duties
 import thread_home_route
 import thread_lead_publish as publish
 import thread_leads
@@ -15,6 +16,7 @@ import thread_lifecycle
 import thread_record as record
 import thread_registry as registry
 import thread_replace
+import thread_status
 import thread_tags as tags
 import thread_work
 import thread_work_notice
@@ -44,6 +46,28 @@ def _may_work(conn, writer, identity, stream, key):
     thread_replace.guard_input(conn, registry.canonical_thread_id(conn, identity), stream, key)
 
 
+def _standing(conn, ledger, writer, identity, key=None, *, settling=False):
+    """The assignment this writer works under, or None.
+
+    What passed to the desk at a finish stays with it. Otherwise the lead works, or the desk while nobody leads."""
+    assignment = thread_leads.current_assignment(conn, identity, key, settling=settling)
+    assigned, changed = thread_work.owner(conn, identity, "request:" + key) if key else (identity, 0)
+    thread, joined = registry.thread_membership(conn, assigned)
+    if key and any(thread_duties.taken(conn, ledger.composite_stream, source, "operator_message", key)
+                   for source in {identity, thread}):
+        allowed = thread_duties.desk(conn, ledger) == writer
+    elif assignment and all(assignment[name] == value for name, value in writer.items()):
+        return assignment if thread_leads.may_act(conn, **writer) else None
+    else:
+        allowed = thread_status.desk_stands_in(conn, ledger, thread, *writer.values())
+    if not allowed:
+        return None
+    thread_status._authorize_read_scope(conn, thread)
+    last = conn.execute(f"""SELECT max(sequence) FROM v2_thread_events WHERE thread_id=?
+        AND operation IN ('lead_set','lead_cleared',{thread_lifecycle.STATE_EVENTS})""", (thread,)).fetchone()[0]
+    return dict(writer, assignment_sequence=max(changed, joined, last))
+
+
 def _request(conn, ledger, args, auth, *, final=False):
     writer = publish.writer(auth)
     fields = ("dispatch_id", "state", "message", "stay_active_reason", "reply_set") if final else ("limit", "after_key")
@@ -53,8 +77,8 @@ def _request(conn, ledger, args, auth, *, final=False):
     if request == key or type(sequence) is not int or not 0 < sequence <= record.SAFE_INTEGER:
         raise ValueError("thread_request_invalid")
     registry.require_enabled(conn)
-    assignment = thread_leads.current_assignment(conn, identity, key, settling=final)
-    if assignment != dict(writer, assignment_sequence=sequence) or not thread_leads.seat_active(conn, **writer):
+    assignment = _standing(conn, ledger, writer, identity, key, settling=final)
+    if assignment != dict(writer, assignment_sequence=sequence):
         raise ValueError("thread_lead_unverified")
     source, saved, assigned = _source(conn, ledger, identity, key)
     _may_work(conn, writer, assigned, source.stream, key)
@@ -223,10 +247,13 @@ def pending(conn, ledger, args, auth):
     writer = publish.writer(auth)
     thread = composite._identity(args)
     saved_after, delegated_after = _cursor(args.get("cursor"))
-    assignment = thread_leads.current_assignment(conn, thread, settling=True)
-    if (not assignment or any(assignment[k] != v for k, v in writer.items())
-            or not thread_leads.seat_active(conn, **writer) or thread_replace.barred(conn, *writer.values())):
+    assignment = _standing(conn, ledger, writer, thread, settling=True)
+    desk = thread_duties.desk(conn, ledger) == writer
+    if (not assignment and not (desk and thread_duties.rows(conn, ledger.composite_stream, thread))
+            or thread_replace.barred(conn, *writer.values())):
         raise ValueError("thread_lead_unverified")
+    # The desk has its own list for the main chat, and an agent's chat has no saved request to answer.
+    leads = assignment and assignment == thread_leads.current_assignment(conn, thread, settling=True)
     limit = thread_replace.input_limit(conn, registry.canonical_thread_id(conn, thread))
     groups = {}
 
@@ -242,8 +269,8 @@ def pending(conn, ledger, args, auth):
     for row in rows:
         origin = row["stream_id"][7:]
         key = row["input_request_id"]
-        binding = thread_leads.current_assignment(conn, origin, key, settling=True)
-        if not binding or binding != dict(writer, assignment_sequence=binding["assignment_sequence"]):
+        binding = _standing(conn, ledger, writer, origin, key, settling=True)
+        if not binding:
             continue
         source, route, assigned = _source(conn, ledger, origin, key)
         if limit is not None and _position(conn, source.stream, key) > limit:
@@ -251,7 +278,7 @@ def pending(conn, ledger, args, auth):
         if composite._admission_proven(conn, route, source):
             add("saved", origin, binding, route, tags.live_tags(conn, ("operator_message", source.stream, key)))
     stream = ledger.composite_stream
-    held = [] if delegated_after is None else conn.execute(f"""SELECT d.message_id,r.rowid
+    held = [] if delegated_after is None or not leads else conn.execute(f"""SELECT d.message_id,r.rowid
         {duty.open_inputs()} AND {duty.HELD} AND d.thread_id=? AND r.rowid>?
         ORDER BY r.rowid LIMIT ?""", (stream, thread, delegated_after, PAGE)).fetchall()
     if held:
@@ -265,7 +292,7 @@ def pending(conn, ledger, args, auth):
             for (kind, origin, seq, stream, actor, labels), revisions in groups.items()]
     after = [rows[-1]["event_id"] if len(rows) == PAGE else None, held[-1][1] if len(held) == PAGE else None]
     result = dict(thread_id=thread, reply_sets=sets, next_cursor=None if after == [None, None] else after)
-    if args.get("cursor") is None:
+    if leads and args.get("cursor") is None:
         import thread_native
         import thread_reconciliation
         group = thread_native.pending(conn, thread, writer)
@@ -276,9 +303,51 @@ def pending(conn, ledger, args, auth):
     return result
 
 
+def _answer_direct(conn, ledger, args, auth):
+    """The desk answers a message to an agent's chat that passed to it at a finish, in the record of the thread.
+
+    The answer settles exactly this message. The chat stays closed and the thread as it is."""
+    import thread_native
+
+    writer = publish.writer(auth)
+    identity, request = record._fields(args, "original_request_id", "stream", "state", "message")
+    key, chat = thread_direct._key(args.get("original_request_id")), args.get("stream")
+    message = record.text(args.get("message"))
+    if request == key or args.get("state") != "final" or not isinstance(chat, str) or not chat:
+        raise ValueError("thread_reply_invalid")
+    registry.require_enabled(conn)
+    effective = registry.canonical_thread_id(conn, identity)
+    if thread_duties.desk(conn, ledger) != writer or not any(
+            thread_duties.taken(conn, ledger.composite_stream, source, "direct_message", key, chat)
+            for source in {identity, effective}):
+        raise ValueError("thread_lead_unverified")
+    thread_status._authorize_read_scope(conn, effective)
+    source = composite.ThreadSource(ledger, effective, key)
+    thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (ledger.composite_stream, effective)).fetchone()
+    try:
+        stored = publish.record(conn, stream=source.stream, thread=thread, writer=writer, message=message,
+                                key="thread-answer-direct:" + json.dumps([chat, key], separators=(",", ":")), destination=source)
+    except ValueError as exc:
+        if str(exc) == "assistant_publication_idempotency_conflict":
+            raise ValueError("thread_reply_conflict") from exc
+        raise
+    if not stored["duplicate"]:
+        subject = ("direct_message", chat, key)
+        credited, unanswered = thread_native.credit(conn, effective, final=stored["event_id"], members={subject})
+        if subject not in credited:
+            # Without its proof the answer would settle nothing. The caller's transaction takes it back.
+            raise ValueError("thread_ledger_source_unavailable" if subject in unanswered else "thread_request_settled")
+        tags.apply_tag(conn, tags.publication_entry(conn, stored, event=stored["event"]), ("thread", effective), "add",
+                       origin="publish", actor=writer["stream_id"], generation=writer["generation"], preserve_source=True)
+    return dict(thread_id=identity, request_id=request, original_request_id=key, stream=chat, state="answered",
+                **publish.receipt(stored))
+
+
 def answer(conn, ledger, args, auth, *, delegated=False):
     if not delegated and args.get("state") == "dropped":
         return _drop(conn, ledger, args, auth)
+    if not delegated and "stream" in args:
+        return _answer_direct(conn, ledger, args, auth)
     registry.require_enabled(conn)
     writer = publish.writer(auth)
     state = args.get("state")
@@ -354,7 +423,7 @@ def answer(conn, ledger, args, auth, *, delegated=False):
         if delegated and not routing._member_answered_conn(conn, stream, anchor):
             classified = routing._classified_set_digest([tags.tag_text(t) for t in targets])
         current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (ledger.composite_stream, effective)).fetchone()
-        if not current or (current["state"] != "open" and not thread_lifecycle.scheduled_deferral(conn, effective)):
+        if not current or (current["state"] not in ("open", "finished") and not thread_lifecycle.scheduled_deferral(conn, effective)):
             raise ValueError("thread_transition_invalid")
     thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (ledger.composite_stream, identity)).fetchone()
     try:

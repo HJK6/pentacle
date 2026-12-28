@@ -524,6 +524,10 @@ def desk_cleanup(conn, ledger, action, args, role, actor, generation):
         ruling_thread = identity if action in {"thread.finish", "thread.park"} else None
         if not _operator_reference(conn, ledger, reference, actor, thread_id=ruling_thread):
             raise ValueError("thread_cleanup_unauthorized")
+    return open_owed(conn, stream, sources)
+
+
+def open_owed(conn, stream, sources):
     # Publication-only promises have no input IDs. Preserve both forms in
     # place and return identifiers only, never private labels or content.
     return [row[0] for row in conn.execute("""

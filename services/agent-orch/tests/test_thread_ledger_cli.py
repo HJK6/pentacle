@@ -129,6 +129,15 @@ def test_publish_parser_supports_repeated_tag(tail):
       "--review-json", '{"kind":"question","reason":"Which version?"}'], "thread.place",
      {"thread_id": "key", "expected_revision": "abc", "filing_position": "1.0", "places": [],
       "review": {"kind": "question", "reason": "Which version?"}}),
+    (["thread", "finish", "key", "--reason", "All settled"], "thread.finish", {"thread_id": "key", "reason": "All settled"}),
+    (["thread", "finish", "key", "--operator-source", "input", "--final", "Done.", "--covers", "direct_message", "fixture:seat", "a",
+      "--covers", "direct_message", "fixture:seat", "b"], "thread.finish",
+     {"thread_id": "key", "operator_source": "input", "final": "Done.",
+      "members": [["direct_message", "fixture:seat", "a"], ["direct_message", "fixture:seat", "b"]]}),
+    (["thread", "lead", "set", "key", "--stream", "fixture:seat", "--ready-for", "ready-1", "--reference", "tell-1"],
+     "thread.lead.set", {"thread_id": "key", "stream": "fixture:seat", "key": "ready-1", "reference": "tell-1"}),
+    (["thread", "answer", "key", "a", "--stream", "fixture:seat", "--message", "Done"], "thread.answer.v2",
+     {"thread_id": "key", "original_request_id": "a", "stream": "fixture:seat", "message": "Done", "state": "final"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []

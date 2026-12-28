@@ -1,4 +1,4 @@
-"""Whether the operator's newest message to a seat still waits for a final answer.
+"""Whether the operator's newest message to a seat still waits for a final answer, or a thread for its agent.
 
 `Sessions` asks just before an unforced close kills a seat, under the lifecycle lock an operator
 send also takes. It reads only stored facts, so a restart changes nothing.
@@ -46,17 +46,17 @@ def _mismatched(conn, stream, birth):
             and _first(conn, "event_id", f"{ENDED} AND json_extract(event_json,'$.raw.subtype')='identity_mismatch'", stream, birth, 0))
 
 
-def unanswered(conn, stream, generation):
+def unanswered(conn, stream, generation, skip=()):
     """`{"request_id", "reason"}` of the newest operator message without a final answer, else None.
 
     Answered means the seat's transcript holds the message, and later a final answer of the same
     transcript, or for Cursor the end of its turn. One final can answer several messages, so an answered
-    newest message settles the older ones. A message that was not delivered is passed over.
+    newest message settles the older ones. A message that was not delivered is passed over, like those in `skip`.
     """
     scope = _history_lifecycle_conn(conn, stream, None)
     if scope[0] is None or scope[1] != generation:
         return None  # The close's own generation fence decides.
-    seen = set()
+    seen = set(skip)
     # Receipts of a current generation are never archived.
     for (request,) in conn.execute("SELECT request_id FROM v2_send_receipts WHERE to_stream_id=? AND actor_trusted=1 "
                                    "AND actor_stream_id LIKE 'operator:%' ORDER BY rowid DESC", (stream,)).fetchall():
@@ -94,4 +94,19 @@ class CloseWaiting:
 
     async def ask(self, stream, generation):
         """Read on the writer: it must agree with the lifecycle lock, and only the writer pairs the archive."""
-        return await self.store.submit(lambda conn: unanswered(conn, stream, generation))
+        def read(conn):
+            import thread_duties
+            import thread_native
+            import thread_staffing
+
+            settled = set()
+            while waiting := unanswered(conn, stream, generation, settled):
+                request = waiting["request_id"]
+                # The last words of a lead that closes its thread are no final of its transcript, but they answer.
+                if not (thread_native.answered(conn, stream, request) or thread_duties.handed_over(conn, stream, request)):
+                    break
+                settled.add(request)
+            thread = None if waiting else thread_staffing.lead_exit(conn, stream, generation)
+            return waiting if not thread else {"request_id": thread, "reason": (
+                f"This agent leads thread {thread}, so it stays open. Finish the thread or give it a new agent first.")}
+        return await self.store.submit(read)

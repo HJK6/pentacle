@@ -144,7 +144,7 @@ async def test_a_failed_card_or_push_leaves_the_finish_alone(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["off", "operator", "refused"])
+@pytest.mark.parametrize("case", ["off", "operator", "waiting"])
 async def test_who_and_what_is_notified(tmp_path, case):
     async with daemon(tmp_path) as h:
         desk, phones = await prepared(h, on=case != "off")
@@ -152,13 +152,10 @@ async def test_who_and_what_is_notified(tmp_path, case):
             revision = (await command(h, "show", h.thread))["revision"]
             await command(h, "finish", h.thread, request_id="own", reason="Done", evidence="Seen",
                           expected_revision=revision, caller=OPERATOR)
-        elif case == "refused":
-            await switch(h, tags.CLOSE_CHECK, "on")
-            from test_thread_status import input_source
-            await input_source(h, "ask", "Not saved")
-            await answered(h)
-            with pytest.raises(ValueError, match="thread_close_unsettled"):
-                await cleanup(h, desk)
+        elif case == "waiting":
+            from test_thread_review import reviewed
+            await reviewed(h, desk, keep_open=True)
+            assert (await cleanup(h, desk))["wait_code"] == "thread_kept_open"
         else:
             await cleanup(h, desk)
         await settle()

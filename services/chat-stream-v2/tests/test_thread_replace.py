@@ -1032,9 +1032,7 @@ def test_uncertain_ownership_holds_input_until_the_desk_settles_it(tmp_path, mon
         # Ending the thread now would leave an agent that nobody decides about.
         with pytest.raises(ValueError, match=replace.PENDING):
             await command(h, "lead.clear", tid)
-        revision = (await command(h, "show", tid))["revision"]
-        with pytest.raises(ValueError, match=replace.PENDING):
-            await command(h, "finish", tid, request_id="done", reason="Done", evidence="Answered", expected_revision=revision)
+        assert (await command(h, "finish", tid, request_id="done", reason="Done"))["wait_code"] == replace.PENDING
 
         monkeypatch.setattr(h.sessions, "_close_locked", close)
         if winner == "old":
@@ -1091,11 +1089,13 @@ def test_only_one_replacement_of_a_thread_runs(tmp_path, monkeypatch):
         await reach(h, tid, "confirming")
         other = await hand_over(h, client, lead["stream_id"], "other")
         assert other["error_code"] == "thread_replace_required", other
-        for action, args in (("lead.clear", {}), ("park", dict(request_id="park", reason="Later", due_at="2099-01-01T00:00:00Z")),
-                             ("finish", dict(request_id="done", reason="Done", evidence="Answered"))):
+        for action, args in (("lead.clear", {}), ("park", dict(request_id="park", reason="Later", due_at="2099-01-01T00:00:00Z"))):
             revision = {} if action == "lead.clear" else dict(expected_revision=(await command(h, "show", tid))["revision"])
             with pytest.raises(ValueError, match=replace.PENDING):
                 await command(h, action, tid, **args, **revision)
+        # A finish waits for the replacement instead, and is tried again by itself.
+        waits = await command(h, "finish", tid, request_id="done", reason="Done")
+        assert (waits["state"], waits["wait_code"]) == ("open", replace.PENDING)
         assert pane.created == 2 and (await row(h, tid))["state"] == "confirming"
 
     journey(tmp_path, monkeypatch, body)

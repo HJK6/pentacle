@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import json
 
 import thread_direct
+import thread_duties
 import thread_home
 import thread_leads as leads
 import thread_registry as registry
@@ -69,9 +70,16 @@ def _public(conn, ledger, origin, item=None):
     return effective
 
 
-def _handler(conn, ledger, identity):
+def _handler(conn, ledger, identity, item=None):
+    """Whoever has this item now. Without one it is about new work, which only the current lead can start."""
     if thread_home.protected(conn, identity):
         return thread_home.handler(conn, ledger, ledger.composite_stream, identity)
+    if item is None:
+        return lead_of(conn, identity)
+    return thread_duties.holder(conn, ledger, identity, thread_duties.of(item), origin=item.get("origin_thread_id"))
+
+
+def lead_of(conn, identity):
     lead = leads.current_lead(conn, identity)
     if (lead and leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity)
             and not thread_direct.reserved_name(lead["stream_id"])
@@ -161,9 +169,11 @@ def read_handler(conn, ledger, origin, auth, *, item, allow_lead=True, feedback_
     if feedback_write:
         current = conn.execute(registry.CURRENT + " AND t.thread_id=?",
                                (ledger.composite_stream, effective)).fetchone()
-        if not current or current["state"] == "finished":
+        # What passed to the desk at the finish can still be worked on. Everything else stays as it was.
+        if not current or current["state"] == "finished" and not thread_duties.passed(
+                conn, ledger.composite_stream, effective, thread_duties.of(item)):
             raise ValueError(DENIED)
-    handler = _handler(conn, ledger, effective)
+    handler = _handler(conn, ledger, effective, item)
     if role == "seat" and (not allow_lead or handler != {"stream_id": actor, "generation": generation}):
         raise ValueError(DENIED)
     return effective, handler
@@ -197,7 +207,7 @@ async def answer_handler(ledger, origin, item):
     if not ledger or not ledger.available:
         return None
     try:
-        return await ledger.write(lambda conn: _handler(conn, ledger, _public(conn, ledger, origin, item)))
+        return await ledger.write(lambda conn: _handler(conn, ledger, _public(conn, ledger, origin, item), item))
     except ValueError:
         # Inaccessible provenance is never permission to tell the author.
         return None
@@ -234,6 +244,6 @@ def refresh_notice(conn, ledger, kind, tell_id, body, owner):
         if conn.execute(_UNATTEMPTED_NOTICES + " AND n.notice_id=?", (prior_recipient, tell_id)).fetchone():
             # Another recovery may already have enqueued for a newer binding.
             effective = _public(conn, ledger, owner["origin_thread_id"], owner)
-            if _handler(conn, ledger, effective) == {"stream_id": target, "generation": generation}:
+            if _handler(conn, ledger, effective, owner) == {"stream_id": target, "generation": generation}:
                 _readdress(conn, row, target, owner)
         return dict(row)

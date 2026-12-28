@@ -1,6 +1,7 @@
 """Decisions attached to the registry's immutable state events."""
 
-from datetime import datetime, timezone
+from contextlib import AsyncExitStack
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 
@@ -208,6 +209,8 @@ def _request_json(action, args):
     names = ("thread_id", "request_id", "expected_revision", "reason", "evidence",
              "due_at", "return_event", "successor_id", "survivor_id",
              "expected_survivor_revision", "ruling_id", "ruling_message_id", "work_tags")
+    if action == "thread.finish":
+        names += ("expected_lead", "operator_source", "final", "members")
     if action == "thread.answer.v2":
         names += ("original_request_id", "dispatch_id", "state")
     fields = {key: args[key] for key in names if key in args}
@@ -518,3 +521,175 @@ def settle_return(conn, item, actor, generation, reason):
         decision.update(action="restore_defer", restored_wake_id=item["wake_id"], missing_reason=True,
                         retains_staffing=_scheduled(conn, item))
         _write(conn, identity, "parked", decision, "daemon", None)
+
+
+# -- the one finish ------------------------------------------------------------
+
+#: How long a finish waits before it looks again. A message in transit has its receipt within this time.
+TRANSIT = timedelta(seconds=30)
+
+
+class Wait(Exception):
+    """The finish has to wait for something that ends by itself or by the operator."""
+
+    def __init__(self, code, retry_at=None):
+        super().__init__(code)
+        self.code, self.retry_at = code, retry_at
+
+
+def finish(conn, ledger, intent, actor, review):
+    """Finish a thread for the desk, for its lead or for the operator. Everything that still waits becomes the desk's.
+
+    The caller owns the locks and the transaction. `actor` holds role, actor and generation, already verified, and
+    `review` the facts of the review lock. A finish that has to wait writes only its task and returns `wait_code`."""
+    from thread_direct import audience
+    from thread_organization import _operator_reference, open_owed
+    from thread_registry import _show, canonical_thread_id, thread_source_ids
+    import thread_archive
+    import thread_duties
+    import thread_home
+    import thread_leads as leads
+    import thread_public_append
+    import thread_staffing
+
+    identity, stream, action = intent["thread_id"], ledger.composite_stream, "thread.finish"
+    writer, generation = actor["actor"], actor["generation"]
+    args = {key: value for key, value in intent.items() if key not in ("actor", "wait_code", "retry_at")}
+    if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
+        raise ValueError("thread_id_invalid")
+    thread_home.require_ordinary(conn, identity)
+    if audience(conn, identity) is not None:
+        raise ValueError("thread_direct_unauthorized")
+    _text(args.get("request_id"), "thread_request_id_invalid")
+    current = _show(conn, stream, identity, questions_path=ledger.questions_path)
+    current["open_owed_ids"] = open_owed(conn, stream, thread_source_ids(conn, identity))
+    if replay(conn, identity, action, args, writer, generation):
+        return current
+    if canonical_thread_id(conn, identity) != identity:
+        raise ValueError("thread_merged")
+    lead = leads.current_lead(conn, identity)
+    if args.get("expected_revision") != current["revision"] or "expected_lead" in args and args["expected_lead"] != lead:
+        raise ValueError("thread_revision_conflict")
+    if current["state"] == "finished":
+        return current
+    reason = _text(args.get("reason"), "thread_reason_required")
+    thread_public_append.desk_cleanup_sources(conn, ledger, identity)
+    # The desk needs no ruling to finish. One that it names has to be real, or the record would claim it.
+    if (ruling := args.get("ruling_message_id")) is not None and not (isinstance(ruling, str) and _operator_reference(
+            conn, ledger, ruling, writer, thread_id=identity)):
+        raise ValueError("thread_cleanup_unauthorized")
+    try:
+        _require_quiet(conn, identity, review, consent=actor["role"] == "operator")
+    except Wait as wait:
+        intent = {**args, "actor": actor, "wait_code": wait.code, "retry_at": wait.retry_at and tags.timestamp(wait.retry_at)}
+        task = thread_staffing.require_task(conn, identity, thread_staffing.FINISH, intent=intent)
+        return {**current, "task_id": task, "wait_code": wait.code, "retry_at": intent["retry_at"]}
+    decision = {"action": action, "expected_revision": args["expected_revision"], "reason": reason}
+    if evidence := args.get("evidence") or args.get("operator_source"):
+        decision["evidence"] = evidence
+    if ruling:
+        decision["ruling_message_id"] = ruling
+    left = thread_duties.gather(conn, ledger, current, review, final=args.get("final"), members=args.get("members"))
+    if left and not ledger.composite.enabled:
+        raise ValueError(left[0].refusal)  # Without an assistant nobody could take it.
+    # Before the event, which ends the assignment that names the agent.
+    thread_archive.record(conn, args["request_id"], identity, writer, args["expected_revision"], lead)
+    thread_duties.release_lanes(conn, identity, writer, generation, args["request_id"])
+    sequence = _write(conn, identity, "finished", decision, writer, generation, action=action, args=args)
+    owed = thread_duties.transfer(conn, ledger, identity, left)
+    thread_staffing.finish_task(conn, identity, sequence)
+    return {**_show(conn, stream, identity, questions_path=ledger.questions_path), "duties": owed,
+            "open_owed_ids": current["open_owed_ids"]}
+
+
+def _require_quiet(conn, identity, review, *, consent):
+    """The few things a finish waits for. The operator's own confirmed Delete is stronger than an earlier hold."""
+    from thread_native import unfiled_sends
+    from thread_registry import thread_source_ids
+    from thread_review import _kept_open, _record
+    from thread_review_events import job
+    import thread_replace
+
+    soon = datetime.now(timezone.utc) + TRANSIT
+    if change := thread_replace.pending(conn, identity):
+        raise Wait(thread_replace.PENDING, min(soon, max(tags.instant(change["deadline"]), datetime.now(timezone.utc))))
+    if review["busy"]:
+        raise Wait("thread_review_busy", soon)
+    if any(item["kind"] in ("submitting", "unsent") for item in review["reports"]):
+        raise Wait("thread_report_pending", soon)
+    sources = thread_source_ids(conn, identity)
+    if conn.execute("""SELECT 1 FROM v2_chat_send_fences WHERE thread_id IN (SELECT value FROM json_each(:ids))
+            UNION ALL SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id IN (SELECT value FROM json_each(:ids))""",
+            {"ids": json.dumps(sources)}).fetchone():
+        raise Wait("thread_pending_reply", soon)
+    # A send without its receipt can still arrive. Later than this it is the desk's to find out.
+    for thread, _, _, attempts in unfiled_sends(conn):
+        if thread in sources and tags.instant(attempts[0]["created_at"]) + TRANSIT > datetime.now(timezone.utc):
+            raise Wait("thread_pending_reply", soon)
+    if consent:
+        return
+    record, row = _record(conn, identity), job(conn, identity)
+    if _kept_open(record):
+        raise Wait("thread_kept_open", record["keep_open_until"] and tags.instant(record["keep_open_until"]))
+    if row and row["show_first"]:
+        raise Wait("thread_show_first")
+
+
+async def close(ledger, intent, auth, *, authorize=None, admit=None):
+    """The way into `finish` for every caller: the locks, the review facts, one transaction, then the notice.
+
+    `authorize(conn)` returns role, actor and generation. `admit(conn)` runs first in the transaction."""
+    import thread_duties
+    import thread_finish_notice
+    import thread_leads as leads
+    import thread_registry as registry
+
+    identity = intent.get("thread_id")
+    if authorize is None:
+        def authorize(conn):
+            return ledger._authorize(conn, "thread.finish", auth)
+
+    def scope(conn):
+        role, actor, generation = authorize(conn)
+        sources = registry.thread_source_ids(conn, identity)
+        return ({"role": role, "actor": actor, "generation": generation}, leads.current_lead(conn, identity),
+                sources, thread_work.assignments(conn, sources, "report"))
+
+    if not isinstance(identity, str):
+        raise ValueError("thread_id_invalid")
+    sessions = getattr(ledger.server, "sessions", None)
+    assets = getattr(getattr(ledger.server, "notify", None), "report_assets", None)
+    if ledger.filing is not None:
+        await ledger.filing.tick()  # A final that has arrived is credited before anything passes to the desk.
+    bound = await ledger.store.read_feature(scope)
+    finished = []
+
+    def commit(conn):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if admit:
+                admit(conn)
+            if scope(conn) != bound:
+                raise ValueError("thread_revision_conflict")
+            before = _latest_state(conn, identity)
+            result = finish(conn, ledger, intent, bound[0], facts)
+            if bound[0]["role"] != "operator" and "duties" in result:
+                thread_finish_notice.record(conn, ledger, result, before, bound[0]["actor"], bound[0]["generation"], finished)
+            return result
+
+    async with AsyncExitStack() as stack:
+        if bound[1] and sessions is not None:
+            await stack.enter_async_context(sessions._lifecycle_lock(*sessions.split(bound[1]["stream_id"])))
+        facts = await thread_duties.review_facts(stack, assets, *bound[2:])
+        result = await ledger.write(commit, settle_on_cancel=True)
+    for notice in finished:
+        thread_finish_notice.announce(ledger, notice)
+    return result
+
+
+async def repeat(ledger, intent):
+    """Try a finish again that had to wait. `intent` is what its task stored, with the actor verified then.
+
+    A thread that changed since raises `thread_revision_conflict`. That is for the desk to decide again."""
+    actor = intent["actor"]
+    return await close(ledger, intent, None, authorize=lambda conn: (actor["role"], actor["actor"], actor["generation"]))

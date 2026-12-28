@@ -51,10 +51,8 @@ def test_durable_return_change_cancel_and_retire(tmp_path):
             await command(h, "defer", identity, **(original | {"due_at": "2099-01-02"}))
         with pytest.raises(ValueError, match="thread_revision_conflict"):
             await command(h, "defer", identity, **(original | {"request_id": "stale"}))
-        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
-            await command(h, "finish", identity, caller=auth(h))
         with pytest.raises(ValueError, match="thread_revision_conflict"):
-            await command(h, "finish", identity)
+            await command(h, "finish", identity, expected_revision=first["revision"])
         assert await command(h, "show", identity) == parked
 
         changed = await decision(h, "defer", identity, "changed", due_at="2099-02-01")
@@ -78,8 +76,6 @@ def test_durable_return_change_cancel_and_retire(tmp_path):
         assert retired["resolution"]["reason"] == "Operator decision"
         assert await tick("2099-03-02") == []
         await decision(h, "reopen", identity, "reopen-retired")
-        with pytest.raises(ValueError, match="thread_finish_evidence_required"):
-            await decision(h, "finish", identity, "no-evidence")
         finished = await decision(h, "finish", identity, "finish", evidence="receipt:one")
         assert finished["resolution"]["evidence"] == "receipt:one"
     run(tmp_path, body)
