@@ -412,6 +412,11 @@ class AccountRuntime:
                 value=json.loads(value) if isinstance(value,str) else value
                 return bool(value and value.get('alias')==alias)
             return await self.store.submit(retained)
+        if str(key or "").startswith("thread-replace:"):
+            # The desk's own stored choice, which was authorized with the operation.
+            row=await self.store.submit(lambda c:c.execute(
+                "SELECT target_json FROM v2_thread_replacements WHERE spawn_key=? AND state='starting'",(key,)).fetchone())
+            return bool(row and json.loads(row[0]).get("account")==alias)
         # Authority restoration freezes the complete spawn payload before dispatch.
         if actor=="daemon:scheduler" and str(key or "").startswith("authority-restore:"):
             def retained(c):

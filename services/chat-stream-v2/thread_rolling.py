@@ -25,6 +25,7 @@ import thread_promises
 import thread_public_append
 import thread_record
 import thread_registry as registry
+import thread_replace
 import thread_review as review
 import thread_review_events as events
 import thread_status as status
@@ -275,6 +276,7 @@ def _ready(conn, ledger, identity, actor, report_error, *, preserve_owed=False, 
     """The visible preview and its commit use the same strict checks, for both merge sides."""
     if not coverage.scoped(conn, ledger, identity, ("open",)) or not coverage.activation(conn):
         raise ValueError(coverage.UNAVAILABLE)
+    thread_replace.guard(conn, identity)
     sources = thread_public_append.desk_cleanup_sources(conn, ledger, identity)
     events.guard_home(conn, ledger, sources)
     for source in sources:

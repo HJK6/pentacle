@@ -38,7 +38,8 @@ Afterwards the owner can choose any of the following.
    working credential unnecessarily.
 2. **Prepare the daemon host.** Follow [Quick start](README.md#quick-start):
    clone, select the latest stable release with its block (stop and tell the
-   owner if it reports that none is published), then Node.js 22.x (22.18 or later), Python 3.11+,
+   owner if it reports that none is published), then Node.js 22.x (22.18 or later), Python 3.11+ for the daemon,
+   Python 3.13 for the Web build,
    tmux, dependencies and provider paths. Use a
    private workspace outside this checkout. Read the selected version’s README.
    For Claude, have the owner review the folder trust prompt in that workspace.
@@ -79,11 +80,11 @@ Afterwards the owner can choose any of the following.
    Configure an endpoint the device can reach and issue its single-use link on
    the daemon host using `services/chat-stream-v2/tools/mobile_enrollment_cli.py`.
    Read [network access](docs/REMOTE_AUTH.md) before changing the listener.
-6. **Verify real use.** Confirm the daemon stays running. For each requested
-   client, create a session on `local`, send a short message and observe the
-   provider reply in the actual terminal or mobile transcript. If local Threads
-   is unavailable on 2.0.0, report the browser check as blocked. Passing unit
-   tests or launching a window alone does not establish a connected setup.
+6. **Verify real use.** Confirm the daemon stays running. On Web, select
+   **Threads → New thread**, choose a provider and model, then select
+   **Start thread**. Send a short message and wait for a reply. Reload the
+   page and reopen the thread to check its history. On each other requested
+   client, start a session on `local` and confirm a reply in that client.
    Do not repeat the repository's full test suites just to install the app.
    The final `bin/pentacle doctor --live` check creates and closes a short
    provider conversation. Use `--config`, `--daemon-url` and

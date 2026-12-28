@@ -1493,7 +1493,8 @@ class WindowSchedule:
                 if saved_routing is not None:
                     await self.store.read_feature(lambda conn: routing_schedule.schedule_dispatch(
                         conn, spawn_msg, schedule["target_host"], recheck=True))
-                response = await self.spawnctl.spawn(spawn_msg, self.local_host)
+                gate = getattr(self.spawnctl, "thread_gate", None) if spawn_msg.get("handoff") else None
+                response = (gate and await gate.planned(spawn_msg)) or await self.spawnctl.spawn(spawn_msg, self.local_host)
             except VerbError as exc:
                 response = {"type": "spawn.error", "error_code": exc.code, **getattr(exc, "extra", {})}
                 if spawn_msg.get("provider") == "cursor" and exc.code in REFUSALS:
@@ -1508,7 +1509,7 @@ class WindowSchedule:
         prompt_required = bool(schedule.get("prompt_sha256"))
         delivered = response.get("type") == "spawn.ok" and bool(child) and (
             prompt_status == "delivered" if prompt_required else prompt_status in {"", "not_requested", "delivered"}
-        )
+        ) or response.get("type") == "thread.replace.ok"  # The operation is stored and goes on by itself.
         reply_delivered = delivered
         admitted: list[str] | None = [] if oracle_error is not None else None
         if oracle_error is None:

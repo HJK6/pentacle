@@ -9,10 +9,12 @@ import shlex
 import signal
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import wraps
 from typing import Any, Awaitable, Callable
 
 import prockill
@@ -22,6 +24,25 @@ from mirror import _extract_live_state, _provider_from_session_name
 from v2_runtime import iso_now
 from session_summary import (MESSAGE_SUMMARY_FIELDS, TOOL_SUMMARY_FIELDS, apply_message_summary, apply_tool_summary,
                              event_timestamp_epoch as _event_timestamp_epoch)
+
+#: Each seat that a close is ending right now, with the number of closes. A stopped daemon ends them with it.
+closing_seats: Counter[str] = Counter()
+
+
+def _closing_seat(close):
+    """Name the seat in `closing_seats` for as long as this close runs."""
+    @wraps(close)
+    async def run(self, host, session_name, *args, **kwargs):
+        sid = f"{host}:{session_name}"
+        closing_seats[sid] += 1
+        try:
+            return await close(self, host, session_name, *args, **kwargs)
+        finally:
+            closing_seats[sid] -= 1
+            if not closing_seats[sid]:
+                del closing_seats[sid]
+    return run
+
 
 def public_usage(value: object) -> object:
     """Remove account binding from an outward usage snapshot."""
@@ -292,6 +313,24 @@ class VerbError(Exception):
         #: carry `error_message`/`schema_violations`/`report_id`; the vocabulary
         #: is preserved here without a per-verb error branch in `server.py`.
         self.extra: dict[str, Any] = extra
+
+
+# A refused send says that nothing was typed, so a client can offer the words again.
+# The request's own list. Tasks that it starts share it.
+input_begun: ContextVar[list[bool] | None] = ContextVar("send_input_begun", default=None)
+
+
+def input_begins() -> None:
+    """From here on this request, or one it repeats, may have reached the agent."""
+    begun = input_begun.get()
+    if begun is not None:
+        begun.append(True)
+
+
+def refused_before_input(frame: dict[str, Any]) -> dict[str, Any]:
+    if frame.get("type") == "send.error":
+        frame.setdefault("phase", "not_started")
+    return frame
 
 
 def _ignore(*_args: Any, **_kwargs: Any) -> None:
@@ -1882,6 +1921,7 @@ class Sessions:
         if self.hooks.close_blocked is not None and await self.hooks.close_blocked(sid):
             raise VerbError("thread_receiver_pending", "Waiting for receiver confirmation")
 
+    @_closing_seat
     async def close(
         self,
         host: str,
@@ -2085,6 +2125,7 @@ class Sessions:
             operator_override=operator_override,
         )
 
+    @_closing_seat
     async def _close_locked(
         self,
         host: str,

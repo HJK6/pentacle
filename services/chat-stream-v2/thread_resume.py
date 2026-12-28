@@ -8,6 +8,7 @@ import thread_direct
 import thread_home
 import thread_leads
 import thread_registry
+import thread_replace
 import thread_tags as tags
 
 ACTOR = "thread-resume"
@@ -115,7 +116,7 @@ def reconcile(conn, parent, after, end, *, probe):
         if (not _verified(conn, sid, old, new, receipt)
                 or not thread_chat.visible_seat(conn, parent, dict(stream_id=sid, generation=new))
                 or thread_direct.audience(conn, tid) is not None or open_accountable_lane_conn(conn, tid)
-                or thread_home.protected(conn, tid) or thread_registry.canonical_thread_id(conn, tid) != tid
+                or thread_replace.pending(conn, tid) or not thread_leads.may_take_thread(conn, sid, new) or thread_home.protected(conn, tid) or thread_registry.canonical_thread_id(conn, tid) != tid
                 or thread_leads.current_assignment(conn, tid) != dict(prior, assignment_sequence=seq)
                 or conn.execute("SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=?", (tid,)).fetchone()
                 or conn.execute("SELECT 1 FROM v2_thread_chats WHERE stream_id=? AND generation=?",

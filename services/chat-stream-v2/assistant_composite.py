@@ -28,6 +28,7 @@ from commit_wake import CommitWake
 
 from assistant_router import AssistantRouterProcessError
 import voice_answers as voice_answers_v1
+from sessions import input_begins
 from send_metadata import voice_context_from_route, voice_context_dispatch_block
 from store_work_lanes import PRODUCT_OPERATIONS as WORK_LANE_PRODUCT_OPERATIONS
 
@@ -1059,6 +1060,7 @@ class AssistantComposite:
         home_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Accept literal operator input once and wake the routing consumer."""
+        input_begins()
         async with self._binding_lock:
             return await self._accept_input_locked(msg, operator_principal=operator_principal,
                 scoped_credential_id=scoped_credential_id, desk_dispatch=desk_dispatch,

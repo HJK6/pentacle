@@ -33,6 +33,10 @@ def show_command(args, *, ask_once, load_config, credential_unavailable):
         raise
     except Exception:
         response = {}
+    if isinstance(response, dict) and response.get("error_code") == "secret_view_name_not_allowed":
+        print(json.dumps({"type": "secret.show.error", "ok": False, "question_id": qid,
+                          "error_code": "secret_view_name_not_allowed", "message": "Viewing this entry is not allowed."}))
+        return 1
     if not isinstance(response, dict) or response.get("type") not in ("prompt.ask.ok", "prompt.ask.held"):
         print(json.dumps({"type": "secret.show.error", "ok": False, "question_id": qid,
                           "error_code": "secret_view_unavailable"}))

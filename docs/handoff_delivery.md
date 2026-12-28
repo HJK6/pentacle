@@ -52,6 +52,17 @@ Check the original request ID and the current owner's list, including the
 mapping above. A stale generation cannot register or cancel. A timeout alone
 proves neither acceptance nor cancellation.
 
+## Handoff of a thread's lead
+
+An agent that leads an open thread hands over only with `thread-ledger thread
+replace`. `spawn --handoff` refuses it before anything starts. That operation
+uses this same custody move after its successor has confirmed. Once an ordinary
+handoff has claimed its successor, its agent is given no thread: `thread lead
+set` refuses it with `thread_lead_being_replaced`. If it got one just before
+that, the move stops and the desk decides.
+Protected seats keep their own handoff. See
+[Replace a thread's agent](reference/thread-ledger.md#replace-a-threads-agent).
+
 ## Recovery boundary
 
 Startup and the existing recurring spawn reconciliation share a queue for

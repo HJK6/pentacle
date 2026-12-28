@@ -14,6 +14,7 @@ from retention import RetentionError
 import thread_home
 import thread_leads as leads
 import thread_registry
+import thread_replace
 import thread_reply_duty as duty
 import thread_subscription as subscriptions
 import thread_tags as tags
@@ -536,6 +537,7 @@ def hand_back(conn, ledger, writer, message, reason):
         raise ValueError("thread_duty_not_open")
     if not leads.lead_may_read(conn, writer["stream_id"], writer["generation"], current["thread_id"]):
         raise ValueError("thread_lead_unverified")
+    thread_replace.guard_input(conn, current["thread_id"], stream, message)
     give_back(conn, ledger, stream, message, "handed_back", note=reason.strip())
     return {"message_id": message, "state": "returned", "text": f"{message} returned to {duty.assistant_title()}."}
 

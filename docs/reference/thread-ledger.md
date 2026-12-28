@@ -252,6 +252,37 @@ Only the operator can drop a security-stopped request via `thread.answer.v2`
 with `state: "dropped"`, a distinct stable operation ID in `request_id`,
 the original request ID, thread ID, dispatch ID and reason.
 
+### Archive a thread and close its agent
+
+The Delete action in the apps sends one request. A `thread.show` for the
+signed-in operator carries `archive_protocol: "thread_archive_v1"` while
+the thread can be archived. Without that field, offer no Delete action.
+Send `thread.archive.v1` with a stable `request_id`, the `thread_id`,
+the shown `expected_revision` and `expected_lead`, which is the shown
+`{stream_id, generation}` or `null` for a thread without an agent.
+
+The daemon finishes the thread under the same guards as `thread.finish`,
+then closes the agent that the page showed. The history stays readable,
+and `thread.reopen` brings the thread back without its earlier agent.
+The reply names what happened to the agent in `agent`:
+
+| Value | Meaning |
+|---|---|
+| `closed` | The agent is closed. |
+| `closing` | The agent, or a helper inside it, is still busy, or a question or message still waits. It closes when that is done, also after a restart of the daemon. |
+| `kept` | The agent has other work, such as another thread, an open work item, a promise or a helper of its own. It stays. |
+| `none` | The thread had no agent. |
+
+A repeat with the same ID returns the current outcome and never closes a
+second agent. A changed thread or a different agent is refused with
+`thread_revision_conflict`. Read the thread again before a new request.
+A pending reply, question, promise or unsettled review also refuses the
+request. The same check of the agent runs again directly before the
+close, so a question it asks after the request keeps it open until the
+answer has arrived. A refusal changes nothing. Its `error_code` names the
+reason and its `error` says it in a plain sentence. The apps show their
+own sentence for each code.
+
 ### Answer several inputs together
 
 As the current lead, run `agent-orch thread-ledger thread pending-replies THREAD --json`.
@@ -411,11 +442,17 @@ or another run takes its name. Runs from before this table are judged by
 their last recorded state. Which roles are protected is the operator's own
 setting, so taking a role out of it shows the turns of its agents. The audit
 gives only totals of filed, withheld and unproven turns, to every caller.
-Seats and the desk never read a turn. The live Chat
-keeps showing its own transcript until it gives way. An answer that is also
-filed the ordinary way follows its tags and appears once. A message that the
-operator sent to a registered Chat is read in full by its admission stamp,
-also after that session has closed.
+<a id="what-a-lead-reads"></a>The desk and other seats never read a turn. The
+confirmed lead of the thread does. Its timeline has the turns of earlier
+leads, with `unmatched: true` and the note "answer without a certain question"
+for an answer that belongs to no single message. A Chat text is there
+completely or not at all, so nothing of a hidden or protected run shows, also
+no opening words. The live Chat keeps showing its own transcript until it
+gives way. The title is the exception: without a chosen one it comes from the
+first message, so that first question can show in the title even if its run is
+hidden or protected. An answer that is also filed the ordinary way follows its tags and
+appears once. A message that the operator sent to a registered Chat is read in
+full by its admission stamp, also after that session has closed.
 
 Each of the operator's devices has its own credential. A full timeline read
 returns the same text of an ordinary thread to every unscoped operator
@@ -1276,10 +1313,96 @@ disabled, check `show` after reenabling and assign the successor explicitly.
 | `thread_transition_invalid` | A lead can be set only on an open thread. |
 | `thread_lead_seat_ineligible` | The seat is the front desk, the composite chat, unknown, closed, retired or a prepared transfer target. |
 | `thread_lead_handoff_in_flight` | The successor's proved predecessor is still active at its original generation. |
+| `thread_lead_being_replaced` | This agent is handing over, or it is closing or has a saved close. Choose the agent that takes over, or another one. Once a handoff has stopped for good and left the agent open, it can lead again. |
 | `thread_lead_seat_busy` | This stream already holds another thread at some generation. |
 | `thread_lead_successor_conflict` | Handoff stopped because the successor holds another thread. The earlier seat keeps its lead. |
 | `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park` and `finish` on that thread, because the daemon cannot identify the seat it named. No thread command repairs it. Turn off the `thread` kind to let handoffs and transfers run again, and report the damaged thread. |
 | `thread_target_invalid` | Select just one timeline target and use `--full` only with `--thread`. |
+
+### Replace a thread's agent
+
+The operator or the bound front desk can give an open thread a new agent, for
+example with another model, on another account or after a crash. The living
+lead can do the same for its own thread, for example when its context is full.
+This is the only way: `spawn --handoff` of a thread's lead is refused with
+`thread_replace_required`, and a handoff of it that was scheduled runs this
+command instead. The current agent keeps the thread until the new one has
+confirmed.
+
+```sh
+agent-orch thread-ledger thread replace <thread-id> --request-id <key> --model <model>
+agent-orch thread-ledger thread confirm <thread-id> --operation-id <operation-id>
+agent-orch thread-ledger thread replace-dismiss <thread-id> --operation-id <operation-id>
+```
+
+Fields you leave out stay as the current agent has them. `--prompt` adds
+guidance for the new agent. From the lead it is marked as the notes of the old
+agent, which give no permissions. The change starts when the lead's current
+turn ends. Clients send `thread.replace.v1` with `thread_id`, `request_id`,
+`target` and optional `expected_lead` and `prompt`, when a contextual
+`thread.show` with `append_protocol: "composite_v2"` advertises
+`replacement_protocol: "thread_replace_v1"`. A target that names a
+`catalog_version` must match the current catalog. Repeat an uncertain request
+with the same ID and fields.
+
+The reply contains `replacement` with its `operation_id`, `state`,
+`started_at`, `elapsed_ms`, `target` and any `error`. To follow the
+progress, an operator's client reads the same `thread.show` again and the
+desk repeats its command with the same request ID.
+
+The new agent first gets a handoff with the goal, the latest status and the
+latest messages. It holds only [what a lead reads](#what-a-lead-reads). Of
+several answers in a row that belong to no single message it has the last. The
+new agent runs the `confirm` command from that handoff. The daemon accepts it only from that
+exact run and before the stored deadline. No other answer counts.
+
+The operator can read and write in every state. For the agents:
+
+| State | Old agent | New agent | After a restart |
+| --- | --- | --- | --- |
+| `pausing` | Leads. Ends its turn within ten minutes, or the replacement fails. | Does not exist. | Waits on with the same deadline. |
+| `starting` | Leads. | Starts. No access. | The same start continues. It never runs twice. |
+| `confirming` | Leads. | Has its handoff. Can only confirm, for five minutes. | Waits on with the same deadline. A saved confirmation stands. |
+| `moving` | Leads until the record names the new agent. Then it has no access and closes. | No access until the old agent is closed. | The handoff continues after its last saved step. |
+| `complete` | Closed. | Leads. | Nothing is left to do. |
+| `closing` | Leads. | No access. Closes. | The same run is closed. |
+| `failed` | Leads, unless it had crashed before a new agent started. | Closed or never started. | Nothing is left to do. |
+| `failed` with `thread_replacement_superseded` | No access. The lead that the desk set has the thread. The old agent may still be open. | No access. It may still be open. The desk closes what is left. | Nothing is left to do. |
+| `recovery` | Has access only while it lives and the record names it. | No access. | Reads the record again. It closes nothing. The desk has one notice. |
+
+Until `complete` or `failed`, an old agent that leads can read the thread and
+finish the messages it already had. Messages sent after the request wait.
+Neither agent sees them in its handoff, reads, pending replies or notices.
+Then each goes once to the agent that leads. If that one has crashed they keep
+waiting. The Chat of the old agent takes no input during the change, and
+afterward the conversation continues in the thread.
+
+Only one replacement of a thread runs at a time. Lead changes, parking,
+finishing and merging are refused with `thread_replacement_pending` until it
+ends, also from a review. When no living lead is left, as after a crash with a
+new agent that never confirmed, the state is `recovery` and the general notice
+about a missing lead is left out. There only `thread lead set` is allowed. The
+desk checks both agents, closes the one that must not lead and, if needed,
+sets the lead. The replacement then settles on the recorded lead.
+
+If a replacement that the lead asked for fails, the lead gets a notice and
+continues. `thread lead set` and a host transfer assign the lead directly.
+
+| Refusal or error | Meaning |
+| --- | --- |
+| `thread_replace_required` | This agent leads a thread. Use `thread replace` instead of `spawn --handoff`. |
+| `thread_ledger_unauthorized` | The caller is not the operator, the bound desk or the living lead of this thread. |
+| `thread_replacement_pending` | A replacement of this thread is already running, or this message waits for its end. |
+| `thread_replacement_unchanged` | The living agent already has this selection. Its own request may keep it. |
+| `thread_replacement_unavailable` | The lead is the front desk, Home, a protected seat or an earlier run, or it asked for its own replacement and is no longer alive. The operator and the desk can still replace a dead agent. |
+| `thread_replacement_invalid` | The request is malformed, or the model of the current agent is unknown and none was given. |
+| `thread_replacement_busy` | The old agent did not end its turn in time. |
+| `thread_replacement_source_changed` | The name of the old agent belongs to another run now. That run is left alone. |
+| `thread_replacement_unanswered` | The new agent did not confirm in time. |
+| `thread_replacement_unverified` | Another run than the new agent tried to confirm. |
+| `thread_replacement_not_ready` | No start with this operation ID is recorded yet. Run `confirm` again. |
+| `thread_replacement_owner_unproven` | The move ended but no living lead can be proven. |
+| `thread_revision_conflict` | The thread has no lead, or `expected_lead` no longer leads it. |
 
 ### Hand a Home message to its thread's lead
 

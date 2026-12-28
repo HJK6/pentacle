@@ -9,6 +9,7 @@ import store_work_lanes
 import thread_leads
 import thread_public_append
 import thread_registry
+import thread_replace
 import thread_review_events
 import thread_subscription
 import thread_tags
@@ -74,6 +75,8 @@ class Scan:
         conn, ledger = self.conn, self.ledger
         if not self.enabled:
             return
+        if thread_replace.pending(conn, thread):
+            return  # The replacement finds the next lead or asks the desk itself.
         try:
             if not thread_review_events.visible(conn, ledger, thread):
                 return

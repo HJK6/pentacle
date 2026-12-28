@@ -256,6 +256,9 @@ agent-orch spawn --handoff --handoff-from host-a:conversation --host host-b \
   --account spare --initial-prompt-file /absolute/checkpoint.md
 ```
 
+A thread's lead moves with `thread replace --account` instead. See
+[Replace a thread's agent](reference/thread-ledger.md#replace-a-threads-agent).
+
 For the current seat, omit `--handoff-from`. This is the ordinary handoff path:
 it carries context through the initial prompt and transfers existing custody,
 using the existing successor-delivery, busy/uncertain-action and retirement

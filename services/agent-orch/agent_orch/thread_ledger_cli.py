@@ -8,7 +8,7 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
     "request", "rows.list", "rows.set", "rows.remove",
     "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list", "thread.file",
-    "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply", "thread.take-back", "home.routes",
+    "thread.lead.set", "thread.lead.clear", "thread.replace.v1", "thread.replace.confirm.v1", "thread.replace.dismiss.v1", "thread.post", "thread.reply", "thread.take-back", "home.routes",
     "thread.read.v2", "thread.answer.v2", "thread.pending-replies", "thread.reconcile-replies", "thread.update", "thread.status", "thread.points", "thread.place", "thread.due",
     "thread.merge.preview", "thread.merge", "thread.merge.undo.preview", "thread.merge.undo",
     "message.summary.save", "message.summary.show",
@@ -21,7 +21,8 @@ FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "be
           "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags", "ruling_message_id", "due_at",
           "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions", "spec", "source", "after",
           "filing_position", "places", "review", "show_first_message_id", "preview", "expected_review",
-          "next_check", "keep_open", "keep_open_until", "text", "replace", "reference")
+          "next_check", "keep_open", "keep_open_until", "text", "replace", "reference", "prompt", "operation_id")
+REPLACEMENT = ("host", "provider", "model", "effort", "account")
 
 
 def _review(value):
@@ -246,6 +247,20 @@ def register(subparsers, handler):
     assign.add_argument("thread_id")
     assign.add_argument("--stream", required=True, help="The seat's stream ID")
     verb(leads, "clear", "Remove the lead", "thread.lead.clear").add_argument("thread_id")
+    replacement = verb(threads, "replace", "Give an open thread a new agent, which leads it once it has confirmed",
+                       "thread.replace.v1")
+    replacement.add_argument("thread_id")
+    replacement.add_argument("--request-id", required=True, help="Retry key for this replacement")
+    for name in REPLACEMENT:
+        replacement.add_argument("--" + name, help=f"New {name}. Defaults to the current agent's")
+    replacement.add_argument("--prompt", help="Guidance for the new agent")
+    confirmation = verb(threads, "confirm", "As the new agent, confirm the handoff that names this operation",
+                        "thread.replace.confirm.v1")
+    confirmation.add_argument("thread_id")
+    confirmation.add_argument("--operation-id", required=True, help="Operation ID from the handoff")
+    dismissal = verb(threads, "replace-dismiss", "Hide the notice of a failed replacement", "thread.replace.dismiss.v1")
+    dismissal.add_argument("thread_id")
+    dismissal.add_argument("--operation-id", required=True, help="Operation ID from the reply to thread replace")
     listing = verb(threads, "list", "List threads in the assistant chat", "thread.list")
     listing.add_argument("--state", choices=("open", "parked", "finished"))
     audit = verb(actions, "audit", "Count gaps and list open tagged instructions")

@@ -16,55 +16,26 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
-- Pentacle Web now runs from [its own repository](https://github.com/HJK6/pentacle-web). When upgrading from 2.0.0, use [this release’s upgrade guide](UPGRADE.md) to install the matching Web version and keep your existing configuration for rollback. Doctor checks the local Web build separately from the running service.
-- The bundled assistant guidelines now cover threads, so an assistant can start one by itself for a new idea. Advisor guidelines are included for the first time. Both apply only after you [turn on their delivery](docs/assistant.md#supplying-assistant-guidelines).
-- On the web, “All pending” in Threads lists the decisions that wait for you in threads: unanswered questions under “Needs you” and suggestions to close, defer or merge a thread under “Review”. Answer a suggestion with its action, “Not now” or “Keep open”. A note is sent as feedback only and approves nothing. Thread review (`thread.review.rolling`) is on by default once its prerequisites are ready. Upgrades preserve your saved choice. The bound desk can turn review off for a repair and back on afterward, giving a reason each time. See [All pending on Web](docs/reference/thread-ledger.md#all-pending-on-web) and [Rolling review cutover](docs/reference/thread-ledger.md#rolling-review-cutover).
-- You can always reply in a thread you opened, including after its agent moves to another account or is replaced. Your reply goes to the agent that leads the thread now.
-- A thread keeps its whole conversation when its agent changes. You see every answer of each agent that led it, in full and in order.
-- A device whose login you revoke can no longer read or write threads, even over a connection it still has open.
-- On Web, a thread recap shows the summary, owner and next step alongside the original messages. Refreshing the recap keeps your draft.
-- When the Lanes map redraws while you’re pressing a lane, the press stays on that lane.
-- Operators can dismiss a stopped request without affecting other messages in the thread.
-- People sharing an assistant can use named Home views to organize messages and dashboard lists. Thread access and push alerts stay shared. Existing installations keep the shared view unless you set up profiles.
-- Resuming a Codex conversation keeps the last model unless you choose another.
-- Enrolled jobs can send warnings to the primary desk. If the desk is temporarily unavailable, the warnings stay queued.
-- When you reply to a thread from Home, your reply and the answer appear in both places. A reply sent inside a thread stays there. If a reply from Home cannot be sent, you can keep the draft or cancel.
-- On the web, messages linked to a thread show its current name. Changing the link removes the old name.
-- If a question moves to another thread while you answer it, the web app keeps your draft and shows “Not sent” in the questions list.
-- The Design library checks the typeface, size and colour of marked text against the app theme. It flags screens that have no marked text.
-- Web question cards let you type your own answer or add a note to your choices in either order. Routine approvals and actions wait for Send. Code entry stays separate. Pictures open large, and the prompt command explains special answer fields and warns about older phones.
-- You can play an agent’s video in a chat or thread on the web, skip to another part, or save a copy. You can see its length and file size before you play it.
-- Doctor now warns when the local daemon has no provider configured. Version and update checks explain missing Git history and distinguish a current release from cached information.
-- On a local installation, pair the browser in the Web terminal to open Threads. A paired browser can reconnect without pairing again.
-- When a Home exchange is linked to a thread, you can see it alongside the lead’s chat on the web.
-- When the assistant takes over a reply from the thread lead, the question and answer stay in the same thread. Correcting a mistaken link still removes them from the wrong thread.
-- The front desk can turn on Home idea discussions with a recorded operator approval and a reason. It can pause discussions with a reason. Each change is recorded.
-- A thread lead who receives a Home question can save a summary after answering. People who get a copy receive no summary request. Returning or transferring the reply ends the previous lead’s access.
-- Verified agents can attach one video to a message. The service prepares a preview and a copy for streaming.
-- Thread summaries now check access again before delivery. A timeline preview or unavailable original message no longer includes its summary.
-- You can choose a host and account for an upgrade rehearsal with `--canary-only --canary-cell HOST:ACCOUNT`. If that account is busy, the rehearsal can wait for it without switching another host. Claude upgrades can recover when a usage check is temporarily rate limited.
-- Closing a long chat on another machine no longer holds up the other chats there: only what the service has not proven yet is sent again, and unchanged transcripts are not read in full in every pass. A chat that was open before this version is still sent in full once when it closes.
+### Keep a conversation going
 
-- New installations can start a thread without setting up an assistant. Upgrades keep your saved thread settings.
-- On the web, an old link to a combined thread lets you open the remaining thread if you can still read both. Your unsent words stay with the original thread.
-- When your agent resumes the same conversation after a restart, you can reply in its thread again. A different conversation using the same seat name cannot take its place.
+- [Start a thread](docs/thread-ledger.md) on Web or phone without setting up an assistant. Choose a provider and model, send a message and open the same thread again later.
+- Use **Swap model** to switch models or accounts, or to replace an agent that stopped responding. The new agent takes over after it confirms the change. Earlier replies stay in order, and you can keep writing in the same thread.
+- **Rename** changes the thread title. **Delete** archives the thread and keeps its history readable. You can reopen it later. An agent with other work stays open.
+- Reply from Home to see the exchange in both Home and the thread. A reply you write inside a thread stays there. You can follow the status of a question and see which agent is answering.
 
-- Unsent words and pictures in an agent chat on the web leave the message box as soon as the page knows that another account is signed in. They are back when their own account returns. A message or reply whose picture is still uploading at that moment is no longer sent by the other account and stays with its own. On a connection that stays open the page can need up to 30 seconds to notice.
-- A picture you pick or paste in a message on the web stays in that chat until you send or remove it, also when you leave the chat. A second picture no longer replaces one that is still loading, and one added while a message is on its way goes with the next message. Several pictures picked together load at the same time. A reload still loses pictures that were not sent.
-- A message you sent while an agent was busy stays confirmed when a later message contains its words among others, as long as it reached the agent as an input of its own. Before, one such quote left the message waiting for good. A second message with exactly the same words still does.
-- On the web, when two combined threads are separated again, the open thread stops showing the other thread’s messages. Losing access to the other thread also removes its messages. Your draft stays in place.
-- Let the answering agent save a short summary of a long operator message with `agent-orch summary <reference>`. The message itself stays unchanged. The setting `message.summary.enabled` defaults to off. See [Summaries of long messages](docs/reference/thread-ledger.md#summaries-of-long-messages).
-- Doctor's live reply check now explains how to accept Claude's folder trust question when it blocks the session.
-- A reminder to name a chat, choose a lane or update a thread’s status no longer keeps the thread open after the agent answers.
-- Show on a message that a thread lead answers whether it is waiting, working, acknowledged or answered, next to the thread's name. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
-- Show the answering agent's summary on a long or spoken message once one is saved, with the exact sent text one click away. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
-- Show a thread's saved objective, decisions and success checks as small lines after the messages they came from, written out in full with the source words one click away. A check reads Met or Open with its mark, and a rename says what the thread was renamed to. The Status event log now says Objective set and Superseded, and an objective has a target mark there and on its line. See [ordinary thread detail](docs/reference/thread-ledger.md#ordinary-thread-detail-on-web).
-- Codex chats can resume after a restart that changes the device number of the account volume. The chat file must still have its original inode and be on the same volume as the account sessions folder.
-- A message you write in the assistant chat about one thread now also shows in that thread, together with the assistant's answer. Before, it left the thread when its lead handed it back, and it never showed there when the assistant answered it alone. An answer that also covers another subject stays in the assistant chat only.
-- Every lane and project has a symbol, and there are 104 to choose from instead of 24. The web no longer draws letters in place of a symbol: a lane or project whose symbol the app does not know gets one neutral symbol. Saving a lane or project without a valid symbol is refused with a sentence that names close matches; `agent-orch work-lane icons` lists them all. A lane that had no symbol gets one from its title when the service starts.
-- A project is shown only while at least two of its lanes are not finished; a parked lane counts. With fewer it is hidden, not removed, and its lanes stand alone until a second one is open again. Creating a project with a single lane is refused.
-- A thread you have open on the web shows its new name after someone renames it, at the top and in the empty message box. The old name stayed until the page was loaded again.
-- On the Web, an answer to one browser's request goes only to that browser: send results and replies that arrive after their request was given up no longer reach every open page. A voice transcription is sent to the service under the host's own id, so a late answer cannot settle another browser's request.
+### Find what needs your attention
+
+- On Web, open **Threads → All pending** for unanswered questions and suggestions to close, defer or combine threads. You can add a note to your choices before sending.
+- Read a thread recap alongside the original messages. Open a summary to see the full text, or trace a decision back to the message it came from.
+- Web keeps your draft when a question moves. If a thread fails to load, Web retries without clearing the conversation. When you switch accounts, the previous account’s unsent text and pictures stay out of view.
+- Play, seek through or save a video from a conversation. Open a picture at full size before answering a question.
+
+### Install or upgrade
+
+- Pentacle Web now runs from [its own repository](https://github.com/HJK6/pentacle-web). The [Quick start](README.md#quick-start) installs the matching version and shows you how to pair a local browser.
+- **Upgrading from 2.0.0?** Read the [upgrade guide](UPGRADE.md) before stopping either service. Keep your login, configuration and database backups. Your saved thread settings carry over.
+- Setup and upgrades include the shared instructions for assistants, advisors and planners. Private preferences stay separate. You can [turn on automatic threads](docs/assistant.md#supplying-assistant-guidelines) if you want your assistant to organize new ideas.
+- Revoking a device’s login also ends its access to threads on open connections. Installations that enable [phone-only viewing](docs/REMOTE_AUTH.md#phone-only-secret-viewing) can limit which secrets a phone may display.
 
 ## 2026-12-25
 

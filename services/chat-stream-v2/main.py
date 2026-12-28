@@ -626,6 +626,7 @@ def assemble_server(**kwargs) -> Server:
     import scheduled_job_producer
     from seat_token_telemetry import SeatTokenTelemetry
     from start_threads import StartThreads
+    from thread_replace import Gate
     import thread_chat
     from thread_delivery_cutover import attachment_allowed, role_binding
     from thread_delivery_shadow import DeliveryShadow
@@ -686,6 +687,7 @@ def assemble_server(**kwargs) -> Server:
         server.spawnctl.home_launch = capacity.home_launch
         server.spawnctl.commissioner_refusal = capacity.pane_collision_before_refusal
         server.spawnctl.start_threads = StartThreads(server.thread_ledger)
+        server.spawnctl.thread_gate = Gate(server.thread_ledger)
     _attach_server_reactions(server)
     return server
 

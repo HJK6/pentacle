@@ -667,6 +667,28 @@ def test_scheduled_handoff_preserves_source_and_intent(tmp_path) -> None:
         store.stop()
 
 
+def test_scheduled_handoff_of_a_thread_lead_runs_its_replacement(tmp_path) -> None:
+    store, _sessions, _comms, spawn, surface = harness(tmp_path)
+    asked = []
+
+    class Gate:
+        async def planned(self, msg):
+            asked.append(msg)
+            return {"type": "thread.replace.ok", "replacement": {"operation_id": "op"}}
+
+    try:
+        spawn.thread_gate = Gate()
+        inserted = schedule_insert(surface, handoff=True, handoff_from_stream_id="hosta:requester",
+                                   created_by_stream_id="hosta:requester")
+        fired = run(surface.schedule_run(message(
+            "schedule.run", "hosta:requester", schedule_id=inserted["schedule"]["schedule_id"])))
+        assert not spawn.calls and asked[0]["handoff_from_stream_id"] == "hosta:requester"
+        assert fired["type"] == "schedule.run.ok" and fired["schedule"]["state"] == "fired", fired
+        assert fired["spawn"]["replacement"]["operation_id"] == "op"
+    finally:
+        store.stop()
+
+
 def test_scheduled_top_level_negative_persists_zero_and_dispatches_false(tmp_path) -> None:
     store, _sessions, _comms, spawn, surface = harness(tmp_path)
     try:

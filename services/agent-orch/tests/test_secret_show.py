@@ -48,3 +48,17 @@ def test_malformed_name_never_leaves_the_cli(monkeypatch, capsys):
     assert args.func(args) == 2
     out, err = capsys.readouterr()
     assert "test-private" not in out + err
+
+
+def test_view_allowlist_prints_only_a_fixed_refusal(monkeypatch, capsys):
+    async def denied(config, payload, timeout):
+        return {"type": "prompt.error", "error_code": "secret_view_name_not_allowed", "message": "discard-this"}
+
+    monkeypatch.setenv("PENTACLE_STREAM_ID", "fixture:v2-visible")
+    monkeypatch.setattr(cli, "load_config", lambda: None)
+    monkeypatch.setattr(cli, "prompt_ask_once", denied)
+    args = cli.build_parser().parse_args(["secret", "show", "/example/demo"])
+    assert args.func(args) == 1
+    out, err = capsys.readouterr()
+    assert json.loads(out)["message"] == "Viewing this entry is not allowed."
+    assert "discard-this" not in out + err

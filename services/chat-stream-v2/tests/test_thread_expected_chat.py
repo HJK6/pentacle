@@ -1,19 +1,26 @@
 """A message written in a thread reaches that thread's registered agent, or nobody."""
+import ast
+import asyncio
 from contextlib import asynccontextmanager
 import hashlib
+import json
 from types import SimpleNamespace
 
 import pytest
 
-from sessions import VerbError
+from main import assemble_server
+import module_paths
+from sessions import VerbError, input_begun
 from smoke.test_connection_logging_socket import _connection
 from store import STREAM_TOKEN_HASH_VERSION
-from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run as run_desk
+from test_remote_rpc_admission import Peer
 from test_send_semantics import PNG, SHA
 from test_thread_answer import seat
 from test_thread_brief import LANE
 from test_thread_record import opened, rpc
 from test_thread_spawn import clients, enable, install_transcript, operator, prepare, _run
+from tmux_transport import Tmux, press_escape
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 WORDS = "For this thread only"
@@ -221,3 +228,124 @@ def test_the_snapshot_offers_the_field_to_those_who_may_use_it(tmp_path, monkeyp
             assert "expected_chat_v1" not in await offered(envelope=devices[0][1])
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("code", ["host_offline", "unknown_session", "reset_blocked", "initial_prompt_pending", "bootstrap_not_ready"])
+def test_a_refusal_before_input_says_so(tmp_path, monkeypatch, code):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            fields = {}
+            if code == "host_offline":
+                async def ensure_reachable(host, what):
+                    raise VerbError(code, "The computer is offline")
+                monkeypatch.setattr(h.comms, "hosts", SimpleNamespace(is_local=lambda host: False, ensure_reachable=ensure_reachable))
+            elif code == "unknown_session":
+                fields = {"to_stream_id": SEAT_B + "-gone", "expected": False}
+            else:
+                changes = dict(provider="claude" if code == "bootstrap_not_ready" else "codex", bootstrap_state={
+                    "bootstrap_not_ready": "starting", "initial_prompt_pending": "unproven"}.get(code, code))
+                await h.store.update_session(*SEAT_B.split(":"), **changes)
+                h.sessions.apply_durable(SEAT_B, **changes)
+            refused = await send(h, **fields)
+            assert (refused["type"], refused["error_code"], refused["phase"]) == ("send.error", code, "not_started"), refused
+            assert inputs(h) == (0, 0)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("step", ["_submit_send_plan", "_coalesced_send_result"])
+def test_a_failure_after_possible_input_claims_nothing(tmp_path, monkeypatch, step):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            if step == "_coalesced_send_result":
+                await send(h)
+            original = getattr(h.comms, step)
+
+            async def failing(*args, **options):
+                await original(*args, **options)
+                raise VerbError("receipt_lost", "The receipt was lost")
+            monkeypatch.setattr(h.comms, step, failing)
+            failed = await send(h)
+            assert failed["error_code"] == "receipt_lost" and "phase" not in failed, failed
+            assert inputs(h) == (1, 0)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("stored", ["next wake", "front desk"])
+def test_a_failure_after_a_message_is_stored_claims_nothing(tmp_path, monkeypatch, stored):
+    async def body(h):
+        async def lost(*args, **options):
+            raise VerbError("receipt_lost", "The receipt was lost")
+
+        async def handler(msg):
+            if stored == "next wake":
+                return await h.send(request_id="r", _auth_context=h.peer(
+                    operator_authenticated=True, operator_principal="agent:" + SENDER,
+                    operator_authority_source="stream_token"))
+            await h.composite.accept_input({"message": WORDS, "msg_id": "r", "request_id": "r"})
+            await lost()
+        monkeypatch.setattr(h.comms, "_send_result", lost)
+        h.server.handlers["send"] = handler
+        failed, = await h.server._dispatch(json.dumps({"type": "send", "request_id": "r"}))
+        assert failed["error_code"] == "receipt_lost" and "phase" not in failed, failed
+        assert len(await h.holds()) == (stored == "next wake")
+
+    run_desk(tmp_path, body, digest=stored == "next wake")
+
+
+@pytest.mark.parametrize("way, types", [
+    (lambda tmux: tmux.paste("seat", WORDS), True),
+    (lambda tmux: tmux.send_enter("seat"), True),
+    (lambda tmux: press_escape(tmux, "seat"), True),
+    (lambda tmux: tmux.run("send-keys", "-t", "=seat:", "C-x", "C-s"), True),
+    (lambda tmux: tmux.run("send-keys", "-t", "=seat:", "-X", "cancel"), False),
+    (lambda tmux: tmux.run("load-buffer", "-b", "b", "/dev/null"), False),
+    (lambda tmux: tmux.run("capture-pane", "-p", "-t", "=seat:"), False),
+], ids=["paste", "enter", "escape", "keys", "leave-copy-mode", "load", "read"])
+def test_every_way_to_type_says_that_input_begins(monkeypatch, way, types):
+    async def run():
+        begun = []
+        input_begun.set(begun)
+
+        async def process(*argv, **options):
+            async def communicate(stdin=None):
+                return b"0", None
+            if "paste-buffer" in argv or "send-keys" in argv:
+                assert bool(begun) is types, argv
+            return SimpleNamespace(returncode=0, communicate=communicate)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", process)
+        await way(Tmux())
+        assert bool(begun) is types
+    asyncio.run(run())
+
+
+def test_nothing_types_past_the_one_transport():
+    """Tmux.run marks the input. A typing command anywhere else must be handed to it."""
+    past = []
+    for folder in module_paths.DIRECTORIES:
+        for path in (module_paths.ROOT / folder).glob("*.py"):
+            if path.name == "tmux_transport.py":
+                continue
+            tree = ast.parse(path.read_text())
+            handed = {id(node.args[0]) for node in ast.walk(tree) if isinstance(node, ast.Call) and node.args
+                      and isinstance(node.func, ast.Attribute) and node.func.attr == "run"
+                      and isinstance(node.func.value, ast.Name) and node.func.value.id == "tmux"}
+            past += [f"{path.name}:{node.lineno}" for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                     and node.value in ("send-keys", "paste-buffer") and id(node) not in handed]
+    assert past == []
+
+
+@pytest.mark.parametrize("trust, named", [("none", False), ("signed in", True), ("rejected", False), ("external", False)])
+def test_an_overloaded_service_names_it_only_after_sign_in(trust, named):
+    daemon, frames, peer = assemble_server(), [], Peer()
+    daemon._enqueue = lambda websocket, kind, raw: frames.append(json.loads(raw))
+    if trust != "none":
+        daemon._client_authenticated_streams[peer] = SENDER
+    if trust == "rejected":
+        daemon._operator_rejected.add(peer)
+    if trust == "external":
+        daemon._client_dot_connections.add(peer)
+    daemon._refuse_request(peer, {"type": "send", "request_id": "r"})
+    assert frames == [{"type": "send.error", "request_id": "r", "error_code": "server_overloaded", "retryable": True,
+                       **({"phase": "not_started"} if named else {})}]

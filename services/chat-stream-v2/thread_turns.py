@@ -55,13 +55,13 @@ def _vetoed(conn, stream, birth):
                 or thread_direct.reserved_name(stream) or thread_direct.membership(conn, stream) is not None)
 
 
-def readable(conn, identity, stream, generation, birth):
-    """The live Chat shows its own transcript."""
+def readable(conn, identity, stream, generation, birth, *, live_too=False):
+    """The live Chat shows its own transcript to the operator. A lead has only the thread."""
     lead = thread_leads.current_lead(conn, identity)
     live = (lead == dict(stream_id=stream, generation=generation) and thread_leads.seat_active(conn, stream, generation)
             and conn.execute("SELECT 1 FROM v2_thread_chats WHERE thread_id=? AND stream_id=? AND generation=?",
                              (identity, stream, generation)).fetchone())
-    return not live and not _vetoed(conn, stream, birth)
+    return (live_too or not live) and not _vetoed(conn, stream, birth)
 
 
 # -- filing --------------------------------------------------------------------
@@ -224,16 +224,21 @@ def audit(conn):
 class Turns:
     """The caller has proved the operator and the audience of every member."""
 
-    def __init__(self, conn, members):
+    def __init__(self, conn, members, *, live_too=False):
         self.conn = conn
         self.members = json.dumps(sorted(members))
         periods = conn.execute("""SELECT assignment_sequence,thread_id,stream_id,generation,birth FROM v2_thread_turn_periods
             WHERE birth IS NOT NULL AND thread_id IN (SELECT value FROM json_each(?))""", (self.members,)).fetchall()
-        self.allowed = json.dumps([p["assignment_sequence"] for p in periods
-                                   if readable(conn, p["thread_id"], p["stream_id"], p["generation"], p["birth"])])
+        self.runs = {p["assignment_sequence"]: (p["stream_id"], p["generation"]) for p in periods
+                     if readable(conn, p["thread_id"], p["stream_id"], p["generation"], p["birth"], live_too=live_too)}
+        self.allowed = json.dumps(list(self.runs))
 
-    def rows(self, limit, *, before=None, after_key=None):
-        """One exact page in the timeline's own order and key. An ordinary filing of the same answer replaces its turn."""
+    def rows(self, limit, *, before=None, after_key=None, lead=None):
+        """One exact page in the timeline's own order and key. An ordinary filing of the same answer replaces its turn.
+
+        For a lead the page has only the turns of others and marks them as answers without a certain question."""
+        allowed = self.allowed if lead is None else json.dumps([key for key, run in self.runs.items() if run != lead])
+        mark = {} if lead is None else {"unmatched": True}
         where, params = "", []
         if before is not None:
             where, params = " AND t.happened_at<?", [before]
@@ -242,13 +247,13 @@ class Turns:
             where += """ AND (t.happened_at<? OR (t.happened_at=?
                 AND (CAST(t.event_id AS TEXT),'direct_reply',t.stream_id)>(?,?,?)))"""
             params += [happened, happened, *subject]
-        return [_row(row) for row in self.conn.execute(f"""SELECT t.* FROM v2_thread_turns t
+        return [_row(row) | mark for row in self.conn.execute(f"""SELECT t.* FROM v2_thread_turns t
             WHERE t.assignment_sequence IN (SELECT value FROM json_each(?)) {where}
               AND NOT EXISTS (SELECT 1 FROM v2_thread_tags g WHERE g.subject_kind='direct_reply' AND g.target_kind='thread'
                 AND g.subject_stream=t.stream_id AND g.subject_id=CAST(t.event_id AS TEXT))
               AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends a WHERE a.reply_event_id=t.event_id)
             ORDER BY t.happened_at DESC,CAST(t.event_id AS TEXT),t.stream_id LIMIT ?""",
-            (self.allowed, *params, limit))]
+            (allowed, *params, limit))]
 
     def text(self, row):
         """The saved text of a filed turn, also after its answer was filed the ordinary way."""

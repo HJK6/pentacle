@@ -57,6 +57,7 @@ def pending(msg, source, successor, generation, *, daemon, request_id, key, payl
     else:
         kind = "internal"
     return {
+        **({"operation": msg["_thread_operation"]} if msg.get("_thread_operation") else {}),
         "state": "pending",
         "stage": "post_steps",
         "revision": 0,
@@ -224,6 +225,7 @@ class Operation:
         )
         self.stage = "source"
         self.durable = "revision" in receipt
+        self.decided = False
 
     async def current(self):
         row = await self.store.get_spawn_outcome(*self.target.split(":", 1))
@@ -297,7 +299,7 @@ class Operation:
         r = self.receipt
         if r["daemon"] != self.sessions.local_host:
             raise Stop("handoff_not_authoritative")
-        if source["status"] != "open":
+        if source["status"] != "open" and not (self.decided and not r.get("closed_at")):
             if (
                 source["status"] != "closed"
                 or source.get("close_kind") != "handed_off"
@@ -306,12 +308,14 @@ class Operation:
                 or any(r["steps"].get(step) != "done" for step in STEPS[:-1])
             ):
                 raise Stop("handoff_retirement_unproved")
-        elif r.get("closed_at"):
+        elif source["status"] == "open" and r.get("closed_at"):
             raise Stop("handoff_source_changed")
         auth = r["authorization"]
-        if r["kind"] == "scheduled" and auth.get("scheduled_generation") != generation:
+        if self.decided:
+            pass  # The stored decision outlives the caller that asked for it.
+        elif r["kind"] == "scheduled" and auth.get("scheduled_generation") != generation:
             raise Stop("stale_owner_generation")
-        if r["kind"] in ("self", "scheduled"):
+        elif r["kind"] in ("self", "scheduled"):
             if (auth.get("actor"), auth.get("generation")) != (old, generation):
                 raise Stop("handoff_authority_lost")
         elif r["kind"] in ("parent", "manager"):
@@ -390,6 +394,10 @@ class Operation:
             owners[sid] = entry
         return owners
 
+    def thread_guard(self):
+        gate = getattr(self.ctl, "thread_gate", None)
+        return {"guard": lambda conn: gate.guard_move(conn, self.receipt)} if gate else {}
+
     async def move(self, source, target):
         """All writers select current source ownership, including late arrivals."""
         r = self.receipt
@@ -414,7 +422,7 @@ class Operation:
         await self.record_step("children", "prompts", children_moved=r["children_moved"] + count)
         async with self.sessions._graph_lock:
             self.stage = "preservation"
-            await self.store.work_lane_handoff(self.source, self.target, check_only=True)
+            await self.store.work_lane_handoff(self.source, self.target, check_only=True, **self.thread_guard())
             await self.sessions._guard_child_preservation(self.source)
             self.stage = "watch_custody"
             await self.store.prepare_handoff_watches(*self.pair)
@@ -426,7 +434,7 @@ class Operation:
             await self.record_step("prompts", "work_lanes", prompts_moved=r["prompts_moved"] + count,
                                    pending_cards=[])
             self.stage = "work_lanes"
-            lanes = await self.store.work_lane_handoff(self.source, self.target)
+            lanes = await self.store.work_lane_handoff(self.source, self.target, **self.thread_guard())
             await self.record_step(
                 "work_lanes",
                 "watch_custody",
@@ -489,6 +497,13 @@ class Operation:
                 if not self.receipt.get("closed_at"):
                     raise Stop("handoff_retirement_unproved")
 
+    async def adopt(self):
+        """The predecessor died before its replacement. Its thread and waiting notices still move once."""
+        self.stage = "work_lanes"
+        await self.store.work_lane_handoff(self.source, self.target, **self.thread_guard())
+        self.stage = "custody"
+        await self.store.handoff_custody_move(*self.pair)
+
     async def carry(self, source, policy):
         self.stage = "authority_carry"
         if self.receipt["steps"].get(self.stage) == "done":
@@ -544,6 +559,8 @@ class Operation:
                     )
                 if source["status"] == "open":
                     await self.move(source, target)
+                elif not self.receipt.get("closed_at"):
+                    await self.adopt()
                 await self.carry(source, policy)
             except LostClaim:
                 raise
@@ -589,7 +606,17 @@ class Operation:
         return await self.publish(**result)
 
     async def run(self, msg=None):
+        gate = getattr(self.ctl, "thread_gate", None)
         try:
+            # A thread's lead moves only after its successor has confirmed.
+            try:
+                decision = await gate.decided(self.receipt) if gate else None
+            except Stop as exc:
+                self.stage = "confirm"
+                return await self.failure(exc)
+            if decision is False:
+                return {**self.receipt, "stage": "confirm"}
+            self.decided = decision is True
             return await self.execute(msg)
         except LostClaim:
             return await self.current()

@@ -47,6 +47,12 @@ Client captions for the latest uncorrelated client-origin row: `provider_queued`
 
 ## Pre-admission refusal recovery
 
+A `send.error` carries `phase: "not_started"` when nothing of that request was typed:
+the refusal came before input could begin. A client may then offer the words again. An
+error without this field proves nothing. The field speaks for its own request only, so a
+client that wrote the message before without an answer still does not know the outcome.
+A caller refused at sign-in does not get the field.
+
 The web client retries a send once after 250 ms only for the
 current pending request's exact `send.error`, `error_code: server_overloaded`,
 `retryable: true` refusal. This daemon frame is emitted before admission to the

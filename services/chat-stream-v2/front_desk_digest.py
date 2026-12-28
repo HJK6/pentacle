@@ -22,7 +22,7 @@ from commit_wake import CommitWake
 
 from message_envelopes import build_message_envelope
 from screen_monitor_principal import ACTOR as SCREEN_MONITOR_ACTOR
-from sessions import VerbError
+from sessions import VerbError, input_begins
 from store import physical_send_user_occurrence
 from store_routing import _insert_outbound_notice_conn, _outbound_notice_digest
 from submission_events import provider_text_digest
@@ -225,6 +225,7 @@ class FrontDeskDigest:
                 metadata['logical_delivery_id'] = notice_id
             if isinstance(resolved, ResolvedTiming):
                 metadata['thread_subject'] = list(resolved.subject)
+            input_begins()  # Once stored, the next wake types it.
             try:
                 await self.store.enqueue_outbound_notice(notice_id=nid, tell_id=nid,
                     kind=HELD_KIND, dedupe_key=dedupe, recipient_stream_id=target_stream_id,

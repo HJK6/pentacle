@@ -14,6 +14,7 @@ import thread_leads
 import thread_lifecycle
 import thread_record as record
 import thread_registry as registry
+import thread_replace
 import thread_tags as tags
 import thread_work
 import thread_work_notice
@@ -36,6 +37,13 @@ def _source(conn, ledger, identity, key):
     return source, saved, assigned
 
 
+def _may_work(conn, writer, identity, stream, key):
+    """While a thread changes its agent, only the old one works, and only on what it already had."""
+    if thread_replace.barred(conn, *writer.values()):
+        raise ValueError("thread_lead_unverified")
+    thread_replace.guard_input(conn, registry.canonical_thread_id(conn, identity), stream, key)
+
+
 def _request(conn, ledger, args, auth, *, final=False):
     writer = publish.writer(auth)
     fields = ("dispatch_id", "state", "message", "stay_active_reason", "reply_set") if final else ("limit", "after_key")
@@ -49,6 +57,7 @@ def _request(conn, ledger, args, auth, *, final=False):
     if assignment != dict(writer, assignment_sequence=sequence) or not thread_leads.seat_active(conn, **writer):
         raise ValueError("thread_lead_unverified")
     source, saved, assigned = _source(conn, ledger, identity, key)
+    _may_work(conn, writer, assigned, source.stream, key)
     if saved["error_code"] == STOP:
         raise ValueError(STOP)
     if saved["error_code"] == "dropped" or (not final and saved["answered_by_event_id"] is not None):
@@ -75,7 +84,7 @@ def confirm(conn, ledger, args, auth, entries):
 
 def read(conn, ledger, args, auth):
     from server import WS_MAX_SIZE
-    from thread_ledger import enrich_timeline, timeline_key, timeline_rows
+    from thread_ledger import lead_view, timeline_key
 
     source, saved, assignment, result, assigned = _request(conn, ledger, args, auth)
     limit = args.get("limit", 50)
@@ -83,9 +92,8 @@ def read(conn, ledger, args, auth):
         raise ValueError("thread_limit_invalid")
     if not composite._admission_proven(conn, saved, source):
         raise ValueError("thread_ledger_source_unavailable")
-    rows = timeline_rows(conn, ("thread", assigned), limit=limit, after_key=args.get("after_key"),
-                         actor=assignment["stream_id"], work=True)
-    enrich_timeline(conn, ledger, rows, assigned, "seat", auth, True, byte_budget=WS_MAX_SIZE)
+    rows, _ = lead_view(conn, ledger, assigned, assignment["stream_id"], auth, limit=limit, after_key=args.get("after_key"),
+                        lead=(assignment["stream_id"], assignment["generation"]), byte_budget=WS_MAX_SIZE)
     import home_profiles
     if name := home_profiles.source_sender(conn, saved):
         result = dict(result, home_sender=name)
@@ -134,6 +142,10 @@ def initialize(conn):
     # Immutable selector preimages. These record neither duty nor settlement.
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_reply_sets (
         digest TEXT PRIMARY KEY, snapshot TEXT NOT NULL)""")
+
+
+def _position(conn, stream, key):
+    return conn.execute(f"SELECT rowid FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?", (stream, key)).fetchone()[0]
 
 
 def _revision(conn, route):
@@ -192,6 +204,7 @@ def _delegated(conn, ledger, writer, message_id):
     targets = tags.live_tags(conn, ("operator_message", stream, message_id))
     if not duty.selects(conn, stream, message_id, thread):
         raise ValueError("thread_reply_retagged")
+    _may_work(conn, writer, thread, stream, message_id)
     return route, thread, targets
 
 
@@ -212,8 +225,9 @@ def pending(conn, ledger, args, auth):
     saved_after, delegated_after = _cursor(args.get("cursor"))
     assignment = thread_leads.current_assignment(conn, thread, settling=True)
     if (not assignment or any(assignment[k] != v for k, v in writer.items())
-            or not thread_leads.seat_active(conn, **writer)):
+            or not thread_leads.seat_active(conn, **writer) or thread_replace.barred(conn, *writer.values())):
         raise ValueError("thread_lead_unverified")
+    limit = thread_replace.input_limit(conn, registry.canonical_thread_id(conn, thread))
     groups = {}
 
     def add(kind, origin, binding, route, targets):
@@ -232,6 +246,8 @@ def pending(conn, ledger, args, auth):
         if not binding or binding != dict(writer, assignment_sequence=binding["assignment_sequence"]):
             continue
         source, route, assigned = _source(conn, ledger, origin, key)
+        if limit is not None and _position(conn, source.stream, key) > limit:
+            continue
         if composite._admission_proven(conn, route, source):
             add("saved", origin, binding, route, tags.live_tags(conn, ("operator_message", source.stream, key)))
     stream = ledger.composite_stream
@@ -241,6 +257,8 @@ def pending(conn, ledger, args, auth):
     if held:
         _require_reply_mode(conn, ledger)
     for row in held:
+        if limit is not None and row[1] > limit:
+            continue
         route, origin, targets = _delegated(conn, ledger, writer, row[0])
         add("delegated", origin, assignment, route, targets)
     sets = [freeze(conn, kind, origin, dict(writer, assignment_sequence=seq), stream, revisions, labels)

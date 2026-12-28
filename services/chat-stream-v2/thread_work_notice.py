@@ -13,6 +13,7 @@ import thread_direct
 import thread_leads
 import thread_record
 import thread_registry
+import thread_replace
 import thread_staffing
 import thread_subscription
 import thread_work
@@ -74,7 +75,7 @@ def _decision(conn, ledger, row, scan):
 
     if row["error_code"] == SECURITY:
         return escalate(SECURITY, "security")
-    if current["state"] != "open":
+    if current["state"] != "open" or thread_replace.pending(conn, effective):
         return
     try:
         thread_registry.require_enabled(conn)
