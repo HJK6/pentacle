@@ -2,6 +2,8 @@
 # The existing nightly slot soaks the deployed release, never a frozen copy.
 emulate -L zsh
 setopt pipe_fail no_unset
+# A shell on an installed host can carry the live service's settings. Only the local config sets them here.
+unset -m 'PENTACLE_*' 'AGENT_ORCH_*'
 soak_work=''
 finish() {
   [[ -z $soak_work || ${soak_rc:-0} == 70 ]] || rm -rf -- "$soak_work"

@@ -103,6 +103,8 @@ if args[0].endswith('nightly_journey.py'):
     sys.exit(0)
 if args[0].endswith('scheduled_admission.py'):
     pathlib.Path(os.environ['HOME'], 'soak-cwd').write_text(os.getcwd())
+    pathlib.Path(os.environ['HOME'], 'soak-settings').write_text(' '.join(
+        sorted(name for name in os.environ if name.startswith(('PENTACLE_', 'AGENT_ORCH_')))))
     receipt = pathlib.Path(args[args.index('--receipt') + 1])
     scenario = os.environ['SOAK_CASE']
     if scenario != 'missing_bound':
@@ -124,7 +126,7 @@ sys.exit(99)
                    '[ "$3" = checkout ] && [ "$SOAK_CASE" = checkout_failed ] && exit 1\nexit 0\n')
     git.chmod(0o755)
     config = tmp_path / 'config.zsh'
-    config.write_text(f'CHECKOUT={checkout}\nMEMORY_ROOT={tmp_path}\n')
+    config.write_text(f'CHECKOUT={checkout}\nMEMORY_ROOT={tmp_path}\nexport PENTACLE_FROM_CONFIG=1\n')
     window = tmp_path / '.pentacle/nightly-journey/window.json'
     window.parent.mkdir(parents=True)
     window.write_text(json.dumps({'start_utc': '00:00', 'duration_s': 86400}))
@@ -163,6 +165,15 @@ def test_soak_runs_from_a_clone_at_the_serving_head(tmp_path):
     assert f'-C {clone} checkout --quiet --detach serving-sha' in log
     assert Path((tmp_path / 'soak-cwd').read_text()) == Path(clone).resolve() / 'services/chat-stream-v2'
     assert not Path(clone).exists()
+
+
+def test_soak_keeps_only_the_settings_of_its_own_config(tmp_path, monkeypatch):
+    # tmux on an installed host carries the live daemon's settings into every new shell.
+    monkeypatch.setenv('PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE', 'on')
+    monkeypatch.setenv('AGENT_ORCH_STREAM_ID', 'live:seat')
+    run = run_soak(tmp_path, 'passed')
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert (tmp_path / 'soak-settings').read_text() == 'PENTACLE_FROM_CONFIG'
 
 
 def test_soak_refuses_a_job_venv_that_is_not_a_venv(tmp_path):
