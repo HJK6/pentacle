@@ -1300,6 +1300,67 @@ disabled, check `show` after reenabling and assign the successor explicitly.
 | `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park` and `finish` on that thread, because the daemon cannot identify the seat it named. No thread command repairs it. Turn off the `thread` kind to let handoffs and transfers run again, and report the damaged thread. |
 | `thread_target_invalid` | Select just one timeline target and use `--full` only with `--thread`. |
 
+### Replace a thread's agent
+
+The operator or the bound front desk can give an open thread a new agent,
+for example with another model, on another account or after a crash. The
+current agent keeps the thread until the new one has answered.
+
+```sh
+agent-orch thread-ledger thread replace <thread-id> --request-id <key> --model <model>
+agent-orch thread-ledger thread replace-dismiss <thread-id> --operation-id <operation-id>
+```
+
+Fields you leave out stay as the current agent has them. `--prompt` adds
+guidance for the new agent. Clients send `thread.replace.v1` with
+`thread_id`, `request_id`, `target` and optional `expected_lead` and
+`prompt`, when a contextual `thread.show` with
+`append_protocol: "composite_v2"` advertises
+`replacement_protocol: "thread_replace_v1"`. A target that names a
+`catalog_version` must match the current catalog. Repeat an uncertain request
+with the same ID and fields.
+
+The reply contains `replacement` with its `operation_id`, `state`,
+`started_at`, `elapsed_ms`, `target` and any `error`. To follow the
+progress, an operator's client reads the same `thread.show` again and the
+desk repeats its command with the same request ID.
+
+| State | Meaning |
+| --- | --- |
+| `pausing` | The current turn ends first. After ten minutes the replacement fails with `thread_replacement_busy`. |
+| `starting` | The new agent starts with the goal, the latest status and the latest messages of the thread. |
+| `confirming` | The new agent has five minutes to answer that handoff. A provider error is not an answer. |
+| `moving` | The thread, its open work and its waiting messages go to the new agent, and the old one closes. |
+| `closing` | No answer came. The new agent is closed. |
+| `complete` | The new agent leads the thread. |
+| `failed` | The new agent is absent or closed. The current agent still leads the thread. |
+| `recovery` | The daemon cannot prove who leads. The desk gets one notice. |
+
+New messages are saved on the thread meanwhile, and neither agent receives
+them. They go once to the new agent on success, or to the current one after a
+failure. If that agent has crashed they keep waiting. The Chat of the
+current agent takes no input during the change, and afterward the
+conversation continues in the thread.
+
+Only one replacement of a thread runs at a time. Lead changes, parking,
+finishing and merging are refused with `thread_replacement_pending` until
+it ends. In `recovery` the desk checks both agents, closes the one that must not
+lead and, if needed, uses `thread lead set`. The replacement then settles on
+the recorded lead. A restart of the daemon resumes the saved state and keeps
+its deadline.
+
+A handoff that a thread's lead starts itself with `spawn --handoff` waits for
+the same answer. If its successor fails, the lead gets a notice and continues.
+`thread lead set` and a host transfer assign the lead directly.
+
+| Refusal | Meaning |
+| --- | --- |
+| `thread_replacement_pending` | A replacement of this thread is already running. |
+| `thread_replacement_unchanged` | The living agent already has this selection. |
+| `thread_replacement_unavailable` | The lead is the front desk, Home, a protected seat or an earlier run. |
+| `thread_replacement_invalid` | The request is malformed, or the model of the current agent is unknown and none was given. |
+| `thread_revision_conflict` | The thread has no lead, or `expected_lead` no longer leads it. |
+
 ### Hand a Home message to its thread's lead
 
 `thread.home.route.mode` decides what a mark on a protected Home message

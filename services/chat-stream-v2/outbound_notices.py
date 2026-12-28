@@ -570,6 +570,13 @@ class OutboundNoticeQueue:
                     next_attempt_at=time.time() + NOTICE_INTERVAL_S,
                     next_action="wait for the ledger and guarded tell transport", count_attempt=False)
                 return "retry"
+            import thread_replace
+            if await self.store.read_feature(lambda conn: thread_replace.held(conn, row["recipient_stream_id"])):
+                await self.store.fail_outbound_notice(
+                    row["notice_id"], owner=self.owner, error=thread_replace.PENDING,
+                    next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                    next_action="wait until the thread's agent is confirmed", count_attempt=False)
+                return "retry"
         watch_report = kind == "thread_delivery" and bool(metadata.get("report_id"))
         desk_copy = (kind == "spec_completion_subscription"
                      or kind == "thread_delivery" and metadata.get("managed_desk_copy") is True)

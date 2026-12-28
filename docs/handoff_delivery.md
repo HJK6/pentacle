@@ -52,6 +52,14 @@ Check the original request ID and the current owner's list, including the
 mapping above. A stale generation cannot register or cancel. A timeout alone
 proves neither acceptance nor cancellation.
 
+## Handoff of a thread's lead
+
+When the source leads a thread, custody waits until the successor has answered
+the handoff. Before that the receipt stays pending and the source keeps the
+thread. Without an answer the successor is closed, the receipt ends as
+`cancelled` with `thread_replacement_unanswered` and the source can start
+another handoff. See [Replace a thread's agent](thread-ledger.md#replace-a-threads-agent).
+
 ## Recovery boundary
 
 Startup and the existing recurring spawn reconciliation share a queue for
