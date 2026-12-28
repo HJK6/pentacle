@@ -1925,15 +1925,18 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
             raise
         self._conn.execute(f"RELEASE {name}")
 
-    def secret_view_open_questions(self) -> list[dict]:
+    def secret_view_open_questions(self, *, producer=None) -> list[dict]:
         """The open secret view questions, for their sweep. It only reads, and a row it cannot read is not one,
         so it never fails on a question of any other kind."""
         with self._lock:
             self._require_open()
             found: list[dict] = []
-            for row in self._conn.execute(
-                    f"SELECT {', '.join(AGENT_QUESTION_COLUMNS)} FROM agent_questions WHERE state = ?",
-                    (QUESTION_STATE_OPEN,)).fetchall():
+            sql = f"SELECT {', '.join(AGENT_QUESTION_COLUMNS)} FROM agent_questions WHERE state = ?"
+            args = [QUESTION_STATE_OPEN]
+            if producer is not None:
+                sql += " AND producer_stream_id = ?"
+                args.append(producer)
+            for row in self._conn.execute(sql, args).fetchall():
                 try:
                     question = _question_row_to_dict(row)
                 except Exception:  # noqa: BLE001
@@ -2438,6 +2441,7 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
         before_report_answer: Callable[[dict], None] | None = None,
         report_preflight: bool = False,
         secret_view_release: Callable[[sqlite3.Connection], None] | None = None,
+        decline_credential_id: str | None = None,
         now: str | None = None,
     ) -> dict:
         """Resolve an ``open`` notification via an operator/system action.
@@ -2719,7 +2723,7 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
                 if secret_view_release is not None:
                     secret_view_release(self._conn)
                 elif _is_secret_view_question(question):
-                    closing_audit(self._conn, question, "declined")
+                    closing_audit(self._conn, question, "declined", credential_id=decline_credential_id)
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()

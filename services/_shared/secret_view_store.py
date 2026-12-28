@@ -44,8 +44,10 @@ def asked_audit(conn, envelope):
     audit(conn, envelope["question_id"], envelope["producer_stream_id"], "asked")
 
 
-def closing_audit(conn, question, outcome):
-    audit(conn, question["question_id"], question["producer_stream_id"], outcome)
+def closing_audit(conn, question, outcome, *, credential_id=None):
+    # Declining uses the authenticated session, not an approval key.
+    audit(conn, question["question_id"], question["producer_stream_id"], outcome,
+          {"credential_id": credential_id})
     conn.execute("DELETE FROM secret_view_challenges WHERE request_id=?", (question["question_id"],))
 
 

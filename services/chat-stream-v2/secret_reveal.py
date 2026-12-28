@@ -30,6 +30,9 @@ pin_library_loggers()
 pin_websockets_loggers()
 
 
+READ_TIMEOUT_SECONDS = 15
+
+
 class Refused(Exception):
     """Only a fixed wire code, never text from a dependency."""
 
@@ -148,7 +151,7 @@ class SecretReveal:
     @property
     def store(self) -> Any:
         if self._store is None:
-            self._store = self._notify.__dict__.get("_secret_view_store") or SsmSecretStore()
+            self._store = self._notify.__dict__.get("_secret_view_store") or SsmSecretStore(for_view=True)
         return self._store
 
     def wire_handlers(self):
@@ -321,7 +324,9 @@ class SecretReveal:
                 pin_websockets_loggers()
                 read = self.store.get_parameter
                 failure = "failed"
-                value = await asyncio.to_thread(read, row["name"])
+                # Bound the entire wait, including executor queue and SDK setup. A late
+                # worker result cannot complete the already spent card.
+                value = await asyncio.wait_for(asyncio.to_thread(read, row["name"]), READ_TIMEOUT_SECONDS)
                 if not sv.valid_value(value):
                     raise Refused("secret_view_failed")
                 await self._check_key(row)

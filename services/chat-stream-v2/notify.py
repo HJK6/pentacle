@@ -187,6 +187,19 @@ def _without_later(question: dict[str, Any], row: dict[str, Any]) -> dict[str, A
     return row
 
 
+def _decline_credential(question, msg):
+    # Only the server-injected operator identity belongs in the private audit.
+    if not _is_secret_view_question(question):
+        return None
+    auth = msg.get("_auth_context") or {}
+    credential = auth.get("credential_id")
+    if (auth.get("operator_authenticated") is True and not auth.get("token_verified")
+            and isinstance(credential, str) and credential
+            and auth.get("operator_principal") == "operator:" + credential):
+        return credential
+    return None
+
+
 def _secret_view_answer_allowed(msg: dict[str, Any]) -> bool:
     """The one answer a client may give a secret view card: Don't show, with nothing beside it."""
     if any(msg.get(key) is not None for key in ("note", "text", "custom_text")):
@@ -1981,6 +1994,10 @@ class Notify(SecretViewNotify):
         # at the write itself, under the store lock: one whose deadline passed, or whose switch was turned
         # off, while it was held or queued is created expired, with its audit row, and is never open.
         expire_check = self.secret_view_expiry_check(envelope["card"]) if _is_secret_view_envelope(envelope) else None
+        if expire_check is not None:
+            # Retire this producer's expired prompt without waiting for the next sweep.
+            # The store still checks for another open card inside its write transaction.
+            await self.expire_due_secret_views(self.secret_view_now(), producer=envelope["producer_stream_id"])
         async with self._wait_question_input:
             if origin:
                 await self._require_report(envelope, origin)
@@ -2187,6 +2204,7 @@ class Notify(SecretViewNotify):
             question, client, already = await self._answer_choice(
                 question, value=None, selections=selections,
                 custom_text=choice_text, note=None, actor_provenance=provenance, request_id=request_id,
+                decline_credential_id=_decline_credential(question, msg),
                 answer_source=source, preflight=preflight, recovering_home_answer=recovering_home_answer)
         else:
             if selections:
@@ -2606,7 +2624,8 @@ class Notify(SecretViewNotify):
         return await self._db.call("get_agent_question", qid), client, replayed
 
     async def _answer_choice(self, question, *, value, selections, custom_text, note, actor_provenance, request_id="",
-                             answer_source=None, preflight=False, submit_id=None, recovering_home_answer=False):
+                             answer_source=None, preflight=False, submit_id=None, recovering_home_answer=False,
+                             decline_credential_id=None):
         if value is not None and selections is not None:
             raise InvalidNotification("value cannot be combined with selections")
         if value is not None:
@@ -2651,7 +2670,7 @@ class Notify(SecretViewNotify):
         try:
             record = await self._db.call(
                 "resolve_notification", nid, action_kind=action_kind, by=actor_provenance["by"],
-                actor_provenance=actor_provenance, choice=choice,
+                actor_provenance=actor_provenance, choice=choice, decline_credential_id=decline_credential_id,
                 expected_question_owner=(question["producer_stream_id"], question.get("producer_session_generation")),
                 v2_answer_delivery=owner, selections=selections, custom_text=custom_text, note=note,
                 answer_source=answer_source, before_report_answer=guard, report_preflight=preflight,
@@ -3033,6 +3052,7 @@ class Notify(SecretViewNotify):
         record = await self._db.call(
             "resolve_notification", nid, action_kind=action_kind or "resolved",
             by=provenance["by"], actor_provenance=provenance,
+            decline_credential_id=_decline_credential(question, msg),
             before_report_answer=self._report_guard(question),
             v2_answer_delivery=owner, choice=choice, selections=selections,
             note=note, text=text, custom_text=custom_text, action_id=action_id)

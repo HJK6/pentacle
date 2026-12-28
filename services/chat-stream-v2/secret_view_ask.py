@@ -139,8 +139,11 @@ class SecretViewNotify:
                     await self.secret_view_finish(question, row, "failed", {})
                 except Exception as exc:
                     log.warning("secret view recovery pending error=%s", type(exc).__name__)
+        return await self.expire_due_secret_views(moment)
+
+    async def expire_due_secret_views(self, moment, *, producer=None):
         expired = 0
-        for question in await self._db.call("secret_view_open_questions"):
+        for question in await self._db.call("secret_view_open_questions", producer=producer):
             try:
                 due = deadline_epoch(question["envelope"]["card"]) <= moment
             except (TypeError, KeyError):

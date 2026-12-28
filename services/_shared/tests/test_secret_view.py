@@ -59,3 +59,20 @@ def test_parameter_store_requests_exactly_one_decrypted_value(name):
 
     assert SsmSecretStore(client=Client()).get_parameter(name) == "synthetic"
     assert calls == [{"Name": name, "WithDecryption": True}]
+
+
+def test_view_client_has_one_bounded_attempt_without_changing_entry(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from _shared.secret_entry_store import SsmSecretStore
+
+    def client(service, **kwargs):
+        assert service == "ssm"
+        return kwargs
+
+    monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "botocore.config", SimpleNamespace(Config=dict))
+    assert "config" not in SsmSecretStore().client
+    options = SsmSecretStore(for_view=True).client["config"]
+    assert options["retries"] == {"total_max_attempts": 1}
+    assert options["connect_timeout"] + options["read_timeout"] < 15
