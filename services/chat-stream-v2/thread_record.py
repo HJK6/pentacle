@@ -328,7 +328,7 @@ async def admit(ledger, args, auth):
     if "closed_decision" in args:
         import thread_closed
         return await thread_closed.admit(ledger, args, auth)
-    actor = operator(ledger, auth)
+    actor = thread_direct.operator(auth)
     identity, key = _fields(args, "input", "attachments", "voice")
     destination = Destination(ledger, identity, key, auth)
     record = await destination.save(actor, auth=auth, **await submission(ledger, args, auth))

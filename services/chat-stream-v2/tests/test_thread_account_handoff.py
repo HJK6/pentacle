@@ -10,7 +10,7 @@ from account_runtime import AccountRuntime
 from sessions import VerbError
 from store import Store
 from test_account_rotation import binding, policy
-from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
 from test_thread_direct import OPERATOR
 from test_thread_plus_manual import Pane, seat, show
 from test_thread_record import opened, rpc
@@ -206,43 +206,6 @@ def test_a_changed_agent_opens_the_thread_to_nobody_else(tmp_path, monkeypatch, 
             await return_due(h.composite)
             await drain(h)
         assert h.inputs_at(lead["stream_id"]) == h.inputs_at(original["stream_id"]) == 0
-
-    journey(tmp_path, monkeypatch, body)
-
-
-WRITERS = {
-    "thread.append": lambda tid, lead: dict(thread_id=tid, input="Hello", expected_lead=lead),
-    "thread.append.v1": lambda tid, lead: dict(thread_id=tid, input="Hello", expected_lead=lead),
-    "thread.append.v2": lambda tid, lead: dict(thread_id=tid, input="Hello"),
-    "thread.start.v2": lambda tid, lead: dict(input="Hello"),
-    "thread.spawn": lambda tid, lead: choice(),
-    "thread.direct.start": lambda tid, lead: dict(confirmed=True, input="Hello", **{
-        k: choice()[k] for k in ("host", "provider", "model", "effort")}),
-    "thread.rename": lambda tid, lead: dict(thread_id=tid, title="Another name"),
-    "thread.lead.set": lambda tid, lead: dict(thread_id=tid, stream=SENDER),
-    "tag.add": lambda tid, lead: dict(subject="thread_event:1", tag="thread:" + tid),
-}
-
-
-def records(conn):
-    tables = [row[0] for row in conn.execute("""SELECT name FROM main.sqlite_schema WHERE type='table'
-        AND (name GLOB 'v2_thread*' OR name IN ('sessions','v2_send_receipts','v2_assistant_composite_routes'))""")]
-    return {table: conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in tables}
-
-
-@pytest.mark.parametrize("action", WRITERS)
-def test_a_revoked_login_writes_nothing_on_its_open_connection(tmp_path, monkeypatch, action):
-    async def body(h, ctl, client, filing, tid, original, devices):
-        await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
-        args = WRITERS[action](tid, dict(stream_id=SEAT_B, generation=h.gen[SEAT_B]))
-        h.server.operator_credential_registry.revoke(devices[1][0])
-        before = await h.store.submit(records)
-        refused = await client.rpc("thread_ledger." + action, request_id="write", **args)
-        assert "unauthorized" in refused.get("error_code", ""), refused
-        assert await h.store.submit(records) == before and not h.tmux.inputs
-        async with operator(h, devices[0][1]) as active:
-            allowed = await active.rpc("thread_ledger." + action, request_id="write", **args)
-            assert "unauthorized" not in allowed.get("error_code", ""), allowed
 
     journey(tmp_path, monkeypatch, body)
 

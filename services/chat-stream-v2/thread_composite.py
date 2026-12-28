@@ -205,9 +205,7 @@ def _identity(args):
 
 
 async def admit(ledger, args, auth):
-    from thread_record import operator
-
-    actor = operator(ledger, auth)
+    actor = thread_direct.operator(auth)
     key = thread_direct._key(args.get("request_id"))
     body = thread_direct._input(args.get("input"))
     identity = _identity(args)

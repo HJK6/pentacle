@@ -460,10 +460,15 @@ def delivery_allowed(conn, thread_id, attempt_id, stream_id, generation):
             and _attempts(conn, row["turn_id"])[-1]["attempt_id"] == attempt_id)
 
 
-async def _write(ledger, fn, *args):
+async def _write(ledger, fn, *args, client=None):
+    from thread_record import operator as current
+
     def operation(conn):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
+            if client is not None:
+                # The login may have ended while this request waited for its locks.
+                current(ledger, client)
             return fn(conn, ledger, *args)
     return await ledger.write(operation)
 
@@ -548,9 +553,7 @@ async def _deliver(ledger, direct, turn, attempt, actor, body, auth):
 
 
 async def request(ledger, action, args, auth):
-    from thread_record import operator as current_operator
-
-    actor = current_operator(ledger, auth)
+    client, actor = auth, operator(auth)
     # Only normalized, server-proved operator identity enters native effects.
     auth = {"operator_authenticated": True, "operator_principal": actor}
     if action == SHOW:
@@ -573,7 +576,7 @@ async def request(ledger, action, args, auth):
             if args.get("confirmed") is not True:
                 raise ValueError("thread_direct_confirmation_required")
             body = _input(args.get("input"))
-            direct, turn, attempt = await _write(ledger, _reserve_start, args, actor, body)
+            direct, turn, attempt = await _write(ledger, _reserve_start, args, actor, body, client=client)
         else:
             if action == SEND:
                 body = _input(args.get("input"))
@@ -586,9 +589,9 @@ async def request(ledger, action, args, auth):
             lock = ledger.server.sessions._lifecycle_lock(*current["stream_id"].split(":", 1)) if current else nullcontext()
             async with lock:
                 if action == SEND:
-                    direct, turn, attempt = await _write(ledger, _reserve_send, args, actor, body, current)
+                    direct, turn, attempt = await _write(ledger, _reserve_send, args, actor, body, current, client=client)
                 else:
-                    direct, turn, attempt, body = await _write(ledger, _reserve_recovery, args, actor, current)
+                    direct, turn, attempt, body = await _write(ledger, _reserve_recovery, args, actor, current, client=client)
         if attempt is not None:
             await _deliver(ledger, direct, turn, attempt, actor, body, auth)
         await _write(ledger, lambda conn, _: settle(conn, direct["thread_id"]))

@@ -1374,6 +1374,8 @@ class ThreadLedger:
 
     def _authorize(self, conn, action, auth):
         role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
+        if role == "operator" and action in WRITES and not auth.get("operator_authority_source"):
+            thread_record.operator(self, auth)
         if action in thread_subscription.ACTIONS and role not in {"operator", "desk"}:
             raise ValueError(UNAUTHORIZED)
         if action in thread_request.ACTIONS or action in thread_status.ACTIONS:
@@ -1381,8 +1383,6 @@ class ThreadLedger:
         if (role == "advisor" and (action in WRITES or action == "rebuild")
                 or role == "seat" and action not in {"tags", "timeline", "tag.add", "tag.remove", "thread.show"}):
             raise ValueError(UNAUTHORIZED)
-        if role == "operator" and action in WRITES and not auth.get("operator_authority_source"):
-            thread_record.operator(self, auth)
         return role, actor, generation
 
     async def request(self, action, args, auth):

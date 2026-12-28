@@ -1190,8 +1190,7 @@ async def request(ledger, args, auth):
     """Reserve before native delivery; replay only reads its own evidence."""
     from thread_record import operator
 
-    client = auth
-    actor = operator(ledger, client)
+    client, actor = auth, thread_direct.operator(auth)
     allowed = {"type", "request_id", "_auth_context", "msg_id", "_client_websocket", "client",
                "thread_id", "expected_lead", "input"}
     if set(args) - allowed:
