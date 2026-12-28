@@ -318,6 +318,12 @@ class SessionReconciler:
                     await retry_self_close(key, value)
                 except Exception:
                     log.exception("deferred self-close intent retry failed")
+        retry_archives = getattr(self.sessions, "retry_archive_closes", None)
+        if retry_archives is not None:
+            try:
+                await retry_archives()
+            except Exception:
+                log.exception("archived thread close retry failed")
         await self._reconcile_closed_survivors(counters)
         counters["row_closed_tree_alive"] = await self._closed_tree_alive_count()
         return counters
