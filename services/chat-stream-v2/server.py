@@ -86,7 +86,7 @@ from seat_token_telemetry import (
     TOKEN_REASON_VERIFIED,
     TOKEN_REASON_WRONG_SEAT,
 )
-from sessions import (VerbError, _finish_despite_cancel, names_refusals_before_input, public_report, public_session_usage,
+from sessions import (VerbError, _finish_despite_cancel, input_begun, public_report, public_session_usage,
                       refused_before_input, with_bootstrap_state)
 from design_links import validate_dashboard_link
 from store import FeatureReadTimeout, SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
@@ -2134,7 +2134,10 @@ class Server:
         else:
             frame = {"type": f"{verb}.error" if known else "protocol.error",
                      "request_id": rid, "error_code": "server_overloaded", "retryable": True}
-        self._enqueue(websocket, frame["type"], json.dumps(refused_before_input(frame)))
+        if (self._admission_principal(websocket) != ("shared", "preauth")
+                and websocket not in self._operator_rejected and websocket not in self._client_dot_connections):
+            refused_before_input(frame)
+        self._enqueue(websocket, frame["type"], json.dumps(frame))
 
     async def _handle_client_inner(self, websocket: Any) -> None:
         # v1 parity: speak first. It uses the same send lock as RPC results, so
@@ -2962,7 +2965,6 @@ class Server:
                 self._diag_auth_finish(decision)
                 _CONN_AUTH.reset(token)
 
-    @names_refusals_before_input
     async def _dispatch_inner(self, raw: Any, *, websocket: Any = None) -> list[dict[str, Any]]:
         """Parse, route through the one table, correlate. Returns frames to send."""
         try:
@@ -3237,6 +3239,9 @@ class Server:
         actor_reset = None
         ingress_reset = None
         account_runtime = getattr(self, "account_runtime", None)
+        # Only from here on: a caller refused at sign-in learns nothing more.
+        begun: list[bool] = []
+        begun_reset = input_begun.set(begun)
         try:
             if self._input_stopping and (verb in _INPUT_VERBS or verb in self._file_services):
                 # Nothing is recorded, so the same id delivers once after boot.
@@ -3304,6 +3309,7 @@ class Server:
             log.error("handler failed")
             reply = {"type": f"{verb}.error", "error_code": "internal_error", "error": str(exc)}
         finally:
+            input_begun.reset(begun_reset)
             if ingress_reset is not None:
                 account_runtime.reset_ingress(ingress_reset)
             if actor_reset is not None:
@@ -3314,6 +3320,9 @@ class Server:
         if hasattr(reply, "__aiter__"):
             return reply
         frames = list(reply) if isinstance(reply, list) else [reply]
+        if not begun:
+            for frame in frames:
+                refused_before_input(frame)
         if (websocket in self._clients and verb == "thread_ledger.assistant.home.history"
                 and frames and frames[0].get("type") == "thread_ledger.assistant.home.history.ok"):
             self._client_home_history.add(websocket)

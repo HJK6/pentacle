@@ -51,6 +51,7 @@ A `send.error` carries `phase: "not_started"` when nothing of that request was t
 the refusal came before input could begin. A client may then offer the words again. An
 error without this field proves nothing. The field speaks for its own request only, so a
 client that wrote the message before without an answer still does not know the outcome.
+A caller refused at sign-in does not get the field.
 
 The web client retries a send once after 250 ms only for the
 current pending request's exact `send.error`, `error_code: server_overloaded`,

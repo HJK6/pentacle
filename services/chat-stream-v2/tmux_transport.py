@@ -21,7 +21,7 @@ from typing import Any, Awaitable, Callable
 
 from machines import ssh_command, ssh_tmux_command
 from prockill import spawn_options, terminate_and_reap
-from sessions import VerbError
+from sessions import VerbError, input_begins
 
 
 log = logging.getLogger("chat_streamd_v2.tmux_transport")
@@ -342,6 +342,8 @@ class Tmux:
             chats = CHAT_GUARDS.get()
             for chat in chats:
                 chat.check(self, args)
+            if args[0] == "paste-buffer" or (args[0] == "send-keys" and "-X" not in args):
+                input_begins()
             guard_fds = public_fds + tuple(chat.fd for chat in chats)
             if guard_fds:
                 guard = str(Path(__file__).with_name("thread_public_send_guard.py"))
