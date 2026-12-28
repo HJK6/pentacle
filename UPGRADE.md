@@ -12,7 +12,8 @@ For a [fresh install](README.md#quick-start), start with the README. For
 **2.0.0 to 3.0.0**, use this guide from the target release. The bundled
 checklist starts the old Web host.
 
-- Check `node --version` on the Web host. Use Node 22.x, at least 22.18.
+- Check the [Web build requirements](https://github.com/HJK6/pentacle-web#build)
+  on the Web host, including Node 22.x (22.18 or later) and Python 3.13.
   Keep sign-in on. Stop here for multiple allowed logins or any non-loopback
   listener, even when it requires a token. The new host requires loopback.
 - Save drafts and record your browser address, profile path, login method,
@@ -192,6 +193,9 @@ open SQLite stores; backup verifies copies only after both processes stop.
    Confirm a new reply. Doctor must exit 0 with `live.reply` passing.
 
    Threads are included and on by default. Upgrades keep saved settings.
+   For a first local pairing, follow [Quick start step 4](README.md#quick-start)
+   in a local terminal outside tmux or SSH. If a paired browser asks
+   to pair again, stop and check the binding as described in step 8.
    If **New thread** is missing, check the [thread settings](docs/thread-ledger.md#thread-settings).
    Keep existing kinds when adding `thread` to a saved list.
 

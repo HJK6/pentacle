@@ -52,7 +52,7 @@ These steps set up one computer. For an existing installation, follow
 [the upgrade guide](UPGRADE.md) to preserve your settings and conversations.
 
 **Prerequisites.** Use macOS or Linux, Git, Node.js 22.x (22.18 or later), npm, Python 3.11+, tmux, native build tools and at
-least one signed-in agent CLI (`claude` or `codex`). We recommend Python 3.13 to match the automated tests. On Windows, run the commands inside WSL, including the Node host. For a Windows-native host attaching to WSL, see [terminal transport](docs/desktop_config.md#connection-and-terminal-transport).
+least one signed-in agent CLI (`claude` or `codex`). Use Python 3.13 for the Web build, as in the [Web build guide](https://github.com/HJK6/pentacle-web#build). On Windows, run the commands inside WSL, including the Node host. For a Windows-native host attaching to WSL, see [terminal transport](docs/desktop_config.md#connection-and-terminal-transport).
 
 **Get the latest stable release.** Use a full Git clone. Version checks and
 upgrades need its history. GitHub’s source ZIP lacks that history.
@@ -75,9 +75,6 @@ if [ -n "$stable" ]; then git checkout --detach "$stable"; else echo "No stable 
 
 Run `bin/pentacle version` and continue with **step 1 in the README in your
 checkout**. The page on GitHub can describe changes ahead of your release.
-**On 2.0.0**, skip the old Chats menu instructions. This release lacks local
-Threads pairing. After setup, use `bin/pentacle doctor --live` to verify
-a provider reply and `bin/pentacle update --check` to look for an upgrade.
 
 **1. Install the daemon and the matching Web app.** Keep the two checkouts
 side by side. Each daemon release selects a compatible Web revision in
@@ -132,8 +129,8 @@ python services/chat-stream-v2/main.py --host 127.0.0.1 --port 7791 \
   --spawn-cwd "$HOME/workspace" --projects-root "$HOME/.claude/projects"
 ```
 
-**4. Start Web** in another local foreground terminal from the daemon
-checkout. If you previously exported `PENTACLE_CONFIG` or
+**4. Start Web** from the daemon checkout in a second local terminal.
+Run it in the foreground, outside tmux or SSH, so you can pair this browser. If you previously exported `PENTACLE_CONFIG` or
 `PENTACLE_DESKTOP_CONFIG`, use a fresh shell without either variable.
 
 ```sh
@@ -146,15 +143,14 @@ Open `http://127.0.0.1:7795` and sign in with your **Web login**.
 In that browser open `/api/health`. Check that `build_commit` matches
 `releases/web.commit` in the daemon checkout. Return to the app.
 
-To use **Threads**, keep that terminal open on the local machine. In your
-browser at `http://127.0.0.1:7795`, select **Threads**. Type the full
+Select **Threads**. Type the full
 `pair` command shown by your own browser into the terminal running Web
 within two minutes. When the terminal confirms pairing, reopen **Threads**
-and select **+** to start a conversation. Reuse the same browser profile
+and select **New thread**. Reuse the same browser profile
 after restarting. The [Web guide](https://github.com/HJK6/pentacle-web)
 covers local setup and access from other devices.
 
-In **New thread**, choose your signed-in provider and model, then select
+Choose your signed-in provider and model, then select
 **Start thread**. Send a short message and wait for the reply. Reload the page
 and reopen the thread to check that the conversation is still there.
 
