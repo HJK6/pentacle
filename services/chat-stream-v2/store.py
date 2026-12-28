@@ -3329,6 +3329,29 @@ class SessionEventPage(list):
         self.session_generation = session_generation
 
 
+def _carry_cursor_chat(conn, stream_id, prior, cols):
+    """Give a resumed Cursor chat its earlier rows, as other providers get them from their one transcript.
+
+    Each Cursor seat writes a transcript of its own. The rows keep their identity, so nothing is announced
+    or counted again. A mismatch stays behind: it says that its own seat takes no message any more.
+    """
+    def chat(binding):
+        binding = binding if isinstance(binding, dict) else {}
+        return (binding.get("cursor") or {}).get("chat_id") if isinstance(binding.get("cursor") or {}, dict) else None
+    try:
+        earlier = chat(json.loads(prior["observer_binding"] or "null"))
+    except (TypeError, ValueError):
+        return
+    if earlier and earlier == chat(cols.get("observer_binding")):
+        conn.execute(
+            "INSERT INTO session_event_tail(stream_id,session_created_at,event_key,event_json,event_ts,recorded_at,identity) "
+            "SELECT stream_id,?,event_key,event_json,event_ts,recorded_at,identity FROM session_event_tail "
+            "WHERE stream_id=? AND session_created_at=? "
+            "AND coalesce(json_extract(event_json,'$.raw.subtype'),'')!='identity_mismatch' ORDER BY event_id",
+            (cols["created_at"], stream_id, prior["created_at"]),
+        )
+
+
 def _history_lifecycle_conn(
     conn: sqlite3.Connection, stream_id: str, generation: str | None,
 ) -> tuple[str | None, str]:
@@ -5322,7 +5345,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     }
             stream_id = f"{host}:{session_name}"
             existing = conn.execute(
-                "SELECT status, jsonl_path FROM sessions WHERE host=? AND session_name=?",
+                "SELECT status, jsonl_path, created_at, observer_binding FROM sessions WHERE host=? AND session_name=?",
                 (host, session_name),
             ).fetchone()
             prior_generation = conn.execute(
@@ -5452,6 +5475,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 cols["routing_integrity"] = None
                 cols["routing_integrity_reason"] = None
                 cols["routing_integrity_updated_at"] = None
+                if cols["provider"] == "cursor":
+                    _carry_cursor_chat(conn, stream_id, existing, cols)
             names = ["host", "session_name", *cols]
             values = [host, session_name, *(_enc(k, v) for k, v in cols.items())]
             updates = ", ".join(f"{k}=excluded.{k}" for k in cols)

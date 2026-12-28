@@ -16,6 +16,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- Cursor chats show the plan and turn notices. New sessions show when messages arrived and when work ends. An unanswered message keeps the chat open, including after a service restart.
+
 ### Keep a conversation going
 
 - [Start a thread](docs/thread-ledger.md) on Web or phone without setting up an assistant. Choose a provider and model, send a message and open the same thread again later.

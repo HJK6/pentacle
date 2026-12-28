@@ -19,6 +19,7 @@ from websockets.sync.client import connect
 from _shared import operator_auth
 from claude_jsonl_norm import normalize_claude_jsonl_records
 from codex_rollout_norm import normalize_codex_rollout_records
+from cursor_stream_norm import normalize_cursor_stream_records
 from ingest import append_ingested_event
 import retention
 from sessions import VerbError
@@ -85,6 +86,16 @@ class Chat:
                             "content": [{"type": "text", "text": "This one."}]}}], host=HOST, session_name="chat")
         for event in records:
             await self.ingest(event)
+
+    async def cursor(self, *records, request=None, transcript="t1"):
+        """Cursor records as its REPL writes them; a prompt belongs to `request`."""
+        lines = []
+        for record in records:
+            self.step += 1
+            lines.append((self.step, {**record, "pentacle_at": self.stamp()}))
+        for event in normalize_cursor_stream_records(lines, host=HOST, session_name="chat", session_id=transcript):
+            stamp = {"request_id": request, "receipt_id": f"receipt-{request}"} if event["kind"] == "USER" else {}
+            await self.ingest({**event, **stamp})
 
     async def ingest(self, event):
         async def discard(_frame):
@@ -197,6 +208,136 @@ def test_which_messages_wait(case, waits):
         else:
             assert (await chat.close())["type"] == "close.ok"
     exercise(body)
+
+
+def _said(kind, text="Which one?", **fields):
+    return {"type": kind, "message": {"role": kind, "content": [{"type": "text", "text": text}]}, **fields}
+
+
+PROMPT, ANSWER = _said("user"), _said("assistant", "This one.")
+FLUSH = _said("assistant", "This one.", model_call_id="c", timestamp_ms=1)
+DONE = {"type": "result", "subtype": "success", "is_error": False, "duration_ms": 1505}
+
+
+def _repl(event, **fields):
+    return {"type": "pentacle_repl", "event": event, **fields}
+
+
+def test_cursor_replay_cannot_answer_a_later_question(tmp_path):
+    """Upgrade with question two open. The old service stored no success summaries."""
+    from main import assemble_server, assemble_sessions
+    from store import Store
+
+    path = str(tmp_path / "chat.db")
+    transcript = [(3, PROMPT), (4, FLUSH), (5, ANSWER), (6, DONE), (7, _said("user", "And then?"))]
+
+    async def body(chat):
+        async def ingest(lines):
+            events = normalize_cursor_stream_records(lines, host=HOST, session_name="chat", session_id="t1")
+            for event in events:
+                await chat.ingest(event)
+
+        # Seed exactly the rows persisted by the previous normalizer. The
+        # repeated assistant text is a duplicate of the flush on line 4.
+        await chat.receipt("first")
+        await ingest(transcript[:3])
+        await chat.receipt("second", "And then?")
+        await ingest(transcript[4:])
+        before = await chat.store.fetch_session_event_tail(SID, limit=10)
+        assert [row["kind"] for row in before] == ["USER", "ASSIST_TEXT", "USER"]
+        assert before[-1]["request_id"] == "second"
+        await refused(chat)
+
+        # Restart without reopening the seat or changing its generation.
+        chat.store.stop()
+        chat.store = Store(path)
+        chat.store.start()
+        chat.sessions = assemble_sessions(chat.store, tmux=chat.tmux, local_host=HOST)
+        chat.server = assemble_server(store=chat.store, sessions=chat.sessions, local_host=HOST)
+        await chat.sessions.refresh()
+        await ingest(transcript)
+        await refused(chat)
+        assert await chat.store.fetch_session_event_tail(SID, limit=10) == before
+
+        # The old pane's writer stamps nothing, so its answer and result prove no ended turn. Its exit does.
+        await ingest([(8, _said("assistant", "Next.")), (9, DONE)])
+        await refused(chat)
+        await ingest([(10, _repl("exit"))])
+        assert (await chat.close())["type"] == "close.ok"
+
+    exercise(body, provider="cursor", path=path)
+
+
+@pytest.mark.parametrize("ending", [
+    [ANSWER, DONE], [FLUSH, ANSWER, DONE], [_repl("turn_failed", stderr_class="other")],
+    [_repl("turn_failed", stderr_class="ActionRequiredError")], [_repl("interrupted")], [_repl("identity_mismatch")], [_repl("exit")],
+], ids=["answer", "answer repeats the last flush", "failed", "refused", "stopped", "wrong chat", "exit"])
+def test_cursor_turn_end_settles_the_message(ending):
+    async def body(chat):
+        await chat.receipt("q")
+        await refused(chat)
+        await chat.cursor(PROMPT, request="q")
+        await refused(chat)
+        await chat.cursor(*ending)
+        assert (await chat.close())["type"] == "close.ok" and not await chat.is_open()
+    exercise(body, provider="cursor")
+
+
+@pytest.mark.parametrize("case", ["in the queue", "being answered", "text before a tool", "ended before the message",
+                                  "ended in another transcript"])
+def test_cursor_turn_that_has_not_ended_keeps_the_message_waiting(case):
+    async def body(chat):
+        await chat.receipt("one")
+        await chat.cursor(PROMPT, request="one")
+        if case == "ended in another transcript":
+            await chat.cursor(ANSWER, DONE, transcript="t2")
+        elif case == "text before a tool":
+            await chat.cursor(FLUSH)
+        else:
+            if case == "in the queue":
+                await chat.receipt("two")
+            await chat.cursor(ANSWER, DONE)
+            if case != "in the queue":
+                await chat.receipt("two")
+                await chat.cursor(PROMPT, request="two")
+            if case == "being answered":
+                await chat.cursor(_said("assistant", "This", timestamp_ms=1), FLUSH)
+        await refused(chat)
+    exercise(body, provider="cursor")
+
+
+@pytest.mark.parametrize("case", ["same life", "earlier life", "another provider's row"])
+def test_cursor_turn_refused_after_a_mismatch_keeps_nothing_open(case):
+    """The REPL takes no message after a mismatch, so none can get an input record any more."""
+    async def body(chat):
+        await chat.receipt("q")
+        await chat.cursor(PROMPT, _repl("identity_mismatch"), request="q")
+        if case != "same life":
+            change = ("session_created_at='2026-01-01T00:00:00Z'" if case == "earlier life"
+                      else "event_json=json_set(event_json,'$.raw.transport','claude-jsonl')")
+            await chat.store.submit(lambda conn: (conn.execute(f"UPDATE session_event_tail SET {change}"), conn.commit()))
+        await chat.receipt("late", state="accepted")
+        if case == "same life":
+            assert (await chat.close())["type"] == "close.ok"
+        else:
+            await refused(chat)
+    exercise(body, provider="cursor")
+
+
+@pytest.mark.parametrize("subtype", ["turn-summary", "turn_failed", "interrupted", "identity_mismatch", "exit"])
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_a_cursor_turn_end_of_another_provider_settles_nothing(provider, subtype):
+    async def body(chat):
+        await chat.receipt("q")
+        await chat.read("q")
+        await chat.ingest({"host": HOST, "provider": provider, "session_name": "chat", "session_id": "t1", "stream_id": SID,
+                           "timestamp": chat.stamp(), "kind": "SYSTEM", "text": "Worked for 1s", "raw": {
+                               "transport": "claude-jsonl" if provider == "claude" else "codex-rollout", "subtype": subtype,
+                               "source_session_identity": "t1"}})
+        await refused(chat)
+        await chat.says()
+        assert (await chat.close())["type"] == "close.ok"
+    exercise(body, provider=provider)
 
 
 @pytest.mark.parametrize("answered", [True, False])
@@ -385,7 +526,7 @@ raise SystemExit(main.main())
 '''
 
 
-def _operator_send(cell, credential, text, request_id):
+def _operator_send(cell, credential, text, request_id, name="chat"):
     with connect(cell.daemon.url, open_timeout=5, max_size=None) as ws:
         nonce = json.loads(ws.recv(timeout=5))["auth"]["operator"]["nonce"]
         proof = operator_auth.make_proof(credential["proof_key"], nonce, credential["credential_id"], credential["client_kind"])
@@ -393,7 +534,7 @@ def _operator_send(cell, credential, text, request_id):
             "scheme": operator_auth.AUTH_SCHEME, "credential_id": credential["credential_id"], "proof": proof},
             "subscribe": {"mode": "rpc", "snapshot": False}}))
         assert json.loads(ws.recv(timeout=5))["type"] == "ready"
-        ws.send(json.dumps({"type": "send", "stream_id": f"{rm.LOCAL_HOST}:chat", "text": text, "request_id": request_id}))
+        ws.send(json.dumps({"type": "send", "stream_id": f"{rm.LOCAL_HOST}:{name}", "text": text, "request_id": request_id}))
         while (reply := json.loads(ws.recv(timeout=60))).get("request_id") != request_id:
             pass
         return reply
