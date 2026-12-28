@@ -16,7 +16,14 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
-- On the web, “All pending” in Threads lists the decisions that wait for you in threads: unanswered questions under “Needs you” and suggestions to close, defer or merge a thread under “Review”. Answer a suggestion with its action, “Not now” or “Keep open”. A note is sent as feedback only and approves nothing. The setting `thread.review.rolling` defaults to off and can be turned on only while `thread.filing.enabled`, `thread.append.v2.enabled`, `thread.status.enforcement.enabled`, `thread.close.check` and `thread.close.notice` are on. See [All pending on Web](docs/thread-ledger.md#all-pending-on-web) and [Rolling review cutover](docs/thread-ledger.md#rolling-review-cutover).
+- On the web, “All pending” in Threads lists the decisions that wait for you in threads: unanswered questions under “Needs you” and suggestions to close, defer or merge a thread under “Review”. Answer a suggestion with its action, “Not now” or “Keep open”. A note is sent as feedback only and approves nothing. Thread review (`thread.review.rolling`) is on by default once its prerequisites are ready. Upgrades preserve your saved choice. The bound desk can turn review off for a repair and back on afterward, giving a reason each time. See [All pending on Web](docs/thread-ledger.md#all-pending-on-web) and [Rolling review cutover](docs/thread-ledger.md#rolling-review-cutover).
+- After a thread changes hands, you can keep replying to the new lead in the same thread. If handoff records conflict, Pentacle stops before sending.
+- On Web, a thread recap shows the summary, owner and next step alongside the original messages. Refreshing the recap keeps your draft.
+- When the Lanes map redraws while you’re pressing a lane, the press stays on that lane.
+- Operators can dismiss a stopped request without affecting other messages in the thread.
+- People sharing an assistant can use named Home views to organize messages and dashboard lists. Thread access and push alerts stay shared. Existing installations keep the shared view unless you set up profiles.
+- Resuming a Codex conversation keeps the last model unless you choose another.
+- Enrolled jobs can send warnings to the primary desk. If the desk is temporarily unavailable, the warnings stay queued.
 - When you reply to a thread from Home, your reply and the answer appear in both places. A reply sent inside a thread stays there. If a reply from Home cannot be sent, you can keep the draft or cancel.
 - On the web, messages linked to a thread show its current name. Changing the link removes the old name.
 - If a question moves to another thread while you answer it, the web app keeps your draft and shows “Not sent” in the questions list.
