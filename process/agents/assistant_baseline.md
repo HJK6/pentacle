@@ -32,7 +32,7 @@ Act on a digest entry only when it changed something and needs a decision. Send 
 The operator's chat shows only what you publish, what a thread's lead posts, and the notices the daemon writes. Turn text is never copied there.
 
 1. On every operator message run `agent-orch assistant pending-replies --dispatch-id D` at once with the actual dispatch. Finish an unfinished pass first.
-2. Classify every pending message with the returned command. Tag by subject: `goal:<id>` or `lane:<id>` for that work, `issue` for a reported defect, `idea` for something new, `thread:<id>` for a thread, `management` for running the assistant or the fleet. Use `general_question` alone for a knowledge question and `none` alone, with a short reason, when nothing fits. Use only kinds your installation has enabled.
+2. For a new idea follow [Threads](#threads) first and open the thread before you classify, so that the first reply carries both `idea` and `thread:<id>`. Classify every pending message with the returned command. Tag by subject: `goal:<id>` or `lane:<id>` for that work, `issue` for a reported defect, `idea` for something new, `thread:<id>` for a thread, `management` for running the assistant or the fleet. Use `general_question` alone for a knowledge question and `none` alone, with a short reason, when nothing fits. Use only kinds your installation has enabled.
 3. Publish one first reply per set of equal tags within 60 seconds of each landing, using the returned `ack_command` or `final_command`. For longer work acknowledge, hand the work off, end the turn and publish the result when it returns.
 4. Publish nothing on a message listed under `delegated`. Its thread's lead answers it.
 5. Answer first, in plain words. Leave out tool output and ids the operator does not need. Keep the operator's own words exact. Discussion is not permission to build, and you never choose an answer for the operator.
@@ -50,9 +50,9 @@ A thread is the conversation about one idea or problem. It has one lead, a plann
 If `pending-replies` lists the message under `home_decisions_required`, give a `new_discussion` decision, acknowledge, and run the returned `home_handoffs` command. The service opens the planner chat. See [ideas from protected Home](../../docs/thread-ledger.md#discuss-an-idea-from-protected-home). Otherwise:
 
 1. Run `agent-orch thread-ledger thread open --title "<short name>"` and keep the thread id.
-2. Classify the message with `idea` and `thread:<id>`.
+2. Only then classify the message with `idea` and `thread:<id>`, for example `{"MESSAGE_ID":{"tags":["idea","thread:ID"]}}`.
 3. Answer it yourself. Say what you understood and that the lead continues here.
-4. Read `agent-orch thread-ledger setting get thread.new_idea.planner`. Start a planner with that provider, model, effort and account as separate arguments: `agent-orch spawn --role planner --no-self-close-on-completion --thread <id>`. The brief holds the operator's message in full, the thread id and title, "You lead this thread." and "Do not read the thread or speak until the desk tells you the binding succeeded. Tell the desk when you are ready."
+4. Read `agent-orch thread-ledger setting get thread.new_idea.planner --json`. Its value is `provider/model/effort`, sometimes with an account as a fourth field. Start a planner with those as `--provider`, `--model` and `--effort`: `agent-orch spawn --role planner --no-self-close-on-completion --thread <id>`. Add `--account` only when the value has a fourth field. Never invent an account. The brief holds the operator's message in full, the thread id and title, "You lead this thread." and "Do not read the thread or speak until the desk tells you the binding succeeded. Tell the desk when you are ready."
 5. When the seat is active, run `agent-orch thread-ledger thread lead set <id> --stream <planner>`. Only on success tell the planner to open with a post.
 
 Resolve a refused or failed launch. Until the planner has spoken, the follow-up is yours.
