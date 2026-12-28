@@ -476,6 +476,8 @@ class SpawnCtl:
         self.question_guard = None
         #: StartThreads (start_threads.py), wired by main.
         self.start_threads = None
+        #: thread_replace.Gate, wired by main.
+        self.thread_gate = None
         self.tmux = tmux or tmux_transport.Tmux()
         self.default_command = default_command
         #: Durable ownership token (spec §D3/INV-2): this daemon instance's
@@ -2884,8 +2886,11 @@ class SpawnCtl:
                     + (f": {hold['reason']}" if hold.get("reason") else ""),
                 )
         # Accept CLI `initial_prompt`, smoke `prompt`/`brief`, and staged blobs.
+        text = await self._brief_from_message(msg)
+        if msg.get("handoff") and self.thread_gate is not None:
+            text = await self.thread_gate.first_input(msg.get("handoff_from_stream_id"), idempotency_key or request_id, text)
         full_brief = self._compose_spawn_brief(
-            await self._brief_from_message(msg),
+            text,
             parent_stream_id=str(msg.get("parent_stream_id") or ""),
             spawn_id=request_id,
         )

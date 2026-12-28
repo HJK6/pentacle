@@ -400,7 +400,7 @@ def test_a_running_model_change_withdraws_the_offer_and_blocks_the_archive(tmp_p
 
         async with desk(h, tmp_path, monkeypatch) as d:
             item = await show(d.web, identity)
-            monkeypatch.setitem(__import__("sys").modules, "thread_replace", SimpleNamespace(
+            monkeypatch.setattr(thread_archive, "thread_replace", SimpleNamespace(
                 guard=guard, pending=lambda _, thread: thread == identity or None))
             assert "archive_protocol" not in await show(d.web, identity)
             assert "changing its agent" in await refused(d.web, item, "thread_replacement_pending")
