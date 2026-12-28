@@ -554,6 +554,7 @@ class ThreadLedgerFiling:
         self.lock = asyncio.Lock()
         self.reply_start = None
         self.reply_end = None
+        self.deferred_reply_page = None
         self.reply_rest = {}  # (stream, request): newest event, receipts and time of the last full proof
         self.question_start = 0
         self.question_end = None
@@ -884,12 +885,18 @@ class ThreadLedgerFiling:
         try:
             change, result, end = await self.ledger.store.read_feature(question, slow=True)
             self.reply_rest = rest
-        except Exception:
+        except Exception as exc:
+            # A probe still working at its deadline is not repeated on the writer at once:
+            # ask the same page again next tick, and let the writer decide a second stall.
+            if getattr(exc, "running", False) and self.deferred_reply_page != (start, end):
+                self.deferred_reply_page = start, end
+                return 0
             change = True
         if change:
             def write(conn):
                 return self._replies(conn, start, end, now)
             result = await self.ledger.write(write)
+        self.deferred_reply_page = None
         count, self.reply_start, self.reply_end = result
         return count
 

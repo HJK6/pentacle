@@ -1,6 +1,7 @@
 """Strict prepared inputs and checked Store commits across resolver awaits."""
 import asyncio
 import json
+import shutil
 import threading
 
 import pytest
@@ -10,7 +11,7 @@ from sessions import Sessions, VerbError
 from main import assemble_sessions
 from uiverbs import UIVerbs
 from spawnctl import SpawnCtl
-from _shared.specs_service import SpecsSubsystem
+from _shared.specs_service import SpecsSubsystem, spec_resolution_view
 from test_qa_attestation_validation import _state, _report, QA, READY, SPEC_ID
 
 
@@ -289,8 +290,81 @@ async def test_attach_retries_provenance_mutation_and_keeps_concurrent_binding(t
         assert await asyncio.to_thread(entered.wait, 2)
         await store.update_session('fixture', 'lead', spec_ids=['spec_fixture__one', 'spec_fixture__three'])
         release.set(); result = await task
-        assert len(calls) == 2
+        assert len(calls) == 1  # the retry checks the unchanged tree without reading it all again
         assert result['session']['spec_ids'] == ['spec_fixture__one', 'spec_fixture__three', 'spec_fixture__two']
+    finally:
+        release.set(); store.stop()
+
+
+@pytest.mark.asyncio
+async def test_repeated_spec_updates_reread_an_unchanged_tree_once(tmp_path, monkeypatch):
+    for name in ['one', 'two', 'three']:
+        path = tmp_path / f'work/in_progress/fixture__{name}/spec.md'; path.parent.mkdir(parents=True)
+        path.write_text(f'---\nid: spec_fixture__{name}\n---\n')
+    subject = SpecsSubsystem(memory_root=tmp_path.resolve(), session_summaries=lambda: [], changed_callback=lambda ids: None)
+    store = Store(':memory:'); store.start()
+    calls = []
+    original = subject._strict_capture
+    def capture(*, admission):
+        calls.append(1)
+        return original(admission=admission)
+    monkeypatch.setattr(subject, '_strict_capture', capture)
+    try:
+        sessions = assemble_sessions(store, local_host='fixture')
+        await sessions.open('fixture', 'lead', spec_id='spec_fixture__one')
+        verbs = UIVerbs(store, sessions, SpawnCtl(store, sessions, tmux=object(), specs=subject), specs=subject)
+        async def update(action, name):
+            result = await verbs.session_spec_update({'action': action, 'host': 'fixture', 'session_name': 'lead',
+                                                      'spec_id': f'fixture__{name}'})
+            return result['session']['spec_ids']
+        await update('attach', 'two')
+        await update('detach', 'two')
+        assert await update('attach', 'three') == ['spec_fixture__one', 'spec_fixture__three']
+        assert len(calls) == 1
+        # A changed tree is read again before the next answer.
+        shutil.rmtree(tmp_path / 'work/in_progress/fixture__two')
+        with pytest.raises(VerbError) as refused:
+            await update('attach', 'two')
+        assert refused.value.code == 'spec_unresolved' and len(calls) == 2
+    finally:
+        store.stop()
+
+
+@pytest.mark.asyncio
+async def test_attach_never_joins_a_check_that_began_before_it(tmp_path, monkeypatch):
+    for name in ['one', 'two', 'other']:
+        path = tmp_path / f'work/in_progress/fixture__{name}/spec.md'; path.parent.mkdir(parents=True)
+        path.write_text(f'---\nid: spec_fixture__{name}\n---\n')
+    subject = SpecsSubsystem(memory_root=tmp_path.resolve(), session_summaries=lambda: [], changed_callback=lambda ids: None)
+    store = Store(':memory:'); store.start()
+    checked, release, asked = threading.Event(), threading.Event(), asyncio.Event()
+    check, request = subject._probe_folders, subject._request_capture
+    def hold(*args):
+        check(*args)
+        if not checked.is_set():
+            checked.set(); assert release.wait(5)
+    try:
+        sessions = assemble_sessions(store, local_host='fixture')
+        await sessions.open('fixture', 'lead', spec_id='spec_fixture__one')
+        verbs = UIVerbs(store, sessions, SpawnCtl(store, sessions, tmux=object(), specs=subject), specs=subject)
+        await spec_resolution_view(subject, ids=('fixture__one',), admission=True)
+        monkeypatch.setattr(subject, '_probe_folders', hold)
+        earlier = asyncio.create_task(spec_resolution_view(subject, ids=('fixture__one',), admission=True))
+        assert await asyncio.to_thread(checked.wait, 5)
+        # The earlier check has passed every folder. Now the wanted id becomes ambiguous.
+        path.write_text('---\nid: spec_fixture__two\n---\n\nRenamed.\n')
+        def note(**kwargs):
+            asked.set()
+            return request(**kwargs)
+        monkeypatch.setattr(subject, '_request_capture', note)
+        attach = asyncio.create_task(verbs.session_spec_update(
+            {'action': 'attach', 'host': 'fixture', 'session_name': 'lead', 'spec_id': 'fixture__two'}))
+        await asyncio.wait_for(asked.wait(), 5)
+        release.set(); await earlier
+        with pytest.raises(VerbError) as refused:
+            await attach
+        assert refused.value.code == 'spec_unresolved'
+        assert (await store.fetch_session('fixture', 'lead'))['spec_ids'] == ['spec_fixture__one']
     finally:
         release.set(); store.stop()
 

@@ -48,7 +48,9 @@ async def measure(store, action):
         result = await action()
     finally:
         await store.submit(end)
-    reads = [sql for sql in statements if sql.lstrip().upper().startswith('SELECT') and 'v2_tell_deliveries' in sql]
+    # A new connection first loads the table in one aggregate, which steps no delivery rows.
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith('SELECT') and 'v2_tell_deliveries' in sql
+             and not sql.startswith('SELECT sum(length(reply))')]
     return result, len(reads), len(rows)
 
 
