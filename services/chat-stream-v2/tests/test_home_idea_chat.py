@@ -584,7 +584,7 @@ def test_a_tell_after_the_opening_claim_adds_no_home_paste(tmp_path, monkeypatch
         assert code == "home_discussion_opening_blocked", code
         item, = (await h.store.read_history(lambda c: discussion.lookup(
             c, COMPOSITE_CHAT, SEAT_A, h.gen[SEAT_A], dispatch)))["home_handoffs"]
-        assert (item["missing"], item["failure"]) == ("opening", "opening") and "command" not in item, item
+        assert (item["missing"], item["failure"]) == ("opening", "opening: " + code) and "command" not in item, item
         with pytest.raises(ValueError):
             await open_one("repeat")
         assert h.inputs_at(target) == 1, h.tmux.inputs
@@ -611,6 +611,168 @@ def test_recheck_authority_at_physical_spawn(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="home_discussion_not_pending|thread_spawn_unavailable"):
             await open_one("revoked")
         assert reached.is_set() and pane.created == 0
+
+    home(tmp_path, monkeypatch, journey)
+
+
+def _pending(h, dispatch, actor=SEAT_A):
+    import home_discussion as discussion
+    return h.store.read_history(lambda c: discussion.lookup(c, COMPOSITE_CHAT, actor, h.gen[actor], dispatch))
+
+
+def test_a_desk_over_its_seat_limit_still_opens_the_discussion(tmp_path, monkeypatch):
+    """The operator's idea counts in the desk's number. The number never refuses it."""
+    import commissioner_capacity as capacity
+
+    async def journey(h, desk, dispatch, classify, publish):
+        pane = planner(h, tmp_path, monkeypatch)
+        open_one = await seeded_start(h, dispatch, classify, publish)
+        monkeypatch.setattr(capacity, "_limit", lambda: 16)
+        monkeypatch.setattr(capacity, "_live_count", lambda *_: 29)
+        target = (await open_one("original"))["chat"]["stream_id"]
+        assert pane.created == 1 and h.inputs_at(target) == 1
+        assert (await h.store.fetch_session(*target.split(":")))["commissioner_stream_id"] == SEAT_A
+        # Only this start is free of the limit. Another service launch in the desk's name is not.
+        check = capacity.CommissionerCapacity(h.server).prepare_claim(
+            dict(parent_stream_id=SEAT_A, _auth_context=dict(service_authenticated=True, service_actor="daemon:other")),
+            target_role="planner", restore_generation=None)
+        with pytest.raises(capacity.VerbError) as refused:
+            await h.store.read_history(lambda c: check(c, 0))
+        assert refused.value.code == capacity.LIMIT_CODE
+
+    home(tmp_path, monkeypatch, journey)
+
+
+@pytest.mark.parametrize("seat_started", [False, True])
+def test_a_launch_that_ended_without_a_planner_can_be_repeated(tmp_path, monkeypatch, seat_started):
+    """The same key finds the seat of a slow first launch, so a repeat never makes a second one."""
+    import thread_chat
+    from sessions import VerbError
+
+    async def journey(h, desk, dispatch, classify, publish):
+        pane = planner(h, tmp_path, monkeypatch)
+        open_one = await seeded_start(h, dispatch, classify, publish)
+        launch = thread_chat.launch
+
+        async def end_early(*args):
+            if not seat_started:
+                raise VerbError("spawn_frozen", "New seats are on hold")
+            await launch(*args)
+            raise ValueError("thread_spawn_pending")
+
+        code = "thread_spawn_pending" if seat_started else "spawn_frozen"
+        with monkeypatch.context() as scope:
+            scope.setattr(thread_chat, "launch", end_early)
+            for attempt in ("original", "again"):
+                with pytest.raises((VerbError, ValueError)):
+                    await open_one(attempt)
+        item, = (await _pending(h, dispatch))["home_handoffs"]
+        assert (item["missing"], item["failure"]) == ("planner", "launch: " + code), item
+        assert item["command"].endswith(f"--dispatch-id {dispatch} --expected-revision 1")
+        assert pane.created == int(seat_started) and not h.tmux.inputs
+
+        competing = []
+
+        async def race(*args):
+            # A repeat in progress is one claim again. A third caller only reads.
+            with pytest.raises(ValueError, match="delivery_unconfirmed"):
+                await open_one("competing")
+            competing.append(1)
+            return await launch(*args)
+
+        monkeypatch.setattr(thread_chat, "launch", race)
+        result = await open_one("repeat")
+        assert (await open_one("readback")) == result
+        assert competing == [1] and pane.created == 1 and h.inputs_at(result["chat"]["stream_id"]) == 1
+
+    home(tmp_path, monkeypatch, journey)
+
+
+@pytest.mark.parametrize("seat_started", [False, True])
+def test_a_new_desk_repeats_only_while_no_planner_started(tmp_path, monkeypatch, seat_started):
+    import home_discussion as discussion
+    import store_host_transfer
+    import thread_chat
+    from sessions import VerbError
+
+    async def journey(h, desk, dispatch, classify, publish):
+        pane = planner(h, tmp_path, monkeypatch)
+        open_one = await seeded_start(h, dispatch, classify, publish)
+        launch = thread_chat.launch
+
+        async def end_early(*args):
+            if seat_started:
+                await launch(*args)
+            raise VerbError("spawn_frozen", "New seats are on hold")
+
+        with monkeypatch.context() as scope:
+            scope.setattr(thread_chat, "launch", end_early)
+            with pytest.raises(VerbError):
+                await open_one("original")
+        # What a committed host transfer leaves: B is the desk and the proven successor of A's reply pass.
+        await h.move_to_b()
+        monkeypatch.setattr(store_host_transfer, "successor", lambda conn, *owner: (SEAT_B, h.gen[SEAT_B]))
+
+        def by_new_desk(request):
+            return discussion.open_chat(h.composite, dict(expected_revision=1, request_id=request),
+                                        dispatch, SEAT_B, h.gen[SEAT_B])
+
+        def final(conn):
+            discussion.check_final(conn, COMPOSITE_CHAT, ["m0"], dict(publish_kind="prose", message="By hand",
+                                                                      response_state="final"))
+
+        item, = (await _pending(h, dispatch, SEAT_B))["home_handoffs"]
+        assert item["command"] and "blocked" not in item
+        with pytest.raises(ValueError, match="home_discussion_open_required"):
+            await h.store.read_history(final)
+        if not seat_started:
+            result = await by_new_desk("repeat")
+            assert pane.created == 1 and h.inputs_at(result["chat"]["stream_id"]) == 1
+            return
+        with pytest.raises(VerbError) as refused:
+            await by_new_desk("repeat")
+        assert refused.value.code == "idempotency_key_conflict"
+        item, = (await _pending(h, dispatch, SEAT_B))["home_handoffs"]
+        assert (item["failure"], item["blocked"]) == ("launch: idempotency_key_conflict", "launch_lost")
+        assert "command" not in item
+        with pytest.raises(ValueError, match="delivery_unconfirmed"):
+            await by_new_desk("again")
+        # The desk is not stuck: it may answer the message itself.
+        await h.store.read_history(final)
+        assert pane.created == 1 and not h.tmux.inputs
+
+    home(tmp_path, monkeypatch, journey)
+
+
+@pytest.mark.parametrize("change", ["withdrawn", "off", "opening"])
+def test_a_repeat_needs_a_pending_start_without_a_planner(tmp_path, monkeypatch, change):
+    import home_discussion as discussion
+    import thread_chat
+    from sessions import VerbError
+
+    async def journey(h, desk, dispatch, classify, publish):
+        pane = planner(h, tmp_path, monkeypatch)
+        open_one = await seeded_start(h, dispatch, classify, publish)
+
+        async def refuse(*_, **__):
+            raise VerbError("spawn_frozen", "New seats are on hold")
+
+        with monkeypatch.context() as scope:
+            scope.setattr(h.comms if change == "opening" else thread_chat, "send" if change == "opening" else "launch", refuse)
+            with pytest.raises(VerbError):
+                await open_one("original")
+        if change != "opening":
+            await discussion._write(h.ledger, lambda c: c.execute(
+                "UPDATE v2_home_discussions SET stopped=?", ("disabled" if change == "off" else change,)))
+            assert (await open_one("repeat"))["stopped"]
+            assert await _pending(h, dispatch) == {}
+        else:
+            # The planner exists, so its first words may already be on their way.
+            item, = (await _pending(h, dispatch))["home_handoffs"]
+            assert item["failure"] == "opening: spawn_frozen" and "command" not in item
+            with pytest.raises(ValueError, match="delivery_unconfirmed"):
+                await open_one("repeat")
+        assert pane.created == int(change == "opening") and not h.tmux.inputs
 
     home(tmp_path, monkeypatch, journey)
 

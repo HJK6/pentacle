@@ -1094,7 +1094,13 @@ selection as that planner's first turn. It then shows the Chat and its
 first turn together. The Chat takes the `title` from the saved decision.
 
 A repeat of the command reads back the result or finishes an already
-proven registration. It never launches or sends again. The command keeps
+proven registration. It never sends again. If the launch ended without a
+planner, `failure` names the reason and `pending-replies` offers the same
+command again. That repeat uses the same key, so it takes over a planner
+that started late and never makes a second one. A desk that took over after
+the planner had started cannot use that key. The item then shows
+`blocked: "launch_lost"` and no command. Open a chat by hand and answer the
+message as usual. The same holds if the planner died. The command keeps
 the dispatch and revision only. It accepts no delivery flags.
 
 The new Chat starts without a home lane, and the daemon never guesses
@@ -1114,9 +1120,9 @@ it returns `home_discussion_completed`. A grouped attempt can be rejected
 earlier by the ordinary membership checks. A retry with the same request ID
 still replays the credited final.
 
-An unclaimed Start includes its `command` only for the original owner of
-the reply pass or its host-transfer successor. A desk rebound after the
-pass sees the duty with `blocked: "owner_unavailable"` and no command. It cannot start the launch. Any current desk can repeat
+An unclaimed Start, or one whose launch ended without a planner, includes
+its `command` only for the original owner of the reply pass or its
+host-transfer successor. A desk rebound after the pass sees the duty with `blocked: "owner_unavailable"` and no command. It cannot start the launch. Any current desk can repeat
 the command for an already claimed Start to read back or finish its proof.
 
 After acknowledgment, withdraw a Start only for a later operator

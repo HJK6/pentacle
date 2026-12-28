@@ -413,8 +413,8 @@ def check_final(conn, stream, members, payload):
         return
     for key in members:
         row = _opening(conn, stream, key)
-        if not row or row["stopped"]:
-            continue
+        if not row or row["stopped"] or _launch_lost(row):
+            continue  # Without a planner to wait for, the desk opens a chat by hand and answers itself.
         if row["completed_at"]:
             # Its one credited final answered it. Same-key replay returns before this guard.
             raise ValueError("home_discussion_completed")
@@ -492,8 +492,24 @@ async def _write(ledger, operation):
     return await ledger.write(transaction, settle_on_cancel=True)
 
 
+def _launch_lost(row):
+    """The key belongs to a planner that no repeat can take over: another desk's, or one that is gone."""
+    return not row["target"] and row["failure"] in ("launch: idempotency_key_conflict", "launch: replayed_stream_dead")
+
+
+def _launch_ended(row):
+    """The launch is over and named no planner. Its key finds a seat it may still have made."""
+    return bool(row["failure"]) and not row["target"] and not row["stopped"] and not _launch_lost(row)
+
+
+def _failure(step, exc):
+    """The step and the service's own code, never free text."""
+    code = getattr(exc, "code", None) or (str(exc).partition(":")[0] if isinstance(exc, ValueError) else "")
+    return f"{step}: {code}" if re.fullmatch(r"[a-z][a-z0-9_]{0,80}", str(code)) else step
+
+
 async def open_chat(composite, msg, dispatch, actor, generation):
-    """A committed claim can lead to one physical launch, even after a lost reply."""
+    """A committed claim can lead to one physical launch, even after a lost reply or a repeat."""
     from _shared.spawn_profiles import CATALOG_VERSION
     ledger, stream = composite.thread_ledger, composite.config.stream_id
     revision = msg.get("expected_revision")
@@ -517,7 +533,7 @@ async def open_chat(composite, msg, dispatch, actor, generation):
         key = row["input_id"]
         if "withdraw" in msg:
             return _withdraw(conn, row, revision, msg)
-        if row["claimed_at"]:
+        if row["claimed_at"] and not _launch_ended(row):
             if row["stopped"] and not row["receipt_id"]:
                 # Evidence only. A stopped claim never resumes its effects.
                 return {"type": "assistant.open-discussion.ok", "stopped": row["stopped"], "failure": row["failure"]}
@@ -527,7 +543,7 @@ async def open_chat(composite, msg, dispatch, actor, generation):
             # A readback must never spawn or inject a second time.
             return _binding(row)
         selection = _selection_for_launch(conn, server, stream, key, dispatch, actor, generation, revision)
-        conn.execute("""UPDATE v2_home_discussions SET desk=?,generation=?,claimed_at=?,selection_json=?
+        conn.execute("""UPDATE v2_home_discussions SET desk=?,generation=?,claimed_at=?,selection_json=?,failure=NULL
             WHERE send_key=?""", (actor, generation, tags.timestamp(), json.dumps(selection[0]), row["send_key"]))
         return key, row["send_key"], selection
 
@@ -602,10 +618,12 @@ async def open_chat(composite, msg, dispatch, actor, generation):
             raise ValueError(reason)
         return await server.sessions.expose_chat(
             session["stream_id"], lambda: _write(ledger, lambda conn: _expose(conn, ledger, current(conn), actor, generation)))
-    except (Exception, asyncio.CancelledError):
+    except (Exception, asyncio.CancelledError) as exc:
+        failure = _failure(step, exc)
+
         def failed(conn):
             conn.execute("""UPDATE v2_home_discussions SET failure=? WHERE send_key=? AND receipt_id IS NULL""",
-                         (step, send_key))
+                         (failure, send_key))
         await _write(ledger, failed)
         raise
 
@@ -671,7 +689,9 @@ def lookup(conn, stream, actor, generation, dispatch):
         elif missing == "opening" and _confirmed(conn, row):
             # Delivery was proven after the reply was lost. This readback only registers the same claim.
             item["command"] = command
-        elif missing == "start":
+        elif _launch_lost(row):
+            item["blocked"] = "launch_lost"
+        elif missing == "start" or _launch_ended(row):
             from store_routing import _classification_owner_conn
             try:
                 _classification_owner_conn(conn, stream, dispatch, actor, generation)
