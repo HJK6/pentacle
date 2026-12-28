@@ -70,8 +70,7 @@ async def prepared(h, *, on=True):
     await answered(h)
     phones = attach(h, row("old", active=False), row("one"))
     h.composite.broadcast.reset_mock()
-    if on:
-        await switch(h, tags.CLOSE_NOTICE, "on")
+    await switch(h, tags.CLOSE_NOTICE, "on" if on else "off")
     return desk, phones
 
 

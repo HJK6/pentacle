@@ -26,9 +26,11 @@ from test_thread_registry import OPERATOR, command, configure, opened
 from test_thread_rolling import answered, live, reviewed, send, settle, show as show_thread, suggest, tap, update
 from test_thread_status import input_source
 from test_thread_status_enforcement import desk_input
+from test_thread_task import waits
 from test_work_lane_thread_authority import bind, mode as lane_mode
 from test_work_lanes import Env
-from thread_items import items
+from thread_items import commands, items, shown
+import thread_duties
 from thread_reply_duty import return_due
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -165,7 +167,7 @@ async def test_a_finish_waits_only_for_these_and_then_goes_on(tmp_path, monkeypa
         elif cause == "preview":
             await reviewed(h, h.desk, show_first_message_id="preview")
         elif cause == "change":
-            change[h.thread] = {"deadline": until}
+            change[h.thread] = {"state": "confirming", "deadline": until}
         elif cause == "message":
             await fence(h, "INSERT INTO v2_chat_send_fences(request_id,thread_id) VALUES ('moving',?)")
         before = await show_thread(h)
@@ -183,8 +185,11 @@ async def test_a_finish_waits_only_for_these_and_then_goes_on(tmp_path, monkeypa
         listed = await command(h, "due", caller=h.desk)
         mine, = [item for item in listed["tasks"] if item["thread_id"] == h.thread]
         assert mine["task_id"] == waits["task_id"] and mine["text"] in listed["text"]
-        # A second try is the same task.
-        assert (await finish(h, h.thread, h.desk))["task_id"] == opened["task_id"]
+        # A second try is the same task, and it says in plain words what it waits for.
+        again = await command(h, "finish", h.thread, caller=h.desk, reason="The discussion is over")
+        assert again["task_id"] == opened["task_id"]
+        assert again["text"] == lifecycle.wait_words(code, again["retry_at"]) and "thread_" not in again["text"]
+        assert lifecycle.WAITS[code] in again["text"] and (again["retry_at"] or "every few minutes") in again["text"]
         if cause in ("keep_open", "until", "preview"):
             # The operator's own Delete is newer than the hold.
             result = await h.ledger.request("thread.archive.v1", fields(before), OPERATOR)
@@ -201,6 +206,34 @@ async def test_a_finish_waits_only_for_these_and_then_goes_on(tmp_path, monkeypa
             # The app asks once more with its first request and gets the first result.
             assert (await h.ledger.request("thread.archive.v1", fields(before), OPERATOR))["state"] == "finished"
         assert (await task(h)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["hold", "until", "tap"])
+async def test_a_later_word_to_keep_the_thread_ends_the_finish_that_waits(tmp_path, monkeypatch, word):
+    monkeypatch.setattr("thread_start._operator", lambda ledger, auth: OPERATOR["operator_principal"])
+    async with live(tmp_path, preview=word == "tap") as h:
+        card = await suggest(h) if word == "tap" else None
+        reasons = waits(monkeypatch)
+        before = fields(await show_thread(h))
+        with pytest.raises(ValueError, match="thread_report_pending"):
+            await h.ledger.request("thread.archive.v1", before, OPERATOR)
+        intent = json.loads((await task(h))["finish_intent"])
+        # A review that keeps nothing open changes nothing.
+        await reviewed(h, h.desk) if word != "tap" else None
+        assert json.loads((await task(h))["finish_intent"]) == intent
+        if word == "tap":
+            assert (await send(h, tap(card, "keep_open")))["outcome"] == "held"
+        else:
+            held = await reviewed(h, h.desk, **({"keep_open": True} if word == "hold" else {"keep_open_until": "2099-01-01T00:00:00Z"}))
+            assert held["finish_withdrawn"] and "The finish that was waiting is withdrawn" in held["text"]
+        reasons.clear()
+        assert await task(h) is None
+        # The regular check had read the finish just before that word.
+        assert await lifecycle.repeat(h.ledger, intent) is None
+        assert (await show_thread(h))["state"] == "open"
+        # A new Delete is the newest word.
+        assert (await h.ledger.request("thread.archive.v1", before, OPERATOR))["state"] == "finished"
 
 
 async def fence(h, sql):
@@ -255,7 +288,8 @@ async def test_an_approved_preview_finishes_with_what_is_still_open(tmp_path):
         assert (await show_thread(h))["state"] == "finished" and set(await items(h)) == {"pledge"}
 
 
-def test_a_lane_goes_on_with_its_executor_and_the_desk(tmp_path):
+@pytest.mark.parametrize("then", ["done", "bound"])
+def test_a_lane_goes_on_with_its_executor_and_the_desk(tmp_path, then):
     async def body(h):
         env = Env(h.store, h.composite, h.generation)
         await configure(h)
@@ -271,9 +305,15 @@ def test_a_lane_goes_on_with_its_executor_and_the_desk(tmp_path):
                                lane=lane["lane_id"], version=now["version"], request_id="go-on")
         h.composite.thread_ledger = h.ledger
         await h.composite.owed.tick()
-        assert set(await items(h)) == {"lane"}
-        other = await opened(h, "Next thread")
-        await bind(env, updated["lane"], other)
+        listed = (await shown(h, desk_auth(h)))["lane"]
+        _, finish_it, move_it = commands(listed["command"])
+        assert (finish_it.lane_id, finish_it.to, finish_it.expected_version) == (lane["lane_id"], "done", updated["lane"]["version"])
+        assert (move_it.lane_id, move_it.expected_version) == (lane["lane_id"], updated["lane"]["version"])
+        if then == "done":
+            await env.op("set_state", {"to": "done", "outcome": "Shipped", "reason": "Shipped"}, lane=finish_it.lane_id,
+                         version=finish_it.expected_version, request_id="done")
+        else:
+            await bind(env, updated["lane"], await opened(h, "Next thread"))
         await h.composite.owed.tick()
         assert not await items(h)
     run(tmp_path, body)
@@ -313,6 +353,8 @@ def test_a_held_message_keeps_its_hold(tmp_path, monkeypatch):
         assert result["state"] == "finished"
         left = await items(h)
         assert set(left) == {"request"} and left["request"]["label"].startswith("Decide on the message held after a refusal")
+        _, lift = commands((await shown(h, seat(h, SEAT_A)))["request"]["command"])
+        assert (lift.agent_stop_command, lift.cause) == ("lift", "refusal")
         for _ in range(2):
             await return_due(h.composite)
             await h.composite.owed.tick()
@@ -336,6 +378,8 @@ def test_the_desk_answers_an_idea_whose_planner_never_did(tmp_path, monkeypatch)
         assert refusal["error_code"] == "home_discussion_answer_required"
         result = await finish(h, identity, dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A]))
         assert result["state"] == "finished" and set(await items(h)) == {"home"}
+        look, = commands((await shown(h, seat(h, SEAT_A)))["home"]["command"])
+        assert (look.dispatch_id, look.composite_stream_id) == (dispatch, h.composite.config.stream_id)
         assert (await publish(message="My own answer"))["event_id"]
         await h.composite.owed.tick()
         assert not await items(h)
@@ -395,3 +439,104 @@ async def test_what_was_not_saved_ends_when_it_is(tmp_path):
         await update(h, "late", [dict(kind="mark", classification="query", source=source)])
         await h.composite.owed.tick()
         assert not await items(h)
+
+
+@pytest.mark.asyncio
+async def test_a_second_finish_adds_what_is_unsaved_since(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        h.composite.thread_ledger = h.ledger
+        first = await input_source(h, "original", "Save my choice")
+        await answered(h)
+        await finish(h, h.thread, h.desk)
+        looked_at = (await items(h))["file"]
+        await decide(h, "reopen", h.thread, "again")
+        await command(h, "lead.set", h.thread, stream=h.source[0])
+        second = await input_source(h, "later", "And the second choice")
+        await answered(h)
+        await finish(h, h.thread, h.desk, key="finish-2")
+        now = (await items(h))["file"]
+        assert now["owed_id"] == looked_at["owed_id"] and sorted(json.loads(now["source_ids"])) == ["later", "original"]
+        assert "2 messages" in now["label"]
+
+        def late(conn):  # The check had read the entry before the second finish.
+            with conn:
+                thread_duties.settle(conn, looked_at, "file")
+        await h.ledger.write(late)
+        for left, source in ((["file"], first), ([], second)):
+            await update(h, source["subject_id"], [dict(kind="mark", classification="query", source=source)], caller=h.desk)
+            await h.composite.owed.tick()
+            assert list(await items(h)) == left
+
+
+@pytest.mark.asyncio
+async def test_the_desk_settles_each_entry_with_the_command_it_names(tmp_path, monkeypatch):
+    async with live(tmp_path, preview=False) as h:
+        h.composite.thread_ledger = h.ledger
+        await input_source(h, "unsaved", "One more thing")
+        await answered(h)
+        await fence(h, """UPDATE v2_thread_review_jobs SET question_needed='Which color?',question_source='colors',
+            feedback='tap' WHERE thread_id=?""")
+        await finish(h, h.thread, h.desk)
+        listed = await shown(h, h.desk)
+        assert set(listed) == {"file", "ask", "feedback"}
+        assert listed["file"]["source_ids"] == ["unsaved"] and "Which color?" in listed["ask"]["label"]
+        read, save = commands(listed["file"]["command"])
+        assert read.thread_id == save.thread_id == h.thread and save.key
+        pending = (await command(h, "status", read.thread_id, caller=h.desk))["pending"]
+        assert [item["source"]["subject_id"] for item in pending] == ["unsaved"]
+        source = {key: value for key, value in pending[0]["source"].items() if key != "happened_at"}
+        await update(h, save.key, [dict(kind="mark", classification="query", source=source)], caller=h.desk)
+        await h.composite.owed.tick()
+        assert set(await items(h)) == {"ask", "feedback"}
+        for kind in ("ask", "feedback"):
+            close, = commands(listed[kind]["command"])
+            assert close.owed_id == listed[kind]["owed_id"]
+            await h.composite.owed.request("close", dict(owed_id=close.owed_id, void=close.void, reason=close.reason), h.desk)
+        assert not await items(h)
+        assert not (await command(h, "status", h.thread, caller=h.desk))["pending"]
+
+
+def test_the_desk_answers_a_saved_message_with_the_command_it_reads(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        h.composite.thread_ledger, item, _ = await assigned(h)
+        await finish(h, item["thread_id"], seat(h, SEAT_A))
+        listed = (await shown(h, seat(h, SEAT_A)))["request"]
+        look, reply = commands(listed["command"].replace("NUMBER", "1"))
+        group, = (await rpc(h, "thread.pending-replies", seat(h, SEAT_A), thread_id=look.thread_id))["reply_sets"]
+        assert group["members"] == listed["source_ids"] == [reply.original_request_id]
+        done = await rpc(h, ANSWER, seat(h, SEAT_A), request_id="answer", thread_id=reply.thread_id, state="final", message=reply.message,
+                         original_request_id=reply.original_request_id, dispatch_id=reply.dispatch_id,
+                         assignment_sequence=group["assignment_sequence"])
+        assert done["state"] == "answered"
+        await h.composite.owed.tick()
+        assert not await items(h)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_the_desk_settles_the_comments_and_then_waits_for_the_verdict(tmp_path, monkeypatch):
+    from test_thread_report_feedback import call, partial, start as report
+
+    async def journey(h):
+        async with setup(h, tmp_path, monkeypatch) as (identity, notify, assets):
+            h.composite.thread_ledger = h.ledger
+            await report(h, identity, notify, assets, monkeypatch)
+            await partial(assets)
+            await delivered(h, notify)
+            assert (await finish(h, identity, seat(h, SEAT_A)))["state"] == "finished"
+            listed = (await shown(h, seat(h, SEAT_A)))["report"]
+            assert listed["source_ids"] == ["note"] and listed["due_at"]
+            look, resolve = commands(listed["command"])
+            assert look.asset_command == "review" and resolve.asset_extra_args == ["findings", "note"]
+            done = await call(assets, "comment.resolve", seat(h, SEAT_A), comment_id=resolve.asset_extra_args[1],
+                              expected_revision=resolve.expected_revision, note=resolve.note)
+            assert done["type"] == "asset.comment.resolve.ok", done
+            await h.composite.owed.tick()
+            waits = (await shown(h, seat(h, SEAT_A)))["report"]
+            assert waits["owed_id"] == listed["owed_id"] and waits["due_at"] is None and not waits["source_ids"]
+            look, = commands(waits["command"])
+            assert look.asset_command == "get" and look.session == SENDER
+
+    _run(tmp_path, journey, front_desk=True)

@@ -537,6 +537,68 @@ class Wait(Exception):
         self.code, self.retry_at = code, retry_at
 
 
+#: Why a finish waits and who ends that. Without a time it ends only by somebody's word.
+WAITS = {
+    "thread_replacement_pending": "The thread is changing its agent, and the service ends that change by itself.",
+    "thread_review_busy": "A review of a report is being saved, which ends by itself.",
+    "thread_report_pending": "The operator has comments or choices on a report that are not sent yet or still on their "
+                             "way. Only the operator can send or delete them.",
+    "thread_pending_reply": "A message is on its way to the agent. It arrives or fails by itself.",
+    "thread_kept_open": "The thread is marked to stay open. Only the operator's word ends that earlier.",
+    "thread_show_first": "The operator wants to see the result first and has not answered yet.",
+}
+REFUSED = {
+    "thread_revision_conflict": "Something new happened in the thread after the finish was asked for.",
+    "thread_merged": "The thread was combined into another one in the meantime.",
+}
+
+
+def wait_words(code, retry_at=None):
+    """Why a finish waits, who ends that and when the service looks again."""
+    return (f"Not finished yet. {WAITS.get(code, f'Something has to end first ({code}).')} " +
+            (f"The service tries it again by itself after {retry_at}." if retry_at else
+             "The service looks every few minutes and finishes the thread as soon as that has ended."))
+
+
+def refused_words(code):
+    """Why a finish that waited was given back to the desk."""
+    return f"{REFUSED.get(code, f'The service could not repeat the finish ({code}).')} Read the thread and decide again."
+
+
+def lead_command(identity):
+    """How a lead ends its thread and itself, ready to copy. Nobody else may use it."""
+    return (f'agent-orch thread-ledger thread finish {identity} --operator-source MESSAGE_ID '
+            '--final "YOUR LAST ANSWER" --covers KIND STREAM MESSAGE_ID')
+
+
+def lead_words(identity):
+    return ("When the operator tells you to close this thread and yourself, run:\n"
+            f"{lead_command(identity)}\n"
+            "MESSAGE_ID is the message that says so. Repeat --covers for each message your last answer settles. The rest "
+            f"goes to the desk. KIND, STREAM and MESSAGE_ID stand in\n"
+            f"agent-orch thread-ledger timeline --thread {identity} --full --json")
+
+
+def waiting(conn, identity):
+    """The finish of this thread that has to wait, as its task stored it, or None."""
+    import thread_staffing
+
+    task = thread_staffing.open_task(conn, identity)
+    return json.loads(task["finish_intent"]) if task and task["finish_intent"] else None
+
+
+def withdraw(conn, identity):
+    """The later word is to keep the thread open, so a finish that still waits is over. Returns whether there was one."""
+    import thread_staffing
+
+    task = thread_staffing.open_task(conn, identity)
+    if not task or thread_staffing.FINISH not in thread_staffing._causes(task):
+        return False
+    conn.execute("UPDATE v2_thread_review_jobs SET finish_intent=NULL,task_due_at=NULL WHERE thread_id=?", (identity,))
+    thread_staffing._drop(conn, task, thread_staffing.FINISH)
+    return True
+
+
 def finish(conn, ledger, intent, actor, review):
     """Finish a thread for the desk, for its lead or for the operator. Everything that still waits becomes the desk's.
 
@@ -550,6 +612,8 @@ def finish(conn, ledger, intent, actor, review):
     import thread_home
     import thread_leads as leads
     import thread_public_append
+    import thread_replace
+    import thread_rolling
     import thread_staffing
 
     identity, stream, action = intent["thread_id"], ledger.composite_stream, "thread.finish"
@@ -589,13 +653,18 @@ def finish(conn, ledger, intent, actor, review):
         decision["evidence"] = evidence
     if ruling:
         decision["ruling_message_id"] = ruling
-    left = thread_duties.gather(conn, ledger, current, review, final=args.get("final"), members=args.get("members"))
+    left = thread_duties.gather(conn, ledger, current, review)
     if left and not ledger.composite.enabled:
         raise ValueError(left[0].refusal)  # Without an assistant nobody could take it.
     # Before the event, which ends the assignment that names the agent.
     thread_archive.record(conn, args["request_id"], identity, writer, args["expected_revision"], lead)
+    for number, agent in enumerate(thread_replace.abandon(conn, identity)):
+        if agent != lead:
+            thread_archive.record(conn, f"{args['request_id']}:{number}", identity, writer, args["expected_revision"], agent)
     thread_duties.release_lanes(conn, identity, writer, generation, args["request_id"])
     sequence = _write(conn, identity, "finished", decision, writer, generation, action=action, args=args)
+    if answer := args.get("answer"):
+        thread_rolling.record_answer(conn, answer)
     owed = thread_duties.transfer(conn, ledger, identity, left)
     thread_staffing.finish_task(conn, identity, sequence)
     return {**_show(conn, stream, identity, questions_path=ledger.questions_path), "duties": owed,
@@ -611,7 +680,7 @@ def _require_quiet(conn, identity, review, *, consent):
     import thread_replace
 
     soon = datetime.now(timezone.utc) + TRANSIT
-    if change := thread_replace.pending(conn, identity):
+    if change := thread_replace.running(conn, identity):
         raise Wait(thread_replace.PENDING, min(soon, max(tags.instant(change["deadline"]), datetime.now(timezone.utc))))
     if review["busy"]:
         raise Wait("thread_review_busy", soon)
@@ -687,9 +756,23 @@ async def close(ledger, intent, auth, *, authorize=None, admit=None):
     return result
 
 
+class _Over(Exception):
+    pass
+
+
 async def repeat(ledger, intent):
     """Try a finish again that had to wait. `intent` is what its task stored, with the actor verified then.
 
-    A thread that changed since raises `thread_revision_conflict`. That is for the desk to decide again."""
+    A thread that changed since raises `thread_revision_conflict`. That is for the desk to decide again. None means
+    that the finish was withdrawn or replaced by another one after the task was read."""
     actor = intent["actor"]
-    return await close(ledger, intent, None, authorize=lambda conn: (actor["role"], actor["actor"], actor["generation"]))
+
+    def admit(conn):
+        if waiting(conn, intent["thread_id"]) != intent:
+            raise _Over
+
+    try:
+        return await close(ledger, intent, None, admit=admit,
+                           authorize=lambda conn: (actor["role"], actor["actor"], actor["generation"]))
+    except _Over:
+        return None

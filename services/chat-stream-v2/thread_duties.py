@@ -129,16 +129,19 @@ def label(text, title):
 
 
 def take(conn, stream, thread, item, owner):
-    """One row per unresolved source. A second finish finds the first row."""
+    """One row per unresolved source. A second finish brings the first row up to date."""
     prior = open_item(conn, stream, thread, item.work)
-    if prior:
-        return prior["owed_id"]
     now = tags.instant(tags.timestamp())
+    due = None if item.waits else (prior["due_at"] if prior else None) or tags.timestamp(now + CHECK)
+    if prior:  # It says what is open now, which can be more than at the first finish.
+        conn.execute("UPDATE v2_assistant_owed SET label=?,source_ids=?,due_at=? WHERE owed_id=?",
+                     (item.text, json.dumps(item.ids), due, prior["owed_id"]))
+        return prior["owed_id"]
     owed, stamp = "owed-" + uuid.uuid4().hex[:12], tags.timestamp(now)
     conn.execute("""INSERT INTO v2_assistant_owed(owed_id,stream_id,label,source_kind,source_id,source_ids,due_at,
         actor_stream_id,actor_generation,created_at,source_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (owed, stream, item.text, SOURCE, f"{thread}:{item.work}", json.dumps(item.ids),
-         None if item.waits else tags.timestamp(now + CHECK), owner["stream_id"] or "", owner["generation"] or "", stamp, stamp))
+         due, owner["stream_id"] or "", owner["generation"] or "", stamp, stamp))
     return owed
 
 
@@ -165,11 +168,51 @@ async def review_facts(stack, assets, sources, assignments):
     return {"busy": False, "reports": await reviews(assets, sources, assignments)}
 
 
-def gather(conn, ledger, thread, review, *, final=None, members=None):
-    """Everything in this thread that has no end yet, one entry per source. Proven answers are credited first."""
+def _reported(facts, title):
+    """What the desk does for each open report: answer its comments, or wait for the operator's decision."""
+    found = {}
+    for item in facts:
+        named = item["title"] or item["asset_id"]
+        work = report_work_id(item["stream_id"], item["asset_id"], item["revision"])
+        if item["kind"] == "comments":
+            found[work] = Left(work, label(f"Answer the comments on the report {named}", title),
+                               "thread_report_pending", ids=tuple(item["comments"]))
+        else:
+            found.setdefault(work, Left(work, label(f"Follow up when the operator has decided on the report {named}", title),
+                                        "thread_report_pending", waits=True))
+    return found
+
+
+def messages(conn, thread, title):
+    """The operator's messages of this thread that nobody has answered. Proven answers are credited first."""
     import thread_native
-    from thread_organization import waiting
     from thread_record import pending_rows
+
+    sources = registry.thread_source_ids(conn, thread)
+    _, unanswered = thread_native.credit(conn, thread)
+    # The planner got the idea as its first message. That is the same words and not a second duty.
+    unanswered -= {("direct_message", row["target"], row["send_key"]) for row in _openings(conn, sources)}
+    for kind, stream, key in sorted(unanswered):
+        yield Left(work_id(kind, key, stream), label(f"Answer the message: {_words(conn, kind, stream, key)}", title),
+                   "thread_pending_reply", ids=(key,))
+    for row in pending_rows(conn, sources, 0, -1):
+        words = _words(conn, "operator_message", row["stream_id"], row["input_request_id"])
+        words = f"Decide on the message held after a refusal: {words}" if row["error_code"] == HELD else f"Answer the message: {words}"
+        yield Left(work_id("operator_message", row["input_request_id"]), label(words, title), "thread_pending_reply",
+                   ids=(row["input_request_id"],))
+
+
+def take_messages(conn, ledger, thread, title):
+    """A lead has said its last words. What they do not answer is the desk's at once, however long the finish waits."""
+    if left := list(messages(conn, thread, title)):
+        owner = ledger.composite.owed.binding(conn)
+        for item in left:
+            take(conn, ledger.composite_stream, thread, item, owner)
+
+
+def gather(conn, ledger, thread, review):
+    """Everything in this thread that has no end yet, one entry per source."""
+    from thread_organization import waiting
     from thread_review_events import job
 
     identity, title = thread["thread_id"], thread["title"]
@@ -179,14 +222,7 @@ def gather(conn, ledger, thread, review, *, final=None, members=None):
     def add(work, text, refusal, **fields):
         left.setdefault(work, Left(work, label(text, title), refusal, **fields))
 
-    for item in review["reports"]:
-        named = item["title"] or item["asset_id"]
-        work = report_work_id(item["stream_id"], item["asset_id"], item["revision"])
-        if item["kind"] == "comments":
-            left.pop(work, None)
-            add(work, f"Answer the comments on the report {named}", "thread_report_pending")
-        else:
-            add(work, f"Follow up when the operator has decided on the report {named}", "thread_report_pending", waits=True)
+    left.update(_reported(review["reports"], title))
     if ledger.questions_path:
         with tags.open_questions(ledger.questions_path) as db:
             keys = [work for work, _, _ in thread_work.question_work(conn, db, sources)]
@@ -197,20 +233,10 @@ def gather(conn, ledger, thread, review, *, final=None, members=None):
                     continue
                 add(work, f"Follow up on the answer to: {json.loads(question['envelope']).get('title')}",
                     "thread_question_pending", waits=question["state"] == "open")
-    openings = _openings(conn, sources)
-    for row in openings:
+    for row in _openings(conn, sources):
         add("home:" + row["input_id"], "Give the first answer to the idea in the main chat", "home_discussion_answer_required")
-    _, unanswered = thread_native.credit(conn, identity, final=final, members=members and {tuple(item) for item in members})
-    # The planner got the idea as its first message. That is the same words and not a second duty.
-    unanswered -= {("direct_message", row["target"], row["send_key"]) for row in openings}
-    for kind, stream, key in sorted(unanswered):
-        add(work_id(kind, key, stream), f"Answer the message: {_words(conn, kind, stream, key)}", "thread_pending_reply")
-    for row in pending_rows(conn, sources, 0, -1):
-        held = row["error_code"] == HELD
-        words = _words(conn, "operator_message", row["stream_id"], row["input_request_id"])
-        add(work_id("operator_message", row["input_request_id"]),
-            f"Decide on the message held after a refusal: {words}" if held else f"Answer the message: {words}",
-            "thread_pending_reply")
+    for item in messages(conn, identity, title):
+        left.setdefault(item.work, item)
     if ids := _unsaved(conn, ledger, identity, {split_message(work) for work in left}):
         add("file:" + identity, "Save what the thread says about " + (
             "one message or point" if len(ids) == 1 else f"{len(ids)} messages and points"), "thread_close_unsettled", ids=ids)
@@ -218,7 +244,10 @@ def gather(conn, ledger, thread, review, *, final=None, members=None):
     if row and row["question_needed"]:
         add("ask:" + (row["question_source"] or identity), f"Ask the operator: {row['question_needed']}", "thread_question_required")
     if row and row["feedback"]:
-        add("feedback:" + row["feedback"], "Act on the operator's feedback about closing", "thread_feedback_pending")
+        said = conn.execute("SELECT json_extract(answer_json,'$.custom_text') FROM v2_thread_review_answers WHERE request_id=?",
+                            (row["feedback"],)).fetchone()
+        add("feedback:" + row["feedback"], "Act on the operator's feedback about closing" + (
+            f": {said[0]}" if said and said[0] else ""), "thread_feedback_pending", ids=(row["feedback"],))
     for lane in _lanes(conn, sources):
         add("lane:" + lane["lane_id"], f"Follow the work of the lane {lane['title'] or lane['lane_id']}", "thread_accountable_lane_open")
     return list(left.values())
@@ -299,26 +328,57 @@ def transfer(conn, ledger, thread, left):
     return kept + [take(conn, stream, thread, item, owner) for item in left]
 
 
-def command(source_id):
-    """What the desk runs next for this item, ready to copy."""
-    thread, work = split(source_id)
+def ids(row):
+    """The original IDs an item stands for, read from its row or from a shown item."""
+    return row["source_ids"] if isinstance(row["source_ids"], list) else json.loads(row["source_ids"])
+
+
+def command(conn, row):
+    """What the desk runs to settle this item, one command on each line. Words in capitals are for the desk to fill in."""
+    thread, work = split(row["source_id"])
     kind, _, key = work.partition(":")
     ledger = "agent-orch thread-ledger thread"
     if kind == "message":
         stream, request = json.loads(key)
         return f"{ledger} answer {thread} {shlex.quote(request)} --stream {stream} --message TEXT"
     if kind == "request":
-        return f"{ledger} pending-replies {thread} --json"
+        route = thread_composite.route(conn, key)
+        if route and route["error_code"] == HELD:
+            return ("agent-orch agent-stop list\n"
+                    "agent-orch agent-stop lift AGENT --cause refusal --reason WHY")
+        return (f"{ledger} pending-replies {thread} --json\n"
+                f"{ledger} answer {thread} {shlex.quote(key)} --assignment-sequence NUMBER "
+                f"--dispatch-id {route['dispatch_id'] if route else 'DISPATCH'} --message TEXT")
     if kind == "file":
-        return f"{ledger} status {thread} --json"
+        return (f"{ledger} status {thread} --json\n"
+                f"{ledger} update {thread} --key KEY < CHANGES.json")
     if kind == "question":
         return f"agent-orch prompt status {shlex.quote(key)}"
-    return f"{ledger} show {thread} --json"
+    if kind == "report":
+        stream, asset, revision = json.loads(key)
+        report = f"{shlex.quote(asset)} --session {stream}"
+        if row["due_at"] is None:
+            return f"agent-orch asset get {report}"
+        return "\n".join([f"agent-orch asset review {report}", *(
+            f"agent-orch asset comments resolve {shlex.quote(asset)} {shlex.quote(comment)} --session {stream} "
+            f"--expected-revision {revision} --note WHAT" for comment in ids(row))])
+    if kind == "home":
+        dispatch = conn.execute("SELECT dispatch_id FROM v2_home_discussions WHERE input_id=?", (key,)).fetchone()
+        return store_routing.pending_replies_command(row["stream_id"], dispatch[0] if dispatch else "DISPATCH")
+    if kind == "lane":
+        lane = conn.execute("SELECT version FROM v2_assistant_composite_lanes WHERE lane_id=?", (key,)).fetchone()
+        change = f"--composite-stream-id {row['stream_id']} --expected-version {lane[0] if lane else 0} --request-id KEY"
+        return (f"agent-orch work-lane show {key} --composite-stream-id {row['stream_id']}\n"
+                f"agent-orch work-lane set-state {key} --to done --reason WHY --outcome RESULT {change}\n"
+                f"agent-orch work-lane bind-thread {key} THREAD {change}")
+    return f'agent-orch assistant owed close {row["owed_id"]} --void --reason "WHAT YOU DID ABOUT IT"'
 
 
 def settle(conn, row, reference):
+    """Only the item that was looked at. A finish since then may have added to it."""
     conn.execute("""UPDATE v2_assistant_owed SET state='closed',closed_at=?,closed_kind='delivered',closed_ref=?
-        WHERE owed_id=? AND state='open'""", (tags.timestamp(), reference, row["owed_id"]))
+        WHERE owed_id=? AND state='open' AND source_ids=? AND label=?""",
+                 (tags.timestamp(), reference, row["owed_id"], row["source_ids"], row["label"]))
 
 
 async def reviews(assets, sources, assignments=None):
@@ -348,34 +408,44 @@ async def reconcile(ledger):
         return
     assets, reports = getattr(getattr(ledger.server, "notify", None), "report_assets", None), None
     if sources and assets:
-        reports = {report_work_id(item["stream_id"], item["asset_id"], item["revision"])
-                   for item in await reviews(assets, sources, assignments)}
+        reports = await reviews(assets, sources, assignments)
 
     def look(conn):
-        done = []
+        done, changed = [], []
         for row in rows(conn, stream):
             thread, work = split(row["source_id"])
+            if work.startswith("report:"):
+                if reports is not None:
+                    title = conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, thread)).fetchone()["title"]
+                    item = _reported(reports, title).get(work)
+                    if not item:
+                        done.append((dict(row), work))
+                    elif (item.text, list(item.ids)) != (row["label"], ids(row)):
+                        changed.append((thread, item))
+                continue
             try:
-                if _settled(conn, ledger, thread, work, row, reports):
+                if _settled(conn, ledger, thread, work, row):
                     done.append((dict(row), work))
             except enforcement.SOURCE_ERRORS:
                 continue
-        return done
+        return done, changed
 
     def write(conn):
         with conn:
             for row, work in done:
                 settle(conn, row, work)
+            for thread, item in changed:  # The desk has answered the comments, or the operator has sent some.
+                if open_item(conn, stream, thread, item.work):
+                    take(conn, stream, thread, item, None)
 
     # Looking can take a while for a long thread, so the writer only gets what has ended.
-    if done := await ledger.store.read_history(look):
+    done, changed = await ledger.store.read_history(look)
+    if done or changed:
         await ledger.write(write)
 
 
-def _settled(conn, ledger, thread, work, row, reports):
+def _settled(conn, ledger, thread, work, row):
     kind, _, key = work.partition(":")
-    if kind == "report":
-        return reports is not None and work not in reports
     if kind == "question":
         with tags.open_questions(ledger.questions_path) as db:
             question = tags.question_row(db, key)

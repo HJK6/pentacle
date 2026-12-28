@@ -68,10 +68,10 @@ def thread_report_facts(db, sources, assignments=None):
     `card` marks a verdict that a consumed question card may already have settled. Only the question store knows."""
     assignments = assignments or {}
 
-    def fact(origin, publication, kind, card=False):
+    def fact(origin, publication, kind, card=False, **more):
         stored = db.execute("SELECT title FROM assets WHERE stream_id=? AND asset_id=?", publication[:2]).fetchone()
         return dict(thread_id=origin, stream_id=publication[0], asset_id=publication[1], revision=publication[2],
-                    title=stored and stored[0], kind=kind, card=card)
+                    title=stored and stored[0], kind=kind, card=card, **more)
 
     for origin in sorted(set(sources) | {key[0] for key in assignments}):
         sending = {tuple(row) for row in db.execute("""SELECT stream_id,asset_id,revision FROM report_submits
@@ -95,7 +95,9 @@ def thread_report_facts(db, sources, assignments=None):
                     if entry["sent_revision"] is not None]
             for kind, holds in (("verdict", state["left"]), ("comments", sent), ("unsent", any(state["unsent"].values()))):
                 if holds:
-                    found.append(fact(origin, key, kind))
+                    # A comment is settled as a whole, with all its replies.
+                    found.append(fact(origin, key, kind, **({"comments": [entry["comment_id"] for entry in state["comments"]
+                        if entry in sent or any(reply in sent for reply in entry["replies"])]} if kind == "comments" else {})))
         for item in found:
             work = report_work_id(item["stream_id"], item["asset_id"], item["revision"])
             if assignments.get((origin, work), origin) in sources:

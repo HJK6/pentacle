@@ -10,6 +10,7 @@ from store_assistant_binding import _seat_conn
 from store_routing import thread_route_id
 import thread_composite
 import thread_direct
+import thread_duties
 import thread_leads
 import thread_record
 import thread_registry
@@ -63,6 +64,8 @@ def _decision(conn, ledger, row, scan):
                            (ledger.composite_stream, effective)).fetchone()
     if not current or current["state"] not in {"open", "parked"}:
         return
+    if any(thread_duties.taken(conn, ledger.composite_stream, source, "operator_message", key) for source in {thread, effective}):
+        return  # It passed to the desk at a finish and stays there. No agent may answer it.
     token = thread_route_id(key).removeprefix("thread-route-") + ":"
 
     def escalate(reason, episode):

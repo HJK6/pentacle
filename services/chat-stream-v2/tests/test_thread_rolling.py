@@ -105,6 +105,10 @@ async def test_no_review_ends_a_thread_that_is_changing_its_agent(tmp_path, stag
                     VALUES ('change',?,'daemon','change','','change','old','one','{}',0,?,?,?)""",
                     (h.thread, stage, tags.timestamp(), tags.timestamp()))
         await h.ledger.write(changing)
+        if stage == "recovery":  # Nothing goes on by itself any more. The finish ends it.
+            result = await reviewed(h, h.desk, review=FINISH)
+            assert result["wait_code"] == "thread_show_first"  # The operator asked to see it, not the change of agent.
+            return
         assert "proposal" not in await state(h)
         with pytest.raises(ValueError, match="thread_revision_conflict"):
             await send(h, tap(card))

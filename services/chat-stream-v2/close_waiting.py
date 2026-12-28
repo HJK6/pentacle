@@ -96,6 +96,7 @@ class CloseWaiting:
         """Read on the writer: it must agree with the lifecycle lock, and only the writer pairs the archive."""
         def read(conn):
             import thread_duties
+            import thread_lifecycle
             import thread_native
             import thread_staffing
 
@@ -106,7 +107,11 @@ class CloseWaiting:
                 if not (thread_native.answered(conn, stream, request) or thread_duties.handed_over(conn, stream, request)):
                     break
                 settled.add(request)
-            thread = None if waiting else thread_staffing.lead_exit(conn, stream, generation)
-            return waiting if not thread else {"request_id": thread, "reason": (
+            thread = thread_staffing.lead_exit(conn, stream, generation)
+            if not thread:
+                return waiting
+            # An agent that was told to close reads this first, and the words that told it are often what is unanswered.
+            waiting = waiting or {"request_id": thread, "reason": (
                 f"This agent leads thread {thread}, so it stays open. Finish the thread or give it a new agent first.")}
+            return dict(waiting, reason=f"{waiting['reason']}\n{thread_lifecycle.lead_words(thread)}")
         return await self.store.submit(read)

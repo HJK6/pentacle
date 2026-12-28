@@ -210,6 +210,12 @@ def authorize_write(conn, ledger, identity, role, actor, generation):
         raise ValueError(UNAUTHORIZED)
 
 
+def _unsaved(conn, ledger, identity, role, actor, records):
+    """The messages still to be saved. After a finish the desk saves what is on its list."""
+    states = thread_duties.STATES if role == "desk" and thread_duties.rows(conn, ledger.composite_stream, identity) else ("open",)
+    return enforcement.pending(conn, ledger, identity, actor, records, states=states)
+
+
 def _rows(conn, identity, actor, *, subjects=None, kinds=None, own=False):
     from thread_ledger import timeline_rows
 
@@ -826,7 +832,7 @@ def read(conn, ledger, args, role, actor, generation, auth):
     result = {"thread_id": identity, "current": current, "freshness": freshness,
               "events": [], "next_before": None}
     if role in {"desk", "seat"} and before is None and enforcement.enabled(conn):
-        result["pending"] = enforcement.pending(conn, ledger, identity, actor, records)
+        result["pending"] = _unsaved(conn, ledger, identity, role, actor, records)
         import thread_remaining
         from thread_review_events import enabled, visible as reviewable
         if enabled(conn) and reviewable(conn, ledger, identity):
@@ -898,7 +904,7 @@ def confirm(conn, ledger, identity, role, actor, generation, auth, result):
             result["remaining_work_sources"] = [source for source in result["remaining_work_sources"]
                                                 if source in current_gaps.values()]
     if result.get("pending"):
-        fresh = enforcement.pending(conn, ledger, identity, actor, _history(conn, identity)[0])
+        fresh = _unsaved(conn, ledger, identity, role, actor, _history(conn, identity)[0])
         result["pending"] = [item for item in result["pending"] if item in fresh]
     if result.get("open_points") or result.get("unplaced"):
         seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0])

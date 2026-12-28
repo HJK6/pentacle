@@ -248,6 +248,7 @@ async def test_with_counting_off_nothing_is_left_to_save(tmp_path):
 async def test_the_desk_switches_off_with_a_reason_alone_and_on_only_with_a_ruling(tmp_path, name):
     async with daemon(tmp_path) as h:
         desk = await ready(h)
+        await h.store.put(name, "off")
         principal = h.gateway.ceremony.auth["operator_principal"]
         await h.composite.accept_input({"message": "Switch it on", "msg_id": "switch-on", "request_id": "switch-on"},
                                        operator_principal=principal, desk_dispatch=False,

@@ -1,6 +1,7 @@
 """Prove thread authority and publish through the composite reply writer."""
 
 import json
+import shlex
 
 import store_routing as routing
 from message_summaries import work_request
@@ -252,7 +253,7 @@ def pending(conn, ledger, args, auth):
     if (not assignment and not (desk and thread_duties.rows(conn, ledger.composite_stream, thread))
             or thread_replace.barred(conn, *writer.values())):
         raise ValueError("thread_lead_unverified")
-    # The desk has its own list for the main chat, and an agent's chat has no saved request to answer.
+    # The desk has its own list for the main chat and no chat of its own here.
     leads = assignment and assignment == thread_leads.current_assignment(conn, thread, settling=True)
     limit = thread_replace.input_limit(conn, registry.canonical_thread_id(conn, thread))
     groups = {}
@@ -292,6 +293,9 @@ def pending(conn, ledger, args, auth):
             for (kind, origin, seq, stream, actor, labels), revisions in groups.items()]
     after = [rows[-1]["event_id"] if len(rows) == PAGE else None, held[-1][1] if len(held) == PAGE else None]
     result = dict(thread_id=thread, reply_sets=sets, next_cursor=None if after == [None, None] else after)
+    if args.get("cursor") is None and (direct := _direct_messages(
+            conn, ledger, writer, registry.canonical_thread_id(conn, thread))):
+        result["direct_messages"] = direct
     if leads and args.get("cursor") is None:
         import thread_native
         import thread_reconciliation
@@ -303,10 +307,44 @@ def pending(conn, ledger, args, auth):
     return result
 
 
-def _answer_direct(conn, ledger, args, auth):
-    """The desk answers a message to an agent's chat that passed to it at a finish, in the record of the thread.
+def _answers_direct(conn, ledger, writer, thread, chat, key):
+    """Whoever holds the thread answers for an agent that no longer does. What passed to the desk at a finish stays with it."""
+    if any(thread_duties.taken(conn, ledger.composite_stream, source, "direct_message", key, chat)
+           for source in registry.thread_source_ids(conn, thread)):
+        return thread_duties.desk(conn, ledger) == writer
+    return _standing(conn, ledger, writer, thread) is not None
 
-    The answer settles exactly this message. The chat stays closed and the thread as it is."""
+
+def _own(proof, writer):
+    """A message to the chat of the writer's own run is answered there."""
+    return proof is not None and all(proof[0][name] == value for name, value in writer.items())
+
+
+def _direct_messages(conn, ledger, writer, thread):
+    """Open messages in chats of agents that no longer lead, each with its command if an answer can settle it."""
+    import thread_native
+
+    thread_native.credit(conn, thread)  # An answer that is already there settles its message first.
+    found = []
+    for subject, row in thread_native._open_inputs(conn, thread).items():
+        _, chat, key = subject
+        proof = thread_native.provable(conn, subject, row)
+        if _own(proof, writer) or not _answers_direct(conn, ledger, writer, thread, chat, key):
+            continue
+        entry = conn.execute(f"SELECT happened_at,opening_words FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}",
+                             subject).fetchone()
+        item = dict(original_request_id=key, stream=chat, **(dict(entry) if entry else {}))
+        if proof:
+            item["command"] = shlex.join(["agent-orch", "thread-ledger", "thread", "answer", thread, key,
+                                          "--stream", chat, "--message", "TEXT"])
+        found.append(item)
+    return found
+
+
+def _answer_direct(conn, ledger, args, auth):
+    """Answer a message to the chat of an agent that no longer leads, in the record of the thread.
+
+    The answer settles exactly this message. The chat stays as it is, and so does the thread."""
     import thread_native
 
     writer = publish.writer(auth)
@@ -317,11 +355,13 @@ def _answer_direct(conn, ledger, args, auth):
         raise ValueError("thread_reply_invalid")
     registry.require_enabled(conn)
     effective = registry.canonical_thread_id(conn, identity)
-    if thread_duties.desk(conn, ledger) != writer or not any(
-            thread_duties.taken(conn, ledger.composite_stream, source, "direct_message", key, chat)
-            for source in {identity, effective}):
+    if not _answers_direct(conn, ledger, writer, effective, chat, key):
         raise ValueError("thread_lead_unverified")
     thread_status._authorize_read_scope(conn, effective)
+    subject = ("direct_message", chat, key)
+    thread_native.credit(conn, effective)
+    if _own(thread_native.provable(conn, subject, thread_native._open_inputs(conn, effective).get(subject)), writer):
+        raise ValueError("thread_reply_invalid")
     source = composite.ThreadSource(ledger, effective, key)
     thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (ledger.composite_stream, effective)).fetchone()
     try:
@@ -332,7 +372,6 @@ def _answer_direct(conn, ledger, args, auth):
             raise ValueError("thread_reply_conflict") from exc
         raise
     if not stored["duplicate"]:
-        subject = ("direct_message", chat, key)
         credited, unanswered = thread_native.credit(conn, effective, final=stored["event_id"], members={subject})
         if subject not in credited:
             # Without its proof the answer would settle nothing. The caller's transaction takes it back.
@@ -341,6 +380,49 @@ def _answer_direct(conn, ledger, args, auth):
                        origin="publish", actor=writer["stream_id"], generation=writer["generation"], preserve_source=True)
     return dict(thread_id=identity, request_id=request, original_request_id=key, stream=chat, state="answered",
                 **publish.receipt(stored))
+
+
+def last_words(conn, ledger, identity, writer, key, message, members):
+    """The last answer of a lead that closes its thread, in the record of the thread.
+
+    It settles the messages it names, as far as they are proven, and nothing else. The rest passes to the desk
+    before anything can wait, so neither a later end of the turn nor a repeat of the finish can answer it."""
+    import thread_native
+
+    record.text(message)
+    prior = conn.execute(f"SELECT * FROM {tags.PUBLICATION_TABLE} WHERE publication_key=?", (key,)).fetchone()
+    if prior:
+        if json.loads(prior["canonical_payload_json"])["message"] != message:
+            raise ValueError("thread_request_conflict")
+        return prior["event_id"], None
+    source = composite.ThreadSource(ledger, identity, key)
+    routes, labels, revisions, held = {}, set(), {}, None
+    for kind, stream, member in members:
+        if kind != "operator_message" or stream != source.stream:
+            continue
+        assignment = _standing(conn, ledger, writer, identity, member, settling=True)
+        named, route, _ = _source(conn, ledger, identity, member)
+        if (assignment and route["answered_by_event_id"] is None and route["error_code"] is None
+                and composite._admission_proven(conn, route, named)):
+            routes[member], held = route, assignment
+            revisions[member] = _revision(conn, route)
+            labels |= {tags.tag_text(t) for t in tags.live_tags(conn, (kind, stream, member))}
+    linked = {}
+    if routes:
+        anchor = max(routes, key=lambda member: routes[member]["event_id"])
+        linked = dict(dispatch_id=routes[anchor]["dispatch_id"], message_id=anchor, state="final", members=list(routes.values()))
+        if len(routes) > 1:
+            linked["selector"] = freeze(conn, "saved", identity, held, source.stream, revisions, labels)["digest"]
+    thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (ledger.composite_stream, identity)).fetchone()
+    stored = publish.record(conn, stream=source.stream, thread=thread, writer=writer, key=key, message=message,
+                            destination=source, **linked)
+    tags.apply_tag(conn, tags.publication_entry(conn, stored, event=stored["event"]), ("thread", identity), "add",
+                   origin="publish", actor=writer["stream_id"], generation=writer["generation"], preserve_source=True)
+    thread_native.credit(conn, identity, final=stored["event_id"],
+                         members={tuple(item) for item in members if item[0] == "direct_message"})
+    if ledger.composite.enabled:
+        thread_duties.take_messages(conn, ledger, identity, thread["title"])
+    return stored["event_id"], stored
 
 
 def answer(conn, ledger, args, auth, *, delegated=False):

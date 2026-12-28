@@ -297,12 +297,15 @@ list` with `source_kind: "thread"`. There is one entry for each source:
 | Message from the main chat | It returns to the desk's pending replies. | It is answered. |
 | Idea a planner was to answer | The first answer | The desk has answered. |
 
-`assistant owed list --json` names the next `command` for each entry. The entry
-for unsaved messages and unfiled points exists only for a thread that
-`thread.close.check` covers. An entry that waits for the operator has no date. Every other one is due
-after five minutes. The desk can also close an entry by hand with `assistant
+`assistant owed list` has the original IDs of each entry in
+`source_ids` and the commands that settle it in `command`, one on each line.
+Words in capitals are for the desk to fill in. The reminder names the same. The
+entry for unsaved messages and unfiled points exists only for a thread that
+`thread.close.check` covers. `thread status` lists them for the desk after the
+finish too. An entry that waits for the operator has no date. Every other one is
+due after five minutes. The desk can also close an entry by hand with `assistant
 owed close` and evidence. Reopening the thread takes nothing back from the
-desk.
+desk. A second finish brings the entry up to date with what is open then.
 
 A finish waits only for these. It then creates or keeps the thread's one task
 and returns `wait_code`, `retry_at` and `task_id`:
@@ -314,6 +317,9 @@ and returns `wait_code`, `retry_at` and `task_id`:
 | `thread_review_busy` | A review is being saved. |
 | `thread_replacement_pending` | The thread is changing its agent. |
 | `thread_kept_open`, `thread_show_first` | The operator asked for it. A confirmed Delete is stronger. |
+
+The later word counts. If the thread is marked to stay open after a finish was
+asked for, that finish is withdrawn. The answer then has `finish_withdrawn: true`.
 
 A repeat with the same ID returns the first result. A changed thread is
 refused with `thread_revision_conflict` and never finished by the repeat of a
@@ -327,11 +333,17 @@ As the current lead, run `agent-orch thread-ledger thread pending-replies THREAD
 Read the inputs before answering. Each set lists its original thread, kind,
 members, assignment sequence and digest. Choose a member as the anchor.
 Use the matching command for that set.
+While nobody leads the thread, the desk uses the same commands for saved requests.
+A request that passed to the desk at a finish stays with it, also after the thread
+is reopened with a new lead.
 
-A direct message to an agent's chat can pass to the desk at a finish as well. The
-desk answers it with `thread answer THREAD INPUT --stream CHAT --message TEXT`,
-one message at a time. The answer stands in the record of the thread and settles
-exactly that message. It opens neither the thread nor the chat.
+A direct message can wait in the chat of an agent that no longer leads. The
+reply lists it under `direct_messages`, for the desk while nobody leads and then
+for the new lead. After a finish it belongs to the desk. Answer it with its
+`command`, `thread answer THREAD INPUT --stream CHAT --message TEXT`, one message
+at a time. The answer stands in the record of the thread and settles exactly that
+message. It opens neither the thread nor the chat. A message without `command`
+has no proof of its delivery, so no answer can settle it this way.
 
 ```sh
 agent-orch thread-ledger thread answer THREAD INPUT --assignment-sequence N --dispatch-id DISPATCH --reply-set DIGEST --message "Both files landed."
@@ -1316,9 +1328,16 @@ operator end that conclusion.
 
 A thread has one task at a time, with every reason in it. The desk is told
 at once, then every five minutes, never once per message. While a
-replacement runs it is not reminded. `thread due` shows the open tasks. A task
-ends with the finish of the thread, when the very agent that was lost is
-back, or with the word of the desk that the agent is ready:
+replacement runs or a finish waits it is not reminded, but a finish that takes
+longer than an hour is told again. `thread due` shows the open tasks. The text
+of a task names only commands that the service accepts at that moment. For an
+account without usage the command names another account of the same provider,
+never another model or provider. The order to keep a thread open ends the
+question whether its discussion is over until that hold has passed. A task
+ends with the finish of the thread or with the word of the desk that the agent
+is ready, which leaves a waiting finish alone. It also ends when the very run
+that was lost is back in its assignment, as after a lifted stop. That run needs
+no word, and the messages that came meanwhile are delivered to it:
 
 ```bash
 agent-orch thread-ledger thread lead set <thread-id> --stream <agent> \
@@ -1426,7 +1445,7 @@ The operator can read and write in every state. For the agents:
 | `moving` | Leads until the record names the new agent. Then it has no access and closes. | No access until the old agent is closed. | The handoff continues after its last saved step. |
 | `complete` | Closed. | Leads. | Nothing is left to do. |
 | `closing` | Leads. | No access. Closes. | The same run is closed. |
-| `failed` | Leads, unless it had crashed before a new agent started. | Closed or never started. | Nothing is left to do. |
+| `failed` | Leads, unless it had crashed. When neither agent is left, the thread has lost its agent and gets the one task of the desk. | Closed or never started. | Nothing is left to do. |
 | `failed` with `thread_replacement_superseded` | No access. The lead that the desk set has the thread. The old agent may still be open. | No access. It may still be open. The desk closes what is left. | Nothing is left to do. |
 | `recovery` | Has access only while it lives and the record names it. | No access. | Reads the record again. It closes nothing. The desk has one notice. |
 
@@ -1439,11 +1458,12 @@ afterward the conversation continues in the thread.
 
 Only one replacement of a thread runs at a time. Lead changes, parking,
 finishing and merging are refused with `thread_replacement_pending` until it
-ends, also from a review. When no living lead is left, as after a crash with a
-new agent that never confirmed, the state is `recovery` and the general notice
-about a missing lead is left out. There only `thread lead set` is allowed. The
-desk checks both agents, closes the one that must not lead and, if needed,
-sets the lead. The replacement then settles on the recorded lead.
+ends, also from a review. When both agents are gone it ends by itself as
+`failed`, and the thread can be finished or given a new agent. The state is
+`recovery` only while an agent may still run that nobody can prove closed. Then
+the desk closes the one that must not lead, sets the lead with `thread lead
+set`, or finishes the thread. Delete works too. A finish ends the change and
+stops both agents. Otherwise the replacement settles on the recorded lead.
 
 If a replacement that the lead asked for fails, the lead gets a notice and
 continues. `thread lead set` and a host transfer assign the lead directly.
@@ -1915,7 +1935,11 @@ thread's lifecycle revision. Use the current status read before saving and at
 handoff. A save requires the same lead generation, ordinary public provenance
 and standing-source checks as home-lane filing. The survivor of a merge keeps
 saving under its current lead.
-The desk and operator may read status but cannot write lead-authored facts.
+The desk and operator may read status. The desk saves under its own name only
+while nobody else can: when an open thread has no lead, or its lead is closed,
+dead or stopped, and after a finish as long as something of the thread is on the
+desk's list. A lead that is closing, moving, unreachable or being replaced still
+counts as a lead.
 
 ```sh
 agent-orch thread-ledger thread status THREAD_ID --json
@@ -1935,7 +1959,7 @@ The first save must contain an objective. Include only facts that changed.
 | `decision` | `choice`, optional `reason`, optional `supersedes` point, `source` |
 | `idea` | `text`, optional `supersedes` point, `source` |
 | `filing` | `point`, `home`. See [Points](#points-and-where-they-were-filed). |
-| `progress` | `result`, `next`, `owner`, or `outcome`. Optional `source`. |
+| `progress` | `result`, `next`, `owner`, or `outcome`. Optional `source`. An `outcome` with a `source` can carry `done: true`. |
 
 A source has the exact `subject_kind`, `subject_stream` and `subject_id`
 of an occurrence in the thread's authorized timeline. The daemon resolves
@@ -1950,7 +1974,9 @@ history.
 The daemon writes the batch and the key's receipt atomically, using the
 transport-verified writer and generation. Retry an uncertain delivery with
 the exact key and original array. Reauthorization comes first. Reusing a key
-with a different writer, generation or array fails. An unchanged save's
+with a different writer, generation or array fails. With `done: true` the lead says
+that the discussion is over, which gives the desk its task for this thread. The
+receipt and the saved record do not show it. An unchanged save's
 receipt has `changed: 0` and null `first_sequence` and `last_sequence`. Changed
 facts have contiguous thread-local sequences and one server save time.
 
@@ -2134,8 +2160,8 @@ must connect once after the upgrade. A thread
 without a home lane gets only the notification. A retry, a new request on a
 finished thread, an operator's own
 finish, a park and a reopen send nothing. A failed update or notification
-leaves the finish as it is and is not retried. The setting is `off` by
-default.
+leaves the finish as it is and is not retried. The setting is `on` unless the
+installation saved `off`.
 
 The operator can change both settings directly. The current bound desk can
 switch either setting `on` or `off` with a nonempty `--reason`. A trial list of
@@ -2262,8 +2288,10 @@ Subscribe to `assistant.thread_origins.changed` for other changes.
 
 ### Message coverage and reminders
 
-The operator setting `thread.status.enforcement.enabled` defaults to `off`.
-Coverage begins at the input admission boundary of the first enable, so
+The operator setting `thread.status.enforcement.enabled` is `on` unless the
+installation saved `off`. A damaged value counts as `off`.
+Coverage begins at the input admission boundary of the first enable, or of the
+first start with this default, so
 filing an older message later creates no obligation. Disabling and enabling
 again keeps that boundary, also when an earlier daemon ran in between. A
 message admitted while it was off counts once it is on again. The survivor of
@@ -2336,6 +2364,13 @@ the desk, so the agent can stop even if the finish has to wait:
 agent-orch thread-ledger thread finish THREAD_ID --reason "WHY" \
   --operator-source MESSAGE_ID --final "LAST ANSWER" --covers KIND STREAM ID
 ```
+
+The message must be one of this thread. The last answer stands in the thread
+like any other answer. It settles only the messages named with `--covers`.
+All others belong to the desk from that moment, also while the finish waits,
+and what the agent writes afterwards answers none of them. The same request
+with other words or other messages is refused with `thread_request_conflict`.
+An agent that is refused when it closes itself reads this command.
 
 The lead and desk can read the source references for gaps in
 `remaining_work_sources` alongside `pending`. A proven turn can combine

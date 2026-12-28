@@ -479,7 +479,7 @@ class OwedItems:
         elif item['source_kind']=='thread':
             import thread_duties
             item['thread_id'],item['work']=thread_duties.split(item['source_id'])
-            item['command']=thread_duties.command(item['source_id'])
+            item['command']=thread_duties.command(conn,item)
         item=owed_followup.attach(conn,item)
         return owed_links.attach(conn,item) if owed_links.work_row(conn,item['owed_id']) else item
 
@@ -651,7 +651,9 @@ class OwedItems:
                         # A handoff carries the pending notice under its original id; it is this pair's reference.
                         if conn.execute(PENDING_DUE,(stream,row['owed_id'],target,generation)).fetchone():continue
                         body=f"Owed item due: {row['owed_id']}\n{row['label']}\nDue: {row['due_at']}\nSource: {row['source_id']}"
-                        if row['source_kind']=='thread':body+='\n'+thread_duties.command(row['source_id'])
+                        if row['source_kind']=='thread':
+                            ids=thread_duties.ids(row)
+                            body+=('\nIDs: '+', '.join(ids) if ids else '')+'\n'+thread_duties.command(conn,row)
                         _insert_outbound_notice_conn(conn,notice_id=nid,kind='owed_due',dedupe_key=nid,
                             recipient_stream_id=target,tell_id=nid,body=ensure_notice_marker(nid,body),source_stream_id=stream,
                             episode_id=row['owed_id'],metadata={'owed_id':row['owed_id'],'generation':generation})

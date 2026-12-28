@@ -19,6 +19,12 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 - Cursor chats show the plan and turn notices. New sessions show when messages arrived and when work ends. An unanswered message keeps the chat open, including after a service restart.
 - A question can carry its plan. Read it on the card and answer that exact version. A changed plan asks again. This is [off until you turn it on](docs/typed_question_cards.md#plans).
+- A thread whose agent closed, crashed, was stopped or ran out of usage no longer waits unnoticed. Your assistant is told at once and reminded until the thread has a working agent or is finished. Your messages are kept, and while no agent leads the thread your assistant can answer them.
+- When a discussion is over, your assistant gets one task to close it: when the agent says so, or after three quiet hours with nothing left to discuss. The service never closes a thread on a timer.
+- [Finishing a thread](docs/reference/thread-ledger.md#finish-a-thread), also with **Delete**, no longer fails because of an open question, report, promise or unanswered message. Your assistant takes those over. A finish waits only for something in progress, such as comments you have not sent, and is then tried again by itself. If something new is said first, your assistant decides again. When you asked to keep a thread open or to see the result first, your assistant's finish waits for that. Your own **Delete** does not. Asking to keep the thread open also ends a finish that still waits.
+- Tell an agent to close the thread and itself, and one request does both. Its last answer is saved first.
+- An answer counts only for the messages the agent received and answered while it led the thread, also after a change of agent. In doubt a message stays open.
+- **Existing installations:** these changes apply after the update and have no switch. Without an assistant, a thread with something open still cannot be finished. Two settings are now on unless you saved a choice: an agent is reminded once of a message it left without a saved decision or a mark, in place of the reminder to update its status card, and a thread your assistant closes shows one line in its lane and on your phone. If the close check is already on, the rolling review starts too. A saved `off` stays off. To switch the two off, run `agent-orch thread-ledger setting set thread.close.notice off` and the same for `thread.status.enforcement.enabled`. If the service refuses, first switch off what it names, `thread.review.rolling` or `thread.close.check`.
 
 ## 2026-12-28
 

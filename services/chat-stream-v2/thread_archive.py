@@ -68,7 +68,7 @@ def advertise(conn, ledger, item, auth):
     except ValueError:
         return
     if (item["state"] == "finished" or item.get("merged_into") or audience(conn, item["thread_id"]) is not None
-            or thread_replace.pending(conn, item["thread_id"])):
+            or thread_replace.running(conn, item["thread_id"])):
         return
     item["archive_protocol"] = PROTOCOL
 

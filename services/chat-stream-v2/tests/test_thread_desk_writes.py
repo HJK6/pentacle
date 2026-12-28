@@ -265,3 +265,53 @@ async def test_after_a_finish_the_desk_saves_while_something_is_on_its_list(tmp_
             await update(h, "lead", facts)
         assert (await update(h, "desk", facts, caller=desk))["changed"] == 1
         assert (await command(h, "show", h.thread))["state"] == "finished"
+
+
+# -- who is woken, and what an approved preview leaves behind --------------------------
+
+
+def test_a_new_agent_is_not_woken_for_a_request_the_desk_has(tmp_path, monkeypatch):
+    from test_thread_evolution import decide
+    from test_thread_task import case
+    from test_thread_work_notice import bind as lead, notices
+
+    async def scenario(world):
+        h = world.h
+        await save(h, h.thread, "old", "Old question")
+        await world.lose()
+        await world.pass_()
+        await rpc(h, "thread.finish", world.auth(SEAT_A), thread_id=h.thread, reason="Done")
+        await decide(h, "reopen", h.thread, "again")
+        await lead(h, SENDER)
+        await world.pass_()
+        assert not h.inputs_at(SENDER)
+        # What comes from now on is the new agent's, and only that.
+        await save(h, h.thread, "new", "New question")
+        await world.pass_()
+        told = [n["body"] for n in await notices(h) if n["recipient_stream_id"] == SENDER]
+        assert len(told) == 1 and f"thread read {h.thread} new " in told[0]
+        [group] = (await replies(h, world.auth(SENDER)))["reply_sets"]
+        assert group["members"] == ["new"]
+
+    case(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.asyncio
+async def test_an_approved_preview_that_had_to_wait_keeps_its_answer(tmp_path, monkeypatch):
+    import thread_registry
+    from test_thread_rolling import live, send, suggest, tap
+    from test_thread_task import waits
+
+    async with live(tmp_path) as h:
+        card = await suggest(h)
+        reasons = waits(monkeypatch)
+        for _ in range(2):
+            with pytest.raises(ValueError, match="thread_report_pending"):
+                await send(h, tap(card))
+        reasons.clear()
+        intent = await h.store.read_feature(lambda conn: json.loads(thread_staffing.open_task(conn, h.thread)["finish_intent"]))
+        assert (await thread_registry.lifecycle.repeat(h.ledger, intent))["state"] == "finished"
+        for _ in range(2):
+            assert (await send(h, tap(card)))["outcome"] == "closed"
+        with pytest.raises(ValueError, match="thread_review_request_conflict"):
+            await send(h, tap(card, "not_now"))

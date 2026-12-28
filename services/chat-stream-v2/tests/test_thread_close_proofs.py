@@ -123,6 +123,8 @@ def test_filed_tell_outlives_its_delivery(tmp_path, monkeypatch, case):
     case = case.removeprefix("rolling-")
 
     async def journey(h):
+        if case == "legacy-before":
+            await h.store.put(tags.STATUS_ENFORCEMENT, "off")
         _, filing = await prepare(h)
         await enable(h)
         h.thread = await opened(h)

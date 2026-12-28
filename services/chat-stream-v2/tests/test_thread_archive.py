@@ -382,7 +382,7 @@ def test_a_running_model_change_withdraws_the_offer_and_blocks_the_archive(tmp_p
 
         async with desk(h, tmp_path, monkeypatch) as d:
             item = await show(d.web, identity)
-            change = {"deadline": tags.timestamp(datetime.now(timezone.utc) + timedelta(minutes=1))}
+            change = {"state": "confirming", "deadline": tags.timestamp(datetime.now(timezone.utc) + timedelta(minutes=1))}
             monkeypatch.setattr(thread_replace, "pending", lambda _, thread: change if thread == identity else None)
             assert "archive_protocol" not in await show(d.web, identity)
             assert "changing its agent" in await refused(d.web, item, "thread_replacement_pending")

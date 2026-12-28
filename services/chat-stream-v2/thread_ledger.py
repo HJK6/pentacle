@@ -1246,6 +1246,7 @@ class ThreadLedger:
                 thread_review_events.initialize(conn)
                 # Fresh stores get their started and direct_input_started rows.
                 tags.ensure_filing_started(conn)
+                thread_status_enforcement.start_default(conn)
                 thread_review_events.restore_setting(conn, self)
                 suffix = tags.tag_argument(conn)
                 certified = thread_public_append.receiver_ready(conn)
@@ -1456,14 +1457,31 @@ class ThreadLedger:
             raise ValueError("thread_id_invalid")
         if own and not all(isinstance(args.get(name), str) and args[name].strip() for name in ("operator_source", "final")):
             raise ValueError("thread_finish_final_required")
+        members = args.get("members") or []
+        if not isinstance(members, list) or not all(
+                isinstance(item, (list, tuple)) and len(item) == 3 and all(isinstance(part, str) for part in item) for item in members):
+            raise ValueError("thread_finish_members_invalid")
         intent = {name: args[name] for name in FINISH_FIELDS if name in args}
         said = []
 
+        def decided(conn):
+            """The revision this very request was first decided on, or None for a new one."""
+            prior = conn.execute("SELECT request_json FROM v2_thread_lifecycle_events WHERE request_id=?",
+                                 (intent.get("request_id"),)).fetchone()
+            waits = own and not prior and thread_registry.lifecycle.waiting(conn, identity)
+            if waits and waits["request_id"] == intent["request_id"]:
+                if waits.get("members") != intent.get("members"):
+                    raise ValueError("thread_request_conflict")
+                return waits["expected_revision"]
+            return json.loads(prior[0])["expected_revision"] if prior else None
+
         def authorize(conn):
             thread_registry.require_enabled(conn)
-            if not own:
-                return self._authorize(conn, "thread.finish", auth)
             role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
+            if not own:
+                if role == "seat" and thread_leads.current_lead(conn, identity) == {"stream_id": actor, "generation": generation}:
+                    raise ValueError(f"{UNAUTHORIZED}: {thread_registry.lifecycle.lead_words(identity)}")
+                return self._authorize(conn, "thread.finish", auth)
             if role == "operator":
                 raise ValueError(UNAUTHORIZED)
             return "lead", actor, generation
@@ -1472,30 +1490,37 @@ class ThreadLedger:
             """First in the transaction: a finish that has to wait keeps them too, so that the agent can leave."""
             _, actor, generation = authorize(conn)
             key = f"thread-final:{identity}:{intent['request_id']}"
-            saved = conn.execute("SELECT event_id FROM v2_assistant_composite_publications WHERE publication_key=?", (key,)).fetchone()
-            if not saved:
+            if first := decided(conn):
+                intent["expected_revision"] = first
+            elif not conn.execute("SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key=?", (key,)).fetchone():
                 if (thread_leads.current_lead(conn, identity) != {"stream_id": actor, "generation": generation}
                         or not thread_leads.may_act(conn, actor, generation)):
                     raise ValueError(UNAUTHORIZED)
-                if not organization._operator_reference(conn, self, args["operator_source"], actor, thread_id=identity):
+                if not organization.told_here(conn, self, args["operator_source"], actor, identity):
                     raise ValueError("thread_cleanup_unauthorized")
-                said.append(thread_lead_publish.record(
-                    conn, stream=self.composite_stream, key=key, message=args["final"],
-                    thread=thread_registry._show(conn, self.composite_stream, identity),
-                    writer={"stream_id": actor, "generation": generation}))
-            intent["final"] = saved[0] if saved else said[0]["event_id"]
+                if thread_registry.revision(conn, identity, self.questions_path) != intent["expected_revision"]:
+                    raise ValueError("thread_revision_conflict")
+            intent["final"], stored = thread_answer.last_words(
+                conn, self, identity, {"stream_id": actor, "generation": generation}, key, args["final"], members)
+            if stored:
+                said.append(stored)
+                # The answer itself belongs to the thread. Only what comes after it is a change.
+                intent["expected_revision"] = thread_registry.revision(conn, identity, self.questions_path)
 
-        await self.store.read_feature(authorize)
+        def same_request(conn):
+            """Without its ID, the repeated command of a lead means the finish that already waits."""
+            _, actor, generation = authorize(conn)
+            waits = own and thread_registry.lifecycle.waiting(conn, identity)
+            if waits and (waits["actor"]["actor"], waits["actor"]["generation"]) == (actor, generation):
+                intent.setdefault("request_id", waits["request_id"])
+
+        await self.store.read_feature(same_request)
         if intent.get("expected_revision") is None:
             if self.filing is not None:
                 await self.filing.tick()  # The finish files first, which would change the revision read here.
 
-            def decided_on(conn):
-                prior = conn.execute("SELECT request_json FROM v2_thread_lifecycle_events WHERE request_id=?",
-                                     (intent.get("request_id"),)).fetchone()
-                return (json.loads(prior[0])["expected_revision"] if prior
-                        else thread_registry.revision(conn, identity, self.questions_path))
-            intent["expected_revision"] = await self.store.read_feature(decided_on)
+            intent["expected_revision"] = await self.store.read_feature(
+                lambda conn: decided(conn) or thread_registry.revision(conn, identity, self.questions_path))
         intent["reason"] = intent.get("reason") or "Finished"
         if intent.get("request_id") is None:  # The same request against the same state is the same finish.
             intent["request_id"] = "finish-" + hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest()[:32]
@@ -1507,7 +1532,7 @@ class ThreadLedger:
         for stored in said:
             await thread_lead_publish.fanout(self.composite, stored)
         if "wait_code" in result:
-            result["text"] = f"Not finished yet ({result['wait_code']}). The service tries it again by itself."
+            result["text"] = thread_registry.lifecycle.wait_words(result["wait_code"], result["retry_at"])
         else:
             result["agent"] = await thread_archive.settle(self, intent["request_id"].removeprefix(thread_archive.PREFIX))
         return result
@@ -1731,7 +1756,7 @@ class ThreadLedger:
                                                           (actor, generation))
                     return dict(ready, text=f"{args['stream']} is ready. The task for thread {identity} has ended.")
                 if releasing or splitting:
-                    thread_replace.guard(conn, identity, args.get("survivor_id"), assigning=action == "thread.lead.set")
+                    thread_replace.guard(conn, identity, args.get("survivor_id"), deciding=action == "thread.lead.set")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 if action == "thread.list" and args.get("overview") is True and args.get("include_context") is True:
                     overview = organization.overview(conn, self.composite_stream, args.get("state"), actor,

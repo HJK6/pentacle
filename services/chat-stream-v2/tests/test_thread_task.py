@@ -18,6 +18,7 @@ from test_thread_direct import close_lead
 from test_thread_overlap import restart
 from test_thread_recaps import QUIET, decide
 from test_thread_record import APPEND, OPERATOR, rpc
+from test_thread_registry import command
 from test_thread_review import reviewed, switch
 from test_thread_rolling import live
 from test_thread_staffing import start, sweep
@@ -263,6 +264,76 @@ def test_a_forced_close_of_a_lead_is_a_loss(tmp_path, monkeypatch) -> None:
     case(tmp_path, monkeypatch, scenario)
 
 
+def test_a_word_of_readiness_leaves_a_waiting_finish_alone(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        reasons = waits(monkeypatch)
+        await world.lose()
+        await world.pass_()
+        await bind(world.h, SENDER)
+        await rpc(world.h, "thread.finish", world.auth(SEAT_A), thread_id=world.h.thread, reason="Settled")
+        before = await world.task()
+        told = await world.tells(SENDER, "read-it")
+        for _ in range(2):  # The same word again is the same answer.
+            assert (await world.ready(SENDER, told))["state"] == "ready"
+        after = await world.task()
+        assert [after[name] for name in ("task_id", "finish_intent", "task_due_at", "task_end")] == [
+            before[name] for name in ("task_id", "finish_intent", "task_due_at", "task_end")]
+        assert [item["reasons"] for item in await world.due()] == [["finish"]]
+        reasons.clear()
+        await world.pass_(60)
+        assert (await rpc(world.h, "thread.show", OPERATOR, thread_id=world.h.thread))["state"] == "finished"
+    case(tmp_path, monkeypatch, scenario)
+
+
+def test_what_came_during_a_stop_reaches_the_same_agent_when_it_goes_on(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        async def asked(key):
+            await rpc(world.h, APPEND, thread_id=world.h.thread, request_id=key, input="Private " + key)
+        await asked("before")
+        await world.pass_()
+        assert world.h.inputs_at(SEAT_B) == 1
+        await world.stop()
+        await asked("meanwhile")
+        await world.pass_()
+        assert world.h.inputs_at(SEAT_B) == 1 and len(await world.told()) == 1
+
+        def lift(conn):
+            with conn:
+                agent_stop.lift(conn, SEAT_B, SEAT_A, "Checked", agent_stop.stamp())
+            return None, None
+        await world.h.store.agents.change(SEAT_B, world.h.store.submit(lift))
+        await world.pass_()
+        # It is the same run in the same assignment, so it needs no word that it is ready. It has its messages.
+        assert json.loads((await world.task())["task_end"])["kind"] == "recovered"
+        for _ in range(3):
+            await world.pass_()
+        woken = [n for n in await notices(world.h) if n["notice_id"].startswith("thread-work:") and n["delivered_at"]]
+        assert [n["recipient_stream_id"] for n in woken] == [SEAT_B] * 2 and " meanwhile " in woken[1]["body"]
+    case(tmp_path, monkeypatch, scenario)
+
+
+def test_an_update_of_the_service_does_not_tell_a_known_loss_again(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        import thread_subscription
+
+        await world.lose()
+
+        def told(conn):  # What the service before this one sent for the same loss.
+            sequence = staffing.thread_leads.current_assignment(conn, world.h.thread)["assignment_sequence"]
+            identity = f"thread-help:assignment:{world.h.thread}:{sequence}"
+            with conn:
+                thread_subscription.notify(conn, identity, ("thread_event", "", str(sequence)), (SEAT_A, world.h.gen[SEAT_A]),
+                                           "Needs an assignee", kind="thread_delivery", event=("thread_event", ""), path="thread_work")
+                conn.execute("UPDATE v2_outbound_notices SET delivered_at='2026-01-01T00:00:00Z' WHERE notice_id=?", (identity,))
+            return identity
+        old = await world.read(told)
+        await world.pass_()
+        assert (await world.task())["task_id"] and [n["notice_id"] for n in await world.told()] == [old]
+        await world.pass_(staffing.REMIND_S)
+        assert len(await world.told()) == 2  # From then on it is reminded like every other one.
+    case(tmp_path, monkeypatch, scenario)
+
+
 # -- the finish ------------------------------------------------------------------
 
 def waits(monkeypatch, code="thread_report_pending"):
@@ -324,7 +395,7 @@ def test_a_finish_that_waits_lets_the_lead_go_and_ends_by_itself(tmp_path, monke
         assert await published(world) == ["All set. The legend is on the map."] and await world.leaves() is None
         await world.pass_()
         [told] = await world.told()
-        assert "Its finish waits (thread_report_pending)" in told["body"]
+        assert thread_registry.lifecycle.WAITS["thread_report_pending"] in told["body"]
         await world.pass_(staffing.REMIND_S)
         assert len(await world.told()) == 1  # The service is on it.
         reasons.clear()
@@ -344,7 +415,7 @@ def test_a_waiting_finish_of_a_changed_thread_goes_back_to_the_desk(tmp_path, mo
         reasons.clear()
         await world.pass_(60)
         [item] = await world.due()
-        assert item["retry_at"] is None and "no longer fits (thread_revision_conflict)" in item["text"]
+        assert item["retry_at"] is None and "no longer fits. Something new happened in the thread" in item["text"]
         assert "\"Another question\" needs you." in (await world.told())[-1]["body"]
         await rpc(world.h, "thread.finish", world.auth(SEAT_A), thread_id=world.h.thread, reason="Settled")
         assert await world.due() == []
@@ -411,6 +482,28 @@ async def test_three_quiet_hours_with_nothing_left_are_one_task(tmp_path, monkey
         assert not await look(h, monkeypatch, said + QUIET - timedelta(minutes=1))
         done = await look(h, monkeypatch, said + QUIET + timedelta(minutes=1))
         assert done == (["done"] if left in ("nothing", "rolling_off") else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold", ["open", "until", "agent_gone"])
+async def test_a_hold_ends_the_question_and_only_puts_it_off(tmp_path, monkeypatch, hold) -> None:
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        late = said + QUIET + timedelta(minutes=1)
+        assert await look(h, monkeypatch, late) == ["done"]
+        until = late + timedelta(hours=2)
+        await reviewed(h, h.desk, **({"keep_open_until": tags.timestamp(until)} if hold == "until" else {"keep_open": True}))
+        if hold == "agent_gone":  # That stays, whatever the discussion does.
+            await command(h, "lead.clear", h.thread, caller=h.desk)
+            assert await look(h, monkeypatch, late) == ["loss"]
+            return
+        assert not await look(h, monkeypatch, late)
+        if hold == "open":
+            await reviewed(h, h.desk, keep_open=False)
+        else:  # The time has come.
+            await h.store.submit(lambda conn: (conn.execute(
+                "UPDATE v2_thread_reviews SET keep_open_until='2026-01-01T00:00:00Z'"), conn.commit()))
+        assert await look(h, monkeypatch, until + timedelta(hours=4)) == ["done"]
 
 
 @pytest.mark.asyncio

@@ -300,7 +300,7 @@ def _validate(conn, ledger, identity, intent, desk, report_error):
     row = events.job(conn, identity)
     if kind in ENDS:
         # What still waits passes to the desk with the finish. Only a change of the agent comes first.
-        thread_replace.guard(conn, identity)
+        thread_replace.guard(conn, identity, deciding=True)
         thread_public_append.desk_cleanup_sources(conn, ledger, identity)
     else:
         _ready(conn, ledger, identity, actor, report_error, consent=kind == "defer")
@@ -324,17 +324,17 @@ def _validate(conn, ledger, identity, intent, desk, report_error):
                     link_count=len(plan["links"]), released_lead=plan["released_lead"])
 
 
-def _finish(conn, ledger, identity, intent, desk, facts, finished, *, operator=None, key=None):
-    """The one finish, for the desk's own decision or for a preview that the operator approved."""
+def _finish(conn, ledger, identity, intent, desk, facts, finished, *, operator=None, key=None, answer=None):
+    """The one finish, for the desk's own decision or for a preview that the operator approved with `answer`."""
     actor, generation = desk
     before = thread_finish_notice.latest(conn, identity)
     args = dict(thread_id=identity, reason=intent["reason"],
                 expected_revision=registry.revision(conn, identity, ledger.questions_path))
     if operator:
-        args["evidence"] = "Operator answer " + key
+        args.update(evidence="Operator answer " + key, answer=answer)
     elif "ruling_message_id" in intent:
         args["ruling_message_id"] = intent["ruling_message_id"]
-    args["request_id"] = "review-" + digest([key, identity, args])
+    args["request_id"] = "review-" + digest([key, identity, {name: args[name] for name in args if name != "answer"}])
     who = dict(role="operator" if operator else "desk", actor=operator or actor, generation=None if operator else generation)
     result = lifecycle.finish(conn, ledger, args, who, facts)
     if "duties" in result:
@@ -434,6 +434,14 @@ def place(conn, ledger, args, desk, report, finished):
     return result
 
 
+def record_answer(conn, answer):
+    """The receipt of an operator's answer. That of an approved close is written by the finish itself, whenever it goes through."""
+    conn.execute("""INSERT INTO v2_thread_review_answers
+        (request_id,actor,thread_id,digest,question_json,answer_json,outcome,reason,saved_at,suggestion_version)
+        VALUES (:request_id,:actor,:thread_id,:digest,:question_json,:answer_json,:outcome,:reason,:saved_at,:version)""",
+        dict(answer, saved_at=tags.timestamp()))
+
+
 def _answer(conn, ledger, args, actor, report, finished):
     fields = {k: v for k, v in args.items() if k not in status.TRANSPORT_FIELDS}
     identity, key = args["thread_id"], args.get("request_id")
@@ -453,6 +461,11 @@ def _answer(conn, ledger, args, actor, report, finished):
         if (receipt["actor"], receipt["digest"]) != (actor, fingerprint):
             raise ValueError("thread_review_request_conflict")
         return dict(thread_id=identity, request_id=key, outcome=receipt["outcome"])
+
+    def receipt_of(outcome, question, answer, reason, version):
+        return dict(request_id=key, actor=actor, thread_id=identity, digest=fingerprint, outcome=outcome, reason=reason,
+                    question_json=question and status._json(question), answer_json=status._json(answer), version=version)
+
     row = events.job(conn, identity)
     if not row or not events.visible(conn, ledger, identity):
         raise ValueError(STALE)
@@ -497,24 +510,21 @@ def _answer(conn, ledger, args, actor, report, finished):
         elif answer["selections"] == ["keep_open"]:
             outcome = "held"
             conn.execute("UPDATE v2_thread_reviews SET keep_open=1,keep_open_until=NULL WHERE thread_id=?", (identity,))
+            lifecycle.withdraw(conn, identity)
             conn.execute("UPDATE v2_thread_review_jobs SET suggestion=NULL WHERE thread_id=?", (identity,))
             events.changed(conn, identity, outcome)
             events.schedule(conn, identity)
         elif answer["selections"] == ["approve"]:
             if intent["kind"] == "close":
-                ended = _finish(conn, ledger, identity, intent, desk, report, finished, operator=actor, key=key)
-                if "wait_code" in ended:
-                    return ended  # The answer is not used up. The task of the desk repeats the finish.
-                outcome = "closed"
+                ended = _finish(conn, ledger, identity, intent, desk, report, finished, operator=actor, key=key,
+                                answer=receipt_of("closed", question, answer, reason, saved["version"]))
+                # The answer of a finish that waits is kept with it. The task of the desk repeats both.
+                return ended if "wait_code" in ended else dict(thread_id=identity, request_id=key, outcome="closed")
             else:
                 outcome = _apply(conn, ledger, identity, intent, desk, report, operator=actor, key=key)
         else:
             raise ValueError(INVALID)
-    conn.execute("""INSERT INTO v2_thread_review_answers
-        (request_id,actor,thread_id,digest,question_json,answer_json,outcome,reason,saved_at,suggestion_version)
-        VALUES (?,?,?,?,?,?,?,?,?,?)""", (key, actor, identity, fingerprint, question and status._json(question),
-                                         status._json(answer), outcome, reason, tags.timestamp(),
-                                         None if release else saved["version"]))
+    record_answer(conn, receipt_of(outcome, question, answer, reason, None if release else saved["version"]))
     return dict(thread_id=identity, request_id=key, outcome=outcome)
 
 

@@ -139,6 +139,9 @@ def place(conn, ledger, args, role, actor, generation, *, check_only=False):
     seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0], strict=True)
     result = {"thread_id": identity, **status(conn, ledger, identity, role, seen)}
     result["text"] = f"{identity} " + ("placed" if result["placed"] else "not placed: " + ", ".join(result["unplaced"]))
+    if keep_open and ("keep_open" in args or until) and registry.lifecycle.withdraw(conn, identity):
+        result["finish_withdrawn"] = True
+        result["text"] += "\nThe finish that was waiting is withdrawn. The thread stays open."
     return result
 
 

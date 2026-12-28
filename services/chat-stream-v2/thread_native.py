@@ -9,6 +9,7 @@ import store_routing as routing
 import thread_answer
 import thread_chat
 import thread_direct
+import thread_duties
 import thread_filing as filing
 import thread_registry as registry
 import thread_tags as tags
@@ -538,6 +539,9 @@ def decision(conn, row, archived):
     if not turn or request not in turn[1]:
         return None
     key, revisions = turn
+    # Only an answer that names it settles a message the desk has. The end of that turn says nothing about it.
+    if any(thread_duties.handed_over(conn, stream, member) for member in revisions):
+        return None
     declaration = conn.execute("""SELECT * FROM v2_thread_native_declarations
         WHERE stream=? AND birth=? AND previous=?""", key).fetchone()
     if declaration:
@@ -629,6 +633,15 @@ def answered(conn, stream, request):
                              (stream, request)).fetchone() is not None)
 
 
+def provable(conn, subject, row):
+    """(assignment, user event, revision) of a message that an answer can settle by its name, or None."""
+    _, stream, request = subject
+    rows, source = _proof(conn, stream, request) if row else ((), None)
+    assignment = source and admission(conn, stream, rows)
+    revision = assignment and _revision(conn, assignment, request, source, rows)
+    return (assignment, source, revision) if revision else None
+
+
 def _named(conn, thread_id, final, members):
     """A lead closes its thread in the middle of its turn. It names the messages its stored last answer covers."""
     event = tags.bound_event(conn, final)
@@ -641,15 +654,13 @@ def _named(conn, thread_id, final, members):
         "SELECT stream,request_id FROM v2_thread_native_members WHERE event_id=?", (final,))}
     for subject, row in members.items():
         _, stream, request = subject
-        rows, source = _proof(conn, stream, request) if row else ((), None)
-        assignment = source and admission(conn, stream, rows)
-        revision = assignment and _revision(conn, assignment, request, source, rows)
-        if not revision or source["event_id"] >= final:
+        proof = provable(conn, subject, row)
+        if not proof or proof[1]["event_id"] >= final:
             continue
         if not credited:
             conn.execute("INSERT INTO v2_thread_native_finals VALUES (?,?,?,?,?,?)",
                          (final, event["stream_id"], thread_id, writer["generation"], "named", body_hash(event)))
-        routing.record_member_receipts(conn, stream, final, {request: revision})
+        routing.record_member_receipts(conn, stream, final, {request: proof[2]})
         credited.add(subject)
     return credited
 

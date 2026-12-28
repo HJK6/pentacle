@@ -1105,7 +1105,7 @@ def test_desk_finish_names_only_the_blocking_native_requests(tmp_path, monkeypat
                 return error.value
 
             denied = await refused(seat(h, SEAT_B), current)
-            assert denied.code == "thread_ledger_unauthorized" and str(denied) == denied.code
+            assert denied.code == "thread_ledger_unauthorized" and "--operator-source MESSAGE_ID" in str(denied)
             stale = await refused(h.desk, before)
             assert stale.code == "thread_revision_conflict" and str(stale) == stale.code
             assert (await show(h, h.thread))["revision"] == current

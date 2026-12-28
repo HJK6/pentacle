@@ -10,6 +10,7 @@ import pytest
 import handoff
 import test_send_semantics
 import thread_leads
+import thread_lifecycle
 import thread_replace as replace
 from _shared.spawn_profiles import catalog
 from sessions import VerbError, closing_seats
@@ -257,8 +258,9 @@ def test_new_agent_takes_the_thread_after_its_answer(tmp_path, monkeypatch, chan
             assert new["account_binding"]["alias"] == "spare"
         await one_delivery(h, tid, fresh, [lead], before)
         assert (await send(client, tid))["dispatch_id"] == saved["dispatch_id"]
-        order = [n["notice_id"].split(":")[0] for n in await notices(h) if n["recipient_stream_id"] == fresh["stream_id"]]
-        assert order == ["thread-replace", "thread-work"]
+        told = [n for n in await notices(h) if n["recipient_stream_id"] == fresh["stream_id"]]
+        assert [n["notice_id"].split(":")[0] for n in told] == ["thread-replace", "thread-work"]
+        assert thread_lifecycle.lead_words(tid) in told[0]["body"]  # How it closes both, before anybody tells it to.
         await send(client, tid, "next")
         await one_delivery(h, tid, fresh, [lead], before, "next")
 
@@ -641,18 +643,18 @@ def test_a_crashed_lead_and_a_silent_successor_go_to_the_desk(tmp_path, monkeypa
         await ask(client, tid, lead, target=target())
         if queued:
             await send(client, tid)
-        ended = await reach(h, tid, "recovery")
+        # Both are gone for certain. The thread has lost its agent and gets the one task, like every other one.
+        ended = await reach(h, tid, "failed")
         assert ended["error"] == "thread_replacement_unanswered"
         for _ in range(3):
             await filing.tick()
             await deliver(h)
         told = [n for n in await notices(h) if n["recipient_stream_id"] == SEAT_A and tid in n["body"]]
-        assert [n["notice_id"].startswith(replace.NOTICE) for n in told] == [True], told
+        assert [n["notice_id"].startswith("thread-help:assignment:") for n in told] == [True], told
         fresh = await successor(h, tid)
         assert (await h.store.fetch_session(*fresh["stream_id"].split(":")))["status"] == "closed"
         assert not h.inputs_at(lead["stream_id"]) and not h.inputs_at(fresh["stream_id"])
         await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
-        assert (await reach(h, tid, "failed"))["error"] == "thread_replacement_superseded"
         if queued:
             await one_delivery(h, tid, dict(stream_id=SEAT_B), [lead, fresh], {})
 
@@ -724,7 +726,7 @@ def test_another_run_under_the_old_name_is_never_touched(tmp_path, monkeypatch, 
         created = pane.created
         await release()
         # Nothing has moved before the last state. There the desk decides.
-        ended = await reach(h, tid, "failed" if state == "starting" else "recovery")
+        ended = await reach(h, tid, "recovery" if state == "moving" else "failed")
         assert ended["error"] == ("handoff_source_changed" if state == "moving" else "thread_replacement_source_changed")
         after = await h.store.fetch_session(*lead["stream_id"].split(":"))
         assert (after["status"], after["session_generation"]) == ("open", other["session_generation"])
@@ -919,11 +921,10 @@ def test_a_new_agent_lost_after_the_move_goes_to_the_desk(tmp_path, monkeypatch)
         monkeypatch.setattr(replace, "_settle", settle)
         for _ in range(3):
             await filing.tick()
-        ended = await reach(h, tid, "recovery")
-        assert ended["error"] == "thread_replacement_owner_unproven"
+        await reach(h, tid, "failed")
         for _ in range(2):
             await filing.tick()
-        assert len([n for n in await notices(h) if n["notice_id"].startswith(replace.NOTICE)]) == 1
+        assert not [n for n in await notices(h) if n["notice_id"].startswith(replace.NOTICE)]
         await deliver(h)
         assert not h.inputs_at(fresh["stream_id"]) and not h.inputs_at(lead["stream_id"])
         await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
@@ -1029,10 +1030,8 @@ def test_uncertain_ownership_holds_input_until_the_desk_settles_it(tmp_path, mon
         notice, = [n for n in await notices(h) if n["notice_id"].startswith(replace.NOTICE)]
         assert notice["recipient_stream_id"] == SEAT_A and lead["stream_id"] in notice["body"]
         assert (await ask(client, tid, fresh, key="replace-2"))["error_code"] == replace.PENDING
-        # Ending the thread now would leave an agent that nobody decides about.
         with pytest.raises(ValueError, match=replace.PENDING):
             await command(h, "lead.clear", tid)
-        assert (await command(h, "finish", tid, request_id="done", reason="Done"))["wait_code"] == replace.PENDING
 
         monkeypatch.setattr(h.sessions, "_close_locked", close)
         if winner == "old":
@@ -1045,6 +1044,41 @@ def test_uncertain_ownership_holds_input_until_the_desk_settles_it(tmp_path, mon
         await filing.tick()
         await reach(h, tid, "complete", "failed")
         await one_delivery(h, tid, keeper, [lead], {})
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("way", ["desk", "delete"])
+def test_a_finish_ends_a_stuck_change_and_stops_both_agents(tmp_path, monkeypatch, way):
+    async def body(h, client, pane, filing, tid, lead):
+        close = h.sessions._close_locked
+
+        async def stuck(host, name, *args, **kwargs):
+            if f"{host}:{name}" == lead["stream_id"]:
+                return dict(failed=True, reason="pane_process_unkillable")
+            return await close(host, name, *args, **kwargs)
+
+        monkeypatch.setattr(h.sessions, "_close_locked", stuck)
+        await ask(client, tid, lead)
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        await pane.reply()
+        await reach(h, tid, "recovery")
+        shown = await show(client, tid)
+        if way == "desk":
+            done = await command(h, "finish", tid, caller=seat(h, SEAT_A), request_id="done", reason="Done")
+        else:
+            assert shown["archive_protocol"] == "thread_archive_v1"
+            done = await client.rpc("thread_ledger.thread.archive.v1", request_id="done", thread_id=tid,
+                                    expected_revision=shown["revision"], expected_lead=shown["lead"])
+        assert done["state"] == "finished", done
+        assert (await row(h, tid))["error"] == "thread_finished"
+        monkeypatch.setattr(h.sessions, "_close_locked", close)
+        async with asyncio.timeout(20):
+            for agent in (lead, fresh):
+                while (await h.store.fetch_session(*agent["stream_id"].split(":")))["status"] != "closed":
+                    await h.ledger.retry_archive_closes()
+                    await asyncio.sleep(0.05)
 
     journey(tmp_path, monkeypatch, body)
 

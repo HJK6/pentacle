@@ -12,6 +12,7 @@ import thread_peer_ingress as peer
 import thread_delivery_cutover
 import thread_subscription
 import thread_source_events as source_events
+import thread_status_enforcement
 import thread_tags as tags
 import thread_direct
 import thread_public_append
@@ -947,6 +948,7 @@ class ThreadLedgerFiling:
         if start is None:
             if not probe:
                 peer.activate(conn, now)
+                thread_status_enforcement.start_default(conn)
             return True, None, None
 
         cursor = conn.execute("SELECT position FROM v2_thread_filing_state WHERE source=?",

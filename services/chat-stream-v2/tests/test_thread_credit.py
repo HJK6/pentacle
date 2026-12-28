@@ -251,3 +251,127 @@ def test_the_desk_cannot_answer_what_is_settled_or_has_no_proof(tmp_path, monkey
         assert not await c.links() and not await c.h.store.read_feature(lambda conn: conn.execute(
             "SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=?", ("thread:" + c.tid,)).fetchall())
     journey(tmp_path, monkeypatch, body)
+
+
+async def listed(c, caller=None):
+    """The messages of agents' chats that this caller may answer in the record of the thread, as `pending-replies` shows them."""
+    result = await c.ledger.request("thread.pending-replies", dict(thread_id=c.tid), caller or c.desk)
+    return {item["original_request_id"]: item for item in result.get("direct_messages", [])}
+
+
+@pytest.mark.parametrize("gone", ["died", "cleared"])
+def test_a_message_in_a_lost_agents_chat_is_listed_and_answered_before_any_finish(tmp_path, monkeypatch, gone):
+    from test_thread_answer import seat
+
+    async def body(c):
+        await ask(c, "a", "b", "c")
+        lead = seat(c.h, SEAT_B)
+        for caller in (c.desk, lead):
+            with pytest.raises(ValueError, match="thread_lead_unverified"):
+                await listed(c, caller)
+        if gone == "died":
+            await die(c.h, c.pane, c.chat)
+        else:
+            await command(c.h, "lead.clear", c.tid)
+        found = await listed(c)
+        assert found.keys() == {"a", "b", "c"} and found["a"]["stream"] == c.sid and found["a"]["opening_words"] == "Question a"
+        assert found["a"]["command"] == (
+            f"agent-orch thread-ledger thread answer {c.tid} a --stream {c.sid} --message TEXT")
+        given = await reply(c, "a")
+        assert given["state"] == "answered" and await c.links() == {"a": given["event_id"]}
+        assert (await listed(c)).keys() == {"b", "c"}
+        # The new agent has them from now on, each with its own command, and the desk steps back.
+        await command(c.h, "lead.set", c.tid, stream=SEAT_B, caller=c.desk)
+        with pytest.raises(VerbError, match="thread_lead_unverified"):
+            await reply(c, "b")
+        assert (await listed(c, lead)).keys() == {"b", "c"}
+        assert (await reply(c, "b", lead))["state"] == "answered"
+        with pytest.raises(VerbError, match="thread_reply_conflict"):
+            await reply(c, "b", lead, message="Something else")
+        assert await c.states() == dict(a="filed", b="filed", c="waiting")
+        # What is still open passes to the desk with the finish, and only once.
+        from test_thread_archive import archive, show
+
+        assert (await archive(c.client, await show(c.client, c.tid)))["state"] == "finished"
+        assert (await listed(c)).keys() == {"c"}
+        await reply(c, "c")
+        assert await c.states() == dict.fromkeys("abc", "filed") and not await c.blocked()
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_only_messages_that_can_be_answered_come_with_a_command(tmp_path, monkeypatch):
+    async def body(c):
+        own = dict(token_verified=True, stream_id=c.sid, session_generation=c.chat["generation"])
+        await ask(c, "done")
+        await c.final()
+        await ask(c, "live", "lost")
+        # A living agent answers in its own chat.
+        assert not await listed(c, own)
+        with pytest.raises(VerbError, match="thread_reply_invalid"):
+            await reply(c, "live", own)
+
+        def forget(conn):
+            with conn:
+                assert conn.execute("""UPDATE v2_send_receipts SET meta_json=json_remove(meta_json,'$._input_proof')
+                    WHERE request_id='lost'""").rowcount
+        await c.h.store.submit(forget)
+        await die(c.h, c.pane, c.chat)
+        found = await listed(c)
+        assert found.keys() == {"live", "lost"} and "command" in found["live"] and "command" not in found["lost"]
+        for key, error in (("done", "thread_request_settled"), ("lost", "thread_ledger_source_unavailable"),
+                           ("gone", "thread_request_settled")):
+            with pytest.raises(VerbError, match=error):
+                await reply(c, key)
+        assert (await c.states()) == dict(done="filed", live="waiting", lost="waiting")
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_an_answer_that_is_already_there_settles_before_the_desk_answers(tmp_path, monkeypatch):
+    async def body(c):
+        await ask(c, "a")
+        event = await c.final()
+        await die(c.h, c.pane, c.chat)
+        # Nothing has been filed since the agent answered and died.
+        with pytest.raises(VerbError, match="thread_request_settled"):
+            await reply(c, "a")
+        assert not await listed(c) and await c.links() == {"a": event}
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_no_turn_answers_a_message_the_desk_already_has(tmp_path, monkeypatch, named):
+    """A closing agent names what its last words answer. The end of that turn says nothing about the rest."""
+    import thread_duties
+    import thread_lead_publish
+    import thread_registry
+
+    async def body(c):
+        await ask(c, "other", "close")
+        final = []
+
+        def hand_over(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                stream = c.ledger.composite_stream
+                if named:
+                    thread = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?", (stream, c.tid)).fetchone()
+                    final.append(thread_lead_publish.record(
+                        conn, stream=stream, thread=thread, message="Closing. The report is still open.", key="last",
+                        writer={key: c.chat[key] for key in ("stream_id", "generation")})["event_id"])
+                    thread_native.credit(conn, c.tid, final=final[0], members=names(c, "close"))
+                thread_duties.take(conn, stream, c.tid, thread_duties.Left(
+                    thread_duties.work_id("direct_message", "other", c.sid), "Answer the message", "thread_pending_reply"),
+                    c.h.composite.owed.binding(conn))
+        await c.ledger.write(hand_over)
+        await c.final()
+        for _ in range(2):
+            await c.filing.tick()
+            await c.restart()
+        assert await credit(c) == (set(), names(c, "other") if named else names(c, "other", "close"))
+        assert await c.links() == (dict(close=final[0]) if named else {})
+        # The agent's next turn answers what came after it as always.
+        await ask(c, "later")
+        event = await c.final("next")
+        await c.filing.tick()
+        assert (await c.links()).get("later") == event and (await c.states())["other"] == "waiting"
+    journey(tmp_path, monkeypatch, body)

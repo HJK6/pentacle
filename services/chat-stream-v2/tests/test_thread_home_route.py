@@ -1541,8 +1541,7 @@ def test_open_case_joins_a_digest_that_is_due_anyway(tmp_path, monkeypatch, poin
     """Beside the pointer to the threads that are due, once thread points are on."""
     async def body(h, client):
         from message_envelopes import match_message_envelope
-        if points:
-            await rpc(h, "setting.set", name=thread_tags.STATUS_ENFORCEMENT, value="on")
+        await rpc(h, "setting.set", name=thread_tags.STATUS_ENFORCEMENT, value="on" if points else "off")
         await hand_over(h, client)
         await tick(h, 301)
         digest = h.composite.front_desk_digest

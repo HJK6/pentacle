@@ -79,9 +79,9 @@ DEFAULTS = {
     START_REQUIRE: "off",
     PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off", HOME_ROUTE: "off",
-    STATUS_ENFORCEMENT: "off",
+    STATUS_ENFORCEMENT: "on",
     CLOSE_CHECK: "off",
-    CLOSE_NOTICE: "off",
+    CLOSE_NOTICE: "on",
     ROLLING: "off",
     REQUIRED: "on", KINDS: "goal,lane,management,idea,issue,general_question,thread", ENFORCE: "off", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "on",
     LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
@@ -294,7 +294,7 @@ def setting(conn, name):
             return setting_value(name, row[0])
         except ValueError:
             # A damaged choice must never opt the operator in.
-            pass
+            return "off" if DEFAULTS[name] == "on" else DEFAULTS[name]
     return DEFAULTS[name]
 
 
