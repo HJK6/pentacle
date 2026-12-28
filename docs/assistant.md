@@ -659,6 +659,39 @@ Inspect the returned stream and its effective visibility before reporting a conv
 
 ### Supplying assistant guidelines
 
+Pentacle ships current guidelines for the [assistant](../process/agents/assistant_baseline.md), the [advisor](../process/agents/assistant_authority_baseline.md) and [planners](../process/agents/planner_baseline.md). To have the assistant start threads by itself for new ideas:
+
+1. Make `process/`, or your private copy of it, the memory repository that `agent-orch` uses (`memory_repo_path` in its config or `AGENT_ORCH_MEMORY_REPO`). In a copy you made earlier, replace those three files. Keep a private copy as a Git repository with its files committed on `main`, for example with `git init -b main`. Specs appear in threads only when the daemon's `PENTACLE_MEMORY_ROOT` from [bootstrap step 1](#bootstrap-your-own-assistant) names that same copy. Without the Git history the log repeats an error.
+2. Set `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1` in the daemon environment and restart the daemon.
+3. Open a separate operator shell for steps 3 to 5. Set the credential there only, never in the environment of the daemon or an agent. `OPERATOR_CREDENTIAL` is the file from the bootstrap. The first command only reads and shows whether the login works. If the daemon does not use the default address, also set `AGENT_ORCH_WS_URL`.
+
+   ```sh
+   OPERATOR_CREDENTIAL="$HOME/pentacle-private/operator.token"
+   export AGENT_ORCH_TOKEN="$(cat "$OPERATOR_CREDENTIAL")"
+   agent-orch thread-ledger setting get thread.tags.kinds
+   ```
+
+   Turn on the thread settings in this order. Keep any other kinds you already have.
+
+   ```sh
+   agent-orch thread-ledger setting set thread.tags.kinds goal,lane,management,idea,issue,general_question,thread
+   agent-orch thread-ledger setting set thread.first_reply_enforcement on
+   agent-orch thread-ledger setting set thread.delivery.lead.mode on
+   agent-orch thread-ledger setting set thread.lead.publish.mode reply
+   agent-orch thread-ledger setting set thread.tags.required on
+   ```
+
+4. Read `agent-orch thread-ledger setting get thread.new_idea.planner`. It names the model that leads new threads. If your installation cannot use it, set one from its model catalog.
+
+   ```sh
+   agent-orch thread-ledger setting set thread.new_idea.planner <provider>/<model>/<effort>
+   ```
+
+5. Send the assistant a short message and let it answer. In the same shell, check `assistant_guidelines` in `agent-orch inspect <backend stream>`. Use `backend_stream_id` from the bootstrap receipt, or the [currently bound backend](#binding-readback-and-recovery) after a handoff. The visible `local:assistant` row has no such section. Continue when it shows `matches_current: True`, then close the shell.
+6. Tell the assistant about a new idea without mentioning threads. It answers, opens a thread and puts a planner in charge.
+
+To stop, set `thread.tags.required` and `thread.first_reply_enforcement` to `off`, then `thread.lead.publish.mode` and `thread.delivery.lead.mode` to `off`. Set the environment value to `0` and restart to stop the delivery.
+
 Guideline delivery is disabled by default. Set
 `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1` in the daemon environment and restart the daemon to enable it;
 set it to `0` and restart the daemon to stop delivery. The seats do not need
