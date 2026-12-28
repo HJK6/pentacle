@@ -9101,6 +9101,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return True
         return False
 
+    def recorded_in_other_run_conn(
+        self, conn: sqlite3.Connection, stream_id: str, session_created_at: str, event_id: int,
+    ) -> bool:
+        """The same check for a stored row. It compares record identities, never the clocks of two hosts."""
+        row = conn.execute("SELECT identity FROM session_event_tail WHERE event_id=?", (event_id,)).fetchone()
+        return row is not None and self._recorded_by_other_lifecycle_conn(
+            conn, stream_id, session_created_at, row[0], event_id)
+
     async def prepare_native_input_events(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         from tell_proof import split_native_input
         from native_input_lookup import PREPARE_SECONDS

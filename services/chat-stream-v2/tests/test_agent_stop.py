@@ -230,6 +230,35 @@ def test_a_claude_agent_is_stopped_by_a_refusal_only(tmp_path) -> None:
     play(tmp_path, scenario)
 
 
+@pytest.mark.parametrize("at", ["2020-01-01T00:00:00Z", "", "2099-01-01T00:00:00Z"], ids=["slow_clock", "no_time", "fast_clock"])
+def test_a_resumed_claude_agent_is_stopped_only_for_a_new_refusal(tmp_path, at) -> None:
+    """The new run stores the transcript again. No clock says which record is new: the other host can be slow."""
+    async def scenario(world):
+        routing = RoutingIntegrity(world.store, world.sessions)
+
+        async def read(*events):
+            for event in events:
+                await world.store.append_session_event(LEAD, event | {"timestamp": at}, identity=event["raw"]["uuid"], limit=500)
+            await routing.observe_claude_event(events[-1])
+        earlier = [claude(1), claude(2, stop_reason="refusal"), claude(3)]
+        await read(*earlier)
+        assert world.stop(LEAD)["stop_cause"] == "refusal"
+        await world.guard.lift_stop({"stream_id": LEAD, "cause": "refusal", "reason": "Settled", "_auth_context": await world.auth(DESK)})
+        row = await world.store.fetch_session(HOST, "lead")
+        await world.store.mark_closed(HOST, "lead", closed_at="2099-01-01T00:00:00Z", pane_status="pane_dead",
+                                      expected_generation=row["session_generation"])
+        await world.restart()
+        routing = RoutingIntegrity(world.store, world.sessions)
+        resumed = await world.seat("lead")
+        assert resumed["created_at"] != row["created_at"]
+        await read(*earlier, claude(4))
+        assert world.stop(LEAD) is None and await world.told() == {DESK: 1}
+        await read(*earlier, claude(5, stop_reason="refusal"), claude(6))
+        assert world.stop(LEAD)["stop_cause"] == "refusal" and await world.told() == {DESK: 2}
+        assert (await refused(world.report(stream_id=LEAD))).code == agent_stop.NOT_ACCEPTED
+    play(tmp_path, scenario)
+
+
 @pytest.mark.parametrize("content", [
     [{"type": "thinking", "thinking": "", "signature": "synthetic"}], [], [{"type": "text", "text": "The beginning"}],
     [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]])
