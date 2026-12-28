@@ -11,6 +11,7 @@ import threading
 import time
 from collections import Counter, deque
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
@@ -312,6 +313,41 @@ class VerbError(Exception):
         #: carry `error_message`/`schema_violations`/`report_id`; the vocabulary
         #: is preserved here without a per-verb error branch in `server.py`.
         self.extra: dict[str, Any] = extra
+
+
+# A refused send says that nothing was typed, so a client can offer the words again.
+# The request's own list. Tasks that it starts share it.
+_input_begun: ContextVar[list[bool] | None] = ContextVar("send_input_begun", default=None)
+
+
+def input_begins() -> None:
+    """From here on this request, or one it repeats, may have reached the agent."""
+    begun = _input_begun.get()
+    if begun is not None:
+        begun.append(True)
+
+
+def refused_before_input(frame: dict[str, Any]) -> dict[str, Any]:
+    if frame.get("type") == "send.error":
+        frame.setdefault("phase", "not_started")
+    return frame
+
+
+def names_refusals_before_input(dispatch):
+    @wraps(dispatch)
+    async def run(self, raw, *, websocket=None):
+        begun: list[bool] = []
+        token = _input_begun.set(begun)
+        try:
+            frames = await dispatch(self, raw, websocket=websocket)
+        finally:
+            _input_begun.reset(token)
+        # The external principal gets a code and nothing else.
+        if not begun and isinstance(frames, list) and websocket not in self._client_dot_connections:
+            for frame in frames:
+                refused_before_input(frame)
+        return frames
+    return run
 
 
 def _ignore(*_args: Any, **_kwargs: Any) -> None:

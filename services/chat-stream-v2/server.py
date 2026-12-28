@@ -86,7 +86,8 @@ from seat_token_telemetry import (
     TOKEN_REASON_VERIFIED,
     TOKEN_REASON_WRONG_SEAT,
 )
-from sessions import VerbError, _finish_despite_cancel, public_report, public_session_usage, with_bootstrap_state
+from sessions import (VerbError, _finish_despite_cancel, names_refusals_before_input, public_report, public_session_usage,
+                      refused_before_input, with_bootstrap_state)
 from design_links import validate_dashboard_link
 from store import FeatureReadTimeout, SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
 from daemon_identity import (
@@ -2133,7 +2134,7 @@ class Server:
         else:
             frame = {"type": f"{verb}.error" if known else "protocol.error",
                      "request_id": rid, "error_code": "server_overloaded", "retryable": True}
-        self._enqueue(websocket, frame["type"], json.dumps(frame))
+        self._enqueue(websocket, frame["type"], json.dumps(refused_before_input(frame)))
 
     async def _handle_client_inner(self, websocket: Any) -> None:
         # v1 parity: speak first. It uses the same send lock as RPC results, so
@@ -2961,6 +2962,7 @@ class Server:
                 self._diag_auth_finish(decision)
                 _CONN_AUTH.reset(token)
 
+    @names_refusals_before_input
     async def _dispatch_inner(self, raw: Any, *, websocket: Any = None) -> list[dict[str, Any]]:
         """Parse, route through the one table, correlate. Returns frames to send."""
         try:

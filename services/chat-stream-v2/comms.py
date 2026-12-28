@@ -67,7 +67,7 @@ from ingest import report_broadcast_failure
 from mirror import _extract_live_state
 from outbound_notices import ensure_notice_marker, notice_needle
 from receipt_proof import STALE_RECIPIENT, SWEPT_REASON
-from sessions import VerbError
+from sessions import VerbError, input_begins
 from tmux_transport import (
     RECEIPT_TIMEOUT_S, RECIPIENT, Recipient, _input_target, assert_injectable, press_escape, receipt_needle, sanitize_injectable,
 )
@@ -2799,6 +2799,7 @@ class Comms:
         voice_generation: str | None = None,
     ) -> dict[str, Any]:
         """Inject one accepted plan and append its known durable outcome."""
+        input_begins()
         target = str(plan.route["final_target"])
         try:
             host, name = self.sessions.split(target)
@@ -3054,6 +3055,7 @@ class Comms:
         self, plan: SendPlan, *, request_id: str, receipt_id: str, winner: dict[str, Any],
     ) -> dict[str, Any]:
         """Return the observed owner after Store admission has resolved the key."""
+        input_begins()
         winner_state = str(winner.get("state") or "accepted")
         winner_delivery = str(winner.get("delivery") or winner_state)
         winner_confirmed = bool(winner.get("submission_confirmed"))

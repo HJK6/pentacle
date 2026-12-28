@@ -221,3 +221,42 @@ def test_the_snapshot_offers_the_field_to_those_who_may_use_it(tmp_path, monkeyp
             assert "expected_chat_v1" not in await offered(envelope=devices[0][1])
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("code", ["host_offline", "unknown_session", "reset_blocked", "initial_prompt_pending", "bootstrap_not_ready"])
+def test_a_refusal_before_input_says_so(tmp_path, monkeypatch, code):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            fields = {}
+            if code == "host_offline":
+                async def ensure_reachable(host, what):
+                    raise VerbError(code, "The computer is offline")
+                monkeypatch.setattr(h.comms, "hosts", SimpleNamespace(is_local=lambda host: False, ensure_reachable=ensure_reachable))
+            elif code == "unknown_session":
+                fields = {"to_stream_id": SEAT_B + "-gone", "expected": False}
+            else:
+                changes = dict(provider="claude" if code == "bootstrap_not_ready" else "codex", bootstrap_state={
+                    "bootstrap_not_ready": "starting", "initial_prompt_pending": "unproven"}.get(code, code))
+                await h.store.update_session(*SEAT_B.split(":"), **changes)
+                h.sessions.apply_durable(SEAT_B, **changes)
+            refused = await send(h, **fields)
+            assert (refused["type"], refused["error_code"], refused["phase"]) == ("send.error", code, "not_started"), refused
+            assert inputs(h) == (0, 0)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_a_failure_after_possible_input_claims_nothing(tmp_path, monkeypatch):
+    async def journey(h):
+        async with thread(h, tmp_path, monkeypatch):
+            submit = h.comms._submit_send_plan
+
+            async def failing(*args, **options):
+                await submit(*args, **options)
+                raise VerbError("receipt_lost", "The receipt was lost")
+            monkeypatch.setattr(h.comms, "_submit_send_plan", failing)
+            failed = await send(h)
+            assert failed["error_code"] == "receipt_lost" and "phase" not in failed, failed
+            assert inputs(h) == (1, 0)
+
+    _run(tmp_path, journey, front_desk=True)
