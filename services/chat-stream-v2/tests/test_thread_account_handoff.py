@@ -49,14 +49,22 @@ async def named_accounts(h, ctl):
     ctl._confirm_brief_delivery = confirmed
 
 
-async def change_account(h, ctl, client, source, account):
+async def change_account(h, ctl, client, source, account, during=None):
     """The automatic handoff of `spawn --handoff --account`. It writes the new lead as the daemon."""
     key = "handoff-" + account
+    prompt = ctl.tmux.paste
+    if during:
+        async def hold(*args):
+            await during()
+            await prompt(*args)
+
+        ctl.tmux.paste = hold
     result = await client.rpc("spawn", schema="SpawnRequestV2", request_id=key, idempotency_key=key,
                               handoff=True, handoff_from_stream_id=source, account=account,
                               initial_prompt="Checkpoint: continue the open work.", **choice())
     assert result["type"] == "spawn.ok", result
     await asyncio.wait_for(asyncio.gather(*ctl._background_spawns), 30)
+    ctl.tmux.paste = prompt
     result = await client.rpc("await_spawn", spawn_request_id=key)
     assert result["state"] == "ready", result
     sid = result["stream_id"]
@@ -67,14 +75,17 @@ async def change_account(h, ctl, client, source, account):
     return dict(stream_id=sid, generation=row["session_generation"])
 
 
-async def exchange(h, client, filing, tid, lead, former, key):
-    """One reply is saved once, reaches only the current lead and is answered once."""
+async def exchange(h, client, filing, tid, lead, former, key, earlier=None):
+    """One reply is saved once, reaches only the current lead and is answered once.
+
+    `earlier` is the receipt of the same reply, sent while the change was still under way."""
     detail = await show(client, tid)
     assert detail["lead"] == lead and detail["lead_qualifies"] and "chat" not in detail
     before = {agent["stream_id"]: h.inputs_at(agent["stream_id"]) for agent in (lead, *former)}
     args = dict(thread_id=tid, request_id=key, input="Continue here: " + key)
     saved = await client.rpc("thread_ledger.thread.append.v2", **args)
     assert saved.get("state") == "saved", saved
+    assert earlier is None or saved["dispatch_id"] == earlier["dispatch_id"]
     assert detail["append_protocol"] == "composite_v2"
     assert (await client.rpc("thread_ledger.thread.append.v2", **args))["dispatch_id"] == saved["dispatch_id"]
     changed = await client.rpc("thread_ledger.thread.append.v2", **dict(args, input="Different words"))
@@ -130,8 +141,16 @@ def test_replies_follow_the_thread_through_two_changes_of_agent(tmp_path, monkey
     async def body(h, ctl, client, filing, tid, original, _):
         await named_accounts(h, ctl)
         assert (await show(client, tid))["chat"] == original
-        lead = await change_account(h, ctl, client, original["stream_id"], "spare")
-        await exchange(h, client, filing, tid, lead, [original], "after-account")
+        saved = {}
+
+        async def reply():
+            assert (await show(client, tid))["lead"] == original
+            saved.update(await client.rpc("thread_ledger.thread.append.v2", thread_id=tid, request_id="during-account",
+                                          input="Continue here: during-account"))
+            assert saved.get("state") == "saved", saved
+
+        lead = await change_account(h, ctl, client, original["stream_id"], "spare", reply)
+        await exchange(h, client, filing, tid, lead, [original], "during-account", saved)
         if second == "account":
             latest = await change_account(h, ctl, client, lead["stream_id"], "primary")
         else:
