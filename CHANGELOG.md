@@ -18,6 +18,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 - On the web, “All pending” in Threads lists the decisions that wait for you in threads: unanswered questions under “Needs you” and suggestions to close, defer or merge a thread under “Review”. Answer a suggestion with its action, “Not now” or “Keep open”. A note is sent as feedback only and approves nothing. Thread review (`thread.review.rolling`) is on by default once its prerequisites are ready. Upgrades preserve your saved choice. The bound desk can turn review off for a repair and back on afterward, giving a reason each time. See [All pending on Web](docs/thread-ledger.md#all-pending-on-web) and [Rolling review cutover](docs/thread-ledger.md#rolling-review-cutover).
 - You can always reply in a thread you opened, including after its agent moves to another account or is replaced. Your reply goes to the agent that leads the thread now.
+- A device whose login you revoke can no longer write to threads, even over a connection it still has open.
 - On Web, a thread recap shows the summary, owner and next step alongside the original messages. Refreshing the recap keeps your draft.
 - When the Lanes map redraws while you’re pressing a lane, the press stays on that lane.
 - Operators can dismiss a stopped request without affecting other messages in the thread.

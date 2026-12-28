@@ -1381,6 +1381,8 @@ class ThreadLedger:
         if (role == "advisor" and (action in WRITES or action == "rebuild")
                 or role == "seat" and action not in {"tags", "timeline", "tag.add", "tag.remove", "thread.show"}):
             raise ValueError(UNAUTHORIZED)
+        if role == "operator" and action in WRITES and not auth.get("operator_authority_source"):
+            thread_record.operator(self, auth)
         return role, actor, generation
 
     async def request(self, action, args, auth):
@@ -1665,7 +1667,7 @@ class ThreadLedger:
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)
                     thread_record.guard_merge(conn, self, identity, args["survivor_id"])
-                if action == "thread.lead.set" and lead != result.get("lead"):
+                if action in ("thread.lead.set", "thread.lead.clear") and lead != result.get("lead"):
                     thread_chat.file_replaced(conn, identity)
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,

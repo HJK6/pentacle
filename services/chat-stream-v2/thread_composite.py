@@ -110,13 +110,15 @@ class ThreadSource:
             _file_input(conn, record, self.identity)
 
     async def save(self, actor, body, auth, *, attachments=None, meta=None):
+        from thread_record import operator
+
         return await self.ledger.store.admit_assistant_composite_input(
             stream_id=self.stream,
             input_identity=self.key,
             input_request_id=self.key,
             body=body,
             actor_stream_id=actor,
-            operator_admission=lambda: thread_direct.operator(auth),
+            operator_admission=lambda: operator(self.ledger, auth),
             attachments=attachments or [], meta=meta,
             reply_to_message_id=None,
             reply_to_question_id=None,
@@ -203,7 +205,9 @@ def _identity(args):
 
 
 async def admit(ledger, args, auth):
-    actor = thread_direct.operator(auth)
+    from thread_record import operator
+
+    actor = operator(ledger, auth)
     key = thread_direct._key(args.get("request_id"))
     body = thread_direct._input(args.get("input"))
     identity = _identity(args)
@@ -235,7 +239,9 @@ async def admit(ledger, args, auth):
 
 
 def status(conn, ledger, args, auth):
-    actor = thread_direct.operator(auth)
+    from thread_record import operator
+
+    actor = operator(ledger, auth)
     identity = _identity(args)
     key = thread_direct._key(args.get("original_request_id"))
     read = thread_direct._key(args.get("request_id"))

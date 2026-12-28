@@ -548,7 +548,9 @@ async def _deliver(ledger, direct, turn, attempt, actor, body, auth):
 
 
 async def request(ledger, action, args, auth):
-    actor = operator(auth)
+    from thread_record import operator as current_operator
+
+    actor = current_operator(ledger, auth)
     # Only normalized, server-proved operator identity enters native effects.
     auth = {"operator_authenticated": True, "operator_principal": actor}
     if action == SHOW:

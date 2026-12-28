@@ -345,6 +345,11 @@ def _closed(conn, chat):
         return old
 
 
+# The Chat's own lead gave way, in one step or by a clear before the next assignment.
+GAVE_WAY = """e.operation IN ('lead_set','lead_cleared') AND l.previous_stream_id=c.stream_id
+    AND l.previous_generation=c.generation AND l.lead_stream_id IS NOT c.stream_id"""
+
+
 def file_replaced(conn, identity, *, probe=False):
     """Once a replaced Chat has closed, file its unanswered messages.
 
@@ -353,10 +358,12 @@ def file_replaced(conn, identity, *, probe=False):
     if (not chat or thread_direct.audience(conn, identity) is not None
             or thread_direct.membership(conn, chat["stream_id"]) or not (old := _closed(conn, chat))):
         return False
-    change = conn.execute("""SELECT l.sequence FROM v2_thread_lead_events l JOIN v2_thread_events e USING(sequence)
-        WHERE e.thread_id=? AND e.operation='lead_set' AND l.previous_stream_id=? AND l.previous_generation=?
-          AND l.lead_stream_id<>l.previous_stream_id ORDER BY l.sequence LIMIT 1""",
-        (identity, chat["stream_id"], chat["generation"])).fetchone()
+    lead = thread_leads.retained_lead(conn, identity)
+    if lead and lead["stream_id"] == chat["stream_id"]:
+        return False
+    change = conn.execute(f"""SELECT l.sequence FROM v2_thread_lead_events l JOIN v2_thread_events e USING(sequence)
+        JOIN v2_thread_chats c USING(thread_id) WHERE c.thread_id=? AND {GAVE_WAY}
+        ORDER BY l.sequence LIMIT 1""", (identity,)).fetchone()
     if change and not probe and conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state
             (source,subject_stream,subject_id,position,happened_at) VALUES ('plus_change',?,?,?,?)""",
             (chat["stream_id"], identity, change[0], old["closed_at"])).rowcount:
@@ -374,12 +381,10 @@ def reconcile(conn, parent, after, through, limit, *, probe):
     resumed = thread_resume.reconcile(conn, parent, after, end, probe=probe)
     if resumed:
         return resumed, True
-    row = conn.execute("""SELECT l.sequence,c.thread_id FROM v2_thread_lead_events l
+    row = conn.execute(f"""SELECT l.sequence,c.thread_id FROM v2_thread_lead_events l
         JOIN v2_thread_events e USING(sequence) JOIN v2_threads t USING(thread_id) JOIN v2_thread_chats c USING(thread_id)
         WHERE l.sequence>? AND l.sequence<=? AND t.stream_id=? AND c.spawn_key GLOB 'thread-chat-*'
-          AND e.operation='lead_set' AND l.previous_stream_id=c.stream_id AND l.previous_generation=c.generation
-          AND l.lead_stream_id<>c.stream_id
-          AND NOT EXISTS (SELECT 1 FROM v2_thread_filing_state WHERE source='plus_change'
+          AND {GAVE_WAY} AND NOT EXISTS (SELECT 1 FROM v2_thread_filing_state WHERE source='plus_change'
                           AND subject_stream=c.stream_id AND subject_id=c.thread_id)
         ORDER BY l.sequence LIMIT 1""", (after, end, parent)).fetchone()
     return (row[0], file_replaced(conn, row[1], probe=probe)) if row else (end, False)

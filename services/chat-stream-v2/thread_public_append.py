@@ -416,8 +416,10 @@ def _eligible_lead(conn, ledger, current):
 
 def append_target(conn, ledger, current, auth):
     """Read-only composer hint. A new send must independently recheck the binding."""
+    from thread_record import operator
+
     try:
-        thread_direct.operator(auth)
+        operator(ledger, auth)
         tags.require_legacy_writer(conn)
         lead = _eligible_lead(conn, ledger, current)
         sources = _public_sources(conn, ledger, current["thread_id"],
@@ -1186,7 +1188,10 @@ def find_unambiguous_reply(conn, ledger, filing_row, archived):
 
 async def request(ledger, args, auth):
     """Reserve before native delivery; replay only reads its own evidence."""
-    actor = thread_direct.operator(auth)
+    from thread_record import operator
+
+    client = auth
+    actor = operator(ledger, client)
     allowed = {"type", "request_id", "_auth_context", "msg_id", "_client_websocket", "client",
                "thread_id", "expected_lead", "input"}
     if set(args) - allowed:
@@ -1207,6 +1212,7 @@ async def request(ledger, args, auth):
             def write(conn):
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
+                    operator(ledger, client)
                     return reserve(conn, ledger, args, auth, is_standing=checker)
             reservation = await ledger.write(write)
         if reservation["reconcile_only"]:

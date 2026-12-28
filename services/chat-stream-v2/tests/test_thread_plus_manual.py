@@ -273,6 +273,12 @@ def test_manual_plus(tmp_path, monkeypatch, case):
     _manual_plus(tmp_path, monkeypatch, case)
 
 
+@pytest.mark.parametrize("case", ["claimed", "late", "retry-claim", "landed", "before-claim"])
+def test_cleared_lead_keeps_unanswered_messages(tmp_path, monkeypatch, case):
+    """Taking the lead away before the next assignment must not lose what the closed Chat still owes."""
+    _manual_plus(tmp_path, monkeypatch, case, cleared=True)
+
+
 def test_close_after_desk_assignment(tmp_path, monkeypatch):
     """Replies work at once. Unanswered messages are filed when the replaced Chat closes."""
     _manual_plus(tmp_path, monkeypatch, "before")
@@ -282,7 +288,7 @@ def test_close_while_assignments_keep_arriving(tmp_path, monkeypatch):
     _manual_plus(tmp_path, monkeypatch, "before-growth")
 
 
-def _manual_plus(tmp_path, monkeypatch, case):
+def _manual_plus(tmp_path, monkeypatch, case, *, cleared=False):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "manual.db")))
 
@@ -371,6 +377,8 @@ def _manual_plus(tmp_path, monkeypatch, case):
                         conn.execute("UPDATE v2_thread_chats SET spawn_key='desk-chat-'||thread_id")
                 await h.store.submit(change_origin)
             options = {} if case == "operator" else {"caller": desk}
+            if cleared:
+                await command(h, "lead.clear", tid, **options)
             result = await command(h, "lead.set", tid, stream=SEAT_B, **options)
             lead = {"stream_id": SEAT_B, "generation": h.gen[SEAT_B]}
             assert result["lead"] == lead

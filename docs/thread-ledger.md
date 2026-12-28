@@ -379,8 +379,9 @@ Opening a thread through the Chat picker makes it the operator's for good.
 The daemon reads that right from the saved opening alone. It never depends
 on who leads the thread now or led it before, so replies stay available
 after an account handoff, a desk or operator assignment, a resume or a
-crash. Every send still checks the sender's credential, the audience, the
-thread's state and merges. A thread without a saved opening stays closed.
+crash. Every send still checks the audience, the thread's state and merges,
+and like every other operator write it checks that the sender's login is
+still valid at that moment. A thread without a saved opening stays closed.
 The original Chat registration stays with its first agent. The daemon starts
 no agent and forwards no old input. Once a replaced Chat is confirmed closed,
 an interrupted operator request with a verified receipt stays in the
