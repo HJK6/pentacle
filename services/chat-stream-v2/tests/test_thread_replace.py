@@ -464,6 +464,12 @@ def test_the_handoff_and_the_full_read_show_one_view(tmp_path, monkeypatch, hidd
 
     async def body(h, client, pane, filing, tid, lead):
         await talk(h, client, filing, lead, question, answer)
+        await native_event(h, lead["stream_id"], "A report from elsewhere.", "user", "report")
+        for number in range(60):
+            await native_event(h, lead["stream_id"], f"STEP {number}", "assistant", f"step-{number}")
+        await native_event(h, lead["stream_id"], "LOOSE answer", "assistant", "loose")
+        for _ in range(2):
+            await filing.tick()
         if hidden:
             await die(h, pane, lead)
             await h.store.update_session(*lead["stream_id"].split(":"), visibility="hidden")
@@ -471,16 +477,20 @@ def test_the_handoff_and_the_full_read_show_one_view(tmp_path, monkeypatch, hidd
         await ask(client, tid, lead)
         await reach(h, tid, "confirming")
         assert (question[:2000] in pane.handoff, answer[:2000] in pane.handoff) == (not hidden,) * 2
+        assert ("answer without a certain question): LOOSE answer" in pane.handoff) == ("LOOSE" in pane.handoff) == (not hidden)
+        assert "STEP" not in pane.handoff
         if hidden:
             assert "Which scale?" not in pane.handoff and "One to five." not in pane.handoff
         assert f"agent-orch thread-ledger timeline --thread {tid} --full" in pane.handoff
         await pane.reply()
         await reach(h, tid, "complete")
         fresh = await successor(h, tid)
-        page = await rpc(h, "timeline", seat(h, fresh["stream_id"]), thread=tid, full=True)
+        page = await rpc(h, "timeline", seat(h, fresh["stream_id"]), thread=tid, full=True, limit=100)
         texts = [row.get("text") for row in page["entries"] if row.get("full_text")]
         assert (question in texts, answer in texts) == (not hidden,) * 2
         assert hidden == ("QUESTION-END" not in str(page) and "ANSWER-END" not in str(page))
+        assert [row["text"] for row in page["entries"] if row.get("unmatched")] == (
+            [] if hidden else ["LOOSE answer", *(f"STEP {number}" for number in reversed(range(60)))])
 
     journey(tmp_path, monkeypatch, body)
 

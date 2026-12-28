@@ -40,6 +40,7 @@ MOVE_LIMIT = timedelta(minutes=10)
 READY_WAIT = 10.0
 NOTICE = "thread-replace:"
 HISTORY = 12
+PAGES = 10
 TEXT = 2000
 
 
@@ -313,21 +314,30 @@ def _whole(identity):
 
 def _packet(conn, ledger, identity, source, operation, prompt):
     """What the new agent may read itself once it leads the thread, without the work that is still open."""
-    from thread_ledger import lead_view
+    from thread_ledger import lead_view, timeline_key
     import thread_record
     import thread_status
 
     auth = dict(token_verified=True, stream_id=source["stream_id"], session_generation=source["generation"])
-    rows, _ = lead_view(conn, ledger, identity, source["stream_id"], auth, limit=4 * HISTORY,
-                        kinds=["direct_message", "direct_reply", "operator_message", "publication"])
-    lines = []
-    for row in rows:
-        if not row.get("full_text") or row["subject_kind"] == "operator_message" and conn.execute(
-                f"""SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=? AND {thread_record.OUTSTANDING}""",
-                (row["subject_stream"], row["subject_id"])).fetchone():
-            continue  # An open message follows as work.
-        text, who = row["text"], "Operator" if row["subject_kind"] in ("direct_message", "operator_message") else "Agent"
-        lines.append(f"{who} ({row['happened_at']}): {text[:TEXT]}{'…' if len(text) > TEXT else ''}")
+    lines, after, loose = [], None, False
+    for _ in range(PAGES):
+        rows, more = lead_view(conn, ledger, identity, source["stream_id"], auth, limit=50, after_key=after,
+                               kinds=["direct_message", "direct_reply", "operator_message", "publication"])
+        for row in rows:
+            if not row.get("full_text") or row["subject_kind"] == "operator_message" and conn.execute(f"""SELECT 1
+                    FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=? AND {thread_record.OUTSTANDING}""",
+                    (row["subject_stream"], row["subject_id"])).fetchone():
+                continue  # An open message follows as work.
+            # An agent writes many texts while it works. The last of a series is enough here.
+            earlier, loose = loose, bool(row.get("unmatched"))
+            if earlier and loose:
+                continue
+            text, who = row["text"], "Operator" if row["subject_kind"] in ("direct_message", "operator_message") else "Agent"
+            note = ", answer without a certain question" if loose else ""
+            lines.append(f"{who} ({row['happened_at']}{note}): {text[:TEXT]}{'…' if len(text) > TEXT else ''}")
+        if len(lines) >= HISTORY or not more:
+            break
+        after = timeline_key(rows[-1])
     records = thread_status._history(conn, identity)[0]
     shown = thread_status.shown(conn, ledger, identity, source["stream_id"], records)
     objective, _, _, _, progress = thread_status._fold(records)

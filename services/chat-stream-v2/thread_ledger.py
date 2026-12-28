@@ -432,13 +432,25 @@ def _read_full_text(conn, row, direct_reader):
     row["text"] = text if row["full_text"] else row["opening_words"]
 
 
-def lead_view(conn, ledger, identity, actor, auth, *, limit, **filters):
+def _with_turns(turns, **reader):
+    """Stored rows and the turns of the agents that led the thread, as one page."""
+    def read(*args, limit, before=None, after_key=None, kinds=None, subjects=None, **filters):
+        stored = timeline_rows(*args, limit=limit, before=before, after_key=after_key, kinds=kinds, subjects=subjects, **filters)
+        if not turns or subjects or kinds and "direct_reply" not in kinds:
+            return stored
+        return thread_turns.merged(stored, turns.rows(
+            limit, before=before and _date(before), after_key=after_key and _after_key(after_key), **reader), limit)
+    return read
+
+
+def lead_view(conn, ledger, identity, actor, auth, *, limit, lead=(), **filters):
     """The thread as its lead reads it in full. A handoff to a new lead is built from the same rows."""
-    rows, more = _timeline_page(timeline_rows, conn, ("thread", identity), limit=limit, actor=actor, work=True, **filters)
     try:
-        reader, _ = thread_public_append.filed_reader(conn, ledger, identity, live_too=True)
+        reader, turns = thread_public_append.filed_reader(conn, ledger, identity, live_too=True)
     except SOURCE_READ_ERRORS:
-        reader = None  # Unverified public origin or audience keeps the compact projection.
+        reader = turns = None  # Unverified public origin or audience keeps the compact projection.
+    rows, more = _timeline_page(_with_turns(turns, lead=lead), conn, ("thread", identity), limit=limit, actor=actor,
+                                work=True, **filters)
     enrich_timeline(conn, ledger, rows, identity, "seat", auth, True, reader)
     return rows, more
 
@@ -569,6 +581,8 @@ def entry_line(row):
     prefix = f"{row['happened_at']} {row['entry_kind']}{detail} {row['author']} {key}"
     if "full_text" in row:
         mark = "" if row["full_text"] else " [not read in full]"
+        if row.get("unmatched"):
+            prefix += " [answer without a certain question]"
         return f"{prefix} {row['text']}{mark}"
     return f"{prefix} {row['opening_words']}{missing}".rstrip()
 
@@ -1917,21 +1931,14 @@ class ThreadLedger:
                     except SOURCE_READ_ERRORS:
                         pass  # Unverified public origin or audience keeps the compact projection.
 
-                def read_rows(*read, limit, **filters):
-                    stored = timeline_rows(*read, limit=limit, **filters)
-                    if not turns or subject or entry_kind not in (None, "direct_reply"):
-                        return stored
-                    before, after = filters["before"], filters["after_key"]
-                    return thread_turns.merged(stored, turns.rows(
-                        limit, before=before and _date(before), after_key=after and _after_key(after)), limit)
-
                 page = dict(limit=args.get("limit", 50), before=args.get("before"), after_key=args.get("after_key"),
                             kinds=(entry_kind,) if entry_kind else None)
                 if role == "seat" and full:
-                    rows, result["has_more"] = lead_view(conn, self, target[1], actor, auth, **page)
+                    rows, result["has_more"] = lead_view(
+                        conn, self, target[1], actor, auth, lead=(actor, generation), **page)
                 else:
                     rows, result["has_more"] = _timeline_page(
-                        read_rows, conn, target, anchor_key=anchor, subjects=[subject] if subject else None, actor=actor,
+                        _with_turns(turns), conn, target, anchor_key=anchor, subjects=[subject] if subject else None, actor=actor,
                         work=role == "seat" and target[0] == "thread", exchanges=role in {"operator", "desk"}, **page)
                     enrich_timeline(conn, self, rows, target[1], role, auth, full, direct_reader)
                 if anchor is not None and (len(rows) != 1 or tuple(timeline_key(rows[0])) != anchor

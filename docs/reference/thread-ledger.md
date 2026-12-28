@@ -1340,10 +1340,12 @@ desk repeats its command with the same request ID.
 
 The new agent first gets a handoff with the goal, the latest status and the
 latest messages. It holds only what `timeline --full` shows a lead: saved
-messages and replies, and Chat messages with the answers matched to them.
-Agent texts without such a match are shown to the operator only. The new
-agent runs the `confirm` command from that handoff. The daemon accepts it only
-from that exact run and before the stored deadline. No other answer counts.
+messages and replies, Chat messages, and every answer of the earlier leads. An
+answer that belongs to no single message has `unmatched: true` there and the
+note "answer without a certain question". Of several in a row the handoff has
+the last. Texts of hidden and protected runs stay out. The new agent runs the
+`confirm` command from that handoff. The daemon accepts it only from that
+exact run and before the stored deadline. No other answer counts.
 
 The operator can read and write in every state. For the agents:
 

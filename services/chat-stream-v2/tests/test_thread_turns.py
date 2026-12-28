@@ -7,6 +7,7 @@ import pytest
 
 import test_send_semantics
 from claude_jsonl_norm import normalize_claude_jsonl_record
+from sessions import VerbError
 from store import Store
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
 from test_send_semantics import HOST
@@ -163,9 +164,30 @@ def test_turns_keep_the_audience_and_visibility_rules(tmp_path, monkeypatch, cas
         shown = {(row["subject_stream"], row["text"]) for row in page["entries"] if row.get("full_text")
                  and row["subject_kind"].startswith("direct_")}
         said = {turn for turn in h.said if turn[0] == old}
-        # The thread's lead reads the filed messages in full. The other turns stay with the operator.
-        filed = {turn for turn in said if turn[1].startswith(("Is the map ready?", "Send it to print."))}
-        assert shown == {"hidden": said, "seat": filed}.get(case, set())
+        assert shown == (said if case in ("hidden", "seat") else set())
+        # The thread's lead also reads the answers of earlier leads that belong to no single message, marked as such.
+        loose = {row["text"] for row in page["entries"] if row.get("unmatched")}
+        assert loose == ({text for _, text in said if text.startswith(("Yes,", "The legend"))} if case == "seat" else set())
+        if case == "seat":
+            assert page["text"].count("answer without a certain question") == 2
+            rows, after = [], {}
+            while True:
+                part = await rpc(h, "timeline", seat(h, lead["stream_id"]), thread=tid, full=True, limit=1, **after)
+                rows += part["entries"]
+                if not part["has_more"]:
+                    break
+                after = dict(after_key=part["next_key"])
+            assert rows == page["entries"]
+            only = await rpc(h, "timeline", seat(h, lead["stream_id"]), thread=tid, full=True, kind="publication")
+            assert not any(row.get("unmatched") for row in only["entries"])
+            # Another agent gets nothing, and a run that was hidden once stays out.
+            with pytest.raises((ValueError, VerbError)):
+                await rpc(h, "timeline", seat(h, SEAT_B), thread=tid, full=True)
+            await h.store.update_session(*old.split(":"), visibility="hidden")
+            await h.store.update_session(*old.split(":"), visibility="default")
+            page = await rpc(h, "timeline", seat(h, lead["stream_id"]), thread=tid, full=True)
+            assert not any(row.get("unmatched") or row["subject_kind"].startswith("direct_") and row.get("full_text")
+                           for row in page["entries"])
         assert (await names_nothing(h, tid, old, lead["stream_id"], lead["generation"]))["filed"]
 
     journey(tmp_path, monkeypatch, body)
