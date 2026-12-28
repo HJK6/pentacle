@@ -945,7 +945,7 @@ def _production_dispatcher(comms):
                 and n.name == '_dispatch_assistant_route')
     from send_metadata import voice_context_from_route, voice_context_dispatch_block
     from voice_answers import dispatch_block
-    namespace = {'comms': comms, 'store': comms.store, 'json': json,
+    namespace = {'comms': comms, 'store': comms.store, 'json': json, 'primary_stream': 'fixture-host:assistant',
                  'voice_context_from_route': voice_context_from_route,
                  'voice_context_dispatch_block': voice_context_dispatch_block,
                  'voice_answers_dispatch_block': dispatch_block}
