@@ -19,6 +19,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from agent_stop import Agents, STOPPED
+from boot_ready import choice_list_open
 from machines import ssh_command, ssh_tmux_command
 from prockill import spawn_options, terminate_and_reap
 from sessions import VerbError, input_begins
@@ -44,6 +46,9 @@ INITIAL_PROMPT_STAGE_THRESHOLD_BYTES = 256
 PROMPT_STAGE_ROOT = Path("/tmp")
 PROMPT_STAGE_DIR_NAME = "pentacle-prompt-stage"
 
+
+#: Codex opens a suggestion list for these endings, and the list takes F12.
+_SUGGESTION_ENDING = re.compile(r"(?:\A/|(?<!\S)[@$])\S*\Z")
 
 #: Everything a human keyboard cannot produce inside a paste. Tab, LF and CR
 #: are the only control characters an injected message may legitimately carry.
@@ -166,6 +171,23 @@ def _input_target(name: str) -> str:
 def _pane_gone(out: str) -> bool:
     """Only a tmux that answers proves this; an unreachable one says nothing about the pane."""
     return any(text in out for text in ("can't find pane", "can't find session", "can't find window"))
+
+
+#: Input that was held before anything was typed. The sender reads why, and what helps.
+HELD_INPUT = frozenset({STOPPED, "choice_list_open", "screen_unreadable"})
+
+
+def never_typed(exc: Any) -> bool:
+    """The input was held and none of it reached the agent, so the same message may go out later."""
+    return getattr(exc, "code", None) in HELD_INPUT and exc.extra.get("phase") == "not_started"
+
+
+#: An agent can always be interrupted, also while it is stopped.
+INTERRUPT_KEYS = ("Escape", "C-c")
+
+
+def types_input(args: tuple[str, ...]) -> bool:
+    return args[0] == "paste-buffer" or (args[0] == "send-keys" and "-X" not in args)
 
 
 async def press_escape(tmux: Any, name: str) -> None:
@@ -317,11 +339,14 @@ class Tmux:
     def __init__(
         self, bin_path: str = "tmux", *, ssh_bin: str = "ssh",
         ssh_target: str | None = None, connect_timeout: float = 5.0,
+        host: str = "", agents: Agents | None = None,
     ) -> None:
         self.bin = bin_path
         self.ssh_bin = ssh_bin
         self.ssh_target = ssh_target
         self.connect_timeout = connect_timeout
+        self.host = host
+        self.agents = agents or Agents()
 
     def _argv(self, args: tuple[str, ...]) -> list[str]:
         if self.ssh_target is None:
@@ -332,6 +357,15 @@ class Tmux:
         )
 
     async def run(self, *args: str, stdin: bytes | None = None, timeout: float = 10.0) -> tuple[int, str]:
+        """The one place where the service reaches a terminal. Every key passes the stop of its agent."""
+        if types_input(args) and args[-1] not in INTERRUPT_KEYS:
+            target = args[args.index("-t") + 1]
+            name = target.removeprefix("=").partition(":")[0]
+            async with self.agents.acting(f"{self.host}:{name}"):
+                return await self._run(*args, stdin=stdin, timeout=timeout)
+        return await self._run(*args, stdin=stdin, timeout=timeout)
+
+    async def _run(self, *args: str, stdin: bytes | None = None, timeout: float = 10.0) -> tuple[int, str]:
         proc = None
         try:
             argv = self._argv(args)
@@ -342,7 +376,7 @@ class Tmux:
             chats = CHAT_GUARDS.get()
             for chat in chats:
                 chat.check(self, args)
-            if args[0] == "paste-buffer" or (args[0] == "send-keys" and "-X" not in args):
+            if types_input(args):
                 input_begins()
             guard_fds = public_fds + tuple(chat.fd for chat in chats)
             if guard_fds:
@@ -442,8 +476,9 @@ class Tmux:
 
     async def new_session(
         self, name: str, command: str, cwd: str | None = None,
-        env: dict[str, str] | None = None,
+        env: dict[str, str] | None = None, depends_on: tuple[str, ...] = (),
     ) -> None:
+        """The only process start. No stop of an agent it depends on can fall between check and start."""
         args = ["new-session", "-d", "-s", name]
         if cwd:
             args += ["-c", cwd]
@@ -455,7 +490,8 @@ class Tmux:
         for key, value in (env or {}).items():
             args += ["-e", f"{key}={value}"]
         args.append(command)
-        rc, out = await self.run(*args)
+        async with self.agents.acting(*depends_on):
+            rc, out = await self.run(*args)
         if rc != 0:
             raise VerbError("tmux_launch_failed", out.strip() or "tmux new-session failed")
 
@@ -593,6 +629,26 @@ class Tmux:
         )
         return rc == 0 and out.strip().split(maxsplit=1)[:1] == ["0"]
 
+    async def _look(self, name: str, phase: str) -> None:
+        """Refuse input while a list is open, or while nobody can tell.
+
+        F12 also covers a list that opens after this look. Agents started without
+        that key keep the few milliseconds between look and Enter."""
+        if phase == "not_started":
+            self.agents.check(f"{self.host}:{name}")  # Before a delivery is reserved. The key asks again.
+        try:
+            rc, screen = await self.run("capture-pane", "-p", "-J", "-t", _input_target(name))
+        except VerbError as exc:
+            exc.extra["phase"] = phase
+            raise
+        if rc != 0:
+            recipient = _recipient(name)
+            if recipient is not None and _pane_gone(screen):
+                raise recipient.gone()
+            raise VerbError("screen_unreadable", screen.strip() or "capture-pane failed", phase=phase)
+        if choice_list_open(screen):
+            raise VerbError("choice_list_open", "The agent shows a list that waits for a choice", phase=phase)
+
     async def paste_compact(self, name: str, text: str) -> str | None:
         """Keep a compaction command out of copy mode, including a late mode entry."""
         return await self.paste(name, text, reject_mode=True)
@@ -602,7 +658,7 @@ class Tmux:
                     before_body: Callable[[], Awaitable[None]] | None = None,
                     on_enter: Callable[[float], None] | None = None) -> str | None:
         """Human-equivalent injection (ledger req 1): ONE atomic bracketed
-        paste of the whole message, then Enter.
+        paste of the whole message, then the submit key of the agent.
         No chunking or stray control sequences. tmux 3.4 does not treat `-` as a
         portable stdin path for `load-buffer`, so stage one private local or
         remote file and load that path instead. If supplied, `on_enter` receives
@@ -619,6 +675,9 @@ class Tmux:
         else:
             pane_in_mode = await self._cancel_copy_mode(name)
         buf = f"v2-{uuid.uuid4().hex[:8]}"
+        key = self.agents.submit_key(f"{self.host}:{name}")
+        if key != "Enter" and _SUGGESTION_ENDING.search(text):
+            text += " "  # Closes the suggestion list. Codex does not keep the space.
         data = text.encode("utf-8")
         paste_path = _remote_paste_path() if self.ssh_target is not None else None
         local_path: str | None = None
@@ -635,18 +694,18 @@ class Tmux:
                 raise VerbError("paste_failed", out.strip() or "load-buffer failed", phase=phase)
             # Staging cannot reach the receiver. Persist the hold only once
             # staging succeeds and before submitting any body to the pane.
-            if recipient is not None or before_body is not None:
+            try:
+                await self._look(name, phase)
+                if recipient is not None:
+                    await recipient.look()
+                if before_body is not None:
+                    await before_body()
+            except BaseException:
                 try:
-                    if recipient is not None:
-                        await recipient.look()
-                    if before_body is not None:
-                        await before_body()
-                except BaseException:
-                    try:
-                        await self.run("delete-buffer", "-b", buf)
-                    except Exception as cleanup_error:
-                        log.warning("Staged buffer cleanup failed: %s", type(cleanup_error).__name__)
-                    raise
+                    await self.run("delete-buffer", "-b", buf)
+                except Exception as cleanup_error:
+                    log.warning("Staged buffer cleanup failed: %s", type(cleanup_error).__name__)
+                raise
             phase = "body_maybe_pasted"
             command = ("paste-buffer", "-b", buf, "-t", _input_target(name), "-d", "-p")
             if preserve_newlines:
@@ -667,8 +726,14 @@ class Tmux:
                     "pane_mode_active", "pane mode changed after compaction paste",
                     phase=phase,
                 )
+            await self._look(name, phase)
+            try:
+                rc, out = await self.run("send-keys", "-t", _input_target(name), key)
+            except VerbError as exc:
+                if exc.code == STOPPED:
+                    exc.extra["phase"] = phase  # The text is in the input line, without its key.
+                raise
             phase = "enter_failed"
-            rc, out = await self.run("send-keys", "-t", _input_target(name), "Enter")
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "send-keys Enter failed", phase=phase)
             if on_enter is not None:
@@ -719,12 +784,21 @@ class Tmux:
             pane_in_mode = False
         else:
             pane_in_mode = await self._cancel_copy_mode(name)
-        rc, out = await self.run("send-keys", "-t", _input_target(name), "Enter")
+        await self._look(name, "not_started")
+        await self._press(name, self.agents.submit_key(f"{self.host}:{name}"))
+        return "pane_in_mode" if pane_in_mode else None
+
+    async def answer_first_trust(self, name: str) -> None:
+        """The only key the service gives to an open list: the folder question at the first start."""
+        await self._cancel_copy_mode(name)
+        await self._press(name, "Enter")
+
+    async def _press(self, name: str, key: str) -> None:
+        rc, out = await self.run("send-keys", "-t", _input_target(name), key)
         if rc != 0:
             raise VerbError(
                 "paste_failed", out.strip() or "send-keys Enter failed", phase="enter_failed",
             )
-        return "pane_in_mode" if pane_in_mode else None
 
     async def pretrust_codex_cwd(self, cwd: str, *, code_home: str | None = None) -> None:
         """Persist trust on the same host and CODEX_HOME as the provider."""

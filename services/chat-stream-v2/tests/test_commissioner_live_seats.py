@@ -102,7 +102,7 @@ class _FixtureTmux(PerNameTmux):
         super().__init__()
         self.environment = {}
 
-    async def new_session(self, name, command, cwd=None, env=None):
+    async def new_session(self, name, command, cwd=None, env=None, depends_on=()):
         await super().new_session(name, command, cwd, env)
         self.environment[name] = env
 

@@ -63,6 +63,7 @@
   "capacity_retry:CapacityRetry.notice_guard": "feature_write",
   "chat_videos:ChatVideos.write": "feature_write",
   "close_waiting:CloseWaiting.ask": "feature_write",
+  "codex_guard:CodexGuard.write": "feature_write",
   "comms:Comms._validate_assistant_request_target": "core",
   "coordination_holds:Holds.request": "feature_write",
   "desk_heartbeat:DeskHeartbeat.write": "feature_write",
@@ -488,6 +489,7 @@
   "store -> account_pool_control",
   "store -> account_store",
   "store -> advisor_sessions",
+  "store -> agent_stop",
   "store -> assistant_lane_rulings",
   "store -> assistant_owed",
   "store -> assistant_priorities",
@@ -523,6 +525,7 @@
   "store_specs -> assistant_policy",
   "store_specs -> store_capacity_retry",
   "store_specs -> store_usage",
+  "tmux_transport -> agent_stop",
   "tmux_transport -> codex_trust"
  ],
  "reaction_tokens": {

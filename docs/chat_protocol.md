@@ -548,6 +548,21 @@ receive the typed remote refusal until their separate client release. The
 [daemon README](../services/chat-stream-v2/README.md#remote-session-interrupt)
 describes the implementation and live validation boundary.
 
+## Stopped agents
+
+`agent.stop.list` and `agent.stop.lift` need the verified token of the bound front desk. Any other
+caller gets `agent_stop_desk_only`.
+
+- `agent.stop.list` returns `agent.stop.list.ok` with `stops`.
+- `agent.stop.lift` takes `stream_id`, `cause` (`model` or `refusal`) and `reason`. It returns
+  `agent.stop.lift.ok` with `stream_id`, `cause` and `episode_id`. Without a reason it answers
+  `agent_stop_reason_required`, without a stop `agent_not_stopped`, and `agent_stop_changed` when
+  the agent is stopped for another cause than the named one.
+
+A satellite may add `model_guard` to `event.push`, only together with a valid `source_host_proof`.
+The acknowledgement carries `model_guard` with the stored `places` and the open requests `asked`.
+See [Stopped agents](../services/chat-stream-v2/README.md#stopped-agents) for what a stop does.
+
 ## Close and open inventories
 
 Once a close is durably recorded it also leaves every open inventory, even if

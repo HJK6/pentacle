@@ -478,7 +478,8 @@ class SpawnCtl:
         self.start_threads = None
         #: thread_replace.Gate, wired by main.
         self.thread_gate = None
-        self.tmux = tmux or tmux_transport.Tmux()
+        self.tmux = tmux or tmux_transport.Tmux(
+            host=getattr(sessions, "local_host", ""), agents=getattr(store, "agents", None))
         self.default_command = default_command
         #: Durable ownership token (spec §D3/INV-2): this daemon instance's
         #: `DaemonLifecycle.instance_id`, stamped onto every reservation this
@@ -2096,7 +2097,7 @@ class SpawnCtl:
                         # Mark before input: ambiguity never authorizes a second Enter.
                         self._native_trust_entered.add(stream_id)
                         log.warning("native trust_dialog recovery stream=%s action=single_enter", stream_id)
-                        await tmux.send_enter(name)
+                        await tmux.answer_first_trust(name)
                 except Exception:
                     log.debug("native proof pane recovery unavailable stream=%s", stream_id, exc_info=True)
                 await asyncio.sleep(NATIVE_TRUST_POLL_S)
@@ -3037,6 +3038,8 @@ class SpawnCtl:
         deferred_launch_plan = resolution.pop("_deferred_launch_plan", None)
         if msg.get("_model_routing"):
             resolution["model_routing"] = msg["_model_routing"]
+        if resume_prior_row is not None:
+            resolution["_resumed_stream"] = f"{host}:{name}"
         if resume_source:
             resolution["_account_resume_source"] = resume_source
             resolution["_resume_cwd"] = resume_cwd
@@ -3216,6 +3219,8 @@ class SpawnCtl:
         # The daemon's own assistant restore names the generation of the seat
         # it resumes, so it can later recognise that exact seat as its own.
         open_flds["session_generation"] = spawn_generation
+        if launch.CODEX_SUBMIT_KEY_CONFIG in command:
+            open_flds["submit_key_generation"] = spawn_generation
         open_flds.setdefault("bootstrap_state", "starting")
         created: list[bool] = [False]
         # Creation uncertainty retains intent but never authorizes a blind kill.
@@ -4055,6 +4060,22 @@ class SpawnCtl:
             raise
         return semaphore
 
+    async def _depends_on(self, msg: dict[str, Any], resumed: str) -> tuple[str, ...]:
+        """The agents whose stop also stops this start: a resumed one, the owner of a timed start and the
+        source of a handoff, unless the desk or the operator orders the replacement."""
+        auth = msg.get("_auth_context") or {}
+        caller, generation = str(auth.get("stream_id") or ""), auth.get("session_generation")
+        found = [resumed]
+        if auth.get("service_actor") == "daemon:scheduler":
+            found.append(caller)
+        source = str(msg.get("handoff_from_stream_id") or "") if msg.get("handoff") else ""
+        if source:
+            ordered = auth.get("operator_authenticated") or (auth.get("token_verified") and caller != source
+                and await self.store.lifecycle_authority_holder(caller, generation))
+            if not ordered:
+                found.append(source)
+        return tuple(dict.fromkeys(filter(None, found)))
+
     async def _spawn_fenced(
         self, host: str, name: str, request_id: str, command: str,
         brief: str, ready_marker: str, msg: dict[str, Any], created: list[bool],
@@ -4070,6 +4091,7 @@ class SpawnCtl:
         resolution = dict(resolution)
         resume_source = resolution.pop("_account_resume_source", None)
         resume_cwd = resolution.pop("_resume_cwd", None)
+        resumed = resolution.pop("_resumed_stream", "")
         provider = str((resolution.get("resolved_launch_tuple") or {}).get("provider") or "")
         promptless_codex = provider == "codex" and not brief
         if provider == "codex":
@@ -4124,9 +4146,11 @@ class SpawnCtl:
             # Inject the creation nonce into the pane's environment (spec §D1) so
             # the pane is born carrying its identity — adoptable by a restart
             # even in the crash window before `mark_tmux_created`.
+            depends_on = await self._depends_on(msg, resumed)
             await tmux.new_session(
                 name, command, cwd=msg.get("cwd") or None,
                 env={PANE_NONCE_ENV: nonce} if nonce else None,
+                **({"depends_on": depends_on} if depends_on else {}),
             )
             creation_succeeded = True
         except VerbError as exc:

@@ -69,6 +69,26 @@ def codex_reset_interstitial_visible(pane_text: str) -> bool:
     return not later_composer
 
 
+_LIST_CHOICE = re.compile(r"\s*[›❯]\s*\d+[.)]\s")
+_DIVIDER = re.compile(r"\s*─{8,}")
+
+
+def choice_list_open(pane_text: str) -> bool:
+    """A numbered choice is marked where the input line would be, so Enter would accept it.
+
+    One rule for every list. A draft can look the same, but the input line stands
+    between two dividers or above the status line of its program."""
+    lines = [line for line in (pane_text or "").splitlines() if line.strip()]
+    marked = [i for i, line in enumerate(lines) if line.lstrip().startswith(("›", "❯"))]
+    if not marked or not _LIST_CHOICE.match(lines[marked[-1]]):
+        return False
+    above, below = lines[:marked[-1]], lines[marked[-1] + 1:]
+    if any(_CODEX_MODEL_FOOTER.match(line.strip()) or line.strip().startswith(_CLAUDE_PERMISSION_FOOTERS)
+           for line in below):
+        return False
+    return not (above and _DIVIDER.match(above[-1]) and any(_DIVIDER.match(line) for line in below))
+
+
 def codex_trust_dialog_visible(pane_text: str) -> bool:
     """Current and legacy trust chrome, excluding passive composer history."""
     lines = (pane_text or "").splitlines()[-48:]

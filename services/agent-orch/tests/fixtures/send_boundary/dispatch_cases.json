@@ -3698,5 +3698,30 @@
     "handler": "agent_orch.cli.thread_ledger",
     "network_entry": "agent_orch.wsclient.assistant_once",
     "not_applicable": null
+  },
+  {
+    "command": "agent-stop list",
+    "argv": [
+      "agent-stop",
+      "list"
+    ],
+    "handler": "agent_orch.agent_stop_cli.run",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
+    "command": "agent-stop lift",
+    "argv": [
+      "agent-stop",
+      "lift",
+      "fixture:child",
+      "--cause",
+      "model",
+      "--reason",
+      "fixture"
+    ],
+    "handler": "agent_orch.agent_stop_cli.run",
+    "network_entry": "coordination_once",
+    "not_applicable": null
   }
 ]

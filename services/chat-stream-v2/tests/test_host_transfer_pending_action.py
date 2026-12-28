@@ -21,7 +21,7 @@ class CountingPanes(Panes):
         super().__init__()
         self.starts = []
 
-    async def new_session(self, name, command, cwd=None, env=None):
+    async def new_session(self, name, command, cwd=None, env=None, depends_on=()):
         self.starts.append(name)
         await super().new_session(name, command, cwd, env)
 

@@ -69,6 +69,7 @@ from outbound_notices import ensure_notice_marker, notice_needle
 from receipt_proof import STALE_RECIPIENT, SWEPT_REASON
 from sessions import VerbError, input_begins
 from tmux_transport import (
+    HELD_INPUT, never_typed,
     RECEIPT_TIMEOUT_S, RECIPIENT, Recipient, _input_target, assert_injectable, press_escape, receipt_needle, sanitize_injectable,
 )
 from submission_events import (
@@ -831,11 +832,11 @@ class Comms:
                 fut.set_result(outcome)
 
     async def _settle_unsent_tell(self, msg: dict[str, Any], tell_id: str, exc: Exception, *, prepared: bool) -> None:
-        """A tell whose recipient is gone reached nobody: refuse its ID for good, or free it.
+        """A tell whose recipient is gone or takes no input now reached nobody: refuse its ID for good, or free it.
 
         A repeat would take the new session for the right one. Messages to the front
         desk follow the role, and daemon notices are routed by their own queue."""
-        if not isinstance(exc, VerbError) or exc.code not in (STALE_RECIPIENT, "assistant_binding_stale"):
+        if not isinstance(exc, VerbError) or not (exc.code in (STALE_RECIPIENT, "assistant_binding_stale") or never_typed(exc)):
             return
         envelope = None
         if exc.code == STALE_RECIPIENT and msg.get(_INGRESS_ROUTE) is True:
@@ -1956,6 +1957,8 @@ class Comms:
         # runs. The baseline is captured after that optional Escape and before
         # the paste, so all proof is anchored to this input region.
         started = time.monotonic()
+        # The quick answer. The check that counts comes at the key.
+        self.store.agents.check(stream_id)
         before: str | None = None
         if provider == "codex":
             before = await tmux.capture(name)
@@ -2726,6 +2729,8 @@ class Comms:
             result["reason"] = reason
         if phase:
             result["phase"] = phase
+        if reason in HELD_INPUT and plan.meta.get("input_refusal"):
+            result["error"] = plan.meta["input_refusal"]
         from account_pool_control import POOL_ERRORS
         if reason in POOL_ERRORS:
             result.update(plan.meta.get("pool_refusal",{}))
@@ -2777,6 +2782,8 @@ class Comms:
                 reason = str(exc.code)
                 if exc.code in POOL_ERRORS:
                     plan.meta["pool_refusal"] = {**exc.extra, "error": str(exc)}
+                elif exc.code in HELD_INPUT:
+                    plan.meta["input_refusal"] = str(exc)
             elif isinstance(exc, asyncio.CancelledError):
                 reason = "cancelled_before_submission"
             else:
@@ -3075,6 +3082,8 @@ class Comms:
                 delivery="not_landed", submission_confirmed=False, reason=winner_reason, attempts=0,
                 projection=winner,
             )
+        if refusal := (winner.get("meta") or {}).get("input_refusal"):
+            plan.meta["input_refusal"] = refusal
         winner_queued = winner_confirmed and winner_reason == "provider_queued"
         target = str(plan.route["final_target"])
         if winner_reason == STALE_RECIPIENT and winner_delivery == "not_landed":

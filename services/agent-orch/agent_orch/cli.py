@@ -5958,6 +5958,21 @@ def _post_send_image(config, payload, command, timeout, receipt):
     return 1
 
 
+#: The service stored nothing and asks for the same report again. The pauses belong to the command,
+#: so that no agent has to time them.
+REPORT_RETRY_PAUSES_S = (5.0, 15.0)
+
+
+def _file_report(config: Config, request: dict[str, object], timeout: float) -> dict[str, object]:
+    for pause in REPORT_RETRY_PAUSES_S:
+        response = asyncio.run(report_once(config, request, timeout=timeout))
+        if response.get("error_code") != "report_try_again":
+            return response
+        print(f"agent-orch report: not stored yet, the same report goes out again in {pause:.0f} s", file=sys.stderr)
+        time.sleep(pause)
+    return asyncio.run(report_once(config, request, timeout=timeout))
+
+
 def report(args: argparse.Namespace) -> int:
     if getattr(args, "terminate", False) and args.status == "progress":
         print("agent-orch report: validation failed: report: --terminate is incompatible with --status=progress", file=sys.stderr)
@@ -6068,7 +6083,7 @@ def report(args: argparse.Namespace) -> int:
                 print(f"agent-orch report: upload failed: {upload.get('error_code') or upload.get('type')}", file=sys.stderr)
                 return 5
             request["result_blob_sha"] = upload.get("blob_sha")
-        response = asyncio.run(report_once(config, request, timeout=timeout))
+        response = _file_report(config, request, timeout)
     except TimeoutError:
         print("agent-orch report: timeout waiting for report response", file=sys.stderr)
         durable_report = _verify_report_durability_after_transport_error(
@@ -7696,6 +7711,8 @@ def build_parser() -> argparse.ArgumentParser:
     account_cli.register(subparsers)
     from . import provider_cli
     provider_cli.register(subparsers)
+    from . import agent_stop_cli
+    agent_stop_cli.register(subparsers, _coordination_request)
     capacity_parser = subparsers.add_parser("capacity-retry", help="hold, explicitly resume, or inspect Codex capacity retries")
     capacity_parser.add_argument("action", choices=("hold", "resume", "status"))
     capacity_target = capacity_parser.add_mutually_exclusive_group(required=True)

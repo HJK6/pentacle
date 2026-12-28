@@ -1357,7 +1357,7 @@ def test_receiver_arm_cancellation_survives_cleanup_error(tmp_path, monkeypatch,
                 stage.setattr(Path, "unlink", fail_cleanup)
             with pytest.raises(asyncio.CancelledError, match="arm cancelled"):
                 await ledger.request("thread.append", args, OPERATOR)
-        assert commands == ["display-message", "load-buffer", "delete-buffer"]
+        assert commands == ["display-message", "load-buffer", "capture-pane", "delete-buffer"]
         await ledger.initialize()
         install_transcript(h, monkeypatch)
         result = await ledger.request("thread.append", args, OPERATOR)

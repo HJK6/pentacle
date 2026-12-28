@@ -243,7 +243,7 @@ def test_spawn_admission_delivers_composed_cli_bytes(provider, native, large, ha
                 self.stages[path] = data
             async def has_session(self, name):
                 return name in self.alive
-            async def new_session(self, name, command, cwd=None, env=None):
+            async def new_session(self, name, command, cwd=None, env=None, depends_on=()):
                 self.alive.add(name)
                 if native:
                     # The native launcher consumes the exact path computed by

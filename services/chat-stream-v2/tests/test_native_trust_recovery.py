@@ -36,7 +36,7 @@ def test_native_dialog_script_receives_one_enter_and_proof_continues(tmp_path, c
         class Pane:
             enters = 0
             async def capture(self, name): return ''.join(pane)
-            async def send_enter(self, name):
+            async def answer_first_trust(self, name):
                 self.enters += 1
                 proc.stdin.write(b'\n'); await proc.stdin.drain()
             async def paste(self, *args): raise AssertionError('Never paste into a dialog')

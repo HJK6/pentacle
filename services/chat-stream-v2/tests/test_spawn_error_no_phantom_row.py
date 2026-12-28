@@ -35,7 +35,7 @@ class BootReadyTmux:
         self.alive = False  # no pane until `new_session` (the pre-create guard)
         self.killed = False
 
-    async def new_session(self, name: str, command: str, cwd: str | None = None, env: dict[str, str] | None = None) -> None:
+    async def new_session(self, name: str, command: str, cwd: str | None = None, env: dict[str, str] | None = None, depends_on=()) -> None:
         self.alive = True
 
     async def has_session(self, name: str) -> bool:

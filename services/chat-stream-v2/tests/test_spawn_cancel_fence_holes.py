@@ -52,7 +52,7 @@ class ReconTmux:
     async def has_session(self, name: str) -> bool:
         return name in self.live
 
-    async def new_session(self, name: str, _command: str, cwd=None, env=None) -> None:
+    async def new_session(self, name: str, _command: str, cwd=None, env=None, depends_on=()) -> None:
         self.live.add(name)
         self.created += 1
         if env and PANE_NONCE_ENV in env:
@@ -100,7 +100,7 @@ class NewSessionGatedTmux(ReconTmux):
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def new_session(self, name: str, _command: str, cwd=None, env=None) -> None:
+    async def new_session(self, name: str, _command: str, cwd=None, env=None, depends_on=()) -> None:
         self.live.add(name)
         self.created += 1
         if env and PANE_NONCE_ENV in env:

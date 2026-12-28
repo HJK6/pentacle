@@ -90,6 +90,11 @@ boot pass, and recovers missed work from durable rows. The pin freezes the core-
 imports that remain, and the reaction tokens, call shapes by which core still reaches a feature,
 with a residual count per core file.
 
+Two core modules import the feature `agent_stop`, because a stop must hold in the same step as the
+effect it prevents: `tmux_transport` checks it under the agent's lock around each key and each process
+start, and `store` reads it in the transaction that accepts a report, opens a session or closes one.
+Everything else reaches the guard through `Store.agents`, assembled at wiring.
+
 One temporary exception: the slow-send `send_late_binding` diagnostic keeps in-memory phase
 bookkeeping in `Ingest.hint` under the pane and lifecycle locks, in `Ingest._visit_stream` and
 Codex batch preparation on the ingest path, and around the chat append's `Store.submit`. It adds
@@ -144,6 +149,11 @@ outside an existing writer transaction, and the same reviewed change names the c
 adds its group to `FEATURE_GROUPS`, as for `thread_ledger:ThreadLedger.write`.
 
 The heartbeat owns `desk_heartbeat:DeskHeartbeat.write` for native timer receipts, the silence notice and the fleet checks' state, evidence and notices. Fleet checks hold no writer caller of their own; the guidance check's write runs in that same transaction.
+
+The Codex guard owns `codex_guard:CodexGuard.write` for its transcript positions and stops. Its
+reads stay on the writer through that caller, because each follows what the guard wrote before;
+`agent.stop.list` uses the feature reader. Ingest only signals it, in memory. Of all core paths only
+the report of a Codex agent waits for a reading.
 
 The question guard owns `question_guard:QuestionGuard.write` for its bindings, decisions and handoff
 transfers in `kv`; a schedule's binding commits inside `WindowSchedule.schedule_insert`'s transaction.
