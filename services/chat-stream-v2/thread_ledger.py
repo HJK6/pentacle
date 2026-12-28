@@ -58,6 +58,7 @@ import thread_subscription
 import thread_source_events as source_events
 import thread_source_audit
 import thread_tags as tags
+import thread_archive
 import thread_turns
 import thread_work
 import thread_status
@@ -69,12 +70,12 @@ import message_summaries
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
            | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS | thread_status.ACTIONS
-           | {thread_review.PLACE, thread_review.DUE, thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
+           | {thread_archive.ARCHIVE, thread_review.PLACE, thread_review.DUE, thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
                thread_rolling.ANSWER, thread_home_route.READ, thread_home_route.TAKE_BACK,
                *message_summaries.ACTIONS, "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status", thread_labels.READ})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {thread_status.UPDATE}
-          | {thread_review.PLACE, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
+          | {thread_archive.ARCHIVE, thread_review.PLACE, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
               thread_rolling.ANSWER, thread_home_route.TAKE_BACK,
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 RELABELS = frozenset({"thread.rename", "thread.file"})
@@ -884,6 +885,8 @@ class ThreadLedger:
         self.finish_push = None
         self.direct_lock = asyncio.Lock()
         self._public_fence_recovery_task = None
+        self.archive_lock = asyncio.Lock()
+        self.archive_closes = {}
         self.available = False
         self.duty_holders = {}
         self.summary_frontier = None
@@ -1168,6 +1171,7 @@ class ThreadLedger:
                 thread_turns.initialize(conn)
                 thread_public_append.initialize(conn)
                 organization.initialize(conn)
+                thread_archive.initialize(conn)
                 thread_status.initialize(conn)
                 thread_status_enforcement.initialize(conn)
                 thread_points.initialize(conn)
@@ -1286,7 +1290,7 @@ class ThreadLedger:
 
     def wire_handlers(self):
         handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
-        for action in ("thread.list", "thread.show", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
+        for action in ("thread.list", "thread.show", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, thread_archive.ARCHIVE, *thread_record.READS,
                        *thread_home.READS, thread_status.READ, thread_points.READ, thread_rolling.ANSWER):
             handlers["thread_ledger." + action] = self._handle_operator_record
         handlers["thread_ledger." + thread_labels.READ] = self._handle_labels
@@ -1328,6 +1332,8 @@ class ThreadLedger:
             if action == thread_rolling.ANSWER:
                 reason = "Thread changed. Refresh before deciding." if code == thread_rolling.STALE else str(exc)
                 raise VerbError(code, reason, thread_id=msg.get("thread_id")) from exc
+            if action == thread_archive.ARCHIVE:
+                raise VerbError(code, thread_archive.words(code), thread_id=msg.get("thread_id")) from exc
             raise VerbError(code, str(exc)) from exc
         if (action == "rebuild"
                 or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.KINDS, tags.ROLLING}):
@@ -1388,7 +1394,8 @@ class ThreadLedger:
             raise ValueError(UNAUTHORIZED)
         return role, actor, generation
 
-    async def request(self, action, args, auth):
+    async def request(self, action, args, auth, *, admit=None):
+        """`admit(conn)` runs first in the transaction of a registry write."""
         if action not in ACTIONS:
             raise ValueError("thread_action_invalid")
         if self.store is None:
@@ -1409,6 +1416,8 @@ class ThreadLedger:
             # These protocols persist assistant work. A standalone Chat
             # has a native send path and must never leave work for a later desk.
             raise ValueError("thread_composite_unavailable")
+        if action == thread_archive.ARCHIVE:
+            return await thread_archive.request(self, args, auth)
         if action == thread_start.START:
             return await thread_start.admit(self, args, auth)
         if action == thread_record.APPEND:
@@ -1700,6 +1709,7 @@ class ThreadLedger:
                                                     for lane in item["lane_choices"])
                         if role == "operator" and action == "thread.show":
                             self.advertise_reply(conn, item, auth, args.get("append_protocol"))
+                            thread_archive.advertise(conn, self, item, auth)
                             if item.get("chat") and read_promises:
                                 from thread_promises import record_receipts
                                 receipts = record_receipts(conn, self.composite_stream, item["thread_id"])
@@ -1982,6 +1992,8 @@ class ThreadLedger:
                 try:
                     with ExitStack() as external, conn:
                         conn.execute("BEGIN IMMEDIATE")
+                        if admit is not None:
+                            admit(conn)
                         if (action in {"thread.finish", "thread.retire", "thread.merge"}
                                 and thread_review_events.enabled(conn)):
                             if not self.questions_path:

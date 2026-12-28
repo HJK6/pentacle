@@ -271,6 +271,34 @@ Only the operator can drop a security-stopped request via `thread.answer.v2`
 with `state: "dropped"`, a distinct stable operation ID in `request_id`,
 the original request ID, thread ID, dispatch ID and reason.
 
+### Archive a thread and close its agent
+
+The Delete action in the apps sends one request. A `thread.show` for the
+signed-in operator carries `archive_protocol: "thread_archive_v1"` while
+the thread can be archived. Without that field, offer no Delete action.
+Send `thread.archive.v1` with a stable `request_id`, the `thread_id`,
+the shown `expected_revision` and `expected_lead`, which is the shown
+`{stream_id, generation}` or `null` for a thread without an agent.
+
+The daemon finishes the thread under the same guards as `thread.finish`,
+then closes the agent that the page showed. The history stays readable,
+and `thread.reopen` brings the thread back without its earlier agent.
+The reply names what happened to the agent in `agent`:
+
+| Value | Meaning |
+|---|---|
+| `closed` | The agent is closed. |
+| `closing` | The agent is still busy. It closes when its turn ends, also after a restart of the daemon. |
+| `kept` | The agent has other work, such as another thread, an open work item, a promise or a helper of its own. It stays. |
+| `none` | The thread had no agent. |
+
+A repeat with the same ID returns the current outcome and never closes a
+second agent. A changed thread or a different agent is refused with
+`thread_revision_conflict`. Read the thread again before a new request.
+A pending reply, question, promise or unsettled review also refuses the
+request. A refusal changes nothing, and its `error` is a plain sentence
+to show as it is.
+
 ### Answer several inputs together
 
 As the current lead, run `agent-orch thread-ledger thread pending-replies THREAD --json`.
