@@ -13,8 +13,10 @@ from sessions import VerbError
 from store import Store
 from test_advisor_rule_forward import operator
 from test_assistant_composite_addressing import HOST, SEAT_B, SENDER, _run
+from test_question_contract_d3 import _ask
+from test_seat_busy_background import FIXTURES
 from test_thread_answer import answer, assigned, seat, ANSWER
-from test_thread_assets import ask, publish, setup
+from test_thread_assets import ask, enable as enable_assets, publish, services, setup
 from test_thread_direct import prepare
 from test_thread_overlap import restart
 from test_thread_record import enable, opened, rpc
@@ -24,6 +26,7 @@ from test_thread_start import clients
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 ARCHIVE = "thread_ledger.thread.archive.v1"
 NAME = SEAT_B.split(":", 1)[1]
+HOSTS = SimpleNamespace(local_host=HOST, is_online=lambda _: False, tmux_for=lambda _: None)
 
 
 @asynccontextmanager
@@ -184,12 +187,13 @@ def test_an_agent_with_other_work_stays(tmp_path, monkeypatch, duty):
             monkeypatch.setattr(store_work_lanes, "qualified_lead_lane_conn",
                                 lambda _, stream, generation: (stream, generation) == (SEAT_B, h.gen[SEAT_B]))
         else:
+            import assistant_owed
+            monkeypatch.setattr(assistant_owed, "source", lambda *_: {"created_at": "2026-01-01T00:00:00Z"})
+
             def owe(conn):
                 with conn:
-                    conn.execute("""INSERT INTO v2_assistant_owed (owed_id,stream_id,label,source_kind,source_id,source_ids,
-                        opened_by,actor_stream_id,actor_generation,created_at,source_at)
-                        VALUES ('o','assistant:assistant','Other','tell','t','[]',?,?,?,'2026-01-01','2026-01-01')""",
-                                 (SEAT_B, SEAT_B, h.gen[SEAT_B]))
+                    assistant_owed.open_item(conn, "assistant:assistant", {"label": "Other", "publication_key": "pub", "due": None},
+                                             SEAT_B, h.gen[SEAT_B], "2026-01-01T00:00:00Z", opened_by="pub", followup=False)
             await h.store.submit(owe)
         async with desk(h, tmp_path, monkeypatch) as d:
             item = await show(d.web, identity)
@@ -223,6 +227,98 @@ def test_a_busy_agent_closes_when_its_turn_ends(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
+def test_an_agent_whose_helper_still_runs_is_not_ended(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        identity = await led(h)
+        idle = h.sessions._capture_is_idle
+        screen = (FIXTURES / "claude_bg_subagent_idle.txt").read_text()
+        async with desk(h, tmp_path, monkeypatch) as d:
+            async def capture(*_, **__):
+                return True, screen
+
+            monkeypatch.setattr(h.sessions, "_capture_is_idle", idle)
+            monkeypatch.setattr(h.tmux, "capture_checked", capture, raising=False)
+            item = await show(d.web, identity)
+            assert await archive(d.web, item) == done(item, "closing")
+            await h.sessions.retry_archive_closes()
+            assert not d.closed
+            screen = (FIXTURES / "claude_idle_prompt.txt").read_text()
+            await h.sessions.retry_archive_closes()
+            assert d.closed == [NAME] and await owed(h) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("kind", ["question", "review"])
+def test_what_waits_after_the_request_holds_the_close_until_it_is_settled(tmp_path, monkeypatch, kind):
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        identity = await led(h)
+        h.ledger.questions_path = str(tmp_path / "notifications.db")
+        await enable_assets(h, "on")
+        async with services(h, tmp_path) as (notify, assets), desk(h, tmp_path, monkeypatch) as d:
+            d.idle = False
+            item = await show(d.web, identity)
+            assert await archive(d.web, item) == done(item, "closing")
+            submits = [{"producer_stream_id": SEAT_B, "producer_session_generation": h.gen[SEAT_B]}]
+            if kind == "question":
+                assert (await notify.prompt({**_ask("q-own", producer=SEAT_B), "_auth_context": seat(h)}))["type"] == "prompt.ask.ok"
+            else:
+                monkeypatch.setattr(assets._store, "pending_submits", lambda: submits)
+            d.idle = True
+            await h.server._retry_stream_self_close(SEAT_B)
+            await SessionReconciler(h.sessions, HOSTS).reconcile_once()
+            assert not d.closed and await owed(h) == 1
+            if kind == "question":
+                question = await notify._db.call("get_agent_question", "q-own")
+                assert question["state"] == "open"
+                await notify._db.call("expire_open_question", question["notification_id"], reason="settled")
+            submits.clear()
+            await h.server._retry_stream_self_close(SEAT_B)
+            assert d.closed == [NAME] and await owed(h) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_a_question_outside_the_thread_blocks_the_archive_too(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        identity = await led(h)
+        h.ledger.questions_path = str(tmp_path / "notifications.db")
+        async with services(h, tmp_path) as (notify, _), desk(h, tmp_path, monkeypatch) as d:
+            assert (await notify.prompt({**_ask("q-own", producer=SEAT_B), "_auth_context": seat(h)}))["type"] == "prompt.ask.ok"
+            await refused(d.web, await show(d.web, identity), "thread_question_pending")
+            assert not d.closed and await owed(h) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_a_lost_record_of_the_close_settles_without_touching_a_new_run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        identity = await led(h)
+        async with desk(h, tmp_path, monkeypatch) as d:
+            item = await show(d.web, identity)
+            assert await archive(d.web, item) == done(item, "closed")
+
+            def forget(conn):
+                with conn:
+                    conn.execute("UPDATE v2_thread_archives SET agent=NULL")
+            await h.store.submit(forget)
+            await h.sessions.open(HOST, NAME, provider="claude", pane_status="pane_alive")
+            await h.sessions.refresh()
+            d.closed.clear()
+            await h.sessions.retry_archive_closes()
+            assert not d.closed and await status(h) == "open" and await owed(h) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 @pytest.mark.parametrize("meanwhile", ["nothing", "new run", "new thread"])
 def test_an_owed_close_survives_a_restart_and_ends_only_that_agent(tmp_path, monkeypatch, meanwhile):
     monkeypatch.chdir(tmp_path)
@@ -246,8 +342,7 @@ def test_an_owed_close_survives_a_restart_and_ends_only_that_agent(tmp_path, mon
             other = await opened(h, "Other work")
             await rpc(h, "thread.lead.set", thread_id=other, stream=SEAT_B)
         await h.sessions.refresh()
-        hosts = SimpleNamespace(local_host=HOST, is_online=lambda _: False, tmux_for=lambda _: h.tmux)
-        await SessionReconciler(h.sessions, hosts).reconcile_once()
+        await SessionReconciler(h.sessions, HOSTS).reconcile_once()
         assert await owed(h) == 0
         assert d.closed == ([NAME] if meanwhile == "nothing" else [])
         assert await status(h) == ("closed" if meanwhile == "nothing" else "open")

@@ -288,7 +288,7 @@ The reply names what happened to the agent in `agent`:
 | Value | Meaning |
 |---|---|
 | `closed` | The agent is closed. |
-| `closing` | The agent is still busy. It closes when its turn ends, also after a restart of the daemon. |
+| `closing` | The agent, or a helper inside it, is still busy, or a question or message still waits. It closes when that is done, also after a restart of the daemon. |
 | `kept` | The agent has other work, such as another thread, an open work item, a promise or a helper of its own. It stays. |
 | `none` | The thread had no agent. |
 
@@ -296,8 +296,11 @@ A repeat with the same ID returns the current outcome and never closes a
 second agent. A changed thread or a different agent is refused with
 `thread_revision_conflict`. Read the thread again before a new request.
 A pending reply, question, promise or unsettled review also refuses the
-request. A refusal changes nothing, and its `error` is a plain sentence
-to show as it is.
+request. The same check of the agent runs again directly before the
+close, so a question it asks after the request keeps it open until the
+answer has arrived. A refusal changes nothing. Its `error_code` names the
+reason and its `error` says it in a plain sentence. The apps show their
+own sentence for each code.
 
 ### Answer several inputs together
 

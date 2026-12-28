@@ -5,10 +5,12 @@ agent that is still busy, or a daemon that stops in between, is taken up again b
 
 import asyncio
 import logging
+import sqlite3
 
 import thread_leads as leads
 import thread_registry as registry
 import thread_start
+import thread_tags as tags
 from thread_direct import audience
 from thread_record import ENVELOPE
 
@@ -18,6 +20,8 @@ REASON = "Archived by the operator"
 #: The client waits ten seconds. A close that takes longer goes on and is reported as closing.
 CLOSE_WAIT_S = 5.0
 log = logging.getLogger(__name__)
+OTHER_WORK = "thread_agent_other_work"
+UNREAD = "thread_ledger_source_unavailable"
 
 PENDING = "A message on this thread still waits for its answer."
 QUESTION = "A question on this thread still waits for the operator's answer."
@@ -93,6 +97,8 @@ async def request(ledger, args, auth):
     key, thread, revision, lead = _parse(args)
     target = (thread, actor, revision, lead and lead["stream_id"], lead and lead["generation"])
 
+    held = await hold(ledger, lead["stream_id"], lead["generation"], thread) if lead else None
+
     def admit(conn):
         """Runs in the transaction of the finish, before it."""
         if thread_start._operator(ledger, auth) != actor:
@@ -102,6 +108,8 @@ async def request(ledger, args, auth):
         _replacement(conn, thread, "guard")
         if leads.current_lead(conn, thread) != lead:
             raise ValueError("thread_revision_conflict")
+        if held not in (None, OTHER_WORK):
+            raise ValueError(held)
         # A parked thread can retain an agent that the operator was not shown. It is not closed here.
         agent = None if lead else "kept" if leads.retained_lead(conn, thread) else "none"
         conn.execute("INSERT INTO v2_thread_archives VALUES (?,?,?,?,?,?,?)", (key, *target, agent))
@@ -134,20 +142,47 @@ async def settle(ledger, key):
         return "closing"  # The thread is finished. The sweep tries the close again.
 
 
-class _Kept(Exception):
-    pass
+async def hold(ledger, stream, generation, thread):
+    """Why this agent may not be closed now, or None. The request and the close itself both ask here.
 
-
-def _duty(conn, stream, generation):
-    """Work beside the archived thread that this agent still has."""
+    OTHER_WORK keeps the agent for good. Any other code is something that has to end first."""
     from store_work_lanes import qualified_lead_lane_conn
     from work_owed import lead_close_contexts_conn
 
-    return bool(leads.lead_thread_of(conn, stream) is not None
+    sessions, assets = ledger.server.sessions, getattr(getattr(ledger.server, "notify", None), "report_assets", None)
+
+    def read(conn):
+        if ledger.questions_path:
+            with tags.open_questions(ledger.questions_path) as db:
+                # A question on a thread stays with that thread. This one would end with the agent.
+                if db.execute("""SELECT 1 FROM agent_questions WHERE producer_stream_id=? AND origin_thread_id IS NULL
+                        AND state IN ('open','answered') AND (producer_session_generation IS NULL
+                        OR producer_session_generation=?) LIMIT 1""", (stream, generation)).fetchone():
+                    return "thread_question_pending"
+        if (leads.lead_thread_of(conn, stream) not in (None, thread)
                 or qualified_lead_lane_conn(conn, stream, generation)
                 or lead_close_contexts_conn(conn, stream, generation)
-                or conn.execute("SELECT 1 FROM v2_assistant_owed WHERE opened_by=? AND state='open' LIMIT 1",
-                                (stream,)).fetchone())
+                or conn.execute("""SELECT 1 FROM v2_assistant_owed WHERE actor_stream_id=? AND actor_generation=?
+                    AND state='open' LIMIT 1""", (stream, generation)).fetchone()):
+            return OTHER_WORK
+
+    try:
+        # A review the operator sent, on its way to this run of the agent.
+        if assets and any(item["producer_stream_id"] == stream and not item.get("origin_thread_id")
+                          and item["producer_session_generation"] in (None, generation)
+                          for item in await assets._call("pending_submits")):
+            return "thread_report_pending"
+        found = await ledger.write(read)
+    except (sqlite3.Error, OSError):
+        log.exception("subsystem=thread_ledger action=archive_hold_unread")
+        return UNREAD
+    if found or not (await sessions._pending_child_spawns(stream) or await sessions._live_children(stream)):
+        return found
+    return OTHER_WORK
+
+
+class _Held(Exception):
+    pass
 
 
 async def _close(ledger, key):
@@ -173,22 +208,22 @@ async def _close_agent(ledger, row):
         # Under the lifecycle and graph locks, directly before the close.
         if (seat or {}).get("status") != "open" or seat.get("session_generation") != generation:
             return
-        if (await sessions._pending_child_spawns(stream) or await sessions._live_children(stream)
-                or await ledger.write(lambda conn: _duty(conn, stream, generation))):
-            raise _Kept
+        if held := await hold(ledger, stream, generation, None):
+            raise _Held(held)
 
     try:
         result = await sessions.close(
             *sessions.split(stream), REASON, expected_generation=generation, close_kind="operator_close",
-            defer_if_working=True, operator_guard=True, admission_guard=own_agent, audit_deferred=False,
+            defer_if_working=True, guarded=True, operator_guard=True, admission_guard=own_agent, audit_deferred=False,
             attribution={"actor_kind": "operator", "closed_by": row["actor"], "auth_kind": "operator_authenticated",
                          "peer": "thread_archive", "request_id": "archive:" + row["request_id"], "defer_if_working": True})
-    except _Kept:
-        return "kept"
+    except _Held as exc:
+        return "kept" if exc.args[0] == OTHER_WORK else "closing"
     except VerbError as exc:
         if exc.code in {"close_protected", "close_live_children", "close_pending_spawn"}:
             return "kept"
-        if exc.code == "unknown_session":
+        # The second code: this very close went through before, and the name has a new run since.
+        if exc.code in {"unknown_session", "lifecycle_generation_mismatch"}:
             return "closed"
         log.info("subsystem=thread_ledger action=archive_close_waits code=%s", exc.code)
         return "closing"
