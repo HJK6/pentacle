@@ -71,7 +71,7 @@ from receipt_proof import STALE_RECIPIENT, SWEPT_REASON
 from sessions import VerbError, input_begins
 from tmux_transport import (
     HELD_INPUT, never_typed,
-    RECEIPT_TIMEOUT_S, RECIPIENT, Recipient, _input_target, assert_injectable, press_escape, receipt_needle, sanitize_injectable,
+    DOCUMENT_STAGE_TIMEOUT_CEILING_S, RECEIPT_TIMEOUT_S, RECIPIENT, Recipient, _input_target, assert_injectable, press_escape, receipt_needle, sanitize_injectable,
 )
 from submission_events import (
     COMMITTED_PENDING_PROOF,
@@ -91,6 +91,7 @@ log = logging.getLogger("chat_streamd_v2.comms")
 ROUTE_MAX_DEPTH = 8
 
 from chat_attachment_types import ATTACHMENT_MAX_BYTES
+import store_attachments as operator_documents
 from design_links import is_design, require_catalog_link_shape, require_link_content, require_link_png_bytes
 ATTACHMENT_ROOT = Path.home() / ".local/share/pentacle-stream/attachments"
 SUPPORTED_ATTACHMENT_MIME = {"image/jpeg": "jpg", "image/png": "png"}
@@ -271,18 +272,14 @@ def validate_send_attachments(value: object, *, max_bytes: int = ATTACHMENT_MAX_
     return normalized
 
 
-def build_attachment_inject_text(paths: list[str], caption: str, *, exact=False) -> str:
+def build_attachment_inject_text(paths: list[str], caption: str, *, exact: bool = False, documents: bool = False) -> str:
     if not paths:
         raise AttachmentValidationError("at least one attachment path is required")
     # Native echoes can compose Unicode; keep their receipt wire identical.
     # The original operator caption remains in SendPlan.display_text.
     if not exact:
         caption = unicodedata.normalize("NFC", (caption or "").strip())
-    noun = "file" if len(paths) == 1 else "files"
-    joined = ", ".join(paths)
-    if caption:
-        return f"Look at the image {noun} at {joined}, then respond to the user's message: {caption}"
-    return f"Look at the image {noun} at {joined}, then respond to the user's message."
+    return operator_documents.build_sentence(paths, caption, documents=documents)
 
 
 class _AttachmentMaterializer:
@@ -291,9 +288,14 @@ class _AttachmentMaterializer:
         self.max_bytes = ATTACHMENT_MAX_BYTES
 
     @staticmethod
-    def _write_local(root: Path, sha: str, ext: str, data: bytes) -> Path:
+    def _write_local(root: Path, sha: str, ext: str, data: bytes, name: str | None = None) -> Path:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         target = root / f"{sha}.{ext}"
+        if name is not None:
+            # A document keeps its short name under a per-hash folder, so the
+            # same bytes under two names are two paths.
+            (root / sha).mkdir(mode=0o700, exist_ok=True)
+            target = root / sha / name
         if target.exists():
             try:
                 if target.stat().st_size == len(data) and hashlib.sha256(target.read_bytes()).hexdigest() == sha:
@@ -317,7 +319,7 @@ class _AttachmentMaterializer:
             raise
         return target
 
-    async def _remote_path(self, hosts: Any, host: str, sha: str, ext: str) -> str:
+    async def _remote_path(self, hosts: Any, host: str, sha: str, ext: str, name: str | None = None) -> str:
         runner = getattr(hosts, "run_command", None)
         if not callable(runner):
             raise AttachmentStageError("remote attachment transport is unavailable")
@@ -332,15 +334,17 @@ class _AttachmentMaterializer:
         remote_dir = str(output or "").strip().splitlines()[-1] if str(output or "").strip() else ""
         if not remote_dir.startswith("/"):
             raise AttachmentStageError("remote attachment directory is not absolute")
-        return f"{remote_dir}/{sha}.{ext}"
+        # stage_text creates a document's per-hash folder with mode 0700.
+        return f"{remote_dir}/{sha}/{name}" if name is not None else f"{remote_dir}/{sha}.{ext}"
 
     async def materialize(
         self, attachments: list[dict], blob_store: Any, *, host: str, tmux: Any, hosts: Any,
     ) -> list[str]:
         paths: list[str] = []
-        for attachment in attachments:
+        for attachment, name in zip(attachments, operator_documents.staged_names(attachments)):
             sha = str(attachment["key"]).lower()
-            ext = _attachment_ext(attachment["mime"])
+            document = operator_documents.is_document(attachment)
+            ext = name.rsplit(".", 1)[-1] if document else _attachment_ext(attachment["mime"])
             try:
                 if blob_store is None or not callable(getattr(blob_store, "read_verified", None)):
                     raise ValueError("blob reader is unavailable")
@@ -351,15 +355,21 @@ class _AttachmentMaterializer:
                 raise AttachmentFetchError(f"failed to materialize attachment {sha}") from exc
             if hosts is None or hosts.is_local(host):
                 try:
-                    local = await asyncio.to_thread(self._write_local, self.root, sha, ext, data)
+                    local = await asyncio.to_thread(self._write_local, self.root, sha, ext, data, name)
                 except Exception as exc:  # noqa: BLE001 - typed send failure
                     raise AttachmentFetchError(f"failed to write attachment {sha}") from exc
                 paths.append(str(local))
                 continue
             try:
-                remote = await self._remote_path(hosts, host, sha, ext)
-                await tmux.stage_text(remote, data)
+                remote = await self._remote_path(hosts, host, sha, ext, name)
+                if document:
+                    await tmux.stage_text(remote, data, ceiling_s=DOCUMENT_STAGE_TIMEOUT_CEILING_S)
+                else:
+                    await tmux.stage_text(remote, data)
             except Exception as exc:  # noqa: BLE001 - typed send failure
+                if document:
+                    # A transport message can quote the staged path.
+                    raise AttachmentStageError(f"failed to stage attachment {sha}") from exc
                 if isinstance(exc, AttachmentStageError):
                     raise
                 raise AttachmentStageError(f"failed to stage attachment {sha}: {exc}") from exc
@@ -2319,6 +2329,8 @@ class Comms:
         raw_attachments = msg.get("attachments")
         if raw_attachments is None or raw_attachments == []:
             attachments: list[dict] = []
+        elif operator_documents.has_documents(raw_attachments):
+            attachments = await self._document_send_attachments(msg, route, raw_attachments)
         else:
             try:
                 attachments = validate_send_attachments(raw_attachments)
@@ -2379,6 +2391,72 @@ class Comms:
             meta=meta,
         )
 
+    async def _document_send_attachments(self, msg: dict[str, Any], route: dict[str, Any], raw: list) -> list[dict]:
+        """Check the switch and who sends a document every time a descriptor is used.
+
+        The service's own continuation (the backend marker) refuses, in order:
+        a malformed list (attachment_invalid), the switch off
+        (operator_documents_disabled), then a route proof that is missing,
+        unreadable, not admitted by an operator or not the same list
+        (operator_document_sender_unverified). send_assistant_backend returns
+        the last two as not_landed, so the route ends failed, and route.resolve
+        refuses to turn that route into a new intent.
+
+        A request id belongs to its first admitted payload: the first receipt
+        the claim wrote under the claim's key; a refusal recorded before the
+        input was examined admits nothing. For the plain operator of that
+        receipt the order is the switch, then send_request_conflict for a
+        changed list, else the stored list. Any other sender, and any id with
+        no admitted payload, goes through the arrival checks (shape, switch,
+        sender, upload record). Another plain operator whose own upload passes
+        them gets send_request_conflict when the id is already retained; two
+        arrivals that race are coalesced by the store's existing rule as for
+        any send. In neither case is the other's document used. Bytes are
+        re-checked by hash when they are staged.
+        """
+        auth = msg.get("_auth_context")
+        try:
+            if msg.get("_assistant_composite_backend_dispatch") is True:
+                stored = operator_documents.validate_stored(raw, validate_send_attachments)
+                if not operator_documents.enabled():
+                    raise operator_documents.DocumentError(
+                        operator_documents.DISABLED, "documents are not enabled on this daemon")
+                admitted = await self.store.find_assistant_composite_route_by_dispatch(str(msg.get("request_id") or ""))
+                try:
+                    proof = None if admitted is None else operator_documents.validate_stored(
+                        json.loads(admitted.get("attachments_json") or "[]"), validate_send_attachments)
+                except (TypeError, ValueError):
+                    proof = None
+                if (proof != stored or admitted is None
+                        or not operator_documents.operator_actor(admitted.get("actor_stream_id"))):
+                    raise operator_documents.DocumentError(
+                        operator_documents.SENDER_UNVERIFIED, "no operator admitted this document")
+                return stored
+            request = str(msg.get("request_id") or "")
+            first = await self.store.first_send_attachments(str(route["final_target"]), request) if request else None
+            if first is not None and operator_documents.same_sender(first, auth):
+                if not operator_documents.enabled():
+                    raise operator_documents.DocumentError(
+                        operator_documents.DISABLED, "documents are not enabled on this daemon")
+                if not first["attachments"]:
+                    raise operator_documents.DocumentError(
+                        operator_documents.REQUEST_CONFLICT, "request_id already retained with a different send payload")
+                stored = operator_documents.validate_stored(first["attachments"], validate_send_attachments)
+                if not operator_documents.same_list(raw, stored, validate_send_attachments):
+                    raise operator_documents.DocumentError(
+                        operator_documents.REQUEST_CONFLICT, "request_id already retained with a different send payload")
+                return stored
+            resolved = await operator_documents.resolve_arrival(
+                raw, auth=auth, attachment_store=self.store, validate_images=validate_send_attachments)
+            if first is not None:
+                raise operator_documents.DocumentError(
+                    operator_documents.REQUEST_CONFLICT, "request_id already retained with a different send payload")
+            return resolved
+        except operator_documents.DocumentError as exc:
+            raise VerbError(exc.code, str(exc)) from exc
+        except AttachmentValidationError as exc:
+            raise VerbError("attachment_invalid", str(exc)) from exc
+
     async def stage_attachments(self, target: str, attachments: list[dict]) -> list[str]:
         """Place saved files on the target's host. The paths depend only on the content."""
         host, _ = self.sessions.split(target)
@@ -2397,7 +2475,9 @@ class Comms:
         if not plan.attachments:
             return plan
         paths = await self.stage_attachments(str(plan.route["final_target"]), plan.attachments)
-        wire_text = build_attachment_inject_text(paths, plan.display_text, exact="_home_opening" in plan.meta)
+        wire_text = build_attachment_inject_text(
+            paths, plan.display_text, exact="_home_opening" in plan.meta,
+            documents=operator_documents.has_documents(plan.attachments))
         wire_text += voice_context_dispatch_block(plan.meta.get("voice", {}).get("context_v1"))
         wire_text += plan.meta.get("_summary_request", {}).get("block", "")
         send_anchor = str(plan.message.get("request_id") or plan.message.get("msg_id") or "send")
@@ -3388,8 +3468,18 @@ class Comms:
         )
 
     async def send_assistant_backend(self, msg: dict[str, Any]) -> dict[str, Any]:
-        """Reuse existing transport for daemon-owned composite backend work."""
-        return await self.send({**msg, "_assistant_composite_backend_dispatch": True})
+        """Reuse existing transport for daemon-owned composite backend work.
+
+        A refused stored document is a result, not an error, so the route
+        records one final failed state instead of an uncertain one.
+        """
+        try:
+            return await self.send({**msg, "_assistant_composite_backend_dispatch": True})
+        except VerbError as exc:
+            if exc.code not in {operator_documents.DISABLED, operator_documents.SENDER_UNVERIFIED}:
+                raise
+            return {"type": "send.result", "state": "not_landed", "delivery": "not_landed",
+                    "submission_confirmed": False, "reason": exc.code}
 
     async def post_self_image(
         self,

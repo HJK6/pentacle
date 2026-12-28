@@ -124,10 +124,15 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
         # session row and both working-state entries against the fixture.
         snapshot = json.loads(frames["desktop"]["snapshot"])
         assert snapshot["capabilities"]["summary_source_event"] is True
-        for label, (_, mode, *_) in subscriptions.items():
+        # Documents are offered to a verified operator only; the unverified connection never lists them.
+        for label, (_, _, verified, *_) in subscriptions.items():
+            assert ("operator_documents_v1" in json.loads(frames[label]["snapshot"])["capabilities"]) is verified, label
+        for label, (_, mode, verified, *_) in subscriptions.items():
             row = full_row if mode == "full" else summary_row
             state, states = working, working_states
             capabilities = snapshot["capabilities"]
+            if not verified:
+                capabilities = {key: value for key, value in capabilities.items() if key != "operator_documents_v1"}
             if label in {"mobile", "results_mobile"}:
                 row = _mobile_row(row)
                 state = _without_activity(state)

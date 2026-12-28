@@ -51,6 +51,7 @@ class FakeTmux:
         self.enters = 0
         self.escapes = 0
         self.staged: list[tuple[str, bytes]] = []
+        self.stage_options: list[dict] = []
 
     async def capture(self, _name: str) -> str:
         return self.screen
@@ -76,8 +77,9 @@ class FakeTmux:
             self.escapes += 1
         return 0, "%1" if args[:1] == ("display-message",) else ""
 
-    async def stage_text(self, path: str, data: bytes) -> None:
+    async def stage_text(self, path: str, data: bytes, **options) -> None:
         self.staged.append((path, data))
+        self.stage_options.append(options)
 
 
 class FakeBlobStore:

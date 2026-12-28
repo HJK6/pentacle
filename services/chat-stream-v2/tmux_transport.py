@@ -284,22 +284,25 @@ def _remote_paste_path() -> str:
 # longer trips a fixed 10s deadline (root cause of "failed to stage attachment").
 STAGE_TIMEOUT_FLOOR_S = 10.0
 STAGE_TIMEOUT_CEILING_S = 180.0
+# Operator documents pass their own cap: the per-MiB rate reaches a 25 MiB
+# document (about 307 s) before it. Every other payload keeps the cap above.
+DOCUMENT_STAGE_TIMEOUT_CEILING_S = 310.0
 STAGE_TIMEOUT_PER_MB_S = 12.0
 # Payloads at or below this stay at the floor: prompt briefs, launch tokens and
 # secrets are all KB-scale, so their staging deadline is left exactly unchanged.
 STAGE_TIMEOUT_SMALL_PAYLOAD_BYTES = 256 * 1024
 
-def _stage_timeout(nbytes: int) -> float:
+def _stage_timeout(nbytes: int, ceiling_s: float = STAGE_TIMEOUT_CEILING_S) -> float:
     """Payload-size-aware staging deadline in seconds.
 
     Returns STAGE_TIMEOUT_FLOOR_S for small prompt briefs and grows linearly
     with the raw (pre-base64) payload size above STAGE_TIMEOUT_SMALL_PAYLOAD_BYTES,
-    up to STAGE_TIMEOUT_CEILING_S.
+    up to ``ceiling_s`` (STAGE_TIMEOUT_CEILING_S unless the caller passes one).
     """
     over = max(0, nbytes - STAGE_TIMEOUT_SMALL_PAYLOAD_BYTES)
     mb = over / (1024 * 1024)
     scaled = STAGE_TIMEOUT_FLOOR_S + mb * STAGE_TIMEOUT_PER_MB_S
-    return min(STAGE_TIMEOUT_CEILING_S, scaled)
+    return min(ceiling_s, scaled)
 
 
 # tmux takes its global environment from the client that starts the server.
@@ -830,7 +833,7 @@ class Tmux:
             await terminate_and_reap(proc)
             raise
 
-    async def stage_text(self, path: str, data: bytes) -> None:
+    async def stage_text(self, path: str, data: bytes, *, ceiling_s: float = STAGE_TIMEOUT_CEILING_S) -> None:
         """Atomically stage a prompt on the provider's host.
 
         Local writes run in the executor. Remote writes stream the bytes over
@@ -857,7 +860,7 @@ class Tmux:
             "rc=$?; if [ \"$rc\" -ne 0 ]; then exit \"$rc\"; fi; "
             "trap - EXIT HUP INT TERM; exit 0"
         )
-        stage_timeout = _stage_timeout(len(data))
+        stage_timeout = _stage_timeout(len(data), ceiling_s)
         encoded = await asyncio.to_thread(base64.b64encode, data)
         try:
             proc = await asyncio.create_subprocess_exec(
