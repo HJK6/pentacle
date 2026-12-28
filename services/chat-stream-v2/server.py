@@ -1331,6 +1331,7 @@ class Server:
         self.watch_wake: Any = None
         if self.sessions is not None:
             self.sessions.retry_self_close_intent = self._retry_self_close_intent
+            self.sessions.retry_archive_closes = self._retry_archive_closes
             self.sessions.on_turn_end = self._on_proven_turn_trigger
         self._thread_status_turns: dict[str, asyncio.Task] = {}
         self._turn_end_closes: dict[str, asyncio.Task] = {}
@@ -7610,10 +7611,17 @@ class Server:
                     continue  # the sweep settles a malformed key
                 if intent_stream == stream_id:
                     await self._retry_self_close_intent(key, value)
+            await self._retry_archive_closes(stream_id)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("turn-end self-close retry failed")
+
+    async def _retry_archive_closes(self, stream_id: str | None = None) -> None:
+        """Close agents whose thread was archived while they were busy."""
+        ledger = getattr(self, "thread_ledger", None)
+        if ledger and ledger.available:
+            await ledger.retry_archive_closes(stream_id)
 
     async def _retry_self_close_intent(self, key: str, value: str) -> None:
         try:
