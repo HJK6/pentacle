@@ -143,7 +143,7 @@ def test_canonical_media_types(tmp_path, filename, body, mime):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("filename,body,code", [("a.exe", b"%PDF", "unsupported_type"), ("a.png", b"%PDF", "type_mismatch"), ("a.pdf", b"", "type_mismatch")])
+@pytest.mark.parametrize("filename,body,code", [("a.exe", b"%PDF", "unsupported_type"), ("a.png", b"%PDF", "type_mismatch"), ("a.pdf", b"", "attachment_empty")])
 def test_unsupported_or_mismatched_type_never_materializes(tmp_path, filename, body, code):
     async def run():
         async with fixture(tmp_path) as (blobs, persistent):

@@ -82,6 +82,7 @@ from store_assistant_binding import (
 )
 from assistant_lane_rulings import RULING_REQUESTS_DDL, ASSISTANT_LANE_OWNERSHIP_DDL, RULING_AUDIT_DDL
 from voice_answers import VOICE_ANSWER_ACKS_DDL, VOICE_ANSWER_BINDINGS_DDL, VoiceAnswersStoreMixin
+import store_attachments as operator_documents
 import store_consent as consent
 from store_qa import QaStoreMixin, SpecInputsUnavailable, spec_binding_source
 from store_exchange import ExchangeStoreMixin
@@ -1030,7 +1031,7 @@ def _unstamped_materialized_send_display(conn, target, digest, event):
     from tell_proof import _send_occurrence_group
 
     text = event["text"]
-    image_input = text.startswith("Look at the image file")
+    image_input = operator_documents.starts_sentence(text)
     voice_input = "\n<voice-context-v1>\n" in text
     summary_input = has_summary_request(text)
     if not (image_input or voice_input or summary_input):
@@ -1694,7 +1695,7 @@ class _ProviderExposure(NamedTuple):
 
 def _materialization_syntax(wire):
     return isinstance(wire, str) and (
-        "Look at the image file" in wire or "\n<voice-context-v1>\n" in wire or has_summary_request(wire)
+        operator_documents.contains_sentence(wire) or "\n<voice-context-v1>\n" in wire or has_summary_request(wire)
     )
 
 
@@ -1705,8 +1706,7 @@ def _private_provider_spans(wires):
     for wire in wires:
         body = strip_peer_delivery(wire)
         fragments.add(body)
-        if image := re.match(r"Look at the image files? at (.+?), then respond to the user's message[.:]",
-                             body, re.DOTALL):
+        if image := operator_documents.SENTENCE_RE.match(body):
             fragments.add(image[0])
             for path in image[1].split(", "):
                 fragments.add(path)
@@ -1846,14 +1846,15 @@ def _materialized_wire_rows(conn, target, scope, *, wire=None, digest=None, stam
             continue
         public = _send_receipt_row(row, include_attachments=True, include_display_text=True)
         voice = normalize_send_meta(meta).get("voice", {}).get("context_v1")
-        if not ((public.get("attachments") and body.startswith("Look at the image file"))
+        if not ((public.get("attachments") and operator_documents.starts_sentence(body))
                 or (voice is not None and "\n<voice-context-v1>\n" in body)
                 or ("_summary_request" in meta and has_summary_request(body))):
             continue
         if public.get("attachments"):
             try:
-                public["attachments"] = validate_send_attachments(public["attachments"])
-            except AttachmentValidationError:
+                public["attachments"] = operator_documents.validate_stored(
+                    public["attachments"], validate_send_attachments)
+            except (AttachmentValidationError, operator_documents.DocumentError):
                 public["attachments"] = []
         pair = _send_pair(row)
         if pair not in lifecycles:
@@ -1873,6 +1874,12 @@ def _materialized_wire_rows(conn, target, scope, *, wire=None, digest=None, stam
     return matches
 
 
+def _send_for_wire(conn, target, wire):
+    from message_envelopes import strip_peer_delivery
+    return history_query(conn, "SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND wire_digest=? LIMIT 1",
+                         (target, _send_wire_digest(strip_peer_delivery(wire))), receipt_stream=target).fetchone() is not None
+
+
 def _contained_materialization_wires(conn, target, scope, source):
     """Find complete private wires in an unsplit input without granting proof."""
     rows = history_query(conn,
@@ -1881,7 +1888,7 @@ def _contained_materialization_wires(conn, target, scope, source):
         "AND json_extract(meta_json,'$._input_proof.proof_session_created_at')=? "
         "AND json_extract(meta_json,'$._input_proof.proof_generation')=? "
         f"AND instr(?,{RECEIPT_PROOF_WIRE})>0 AND "
-        f"(instr({RECEIPT_PROOF_WIRE},'Look at the image file')>0 OR "
+        f"({operator_documents.sql_contains_sentence(RECEIPT_PROOF_WIRE)} OR "
         f"instr({RECEIPT_PROOF_WIRE},'<voice-context-v1>')>0 OR "
         f"instr({RECEIPT_PROOF_WIRE},'{SUMMARY_REQUEST_CUE}')>0) LIMIT ?",
         (target, *scope, source, _PRESENTATION_MATCH_LIMIT + 1), receipt_stream=target,
@@ -1927,7 +1934,7 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
         over_budget = False
         if records:
             encoded = json.dumps(records, ensure_ascii=False)
-            candidate_source = (candidate_source or "Look at the image file" in encoded
+            candidate_source = (candidate_source or operator_documents.contains_sentence(encoded)
                                 or "<voice-context-v1>" in encoded or SUMMARY_REQUEST_CUE in encoded)
             over_budget = len(encoded) > _PRESENTATION_SOURCE_LIMIT
         if not candidate_source:
@@ -1989,6 +1996,13 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
             matches.extend((wire, receipt) for wire, receipt in results if provider_text_digest(wire) == digest)
         if not matches:
             if original is not None and groups is None:
+                return uncertain()
+            # A document sentence that no send accounts for stays private. An
+            # operator's own typed text has a receipt for its exact wire, and
+            # prose that only opens with the same words is not a sentence.
+            documents = {text for text in (*wires, own_wire, unsplit, *source_strings)
+                         if operator_documents.contains_document_sentence(text)}
+            if documents and not any(_send_for_wire(conn, target, text) for text in documents):
                 return uncertain()
             return _ProviderExposure()
         segment = raw.get("native_segment_span")
@@ -10022,7 +10036,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         payload["text"] = display_text
         materialized = (
             "receipt_id" not in receipt
-            or (receipt.get("attachments") and text.startswith("Look at the image file"))
+            or (receipt.get("attachments") and operator_documents.starts_sentence(text))
             or ("\n<voice-context-v1>\n" in text and receipt.get("meta", {}).get("voice", {}).get("context_v1"))
         )
         if kind == "USER" and display_text != text and materialized:

@@ -2115,6 +2115,10 @@ def _assistant_operation_scope_conn(conn, *, stream_id, dispatch_id, actor, gene
     if operation == "route.resolve":
         if not fallback or reply_id != route["input_identity"]:
             raise ValueError("assistant_route_resolve_scope_unverified")
+        from store_attachments import DISABLED, SENDER_UNVERIFIED
+        if route["delivery_state"] == "failed" and route["error_code"] in {DISABLED, SENDER_UNVERIFIED}:
+            # The operator was told this input failed for its document; it is final.
+            raise ValueError("assistant_route_resolve_document_refused")
         return route
     if route["routing_state"] != "resolved":
         raise ValueError("assistant_operation_dispatch_state_invalid")

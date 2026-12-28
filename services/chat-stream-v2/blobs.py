@@ -47,9 +47,10 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from chat_attachment_types import (
-    AttachmentError, ATTACHMENT_MAX_BYTES, CHAT_ATTACHMENT_PURPOSE, sanitized_filename,
-    validated_media_type, verified_uploader,
+    AttachmentError, ATTACHMENT_MAX_BYTES, CHAT_ATTACHMENT_PURPOSE, TEXT_MEDIA_TYPES, media_type_for,
+    sanitized_filename, validated_media_type, verified_uploader,
 )
+import store_attachments as operator_documents
 
 log = logging.getLogger("chat_streamd_v2.blobs")
 
@@ -59,6 +60,15 @@ DEFAULT_BLOB_ROOT = str(Path.home() / ".local/share/pentacle-stream/blobs")
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _SANITIZE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _check_text(decoder, block: bytes, *, final: bool) -> None:
+    if b"\x00" in block:
+        raise AttachmentError("type_mismatch")
+    try:
+        decoder.decode(block, final=final)
+    except UnicodeDecodeError as exc:
+        raise AttachmentError("type_mismatch") from exc
 
 
 class _Upload:
@@ -193,6 +203,12 @@ class BlobStore:
                 filename = sanitized_filename(msg.get("filename"))
             except AttachmentError as exc:
                 return flavor.error(rid, exc.code)
+            if identity["auth_kind"] == "operator":
+                # An operator's managed upload exists only to send a document.
+                if not operator_documents.enabled():
+                    return flavor.error(rid, operator_documents.DISABLED)
+                if operator_documents.plain_operator(msg.get("_auth_context")) is None:
+                    return flavor.error(rid, "upload_identity_invalid")
             if self.attachment_store is None:
                 return flavor.error(rid, "upload_provenance_unavailable")
             max_bytes = ATTACHMENT_MAX_BYTES
@@ -392,8 +408,13 @@ class BlobStore:
         os.fsync(up.fd)
         os.close(up.fd)
         up.fd = -1  # cancellation cleanup must not close a recycled descriptor
+        if up.size == 0:
+            raise AttachmentError("attachment_empty")
+        text = media_type_for(up.filename) in TEXT_MEDIA_TYPES
         try:
-            sha, size, prefix = self._file_identity(Path(up.tmp_path), expected_size=up.size)
+            sha, size, prefix = self._file_identity(Path(up.tmp_path), expected_size=up.size, text=text)
+        except AttachmentError:
+            raise
         except ValueError as exc:
             raise AttachmentError('blob_digest_mismatch') from exc
         if size != up.size or sha != up.hasher.hexdigest():
@@ -406,10 +427,17 @@ class BlobStore:
         return {"sha": sha, "mime": mime}
 
     @staticmethod
-    def _file_identity(path: Path, *, expected_size: int) -> tuple[str, int, bytes]:
-        """Reject wrong-sized/nonregular files before hashing; bound growth reads."""
+    def _file_identity(path: Path, *, expected_size: int, text: bool = False) -> tuple[str, int, bytes]:
+        """Reject wrong-sized/nonregular files before hashing; bound growth reads.
+
+        With ``text`` every piece is also decoded as strict UTF-8 while it is
+        hashed, including a character split across pieces and the last piece,
+        and a NUL byte anywhere is ``type_mismatch``.
+        """
+        import codecs
         import stat
         hasher, size, prefix = hashlib.sha256(), 0, b""
+        decoder = codecs.getincrementaldecoder("utf-8")("strict") if text else None
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as source:
             before = os.fstat(source.fileno())
@@ -425,6 +453,10 @@ class BlobStore:
                 if size > expected_size:
                     raise ValueError('blob_digest_mismatch')
                 hasher.update(block)
+                if decoder is not None:
+                    _check_text(decoder, block, final=False)
+            if decoder is not None:
+                _check_text(decoder, b"", final=True)
             after = os.fstat(source.fileno())
             if (size != expected_size or
                     (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=

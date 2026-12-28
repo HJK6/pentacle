@@ -280,6 +280,7 @@
   "store_attachments:AttachmentStoreMixin.attachment_upload": "core",
   "store_attachments:AttachmentStoreMixin.commit_attachment_input": "core",
   "store_attachments:AttachmentStoreMixin.commit_attachment_publication": "core",
+  "store_attachments:AttachmentStoreMixin.first_send_attachments": "core",
   "store_exchange:ExchangeStoreMixin.append_child_exchange": "feature_write",
   "store_exchange:ExchangeStoreMixin.child_report_state": "feature_write",
   "store_exchange:ExchangeStoreMixin.exchange_binding": "feature_write",

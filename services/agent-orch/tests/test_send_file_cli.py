@@ -73,6 +73,8 @@ def publish_args(*source, **kw):
     ('zip',b'PK\x03\x04 synthetic','application/zip'), ('3mf',b'PK\x03\x04 synthetic','model/3mf'),
     ('stl',b'solid synthetic','model/stl'), ('step',b'ISO synthetic','model/step'),
     ('stp',b'ISO synthetic','model/step'), ('scad',b'cube(1);','application/x-openscad'),
+    ('txt',b'synthetic text','text/plain'), ('csv',b'a,b\n1,2\n','text/csv'),
+    ('md',b'# Synthetic','text/markdown'),
 ])
 def test_closed_type_map(tmp_path, monkeypatch, wire, capsys, suffix, data, mime):
     p=tmp_path/f'fixture.{suffix}';p.write_bytes(data)
@@ -83,6 +85,13 @@ def test_closed_type_map(tmp_path, monkeypatch, wire, capsys, suffix, data, mime
     assert cli.send_file(args(p)) == 0
     assert json.loads(capsys.readouterr().out)['media_type'] == mime
     assert wire == []
+
+
+def test_closed_type_map_lists_all_thirteen_shared_types():
+    from _shared.chat_attachment_types import MEDIA_TYPES
+    marks = test_closed_type_map.pytestmark
+    listed = {'.' + case[0] for mark in marks if mark.name == 'parametrize' for case in mark.args[1]}
+    assert listed == set(MEDIA_TYPES) and len(listed) == 13
 
 
 @pytest.mark.parametrize('name,data,error', [
@@ -426,3 +435,13 @@ def test_proactive_file_reports_reason_and_repeat_codes(monkeypatch, wire, capsy
                               '--proactive', '--note-type', 'started', '--ref', 'tell:t-1')) == 1
     result = json.loads(capsys.readouterr().out)
     assert result['error_code'] == code and result.get('previous_event_id') == previous
+
+
+@pytest.mark.parametrize('suffix', ['png','jpg','jpeg','pdf','zip','3mf','stl','step','stp','scad','txt','csv','md'])
+def test_empty_file_of_every_type_is_refused_by_name_before_upload(tmp_path, monkeypatch, wire, capsys, suffix):
+    # The daemon answers an empty managed upload with attachment_empty; the CLI never sends one.
+    p=tmp_path/f'empty.{suffix}';p.write_bytes(b'')
+    monkeypatch.setattr(cli,'load_config',lambda: pytest.fail('must preflight first'))
+    assert cli.send_file(args(p)) == 2
+    assert json.loads(capsys.readouterr().out)['error_code'] == 'empty_file'
+    assert wire == []
