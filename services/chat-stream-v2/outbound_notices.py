@@ -22,6 +22,8 @@ import time
 from typing import Any, Awaitable, Callable, Iterable, NamedTuple
 import uuid
 
+import agent_stop
+from tmux_transport import never_typed
 import outcome_custody
 import scheduled_job_producer
 from account_notices import NOTICE_KINDS as ACCOUNT_NOTICE_KINDS, PRIMARY_KINDS as ACCOUNT_PRIMARY_NOTICE_KINDS
@@ -133,7 +135,7 @@ def recipient_generation_key(kind: str) -> str | None:
         return "recipient_generation"
     if kind in THREAD_LEAD_PROMPTS:
         return "recipient_generation"
-    if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
+    if kind in {"work_item_tracking", "operator_close_children", "agent_stop", "spec_completion_subscription",
                 "thread_delivery", "thread_lead_return", "error_alert", "thread_status_reminder",
                 "message_summary_reminder", "thread_review_notice"}:
         return "root_generation"
@@ -558,6 +560,12 @@ class OutboundNoticeQueue:
 
         if kind in outcome_custody.KINDS:
             return await self._deliver_outcome(row, metadata)
+        if self.store.agents.stop(row["recipient_stream_id"]) is not None:
+            await self.store.fail_outbound_notice(
+                row["notice_id"], owner=self.owner, error=agent_stop.STOPPED,
+                next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                next_action="wait until the front desk lifts the stop or replaces the agent", count_attempt=False)
+            return "retry"
         tracking = kind == "work_item_tracking" or resolved_notice(row, metadata)
         work_notice = False
         if kind == "thread_delivery":
@@ -751,7 +759,7 @@ class OutboundNoticeQueue:
                 message["_tracking_input_token"] = TRACKING_INPUT_TOKEN
                 if metadata.get("goal_tracking"):
                     message["_tracking_goal_notice"] = True
-            if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
+            if kind in {"work_item_tracking", "operator_close_children", "agent_stop", "spec_completion_subscription",
                         "thread_delivery", "thread_lead_return", "message_summary_reminder", "thread_review_notice"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
@@ -874,6 +882,11 @@ class OutboundNoticeQueue:
                     return outcome
             code = str(getattr(exc, "code", "") or "")
             reason = str(exc)[:400]
+            if never_typed(exc):
+                await self.store.fail_outbound_notice(
+                    row["notice_id"], owner=self.owner, error=code, next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                    next_action="wait until the agent takes input again", count_attempt=False)
+                return "retry"
             if job_warning and code in {
                 scheduled_job_producer.INPUT_STALE, "unknown_session", "seat_closed_by_account_control",
             }:

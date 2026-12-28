@@ -298,14 +298,57 @@ ingestion retain it in the ordinary event tail, so chat and inspection show why
 a turn stopped even when Codex emitted no final assistant message.
 
 Capacity failures use fixed text identifying `server_overloaded`. Provider
-policy refusals use fixed text identifying `cyber_policy` and advise against
-resubmitting the same request, since a retry draws the same refusal; they are
+policy refusals (`cyber_policy`, `bio_policy`, `misalignment_policy_violation`)
+use fixed text naming the code and advise against resubmitting the same
+request, since a retry draws the same refusal; they are
 not capacity failures and never start a capacity retry. Other errors use a
 fixed generic message. Arbitrary provider messages and details are not
 copied. The event includes the turn ID and an allowlisted error code. Turn IDs
 provide replay identity, so re-reading a completion does not duplicate it.
 Successful completions and token bookkeeping remain excluded. This visibility
 does not resume a task, switch models, or produce a completion report.
+
+## Stopped agents
+
+A Codex agent works only on the model and effort it was started with. Codex can offer another
+model in a list that takes Enter as a yes. The service therefore starts Codex with F12 as a
+second submit key, which no list accepts, switches that offer off, and looks at the screen
+before it pastes and before it presses the key. An open list holds the input
+(`choice_list_open`). Agents started without the second key keep Enter.
+
+The service also follows each Codex transcript as it grows. It stops the agent when a record shows
+another model or effort, or when the provider refused a turn. This normally takes one second on the
+service's own host and two on another. Nothing waits for it: input and starts ask only for the stored
+stop, so a message in that second can still reach the wrong model. The refusal is the stronger cause
+and replaces the other one. Codex and Claude agents share the refusal stop; a model difference stops
+only Codex agents.
+
+A report ends work, so for a Codex agent it is the one exception. The service first reads everything
+the agent had written when the report arrived, for this report and with one deadline. It stores the
+report only for the same run, the same transcript and without a stop.
+
+A host whose reader is silent for two minutes, or has another version, holds up nothing but such
+reports. The front desk is told once that the host is not watched, and again only after its reader
+was back.
+
+A stopped agent gets no input, starts no successor and has no report accepted. It can still be
+interrupted and closed. The front desk and the agent's lead get one message per cause. Notices
+wait until the agent takes input again, and none of these refusals counts as an attempt. Only the
+front desk can lift a stop, with `agent-orch agent-stop lift`. The ordered model stays, so
+another wrong turn stops the agent again.
+
+| Answer | Meaning |
+| --- | --- |
+| `agent_stopped` | The agent is stopped. Nothing was typed, or the text stands in the input line without its key. |
+| `report_try_again` | The service could not read within ten seconds what the agent wrote before its report. The reason is `transcript_not_read`, `transcript_partial`, `model_not_seen`, `host_not_watched`, `agent_restarted` or `agent_not_open`. `model_not_seen` means that this run of the agent has not named a model and an effort in its transcript yet, also after a resume. Nothing is stored. `agent-orch report` files it twice more by itself, after 5 and 15 seconds, and then asks for the same command again in one minute. |
+| `report_not_accepted` | The agent is stopped, or its transcript was cut or replaced (`transcript_changed`). Then the agent has to be replaced. Nothing is stored. After the front desk has lifted the stop, the agent files the report again. |
+
+A satellite sends its readings only with a host secret (`source_host_proof`). A host without one is
+not watched. A transcript that nobody has read before is judged by its latest record. A resumed or
+restored agent is judged from the last position that was read. If the earlier run left records there
+that nobody had read, and the first record of the resumed one names a model without an effort, the
+effort of the earlier run counts. The front desk gets one list of the stops found right after the
+start of the service.
 
 ## Pending lane digests
 

@@ -92,7 +92,7 @@ def _fail_after_creation(monkeypatch, tmux):
 
 
 def _creation_unconfirmed(monkeypatch, tmux):
-    async def timed_out(name, command, cwd=None, env=None):
+    async def timed_out(name, command, cwd=None, env=None, depends_on=()):
         tmux.created += 1
         raise VerbError("tmux_timeout", "no reply")
 

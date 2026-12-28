@@ -1,0 +1,1073 @@
+"""A stopped agent gets no key, starts nothing and has no report accepted, whichever way it comes in."""
+
+import ast
+import asyncio
+import json
+from pathlib import Path
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import agent_stop
+import codex_guard
+from claude_jsonl_norm import normalize_claude_jsonl_record
+from codex_guard_world import (AGENT, DESK, HOST, LEAD, NATIVE, PEER, Terminal, message, play, refusal, settings, turn)
+from codex_model_reader import RemoteReader, read_transcript
+from comms import Comms
+from outbound_notices import OutboundNoticeQueue
+from routing_integrity import RoutingIntegrity
+from sessions import VerbError
+from spawnctl import SpawnCtl
+from test_outbound_notices import _config, _RecordingComms
+
+SERVICE = Path(agent_stop.__file__).parent
+LUNA = ("gpt-6-luna", "medium")
+
+
+async def refused(call):
+    with pytest.raises(VerbError) as caught:
+        await call
+    return caught.value
+
+
+async def drift(world):
+    world.write(turn(*LUNA))
+    await world.guard.catch_up(world.agent)
+
+
+# -- keys ------------------------------------------------------------------
+
+KEYS = {
+    "send": lambda tmux: tmux.paste("agent", "work"),
+    "tell_with_receipt": lambda tmux: tmux.paste("agent", "work", preserve_newlines=True, before_body=nothing),
+    "compaction": lambda tmux: tmux.paste_compact("agent", "/compact"),
+    "retry": lambda tmux: tmux.send_enter("agent"),
+    "send_now": lambda tmux: tmux.run("send-keys", "-t", "=agent:", "C-x", "C-s"),
+    "raw_enter": lambda tmux: tmux.run("send-keys", "-t", "=agent:.%1", "Enter"),
+}
+
+
+async def nothing():
+    return None
+
+
+@pytest.mark.parametrize("way", KEYS)
+def test_no_way_in_types_into_a_stopped_agent(tmp_path, way) -> None:
+    async def scenario(world):
+        await drift(world)
+        tmux = Terminal(world)
+        error = await refused(KEYS[way](tmux))
+        assert (error.code, error.extra["phase"]) == (agent_stop.STOPPED, "not_started")
+        assert "front desk can lift" in str(error)
+        assert tmux.effects == []
+        # Interrupting stays possible, and other agents are not affected.
+        await tmux.run("send-keys", "-t", "=agent:", "Escape")
+        await tmux.paste("lead", "work")
+        assert tmux.effects == ["Escape", "paste-buffer", "Enter"]
+    play(tmp_path, scenario)
+
+
+def test_input_asks_only_for_the_stored_stop(tmp_path) -> None:
+    async def scenario(world):
+        world.write(turn(*LUNA))  # The reader has not come to it yet.
+        tmux = Terminal(world)
+        await tmux.paste("agent", "work")
+        await world.guard.catch_up(AGENT)
+        assert (await refused(tmux.paste("agent", "work"))).code == agent_stop.STOPPED
+        assert tmux.effects == ["paste-buffer", "Enter"] and await world.told() == {DESK: 1, LEAD: 1}
+    play(tmp_path, scenario)
+
+
+def test_a_stop_during_the_preparation_wins(tmp_path) -> None:
+    async def scenario(world):
+        tmux = Terminal(world, capture_pane=lambda: drift(world))
+        assert (await refused(tmux.paste("agent", "work"))).extra["phase"] == "not_started"
+        assert tmux.effects == []
+    play(tmp_path, scenario)
+
+
+def test_a_stop_after_the_paste_leaves_the_message_uncertain(tmp_path) -> None:
+    async def scenario(world):
+        looks = []
+
+        async def second_look():
+            looks.append(1)
+            if len(looks) == 2:
+                await drift(world)
+        tmux = Terminal(world, capture_pane=second_look)
+        assert (await refused(tmux.paste("agent", "work"))).extra["phase"] == "body_maybe_pasted"
+        assert tmux.effects == ["paste-buffer"]
+    play(tmp_path, scenario)
+
+
+# -- starts ----------------------------------------------------------------
+
+@pytest.mark.parametrize("first", ["start", "stop"])
+def test_no_start_follows_a_stored_stop(tmp_path, first) -> None:
+    async def scenario(world):
+        began, release = asyncio.Event(), asyncio.Event()
+
+        async def slow():
+            began.set()
+            await release.wait()
+        tmux = Terminal(world, new_session=slow)
+        if first == "start":
+            start = asyncio.create_task(tmux.new_session("child", "codex", depends_on=(AGENT,)))
+            await began.wait()
+            stopping = asyncio.create_task(drift(world))
+            await asyncio.sleep(0.2)
+            # The stop waits for the command, so it is stored after the start and not in the middle.
+            assert world.stop() is None and await world.sql("SELECT 1 FROM v2_routing_integrity") == []
+            release.set()
+            await start
+            await stopping
+            assert world.stop() is not None and tmux.effects == ["new-session"]
+        else:
+            async with world.store.agents.lock(AGENT):
+                stopping = asyncio.create_task(drift(world))
+                await asyncio.sleep(0.05)
+                start = asyncio.create_task(tmux.new_session("child", "codex", depends_on=(AGENT,)))
+                await asyncio.sleep(0.05)
+            assert (await refused(start)).code == agent_stop.STOPPED
+            await stopping
+            assert tmux.effects == []
+    play(tmp_path, scenario)
+
+
+def test_a_waiting_start_asks_again_at_every_attempt(tmp_path) -> None:
+    async def scenario(world):
+        tmux = Terminal(world)
+        await tmux.new_session("first", "codex", depends_on=(AGENT, LEAD))
+        await drift(world)
+        for host in (HOST, PEER):
+            remote = Terminal(world, host)
+            assert (await refused(remote.new_session("second", "codex", depends_on=(LEAD, AGENT)))).code == agent_stop.STOPPED
+            assert remote.effects == []
+        assert tmux.effects == ["new-session"]
+    play(tmp_path, scenario)
+
+
+def test_what_a_start_depends_on(tmp_path) -> None:
+    async def scenario(world):
+        spawner = SpawnCtl(world.store, world.sessions, tmux=Terminal(world))
+        desk, agent, lead = [await world.auth(name) for name in (DESK, AGENT, LEAD)]
+        handoff = {"handoff": True, "handoff_from_stream_id": AGENT}
+        scheduler = {"service_authenticated": True, "service_actor": "daemon:scheduler"}
+        for auth, message, resumed, expected in [
+                (lead, {}, "", ()),
+                ({**agent, **scheduler}, {}, "", (AGENT,)),
+                (agent, handoff, "", (AGENT,)),
+                (lead, handoff, "", (AGENT,)),
+                (scheduler, handoff, "", (AGENT,)),
+                (desk, handoff, "", ()),
+                ({"operator_authenticated": True}, handoff, "", ()),
+                (desk, {}, AGENT, (AGENT,))]:
+            assert await spawner._depends_on({**message, "_auth_context": auth}, resumed) == expected
+    play(tmp_path, scenario)
+
+
+# -- refusals --------------------------------------------------------------
+
+@pytest.mark.parametrize("code", ["cyber_policy", "bio_policy", "misalignment_policy_violation"])
+def test_a_provider_refusal_stops_the_agent_on_the_ordered_model(tmp_path, code) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"), refusal(code), refusal(code))
+        await world.guard.catch_up(AGENT)
+        assert (world.stop()["stop_cause"], world.stop()["stop_code"]) == ("refusal", code)
+        assert await world.told() == {DESK: 1, LEAD: 1}
+        assert world.sessions.get(AGENT)["routing_integrity"] == "stopped"
+        world.write(turn(*LUNA))
+        await world.guard.catch_up(AGENT)
+        assert world.stop()["stop_cause"] == "refusal" and await world.told() == {DESK: 1, LEAD: 1}
+    play(tmp_path, scenario)
+
+
+def test_a_refusal_replaces_a_model_stop_in_the_same_incident(tmp_path) -> None:
+    async def scenario(world):
+        await drift(world)
+        incident = world.stop()["episode_id"]
+        world.write(refusal("cyber_policy"))
+        await world.guard.catch_up(AGENT)
+        assert (world.stop()["stop_cause"], world.stop()["episode_id"]) == ("refusal", incident)
+        # The desk judged a model change. It hears of the refusal once.
+        assert await world.told() == {DESK: 2, LEAD: 2}
+    play(tmp_path, scenario)
+
+
+def test_missing_capacity_is_no_stop(tmp_path) -> None:
+    async def scenario(world):
+        world.write(refusal("server_overloaded"), refusal({"response_too_many_failed_attempts": {"http_status_code": 429}}))
+        await world.guard.catch_up(AGENT)
+        assert world.stop() is None
+    play(tmp_path, scenario)
+
+
+def claude(number, **raw):
+    return {"stream_id": LEAD, "provider": "claude", "kind": "ASSIST_TEXT", "text": f"part {number}",
+            "timestamp": "2099-01-01T00:00:00Z", "raw": {"uuid": f"c{number}", "model": "claude-opus-5-5", "effort": "high", **raw}}
+
+
+def test_a_claude_agent_is_stopped_by_a_refusal_only(tmp_path) -> None:
+    async def scenario(world):
+        await world.store.update_session(HOST, "lead", requested_model="claude-opus-5-5", requested_effort="high")
+        routing = RoutingIntegrity(world.store, world.sessions)
+        events = [claude(1, model="claude-sonnet-5-5"), claude(2, stop_reason="refusal"), *(claude(n) for n in range(3, 70))]
+        for event in events[:1]:
+            await world.store.append_session_event(LEAD, event, identity=event["raw"]["uuid"], limit=500)
+        await routing.observe_claude_event(events[0])
+        assert world.stop(LEAD) is None  # A different model keeps today's notice.
+        for event in events[1:]:
+            await world.store.append_session_event(LEAD, event, identity=event["raw"]["uuid"], limit=500)
+        await routing.observe_claude_event(events[-1])
+        assert (world.stop(LEAD)["stop_cause"], world.stop(LEAD)["stop_code"]) == ("refusal", "refusal")
+        assert (await refused(Terminal(world).paste("lead", "work"))).code == agent_stop.STOPPED
+        await routing.observe_claude_event(events[-1])
+        assert await world.told() == {DESK: 1}
+        assert (await refused(world.report(stream_id=LEAD))).code == agent_stop.NOT_ACCEPTED
+        assert await world.reports() == []
+    play(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("content", [
+    [{"type": "thinking", "thinking": "", "signature": "synthetic"}], [], [{"type": "text", "text": "The beginning"}],
+    [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]])
+@pytest.mark.parametrize("sidechain", [False, True])
+def test_a_refused_claude_turn_is_found_in_every_form_of_its_record(tmp_path, content, sidechain) -> None:
+    """The form with reasoning alone is that of a real transcript."""
+    async def scenario(world):
+        [event] = normalize_claude_jsonl_record({
+            "type": "assistant", "uuid": "refused", "sessionId": NATIVE, "timestamp": "2099-01-01T00:00:00Z",
+            "effort": "high", "isSidechain": sidechain, "message": {
+                "id": "m1", "role": "assistant", "model": "claude-opus-5-5", "stop_reason": "refusal",
+                "content": content}}, host=HOST, session_name="lead")
+        await world.store.append_session_event(LEAD, event, identity="refused", limit=500)
+        await RoutingIntegrity(world.store, world.sessions).observe_claude_event(event)
+        assert (world.stop(LEAD) is None) == sidechain
+        assert await world.told() == ({} if sidechain else {DESK: 1})
+    play(tmp_path, scenario)
+
+
+# -- service start ---------------------------------------------------------
+
+def test_older_agents_are_judged_by_their_latest_record_and_named_in_one_list(tmp_path) -> None:
+    async def scenario(world):
+        pasts = {
+            "drifted": [turn("gpt-6.3-astra"), settings(*LUNA)],
+            "back": [settings(*LUNA), turn("gpt-6.3-astra")],
+            "refused": [turn("gpt-6.3-astra"), refusal("cyber_policy")],
+            "went_on": [turn("gpt-6.3-astra"), refusal("cyber_policy"), turn("gpt-6.3-astra")],
+        }
+        for name, records in pasts.items():
+            path = tmp_path / f"{name}.jsonl"
+            path.write_text(json.dumps({"type": "session_meta", "payload": {"id": name}}) + "\n")
+            await world.codex(name, jsonl_path=str(path))
+            for record in records:
+                if record["payload"].get("thread_id"):
+                    record["payload"]["thread_id"] = name
+            world.write(*records, path=path)
+        world.guard._began = time.monotonic()
+        await world.guard.catch_up_all()
+        stopped = {name for name in pasts if world.stop(f"{HOST}:{name}")}
+        assert stopped == {"drifted", "refused"} and await world.told() == {LEAD: 2}
+        await world.restart()  # The list was not told yet, and the stops are known before any input.
+        assert {name for name in pasts if world.stop(f"{HOST}:{name}")} == stopped
+        await world.guard.tick()
+        await world.guard.tick()
+        [(body,)] = await world.sql("SELECT body FROM v2_outbound_notices WHERE kind='agent_stop' AND recipient_stream_id=?", DESK)
+        assert "2 agents" in body and "drifted" in body and "refused" in body and "went_on" not in body
+    play(tmp_path, scenario)
+
+
+def test_a_change_while_the_service_was_down_is_found_before_the_first_input(tmp_path) -> None:
+    async def scenario(world):
+        await world.guard.catch_up_all()
+        world.write(turn(*LUNA), turn("gpt-6.3-astra"))
+        await world.restart()
+        await world.guard.catch_up_all()
+        assert world.stop() is not None
+        await world.restart()
+        assert world.stop() is not None
+    play(tmp_path, scenario)
+
+
+def test_a_close_ends_the_stop_and_a_restored_session_keeps_it(tmp_path) -> None:
+    async def scenario(world):
+        await drift(world)
+        row = await world.store.fetch_session(HOST, "agent")
+        await world.store.mark_reconciled_dead(HOST, "agent", presumed_dead_at="2099-01-01T00:00:00Z", closed_at="2099-01-01T00:00:00Z",
+                                               expected_generation=row["session_generation"])
+        await world.codex()
+        assert world.stop() is not None
+        row = await world.store.fetch_session(HOST, "agent")
+        await world.store.mark_closed(HOST, "agent", closed_at="2099-01-01T00:00:00Z", pane_status="pane_dead",
+                                      expected_generation=row["session_generation"])
+        assert world.stop() is None
+    play(tmp_path, scenario)
+
+
+# -- the desk --------------------------------------------------------------
+
+def test_only_the_desk_lifts_and_the_next_wrong_turn_stops_again(tmp_path) -> None:
+    async def scenario(world):
+        async def lift(stream_id, cause="model", reason="Checked by hand"):
+            return await world.guard.lift_stop({"stream_id": AGENT, "cause": cause, "reason": reason,
+                                                "_auth_context": await world.auth(stream_id)})
+        await drift(world)
+        first = world.stop()["episode_id"]
+        for stream_id in (AGENT, LEAD):
+            assert (await refused(lift(stream_id))).code == "agent_stop_desk_only"
+        assert (await refused(lift(DESK, "refusal"))).code == "agent_stop_changed"
+        assert (await refused(lift(DESK, reason=" "))).code == "agent_stop_reason_required"
+        listed = await world.guard.list_stops({"_auth_context": await world.auth(DESK)})
+        assert [stop["stream_id"] for stop in listed["stops"]] == [AGENT]
+        assert (await lift(DESK))["type"] == "agent.stop.lift.ok"
+        await Terminal(world).paste("agent", "work")
+        assert await world.sql("SELECT lifted_by, lift_reason FROM v2_routing_integrity") == [(DESK, "Checked by hand")]
+        await world.restart()
+        assert world.stop() is None
+        await drift(world)
+        assert world.stop()["episode_id"] != first and (await world.told())[DESK] == 2
+    play(tmp_path, scenario)
+
+
+def test_a_waiting_notice_goes_out_once_after_the_stop(tmp_path) -> None:
+    async def scenario(world):
+        await drift(world)
+        comms = _RecordingComms()
+        queue = OutboundNoticeQueue(world.store, comms, config=_config())
+        await queue.enqueue(kind="test", dedupe_key="n", recipient_stream_id=AGENT, tell_id="notice-1", body="News")
+
+        async def drain():
+            await world.sql("UPDATE v2_outbound_notices SET next_attempt_at=0 WHERE kind<>'agent_stop'")
+            assert not await queue.deliver_now("notice-1") or comms.calls
+        for _ in range(3):
+            await drain()
+        assert comms.calls == []
+        [(attempts, error)] = await world.sql("SELECT attempts, last_error FROM v2_outbound_notices WHERE notice_id='notice-1'")
+        assert (attempts, error) == (0, agent_stop.STOPPED)
+        await world.guard.lift_stop({"stream_id": AGENT, "cause": "model", "reason": "Checked",
+                                     "_auth_context": await world.auth(DESK)})
+        await drain()
+        await drain()
+        assert [call["to_stream_id"] for call, _ in comms.calls] == [AGENT]
+    play(tmp_path, scenario)
+
+
+def messages(world, **on):
+    terminal = Terminal(world, **on)
+
+    class Hosts:
+        local_host = HOST
+
+        def is_local(self, host):
+            return host == HOST
+
+        def tmux_for(self, _host):
+            return terminal
+
+        async def ensure_reachable(self, *_args):
+            return None
+    return Comms(world.store, world.sessions, SpawnCtl(world.store, world.sessions, tmux=terminal), hosts=Hosts()), terminal
+
+
+def test_a_held_operator_message_keeps_its_text_the_reason_and_the_way_out(tmp_path) -> None:
+    async def scenario(world):
+        await drift(world)
+        message = {"stream_id": AGENT, "text": "My original words", "request_id": "send-1"}
+        for _ in range(2):
+            comms, terminal = messages(world)
+            result = await comms.send(message)
+            assert (result["delivery"], result["reason"]) == ("not_landed", agent_stop.STOPPED)
+            assert "front desk can lift the stop or replace the agent" in result["error"]
+            assert terminal.effects == []
+            await world.restart()  # The answer was lost, and the app asks again.
+        stored = await world.sql("SELECT display_text, delivery, reason, meta_json FROM v2_send_receipts "
+                                 "WHERE state<>'accepted'")  # The admission row comes first.
+        assert {row[:3] for row in stored} == {("My original words", "not_landed", agent_stop.STOPPED)}
+        assert all("front desk can lift" in json.loads(row[3])["input_refusal"] for row in stored)
+        await world.guard.lift_stop({"stream_id": AGENT, "cause": "model", "reason": "Checked",
+                                     "_auth_context": await world.auth(DESK)})
+        assert messages(world)[1].effects == []  # Nothing goes out by itself.
+    play(tmp_path, scenario)
+
+
+def test_a_tell_to_a_stopped_agent_is_refused_and_not_typed(tmp_path) -> None:
+    async def scenario(world):
+        await drift(world)
+        comms, terminal = messages(world)
+        for _ in range(2):
+            error = await refused(comms.tell({"stream_id": AGENT, "text": "Work", "tell_id": "tell-1",
+                                              "from_stream_id": LEAD, "_auth_context": await world.auth(LEAD)}))
+            assert error.code == agent_stop.STOPPED
+        assert terminal.effects == []
+    play(tmp_path, scenario)
+
+
+# -- reports ---------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def short_wait(monkeypatch):
+    monkeypatch.setattr(codex_guard, "WAIT_S", 0.3)
+
+
+def test_a_clean_agent_reports_as_before(tmp_path) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        assert (await world.report())["type"] == "report.ok"
+        assert (await world.report())["type"] == "report.ok"  # A repeated request finds the stored one.
+        assert await world.reports() == ["r1"]
+    play(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["stored_stop", "only_in_the_transcript"])
+def test_a_report_after_a_change_is_not_accepted_until_the_desk_lifts_the_stop(tmp_path, known) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        await world.guard.catch_up(AGENT)
+        world.write(turn(*LUNA), turn("gpt-6.3-astra"))
+        if known:
+            await world.guard.catch_up(AGENT)
+        for _ in range(2):
+            error = await refused(world.report(terminate=True))
+            assert error.code == agent_stop.NOT_ACCEPTED and "file it again" in str(error)
+        assert await world.reports() == []
+        assert (await world.store.fetch_session(HOST, "agent"))["status"] == "open"
+        assert await world.told() == {DESK: 1, LEAD: 1}
+        await world.guard.lift_stop({"stream_id": AGENT, "cause": "model", "reason": "Checked",
+                                     "_auth_context": await world.auth(DESK)})
+        assert (await world.report())["type"] == "report.ok"
+    play(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("record, accepted", [(lambda: turn(*LUNA), False), (lambda: message(1), True)], ids=["mismatch", "clean"])
+@pytest.mark.parametrize("report_id", ["r1", ""], ids=["named", "unnamed"])
+def test_a_half_written_record_stores_nothing_and_a_new_try_decides(tmp_path, record, accepted, report_id) -> None:
+    """Without an ID each try has its own, and still only one report comes out."""
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        line = json.dumps(record()) + "\n"
+        world.raw(line[:40])
+        for _ in range(2):
+            error = await refused(world.report(report_id, terminate=True))
+            assert (error.code, error.extra["reason"]) == (agent_stop.TRY_AGAIN, "transcript_partial")
+            assert "Run the same report command again" in str(error)
+            await world.guard.tick()
+        await world.restart()
+        assert await world.reports() == [] and (await world.store.fetch_session(HOST, "agent"))["status"] == "open"
+        world.raw(line[40:])
+        if accepted:
+            await world.report(report_id)
+        else:
+            assert (await refused(world.report(report_id))).code == agent_stop.NOT_ACCEPTED
+        for _ in range(3):
+            await world.guard.tick()
+        assert len(await world.reports()) == accepted
+    play(tmp_path, scenario)
+
+
+def test_a_report_waits_for_a_record_that_is_just_being_written(tmp_path) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        line = json.dumps(message(1)) + "\n"
+        world.raw(line[:40])
+        report = asyncio.create_task(world.report())
+        await asyncio.sleep(0.15)
+        world.raw(line[40:])
+        assert (await report)["type"] == "report.ok"
+    play(tmp_path, scenario)
+
+
+def test_a_transcript_that_comes_back_later_blocks_no_report_for_good(tmp_path) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        away = tmp_path / "away"
+        world.transcript.rename(away)
+        assert (await refused(world.report())).code == agent_stop.TRY_AGAIN
+        await world.restart()
+        assert (await refused(world.report())).code == agent_stop.TRY_AGAIN
+        away.rename(world.transcript)
+        assert (await world.report())["type"] == "report.ok"
+    play(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("processed", [True, False], ids=["stop_stored_before_commit", "not_processed_at_commit"])
+def test_a_change_after_the_reading(tmp_path, monkeypatch, processed) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        snapshot = world.ledger._report_routing_snapshot
+
+        async def change(stream_id):
+            world.write(turn(*LUNA))
+            if processed:
+                await world.guard.catch_up(AGENT)
+            return await snapshot(stream_id)
+        monkeypatch.setattr(world.ledger, "_report_routing_snapshot", change)
+        if processed:
+            assert (await refused(world.report())).code == agent_stop.NOT_ACCEPTED
+            assert await world.reports() == []
+        else:
+            assert (await world.report())["type"] == "report.ok"
+            assert await world.reports() == ["r1"] and world.stop() is None
+            await world.guard.catch_up(AGENT)
+            assert world.stop() is not None
+    play(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("how", ["shorter", "only_the_open_line_shorter", "replaced"])
+def test_a_cut_or_replaced_transcript_proves_nothing_any_more(tmp_path, how) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"), message(1))
+        await world.guard.catch_up(AGENT)
+        text = world.transcript.read_text()
+        if how == "shorter":
+            world.transcript.write_text(text.splitlines(True)[0])
+        elif how == "only_the_open_line_shorter":
+            world.raw("x" * 40)
+            await world.guard.catch_up(AGENT)
+            world.transcript.write_text(text + "x" * 10)
+        else:
+            other = tmp_path / "other"
+            other.write_text(text)
+            other.replace(world.transcript)
+        await world.guard.catch_up(AGENT)
+        if how != "replaced":
+            world.transcript.write_text(text)
+            world.write(*(message(n) for n in range(2, 9)))  # Longer than ever, and clean.
+        await world.restart()
+        error = await refused(world.report())
+        assert (error.code, error.extra["reason"]) == (agent_stop.NOT_ACCEPTED, "transcript_changed")
+        assert "agent-orch tell" in str(error) and await world.reports() == []
+        await Terminal(world).paste("agent", "work")  # Only its reports prove nothing any more.
+        await drift(world)
+        assert world.stop() is not None
+    play(tmp_path, scenario)
+
+
+# -- a change is stored and known in one step -------------------------------
+
+@pytest.mark.parametrize("effect", ["key", "start"])
+def test_a_reader_that_goes_away_leaves_no_unknown_stop(tmp_path, effect) -> None:
+    async def scenario(world):
+        world.write(turn(*LUNA))
+        entered, release = threading.Event(), threading.Event()
+
+        def busy(_conn):
+            entered.set()
+            release.wait(5)
+        blocked = asyncio.create_task(world.store.submit(busy))
+        await asyncio.to_thread(entered.wait, 5)
+        reading = asyncio.create_task(world.guard._apply(
+            AGENT, world.sessions.get(AGENT)["session_generation"], read_transcript(str(world.transcript), 0)))
+        await asyncio.sleep(0.05)
+        reading.cancel()  # The connection of the reader drops while its write waits.
+        tmux = Terminal(world)
+        call = (tmux.run("send-keys", "-t", "=agent:", "Enter") if effect == "key"
+                else tmux.new_session("child", "codex", depends_on=(AGENT,)))
+        acting = asyncio.create_task(call)
+        await asyncio.sleep(0.05)
+        release.set()
+        await blocked
+        assert (await refused(acting)).code == agent_stop.STOPPED and tmux.effects == []
+        with pytest.raises(asyncio.CancelledError):
+            await reading
+        assert world.stop() is not None
+    play(tmp_path, scenario)
+
+
+def test_a_lift_whose_caller_goes_away_is_known_as_well(tmp_path) -> None:
+    async def scenario(world):
+        await drift(world)
+        auth = await world.auth(DESK)
+        lifting = asyncio.create_task(world.guard.lift_stop({
+            "stream_id": AGENT, "cause": "model", "reason": "Checked", "_auth_context": auth}))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        lifting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await lifting
+        stored = await world.sql("SELECT 1 FROM v2_routing_integrity WHERE lifted_at IS NULL")
+        assert bool(stored) == (world.stop() is not None)
+    play(tmp_path, scenario)
+
+
+def test_a_late_reading_does_not_stop_a_closed_agent(tmp_path) -> None:
+    async def scenario(world):
+        world.write(turn(*LUNA))
+        row = await world.store.fetch_session(HOST, "agent")
+        reading = read_transcript(str(world.transcript), 0)
+        await world.store.mark_closed(HOST, "agent", closed_at="2099-01-01T00:00:00Z", pane_status="pane_dead",
+                                      expected_generation=row["session_generation"])
+        assert await world.guard._apply(AGENT, row["session_generation"], reading) is None
+        assert world.stop() is None and await world.sql("SELECT 1 FROM v2_routing_integrity") == []
+    play(tmp_path, scenario)
+
+
+# -- what belongs to this session -------------------------------------------
+
+@pytest.mark.parametrize("after, stopped", [((), False), (LUNA, True)], ids=["before_the_resume", "after_the_resume"])
+def test_a_resumed_transcript_counts_from_where_it_was_read(tmp_path, after, stopped) -> None:
+    """What the desk has judged in an earlier session does not stop the resumed one."""
+    async def scenario(world):
+        await drift(world)
+        row = await world.store.fetch_session(HOST, "agent")
+        await world.store.mark_closed(HOST, "agent", closed_at="2099-01-01T00:00:00Z", pane_status="pane_dead",
+                                      expected_generation=row["session_generation"])
+        await world.codex("resumed")
+        await world.guard.catch_up(f"{HOST}:resumed")
+        assert world.stop(f"{HOST}:resumed") is None
+        world.write(turn(*(after or ("gpt-6.3-astra",))), turn("gpt-6.3-astra"))
+        await world.guard.catch_up(f"{HOST}:resumed")
+        assert (world.stop(f"{HOST}:resumed") is not None) == stopped
+    play(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("pane_pid, key", [("42", "F12"), ("43", "Enter")], ids=["same_process", "another_process"])
+def test_a_restored_session_keeps_its_key_and_goes_on_where_it_was_read(tmp_path, pane_pid, key) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        await world.codex(session_generation="g1", submit_key_generation="g1")
+        await world.guard.catch_up(AGENT)
+        assert world.store.agents.submit_key(AGENT) == "F12"
+        assert await world.sessions.mark_reconciled_dead(HOST, "agent", expected_generation="g1",
+                                                         presumed_dead_at="2099-01-01T00:00:00Z", closed_at="2099-01-01T00:00:00Z")
+        world.write(turn(*LUNA), turn("gpt-6.3-astra"))  # Nobody was reading.
+
+        class Pane:
+            async def session_state(self, _name):
+                return "alive"
+
+            async def pane_identity(self, _name):
+                return {"pane_pid": pane_pid}
+        world.sessions.tmux = Pane()
+        assert (await world.sessions.restore_reconciled(HOST, "agent"))["restored"]
+        assert world.store.agents.submit_key(AGENT) == key
+        assert (await refused(world.report())).code == agent_stop.NOT_ACCEPTED and world.stop() is not None
+        await world.restart()
+        assert world.store.agents.submit_key(AGENT) == key
+    play(tmp_path, scenario)
+
+
+# -- messages ---------------------------------------------------------------
+
+def test_the_lead_hears_of_its_agent_also_at_the_start_and_the_desk_once_it_exists(tmp_path) -> None:
+    async def scenario(world):
+        world.write(turn(*LUNA))
+        world.store.lifecycle_front_desk = None
+        await world.guard.catch_up_all()
+        await world.guard.tick()
+        assert await world.told() == {LEAD: 1}
+        world.bind(await world.store.fetch_session(HOST, "desk"))
+        for _ in range(2):
+            await world.guard.tick()
+        assert await world.told() == {LEAD: 1, DESK: 1}
+    play(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("first", ["choice_list_open", "stopped", "typed"])
+def test_a_notice_that_was_never_typed_goes_out_later(tmp_path, monkeypatch, first) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        monkeypatch.setattr("outbound_notices.NOTICE_INTERVAL_S", 0)
+        screens = []
+
+        async def look():
+            screens.append(1)
+            if first == "stopped" and len(screens) == 2:
+                await drift(world)
+        comms, terminal = messages(world, capture_pane=look)
+        opened = {"list": first == "choice_list_open"}
+        run = terminal._run
+
+        async def screen(*args, **options):
+            if args[0] == "capture-pane" and opened["list"] and len(screens) > 0:
+                screens.append(1)
+                return 0, "Pick one\n› 1. Yes\n  2. No"
+            return await run(*args, **options)
+        terminal._run = screen
+        queue = OutboundNoticeQueue(world.store, comms, config=_config())
+        await queue.enqueue(kind="agent_stop", dedupe_key="n", recipient_stream_id=AGENT, tell_id="notice-1", body="News",
+                            metadata={"root_generation": (await world.auth(AGENT))["session_generation"]})
+        await queue.deliver_now("notice-1")
+        if first == "typed":
+            assert terminal.effects == ["paste-buffer", "Enter"]
+            return
+        assert terminal.effects == [] and await world.store.get_tell_delivery("notice-1") is None
+        assert await world.sql("SELECT attempts FROM v2_outbound_notices WHERE notice_id='notice-1'") == [(0,)]
+        opened["list"] = False
+        if first == "stopped":
+            await world.guard.lift_stop({"stream_id": AGENT, "cause": "model", "reason": "Checked",
+                                         "_auth_context": await world.auth(DESK)})
+        await world.sql("UPDATE v2_outbound_notices SET next_attempt_at=0")
+        await queue.deliver_now("notice-1")
+        assert terminal.effects == ["paste-buffer", "Enter"]
+    play(tmp_path, scenario)
+
+
+# -- other hosts -----------------------------------------------------------
+
+class Satellite:
+    """The reader of the other host with the real exchange, one push at a time."""
+
+    def __init__(self, world):
+        self.world, self.reader, self.path = world, RemoteReader(), str(world.transcript)
+
+    def collect(self):
+        return json.loads(json.dumps(self.reader.collect([(self.world.agent, self.path, NATIVE, "42")])))
+
+    async def push(self, items=None):
+        block = await self.world.guard.admit(PEER, self.collect() if items is None else items)
+        self.reader.acknowledge(json.loads(json.dumps(block)))
+
+    async def serve(self):
+        while True:
+            await self.push()
+            await asyncio.sleep(0.02)
+
+
+async def served(satellite, call):
+    task = asyncio.create_task(satellite.serve())
+    try:
+        return await call
+    finally:
+        task.cancel()
+
+
+def test_a_remote_report_needs_a_fresh_answer_and_stores_nothing_without_it(tmp_path) -> None:
+    async def scenario(world):
+        satellite = Satellite(world)
+        world.write(turn("gpt-6.3-astra"))
+        assert (await refused(world.report())).extra["reason"] == "host_not_watched"  # At once, without waiting.
+        await satellite.push()
+        error = await refused(world.report(terminate=True))
+        assert (error.code, error.extra["reason"]) == (agent_stop.TRY_AGAIN, "transcript_not_read")
+        world.write(turn(*LUNA))  # Between the arrival of the report and the reading of the peer.
+        assert (await refused(served(satellite, world.report(terminate=True)))).code == agent_stop.NOT_ACCEPTED
+        assert await world.reports() == []
+        assert (await world.store.fetch_session(PEER, "agent"))["status"] == "open"
+    play(tmp_path, scenario, host=PEER)
+
+
+@pytest.mark.parametrize("record, accepted", [(lambda: turn(*LUNA), False), (lambda: message(1), True)], ids=["mismatch", "clean"])
+def test_a_half_written_remote_record_decides_nothing(tmp_path, record, accepted) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        satellite, line = Satellite(world), json.dumps(record()) + "\n"
+        await satellite.push()
+        world.raw(line[:40])
+        assert (await refused(served(satellite, world.report()))).code == agent_stop.TRY_AGAIN
+        world.raw(line[40:])
+        if accepted:
+            assert (await served(satellite, world.report()))["type"] == "report.ok"
+        else:
+            assert (await refused(served(satellite, world.report()))).code == agent_stop.NOT_ACCEPTED
+        assert await world.reports() == (["r1"] if accepted else [])
+    play(tmp_path, scenario, host=PEER)
+
+
+def test_the_peer_tells_when_a_transcript_was_cut_in_its_open_line(tmp_path) -> None:
+    async def scenario(world):
+        satellite = Satellite(world)
+        text = world.transcript.read_text()
+        world.raw("x" * 40)
+        await satellite.push()
+        world.transcript.write_text(text)
+        await satellite.push()
+        world.write(*(message(n) for n in range(9)))
+        assert (await refused(served(satellite, world.report()))).extra["reason"] == "transcript_changed"
+    play(tmp_path, scenario, host=PEER)
+
+
+def test_input_and_starts_on_a_peer_ask_only_for_the_stored_stop(tmp_path) -> None:
+    async def scenario(world):
+        satellite, tmux = Satellite(world), Terminal(world, PEER)
+        await tmux.paste("agent", "work")  # No reader has ever answered.
+        await satellite.push()
+        world.guard.lost(PEER)
+        await tmux.paste("agent", "work")
+        await tmux.new_session("child", "codex", depends_on=(world.agent,))
+        world.write(turn(*LUNA))
+        await satellite.push()
+        assert (await refused(tmux.paste("agent", "work"))).code == agent_stop.STOPPED
+        assert (await refused(tmux.new_session("child", "codex", depends_on=(world.agent,)))).code == agent_stop.STOPPED
+        assert tmux.effects == ["paste-buffer", "Enter"] * 2 + ["new-session"]
+    play(tmp_path, scenario, host=PEER)
+
+
+def test_a_silent_host_is_reported_once_and_again_after_it_came_back(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        async def told():
+            return [body for (body,) in await world.sql("SELECT body FROM v2_outbound_notices WHERE body LIKE '%not watched%'")]
+        for _ in range(2):
+            await world.guard.tick()
+        assert await told() == []  # The service has just started.
+        world.guard._began -= codex_guard.UNWATCHED_S
+        for _ in range(2):
+            await world.guard.tick()
+        await world.restart()
+        world.guard._began -= codex_guard.UNWATCHED_S
+        await world.guard.tick()
+        assert len(await told()) == 1 and PEER in (await told())[0] and await world.told() == {DESK: 1}
+        await Satellite(world).push()
+        await world.guard.tick()
+        world.guard.lost(PEER)
+        await world.guard.tick()
+        assert len(await told()) == 2
+    play(tmp_path, scenario, host=PEER)
+
+
+def test_a_lost_answer_and_a_new_reader_repeat_without_a_second_stop(tmp_path) -> None:
+    async def scenario(world):
+        satellite = Satellite(world)
+        world.write(turn(*LUNA))
+        await world.guard.admit(PEER, satellite.collect())  # The answer never arrives.
+        await satellite.push()
+        satellite.reader = RemoteReader()
+        await satellite.push()
+        assert await world.told() == {DESK: 1, LEAD: 1}
+        assert satellite.collect() == []
+        assert await world.guard.admit("else", [{"stream_id": world.agent}]) == {"places": {}, "asked": {}}
+    play(tmp_path, scenario, host=PEER)
+
+
+@pytest.mark.parametrize("told", [True, False], ids=["the_long_end_was_told", "only_seen_by_the_peer"])
+def test_a_cut_seen_by_the_peer_is_told_until_the_service_has_it(tmp_path, told) -> None:
+    async def scenario(world):
+        satellite = Satellite(world)
+        world.write(turn("gpt-6.3-astra"))
+        await satellite.push()
+        text = world.transcript.read_text()
+        world.raw("x" * 40)
+        if told:
+            await satellite.push()
+        else:
+            satellite.collect()
+        world.transcript.write_text(text + "x" * 5)
+        satellite.collect()  # This push was lost.
+        world.transcript.write_text(text)
+        world.write(message(1), message(2))
+        assert (await refused(served(satellite, world.report()))).extra["reason"] == "transcript_changed"
+        assert satellite.reader.cuts == set()
+    play(tmp_path, scenario, host=PEER)
+
+
+# -- healthy agents --------------------------------------------------------
+
+def test_healthy_agents_get_all_their_input_and_lose_no_report(tmp_path, monkeypatch) -> None:
+    """Many agents on both hosts while the readers are slow, silent and back again."""
+    async def scenario(world):
+        monkeypatch.setattr(codex_guard, "WAIT_S", 1.0)
+        names = [f"worker-{n}" for n in range(12)]
+        paths = {}
+        for name in names:
+            for host in (HOST, PEER):
+                paths[host, name] = path = tmp_path / f"{host}-{name}.jsonl"
+                path.write_text(json.dumps({"type": "session_meta", "payload": {"id": name}}) + "\n")
+                await world.seat(name, host, provider="codex", requested_model="gpt-6.3-astra", requested_effort="high",
+                                 effective_model="gpt-6.3-astra", effective_effort="high", pane_pid="42", parent_stream_id=LEAD,
+                                 **({"jsonl_path": str(path)} if host == HOST else {}))
+        peer, pushing = RemoteReader(), asyncio.Event()
+
+        async def push():
+            block = await world.guard.admit(PEER, json.loads(json.dumps(peer.collect(
+                [(f"{PEER}:{name}", str(paths[PEER, name]), name, "42") for name in names]))))
+            peer.acknowledge(json.loads(json.dumps(block)))
+
+        async def satellite():
+            while True:
+                await pushing.wait()
+                await push()
+                await asyncio.sleep(0.02)
+        real = codex_guard.read_transcript
+
+        def slow(*args, **options):
+            time.sleep(0.02)
+            return real(*args, **options)
+        monkeypatch.setattr(codex_guard, "read_transcript", slow)
+        terminals = {host: Terminal(world, host) for host in (HOST, PEER)}
+        serving = asyncio.create_task(satellite())
+        accepted = set()
+        try:
+            for round_, reader in enumerate(("slow", "silent", "back")):
+                pushing.set() if reader != "silent" else pushing.clear()
+                if reader == "silent":
+                    await asyncio.sleep(0.05)
+                    world.guard.lost(PEER)
+                elif reader == "back":
+                    await push()
+
+                async def work(host, name):
+                    stream = f"{host}:{name}"
+                    await terminals[host].paste(name, f"round {round_}")
+                    world.write(turn("gpt-6.3-astra"), message(round_), path=paths[host, name])
+                    if host == HOST:
+                        world.guard.grown(stream)
+                    try:
+                        await world.report(f"{stream}-{round_}", stream)
+                    except VerbError as error:
+                        assert error.code == agent_stop.TRY_AGAIN and host == PEER and reader == "silent"
+                        return
+                    accepted.add((stream, round_))
+                await asyncio.gather(*(work(host, name) for host in (HOST, PEER) for name in names))
+            for name in names:  # What the silent reader held up is filed again.
+                await world.report(f"{PEER}:{name}-1", f"{PEER}:{name}")
+        finally:
+            serving.cancel()
+        assert all(terminal.effects.count("Enter") == 36 for terminal in terminals.values())
+        assert len(await world.reports()) == 72 and len(accepted) == 60
+        assert await world.told() == {} and world.store.agents._stops == {}
+    play(tmp_path, scenario)
+
+
+# -- a report and the run that wrote it ------------------------------------
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+@pytest.mark.parametrize("when", ["before_the_reading", "after_the_reading"])
+def test_a_report_counts_only_for_the_run_that_filed_it(tmp_path, monkeypatch, when, provider) -> None:
+    """The caller has authenticated itself. Then its name is opened again with a healthy agent."""
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        place, step = ((world.guard, "before_report") if when == "before_the_reading" else
+                       (world.ledger, "_report_routing_snapshot"))
+        real = getattr(place, step)
+
+        async def reopened(*args):
+            row = await world.store.fetch_session(HOST, "agent")
+            await world.store.mark_closed(HOST, "agent", closed_at="2099-01-01T00:00:00Z", pane_status="pane_dead",
+                                          expected_generation=row["session_generation"])
+            await world.codex(provider=provider)
+            return await real(*args)
+        monkeypatch.setattr(place, step, reopened)
+        error = await refused(world.report())
+        assert (error.code, error.extra["reason"]) == (agent_stop.TRY_AGAIN, "agent_restarted")
+        assert await world.reports() == []
+        world.write(turn("gpt-6.3-astra"))  # The new run speaks for itself.
+        monkeypatch.setattr(place, step, real)
+        assert (await world.report())["type"] == "report.ok" and await world.reports() == ["r1"]
+    play(tmp_path, scenario, provider=provider)
+
+
+@pytest.mark.parametrize("stated", [turn(None), turn("gpt-6.3-astra", None), message(1)], ids=["no_model", "no_effort", "neither"])
+def test_only_a_stated_model_and_effort_prove_a_run(tmp_path, stated) -> None:
+    async def scenario(world):
+        world.write(stated)
+        error = await refused(world.report())
+        assert (error.code, error.extra["reason"]) == (agent_stop.TRY_AGAIN, "model_not_seen")
+        assert await world.reports() == []
+        world.write(turn("gpt-6.3-astra"))
+        await world.restart()
+        assert (await world.report())["type"] == "report.ok"
+    play(tmp_path, scenario)
+
+
+def test_a_report_after_the_close_or_a_change_of_file_waits(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        snapshot = world.ledger._report_routing_snapshot
+
+        async def replaced(stream_id):
+            other = tmp_path / "other"
+            other.write_text(world.transcript.read_text())
+            other.replace(world.transcript)
+            await world.guard.catch_up(AGENT)
+            return await snapshot(stream_id)
+        monkeypatch.setattr(world.ledger, "_report_routing_snapshot", replaced)
+        assert (await refused(world.report())).extra["reason"] == "transcript_changed"
+        row = await world.store.fetch_session(HOST, "agent")
+        await world.store.mark_reconciled_dead(HOST, "agent", presumed_dead_at="2099-01-01T00:00:00Z",
+                                               closed_at="2099-01-01T00:00:00Z", expected_generation=row["session_generation"])
+        assert (await refused(world.guard.before_report(AGENT, "r2"))).extra["reason"] == "agent_not_open"
+        assert await world.reports() == []
+    play(tmp_path, scenario)
+
+
+def test_an_older_reading_never_comes_after_a_newer_one(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        real, entered, release = codex_guard.read_transcript, threading.Event(), threading.Event()
+
+        def first_one_waits(*args, **options):
+            reading = real(*args, **options)
+            if not entered.is_set():
+                entered.set()
+                release.wait(5)
+            return reading
+        monkeypatch.setattr(codex_guard, "read_transcript", first_one_waits)
+        following = asyncio.create_task(world.guard.catch_up(AGENT))
+        await asyncio.to_thread(entered.wait, 5)
+        world.write(message(1))
+        report = asyncio.create_task(world.report())
+        await asyncio.sleep(0.05)
+        release.set()
+        await following
+        assert (await report)["type"] == "report.ok"
+        assert (await world.report("r2"))["type"] == "report.ok"
+    play(tmp_path, scenario)
+
+
+def test_a_reading_that_hangs_is_given_up_in_time(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        world.write(turn("gpt-6.3-astra"))
+        real, release = codex_guard.read_transcript, threading.Event()
+
+        def hangs(*args, **options):
+            release.wait(5)
+            return real(*args, **options)
+        monkeypatch.setattr(codex_guard, "read_transcript", hangs)
+        began = time.monotonic()
+        error = await refused(world.report())
+        assert (error.code, error.extra["reason"]) == (agent_stop.TRY_AGAIN, "transcript_not_read")
+        assert time.monotonic() - began < 2 and await world.reports() == []
+        release.set()
+        assert (await world.report())["type"] == "report.ok"
+    play(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("content", [[], [{"type": "redacted_thinking", "data": "synthetic"}],
+                                     [{"type": "thinking", "thinking": "", "signature": "synthetic"}]])
+def test_a_report_first_applies_a_claude_refusal_that_is_already_stored(tmp_path, content) -> None:
+    async def scenario(world):
+        [event] = normalize_claude_jsonl_record({
+            "type": "assistant", "uuid": "refused", "sessionId": NATIVE, "timestamp": "2099-01-01T00:00:00Z", "effort": "high",
+            "message": {"id": "m1", "role": "assistant", "model": "claude-opus-5-5", "stop_reason": "refusal",
+                        "content": content}}, host=HOST, session_name="lead")
+        await world.store.append_session_event(LEAD, event, identity="refused", limit=500)  # Its wake is still on its way.
+        assert (await refused(world.report(stream_id=LEAD))).code == agent_stop.NOT_ACCEPTED
+        assert world.stop(LEAD)["stop_cause"] == "refusal" and await world.reports() == []
+    play(tmp_path, scenario)
+
+
+def test_only_a_record_of_the_assistant_can_be_a_refusal() -> None:
+    [event] = normalize_claude_jsonl_record({
+        "type": "user", "uuid": "u1", "sessionId": NATIVE, "timestamp": "2099-01-01T00:00:00Z",
+        "message": {"role": "user", "stop_reason": "refusal", "content": [{"type": "text", "text": "A question"}]}},
+        host=HOST, session_name="lead")
+    assert "stop_reason" not in event["raw"]
+
+
+# -- one place for each effect ---------------------------------------------
+
+def test_every_effect_has_one_place_in_the_service() -> None:
+    calls = {"new-session": set(), "put_report": set(), "Tmux": set()}
+    for path in SERVICE.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Constant) and node.value == "new-session":
+                calls["new-session"].add(path.name)
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            if name == "put_report":
+                calls[name].add(path.name)
+            if name == "Tmux" and not {"host", "agents"} <= {keyword.arg for keyword in node.keywords}:
+                calls[name].add(f"{path.name}:{node.lineno}")
+    # Every transport of the service knows whose agent it types into.
+    assert calls == {"new-session": {"tmux_transport.py"}, "put_report": {"ledger.py"}, "Tmux": set()}
+
+
+def test_the_service_starts_and_wires_the_guard() -> None:
+    source = (SERVICE / "main.py").read_text()
+    for part in ("store.agents.guard = CodexGuard(", "event_push.codex_guard = codex_guard", "ingest.codex_guard = codex_guard",
+                 "codex_guard.run_forever()", "codex_guard.wire_handlers()"):
+        assert source.count(part) == 1
+    assert source.index("store.start") < source.index("await store.lifecycle_authority_activate()")

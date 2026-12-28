@@ -58,6 +58,7 @@ from prockill import canonical_start
 from session_summary import SUMMARY_TAIL_LIMIT, apply_message_summary, apply_tool_summary
 from daemon_identity import SCHEMA_VERSION
 
+import agent_stop
 import attachment_locks
 import store_exchange
 import store_attachments
@@ -3517,6 +3518,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._assistant_strict_publication: dict[str, bool] = {}
         self._assistant_mirror_binding: dict[str, tuple[str, str, str, bool, str]] = {}
         self._init_routing_integrity_state()
+        self.agents = agent_stop.Agents()
 
     @property
     def path(self) -> str:
@@ -3784,6 +3786,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             store_usage.history_backfill_conn(conn)
             conn.execute(ROUTING_INTEGRITY_DDL)
             conn.execute(ROUTING_INTEGRITY_AUDIT_DDL)
+            agent_stop.migrate(conn)
             conn.execute(HOOK_POSITIONS_DDL)
             conn.execute(OUTBOUND_NOTICE_DDL)
             conn.execute(
@@ -4098,6 +4101,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.execute("ALTER TABLE sessions ADD COLUMN no_connectors INTEGER NOT NULL DEFAULT 0")
             for ddl in NO_CONNECTORS_DDL:
                 conn.execute(ddl)
+            if "submit_key_generation" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
+                conn.execute("ALTER TABLE sessions ADD COLUMN submit_key_generation TEXT")
+            self.agents.load(conn)
             store_exchange.repair(conn)
             history_path = None if self._path in (':memory:', '') else default_archive_path(Path(self._path).absolute())
             prepare_history_schema(conn, fresh=fresh_history, archive_path=history_path)
@@ -5339,8 +5345,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                          AND terminal_at IS NULL""",
                     (stamp, "session_reopened", stream_id),
                 )
+                # A session restored without a new start is the same agent, so its stop stays.
                 conn.execute(
-                    "DELETE FROM v2_routing_integrity WHERE stream_id=?",
+                    "DELETE FROM v2_routing_integrity WHERE stream_id=?"
+                    + ("" if spawn_request_id is not None else " AND (stop_cause IS NULL OR lifted_at IS NOT NULL)"),
                     (stream_id,),
                 )
                 # Post-hoc role provenance is bound to the prior lifecycle too:
@@ -5368,6 +5376,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     "offline_since_ts": None,
                     "self_close_on_completion": 0,
                     "no_watch": 0,
+                    "submit_key_generation": None,
                     "token_hash": None,
                     "token_hash_version": None,
                     "harness_run_id": None,
@@ -5488,7 +5497,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         lifecycle_lock = self.routing_integrity_lifecycle_lock(f"{host}:{session_name}")
         async with lifecycle_lock:
-            return await self.submit(_op)
+            stream_id = f"{host}:{session_name}"
+            return await self.agents.change(stream_id, self.submit(
+                lambda conn: (_op(conn), agent_stop.current(conn, stream_id))), self.agents.opened)
 
     async def update_session(
         self,
@@ -5992,10 +6003,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 # once queued, the transaction and inventory follow-up must finish.
                 if request_task is not None and request_task.cancelling():
                     raise asyncio.CancelledError
-                def transaction(conn: sqlite3.Connection) -> dict[str, Any] | None:
+                def transaction(conn: sqlite3.Connection) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
                     with conn:
-                        return _op(conn)
-                closed = await self.submit(transaction)
+                        return _op(conn), agent_stop.current(conn, stream_id)
+                closed = await self.agents.change(stream_id, self.submit(transaction))
         finally:
             self._retire_routing_integrity_lifecycle_lock(stream_id)
         if bound and expected_generation:
@@ -6088,7 +6099,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                      AND terminal_at IS NULL""",
                 (stamp, "session_closed", stream_id),
             )
-            conn.execute("DELETE FROM v2_routing_integrity WHERE stream_id=?", (stream_id,))
+            # Presumed dead can be wrong. A stop survives until a close or a new start.
+            conn.execute("DELETE FROM v2_routing_integrity WHERE stream_id=? "
+                         "AND (stop_cause IS NULL OR lifted_at IS NOT NULL)", (stream_id,))
             conn.execute("DELETE FROM v2_nudge_state WHERE stream_id=?", (stream_id,))
             # The presumed-dead reconciler transition bypasses mark_closed but is
             # still an affirmative close — attribute it in the same transaction.
@@ -8392,6 +8405,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         _cancel_owner: asyncio.Task | None = None,
         advisor_actor: tuple[str, str] | None = None,
         advisor_binding_conn=None,
+        reading: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist one validated report and return the stored row.
 
@@ -8454,7 +8468,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             current_row = None
             if host and session_name:
                 current_row = conn.execute(
-                    "SELECT s.created_at, s.requested_model, s.requested_effort, "
+                    "SELECT s.created_at, s.status, s.requested_model, s.requested_effort, "
                     "s.effective_model, s.effective_effort, s.qualified_spec_ids, "
                     "g.generation AS session_generation "
                     "FROM sessions s LEFT JOIN v2_session_generations g "
@@ -8463,6 +8477,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     (host, session_name),
                 ).fetchone()
             current = dict(current_row) if current_row is not None else None
+            agent_stop.gate_report(conn, stream_id, current, reading)
             tuple_fields = (
                 "requested_model", "requested_effort", "effective_model", "effective_effort",
             )
@@ -8588,7 +8603,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     ids.extend(normalize_spec_ids(row.get("qualified_spec_ids") or row.get("spec_ids"), row.get("spec_id")))
             try:
                 lookup = await self._resolve_spec_inputs(ids, warn_single=qa_attestation_mode == "warn")
-                return await self._submit_spec_commit(_op, cancel_owner=_cancel_owner)
+                # A stop of this agent is stored before this commit, or after it.
+                async with self.agents.lock(str(fields.get("from_stream_id") or "")):
+                    return await self._submit_spec_commit(_op, cancel_owner=_cancel_owner)
             except SpecInputsUnavailable:
                 if attempt:
                     raise ReportProvenanceUnavailable(routing_snapshot) from None

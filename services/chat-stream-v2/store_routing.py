@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS v2_routing_integrity_audit (
 """
 # One saved position per (consumer, stream, birth): the last session_event_tail
 # id of the prefix the consumer applied, committed with that work. The revision
-# moves on every write. Rebuild: delete a row; its consumer restarts at the newest page.
+# moves on every write. Rebuild: delete a row; its consumer restarts at the first event.
 HOOK_POSITIONS_DDL = """
 CREATE TABLE IF NOT EXISTS v2_hook_positions (
     consumer TEXT NOT NULL,
@@ -554,7 +554,7 @@ def _retarget_front_desk_notice_conn(
     elif not front_desk:
         return None
     if not (tracking or completion or report or job_warning
-            or row["kind"] in {"assistant_lane_ruling_result", "operator_close_children",
+            or row["kind"] in {"assistant_lane_ruling_result", "operator_close_children", "agent_stop",
                                "gate_queue", "screen_lease_contended"}
             or (row["kind"] == "lane_digest" and metadata.get("front_desk_digest"))):
         return None
@@ -4386,6 +4386,11 @@ class _RoutingStoreMixin:
                                 observed,
                             ),
                         )
+                    elif current.get("stop_cause") and not current.get("lifted_at"):
+                        # A stopped agent stays one incident. Only what was seen moves on.
+                        conn.execute("UPDATE v2_routing_integrity SET effective_model=?, effective_effort=?, "
+                                     "updated_at=? WHERE stream_id=?",
+                                     (effective_model, effective_effort, observed, stream_id))
                     elif current_tuple != incoming_tuple:
                         old_episode_id = str(current["episode_id"])
                         supersede_material = "\x1f".join(
@@ -4508,7 +4513,8 @@ class _RoutingStoreMixin:
                     event_id = episode.get("episode_id") if episode is not None else None
                 else:
                     prior = conn.execute(
-                        "SELECT episode_id FROM v2_routing_integrity WHERE stream_id=?",
+                        "SELECT episode_id FROM v2_routing_integrity WHERE stream_id=? "
+                        "AND (stop_cause IS NULL OR lifted_at IS NOT NULL)",
                         (stream_id,),
                     ).fetchone()
                     if prior is not None:
@@ -4550,7 +4556,7 @@ class _RoutingStoreMixin:
                 return {
                     "session": session,
                     "episode": episode,
-                    "should_notify": bool(episode and not episode.get("notified_at")),
+                    "should_notify": bool(episode and not episode.get("notified_at") and not episode.get("stop_cause")),
                 }
             except Exception:
                 if not joined:
@@ -4971,7 +4977,7 @@ def _routing_episode_id(
 def read_hook_position(
     conn: sqlite3.Connection, consumer: str, stream_id: str, birth: str, *, limit: int,
 ) -> tuple[tuple | None, list[tuple[int, dict]]]:
-    """The saved (position, revision, state) and the next ordered page; a new birth reads its newest."""
+    """The saved (position, revision, state) and the next ordered page; a new birth starts at its first event."""
     row = conn.execute(
         "SELECT position, revision, state_json FROM v2_hook_positions"
         " WHERE consumer=? AND stream_id=? AND session_created_at=?", (consumer, stream_id, birth),
@@ -4979,10 +4985,10 @@ def read_hook_position(
     saved = None if row is None else (row[0], row[1], json.loads(row[2]))
     rows = conn.execute(
         "SELECT event_id, event_json FROM session_event_tail WHERE stream_id=? AND session_created_at=?"
-        f" AND event_id>? ORDER BY event_id{'' if saved else ' DESC'} LIMIT ?",
+        " AND event_id>? ORDER BY event_id LIMIT ?",
         (stream_id, birth, saved[0] if saved else 0, limit),
     ).fetchall()
-    return saved, [(int(r[0]), json.loads(r[1])) for r in (rows if saved else rows[::-1])]
+    return saved, [(int(r[0]), json.loads(r[1])) for r in rows]
 
 
 def advance_hook_position(

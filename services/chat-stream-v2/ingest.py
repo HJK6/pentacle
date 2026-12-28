@@ -500,6 +500,8 @@ class Ingest:
         self.recent_limit = recent_limit
         self.config = config or IngestConfig()
         self.routing_integrity = routing_integrity
+        #: codex_guard.CodexGuard, wired by main.
+        self.codex_guard: Any = None
         self.inventory_emitter = inventory_emitter
         self.hooks = IngestHooks()
         self._streams: dict[str, _StreamIngest] = {}
@@ -1098,6 +1100,8 @@ class Ingest:
         st.checkpoint_span = None
         if st.replay_boundary is not None and st.offset >= st.replay_boundary:
             self._complete_replay(row["stream_id"], st)
+        if self.codex_guard is not None and st.offset > previous_offset and row.get("provider") == "codex":
+            self.codex_guard.grown(row["stream_id"])
         return appended
 
     async def _ingest_stream_events(self, row: dict[str, Any], st: _StreamIngest, budget: int) -> int:

@@ -137,8 +137,10 @@ class Hosts:
         ssh_bin: str = "ssh",
         config: HostsConfig | None = None,
         on_status_change: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        agents: Any = None,
     ) -> None:
         self.local_host = local_host
+        self.agents = agents
         self.peers = dict(peers or {})
         self.tmux_bin = tmux_bin
         self.ssh_bin = ssh_bin
@@ -188,13 +190,14 @@ class Hosts:
     def tmux_for(self, host: str) -> Tmux:
         """Return a Tmux scoped to the requested host."""
         if host == self.local_host or host not in self.peers:
-            return Tmux(self.tmux_bin)
+            return Tmux(self.tmux_bin, host=self.local_host, agents=self.agents)
         peer = self.peers[host]
         return Tmux(
             peer.tmux_bin,  # the peer's OWN tmux path, not the local one
             ssh_bin=self.ssh_bin,
             ssh_target=peer.ssh_target,
             connect_timeout=self.cfg.connect_timeout_s,
+            host=host, agents=self.agents,
         )
 
     async def run_command(

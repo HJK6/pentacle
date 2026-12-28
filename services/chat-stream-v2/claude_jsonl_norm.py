@@ -317,7 +317,7 @@ def normalize_claude_jsonl_record(
         "request_id": record.get("requestId"),
         "message_id": msg.get("id") if isinstance(msg, dict) else None,
         "is_sidechain": bool(record.get("isSidechain")),
-        "stop_reason": msg.get("stop_reason") if isinstance(msg, dict) else None,
+        "stop_reason": msg.get("stop_reason") if isinstance(msg, dict) and record_type == "assistant" else None,
         "usage": usage,
         "model": msg.get("model") if isinstance(msg, dict) else None,
         "effort": record.get("effort"),
@@ -513,6 +513,9 @@ def normalize_claude_jsonl_record(
                 "tool_name": name,
                 "tool_input": tool_input,
             }))
+    if not events and base_raw.get("stop_reason") == "refusal":
+        # The provider can refuse with nothing that chat shows. The turn still leaves a trace.
+        events.append(make("THINKING", "Thinking", {"thinking": ""}))
     return _stamp_jsonl_event_identity(events, record_uuid)
 
 

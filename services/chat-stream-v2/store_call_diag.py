@@ -142,6 +142,7 @@ FEATURE_GROUPS = (
     ("home_profiles", ("home_profile.locals.", "home_dashboard_visibility.locals.")),
     ("start_threads", ("StartThreads.",)),
     ("desk_heartbeat", ("DeskHeartbeat.",)),
+    ("codex_guard", ("CodexGuard.",)),
     ("retro_guidance", ("RetroGuidance.",)),
     ("mirror_lookup", ("Store.assistant_mirror_event",)),
     ("lane_lifecycle", ("_WorkLanesStoreMixin.reconcile_lane_lifecycle",)),

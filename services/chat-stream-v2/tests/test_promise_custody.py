@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from agent_stop import Agents
 from comms import Comms
 from main import assemble_sessions
 from sessions import VerbError
@@ -24,7 +25,9 @@ async def notices(h):
 
 class Pane(_CodexNoticeTmux):
     ssh_target = None
+    host, agents = "checkin-fixture", Agents()
     paste = Tmux.paste
+    _look = Tmux._look
     _cancel_copy_mode = Tmux._cancel_copy_mode
     pane_id = "%1"
 

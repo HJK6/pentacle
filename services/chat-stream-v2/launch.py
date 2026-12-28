@@ -67,7 +67,10 @@ NO_CONNECTORS_MIN_VERSION = (2, 1, 321)
 #: `sandbox_mode`/`approval_policy`; managed Codex requirements can still refuse
 #: it at boot.
 CODEX_REQUIRED_FLAGS = ("--dangerously-bypass-approvals-and-sandbox", "--no-alt-screen")
-CODEX_STARTUP_CONFIG = ("check_for_update_on_startup=false",)
+#: No list accepts this key, so a submit can never choose a model or an answer.
+CODEX_SUBMIT_KEY_CONFIG = 'tui.keymap.composer.submit=["enter","f12"]'
+CODEX_STARTUP_CONFIG = ("check_for_update_on_startup=false", "notice.hide_rate_limit_model_nudge=true",
+                        CODEX_SUBMIT_KEY_CONFIG)
 CODEX_DISABLED_FEATURES = ("plugins",)
 
 #: Where WSL keeps its per-session Windows-interop sockets.

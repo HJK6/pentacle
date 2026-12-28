@@ -123,7 +123,7 @@ def test_tmux_enter_cancels_copy_mode_before_submitting() -> None:
     asyncio.run(tmux.send_enter(NAME))
 
     commands = [call[0] for call in tmux.calls]
-    assert commands == ["display-message", "send-keys", "display-message", "send-keys"]
+    assert commands == ["display-message", "send-keys", "display-message", "capture-pane", "send-keys"]
 
 
 class CopyModeClaudeTmux(Tmux):

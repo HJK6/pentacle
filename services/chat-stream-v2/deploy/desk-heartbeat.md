@@ -14,6 +14,8 @@ The local fields are:
 - `assistant_label`, the operator-facing name used in mail.
 - `url`, a native loopback `ws://` address.
 - `tmux_bin`, `tmux_socket` if needed, and `authority`, the install grant reference.
+- `sessions_db`, the absolute path of the service database. The timer reads there
+  whether the desk agent is stopped, before each key. Without it no heartbeat is typed.
 - `checker_config`, the existing checker's owner-only config path.
 - `paste_pins`, absolute paths and SHA-256 digests for the checker delivery,
   capture, engine and mail modules and its pinned native tmux transport.

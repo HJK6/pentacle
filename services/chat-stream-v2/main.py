@@ -815,7 +815,7 @@ async def run(args: argparse.Namespace) -> int:
     restart_notice_enabled = restart_notice.parse_flag(os.environ)
     store = Store(args.db, daemon_start=True)
     lifecycle = DaemonLifecycle(store, host=args.local_host)
-    tmux = Tmux(args.tmux_bin)
+    tmux = Tmux(args.tmux_bin, host=args.local_host, agents=store.agents)
     alerts = Alerts(store)
     store.call_diag.on_slow_call = store.read_diag.on_slow_call = store.history_read_diag.on_slow_call = (
         slow_call_reaction(alerts.error))
@@ -836,6 +836,7 @@ async def run(args: argparse.Namespace) -> int:
     hosts = Hosts(
         local_host=args.local_host, peers=peers,
         tmux_bin=args.tmux_bin, ssh_bin=args.ssh_bin, config=HostsConfig.from_env(),
+        agents=store.agents,
     )
     presence_config = PresenceConfig.from_env()
     sessions = assemble_sessions(
@@ -1266,6 +1267,9 @@ async def run(args: argparse.Namespace) -> int:
             }
         ),
     )
+    from codex_guard import CodexGuard
+    codex_guard = store.agents.guard = CodexGuard(store, sessions, local_host=args.local_host)
+    server.handlers.update(codex_guard.wire_handlers())
     server.handlers.update(blobs.wire_handlers())
     # The blob store owns partial upload state; the server tears a closed
     # connection's in-flight uploads down through this reference.
@@ -1364,6 +1368,7 @@ async def run(args: argparse.Namespace) -> int:
         host_stats_handler=server.merge_host_stats,
         provenance=provenance_sink,
     )
+    event_push.codex_guard = codex_guard
     attach_event_push_reactions(event_push)
     from usage_child_remote import RemoteChildUsage
     remote_child_usage = RemoteChildUsage(store, sessions, inventory_emitter)
@@ -1709,6 +1714,7 @@ async def run(args: argparse.Namespace) -> int:
                         inventory_emitter=inventory_emitter,
                         provenance=provenance_sink, alerts=alerts,
                         started_monotonic=daemon_started_monotonic)
+        ingest.codex_guard = codex_guard
         attach_ingest_reactions(ingest, presence)
         from usage_child_local import LocalChildUsage
         local_child_usage = LocalChildUsage(store, sessions, ingest, local_host=args.local_host)
@@ -1741,6 +1747,7 @@ async def run(args: argparse.Namespace) -> int:
         log.info("hosts: %d peer(s), probe every %.0fs, breaker after %d fails",
                  len(hosts.peers), hosts.cfg.interval_s, hosts.cfg.breaker_threshold)
     server.ledger.routing_integrity = routing_integrity
+    tasks.append(asyncio.create_task(codex_guard.run_forever(), name="codex-guard"))
 
     # Durable row↔presence reconciliation. The pass includes the remote
     # presence observation, so a reachable peer with no tmux server is distinct

@@ -149,6 +149,8 @@ class EventPush:
         }
         #: `usage_provenance.ProvenanceSink`; metadata only, never token admission.
         self.provenance = provenance
+        #: codex_guard.CodexGuard, wired by main.
+        self.codex_guard: Any = None
         self.hooks = EventPushHooks()
         # A rejected tail cannot offer an event proving that its row opened
         # again.  Keep its observed lifecycle only until that transition, then
@@ -539,6 +541,7 @@ class EventPush:
             or "usage" in msg or "usage_provenance" in msg
             or "usage_child" in msg
             or "usage_unfenced" in msg or "usage_unfenced_losses" in msg
+            or "model_guard" in msg
             or msg.get("source_host_proof") is not None
         )
         if source_proof_required:
@@ -578,6 +581,8 @@ class EventPush:
             host, satellite_sha, satellite_pid, incarnation, version_ok=not stale,
         )
         if stale:
+            if self.codex_guard is not None:
+                self.codex_guard.lost(host)
             return err("satellite_version_mismatch", version=version)
 
         # A missing field comes from a satellite predating this recovery
@@ -918,6 +923,8 @@ class EventPush:
         }
         if provenance_ack is not None:
             reply["usage_provenance"] = provenance_ack
+        if "model_guard" in msg and self.codex_guard is not None:
+            reply["model_guard"] = await self.codex_guard.admit(authenticated_source_host, msg["model_guard"])
         if unfenced_ack is not None:
             # Present on every v2 ack, so a v2 satellite knows this daemon
             # admits held spans; its absence (a v1 daemon) clears that flag.

@@ -81,6 +81,10 @@ def codex_session_identity(record: dict) -> str:
     return str(payload.get("id") or payload.get("session_id") or "")
 
 
+#: A turn the provider refused by its policy. The same request must not go out again.
+POLICY_REFUSALS = ("cyber_policy", "bio_policy", "misalignment_policy_violation")
+
+
 def _is_primary_address(address: str) -> bool:
     """True for the primary endpoint (`/root`), false for a sub-agent
     (`/root/<child>`). Codex addresses its own fan-out by path depth, so depth
@@ -123,6 +127,29 @@ def _payload_text(payload: dict) -> str:
         if text:
             parts.append(text)
     return "\n".join(parts)
+
+
+def codex_model_settings(record: dict, session_id: str) -> dict | None:
+    """The model and effort one native record names, each only when it is stated.
+
+    They are no chat event: only the model guard reads them."""
+    record_type, payload = record.get("type"), record.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    if record_type == "turn_context":
+        model, effort = payload.get("model"), payload.get("effort")
+    elif record_type == "event_msg" and payload.get("type") == "thread_settings_applied":
+        if payload.get("thread_id") and session_id and payload["thread_id"] != session_id:
+            return None
+        stated = payload.get("thread_settings")
+        stated = stated if isinstance(stated, dict) else {}
+        model, effort = stated.get("model"), stated.get("reasoning_effort")
+    elif record_type == "event_msg" and payload.get("type") == "model_reroute":
+        model, effort = payload.get("to_model"), None
+    else:
+        return None
+    model, effort = (value if isinstance(value, str) and value else None for value in (model, effort))
+    return None if model is None and effort is None else {"model": model, "effort": effort}
 
 
 def normalize_codex_rollout_record(
@@ -213,10 +240,10 @@ def normalize_codex_rollout_record(
         code = error.get("codex_error_info") if isinstance(error, dict) else None
         if code == "server_overloaded":
             text = "Codex turn failed: selected model is at capacity (server_overloaded)."
-        elif code == "cyber_policy":
+        elif code in POLICY_REFUSALS:
             # A policy refusal is not an outage: resubmitting the same request
             # draws the same refusal, so the fixed text advises stopping.
-            text = ("Codex turn refused by provider policy (cyber_policy). "
+            text = (f"Codex turn refused by provider policy ({code}). "
                     "Do not resubmit the same request.")
         elif (
             isinstance(code, dict)
