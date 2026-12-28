@@ -18,7 +18,9 @@ from pathlib import Path
 
 import pytest
 
+from _shared import operator_auth
 from tests.soak import restart_matrix as rm
+from tests.test_close_unanswered import _cli, _operator_send
 
 pytestmark = pytest.mark.timeout(600)
 
@@ -60,6 +62,10 @@ def cell(tmp_path):
         cell.stub = Stub(cell.root)
         cell.daemon.extra_args = ['--cursor-agent-bin', str(cell.stub.agent), '--cursor-version', VERSION]
         cell.daemon.bind_timeout_s = 60.0  # a loaded test host can take longer than 15 s to import
+        path = cell.daemon.home / operator_auth.OperatorCredentialRegistry().path.relative_to(Path.home())
+        registry = operator_auth.OperatorCredentialRegistry(path)
+        registry.initialize()
+        cell.credential = operator_auth.decode_envelope(registry.issue('pentacle')[1])
         cell.daemon.start()
         yield cell
 
@@ -105,13 +111,23 @@ def wait(predicate, timeout=30, what='condition'):
     return value
 
 
-def inspect_usage(cell, name):
+def inspect(cell, name):
     env = rm.cli_env(cell, None)
     result = subprocess.run([sys.executable, '-m', 'agent_orch.cli', 'inspect', f'{rm.LOCAL_HOST}:{name}', '--json'],
                             env=env, cwd=cell.root, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
-    raw = json.loads(result.stdout)
-    return raw['session']['usage']
+    return json.loads(result.stdout)['session']
+
+
+def shown(cell, name):
+    """What the chat shows a client that opens it now."""
+    rc, out, err = orch(cell, 'inspect', f'{rm.LOCAL_HOST}:{name}', '--event-tail', '40', '--json')
+    assert rc == 0, (out, err)
+    return [event['text'] for event in json.loads(out)['recent_events']]
+
+
+def inspect_usage(cell, name):
+    return inspect(cell, name)['usage']
 
 
 def plus(*vectors):
@@ -256,7 +272,8 @@ def test_resume_reopens_the_original_stream_and_chat(cell):
     chat = a['observer_binding']['cursor']['chat_id']
     first_transcript = a['observer_binding']['cursor']['jsonl_path']
     send(cell, 'cj-a', 'remember epsilon')
-    wait(lambda: 'OK epsilon' in texts(cell, 'cj-a', 'ASSIST_TEXT'), what='first turn')
+    before = ['remember epsilon', 'OK epsilon', 'Worked for 1s']
+    wait(lambda: shown(cell, 'cj-a') == [PLAN, *before], what='first turn with its summary')
 
     rc, out, err = resume(cell, a['claude_session_id'])
     assert rc != 0 and 'That Cursor chat is still open. Close it before resuming.' in out + err, (out, err)
@@ -277,9 +294,11 @@ def test_resume_reopens_the_original_stream_and_chat(cell):
     assert binding['chat_id'] == chat and binding['jsonl_path'] != first_transcript
     assert reopened['claude_session_id'] != a['claude_session_id']
     assert len(stub.calls('create-chat')) == creates, 'no new chat on resume'
-    wait(lambda: texts(cell, 'cj-a').count(PLAN) == 2, what='one plan notice per start')
+    wait(lambda: shown(cell, 'cj-a') == [PLAN, *before, PLAN], what='the earlier turn, then one new plan notice')
     send(cell, 'cj-a', 'continue zeta')
-    wait(lambda: 'OK zeta' in texts(cell, 'cj-a', 'ASSIST_TEXT'), what='turn after resume')
+    after = ['continue zeta', 'OK zeta', 'Worked for 1s']
+    wait(lambda: shown(cell, 'cj-a') == [PLAN, *before, PLAN, *after], what='turn after resume, below the earlier one')
+    assert inspect_usage(cell, 'cj-a')['tokens'] == AUTO, 'the earlier turn is not counted again'
     assert stub.calls('turn')[-1]['options']['--resume'] == chat
     assert live_panes_on(cell, chat) == ['cj-a']
 
@@ -303,6 +322,7 @@ def test_resume_reopens_the_original_stream_and_chat(cell):
     assert rc == 0, (out, err)
     assert row(cell, 'cj-a')['observer_binding']['cursor']['chat_id'] == chat
     assert live_panes_on(cell, chat) == ['cj-a']
+    wait(lambda: shown(cell, 'cj-a') == [PLAN, *before, PLAN, *after, PLAN], what='both earlier turns once')
     assert len(stub.calls('create-chat')) == creates
 
     # A broken stored binding is refused as unknown, whatever shape it decodes to.
@@ -330,3 +350,60 @@ def test_urgent_message_arrives_whole(cell):
     send(cell, 'cj-urgent', 'after it')
     wait(lambda: 'after it' in cell.stub.prompts(), what='next turn')
     assert cell.stub.prompts() == [message, 'after it']
+
+
+def test_cursor_turn_end_closes_the_seat_and_shows_it_working(cell):
+    stub = cell.stub
+    rm.seed_seats(cell, 'boss')
+    boss = f'{rm.LOCAL_HOST}:boss'
+
+    def seat(name):
+        reply = spawn(cell, name, parent_stream_id=boss, from_stream_id=boss,
+                      stream_token=rm.token_file(cell, 'boss').read_text(encoding='utf-8').strip())
+        assert reply['type'] == 'spawn.ok', reply
+
+    def ask(name, text):
+        reply = _operator_send(cell, cell.credential, text, f'ask-{uuid.uuid4().hex[:8]}', name)
+        assert reply['delivery'] == 'landed', reply
+
+    def close_code(name):
+        reply = _cli(cell, 'boss', 'close', f'{rm.LOCAL_HOST}:{name}')
+        return reply.get('error_code') or reply['type']
+
+    # A slow turn: working, and neither it nor a queued message lets the seat close.
+    seat('cj-stopped')
+    assert not inspect(cell, 'cj-stopped')['working']
+    ask('cj-stopped', 'long [stub:slow]')
+    wait(lambda: stub.calls('turn_child'), what='slow turn running')
+    seen = {'working in a turn': bool(rm.wait_for(lambda: inspect(cell, 'cj-stopped')['working'], timeout=20, interval=.5)),
+            'close in a turn': close_code('cj-stopped') in ('operator_waiting', 'session_working')}
+    ask('cj-stopped', 'queued [stub:slow]')
+    seen['close with a queued message'] = close_code('cj-stopped') in ('operator_waiting', 'session_working')
+    for turn in (1, 2):
+        wait(lambda: len(stub.calls('turn_child')) == turn, what=f'slow turn {turn}')
+        rm.rpc(cell.daemon.url, {'type': 'send.interrupt', 'host': rm.LOCAL_HOST, 'session_name': 'cj-stopped'})
+        wait(lambda: texts(cell, 'cj-stopped').count('Cursor turn interrupted') == turn, what=f'stop {turn}')
+    wait(lambda: not inspect(cell, 'cj-stopped')['working'], what='idle after Stop')
+
+    ended = ('cj-answered', 'cj-refused', 'cj-failed', 'cj-no-result', 'cj-silent', 'cj-mismatch')
+    for name, prompt, end in [('cj-answered', 'hello alpha', 'OK alpha'), ('cj-refused', 'x [stub:plan]', REFUSED),
+                              ('cj-failed', 'x [stub:error]', 'Cursor turn failed'),
+                              ('cj-no-result', 'x [stub:no-result]', 'Cursor turn failed'),
+                              ('cj-silent', 'x [stub:silent]', 'Cursor turn failed'),
+                              ('cj-mismatch', 'x [stub:mismatch]', 'Cursor chat identity mismatch')]:
+        seat(name)
+        ask(name, prompt)
+        seen[f'{name} says how it ended'] = bool(rm.wait_for(lambda: texts(cell, name).count(end) == 1, timeout=10, interval=.2))
+        wait(lambda: 'Working (' not in cell.namespace.run('capture-pane', '-p', '-t', f'={name}:').stdout
+             and not inspect(cell, name)['working'], what=f'{name} idle')
+
+    seen['one summary'] = bool(rm.wait_for(lambda: [e['raw'].get('subtype') for _, e in events(cell, 'cj-answered')].count(
+        'turn-summary') == 1, timeout=5, interval=.2))
+    answered = [e for _, e in events(cell, 'cj-answered')]
+    stamps = [e['timestamp'] for e in answered]
+    seen['every row has its time, in order'] = all(stamps) and stamps == sorted(stamps)
+    seen['one USER row each'] = all(len(texts(cell, name, 'USER')) == 1 for name in ended)
+    seen['usage of one turn'] = inspect_usage(cell, 'cj-answered')['tokens'] == AUTO
+    for name in ('cj-stopped', *ended):
+        seen[f'close {name}'] = close_code(name) == 'close.ok'
+    assert [what for what, holds in seen.items() if not holds] == []

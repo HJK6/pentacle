@@ -515,6 +515,7 @@ def test_result_is_reduced_exactly_when_the_turn_counts_as_failed(tmp_path, monk
     finally:
         os.close(repl.fd)
     written = json.loads(path.read_text())
+    written.pop('pentacle_at', None)
     assert repl.result_error is failed
     assert written == (cursor_repl._failed_result(result) if failed else result)
     assert 'stub provider detail' not in path.read_text()

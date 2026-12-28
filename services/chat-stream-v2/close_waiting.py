@@ -13,6 +13,10 @@ import thread_tags as tags
 TEXT_LIMIT = 60
 MAINLINE = "coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0"
 TRANSCRIPT = "json_extract(event_json,'$.raw.source_session_identity')"
+#: Only the end of a Cursor turn settles its message: finished, refused, failed, stopped or gone with its seat.
+#: Its answer comes before its result and usage, so the answer is not a final here or in the thread ledger.
+ENDED = """(json_extract(event_json,'$.raw.transport')='cursor-stream-json' AND json_extract(event_json,'$.raw.subtype')
+    IN ('turn-summary','turn_failed','interrupted','identity_mismatch','exit'))"""
 #: `/compact` and its like can leave no input record and then ask for no answer.
 _COMMAND = re.compile(r"/[a-z][\w:-]*(\s|$)")
 
@@ -35,12 +39,19 @@ def _first(conn, columns, where, stream, birth, after, *parameters):
     return None
 
 
+def _mismatched(conn, stream, birth):
+    """Whether a Cursor seat met a foreign chat. It takes no message after that, so none gets an input record."""
+    host, _, name = stream.partition(":")
+    return (conn.execute("SELECT 1 FROM sessions WHERE host=? AND session_name=? AND provider='cursor'", (host, name)).fetchone()
+            and _first(conn, "event_id", f"{ENDED} AND json_extract(event_json,'$.raw.subtype')='identity_mismatch'", stream, birth, 0))
+
+
 def unanswered(conn, stream, generation):
     """`{"request_id", "reason"}` of the newest operator message without a final answer, else None.
 
     Answered means the seat's transcript holds the message, and later a final answer of the same
-    transcript. One final can answer several messages, so an answered newest message settles the
-    older ones. A message that was not delivered is passed over.
+    transcript, or for Cursor the end of its turn. One final can answer several messages, so an answered
+    newest message settles the older ones. A message that was not delivered is passed over.
     """
     scope = _history_lifecycle_conn(conn, stream, None)
     if scope[0] is None or scope[1] != generation:
@@ -63,9 +74,9 @@ def unanswered(conn, stream, generation):
                       "AND json_extract(event_json,'$.receipt_id')=?",
                       stream, scope[0], _pasted_after(attempt), request, receipt["receipt_id"])
         text = " ".join(str(receipt["display_text"] or "").split())
-        if read is None and _COMMAND.match(text):
+        if read is None and (_COMMAND.match(text) or _mismatched(conn, stream, scope[0])):
             continue
-        if read and _first(conn, "event_id", f"{FINAL} AND {TRANSCRIPT} IS ?",
+        if read and _first(conn, "event_id", f"({FINAL} OR {ENDED}) AND {TRANSCRIPT} IS ?",
                            stream, scope[0], read["event_id"], read["transcript"]):
             return None
         shown = f' ("{text[:TEXT_LIMIT].rstrip()}{"…" if len(text) > TEXT_LIMIT else ""}")' if text else ""
