@@ -163,10 +163,12 @@ def preserve(c, rule, now, reason, values=None):
                 json.loads(rule["recurrence_json"]), instant(now)))
     if values is None:
         if uncertain(c, rid) or one(c, """SELECT 1 FROM review_runs WHERE rule=? AND state IN ('scheduled','running')
-                UNION ALL SELECT 1 FROM review_outputs WHERE rule=? AND receipt IS NULL""", rid, rid):
+                UNION ALL SELECT 1 FROM review_outputs WHERE rule=? AND receipt IS NULL
+                UNION ALL SELECT 1 FROM review_questions q JOIN review_findings f USING(finding)
+                WHERE f.rule=? AND q.receipt IS NULL AND q.cancelled IS NULL""", rid, rid, rid):
             raise VerbError("invalid_transition", "reconcile outstanding attempts and output before removal")
         c.execute("UPDATE review_rules SET enabled=0 WHERE rule=?", (rid,))
-        c.execute("UPDATE review_scopes SET granted=0 WHERE rule=?", (rid,))
+        c.execute("UPDATE review_scopes SET questions_enabled=0 WHERE rule=?", (rid,))
 
 
 @contextmanager
@@ -314,7 +316,7 @@ def command(c, rid, action, data, actor, now, *, operator=False):
     if action == "findings":
         return findings.read(c, rid, data, now)
     if action in ("accept", "verify", "dismiss", "reopen", "link"):
-        return findings.decide(c, rid, action, data, actor, now)
+        return findings.decide(c, rid, action, data, actor, now, operator=operator)
     if action == "history":
         before = data.get("before", 9223372036854775807)
         if type(before) is not int or not 0 < before <= 9223372036854775807:
@@ -622,6 +624,10 @@ def notify(c, now):
     for item in batch:
         c.execute("UPDATE review_issues SET notice_turn=? WHERE subject=?", (turn, item["subject"]))
         with isolated(c, item["rule"], "invalid-notice-" + item["rule"], now):
+            if item["subject"].startswith("output-loop-review:"):
+                from review_publication import settle_before_reminder
+                if settle_before_reminder(c, item["subject"].removeprefix("output-")):
+                    continue
             key = [item["subject"], item["revision"], target, generation]
             nid = "review:" + hashlib.sha256(encode(key).encode()).hexdigest()
             meta = dict(subject=item["subject"], revision=item["revision"], recipient_generation=generation)

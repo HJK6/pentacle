@@ -1,4 +1,4 @@
-"""Thread rollback with unanswered messages, retries and deferred filing."""
+"""Thread tags with unanswered messages, retries and deferred filing."""
 import json
 import shlex
 from types import SimpleNamespace
@@ -9,17 +9,13 @@ import thread_tags as tags
 from test_assistant_batched_replies import (
     classify_args, correct_args, daemon, deferred_rows, enable_enforcement, land, publication_count, query,
 )
-from test_assistant_owed import ROOT, auth, reply
+from test_assistant_owed import ROOT, reply
 from test_thread_brief import GOAL, LANE, MEMBER, OPERATOR, Questions, seed_brief
 from test_thread_publish_tags import require_tags, run
-from test_thread_registry import BASE as OFF, ENABLED as ON, configure, opened
+from test_thread_registry import opened
 
 
 LANE_TAG = "lane:" + LANE
-
-
-def set_kinds(cli, kinds):
-    assert cli("thread-ledger", "setting", "set", tags.KINDS, kinds, "--json")["value"] == kinds
 
 
 def open_thread(cli, title):
@@ -30,15 +26,6 @@ def open_thread(cli, title):
 
 def tag_rows(root):
     return query(root, "SELECT * FROM v2_thread_tags ORDER BY id")
-
-
-def assert_refused(root, cli, command, code):
-    def snapshot():
-        return tag_rows(root), query(root, "SELECT * FROM v2_assistant_classification_passes")
-
-    before = snapshot()
-    assert cli(*command, expected=1)["error_code"] == code
-    assert snapshot() == before
 
 
 def final_command(group):
@@ -61,27 +48,16 @@ def assert_filed_once(root, result, members, expected_tags):
     assert sorted(tags.tag_text((row["target_kind"], row["target_id"])) for row in episodes) == expected_tags
 
 
-def test_switched_off_corrections_and_replies(tmp_path):
+def test_corrected_pass_replays_and_files_each_reply_group_once(tmp_path):
     with daemon(tmp_path) as (state, cli):
-        cli("thread-ledger", "setting", "set", tags.REQUIRED, "on", "--json")
         enable_enforcement(cli)
-        set_kinds(cli, ON)
-        identity = open_thread(cli, "First")
-        first, second = "thread:" + identity, "thread:" + open_thread(cli, "Second")
-        assert first != second
+        first = "thread:" + open_thread(cli, "First")
         dispatch = {i: land(state, tmp_path, i) for i in "ABCDE"}
         original = {i: {"tags": ["idea", first]} for i in "ABCD"}
         original["E"] = {"tags": ["idea"]}
         classify = classify_args(dispatch["A"], "ideas", original)
         saved = cli(*classify)
         assert saved["status"] == "committed" and saved["pass"]["revision"] == 1
-        set_kinds(cli, OFF)
-        for command in (
-            ["thread", "open", "--title", "Third"], ["thread", "rename", identity, "--title", "Changed"],
-            ["thread", "park", identity], ["thread", "reopen", identity], ["thread", "finish", identity],
-            ["thread", "show", identity], ["thread", "list"], ["timeline", "--thread", identity],
-        ):
-            assert cli("thread-ledger", *command, "--json", expected=1)["error_code"] == "thread_disabled"
 
         def correct(member, targets, revision):
             return correct_args(dispatch["A"], "ideas", {member: {"tags": targets}}, revision)
@@ -93,27 +69,16 @@ def test_switched_off_corrections_and_replies(tmp_path):
         retained = ["idea", LANE_TAG, first]
         add_lane = correct("A", retained, 1)
         assert cli(*add_lane)["pass"]["revision"] == 2
-        assert_refused(tmp_path, cli, add_lane, "assistant_classify_revision_conflict")
+        before = tag_rows(tmp_path), query(tmp_path, "SELECT * FROM v2_assistant_classification_passes")
+        assert cli(*add_lane, expected=1)["error_code"] == "assistant_classify_revision_conflict"
+        assert before == (tag_rows(tmp_path), query(tmp_path, "SELECT * FROM v2_assistant_classification_passes"))
         cli(*tag("add", "C", LANE_TAG))
-        stored, = query(tmp_path, "SELECT classification_json FROM v2_assistant_classification_passes")
-        expected = original | {"A": {"tags": retained}, "C": {"tags": retained}}
-        assert stored["classification_json"] == json.dumps(expected, sort_keys=True, separators=(",", ":"))
         cli(*tag("remove", "B", first))
         revised = cli(*correct("D", ["idea"], 4))["pass"]
         assert revised["revision"] == 5
         assert revised["classification"] == {
             i: {"tags": retained if i in "AC" else ["idea"]} for i in "ABCDE"
         }
-
-        for member, targets in (("A", ["idea", LANE_TAG, second]), ("A", [*retained, second]),
-                                ("D", ["idea", first]), ("E", ["idea", first])):
-            assert_refused(tmp_path, cli, correct(member, targets, 5), "assistant_classify_tags_invalid")
-        # A valid change on A cannot lend its retained thread to E in the same request.
-        mixed = {"A": {"tags": ["idea", first]}, "E": {"tags": ["idea", first]}}
-        assert_refused(tmp_path, cli, correct_args(dispatch["A"], "ideas", mixed, 5), "assistant_classify_tags_invalid")
-        for member, target in (("A", second), ("A", first), ("D", first), ("E", first)):
-            assert_refused(tmp_path, cli, tag("add", member, target), "thread_tag_invalid")
-        assert_refused(tmp_path, cli, tag("remove", "B", first), "thread_tag_invalid")
 
         # Replaying the original request recovers the corrected pass without restoring removed tags.
         replay = cli(*classify)
@@ -123,11 +88,6 @@ def test_switched_off_corrections_and_replies(tmp_path):
         groups = {tuple(g["members"]): g for g in pending["reply_sets"]}
         assert set(groups) == {("A", "C"), ("B", "D", "E")}
         inputs = tag_rows(tmp_path)
-        assert sorted((r["subject_id"], tags.tag_text((r["target_kind"], r["target_id"])),
-                       r["retired_at"] is not None) for r in inputs) == sorted(
-            [(i, "idea", False) for i in "ABCDE"] +
-            [(i, first, i in "BD") for i in "ABCD"] +
-            [(i, LANE_TAG, False) for i in "AC"])
         for members, expected in [(["A", "C"], retained), (["B", "D", "E"], ["idea"])]:
             group = groups[tuple(members)]
             assert group["tags"] == expected
@@ -143,26 +103,14 @@ def test_switched_off_corrections_and_replies(tmp_path):
         assert cli("thread-ledger", "rebuild", "--json")["missing"] == {}
         assert tag_rows(tmp_path) == corrected
 
-        fresh = land(state, tmp_path, "fresh")
-        assert_refused(tmp_path, cli, classify_args(fresh, "fresh", {"fresh": {"tags": [first]}}),
-                       "assistant_classify_tags_invalid")
-        set_kinds(cli, ON)
-        entries = cli("thread-ledger", "timeline", "--thread", identity, "--json")["entries"]
-        assert sorted(r["subject_id"] for r in entries if r["entry_kind"] == "operator_message") == ["A", "C"]
-        assert [r["detail"] for r in entries if r["entry_kind"] == "thread_event"] == ["opened"]
-        threads = cli("thread-ledger", "thread", "list", "--json")["threads"]
-        assert sorted((t["title"], t["state"]) for t in threads) == [("First", "open"), ("Second", "open")]
-
 
 def test_deferred_retained_reply_filed_once(tmp_path):
     with daemon(tmp_path) as (state, cli):
         enable_enforcement(cli)
-        set_kinds(cli, ON)
         thread = "thread:" + open_thread(cli, "Deferred")
         d = land(state, tmp_path, "A")
         land(state, tmp_path, "C")
         cli(*classify_args(d, "batch", {i: {"tags": ["idea", thread]} for i in "AC"}))
-        set_kinds(cli, OFF)
         retained = ["idea", LANE_TAG, thread]
         cli(*correct_args(d, "batch", {i: {"tags": retained} for i in "AC"}))
         group, = cli("assistant", "pending-replies", "--dispatch-id", d)["unfinished_pass"]["reply_sets"]
@@ -187,66 +135,17 @@ def test_deferred_retained_reply_filed_once(tmp_path):
         assert [r for r in tag_rows(tmp_path) if r["subject_kind"] == "operator_message"] == inputs
 
 
-@pytest.mark.parametrize("other", ["goal:" + GOAL, LANE_TAG])
-def test_only_live_threads_get_an_exception_before_writes(tmp_path, other):
-    async def body(h):
-        await require_tags(h)
-        ledger = h.ledger
-        await configure(h)
-        route = await h.route("input")
-        first = "thread:" + await opened(h, "First")
-        second = "thread:" + await opened(h, "Second")
-        request = {"request_id": "pair", "dispatch_id": route["dispatch_id"], "_auth_context": auth(h)}
-        initial = {"input": {"tags": [first, second, other]}}
-        await h.composite.classify(request | {"inputs": initial}, actor_stream_id=ROOT)
-        await configure(h, "idea")
-        correction = request | {"correct": True, "expected_revision": 1}
-        subject = {"subject": "operator_message:input"}
-
-        # total_changes includes rolled-back writes, so this detects validation after mutation.
-        before = await h.store.submit(lambda conn: conn.total_changes)
-        with pytest.raises(ValueError, match="assistant_classify_tags_invalid"):
-            await h.composite.classify(correction | {"inputs": initial}, actor_stream_id=ROOT)
-        with pytest.raises(ValueError, match="assistant_classify_tags_invalid"):
-            await ledger.request("tag.add", subject | {"tag": "idea"}, OPERATOR)
-        assert await h.store.submit(lambda conn: conn.total_changes) == before
-
-        keep = {"input": {"tags": [first, second]}}
-        revised = await h.composite.classify(correction | {"inputs": keep}, actor_stream_id=ROOT)
-        assert revised["pass"]["revision"] == 2
-        await ledger.request("tag.remove", subject | {"tag": first}, OPERATOR)
-        with pytest.raises(ValueError, match="assistant_classify_tags_invalid"):
-            await h.composite.classify(correction | {"expected_revision": 3, "inputs": keep}, actor_stream_id=ROOT)
-        with pytest.raises(ValueError, match="thread_tag_none_reason_required"):
-            await ledger.request("tag.remove", subject | {"tag": second}, OPERATOR)
-        reason = "No remaining topic"
-        await ledger.request("tag.remove", subject | {"tag": second, "none_reason": reason}, OPERATOR)
-        pending = (await h.composite.pending_replies(request, actor_stream_id=ROOT))["unfinished_pass"]
-        assert pending["revision"] == 4
-        assert pending["classification"] == {"input": {"tags": ["none"], "none_reason": reason}}
-
-    run(tmp_path, body)
-
-
-@pytest.mark.parametrize("kinds", [OFF, ON])
-def test_goal_lane_briefs_and_required_tags(tmp_path, kinds):
+def test_goal_lane_briefs_and_required_tags(tmp_path):
     async def body(h):
         await h.store.submit(seed_brief)
         await require_tags(h)
         ledger = h.ledger
         ledger.server = SimpleNamespace(notify=SimpleNamespace(_db=Questions()))
-        await configure(h)
         identity = await opened(h, "Work")
-        await configure(h, kinds)
         route = await h.route("work")
         with pytest.raises(ValueError, match="assistant_publish_tags_required"):
             await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
-        targets = ["goal:" + GOAL, LANE_TAG]
-        if kinds == ON:
-            targets.append("thread:" + identity)
-        else:
-            with pytest.raises(ValueError, match="assistant_publish_tags_invalid"):
-                await h.composite.publish(reply(h, route, tags=[*targets, "thread:" + identity]), actor_stream_id=ROOT)
+        targets = ["goal:" + GOAL, LANE_TAG, "thread:" + identity]
         result = await h.composite.publish(reply(h, route, tags=targets), actor_stream_id=ROOT)
         assert result["tags"] == targets
         for target in ({"goal": GOAL}, {"lane": LANE}):
@@ -269,28 +168,23 @@ def test_goal_lane_briefs_and_required_tags(tmp_path, kinds):
 
 
 @pytest.mark.usefixtures("virtual_submission_clock")
-def test_placement_stays_with_sender_across_switch(tmp_path):
+def test_placement_stays_with_sender_with_a_thread_tag(tmp_path):
     from test_assistant_composite_addressing import SEAT_A, _run
     from test_thread_peer_ingress import setup_filing
 
     async def body(h):
         ledger, filing = await setup_filing(h)
-        expected = set()
-        for name, kinds in (("enabled", ON), ("disabled", OFF)):
-            await ledger.request("setting.set", {"name": tags.KINDS, "value": kinds}, OPERATOR)
-            assert (await h.tell(tell_id=name))["submission_confirmed"]
-            await filing.tick()
-            if kinds == ON:
-                thread = await ledger.request("thread.open", {"title": "Assignment"}, OPERATOR)
-                await ledger.request("tag.add", {"subject": "tell:tell:enabled", "stream": SEAT_A,
-                                                 "tag": "thread:" + thread["thread_id"]}, OPERATOR)
-            expected.add("tell:" + name)
-            for target in ({"goal": GOAL}, {"lane": LANE}):
-                rows = (await ledger.request("timeline", target | {"kind": "tell"}, OPERATOR))["entries"]
-                assert {r["subject_id"] for r in rows} == expected
-                for row in rows:
-                    assert row["pointer"]["placement"] == {
-                        "work_item": MEMBER, "goal": GOAL, "lane": LANE, "basis": "sender_assignment", "unknown": None,
-                    }
+        assert (await h.tell(tell_id="enabled"))["submission_confirmed"]
+        await filing.tick()
+        thread = await ledger.request("thread.open", {"title": "Assignment"}, OPERATOR)
+        await ledger.request("tag.add", {"subject": "tell:tell:enabled", "stream": SEAT_A,
+                                         "tag": "thread:" + thread["thread_id"]}, OPERATOR)
+        for target in ({"goal": GOAL}, {"lane": LANE}):
+            rows = (await ledger.request("timeline", target | {"kind": "tell"}, OPERATOR))["entries"]
+            assert {r["subject_id"] for r in rows} == {"tell:enabled"}
+            for row in rows:
+                assert row["pointer"]["placement"] == {
+                    "work_item": MEMBER, "goal": GOAL, "lane": LANE, "basis": "sender_assignment", "unknown": None,
+                }
 
     _run(tmp_path, body, front_desk=True)

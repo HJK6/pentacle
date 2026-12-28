@@ -45,7 +45,7 @@ MESSAGE_SUMMARY_MIN = "message.summary.min_characters"
 # Turning this off drains frozen passes and restores compatibility for new input.
 ENFORCE = "thread.first_reply_enforcement"
 FILING = "thread.filing.enabled"
-ROLLING_REQUIRES = (FILING, APPEND_V2, STATUS_ENFORCEMENT, CLOSE_CHECK, CLOSE_NOTICE)
+ROLLING_REQUIRES = (STATUS_ENFORCEMENT, CLOSE_CHECK, CLOSE_NOTICE)
 DELIVERY_SHADOW = "thread.delivery.shadow.enabled"
 LEAD_MODE = "thread.delivery.lead.mode"
 REQUEST_DELIVERY = "thread.delivery.request.enabled"
@@ -83,7 +83,7 @@ DEFAULTS = {
     CLOSE_CHECK: "off",
     CLOSE_NOTICE: "off",
     ROLLING: "off",
-    REQUIRED: "off", KINDS: "goal,lane,thread", ENFORCE: "off", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
+    REQUIRED: "on", KINDS: "goal,lane,management,idea,issue,general_question,thread", ENFORCE: "off", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "on",
     LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
     MESSAGE_SUMMARY: "off", MESSAGE_SUMMARY_MIN: "400",
@@ -92,8 +92,9 @@ DEFAULTS = {
 # Managed desk copies, item reminders, parent reports and subscriber timing always use the
 # rows. The keys stay readable; a stored off is not in effect and cannot be set again.
 # Evolution stays off: governed lifecycle writes keep their own authority checks without it.
-RETIRED = frozenset({SUBSCRIPTION_DELIVERY, PARENT_REPORT_DELIVERY, SUBSCRIBER_TIMING, EVOLUTION})
-TAG_ARGUMENT = " --tag <goal:id, lane:id, thread:id or none> (none requires --none-reason)"
+# The rest are fixed at their live values.
+RETIRED = frozenset({SUBSCRIPTION_DELIVERY, PARENT_REPORT_DELIVERY, SUBSCRIBER_TIMING, EVOLUTION, REQUEST_DELIVERY,
+                     REQUIRED, APPEND_V2, FILING, KINDS})
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 KIND_NAME = re.compile(r"[^\x00-\x1f\x7f,:]+")
 GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -293,13 +294,7 @@ def setting(conn, name):
             return setting_value(name, row[0])
         except ValueError:
             # A damaged choice must never opt the operator in.
-            if name == KINDS:
-                return "goal,lane"
-            if name in (APPEND_V2, FILING):
-                return "off"
-    elif name in (APPEND_V2, FILING) and "thread" not in routing_kinds(conn):
-        # Preserve the old behavior for installations with an explicit kind list.
-        return "off"
+            pass
     return DEFAULTS[name]
 
 
@@ -316,8 +311,6 @@ def routing_kinds(conn, *, unavailable=False):
 
 
 def tag_argument(conn):
-    if setting(conn, REQUIRED) != "on":
-        return ""
     kinds = routing_kinds(conn)
     choices = ", ".join(kind if kind in BARE_KINDS else kind + ":id" for kind in kinds)
     return f" --tag <{choices} or none> (none requires --none-reason)"
@@ -326,17 +319,13 @@ def tag_argument(conn):
 def set_setting(conn, name, value, *, host=None):
     value = setting_value(name, value)
     if name == HOME_DISCUSSIONS and value != "off":
-        if (any(setting(conn, k) != "on" for k in (ENFORCE, PROTECTED_HOME, APPEND_V2, FILING))
-                or not {"idea", "thread"} <= set(routing_kinds(conn))):
+        if any(setting(conn, k) != "on" for k in (ENFORCE, PROTECTED_HOME)):
             raise ValueError("home_discussion_policy_required")
-    if setting(conn, HOME_DISCUSSIONS) != "off" and (
-            name in {ENFORCE, PROTECTED_HOME, APPEND_V2, FILING} and value != "on"
-            or name == KINDS and not {"thread", "idea"} <= set(value.split(","))):
+    if setting(conn, HOME_DISCUSSIONS) != "off" and name in {ENFORCE, PROTECTED_HOME} and value != "on":
         raise ValueError("home_discussion_disable_first")
     if name == ROLLING and value == "on" and any(setting(conn, key) != "on" for key in ROLLING_REQUIRES):
         raise ValueError("thread_review_prerequisites")
-    if ((name in ROLLING_REQUIRES and value != "on" or name == KINDS and "thread" not in value.split(","))
-            and setting(conn, ROLLING) == "on"):
+    if name in ROLLING_REQUIRES and value != "on" and setting(conn, ROLLING) == "on":
         raise ValueError("thread_review_disable_first")
     if name == STATUS_ENFORCEMENT and value == "off" and setting(conn, CLOSE_CHECK) != "off":
         # The close check reads the counted messages.
@@ -351,8 +340,12 @@ def set_setting(conn, name, value, *, host=None):
             resolve_fresh_spawn(provider=provider, model=model, effort=effort, host=host)
         except SpawnProfileError as exc:
             raise ValueError("thread_setting_invalid") from exc
-    if name in RETIRED and value != DEFAULTS[name]:
-        raise ValueError("thread_setting_retired")
+    if name in RETIRED:
+        if value != DEFAULTS[name]:
+            raise ValueError("thread_setting_retired")
+        # A saved choice stays. An earlier release reads it after a rollback.
+        conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO NOTHING", (name, value))
+        return value
     if name == HEARTBEAT_MODE and value == "passive":
         timer = heartbeat_timer(conn)
         if (timer is None or timer["version"] < PASSIVE_TIMER_VERSION or "passive" not in timer["modes"]
@@ -360,8 +353,6 @@ def set_setting(conn, name, value, *, host=None):
             raise ValueError("heartbeat_timer_upgrade_required")
     conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                  (name, value))
-    if name in (FILING, KINDS) and setting(conn, FILING) == "on":
-        ensure_filing_started(conn)
     if name in CHECK_SETTINGS:
         check_changed(conn, CHECK_SETTINGS[name][0], stop=name.endswith(".mode") and value != "on")
     if name == HEARTBEAT_MODE and value == "off":
@@ -1151,12 +1142,11 @@ def classified_sets(conn, stream_id, inputs):
 def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_present,
                         none_reason=None, none_reason_present=False, deferred_at=None, derived_none=False, accepted=False):
     subject = ("publication", stored["stream_id"], stored["publication_key"])
-    required = setting(conn, REQUIRED) == "on"
     if not stored["duplicate"]:
         payload = json.loads(stored["canonical_payload_json"])
         targets, reason = validate_publication_tags(
             conn, tags, tags_present=tags_present, none_reason=none_reason,
-            none_reason_present=none_reason_present, required=required and not deferred_at and not derived_none,
+            none_reason_present=none_reason_present, required=not deferred_at and not derived_none,
             accepted=bool(accepted or deferred_at or payload.get("classified_set")))
         if targets is not None:
             add_tags(conn, publication_entry(conn, stored, event=stored["event"]), targets,

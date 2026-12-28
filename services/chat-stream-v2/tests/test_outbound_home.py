@@ -15,17 +15,13 @@ from test_outbound_finisher import (
 from test_voice_upload_resume import voice_harness  # noqa: F401
 
 
-async def activate(h, protection="on", append="on"):
+async def activate(h, protection="on"):
     async def setting(name, value):
         def update(conn):
             with conn:
                 thread_tags.set_setting(conn, name, value)
         await h.store.submit(update)
 
-    # Setting kinds can start filing before this fixture boots its ledger.
-    await h.store.submit(thread_tags.initialize)
-    await setting(thread_tags.KINDS, "goal,lane,thread")
-    await setting(thread_tags.APPEND_V2, append)
     await setting(thread_tags.LEGACY_CUTOFF, "on")
     await setting(thread_tags.PROTECTED_HOME, protection)
     ledger = ThreadLedger(h.store, h.composite, h.server)
@@ -140,7 +136,6 @@ async def test_a_voice_reply_keeps_its_line(voice_harness, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case, expected", [
     ("paused", "assistant_home_admission_paused"),
-    ("append_off", "thread_append_v2_disabled"),
     ("revoked", "credential_revoked"),
     ("changed_id", "thread_writer_upgrade_required"),
     ("changed_request", "thread_writer_upgrade_required"),
@@ -148,8 +143,7 @@ async def test_a_voice_reply_keeps_its_line(voice_harness, monkeypatch):
 ])
 async def test_home_finish_refuses_without_current_proof(voice_harness, monkeypatch, case, expected):
     h = voice_harness
-    await activate(h, protection="paused" if case == "paused" else "on",
-                   append="off" if case == "append_off" else "on")
+    await activate(h, protection="paused" if case == "paused" else "on")
     stream = h.composite.config.stream_id
     m = voice_meta(h, target=stream, generation=await composite_generation(h))
     intent = m["voice_operation"]

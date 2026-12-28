@@ -402,7 +402,7 @@ def test_sigkill_then_reap_manifest_cleans(tmp_path: Path) -> None:
 def test_hermetic_soak_child_env_makes_no_remote_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tests.soak.harness import Daemon, TmuxNamespace
+    from tests.soak.harness import OWN_SETTINGS, Daemon, TmuxNamespace
 
     for name, value in {
         "PENTACLE_MACHINES_JSON": "{\"machines\":[{\"name\":\"remote\",\"ssh_target\":\"host\"}]}",
@@ -411,11 +411,18 @@ def test_hermetic_soak_child_env_makes_no_remote_calls(
         "PENTACLE_SSH_CONTROL_DIR": "/ambient/cm",
         "PENTACLE_SSH_CONTROL_PERSIST": "1",
         "SSH_AUTH_SOCK": "/ambient/agent.sock",
+        "PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE": "on",
+        "PENTACLE_OPERATOR_TOKEN_PATH": "/ambient/token",
+        "AGENT_ORCH_STREAM_ID": "ambient:seat",
+        "PENTACLE_FORCE_LIVE_DAEMON": "1",
     }.items():
         monkeypatch.setenv(name, value)
     namespace = TmuxNamespace(tmp_path)
     env = namespace.child_env()
     try:
+        assert {name for name in env if name.startswith(("PENTACLE_", "AGENT_ORCH_"))} <= {
+            *OWN_SETTINGS, "PENTACLE_MACHINES_FILE"}
+        assert env["PENTACLE_FORCE_LIVE_DAEMON"] == "1"
         assert "PENTACLE_MACHINES_JSON" not in env
         assert json.loads(Path(env["PENTACLE_MACHINES_FILE"]).read_text(encoding="utf-8")) == {
             "machines": [{"name": "soakhost"}],

@@ -1,7 +1,7 @@
 """Thread filing and cleanup use the ledger and the existing source records."""
 import pytest
 
-from test_assistant_owed import ASSISTANT, ROOT, auth, owed, reply
+from test_assistant_owed import ASSISTANT, ROOT, UNFILED, auth, owed, reply
 from test_thread_brief import GOAL, LANE, OPERATOR, seed_brief
 from test_thread_filing import run_with_questions, seed_question
 from test_thread_publish_tags import run
@@ -170,7 +170,7 @@ def test_review_requires_final_reply_and_no_outstanding_promise(tmp_path):
         route = await h.route("request-a")
         await tag(h, "request-a", tid)
         assert not (await command(h, "review"))["settled"]
-        await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
+        await h.composite.publish(reply(h, route, **UNFILED), actor_stream_id=ROOT)
         assert (await command(h, "review"))["settled"] == [{"thread_id": tid, "answered": ["request-a"]}]
         oid = (await owed(h, "open", label="Follow up", message_id="request-a"))["item"]["owed_id"]
         assert not (await command(h, "review"))["settled"]
@@ -192,7 +192,6 @@ def test_desk_initial_filing_on_v2_without_evolution(tmp_path):
 
     async def body(h):
         await configure(h)
-        await rpc(h, "setting.set", name="thread.append.v2.enabled", value="off")
         await h.store.submit(lanes)
         desk = auth(h)
         tid = (await command(h, "open", caller=desk, title="Release"))["thread_id"]
@@ -201,8 +200,6 @@ def test_desk_initial_filing_on_v2_without_evolution(tmp_path):
         before = await command(h, "show", tid, include_context=True)
         assert before["lead_qualifies"] and before["filing"]["home_lane"] is None
         request = dict(thread_id=tid, home_lane=LANE, expected_filing=0)
-        with pytest.raises(VerbError, match="thread_evolution_disabled"):
-            await rpc(h, "thread.file", desk, **request)
         await rpc(h, "setting.set", name="thread.append.v2.enabled", value="on")
         await rpc(h, "setting.set", name="thread.legacy.cutoff", value="on")
         with pytest.raises(VerbError, match="thread_ledger_unauthorized"):

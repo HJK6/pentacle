@@ -8,7 +8,7 @@ from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
 from test_thread_direct import prepare, install_transcript
 from test_thread_overlap import restart
 from test_thread_public_filing import turn
-from test_thread_record import APPEND, STATUS, enable, rpc, show
+from test_thread_record import APPEND, STATUS, rpc, show
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 CUTOFF = "thread.legacy.cutoff"
@@ -24,7 +24,6 @@ def test_old_writers_stop_together_while_reads_survive_and_v2_can_pause(tmp_path
 
     async def journey(h):
         ledger, _ = await prepare(h)
-        await enable(h, "off")
         install_transcript(h, monkeypatch)
         args = await turn(h, SEAT_B, "before")
         thread = args["thread_id"]
@@ -45,11 +44,7 @@ def test_old_writers_stop_together_while_reads_survive_and_v2_can_pause(tmp_path
         await filing.tick()
         assert not h.tmux.inputs
         fresh = dict(thread_id=thread, request_id="after", input="Continue")
-        with pytest.raises(VerbError, match="thread_append_v2_disabled"):
-            await rpc(h, APPEND, **fresh)
-        await enable(h)
         assert (await rpc(h, APPEND, **fresh))["state"] == "saved"
-        await enable(h, "off")
         assert (await rpc(h, STATUS, **dict(lookup, original_request_id="after")))["state"] == "saved"
         with pytest.raises(VerbError, match="thread_writer_upgrade_required"):
             await rpc(h, "thread.append.v1", **dict(args, request_id="after-stop"))
@@ -126,18 +121,17 @@ def test_cutoff_keeps_existing_home_receipt_without_dispatching_again(tmp_path, 
 
 
 def test_proactive_updates_use_one_public_thread_and_keep_original_receipts(tmp_path):
-    from test_assistant_owed import ROOT, auth, note
+    from test_assistant_owed import ROOT, UNFILED, auth, note
     from test_thread_registry import OPERATOR, UNKNOWN, command, configure, run, timeline
 
     async def body(h):
         await configure(h)
-        await enable(h, "off")
         await h.route("reference")
         first, other = [(await command(h, "open", caller=auth(h), title=title))["thread_id"]
                         for title in ("First", "Other")]
 
         async def publish(key, *targets):
-            fields = {"tags": list(targets)} if targets else {}
+            fields = {"tags": list(targets)} if targets else UNFILED
             return await h.composite.publish(note(h, key, ref="message:reference", **fields), actor_stream_id=ROOT)
 
         old = await publish("before")
@@ -147,9 +141,6 @@ def test_proactive_updates_use_one_public_thread_and_keep_original_receipts(tmp_
         for i, targets in enumerate([(), ("idea",), ("thread:" + UNKNOWN,), (tag, "thread:" + other)]):
             with pytest.raises(ValueError, match="thread_writer_upgrade_required"):
                 await publish("invalid-" + str(i), *targets)
-        with pytest.raises(ValueError, match="thread_append_v2_disabled"):
-            await publish("valid", tag)
-        await h.ledger.request("setting.set", {"name": "thread.append.v2.enabled", "value": "on"}, OPERATOR)
         receipt = await publish("valid", tag, "issue")
         assert (await publish("valid", tag, "issue"))["event_id"] == receipt["event_id"]
         with pytest.raises(ValueError, match="assistant_publish_conflict"):
@@ -341,19 +332,14 @@ def test_primary_home_navigation_tracks_the_cutoff_across_restart(tmp_path, monk
 
     async def journey(h):
         h.composite.thread_ledger, _ = await prepare(h)
-        await enable(h, "off")
 
         def switched():
             return h.composite.project_session({})["capabilities"].get("thread_home_v2") is True
 
         assert not switched()
-        await enable(h)
-        assert not switched()
         await cutoff(h)
         assert switched()
         h.composite.thread_ledger, _ = await restart(h, h.ledger)
-        assert switched()
-        await enable(h, "off")
         assert switched()
         await cutoff(h, "off")
         assert not switched()

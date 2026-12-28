@@ -76,7 +76,7 @@ class SpawnTmux:
     def __init__(self) -> None:
         self.live: set[str] = set()
 
-    async def new_session(self, name: str, command: str, cwd: str | None = None, env: dict[str, str] | None = None) -> None:
+    async def new_session(self, name: str, command: str, cwd: str | None = None, env: dict[str, str] | None = None, depends_on=()) -> None:
         self.live.add(name)
 
     async def has_session(self, name: str) -> bool:

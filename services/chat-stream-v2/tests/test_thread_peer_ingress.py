@@ -23,11 +23,9 @@ from thread_subscription import NOTICE_KIND
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
 
-async def setup_filing(h, *, enabled=True):
+async def setup_filing(h, *, tick=True):
     h.store.lifecycle_front_desk = store_lifecycle_authority.front_desk_spec(h.composite)
     ledger = h.server.thread_ledger
-    if not enabled:
-        await h.store.put(tags.FILING, "off")
     await ledger.initialize()
     await h.store.submit(seed_brief)
     def assign(conn):
@@ -36,8 +34,7 @@ async def setup_filing(h, *, enabled=True):
                          (MEMBER, SENDER))
     await h.store.submit(assign)
     filing = ThreadLedgerFiling(ledger)
-    if enabled:
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
+    if tick:
         await filing.tick()
     return ledger, filing
 
@@ -257,20 +254,16 @@ def test_unknown_placement_retains_known_targets(tmp_path, reason, work, goal):
     _run(tmp_path, body, front_desk=True)
 
 
-def test_filing_off_and_failed_page_leave_transport_outcomes_intact(tmp_path, monkeypatch):
+def test_failed_page_leaves_transport_outcomes_intact(tmp_path, monkeypatch):
     import thread_peer_ingress as peer
 
     async def body(h):
         ledger, filing = await setup_filing(h)
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
-        for suffix in ("off", "error", "on"):
+        for suffix in ("error", "on"):
             assert (await h.tell(tell_id=f"tell-{suffix}"))["submission_confirmed"]
             assert (await h.send(request_id=f"send-{suffix}", text=f"Request while filing is {suffix}"))[
                 "submission_confirmed"]
-            if suffix == "off":
-                assert not await filing.tick()
-                await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
-            elif suffix == "error":
+            if suffix == "error":
                 def fail(*_args, **_kwargs):
                     raise RuntimeError("fixture write failure")
                 with monkeypatch.context() as patch:
@@ -281,20 +274,20 @@ def test_filing_off_and_failed_page_leave_transport_outcomes_intact(tmp_path, mo
             else:
                 await filing.tick()
         result = await ledger.request("timeline", {"stream": SEAT_A}, OPERATOR)
-        assert len(result["entries"]) == h.inputs_at(SEAT_A) == 6
+        assert len(result["entries"]) == h.inputs_at(SEAT_A) == 4
         assert (await ledger.request("audit", {}, OPERATOR))["peer_ingress"]["unfiled"] == 0
     _run(tmp_path, body, front_desk=True)
 
 
 def test_activation_fences_history_and_excludes_non_peer_delivery(tmp_path):
     async def body(h):
-        ledger, filing = await setup_filing(h, enabled=False)
+        # Peer filing activates at its first tick; input before that is history.
+        ledger, filing = await setup_filing(h, tick=False)
         def schema(conn):
             return [tuple(row) for row in conn.execute("SELECT name,sql FROM sqlite_schema ORDER BY name")]
         before_schema = await h.store.submit(schema)
         assert (await h.tell(tell_id="history", text="GATE Before activation"))["submission_confirmed"]
         assert (await h.send(request_id="history", text="GATE Before activation"))["submission_confirmed"]
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         await filing.tick()
         held = await h.tell(tell_id="held", text="Routine report")
         assert held["delivery_status"] == "persisted"

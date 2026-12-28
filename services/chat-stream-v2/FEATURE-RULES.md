@@ -11,7 +11,8 @@ Features read on the feature reader, `Store.read_feature`. Callers wait for it; 
 answers busy and never falls back to the writer, so each read has one path. A read that has
 shown over 250 ms in `store_call_slow` lines passes `slow=True` and runs on the slow reader, never on the history reader that opens chats.
 A feature read has a 5 s deadline from submit, which a caller may only shorten; on
-`FeatureReadTimeout` the caller does exactly what it does on a reader error.
+`FeatureReadTimeout` the caller does exactly what it does on a reader error, except for
+the single reply filing deferral under [Periodic writes](#periodic-writes).
 Under a host-transfer actor scope the read first checks the actor's authority on the same
 connection. Use `Store.submit` for every write and for reads that decide an effect inside a write
 transaction, require ordering with a write, or use connection-local state. User-facing advisory
@@ -75,9 +76,14 @@ A periodic job writes only after the would-change question says yes. Ask it on t
 reader with the same decision functions the writer transaction calls, stopping at the first
 intended write. It answers no, yes or unknown; unknown covers any case it does not model. Yes
 and unknown run the existing writer transaction unchanged, with its own in-transaction checks;
-a reader result is never applied on the writer. Only no skips the writer, and no is never
-cached: each pass asks again. Return when there is no work, before touching files or the
-network. If an input change can wake the job, use that wake instead of polling.
+a reader result is never applied on the writer. Never cache a no. Each pass asks again.
+Only no skips the writer, with one exception for reply filing.
+If a reply filing probe is still executing at its deadline, defer that page once until the
+next pass, preserving its position, order and cache. A second stall on the page, a queued
+timeout or a reader error runs the writer immediately. The deferral is in memory only.
+After a restart, check the durable waiting rows again. Return when there is no work,
+before touching files or the network. If an input change can wake the job, use that wake
+instead of polling.
 
 ## Chat core and features
 
@@ -89,6 +95,11 @@ a feature module, at top level or inside a function. Each feature owns one wake;
 boot pass, and recovers missed work from durable rows. The pin freezes the core-to-feature
 imports that remain, and the reaction tokens, call shapes by which core still reaches a feature,
 with a residual count per core file.
+
+Two core modules import the feature `agent_stop`, because a stop must hold in the same step as the
+effect it prevents: `tmux_transport` checks it under the agent's lock around each key and each process
+start, and `store` reads it in the transaction that accepts a report, opens a session or closes one.
+Everything else reaches the guard through `Store.agents`, assembled at wiring.
 
 One temporary exception: the slow-send `send_late_binding` diagnostic keeps in-memory phase
 bookkeeping in `Ingest.hint` under the pane and lifecycle locks, in `Ingest._visit_stream` and
@@ -144,6 +155,11 @@ outside an existing writer transaction, and the same reviewed change names the c
 adds its group to `FEATURE_GROUPS`, as for `thread_ledger:ThreadLedger.write`.
 
 The heartbeat owns `desk_heartbeat:DeskHeartbeat.write` for native timer receipts, the silence notice and the fleet checks' state, evidence and notices. Fleet checks hold no writer caller of their own; the guidance check's write runs in that same transaction.
+
+The Codex guard owns `codex_guard:CodexGuard.write` for its transcript positions and stops. Its
+reads stay on the writer through that caller, because each follows what the guard wrote before;
+`agent.stop.list` uses the feature reader. Ingest only signals it, in memory. Of all core paths only
+the report of a Codex agent waits for a reading.
 
 The question guard owns `question_guard:QuestionGuard.write` for its bindings, decisions and handoff
 transfers in `kv`; a schedule's binding commits inside `WindowSchedule.schedule_insert`'s transaction.

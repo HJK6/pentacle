@@ -596,7 +596,7 @@ class _TokenTmux(PerNameTmux):
         target = Path(path); target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data); target.chmod(0o600)
 
-    async def new_session(self, name, command, cwd=None, env=None):
+    async def new_session(self, name, command, cwd=None, env=None, depends_on=()):
         self.nonce = str((env or {}).get("PENTACLE_SPAWN_NONCE") or "")
         self.creation_entered.set()
         await self.creation_release.wait()

@@ -64,7 +64,6 @@ def test_brief_sections_stay_bounded_and_use_stored_decision(tmp_path):
             with conn:
                 insert_lane_event(conn, "recent-decision", operation="update",
                                   update_kind="major_decision", happened=when)
-                tags.set_setting(conn, tags.FILING, "on")
                 for owed_id, spec, lane in (("owed-member", MEMBER, None),
                                             ("owed-lane-only", None, LANE),
                                             ("owed-sibling", OTHER, None),

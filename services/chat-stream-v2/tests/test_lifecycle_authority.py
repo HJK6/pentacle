@@ -773,7 +773,7 @@ class SpawnTmux(IdleTmux):
         super().__init__()
         self.created = 0
 
-    async def new_session(self, name, command, cwd=None, env=None):
+    async def new_session(self, name, command, cwd=None, env=None, depends_on=()):
         self.live.add(name)
         self.created += 1
 

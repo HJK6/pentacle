@@ -150,62 +150,77 @@ Every decision needs the current `finding`, integer `revision` and an
 
 | Action | Additional inputs and effect |
 |---|---|
-| `accept` | Supply `owner`, a measurable `objective`, a future `due` with offset and, for an operator review, the operator's `approval` reference. |
+| `accept` | Supply `owner`, a measurable `objective`, a future `due` with offset and, for an operator review, an authenticated operator decision with the matching `approval` key below. |
 | `link` | Prefer existing work. Otherwise reserve one `work` spec ID before creating work through the normal process. Reconcile that ID after interruption. Repeat with the current revision and `proof` of the link. The missing link remains visible until verified. |
 | `verify` | Supply boolean `passed`. Success requires later result evidence. For failure specify `next_action` and another `due`. A merge or delivery receipt alone cannot demonstrate impact. |
 | `dismiss` | Supply a `reason`. Linked work is unaffected. |
-| `reopen` | A verified regression needs a later observation. Reconsidering dismissal requires a new `approval` reference. |
+| `reopen` | A verified regression needs a later observation. Reconsidering dismissal requires fresh approval. For an operator review the authenticated operator supplies `reopen:<finding>:<revision>` as `approval`. |
 
 The desk checks the evidence behind references. Recording one grants no change
 authority. A private factual correction can cite its corrected publication and
 a subsequent check. Development and shipment promises stay in their existing
 systems. The worker never creates work or acquires publishing authority.
 
-## Output and cutover
+## Private reports and decision questions
 
-Enrollment defaults to `audience` equal to `private`. Private findings remain
-in restricted history. The desk receives one private batch notice and can
-inspect pending decisions. No thread is opened for a private or clean result.
-Changing the audience of a review is forbidden.
+A timely private review completes when its matching report and coverage are
+saved together. The desk sees new findings privately. No report opens a
+thread or sends a batch. A later question has its own deadline and cannot
+change the run result. An earlier required output keeps its original timeout
+and failure history, even if its receipt is recovered later.
 
-For an operator-facing review, the operator must supply `audience` equal to
-`operator` and the exact primary `composite` stream at initial enrollment. This
-creates no publishing grant. Before switching, verify the deployed proactive
-writer, the transactional destination check, the two thread settings
-`thread.legacy.cutoff` and `thread.append.v2.enabled`, and the rollback
-preimage. Keep the existing manual route while these prerequisites are missing.
-Before the first grant of an enrollment, an actionable result stays with
-the desk for manual handling. Its receipt starts with `manual:` and identifies
-the saved report. It proves intake only. Check manual delivery separately.
-The first grant requires earlier attempts, reports and missed intervals to
-be reconciled. Ownership is recorded at admission, so a delayed manual result
-cannot become an automated post. If intake finds an overdue publication,
-the run immediately fails with the pending key and coverage intact. It does
-not occupy the next scheduled run.
+Enrollment defaults to `private`. A restricted review cannot send questions.
+For operator decisions the authenticated operator enrolls with `audience` set
+to `operator` and the primary assistant's `composite`. Reconcile prior work
+first. Only after separate authorization may the operator use `grant` with
+the same `composite`, boolean `enabled` and `evidence`. Use false to revoke.
+Seat credentials never grant this permission. The legacy cutoff and protected
+Home switches must be on. A missing or changed Home blocks delivery.
 
-Only after separate release approval can the authenticated operator use
-`grant` with the original `composite`, boolean `enabled` and `evidence`.
-Use the same action with false to revoke. Even with seat operator equivalence
-enabled, a seat token cannot authorize publication. Once switched, revocation
-blocks fresh posts and leaves required output pending. Re-enrollment starts
-with no grant. Never use historical decisions, links or original observation
-references as later verification evidence. Whitespace around a reference
-does not change its identity.
+Only when the operator must decide, the current desk writes one focused
+question and the minimum supporting evidence. Omit unrelated findings and
+restricted details. Use a fresh request ID for each new operation.
 
-The daemon records pending output and accepted input coverage together. The
-desk inspects the retained batch through `findings` and requests `publish`
-with only the `run` ID in the data. A stable opening key binds the returned
-thread once. Recheck the canonical destination every time. The existing writer
-verifies public membership and lifecycle. A fresh reserved publication key
-also requires synchronous validation of enrollment, grant, actor, binding,
-body, tag and switch inside the insert transaction. An unavailable check
-aborts the write. Other keys and prior receipts retain the writer's existing
-behavior.
+```sh
+agent-orch schedule recurring review "$rule" publish --request-id "$request" \
+  --data '{"finding":"<id>","revision":1,"question":"Approve the count correction?","evidence":"Two records refer to the same entry.","due":"2030-01-01T12:00:00Z"}'
+```
 
-Reconcile an interrupted publish with the same run. The daemon checks the
-event, filing, stream and key before recording a receipt. A failed destination
-leaves one private reminder. Resolve the original destination or a verified
-same-audience merge. Never substitute a thread by title. A timeout leaves the
-run failed and its output pending. Recovery records the receipt without
-rerunning the worker or erasing the failure. On rollback, reconcile pending
-keys before returning publication to the previous producer.
+The daemon saves the exact message under `loop-review:<finding>:<revision>`
+before calling the existing protected assistant writer. The writer checks the
+current desk generation, enrollment, grant, audience, destination, revision,
+open choice and message in the insert transaction. An answer or dismissal
+cancels unsent intent. Operator acceptance requires authenticated operator
+authority and the exact choice key as `approval`. A discussion, message or
+free-form reference cannot substitute for that decision.
+
+Inspect `findings` for pending questions. To recover, retry with the same
+request and payload, or use a new request with just `finding` and `revision`.
+Either path checks the original event, content, audience and filing. A
+successor can recover a saved question without reconstructing its text.
+A failed delivery uses the existing private desk reminder. Never rerun a
+review to deliver a question. Only an operator request for discussion opens
+an ordinary thread through the normal workflow. Link by finding ID. Closing
+the discussion leaves the finding and future reviews intact.
+
+## Earlier deliveries and rollback
+
+Disable the old publisher and grants. An earlier batch or a `manual:` marker
+is evidence for its run only. It never answers a finding and never counts as
+its question, even if the batch names it. Each `grant`, also with `enabled`
+false, checks the earlier batches of finished runs. A verified batch gets its
+original receipt and a batch that was never filed is marked `unsent:`. The run
+keeps its result. Conflicting evidence stays pending and blocks removal.
+
+A finding from such a run is held until the authenticated operator confirms
+that it still needs a question. Compare what actually reached the operator,
+then include `reconcile` on `grant`. Dismiss a finding that needs none.
+
+```json
+{"finding":"<id>","revision":1}
+```
+
+Leave unknown cases held privately. A reopened finding is a new choice and
+needs no confirmation. Review the saved proof in the finding's `check`.
+Revoke the question grant before rollback, retain the additive
+records, verify one producer and keep legacy grants and automatic sends off.

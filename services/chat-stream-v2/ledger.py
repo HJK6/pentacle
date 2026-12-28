@@ -37,6 +37,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+import agent_stop
 from commit_wake import CommitWake
 from sessions import TITLE_SOURCE_PLACEHOLDER, VerbError, _finish_despite_cancel, public_report, public_usage
 from store import (
@@ -805,6 +806,12 @@ class Ledger:
                               report_id, spec_id=checkpoint["spec_id"],
                               deficiencies=checkpoint["deficiencies"], work_checkpoint=checkpoint)
 
+        reading = None
+        if self.store.agents.guard is not None:
+            try:
+                reading = await self.store.agents.guard.before_report(from_stream_id, report_id, generation)
+            except VerbError as exc:
+                raise self._error(exc.code, str(exc), report_id, reason=exc.extra.get("reason")) from exc
         routing_snapshot = await self._report_routing_snapshot(from_stream_id)
         durable_parent = await self._parent_of(from_stream_id)
         request_identity = {
@@ -873,6 +880,8 @@ class Ledger:
                 put_kwargs["status_context"] = {"checkpoint": checkpoint, "authenticated_generation": generation}
             if not announce:
                 put_kwargs["announce"] = False
+            if reading is not None:
+                put_kwargs["reading"] = reading
             if validated.completion_kind == "implementation_ready":
                 put_kwargs["qa_attestation_mode"] = self.qa_attestation_mode
             if advisor_variant:
@@ -906,6 +915,10 @@ class Ledger:
             if advisor_variant and exc.code in {"authority_retired", "authority_prepared"}:
                 raise self._error("advisor_rule_advisor_unverified", "live retained advisor required", report_id) from exc
             raise
+        except VerbError as exc:
+            if exc.code not in (agent_stop.NOT_ACCEPTED, agent_stop.TRY_AGAIN):
+                raise
+            raise self._error(exc.code, str(exc), report_id, reason=exc.extra["reason"]) from exc
         except ReportStatusRefusal as exc:
             command = f'agent-orch report --msg-id {raw_msg_id} --status done --result "$(cat report.json)"'
             raise self._error(exc.code, f"{exc} Use {command}", report_id,

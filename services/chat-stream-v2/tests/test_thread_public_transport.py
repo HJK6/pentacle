@@ -133,7 +133,7 @@ def test_actual_tmux_run_wrapper_keeps_barrier_after_owner_is_killed(tmp_path):
     service = Path(__file__).resolve().parents[1]
     owner = ("import asyncio,json,sys; from thread_public_transport import local_barrier; from tmux_transport import Tmux; "
              "store,claim,exe=sys.argv[1:]; claim=json.loads(claim); "
-             "exec('async def go():\\n async with local_barrier(store,claim):\\n  await Tmux(bin_path=exe).run(\\\"send-keys\\\", timeout=3)'); "
+             "exec('async def go():\\n async with local_barrier(store,claim):\\n  await Tmux(bin_path=exe).run(\\\"send-keys\\\", \\\"-t\\\", \\\"=lead:\\\", timeout=3)'); "
              "asyncio.run(go())")
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join((str(service), str(service.parent), env.get("PYTHONPATH", "")))

@@ -188,6 +188,30 @@ def test_one_delivery_scan_across_local_unrelated_write():
     asyncio.run(run())
 
 
+def test_first_build_loads_the_table_in_one_statement():
+    async def run():
+        store = Store()
+        store.start()
+        try:
+            await corpus(store)
+            statements = []
+            await store.submit(lambda c: c.set_trace_callback(statements.append))
+
+            def reads():
+                found = [sql.split(" ", 2)[1] for sql in statements if "FROM v2_tell_deliveries" in sql
+                         and sql.startswith(("SELECT sum(length(reply))", "SELECT tell_id,reply,json_extract"))]
+                statements.clear()
+                return [name.split(",")[0] for name in found]
+            await outcome(store, False)
+            assert reads() == ["sum(length(reply))", "tell_id"]
+            await write(store, "UPDATE v2_tell_deliveries SET reply=reply")
+            await outcome(store, False)
+            assert reads() == ["tell_id"], "only a new connection finds the table cold"
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
 def test_reuse_across_unrelated_writes_and_inventory(tmp_path, monkeypatch):
     async def run():
         path = str(tmp_path / "owned.db")

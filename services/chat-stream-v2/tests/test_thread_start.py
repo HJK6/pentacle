@@ -45,23 +45,18 @@ def test_empty_overview_only_advertises_public_start_when_authorized(tmp_path, m
 
     async def journey(h):
         await prepare(h)
-        await enable(h, "off")
         async with clients(h, tmp_path) as ((_, sender), (_, phone)):
             for device in (sender, phone):
                 async with operator(h, device) as client:
                     async def overview():
                         return await client.rpc("thread_ledger.thread.list", overview=True, include_context=True)
 
-                    assert "start_protocol" not in await overview()
-                    await enable(h)
                     available = await overview()
                     assert available.get("start_protocol") == "composite_v2", available
                     assert available["threads"] == []
                     assert "start_protocol" not in await client.rpc("thread_ledger.thread.list")
                     assert "start_protocol" not in await rpc(h, "thread.list", seat(h, SEAT_A), overview=True,
                                                              include_context=True)
-                    await enable(h, "off")
-                    assert "start_protocol" not in await overview()
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -73,17 +68,13 @@ def test_lost_first_reply_then_lookup_only(tmp_path, monkeypatch, mobile_first):
 
     async def journey(h):
         ledger, _ = await prepare(h)
-        await enable(h, "off")
         async with clients(h, tmp_path) as devices:
             actor, sender = devices[int(mobile_first)]
             _, reader = devices[int(not mobile_first)]
             async with operator(h, sender) as writer:
-                off = await writer.rpc(START, request_id=KEY, input=BODY)
-                assert off.get("error_code") == "thread_append_v2_disabled", off
                 missing = await writer.rpc(STATUS, request_id="before", original_request_id=KEY)
                 assert missing == dict(type=STATUS + ".ok", request_id="before",
                                        original_request_id=KEY, state="unknown")
-                await enable(h)
                 committed = asyncio.Event()
                 request = ledger.request
 
@@ -100,7 +91,6 @@ def test_lost_first_reply_then_lookup_only(tmp_path, monkeypatch, mobile_first):
             if mobile_first:
                 await ledger.write(lambda conn: archive_user(conn, tmp_path))
             ledger, filing = await restart(h, ledger)
-            await enable(h, "off")
             async with operator(h, reader) as peer:
                 status = await peer.rpc(STATUS, request_id="after", original_request_id=KEY)
                 assert status.get("state") == "saved", status

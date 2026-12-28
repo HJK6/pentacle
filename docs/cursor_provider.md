@@ -10,9 +10,8 @@ agent-orch spawn --provider cursor --model auto --effort default
 ```
 
 Only local seats and the one Cursor account signed in on the machine are
-supported. Cursor is not offered in New thread: threads need a provable final
-answer that only Claude and Codex transcripts give today. No Settings sign-in
-control is provided.
+supported. Cursor is not offered in New thread: threads take their answers
+from Claude and Codex transcripts only. No Settings sign-in control is provided.
 
 ## Set up on another machine
 
@@ -114,6 +113,62 @@ digits or spaces; otherwise, or when the read fails or times out, it reads
 `unknown`. The REPL writes the notice into the seat transcript, so a daemon
 restart replays it without showing it twice.
 
+## What the chat shows
+
+Five lines always show, on Web and phone and whatever is set for system rows:
+the plan notice, `Cursor turn failed` or the refusal below, `Cursor turn
+interrupted`, `Cursor chat identity mismatch` and `Cursor seat exited`.
+
+The phone shows turn times when **Show turn duration** is on. Web shows none.
+
+A turn ends with its answer and a turn time (`Worked for 13s`, or `Turn
+finished` when Cursor gives no duration), or with one of the last four lines. An
+answer that only repeats the last text is not shown twice; the turn time alone
+then ends the turn. Each end settles the messages the turn took up, so the chat
+can be closed. The answer alone settles nothing: Cursor writes its result and
+usage after it, and a chat closed in between would lose them. A queued message,
+or one still being answered, keeps the chat open. A message sent after an
+identity mismatch is refused and keeps nothing open.
+
+The REPL stores each message once, when its turn starts and before any output
+of that turn. Cursor's own echo of the message can be missing, late, empty or
+another text, so it is never stored. A message still queued when the seat exits
+or meets a foreign chat is stored then, before that notice.
+
+Every message has the time at which the REPL stored it. An older transcript
+without these times shows none. Replaying an older transcript never inserts
+turn summaries. Inserting one after a newer question could make that question
+look answered.
+
+### Upgrading an existing installation
+
+Before switching versions, list the open Cursor seats and their pending
+messages. Defer the Cursor upgrade while any seat of the previous version is
+open. A running pane keeps its original REPL across a service restart: its
+records carry no times and its finished turns get no turn time. The service
+then holds no proof that such a seat's message was answered, so an agent's
+close of it stays refused, also when its last turn did finish. The answer's
+text is never taken as that proof.
+
+To drain an idle seat of the previous version:
+
+1. In the seat's transcript, `<folder>/.cursor/sessions/<session>.jsonl`, find
+   for each operator message its `user` line and, after it, the `result` line
+   of the same turn or its `turn_failed` or `interrupted` record. Note the
+   message, both line numbers and the outcome.
+2. A message without such a line after it, a running turn, or a question
+   after the last result means the seat is not idle. Leave it open and defer
+   the upgrade.
+3. When every message has its outcome, the operator ends the seat: with
+   `/exit` in the chat, or by closing the chat on Web or phone. The REPL's
+   exit record ends the seat's turns, and the operator's own close is not
+   held back. An agent does not force the close.
+
+Resume a closed chat after the switch to use the new writer. Check that its
+stream and chat are unchanged, its transcript is new, and its previous messages
+still show above the new ones. Token totals start again with the new session. Follow the same drain before rolling back.
+Leave stored history untouched.
+
 ## Terminal and submission contract
 
 The pane runs the shipped Python REPL, preserving the standard seat identity and
@@ -128,6 +183,12 @@ Each admitted message immediately receives exactly one numbered receipt:
 ─ #1 done 1200 ms
 ›
 ```
+
+While a turn runs, the last line reads `Working (12s)`, followed by `› ` and the
+draft if there is one. It is renewed in place every second and goes when the
+turn ends. The daemon reads it as work, as it does for Codex. A draft of more
+than seven lines pushes it out of the lines the daemon reads; the seat then looks
+idle until the draft is sent or the turn ends.
 
 Input received while busy is queued and receives its receipt immediately.
 `▶ #n` marks a queued turn starting; it is never a new admission. Submission
@@ -158,7 +219,8 @@ A turn that Cursor refuses for plan or allowance (its `ActionRequiredError`
 class) shows exactly one notice: `Cursor refused this turn. The plan does not
 cover it or its allowance is used up.` The class is matched across split reads
 of Cursor's error output, and an accompanying error `result` record adds no
-second notice. Any other failed turn shows `Cursor turn failed`. Cursor's own
+second notice. Any other failed turn, also one that ends without a `result`,
+shows `Cursor turn failed`. Cursor's own
 error text is never copied: Cursor's error output is never stored, and the
 transcript keeps only the structural fields of a failed `result` (type,
 subtype, `is_error`, durations and token counts). The next turn works.
@@ -174,7 +236,10 @@ shows it. Resume reopens the closed seat on its original stream and the same
 Cursor chat; the stored launch binding supplies the chat id and folder, and no
 new chat is created. The reopened seat gets a new session id and transcript,
 which replace the stored ones, so an older id of the same stream is no longer
-accepted. The model is `--model` when given, else the stored one, else `auto`.
+accepted. Resume needs a seat the daemon still keeps, and the chat shows the
+earlier messages that are still in its live history. Token totals start again,
+as for other providers. The model is `--model` when given, else the stored one,
+else `auto`.
 Admission checks run as for a fresh start. The spawn key includes the resume
 id, so two different resumes never share a key and a retry of the same one
 returns the same seat while it is open. At most one live pane runs a given chat.
@@ -194,19 +259,24 @@ launch records both identities, the canonical seat folder, the model, the
 Python executable, the shipped REPL script and the exact transcript path. The
 REPL exclusively creates `<seat cwd>/.cursor/sessions/<session UUID>.jsonl`,
 mode 0600, writes its identity header and the plan record first, and fsyncs
-every appended JSON line. It never rewrites a file. Ingest requires the
-recorded Python/REPL pair at the pane PID, the expected header session/chat
-UUIDs, and the exact launch-bound regular file owned by the daemon user with
-mode 0600 and no symlink component below the seat folder.
+every appended JSON line. It never rewrites a file. Every record after the header
+carries `pentacle_at`, the UTC time it was stored. The REPL records each message
+itself, once, when its turn starts, and stores no `user` record that Cursor
+sends; an identity mismatch and the seat's exit record the messages still
+queued, before their notice.
+Ingest requires the recorded Python/REPL pair at the pane PID, the expected
+header session/chat UUIDs, and the exact launch-bound regular file owned by the
+daemon user with mode 0600 and no symlink component below the seat folder.
 
 Every turn resumes the bound chat. An unexpected `system/init.session_id`
 produces one identity-mismatch notice, stops the child, and refuses further
 prompts; close the seat rather than rebinding its chat.
 
 The normalizer emits user text, each assistant model flush, the final assistant
-segment unless it repeats the last flush, tool calls/results (linked by call id)
-and bounded notices. Token deltas render in the pane; thinking records remain
-transcript-only. Event identities use the session UUID and absolute source line
+segment unless it repeats the last flush, tool
+calls/results (linked by call id), one `turn-summary` for a successful `result`
+stamped by the REPL, and bounded notices. Token deltas render in the pane.
+Thinking records remain transcript-only. Event identities use the session UUID and absolute source line
 number, so a daemon restart replays without duplicate events, usage or notices,
 and the seat stays live under the same identity. Usage is described in
 [per-stream token accounting](usage_accounting.md).
@@ -219,8 +289,8 @@ Cursor command line used by the tests and the phone proof. It answers
 the recorded `cursor_auto.ndjson` and `cursor_tool.ndjson` streams with the chat
 id and prompt substituted. A prompt marker picks the turn: `[stub:tool]`,
 `[stub:slow]`, `[stub:plan]`, `[stub:plan-result]`, `[stub:error]`,
-`[stub:mismatch]`; any other prompt gets `OK <last word>`. Its state file and
-call log are in `$CURSOR_STUB_DIR`, else `<invoked path>.d`. Copy the stub to its
+`[stub:no-result]`, `[stub:silent]`, `[stub:mismatch]`; any other prompt gets
+`OK <last word>`. Its state file and call log are in `$CURSOR_STUB_DIR`, else `<invoked path>.d`. Copy the stub to its
 own folder, because admission resolves symlinks, and copy `cursor_auto.ndjson`
 and `cursor_tool.ndjson` beside it; or leave them in `tests/fixtures/` and name
 that folder in `state.json` as `{"fixtures": "<absolute path>"}`, as the

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import closing
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -14,6 +15,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -395,6 +397,12 @@ def activity(binding):
     return st.st_mtime, False
 
 
+def agent_stopped(database, stream_id):
+    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2)) as conn:
+        return conn.execute("SELECT 1 FROM v2_routing_integrity WHERE stream_id=? AND stop_cause IS NOT NULL "
+                            "AND lifted_at IS NULL", (stream_id,)).fetchone() is not None
+
+
 class Checker:
     def __init__(self, config, root):
         self.config = config
@@ -440,6 +448,11 @@ class Checker:
             name = binding["session_name"]
             marker = "[" + beat.splitlines()[0].split(" [", 1)[1].split("]", 1)[0] + "]"
             before = await tmux.capture_checked(name, timeout=2)
+            def refuse_stopped():
+                # Another program cannot share the service's lock, so it reads the stop directly before each key.
+                if agent_stopped(self.config["sessions_db"], binding["stream_id"]):
+                    raise AgentStopped
+
             async def checked(*args, **kwargs):
                 if args[0] in ("paste-buffer", "send-keys"):
                     await validate()
@@ -448,7 +461,9 @@ class Checker:
                         if busy or current != expected_activity:
                             raise ActivityChanged
                         await validate()
+                        refuse_stopped()
                         intent()
+                    refuse_stopped()
                 return await base(*args, **kwargs)
 
             tmux.run = checked
@@ -461,6 +476,8 @@ class Checker:
             return asyncio.run(perform())
         except ActivityChanged:
             return "active_or_unknown"
+        except AgentStopped:
+            return "agent_stopped"
         except (OSError, ImportError, KeyError, DependencyUnavailable):
             return "dependency_changed"
         except Exception:
@@ -504,6 +521,10 @@ class Checker:
 
 
 class ActivityChanged(Exception):
+    pass
+
+
+class AgentStopped(Exception):
     pass
 
 

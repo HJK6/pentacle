@@ -8,7 +8,6 @@ import pytest
 
 import handoff
 import thread_registry
-import thread_tags
 from main import assemble_server, assemble_sessions
 from sessions import VerbError
 from spawnctl import SpawnCtl
@@ -18,12 +17,10 @@ from test_lifecycle_continuity import HOST, SOURCE, Panes
 
 
 @asynccontextmanager
-async def daemon(path, panes, monkeypatch, *, fail=False, kinds=None):
+async def daemon(path, panes, monkeypatch, *, fail=False):
     store = Store(str(path))
     store.start()
     try:
-        if kinds is not None:
-            await store.put(thread_tags.KINDS, kinds)
         sessions = assemble_sessions(store, tmux=panes, local_host=HOST)
         ctl = SpawnCtl(store, sessions, tmux=panes)
         server = assemble_server(store=store, sessions=sessions, spawnctl=ctl, local_host=HOST)
@@ -123,15 +120,6 @@ async def test_interrupted_handoff_waits_for_healthy_restart(tmp_path, monkeypat
         assert reminder["state"] == "active"
         await ctl.reconcile_spawn_intents()
         assert await status(ctl) == final and panes.killed == ["source"]
-
-
-@pytest.mark.asyncio
-async def test_explicit_non_thread_kinds_allow_handoff(tmp_path, monkeypatch):
-    panes = Panes()
-    async with daemon(tmp_path / "db", panes, monkeypatch, fail=True, kinds="goal,lane") as env:
-        store, sessions, ctl, opened = env
-        msg = await prepare(store, sessions, opened)
-        assert (await ctl.spawn(msg, HOST))["handoff"]["state"] == "complete"
 
 
 @pytest.mark.asyncio

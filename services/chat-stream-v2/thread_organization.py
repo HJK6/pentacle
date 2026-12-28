@@ -236,8 +236,6 @@ def require_home_filing_scope(conn, ledger, identity, actor, generation, *, role
 
     if role not in {"desk", "seat"} or not generation or not thread_leads.seat_active(conn, actor, generation):
         raise ValueError("thread_ledger_unauthorized")
-    if tags.setting(conn, tags.APPEND_V2) != "on":
-        raise ValueError("thread_evolution_disabled")
     if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
         raise ValueError("thread_id_invalid")
     thread_home.require_ordinary(conn, identity)
@@ -377,7 +375,7 @@ def file_thread(conn, ledger, args, actor, generation, *, role):
     initial_only = "register_chat" in args or not registry.evolution_writes()
     if initial_only:
         # A zero sequence can only create the first filing or replay that placement.
-        if (role != "desk" or tags.setting(conn, tags.APPEND_V2) != "on"
+        if (role != "desk"
                 or type(args.get("expected_filing")) is not int or args["expected_filing"] != 0
                 or not args.get("home_lane") or args.get("linked_lanes", []) != []
                 or args.get("goal") is not None):
@@ -506,8 +504,7 @@ def desk_cleanup(conn, ledger, action, args, role, actor, generation):
     import thread_public_append
     import thread_record
 
-    if (role != "desk" or action not in lifecycle.LEGACY
-            or tags.setting(conn, tags.APPEND_V2) != "on"):
+    if role != "desk" or action not in lifecycle.LEGACY:
         raise ValueError("thread_evolution_disabled")
     allowed = thread_record.ENVELOPE | {"expected_revision", "reason", "ruling_message_id"}
     if action == "thread.park":

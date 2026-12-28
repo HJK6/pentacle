@@ -201,8 +201,6 @@ def _reason(conn, store, route, thread, acknowledged, now):
     import thread_tags as tags
 
     stream = route["stream_id"]
-    if "thread" not in tags.routing_kinds(conn):
-        return "kind_off"
     if tags.setting(conn, tags.LEAD_PUBLISH_MODE) != "reply":
         return "mode_off"
     if not store._strict_publication_state_conn(conn, stream)["enabled"]:
@@ -245,7 +243,7 @@ def check_notice(owner, conn, tell_id, delivery):
         row = conn.execute("SELECT * FROM v2_thread_lead_deliveries WHERE notice_id=?", (tell_id,)).fetchone()
         copy = None if row else copy_of(conn, tell_id)
         row = row or copy
-        if (not row or copy and copy["duty"] or "thread" not in tags.routing_kinds(conn)
+        if (not row or copy and copy["duty"]
                 or not thread_leads.lead_may_read(conn, *recipient, row["thread_id"])):
             stale()
         stream, key = row["stream_id"], row["message_id"]

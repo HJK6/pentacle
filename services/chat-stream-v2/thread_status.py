@@ -657,7 +657,7 @@ def _input_position(conn, row):
 
 
 def _message_count(conn, ledger, identity, actor, frontier, saved_at):
-    if frontier is None or tags.setting(conn, tags.FILING) != "on":
+    if frontier is None:
         return None
     try:
         current = _frontier(conn)

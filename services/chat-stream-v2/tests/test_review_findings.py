@@ -8,7 +8,7 @@ import pytest
 
 from test_recurring_fd_authority import fd_harness, B
 from test_recurring_retirement import C
-from test_review_runs import enrolled, history, set_next_due
+from test_review_runs import enrolled, history
 from window_schedule import _iso
 
 
@@ -65,6 +65,9 @@ def test_decision_verification_and_desk_change(tmp_path):
             assert (await invoke(h, rid, "accept", **data))["error_code"] == "generation_conflict"
             await h.bind(B, C)
             assert (await invoke(h, rid))["error_code"] == "not_authorized"
+            assert (await invoke(h, rid, finding=key))["error_code"] == "not_authorized"
+            assert (await invoke(h, rid, "dismiss", finding=key, revision=2, evidence="old desk",
+                                 reason="withdraw"))["error_code"] == "not_authorized"
             failed = await invoke(h, rid, "verify", C, finding=key, revision=2, passed=False,
                                   evidence="count still off", due=data["due"], next_action="Recount")
             assert failed["state"] == "accepted"
@@ -133,131 +136,38 @@ async def public_review(h):
     await change("enroll", position="first", checks=["changes"], evidence="review scope",
                  audience="operator", composite=h.composite.config.stream_id)
     await set_state("resume")
-    if hasattr(thread_tags, "APPEND_V2"):
-        for setting in (thread_tags.LEGACY_CUTOFF, thread_tags.APPEND_V2):
-            await h.ledger.request("setting.set", {"name": setting, "value": "on"}, OPERATOR)
-        await change("grant", enabled=True, evidence="fixture authorization", composite=h.composite.config.stream_id)
+    for setting in (thread_tags.LEGACY_CUTOFF, thread_tags.PROTECTED_HOME):
+        await h.ledger.request("setting.set", {"name": setting, "value": "on"}, OPERATOR)
+    await change("grant", enabled=True, evidence="fixture authorization", composite=h.composite.config.stream_id)
     return rid, change
+
+
+async def home(h):
+    import thread_home
+    import thread_tags
+    from test_thread_registry import OPERATOR
+
+    await h.ledger.request("setting.set", {"name": thread_tags.PROTECTED_HOME, "value": "on"}, OPERATOR)
+
+    def existing(c):
+        c.execute("BEGIN IMMEDIATE")
+        identity = thread_home.admit(c, h.ledger, h.composite.config.stream_id,
+                                     "operator:fixture", "fixture-open")
+        c.execute("""INSERT INTO v2_assistant_home_reviewed_opens
+            SELECT thread_id,sequence,'fixture-census' FROM v2_thread_events WHERE thread_id=?""", (identity,))
+        c.commit()
+        return identity
+    return await h.store.submit(existing)
+
+
+def ask(item, text="Approve the correction?", hours=1):
+    return dict(finding=item["finding"], revision=item["revision"], question=text,
+                evidence="Row B has two entries", due=_iso(datetime.now(timezone.utc) + timedelta(hours=hours)))
 
 
 async def publication_counts(h):
     return await h.store.read_feature(lambda c: tuple(c.execute("SELECT count(*) FROM " + table).fetchone()[0]
         for table in ("v2_threads","v2_assistant_composite_publications","v2_thread_tags","session_event_tail")))
-
-
-def test_publication_switch_and_receipt_recovery(tmp_path):
-    import thread_tags
-    async def go():
-        async with fd_harness(tmp_path) as h:
-            try:
-                rid, change = await public_review(h)
-                before = await publication_counts(h)
-                await observation(h, rid, items=[])
-                await h.surface.reconcile_reviews()
-                assert await publication_counts(h) == before
-                assert not await h.store.read_feature(lambda c: c.execute(
-                    "SELECT 1 FROM v2_outbound_notices WHERE kind='review_due'").fetchone())
-                run_id = await observation(h, rid)
-                pending = await invoke(h, rid)
-                if hasattr(thread_tags, "APPEND_V2"):
-                    assert pending["pending"][0]["run"] == run_id
-                else:
-                    assert not pending["pending"]
-                    assert (await history(h, rid))["runs"][0]["state"] == "completed"
-                result = await invoke(h, rid, "publish", run=run_id)
-                if not hasattr(thread_tags, "APPEND_V2"):
-                    assert result["error_code"] == "not_authorized"
-                    assert await publication_counts(h) == before
-                    return
-                assert result.get("event_id"), result
-                assert not (await invoke(h, rid))["pending"]
-                # Simulate reply loss after the event was filed and before local readback.
-                await h.write_fixture("UPDATE review_outputs SET receipt=NULL WHERE run=?", (run_id,))
-                await h.surface.initialize_reviews()
-                assert result["event_id"] == (await invoke(h, rid, "publish", run=run_id))["event_id"]
-                again = await observation(h, rid)
-                next_result = await invoke(h, rid, "publish", run=again)
-                assert result["thread_id"] == next_result["thread_id"]
-                assert (await publication_counts(h))[:3] == (1, 2, 2)
-            finally:
-                await h.composite.stop()
-    asyncio.run(go())
-
-
-@pytest.mark.parametrize("race", ["finish","defer","merge","audience","enrollment","desk","grant","cutoff"])
-def test_publication_revalidates_at_commit(tmp_path, monkeypatch, race):
-    from test_thread_lifecycle import decision
-    from test_thread_registry import command, OPERATOR
-    import thread_tags
-    async def go():
-        async with fd_harness(tmp_path) as h:
-            try:
-                rid, change = await public_review(h)
-                run = await observation(h, rid)
-                before = await publication_counts(h)
-                commit = h.store.commit_attachment_publication
-                previous_checker = getattr(h.ledger, "public_append_standing_checker", None)
-                hit = []
-                async def race_before_insert(*args):
-                    hit.append(True)
-                    source = await h.store.read_feature(lambda c: c.execute("SELECT thread FROM review_scopes").fetchone()[0])
-                    if race == "audience":
-                        h.ledger.public_append_standing_checker = lambda c, identity: identity == source
-                    elif race == "enrollment":
-                        await h.write_fixture("UPDATE review_rules SET enabled=0")
-                    elif race == "desk":
-                        await h.bind(B, C)
-                    elif race == "grant":
-                        await change("grant", enabled=False, composite=h.composite.config.stream_id, evidence="revoked")
-                    elif race == "cutoff":
-                        await h.ledger.request("setting.set", {"name":thread_tags.LEGACY_CUTOFF,"value":"off"},OPERATOR)
-                    elif race == "merge":
-                        auth = dict(token_verified=True, stream_id=B, session_generation=h.rows[B]["session_generation"])
-                        other = await command(h, "open", caller=auth, title="Survivor")
-                        other = await command(h, "show", other["thread_id"])
-                        await decision(h, race, source, race, survivor_id=other["thread_id"],
-                                       expected_survivor_revision=other["revision"])
-                    else:
-                        fields = {"due_at":"2099-01-01T00:00:00Z"} if race == "defer" else {"evidence":"finished"}
-                        await decision(h, race, source, race, **fields)
-                    return await commit(*args)
-                with monkeypatch.context() as patch:
-                    patch.setattr(h.store, "commit_attachment_publication", race_before_insert)
-                    reply = await asyncio.wait_for(invoke(h, rid, "publish", run=run), 6)
-                assert reply["type"].endswith(".error"), reply
-                assert bool(hit) == hasattr(thread_tags, "APPEND_V2")
-                after = await publication_counts(h)
-                assert after[1:3] == before[1:3]
-                assert await h.store.read_feature(lambda c: not c.execute(
-                    "SELECT 1 FROM session_event_tail WHERE json_extract(event_json,'$.text') LIKE 'Review findings%'").fetchone())
-                await h.surface.reconcile_reviews()
-                await h.surface.reconcile_reviews()
-                current = C if hit and race == "desk" else B
-                listing = await invoke(h, rid, actor=current)
-                assert len(listing["pending"]) == int(bool(hit))
-                if not hit:
-                    assert (await history(h, rid))["runs"][0]["receipt"].startswith("manual:")
-                assert await h.store.read_feature(lambda c: c.execute(
-                    "SELECT count(*) FROM v2_outbound_notices WHERE kind='review_due'").fetchone()[0]) == 1
-                if hit:
-                    # Only the fixture operator repairs the original authority or destination.
-                    if race in ("finish", "defer"):
-                        await decision(h, "reopen", listing["scope"]["thread"], "authorized-repair")
-                    elif race == "enrollment":
-                        await h.write_fixture("UPDATE review_rules SET enabled=1")
-                    elif race == "audience":
-                        h.ledger.public_append_standing_checker = previous_checker
-                    elif race == "grant":
-                        await change("grant", enabled=True, composite=h.composite.config.stream_id, evidence="restored")
-                    elif race == "cutoff":
-                        await h.ledger.request("setting.set", {"name":thread_tags.LEGACY_CUTOFF,"value":"on"},OPERATOR)
-                    result = await invoke(h, rid, "publish", actor=current, run=run)
-                    assert "event_id" in result, result
-                    assert (await invoke(h, rid, "publish", actor=current, run=run))["event_id"] == result["event_id"]
-                    assert (await publication_counts(h))[:3] == (2 if race=="merge" else 1,1,1)
-            finally:
-                await h.composite.stop()
-    asyncio.run(go())
 
 
 def test_verified_work_link_and_no_repeat_notification(tmp_path):
@@ -304,7 +214,7 @@ def test_housekeeping_fixture_remains_read_only(tmp_path):
     from test_thread_lifecycle import decision
     from test_thread_organization import lanes, LANE
     from test_thread_registry import command, configure, opened, tag, OPERATOR
-    from test_assistant_owed import ROOT, reply, owed
+    from test_assistant_owed import ROOT, UNFILED, reply, owed
 
     async def go(h, db):
         await configure(h)
@@ -313,7 +223,7 @@ def test_housekeeping_fixture_remains_read_only(tmp_path):
             tid = await opened(h, "One-off " + str(i))
             route = await h.route("query-" + str(i))
             await tag(h, "query-" + str(i), tid)
-            await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
+            await h.composite.publish(reply(h, route, **UNFILED), actor_stream_id=ROOT)
             return tid
 
         eligible = {await answered(i) for i in range(100)}
@@ -361,38 +271,6 @@ def test_housekeeping_fixture_remains_read_only(tmp_path):
     asyncio.run(replay_scan())
 
 
-def test_pending_publication_expires_without_rerunning_or_losing_coverage(tmp_path):
-    import thread_tags
-    async def go():
-        async with fd_harness(tmp_path) as h:
-            try:
-                rid, change = await public_review(h)
-                run = await observation(h, rid)
-                await set_next_due(h, rid, datetime.now(timezone.utc) + timedelta(days=1))
-                await h.surface.initialize_reviews()
-                await h.surface.reconcile_reviews(datetime.now(timezone.utc) + timedelta(hours=1))
-                info = await history(h, rid)
-                assert info["config"]["position"] == run
-                if not hasattr(thread_tags, "APPEND_V2"):
-                    assert info["runs"][0]["state"] == "completed"
-                    assert not (await invoke(h, rid))["pending"]
-                    assert (await invoke(h, rid, "publish", run=run))["error_code"] == "not_authorized"
-                    return
-                assert info["runs"][0]["reason"] == "publication_timeout"
-                assert (await invoke(h,rid))["pending"][0]["run"] == run
-                receipt = await invoke(h, rid, "publish", run=run)
-                if hasattr(thread_tags, "APPEND_V2"):
-                    assert receipt.get("event_id")
-                    assert not (await invoke(h,rid))["pending"]
-                else:
-                    assert receipt["error_code"] == "not_authorized"
-                assert (await history(h, rid))["runs"][0]["state"] == "failed"
-                assert not h.spawn.calls
-            finally:
-                await h.composite.stop()
-    asyncio.run(go())
-
-
 def test_cross_scope_link_and_replay_rejected_atomically(tmp_path):
     async def go():
         async with fd_harness(tmp_path) as h:
@@ -414,14 +292,321 @@ def test_cross_scope_link_and_replay_rejected_atomically(tmp_path):
     asyncio.run(go())
 
 
+async def inaccessible_home(h, target, race, survivor):
+    """An ordinary lifecycle command is refused. Model an invalid persisted state separately."""
+    import thread_lifecycle
+    import thread_registry
+    from test_thread_registry import command
+
+    operation = {"finish": "finished", "merge": "merged", "defer": "parked"}[race]
+    fields = {"finish": {"evidence": "completed"},
+              "defer": {"due_at": "2099-01-01T00:00:00Z", "retains_staffing": True},
+              "merge": {"survivor_id": survivor}}[race]
+    revision = await h.store.read_feature(lambda c: c.execute(
+        "SELECT max(sequence) FROM v2_thread_events WHERE thread_id=?", (target,)).fetchone()[0])
+    if survivor:
+        alternative = await command(h, "show", survivor)
+        assert alternative["state"] == "open"
+        fields["expected_survivor_revision"] = alternative["revision"]
+    with pytest.raises(ValueError, match="thread_not_found"):
+        await command(h, race, target, request_id=race, expected_revision=revision,
+                      reason="Operator decision", **fields)
+
+    def inject(c):
+        with c:
+            seq = c.execute("""INSERT INTO v2_thread_events(thread_id,operation,actor,created_at)
+                VALUES (?,?,'operator:fixture',?)""", (target, operation, _iso(datetime.now(timezone.utc)))).lastrowid
+            c.execute("INSERT INTO v2_thread_lifecycle_events(sequence,decision_json,survivor_id) VALUES(?,?,?)",
+                      (seq, json.dumps(dict(action="thread." + race, **fields)), survivor))
+            if survivor:
+                assert thread_registry.canonical_thread_id(c, target) == survivor
+            if race == "defer":
+                assert thread_lifecycle.scheduled_deferral(c, target)
+            return seq
+    return await h.store.submit(inject)
+
+
+@pytest.mark.parametrize("race", ["finish", "defer", "merge", "audience", "enrollment", "desk", "grant", "cutoff"])
+def test_publication_revalidates_at_commit(tmp_path, monkeypatch, race):
+    import thread_tags
+    from test_thread_registry import OPERATOR, opened
+
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            try:
+                rid, change = await public_review(h)
+                target = await home(h)
+                survivor = await opened(h, "Eligible alternative") if race == "merge" else None
+                await observation(h, rid)
+                item, = (await invoke(h, rid))["findings"]
+                data = ask(item)
+                before = await publication_counts(h)
+                commit = h.store.commit_attachment_publication
+                stream = h.composite.config.stream_id
+                current = C if race == "desk" else B
+                hit = []
+                injected = None
+
+                async def cutoff(value):
+                    await h.ledger.request("setting.set", {"name": thread_tags.LEGACY_CUTOFF, "value": value}, OPERATOR)
+
+                async def intervene(*args):
+                    nonlocal injected
+                    if race in ("finish", "merge", "defer"):
+                        injected = await inaccessible_home(h, target, race, survivor)
+                    elif race == "audience":
+                        patch.setattr(h.ledger, "public_append_standing_checker",
+                                      lambda c, identity: identity == target, raising=False)
+                    elif race == "desk":
+                        await h.bind(B, C)
+                    elif race == "grant":
+                        await change("grant", enabled=False, composite=stream, evidence="revoked")
+                    elif race == "enrollment":
+                        await h.write_fixture("UPDATE review_rules SET enabled=0")
+                    else:
+                        await cutoff("off")
+                    hit.append(True)
+                    return await commit(*args)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(h.store, "commit_attachment_publication", intervene)
+                    reply = await asyncio.wait_for(invoke(h, rid, "publish", **data), 6)
+                assert hit == [True] and reply["type"].endswith(".error"), reply
+                pending, = (await invoke(h, rid, actor=current))["pending"]
+                key = pending["publication"]
+                assert pending["receipt"] is None and pending["target"] == target
+                assert pending["message"] == data["question"] + "\n\n" + data["evidence"]
+                if survivor:
+                    # Neither following the survivor nor trying another thread is permitted.
+                    assert (await invoke(h, rid, "publish", **data))["type"].endswith(".error")
+                if race == "desk":
+                    assert (await invoke(h, rid, "publish", **data))["error_code"] == "not_authorized"
+                for _ in range(2):
+                    await h.surface.reconcile_reviews()
+                assert (await publication_counts(h))[:3] == before[:3]
+
+                async def raw_events():
+                    return await h.store.read_feature(lambda c: c.execute(
+                        "SELECT count(*) FROM session_event_tail WHERE json_extract(event_json,'$.text')=?",
+                        (pending["message"],)).fetchone()[0])
+                assert await raw_events() == 0
+                retained, = (await invoke(h, rid, actor=current))["pending"]
+                assert retained == pending
+                notices = await h.store.read_feature(lambda c: [tuple(r) for r in c.execute(
+                    """SELECT recipient_stream_id,json_extract(metadata,'$.recipient_generation')
+                        FROM v2_outbound_notices WHERE kind='review_due' AND episode_id=?""", ("output-" + key,))])
+                assert notices == [(current, h.rows[current]["session_generation"])]
+                if injected:
+                    # No wake or implicit reopen. Restore only the fixture's original state.
+                    assert await h.store.read_feature(lambda c: c.execute(
+                        "SELECT max(sequence) FROM v2_thread_events WHERE thread_id=?", (target,)).fetchone()[0]) == injected
+                    await h.write_fixture("DELETE FROM v2_thread_lifecycle_events WHERE sequence=?", (injected,))
+                    await h.write_fixture("DELETE FROM v2_thread_events WHERE sequence=?", (injected,))
+                elif race == "enrollment":
+                    await h.write_fixture("UPDATE review_rules SET enabled=1")
+                elif race == "grant":
+                    await change("grant", enabled=True, composite=stream, evidence="restored")
+                elif race == "cutoff":
+                    await cutoff("on")
+                result = await invoke(h, rid, "publish", current, **data)
+                assert result["thread_id"] == target and result["publication_key"] == key
+                assert (await invoke(h, rid, "publish", current, **data))["event_id"] == result["event_id"]
+                info = await invoke(h, rid, actor=current)
+                assert not info["pending"] and not info["scope"]["automated"] and not info["scope"]["granted"]
+                assert await raw_events() == 1
+                assert (await publication_counts(h))[:3] == (before[0], before[1] + 1, before[2] + 1)
+            finally:
+                await h.composite.stop()
+    asyncio.run(go())
+
+
+def test_publication_switch_and_receipt_recovery(tmp_path):
+    import thread_tags
+
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            try:
+                rid, _ = await public_review(h)
+                target = await home(h)
+                before = await publication_counts(h)
+                await observation(h, rid, items=[])
+                await h.surface.reconcile_reviews()
+                assert await publication_counts(h) == before
+                assert not await h.store.read_feature(lambda c: c.execute(
+                    "SELECT 1 FROM v2_outbound_notices WHERE kind='review_due'").fetchone())
+                events = set()
+                for index in range(2):
+                    run = await observation(h, rid)
+                    info = await invoke(h, rid)
+                    assert not info["pending"]
+                    item, = [r for r in info["findings"] if r["run"] == run]
+                    data = ask(item, f"Approve correction {index}?")
+                    if not index:
+                        await h.write_fixture("UPDATE kv SET v=? WHERE k=?", ("off", thread_tags.LEGACY_CUTOFF))
+                        assert (await invoke(h, rid, "publish", **data))["error_code"] == "invalid_transition"
+                        assert await publication_counts(h) == before
+                        await h.write_fixture("UPDATE kv SET v=? WHERE k=?", ("on", thread_tags.LEGACY_CUTOFF))
+                    sent = await invoke(h, rid, "publish", **data)
+                    assert sent["thread_id"] == target
+                    events.add(sent["event_id"])
+                    await h.write_fixture("UPDATE review_questions SET receipt=NULL,recorded=NULL WHERE finding=?",
+                                          (item["finding"],))
+                    await h.surface.initialize_reviews()
+                    again = await invoke(h, rid, "publish", **data)
+                    assert again["event_id"] == sent["event_id"] and again["thread_id"] == target
+                    assert not (await invoke(h, rid))["pending"]
+                assert len(events) == 2
+                assert (await publication_counts(h))[:3] == (1, 2, 2)
+            finally:
+                await h.composite.stop()
+    asyncio.run(go())
+
+
+async def prior_output(h, rid, target, *, filed=True):
+    """Model the original batch using an actual prior desk filing, never the retired sender."""
+    from review_runs import instant, stamp
+    from test_review_runs import set_next_due
+
+    await set_next_due(h, rid, datetime.now(timezone.utc) + timedelta(days=1))
+    run = await observation(h, rid)
+    item, = (await invoke(h, rid))["findings"]
+    row, = (await history(h, rid))["runs"]
+    key = "earlier-" + run
+    text = "Choose? [" + item["finding"] + "]"
+    event, saved = None, None
+    if filed:
+        sent = await h.composite.publish(dict(type="assistant.publish", request_id=key,
+            composite_stream_id=h.composite.config.stream_id, publish_kind="prose", message=text,
+            note_type="result", ref="report:" + row["report"], tags=["thread:" + target],
+            _auth_context=await h.context()), actor_stream_id=B)
+        event = str(sent["event_id"])
+        saved = await h.store.read_feature(lambda c: c.execute(
+            "SELECT created_at FROM v2_assistant_composite_publications WHERE publication_key=?", (key,)).fetchone()[0])
+        saved = stamp(instant(saved))
+    await h.write_fixture("""UPDATE review_outputs SET receipt=NULL,recorded=NULL,
+        target=?,publication=?,message=? WHERE run=?""", (target, key, text, run))
+    await h.write_fixture("UPDATE review_runs SET state='running',finished=NULL WHERE run=?", (run,))
+    return row, item, key, text, event, saved
+
+
+@pytest.mark.parametrize("case", ["timely", "late", "remove", "retire", "manual"])
+def test_output_ownership_and_receipt_clock(tmp_path, case):
+    from review_runs import instant, stamp
+    from sessions import VerbError
+    from test_recurring_schedule import operator_message
+
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            try:
+                rid, change = await public_review(h)
+                target = await home(h)
+                stream = h.composite.config.stream_id
+                if case in ("retire", "manual"):
+                    await h.surface.recurring_pause(operator_message("schedule.recurring.pause", recurring_id=rid))
+                    await change("retire")
+                    if case == "retire":
+                        with pytest.raises(VerbError, match="enroll"):
+                            await change("grant", enabled=True, evidence="stale", composite=stream)
+                        assert not (await invoke(h, rid))["scope"]["questions_enabled"]
+                        return
+                    await change("enroll", position="first", checks=["changes"], evidence="baseline",
+                                 audience="operator", composite=stream)
+                    run = await observation(h, rid)
+                    await h.write_fixture("UPDATE review_outputs SET receipt='manual:'||receipt WHERE run=?", (run,))
+                    await change("grant", enabled=True, composite=stream, evidence="new questions only")
+                    assert (await invoke(h, rid, "publish", run=run))["error_code"] == "invalid_request"
+                    info = await invoke(h, rid)
+                    assert not info["pending"] and not info["scope"]["automated"]
+                    assert (await invoke(h, rid, "publish", **ask(info["findings"][0])))["error_code"] == "invalid_transition"
+                    row, = (await history(h, rid))["runs"]
+                    assert row["state"] == "completed" and row["receipt"] == "manual:" + row["report"]
+                    assert (await publication_counts(h))[:3] == (1, 0, 0)
+                    return
+                row, _, key, _, event, saved = await prior_output(h, rid, target, filed=case != "remove")
+                if case == "remove":
+                    # A terminal run leaves the unreceipted output as the sole deletion fence.
+                    await h.write_fixture("UPDATE review_runs SET state='failed' WHERE run=?", (row["run"],))
+                    with pytest.raises(VerbError, match="reconcile"):
+                        await h.surface.recurring_delete(operator_message("schedule.recurring.delete", recurring_id=rid))
+                    assert (await h.row(rid))["state"] == "active"
+                    pending, = (await invoke(h, rid))["pending"]
+                    assert pending["publication"] == key and pending["run"] == row["run"]
+                    return
+                # The event lands one microsecond before the boundary, or exactly at it.
+                deadline = instant(saved) + timedelta(microseconds=1 if case == "timely" else 0)
+                start = deadline - timedelta(seconds=row["finish_s"])
+                await h.write_fixture("UPDATE review_runs SET started=? WHERE run=?", (stamp(start), row["run"]))
+                await h.surface.initialize_reviews()
+                for _ in range(2):
+                    await h.surface.reconcile_reviews(datetime.now(timezone.utc) + timedelta(hours=2))
+                result, = (await history(h, rid))["runs"]
+                assert result["state"] == ("completed" if case == "timely" else "failed")
+                assert result["reason"] == (None if case == "timely" else "publication_timeout")
+                assert result["receipt"] == event and result["finished"] == saved
+                assert await h.store.read_feature(lambda c: c.execute(
+                    "SELECT recorded FROM review_outputs WHERE publication=?", (key,)).fetchone()[0]) == saved
+                assert not (await invoke(h, rid))["pending"]
+                assert (await publication_counts(h))[:3] == (1, 1, 1)
+                assert not h.spawn.calls
+            finally:
+                await h.composite.stop()
+    asyncio.run(go())
+
+
+def test_pending_publication_expires_without_rerunning_or_losing_coverage(tmp_path):
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            try:
+                rid, change = await public_review(h)
+                target = await home(h)
+                row, item, key, text, event, _ = await prior_output(h, rid, target)
+                # Without the original target the filing cannot yet be verified.
+                await h.write_fixture("UPDATE review_outputs SET target=NULL WHERE run=?", (row["run"],))
+                await h.surface.initialize_reviews()
+                await h.surface.reconcile_reviews(datetime.now(timezone.utc) + timedelta(seconds=row["finish_s"] + 1))
+                info = await history(h, rid)
+                failed, = info["runs"]
+                assert info["config"]["position"] == row["run"]
+                assert failed["state"] == "failed" and failed["reason"] == "publication_timeout"
+                assert failed["receipt"] is None
+                pending, = (await invoke(h, rid))["pending"]
+                assert pending["run"] == row["run"] and pending["publication"] == key
+                await h.write_fixture("UPDATE review_outputs SET target=? WHERE run=?", (target, row["run"]))
+                await change("grant", enabled=True, composite=h.composite.config.stream_id, evidence="original filing")
+                await h.surface.reconcile_reviews()
+                info = await history(h, rid)
+                recovered, = info["runs"]
+                assert info["config"]["position"] == recovered["covered_through"] == row["run"]
+                assert recovered["receipt"] == event and recovered["finished"] == failed["finished"]
+                assert recovered["state"] == "failed" and recovered["reason"] == "publication_timeout"
+                assert not (await invoke(h, rid))["pending"]
+                assert (await publication_counts(h))[:3] == (1, 1, 1)
+                assert not h.spawn.calls
+            finally:
+                await h.composite.stop()
+    asyncio.run(go())
+
+
 def test_cli_to_daemon_review_decision(tmp_path):
+    cli_review(tmp_path, question=False)
+
+
+def test_cli_to_daemon_review_question(tmp_path):
+    cli_review(tmp_path, question=True)
+
+
+def cli_review(tmp_path, question):
     from main import assemble_server
     import os
     from pathlib import Path
     import sys
     async def go():
         async with fd_harness(tmp_path) as h:
-            rid = await enrolled(h)
+            if question:
+                rid, _ = await public_review(h)
+                target = await home(h)
+            else:
+                rid = await enrolled(h)
             await observation(h, rid)
             server = assemble_server(host="127.0.0.1", port=0, store=h.store,
                                      sessions=h.sessions, local_host="fixture-node")
@@ -448,6 +633,12 @@ def test_cli_to_daemon_review_decision(tmp_path):
                         await proc.communicate()
             try:
                 first, = (await command("findings"))["findings"]
+                if question:
+                    args = ("publish", "--data", json.dumps(ask(first)), "--request-id", str(uuid.uuid4()))
+                    sent = await command(*args)
+                    assert sent["thread_id"] == target
+                    assert (await command(*args))["event_id"] == sent["event_id"]
+                    assert (await publication_counts(h))[:2] == (1, 1)
                 args = ("dismiss", "--data", json.dumps(dict(finding=first["finding"], revision=1,
                         reason="duplicate", evidence="original correction")), "--request-id", str(uuid.uuid4()))
                 assert (await command(*args))["state"] == "dismissed"
@@ -455,59 +646,8 @@ def test_cli_to_daemon_review_decision(tmp_path):
                 assert not (await command("history"))["issues"]
             finally:
                 await server.close()
-    asyncio.run(go())
-
-
-@pytest.mark.parametrize("case", ["timely", "late", "remove", "retire", "manual"])
-def test_output_ownership_and_receipt_clock(tmp_path, case):
-    import thread_tags
-    from sessions import VerbError
-    from test_recurring_schedule import operator_message
-
-    async def go():
-        async with fd_harness(tmp_path) as h:
-            try:
-                rid, change = await public_review(h)
-                composite = h.composite.config.stream_id
-                switched = hasattr(thread_tags, "APPEND_V2")
-                if switched and case == "manual":
-                    await h.surface.recurring_pause(operator_message("schedule.recurring.pause", recurring_id=rid))
-                    await change("retire")
-                    await change("enroll", position="first", checks=["changes"], evidence="baseline",
-                                 audience="operator", composite=composite)
-                if case == "retire":
-                    await h.surface.recurring_pause(operator_message("schedule.recurring.pause", recurring_id=rid))
-                    await change("retire")
-                    with pytest.raises(VerbError, match="enroll"):
-                        await change("grant", enabled=True, evidence="invalid", composite=composite)
-                    return
-                run = await observation(h, rid)
-                if case == "manual" or not switched:
-                    if switched:
-                        await change("grant", enabled=True, evidence="switch", composite=composite)
-                    assert (await invoke(h, rid, "publish", run=run))["error_code"] == "not_authorized"
-                    assert not (await invoke(h,rid))["pending"]
-                    assert (await history(h,rid))["runs"][0]["state"] == "completed"
-                    return
-                if case == "remove":
-                    with pytest.raises(VerbError, match="reconcile"):
-                        await h.surface.recurring_delete(operator_message("schedule.recurring.delete", recurring_id=rid))
-                    return
-                if case == "late":
-                    await h.write_fixture("UPDATE review_runs SET started='2000-01-01T00:00:00Z'")
-                assert (await invoke(h, rid, "publish", run=run)).get("event_id")
-                if case == "timely":
-                    await set_next_due(h, rid, datetime.now(timezone.utc) + timedelta(days=1))
-                    await h.write_fixture("UPDATE review_outputs SET receipt=NULL,recorded=NULL")
-                    await h.write_fixture("UPDATE review_runs SET state='running',finished=NULL")
-                    await h.surface.initialize_reviews()
-                    await h.surface.reconcile_reviews(datetime.now(timezone.utc)+timedelta(hours=2))
-                row = (await history(h, rid))["runs"][0]
-                assert row["state"] == ("failed" if case == "late" else "completed")
-                assert not (await invoke(h, rid))["pending"]
-                assert (await publication_counts(h))[1] == 1
-            finally:
-                await h.composite.stop()
+                if question:
+                    await h.composite.stop()
     asyncio.run(go())
 
 
@@ -529,8 +669,6 @@ def test_result_due_uses_report_time_and_concurrent_decisions(tmp_path):
 
 @pytest.mark.parametrize("equivalent", [True, False])
 def test_verified_stream_token_cannot_issue_operator_grant(tmp_path, equivalent):
-    import thread_tags
-
     async def go():
         async with fd_harness(tmp_path) as h:
             try:
@@ -542,10 +680,8 @@ def test_verified_stream_token_cannot_issue_operator_grant(tmp_path, equivalent)
                 assert (await invoke(h, rid, actor=C))["error_code"] == "not_authorized"
                 run = await observation(h, rid)
                 reply = await invoke(h, rid, "publish", run=run)
-                if hasattr(thread_tags, "APPEND_V2"):
-                    assert reply.get("event_id"), reply
-                else:
-                    assert reply["error_code"] == "not_authorized"
+                assert reply["error_code"] == "invalid_request"
+                assert (await publication_counts(h))[1] == 0
             finally:
                 await h.composite.stop()
     asyncio.run(go())

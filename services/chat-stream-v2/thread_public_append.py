@@ -410,8 +410,6 @@ def _eligible_lead(conn, ledger, current):
         raise ValueError("thread_public_append_remote_deferred")
     if (_seat_conn(conn, lead["stream_id"]) or {}).get("provider") not in {"codex", "claude"}:
         raise ValueError("thread_public_append_provider_unsupported")
-    if tags.setting(conn, tags.FILING) != "on":
-        raise ValueError("thread_public_append_filing_disabled")
     return lead
 
 

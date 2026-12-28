@@ -231,7 +231,7 @@ def _coverage(conn):
     """Whether every admitted operator input has been filed. Without that, silence is not proven."""
     from thread_status import _frontier
 
-    if tags.setting(conn, tags.FILING) != "on" or (current := _frontier(conn)) is None:
+    if (current := _frontier(conn)) is None:
         return False
     positions = dict(conn.execute("""SELECT source,position FROM v2_thread_filing_state
         WHERE subject_stream='' AND subject_id=''"""))

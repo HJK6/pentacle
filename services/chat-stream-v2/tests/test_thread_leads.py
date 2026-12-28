@@ -9,7 +9,7 @@ import thread_tags as tags
 from test_assistant_owed import ASSISTANT, ROOT, auth
 from test_thread_brief import OPERATOR
 from test_thread_publish_tags import run
-from test_thread_registry import BASE, command, configure, opened, timeline
+from test_thread_registry import command, configure, opened, timeline
 from test_thread_tags import ADVISOR, OTHER
 
 NEXT = "fixture-root:next"
@@ -197,7 +197,7 @@ def test_eligibility_transfer_and_handoff_proof(tmp_path):
     run(tmp_path, body)
 
 
-def test_access_advisor_and_switch(tmp_path):
+def test_access_and_advisor(tmp_path):
     async def body(h):
         await configure(h)
         one, two = await opened(h, "One"), await opened(h, "Two")
@@ -224,14 +224,6 @@ def test_access_advisor_and_switch(tmp_path):
             for action in ("lead.set", "lead.clear"):
                 with pytest.raises(ValueError, match=DENIED):
                     await command(h, action, one, stream=ADVISOR, caller=caller)
-        await configure(h, BASE)
-        for caller in (OPERATOR, auth(h)):
-            for action in ("lead.set", "lead.clear"):
-                with pytest.raises(ValueError, match="^thread_disabled$"):
-                    await command(h, action, one, stream=OTHER, caller=caller)
-        for caller in (OPERATOR, lead, advisor, auth(h)):
-            await check_reads(h, one, caller, error="^thread_disabled$")
-        await configure(h)
         assert await timeline(h, one) == before
         await check_reads(h, one, lead)
     run(tmp_path, body)

@@ -27,7 +27,9 @@ table blocks too. The existing owner-controlled
 `deploy/nightly-soak/run-nightly-soak.sh` retains the existing 01:00 host-local
 plist. Local `~/.pentacle/nightly-soak/config.zsh` sets `CHECKOUT` to the deployed
 runtime checkout and `MEMORY_ROOT` to the publisher scripts. Python and tools
-are derived from that same checkout, not a frozen soak/tools checkout. Existing
+are derived from that same checkout, not a frozen soak/tools checkout. The wrapper
+drops every `PENTACLE_` and `AGENT_ORCH_` variable of the calling shell first, so
+set what the job needs in that config file. Existing
 receipt retention, reporting and bounded cleanup are preserved. No installed
 service is started or restarted by these checks.
 

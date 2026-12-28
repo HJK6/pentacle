@@ -58,6 +58,7 @@ from prockill import canonical_start
 from session_summary import SUMMARY_TAIL_LIMIT, apply_message_summary, apply_tool_summary
 from daemon_identity import SCHEMA_VERSION
 
+import agent_stop
 import attachment_locks
 import store_exchange
 import store_attachments
@@ -82,6 +83,7 @@ from store_assistant_binding import (
 )
 from assistant_lane_rulings import RULING_REQUESTS_DDL, ASSISTANT_LANE_OWNERSHIP_DDL, RULING_AUDIT_DDL
 from voice_answers import VOICE_ANSWER_ACKS_DDL, VOICE_ANSWER_BINDINGS_DDL, VoiceAnswersStoreMixin
+import store_attachments as operator_documents
 import store_consent as consent
 from store_qa import QaStoreMixin, SpecInputsUnavailable, spec_binding_source
 from store_exchange import ExchangeStoreMixin
@@ -1030,7 +1032,7 @@ def _unstamped_materialized_send_display(conn, target, digest, event):
     from tell_proof import _send_occurrence_group
 
     text = event["text"]
-    image_input = text.startswith("Look at the image file")
+    image_input = operator_documents.starts_sentence(text)
     voice_input = "\n<voice-context-v1>\n" in text
     summary_input = has_summary_request(text)
     if not (image_input or voice_input or summary_input):
@@ -1694,7 +1696,7 @@ class _ProviderExposure(NamedTuple):
 
 def _materialization_syntax(wire):
     return isinstance(wire, str) and (
-        "Look at the image file" in wire or "\n<voice-context-v1>\n" in wire or has_summary_request(wire)
+        operator_documents.contains_sentence(wire) or "\n<voice-context-v1>\n" in wire or has_summary_request(wire)
     )
 
 
@@ -1705,8 +1707,7 @@ def _private_provider_spans(wires):
     for wire in wires:
         body = strip_peer_delivery(wire)
         fragments.add(body)
-        if image := re.match(r"Look at the image files? at (.+?), then respond to the user's message[.:]",
-                             body, re.DOTALL):
+        if image := operator_documents.SENTENCE_RE.match(body):
             fragments.add(image[0])
             for path in image[1].split(", "):
                 fragments.add(path)
@@ -1846,14 +1847,15 @@ def _materialized_wire_rows(conn, target, scope, *, wire=None, digest=None, stam
             continue
         public = _send_receipt_row(row, include_attachments=True, include_display_text=True)
         voice = normalize_send_meta(meta).get("voice", {}).get("context_v1")
-        if not ((public.get("attachments") and body.startswith("Look at the image file"))
+        if not ((public.get("attachments") and operator_documents.starts_sentence(body))
                 or (voice is not None and "\n<voice-context-v1>\n" in body)
                 or ("_summary_request" in meta and has_summary_request(body))):
             continue
         if public.get("attachments"):
             try:
-                public["attachments"] = validate_send_attachments(public["attachments"])
-            except AttachmentValidationError:
+                public["attachments"] = operator_documents.validate_stored(
+                    public["attachments"], validate_send_attachments)
+            except (AttachmentValidationError, operator_documents.DocumentError):
                 public["attachments"] = []
         pair = _send_pair(row)
         if pair not in lifecycles:
@@ -1873,6 +1875,12 @@ def _materialized_wire_rows(conn, target, scope, *, wire=None, digest=None, stam
     return matches
 
 
+def _send_for_wire(conn, target, wire):
+    from message_envelopes import strip_peer_delivery
+    return history_query(conn, "SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND wire_digest=? LIMIT 1",
+                         (target, _send_wire_digest(strip_peer_delivery(wire))), receipt_stream=target).fetchone() is not None
+
+
 def _contained_materialization_wires(conn, target, scope, source):
     """Find complete private wires in an unsplit input without granting proof."""
     rows = history_query(conn,
@@ -1881,7 +1889,7 @@ def _contained_materialization_wires(conn, target, scope, source):
         "AND json_extract(meta_json,'$._input_proof.proof_session_created_at')=? "
         "AND json_extract(meta_json,'$._input_proof.proof_generation')=? "
         f"AND instr(?,{RECEIPT_PROOF_WIRE})>0 AND "
-        f"(instr({RECEIPT_PROOF_WIRE},'Look at the image file')>0 OR "
+        f"({operator_documents.sql_contains_sentence(RECEIPT_PROOF_WIRE)} OR "
         f"instr({RECEIPT_PROOF_WIRE},'<voice-context-v1>')>0 OR "
         f"instr({RECEIPT_PROOF_WIRE},'{SUMMARY_REQUEST_CUE}')>0) LIMIT ?",
         (target, *scope, source, _PRESENTATION_MATCH_LIMIT + 1), receipt_stream=target,
@@ -1927,7 +1935,7 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
         over_budget = False
         if records:
             encoded = json.dumps(records, ensure_ascii=False)
-            candidate_source = (candidate_source or "Look at the image file" in encoded
+            candidate_source = (candidate_source or operator_documents.contains_sentence(encoded)
                                 or "<voice-context-v1>" in encoded or SUMMARY_REQUEST_CUE in encoded)
             over_budget = len(encoded) > _PRESENTATION_SOURCE_LIMIT
         if not candidate_source:
@@ -1989,6 +1997,13 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
             matches.extend((wire, receipt) for wire, receipt in results if provider_text_digest(wire) == digest)
         if not matches:
             if original is not None and groups is None:
+                return uncertain()
+            # A document sentence that no send accounts for stays private. An
+            # operator's own typed text has a receipt for its exact wire, and
+            # prose that only opens with the same words is not a sentence.
+            documents = {text for text in (*wires, own_wire, unsplit, *source_strings)
+                         if operator_documents.contains_document_sentence(text)}
+            if documents and not any(_send_for_wire(conn, target, text) for text in documents):
                 return uncertain()
             return _ProviderExposure()
         segment = raw.get("native_segment_span")
@@ -3064,6 +3079,12 @@ SPAWN_CANCELLATION_REQUEST_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS v2_spawn_cancellations_request "
     "ON v2_spawn_cancellations (host, request_id) WHERE request_id != ''"
 )
+# Each start repeats the outcome->cancellation backfill. Without this index it reads
+# every past spawn, which outlasts the start limit when those pages are not cached.
+SPAWN_OUTCOME_CANCELLED_INDEX_DDL = (
+    "CREATE INDEX IF NOT EXISTS v2_spawn_outcomes_cancelled "
+    "ON v2_spawn_outcomes (host, session_name) WHERE state='cancelled'"
+)
 # Explicit column list for the outcome->cancellation backfill: the cancellation
 # table has one extra column (nonce), so `SELECT *` no longer aligns.
 _SPAWN_OUTCOME_COLUMNS = (
@@ -3308,6 +3329,29 @@ class SessionEventPage(list):
         self.session_generation = session_generation
 
 
+def _carry_cursor_chat(conn, stream_id, prior, cols):
+    """Give a resumed Cursor chat its earlier rows, as other providers get them from their one transcript.
+
+    Each Cursor seat writes a transcript of its own. The rows keep their identity, so nothing is announced
+    or counted again. A mismatch stays behind: it says that its own seat takes no message any more.
+    """
+    def chat(binding):
+        binding = binding if isinstance(binding, dict) else {}
+        return (binding.get("cursor") or {}).get("chat_id") if isinstance(binding.get("cursor") or {}, dict) else None
+    try:
+        earlier = chat(json.loads(prior["observer_binding"] or "null"))
+    except (TypeError, ValueError):
+        return
+    if earlier and earlier == chat(cols.get("observer_binding")):
+        conn.execute(
+            "INSERT INTO session_event_tail(stream_id,session_created_at,event_key,event_json,event_ts,recorded_at,identity) "
+            "SELECT stream_id,?,event_key,event_json,event_ts,recorded_at,identity FROM session_event_tail "
+            "WHERE stream_id=? AND session_created_at=? "
+            "AND coalesce(json_extract(event_json,'$.raw.subtype'),'')!='identity_mismatch' ORDER BY event_id",
+            (cols["created_at"], stream_id, prior["created_at"]),
+        )
+
+
 def _history_lifecycle_conn(
     conn: sqlite3.Connection, stream_id: str, generation: str | None,
 ) -> tuple[str | None, str]:
@@ -3410,6 +3454,8 @@ FEATURE_READ_DEADLINE_S = 5.0
 
 class FeatureReadTimeout(TimeoutError):
     """A feature read passed its deadline; its caller handles it as a reader error."""
+    #: Whether the callback was executing at the deadline, however late the caller looks.
+    running = False
 
 
 def _materialize_history_result(result):
@@ -3509,6 +3555,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._assistant_strict_publication: dict[str, bool] = {}
         self._assistant_mirror_binding: dict[str, tuple[str, str, str, bool, str]] = {}
         self._init_routing_integrity_state()
+        self.agents = agent_stop.Agents()
 
     @property
     def path(self) -> str:
@@ -3743,6 +3790,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "ON v2_spawn_cancellations (host, session_name, COALESCE(request_id, ''))"
             )
             conn.execute(SPAWN_CANCELLATION_REQUEST_INDEX_DDL)
+            conn.execute(SPAWN_OUTCOME_CANCELLED_INDEX_DDL)
             conn.execute(
                 f"INSERT OR IGNORE INTO v2_spawn_cancellations ({_SPAWN_OUTCOME_COLUMNS}, nonce) "
                 f"SELECT {_SPAWN_OUTCOME_COLUMNS}, NULL FROM v2_spawn_outcomes "
@@ -3775,6 +3823,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             store_usage.history_backfill_conn(conn)
             conn.execute(ROUTING_INTEGRITY_DDL)
             conn.execute(ROUTING_INTEGRITY_AUDIT_DDL)
+            agent_stop.migrate(conn)
             conn.execute(HOOK_POSITIONS_DDL)
             conn.execute(OUTBOUND_NOTICE_DDL)
             conn.execute(
@@ -4089,6 +4138,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.execute("ALTER TABLE sessions ADD COLUMN no_connectors INTEGER NOT NULL DEFAULT 0")
             for ddl in NO_CONNECTORS_DDL:
                 conn.execute(ddl)
+            if "submit_key_generation" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
+                conn.execute("ALTER TABLE sessions ADD COLUMN submit_key_generation TEXT")
+            self.agents.load(conn)
             store_exchange.repair(conn)
             history_path = None if self._path in (':memory:', '') else default_archive_path(Path(self._path).absolute())
             prepare_history_schema(conn, fresh=fresh_history, archive_path=history_path)
@@ -4256,6 +4308,21 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """Run an advisory main-database read and return materialized results."""
         return await self._read(self._advisory, fn, deadline=None)
 
+    def read_beside_write(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        """Run `fn` on a read-only connection of its own, on the calling thread.
+
+        For a worker that holds another database's write transaction and needs this
+        database's committed state before it commits. Waiting for this store's own threads
+        from there could deadlock. An in-memory Store has no second connection to read."""
+        if self._path in (":memory:", ""):
+            raise RuntimeError("an in-memory store cannot be read beside a write")
+        from pathlib import Path
+        with closing(sqlite3.connect(
+                Path(self._path).absolute().as_uri() + "?mode=ro", uri=True, timeout=1, factory=HistoryConnection)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=1")
+            return fn(conn)
+
     async def read_feature(self, fn: Callable[[sqlite3.Connection], Any], *, slow: bool = False,
                            deadline_s: float | None = None) -> Any:
         """Run a feature's main-database read on the feature reader; the caller waits up to
@@ -4286,15 +4353,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
-        operation, started = fn, []
+        operation, started, finished = fn, [], []
 
         # Always wrapped, so a timed-out caller knows whether its callback started.
         @wraps(operation)
         def fn(conn):
-            started.append(True)
-            if actor is not None:
-                host_transfer.require_active(conn, *actor)
-            return operation(conn)
+            started.append(time.monotonic())
+            try:
+                if actor is not None:
+                    host_transfer.require_active(conn, *actor)
+                return operation(conn)
+            finally:
+                finished.append(time.monotonic())
         try:
             async with asyncio.timeout(deadline_s):
                 return await self._read(reader, fn, deadline=submitted + deadline_s, fenced=True)
@@ -4311,7 +4381,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 log.warning("feature read timed out: %s %s after %.3f s; reader running %s",
                             store_call_diag.call_name(fn), "running" if ran else "queued",
                             time.monotonic() - submitted, running)
-            raise FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline") from None
+            expired = FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline")
+            at = submitted + deadline_s
+            expired.running = ran and started[0] < at and not (finished and finished[0] < at)
+            raise expired from None
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None,
                            only_idle: bool = False) -> Any:
@@ -5272,7 +5345,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     }
             stream_id = f"{host}:{session_name}"
             existing = conn.execute(
-                "SELECT status, jsonl_path FROM sessions WHERE host=? AND session_name=?",
+                "SELECT status, jsonl_path, created_at, observer_binding FROM sessions WHERE host=? AND session_name=?",
                 (host, session_name),
             ).fetchone()
             prior_generation = conn.execute(
@@ -5324,8 +5397,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                          AND terminal_at IS NULL""",
                     (stamp, "session_reopened", stream_id),
                 )
+                # A session restored without a new start is the same agent, so its stop stays.
                 conn.execute(
-                    "DELETE FROM v2_routing_integrity WHERE stream_id=?",
+                    "DELETE FROM v2_routing_integrity WHERE stream_id=?"
+                    + ("" if spawn_request_id is not None else " AND (stop_cause IS NULL OR lifted_at IS NOT NULL)"),
                     (stream_id,),
                 )
                 # Post-hoc role provenance is bound to the prior lifecycle too:
@@ -5353,6 +5428,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     "offline_since_ts": None,
                     "self_close_on_completion": 0,
                     "no_watch": 0,
+                    "submit_key_generation": None,
                     "token_hash": None,
                     "token_hash_version": None,
                     "harness_run_id": None,
@@ -5399,6 +5475,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 cols["routing_integrity"] = None
                 cols["routing_integrity_reason"] = None
                 cols["routing_integrity_updated_at"] = None
+                if cols["provider"] == "cursor":
+                    _carry_cursor_chat(conn, stream_id, existing, cols)
             names = ["host", "session_name", *cols]
             values = [host, session_name, *(_enc(k, v) for k, v in cols.items())]
             updates = ", ".join(f"{k}=excluded.{k}" for k in cols)
@@ -5473,7 +5551,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         lifecycle_lock = self.routing_integrity_lifecycle_lock(f"{host}:{session_name}")
         async with lifecycle_lock:
-            return await self.submit(_op)
+            stream_id = f"{host}:{session_name}"
+            return await self.agents.change(stream_id, self.submit(
+                lambda conn: (_op(conn), agent_stop.current(conn, stream_id))), self.agents.opened)
 
     async def update_session(
         self,
@@ -5977,10 +6057,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 # once queued, the transaction and inventory follow-up must finish.
                 if request_task is not None and request_task.cancelling():
                     raise asyncio.CancelledError
-                def transaction(conn: sqlite3.Connection) -> dict[str, Any] | None:
+                def transaction(conn: sqlite3.Connection) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
                     with conn:
-                        return _op(conn)
-                closed = await self.submit(transaction)
+                        return _op(conn), agent_stop.current(conn, stream_id)
+                closed = await self.agents.change(stream_id, self.submit(transaction))
         finally:
             self._retire_routing_integrity_lifecycle_lock(stream_id)
         if bound and expected_generation:
@@ -6073,7 +6153,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                      AND terminal_at IS NULL""",
                 (stamp, "session_closed", stream_id),
             )
-            conn.execute("DELETE FROM v2_routing_integrity WHERE stream_id=?", (stream_id,))
+            # Presumed dead can be wrong. A stop survives until a close or a new start.
+            conn.execute("DELETE FROM v2_routing_integrity WHERE stream_id=? "
+                         "AND (stop_cause IS NULL OR lifted_at IS NOT NULL)", (stream_id,))
             conn.execute("DELETE FROM v2_nudge_state WHERE stream_id=?", (stream_id,))
             # The presumed-dead reconciler transition bypasses mark_closed but is
             # still an affirmative close — attribute it in the same transaction.
@@ -8377,6 +8459,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         _cancel_owner: asyncio.Task | None = None,
         advisor_actor: tuple[str, str] | None = None,
         advisor_binding_conn=None,
+        reading: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist one validated report and return the stored row.
 
@@ -8439,7 +8522,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             current_row = None
             if host and session_name:
                 current_row = conn.execute(
-                    "SELECT s.created_at, s.requested_model, s.requested_effort, "
+                    "SELECT s.created_at, s.status, s.requested_model, s.requested_effort, "
                     "s.effective_model, s.effective_effort, s.qualified_spec_ids, "
                     "g.generation AS session_generation "
                     "FROM sessions s LEFT JOIN v2_session_generations g "
@@ -8448,6 +8531,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     (host, session_name),
                 ).fetchone()
             current = dict(current_row) if current_row is not None else None
+            agent_stop.gate_report(conn, stream_id, current, reading)
             tuple_fields = (
                 "requested_model", "requested_effort", "effective_model", "effective_effort",
             )
@@ -8573,7 +8657,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     ids.extend(normalize_spec_ids(row.get("qualified_spec_ids") or row.get("spec_ids"), row.get("spec_id")))
             try:
                 lookup = await self._resolve_spec_inputs(ids, warn_single=qa_attestation_mode == "warn")
-                return await self._submit_spec_commit(_op, cancel_owner=_cancel_owner)
+                # A stop of this agent is stored before this commit, or after it.
+                async with self.agents.lock(str(fields.get("from_stream_id") or "")):
+                    return await self._submit_spec_commit(_op, cancel_owner=_cancel_owner)
             except SpecInputsUnavailable:
                 if attempt:
                     raise ReportProvenanceUnavailable(routing_snapshot) from None
@@ -10022,7 +10108,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         payload["text"] = display_text
         materialized = (
             "receipt_id" not in receipt
-            or (receipt.get("attachments") and text.startswith("Look at the image file"))
+            or (receipt.get("attachments") and operator_documents.starts_sentence(text))
             or ("\n<voice-context-v1>\n" in text and receipt.get("meta", {}).get("voice", {}).get("context_v1"))
         )
         if kind == "USER" and display_text != text and materialized:

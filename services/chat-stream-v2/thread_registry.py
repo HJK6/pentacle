@@ -49,8 +49,9 @@ def require_evolution(conn):
 
 
 def require_enabled(conn):
-    if "thread" not in tags.routing_kinds(conn):
-        raise ValueError("thread_disabled")
+    # thread.tags.kinds is retired with the thread kind, so threads are always enabled.
+    # Callers are removed with the thread_direct cleanup in wave 3.
+    return None
 
 
 def resolve(conn, identity):

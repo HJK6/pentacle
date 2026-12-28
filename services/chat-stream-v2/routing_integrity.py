@@ -16,6 +16,7 @@ if SERVICES_ROOT not in sys.path:
     sys.path.insert(0, SERVICES_ROOT)
 
 from _shared.spawn_profiles import canonical_model, register_known_ids
+import agent_stop
 from context_adapters import (
     _CLAUDE_MODEL_WINDOWS,
     ContextReading,
@@ -40,7 +41,9 @@ CONSUMER = "routing_integrity"
 async def overlay_inventory_episode(store: Any, sid: str, row: dict[str, Any]) -> None:
     """Show an open routing mismatch on an inventory row rebuilt from the store."""
     episode = await store.routing_integrity_episode(sid)
-    if isinstance(episode, dict):
+    if isinstance(episode, dict) and episode.get("stop_cause"):
+        row.update(agent_stop.overlay(None if episode.get("lifted_at") else episode))
+    elif isinstance(episode, dict):
         row.update({
             "requested_model": episode.get("requested_model"),
             "requested_effort": episode.get("requested_effort"),
@@ -71,6 +74,13 @@ def _claude_raw(event: dict[str, Any]) -> dict[str, Any] | None:
             or str(event.get("kind") or "") not in {"ASSIST_TEXT", "ASSIST"}):
         return None
     return raw
+
+
+def _claude_refusal(event: dict[str, Any]) -> dict[str, Any] | None:
+    """The raw block with which a main-thread Claude turn was refused. It can be of any kind, also reasoning."""
+    raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
+    refused = str(event.get("provider") or "").lower() == "claude" and raw.get("stop_reason") == "refusal"
+    return raw if refused and not raw.get("is_sidechain") else None
 
 
 def _returning(value: Any):
@@ -345,7 +355,7 @@ class RoutingIntegrity:
         if provider != "claude":
             return None
         events = await self.store.fetch_session_event_tail(stream_id, limit=64)
-        observed, wake = False, None
+        observed = False
         for payload in events:
             if not isinstance(payload, dict):
                 continue
@@ -359,10 +369,8 @@ class RoutingIntegrity:
             )
             if has_tuple:
                 observed = True
-            if _claude_raw(payload) is not None:
-                wake = payload
-        if wake is not None:
-            await self.observe_claude_event(wake)  # One wake applies every row after the saved position.
+        if events:
+            await self._drain(stream_id)  # Also a refusal whose own wake is still on its way.
         return observed
 
     async def report_write_snapshot(
@@ -423,11 +431,15 @@ class RoutingIntegrity:
 
     async def observe_claude_event(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         """Wake the stream on an eligible Claude event; durable rows after its saved position are applied."""
-        if _claude_raw(payload) is None:
+        if _claude_raw(payload) is None and _claude_refusal(payload) is None:
             return None
         stream_id = str(payload.get("stream_id") or "")
         if not stream_id or ":" not in stream_id:
             return None
+        return await self._drain(stream_id)
+
+    async def _drain(self, stream_id: str) -> dict[str, Any] | None:
+        """Apply every stored event after the saved position of the current run."""
         host, session_name = stream_id.split(":", 1)
         row = await self.store.fetch_session(host, session_name)
         if not isinstance(row, dict):
@@ -470,6 +482,7 @@ class RoutingIntegrity:
                     last = effective
                     plan.append((self._observe_tuple_locked, self.store.apply_routing_integrity,
                                  {"effective": tuple(effective), "observed_at": at}))
+            refused = next((raw for _seq, event in page if (raw := _claude_refusal(event))), None)
             ops, staged = [], []
             for method, store_write, kwargs in plan:
                 held: list = []
@@ -483,10 +496,25 @@ class RoutingIntegrity:
                 conn.execute("BEGIN IMMEDIATE")
                 with conn:
                     if advance_hook_position(conn, *key, saved, page[-1][0], {"tuple": last}):
-                        return [op(conn) for op in ops]
+                        results = [op(conn) for op in ops]
+                        if refused is not None:
+                            agent_stop.store_stop(
+                                conn, row, agent_stop.REFUSAL, code="refusal", at=agent_stop.stamp(),
+                                native=str(refused.get("source_session_identity") or ""),
+                                model=refused.get("model") or row["effective_model"],
+                                effort=refused.get("effort") or row["effective_effort"])
+                        return results
                 return None
 
-            results = await self.store.submit(_commit) if page else []
+            if refused is None:
+                results = await self.store.submit(_commit) if page else []
+            else:
+                results = await self.store.agents.change(
+                    stream_id, self.store.submit(lambda conn: (_commit(conn), agent_stop.current(conn, stream_id))))
+                stop = self.store.agents.stop(stream_id)
+                if stop is not None:
+                    log.error("agent stopped stream=%s cause=%s reason=%s", stream_id, stop["stop_cause"], stop["reason"])
+                    self.sessions.apply_durable(stream_id, **agent_stop.overlay(stop))
             if results is None:
                 continue  # The position moved after the snapshot: discard this page and re-read it.
             self._claude_tuples.pop(stream_id, None)
@@ -502,7 +530,7 @@ class RoutingIntegrity:
                 if isinstance(done, dict):
                     outcome = {**done, "incomplete_effect": (outcome or {}).get("incomplete_effect")
                                or done.get("incomplete_effect")}
-            if episode is not None and not episode["notified_at"] and all(
+            if episode is not None and not episode["notified_at"] and not episode["stop_cause"] and all(
                     method != self._observe_tuple_locked for method, _ in staged):
                 # A committed drift whose notice failed retries on the next observation.
                 if await self._notify_episode_locked({**dict(episode), "session_generation": generation},

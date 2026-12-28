@@ -1010,7 +1010,7 @@ def test_scheduled_handoff_real_spawn_serializes_generation_through_finish(tmp_p
     monkeypatch.setenv('PENTACLE_ASSISTANT_ROLE', 'assistant')
     class BootTmux(IdleTmux):
         created = 0
-        async def new_session(self, name, command, cwd=None, env=None):
+        async def new_session(self, name, command, cwd=None, env=None, depends_on=()):
             self.created += 1
             self.live.add(name)
         async def capture(self, name):

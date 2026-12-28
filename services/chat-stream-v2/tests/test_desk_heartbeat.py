@@ -272,7 +272,7 @@ def test_old_daemon_reads_a_stored_passive_as_off(tmp_path):
 def test_reply_reports_coverage_and_only_a_silent_unanswered_operator_dispatch(tmp_path):
     async def body(h):
         from desk_heartbeat import DeskHeartbeat
-        from test_assistant_owed import reply as publication
+        from test_assistant_owed import UNFILED, reply as publication
 
         server = SimpleNamespace(store=h.store, thread_ledger=h.ledger, assistant_composite=h.composite,
                                  local_host="elsewhere")
@@ -309,7 +309,7 @@ def test_reply_reports_coverage_and_only_a_silent_unanswered_operator_dispatch(t
 
         second = await h.route("operator-2")
         assert (await ping())["dispatch"]["id"] == second["dispatch_id"]
-        await h.composite.publish(publication(h, second, owes="none"), actor_stream_id=ROOT)
+        await h.composite.publish(publication(h, second, owes="none", **UNFILED), actor_stream_id=ROOT)
         assert (await ping())["dispatch"] is None
 
         third = await h.route("operator-3")

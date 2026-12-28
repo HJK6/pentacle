@@ -27,13 +27,13 @@ You can do this without an assistant. On local Web, [pair the browser](https://g
 
 ## If something is missing
 
-- **No New thread button.** Check that the client has an operator connection. The installation needs the `thread` kind, append and filing. See [thread settings](#thread-settings).
+- **No New thread button.** Check that the client has an operator connection. Then check [availability](reference/thread-ledger.md#availability).
 - **No automatic thread.** Confirm the assistant received its [guidelines](assistant.md#supplying-assistant-guidelines). Try a new topic that needs discussion.
 - **A title appears but nobody joins.** Ask the assistant to check the planner request. The chosen model must be available and the launch must fit your installation’s rules. A request awaiting review can still be declined. Keep the original request to avoid starting a second planner.
 
 ## Thread settings
 
-For automatic discussions, follow [the five settings in order](assistant.md#supplying-assistant-guidelines).
-For manual threads, check [which settings are active](reference/thread-ledger.md#thread-settings).
+For automatic discussions, follow [the three settings in order](assistant.md#supplying-assistant-guidelines).
+Manual threads need no setting. [Five settings are fixed](reference/thread-ledger.md#thread-settings).
 For command syntax, message routing and client behavior, see the
 [thread reference](reference/thread-ledger.md).

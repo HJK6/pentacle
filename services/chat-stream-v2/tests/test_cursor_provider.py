@@ -12,9 +12,11 @@ def test_cursor_catalog_and_effort_contract():
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -28,6 +30,7 @@ import cursor_repl
 from boot_ready import (cursor_prompt_ready, cursor_prompt_submitted,
                         cursor_prompt_in_active_draft, submission_proven_after)
 from cursor_receipts import high_water, receipt_key
+from mirror import _extract_live_state
 from cursor_stream_norm import TURN_REFUSED, normalize_cursor_stream_records
 from provider_accounts import transcript_allowed
 from machines import MachineConfig
@@ -242,6 +245,82 @@ def test_notices_malformed_records_and_line_identity():
     assert events[-1]['raw']['jsonl_record_uuid']==f'cursor:{SID}:6'
     assert all('secret' not in str(e) for e in events)
 
+def recorded(name):
+    return [json.loads(line) for line in (FIXTURES/name).read_text().splitlines()]
+
+
+def rows(events):
+    return [(e['raw']['jsonl_record_uuid'].rsplit(':',1)[1],e['kind'],e['text']) for e in events]
+
+
+def stamped(records):
+    return [{**record, 'pentacle_at': '2026-12-25T01:02:03.004Z'} for record in records]
+
+
+def is_summary(event):
+    return event['raw'].get('subtype')=='turn-summary'
+
+
+@pytest.mark.parametrize('name,answer,line,text',[
+    ('cursor_auto.ndjson','OK','5','Worked for 1s'),
+    ('cursor_tool.ndjson','**Cursor investigation workspace**','11','Worked for 13s')])
+def test_cursor_turn_end_of_the_recorded_turns(name,answer,line,text):
+    events=normalized(stamped(recorded(name)))
+    assert rows(events)[-1]==(line,'SYSTEM',text) and is_summary(events[-1])
+    assert [e['text'] for e in events if e['kind']=='ASSIST_TEXT'][-1]==answer
+    assert not any('phase' in e['raw'] for e in events)
+
+
+def test_cursor_turn_end_keeps_ids_and_texts_of_an_older_transcript():
+    # Older writers never produced summaries. Replaying them must add no row.
+    events=normalized(recorded('cursor_auto.ndjson'))
+    assert rows(events)==[('2','USER','Reply with the single word OK.'),('4','ASSIST_TEXT','OK')]
+    events=normalized(recorded('cursor_tool.ndjson'))
+    kinds=[(line,kind) for line,kind,_ in rows(events)]
+    assert kinds==[('2','USER'),('3','ASSIST_TEXT'),('4','TOOL_USE'),('5','TOOL_RESULT'),('6','TOOL_USE'),
+                   ('7','TOOL_RESULT'),('8','TOOL_USE'),('9','TOOL_RESULT'),('10','ASSIST_TEXT')]
+    assert {e['timestamp'] for e in events}=={''}
+    assert not any(map(is_summary,events))
+
+
+@pytest.mark.parametrize('stamp', [None, '', 7])
+def test_cursor_turn_end_does_not_backfill_unstamped_results(stamp):
+    result = {**recorded('cursor_auto.ndjson')[-1], 'pentacle_at': stamp}
+    assert normalized([result]) == []
+
+
+def test_cursor_turn_end_after_an_answer_that_repeats_the_last_flush():
+    message={'content':[{'type':'text','text':'same'}]}
+    events=normalized(stamped([{'type':'user','message':{'content':[{'type':'text','text':'ask'}]}},
+        {'type':'assistant','model_call_id':'c','timestamp_ms':1,'message':message},{'type':'assistant','message':message},
+        {'type':'result','subtype':'success','is_error':False,'duration_ms':61000}]))
+    assert rows(events)==[('1','USER','ask'),('2','ASSIST_TEXT','same'),('4','SYSTEM','Worked for 1m 1s')]
+    assert not any(e['raw'].get('phase') for e in events)
+
+
+@pytest.mark.parametrize('duration',[{},{'duration_ms':None},{'duration_ms':'9'},{'duration_ms':True},{'duration_ms':-1}])
+def test_cursor_turn_end_without_a_usable_duration(duration):
+    assert rows(normalized(stamped([{'type':'result','subtype':'success','is_error':False,**duration}])))==[('1','SYSTEM','Turn finished')]
+
+
+@pytest.mark.parametrize('event,extra',[('turn_failed',{'stderr_class':'other'}),
+                                        ('turn_failed',{'stderr_class':'ActionRequiredError'}),('interrupted',{})])
+def test_cursor_turn_end_of_a_failed_or_stopped_turn_is_one_notice(event,extra):
+    prompt=recorded('cursor_auto.ndjson')[:2]
+    failed={'type':'result','subtype':'error','is_error':True,'duration_ms':5}
+    events=normalized(stamped([*prompt,failed,{'type':'pentacle_repl','event':event,'n':1,**extra},*prompt,*recorded('cursor_auto.ndjson')[2:]]))
+    assert [e['raw'].get('subtype') for e in events if e['kind']=='SYSTEM']==[event,'turn-summary']
+
+
+def test_cursor_turn_times_come_from_the_transcript():
+    stamps=[f'2026-12-25T01:02:0{n}.004Z' for n in range(1,6)]
+    events=normalized([{**r,'pentacle_at':at} for r,at in zip(recorded('cursor_auto.ndjson'),stamps)])
+    assert [e['timestamp'] for e in events]==[stamps[1],stamps[3],stamps[4]]
+    assert rows(events[:-1])==rows(normalized(recorded('cursor_auto.ndjson')))
+    assert is_summary(events[-1])
+    assert [e['timestamp'] for e in normalized([{**recorded('cursor_auto.ndjson')[1],'pentacle_at':7}])]==['']
+
+
 class Pane:
     def __init__(self,tmp_path,fake_agent,socket,*,retain_shell=False):
         self.socket=socket
@@ -418,7 +497,7 @@ def test_tmux_idle_interrupt_plan_error_and_identity_mismatch(pane):
     for marker,count in (('[stub:plan-result]',2),('[stub:error]',3)):
         pane.paste(marker);pane.wait(lambda:cursor_prompt_ready(pane.capture()) and len(pane.receipts())==count)
     assert 'stub provider detail' not in pane.path.read_text(), 'a failed result keeps no provider text'
-    failed_results=[r for r in pane.records() if r.get('type')=='result']
+    failed_results=[{k:v for k,v in r.items() if k!='pentacle_at'} for r in pane.records() if r.get('type')=='result']
     assert failed_results==[{'type':'result','subtype':'error','is_error':True}]*2
     classes=[r['stderr_class'] for r in pane.records() if r.get('event')=='turn_failed']
     assert classes==['ActionRequiredError','ActionRequiredError','other']
@@ -431,6 +510,136 @@ def test_tmux_idle_interrupt_plan_error_and_identity_mismatch(pane):
     notices=normalized(pane.records())
     assert sum('identity mismatch' in e['text'] for e in notices)==1
     pane.paste('/exit');pane.wait(pane.dead)
+
+
+def last_line(pane):
+    return [line for line in pane.capture().splitlines() if line.strip()][-1].rstrip()
+
+
+def seconds(pane):
+    found=re.fullmatch(r'Working \((\d+)s\).*',last_line(pane))
+    return int(found[1]) if found else -1
+
+
+def working(pane):
+    return _extract_live_state(pane.capture(),'cursor')['working']
+
+
+def test_cursor_turn_records_carry_their_time(pane):
+    started=time.time()
+    pane.paste('one');pane.wait(lambda:len(pane.receipts())==1 and cursor_prompt_ready(pane.capture()))
+    header,*records=pane.records()
+    assert set(header)=={'type','version','session_id','chat_id','cwd','model','cli_version'}
+    assert all(list(record)[-1]=='pentacle_at' for record in records)
+    stamps=[record['pentacle_at'] for record in records]
+    assert all(re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z',at) for at in stamps) and stamps==sorted(stamps)
+    assert abs(datetime.fromisoformat(stamps[-1]).timestamp()-started)<30
+
+
+def test_cursor_turn_shows_a_working_line_that_leaves_with_the_turn(pane):
+    pane.paste('slow first [stub:slow]')
+    pane.wait(lambda:seconds(pane)>=0)
+    live=_extract_live_state(pane.capture(),'cursor')
+    assert live['working'] is True and re.fullmatch(r'Working \d+s',live['working_label'])
+    pane.wait(lambda:seconds(pane)>=2)
+    assert pane.capture().count('Working (')==1, 'renewed in place'
+    baseline=pane.capture();pane.paste('queued-prompt')
+    pane.wait(lambda:high_water(pane.capture())==2 and seconds(pane)>=0)
+    assert submission_proven_after(pane.capture(),baseline,'queued-prompt','cursor')
+    pane.run('send-keys','-t','cursor','C-c')
+    pane.wait(lambda:len(pane.receipts())==2 and cursor_prompt_ready(pane.capture()))
+    assert last_line(pane)=='›' and 'Working (' not in pane.capture() and not working(pane)
+
+
+@pytest.mark.parametrize('prompt,ends',[('plain',None),('[stub:plan]',None),('[stub:error]',None),('[stub:slow]','C-c')])
+def test_cursor_turn_end_brings_the_empty_prompt_back(pane,prompt,ends):
+    pane.paste(prompt)
+    if ends:
+        pane.wait(lambda:seconds(pane)>=0);pane.run('send-keys','-t','cursor',ends)
+    pane.wait(lambda:any(r.get('type')=='result' and not r['is_error'] or r.get('event') in ('turn_failed','interrupted')
+                         for r in pane.records()) and last_line(pane)=='›')
+    assert 'Working (' not in pane.capture() and high_water(pane.capture())==1
+
+
+def flat(text):
+    return ''.join(text.split())
+
+
+@pytest.mark.parametrize('draft',['half a thought','first line\nsecond line\n\nlast line','漢'*250])
+def test_cursor_turn_keeps_a_draft_and_every_receipt(pane,draft):
+    def shown(text):
+        found=re.search(r'Working\((\d+)s\)›'+re.escape(flat(text))+'$',flat(pane.capture()))
+        return int(found[1]) if found else -1
+    receipts=lambda:[line.rstrip() for line in pane.capture().splitlines() if line[:1] in ('»','▶')]
+    pane.paste('slow first [stub:slow]')
+    pane.wait(lambda:seconds(pane)>=0)
+    pane.paste('queued-prompt');pane.wait(lambda:high_water(pane.capture())==2 and seconds(pane)>=0)
+    admitted=receipts()
+    pane.paste(draft,enter=False);pane.wait(lambda:shown(draft)>=0)
+    first=shown(draft);pane.wait(lambda:shown(draft)>=first+2)
+    assert flat(pane.capture()).count(flat(draft))==pane.capture().count('Working (')==1, 'renewed in place'
+    assert working(pane)
+    if draft[0]!='漢':assert cursor_prompt_in_active_draft(pane.capture(),draft)
+    pane.run('send-keys','-t','cursor','-l','!');pane.wait(lambda:shown(draft+'!')>=0)
+    assert receipts()==admitted, 'a redraw erases no receipt'
+    # The turn ends by itself and the queued one runs: the draft stays, unsent.
+    os.killpg(pane.receipts()[0]['pgid'],signal.SIGTERM)
+    pane.wait(lambda:len(pane.receipts())==2 and flat(pane.capture()).endswith('ms›'+flat(draft)+'!'))
+    assert 'Working (' not in pane.capture() and receipts()==[*admitted,'▶ #2']
+    pane.run('send-keys','-t','cursor','Enter')
+    pane.wait(lambda:len(pane.receipts())==3 and last_line(pane)=='›')
+    assert pane.receipts()[-1]['prompt']==draft+'!'
+
+
+ECHO=json.dumps({'type':'user','message':{'role':'user','content':[{'type':'text','text':'ask\nmore'}]}})
+FOREIGN=json.dumps({'type':'system','subtype':'init','session_id':'foreign'})
+
+
+@pytest.mark.parametrize('case,script,users,end',[
+    ('fails','exit 3',['ask\nmore'],'turn_failed'),
+    ('fails after its echo',f"printf '%s\\n' '{ECHO}'; exit 3",['ask\nmore'],'turn_failed'),
+    ('no result','exit 0',['ask\nmore'],'turn_failed'),
+    ('echo, no result',f"printf '%s\\n' '{ECHO}'; exit 0",['ask\nmore'],'turn_failed'),
+    ('cannot start',None,['ask\nmore'],'turn_failed'),
+    ('stopped','exec sleep 30',['ask\nmore'],'interrupted'),
+    ('stopped, late echo',f"late() {{ printf '%s\\n' '{ECHO}'; exit 0; }}; trap late TERM; sleep 30 & wait",['ask\nmore'],'interrupted'),
+    ('wrong chat',f"while [ ! -e go ]; do sleep .05; done; printf '%s\\n' '{FOREIGN}' '{ECHO}'; exec sleep 30",['ask\nmore','queued'],'identity_mismatch'),
+    ('leaves','exec sleep 30',['ask\nmore','queued'],'exit')],ids=lambda value:value if isinstance(value,str) and len(value)<21 else '')
+def test_cursor_turn_without_an_echo_still_records_its_message(tmp_path,case,script,users,end):
+    agent=tmp_path/'agent'
+    if script:
+        agent.write_text(f'#!/bin/bash\n{script}\n');agent.chmod(0o700)
+    (tmp_path/'stub-state').mkdir()
+    pane=Pane(tmp_path,agent,Path('/tmp')/('cursor-'+uuid.uuid4().hex+'.sock'))
+    try:
+        pane.paste('ask\nmore');pane.wait(lambda:'▶ #1' in pane.capture())
+        if len(users)==2:
+            pane.paste('queued');pane.wait(lambda:high_water(pane.capture())==2)
+            (tmp_path/'go').touch()
+        if end=='interrupted':
+            time.sleep(.3);pane.run('send-keys','-t','cursor','C-c')
+        if end=='exit':pane.paste('/exit')
+        pane.wait(lambda:any(r.get('event')==end for r in pane.records()))
+        time.sleep(.2)
+        events=[e for e in normalized(pane.records()) if e['raw'].get('subtype')!='cursor_plan']
+    finally:pane.close()
+    assert [(e['kind'],e['text'] if e['kind']=='USER' else e['raw']['subtype']) for e in events]==[
+        *(('USER',text) for text in users),('SYSTEM',end)]
+
+
+def test_cursor_turn_with_a_result_but_no_echo_records_its_message_before_the_answer(tmp_path):
+    answer,result=(json.dumps(record) for record in recorded('cursor_auto.ndjson')[3:])
+    agent=tmp_path/'agent';agent.write_text(f"#!/bin/bash\nprintf '%s\\n' '{answer}' '{result}'\n");agent.chmod(0o700)
+    (tmp_path/'stub-state').mkdir()
+    pane=Pane(tmp_path,agent,Path('/tmp')/('cursor-'+uuid.uuid4().hex+'.sock'))
+    try:
+        for n,text in enumerate(['one','two'],1):
+            pane.paste(text);pane.wait(lambda:f'─ #{n} done' in pane.capture() and last_line(pane)=='›')
+        pane.paste('/exit');pane.wait(pane.dead)
+        events=normalized(pane.records())[1:]
+    finally:pane.close()
+    turn=lambda text:[('USER',text),('ASSIST_TEXT','OK'),('SYSTEM','Worked for 1s')]
+    assert [(e['kind'],e['text']) for e in events]==[*turn('one'),*turn('two'),('SYSTEM','Cursor seat exited')]
 
 
 def test_tmux_draft_cannot_forge_receipt_and_exclusive_file(pane):
@@ -573,10 +782,18 @@ def test_real_pane_root_and_durable_ingest_journey(pane):
             before=pane.capture();pane.paste('real journey\nsecond line')
             pane.wait(lambda:len(pane.receipts())==1 and cursor_prompt_ready(pane.capture()))
             assert submission_proven_after(pane.capture(),before,'real journey\nsecond line','cursor')
-            assert await pump._ingest_stream(row,state,100)==2
-            assert [e['kind'] for e in await store.fetch_session_event_tail('local:cursor',limit=100)]==['SYSTEM','USER','ASSIST_TEXT']
+            assert await pump._ingest_stream(row,state,100)==3
+            assert [e['kind'] for e in await store.fetch_session_event_tail('local:cursor',limit=100)]==['SYSTEM','USER','ASSIST_TEXT','SYSTEM']
             _close_stream(state);state=_StreamIngest()
             assert await pump._ingest_stream(row,state,100)==0
-            assert len([f for f in frames if f.get('type')=='chat.event'])==3
+            assert len([f for f in frames if f.get('type')=='chat.event'])==4
         finally:_close_stream(state);store.stop()
     asyncio.run(run())
+
+
+def test_format_characters_never_reach_the_draft_or_the_row_count():
+    # The redraw clears as many rows as the shown text takes. A character without a column would miscount them.
+    repl=cursor_repl.Repl(None)
+    repl.prompt=lambda:None
+    repl.input('a‍­⁠﻿b')
+    assert repl.draft=='ab' and cursor_repl._safe('a‍­⁠﻿b')=='ab'

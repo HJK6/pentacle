@@ -224,20 +224,16 @@ def test_real_dispatch_report_coverage_restart(tmp_path, case):
                                                 audience="operator", composite="localhost:assistant")))
                 if case in ("expired_output","grant_wait"):
                     import thread_tags
-                    if hasattr(thread_tags, "APPEND_V2"):
-                        await store.submit(lambda c: (c.executemany(
-                            "INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",
-                            [(thread_tags.APPEND_V2,"on"),(thread_tags.LEGACY_CUTOFF,"on")]), c.commit()))
+                    await store.submit(lambda c: (c.executemany(
+                        "INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",
+                        [(thread_tags.LEGACY_CUTOFF,"on"),
+                         (thread_tags.PROTECTED_HOME,"on")]), c.commit()))
                     async def grant():
                         return await surface.recurring_review(operator_message("schedule.recurring.review",
                             recurring_id=rid, action="grant", data=dict(enabled=True,
                             composite="localhost:assistant", evidence="pilot confirmation")))
                     if case == "expired_output":
-                        if hasattr(thread_tags, "APPEND_V2"):
-                            await grant()
-                        else:
-                            # Exercise the intake clock even without a switched writer.
-                            await store.submit(lambda c: (c.execute("UPDATE review_scopes SET automated=1"),c.commit()))
+                        await grant()
             else:
                 await request("enroll", position=previous, checks=checks, evidence="source")
             occ = await due_occurrence(store, surface, rid)
@@ -314,15 +310,23 @@ def test_real_dispatch_report_coverage_restart(tmp_path, case):
                     await store.submit(lambda c: (c.execute(
                         """UPDATE v2_reports SET created_at=?,ingested_at=CASE WHEN ? THEN ? ELSE ingested_at END
                            WHERE report_id=?""", (late.timestamp(),case=="late_poll",_iso(late),rid_report)), c.commit()))
+            if case == "expired_output":
+                # Recreate the previous release's accepted but unreceipted obligation.
+                await surface.reconcile_reviews()
+                def previous_output(c):
+                    c.execute("""UPDATE review_outputs SET receipt=NULL,recorded=NULL,
+                        publication='loop-review:'||run WHERE rule=?""",(rid,))
+                    c.execute("UPDATE review_runs SET state='running',finished=NULL WHERE rule=?",(rid,))
+                    c.commit()
+                await store.submit(previous_output)
             await surface.initialize_reviews()
             if case == "grant_wait":
                 from sessions import VerbError
                 with pytest.raises(VerbError):
                     await grant()
                 await surface.reconcile_reviews()
-                if hasattr(thread_tags, "APPEND_V2"):
-                    assert (await grant())["granted"]
-                assert (await request("history"))["runs"][0]["receipt"] == "manual:" + rid_report
+                assert (await grant())["granted"]
+                assert (await request("history"))["runs"][0]["receipt"] == rid_report
                 assert not (await request("findings"))["pending"]
                 return
             if case in ("prior_done", "expired_output"):
@@ -356,7 +360,7 @@ def test_real_dispatch_report_coverage_restart(tmp_path, case):
             assert info["config"]["position"] == (previous if gap else through)
             if case in ("memory", "fleet"):
                 assert info["runs"][0]["covered_through"] == through
-                assert info["runs"][0]["receipt"] == ("manual:" if case=="memory" else "")+rid_report
+                assert info["runs"][0]["receipt"] == rid_report
                 await fd.open(FD_A)
                 await store.recover_assistant_binding(name=fd.composite.env_config.name, target_stream_id=FD_A)
                 await surface.reconcile_reviews()
@@ -366,7 +370,7 @@ def test_real_dispatch_report_coverage_restart(tmp_path, case):
             assert info["runs"][0]["state"] == ("failed" if gap or case in ("late", "late_poll", "queued") else "completed")
             if items:
                 assert {i["reason"] for i in info["issues"]} == {
-                    "decision_due", "manual_findings" if case=="memory" else "private_findings"}
+                    "decision_due", "private_findings"}
             else:
                 assert len(info["issues"]) == int(gap)
             assert bool(info["runs"][0]["report"]) == (case not in ("stale", "parent"))

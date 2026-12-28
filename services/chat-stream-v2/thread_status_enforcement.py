@@ -181,8 +181,7 @@ def require_desk(conn, ledger, inputs, actor, generation):
 
 
 def scoped(conn, ledger, identity, states):
-    if (not enabled(conn) or tags.setting(conn, tags.APPEND_V2) != "on"
-            or tags.setting(conn, tags.EVOLUTION) != "off"):
+    if not enabled(conn):
         return False
     registry.require_enabled(conn)
     thread_home.require_ordinary(conn, identity)

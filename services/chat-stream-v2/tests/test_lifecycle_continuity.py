@@ -20,7 +20,7 @@ SOURCE = HOST + ":source"
 
 
 class Panes(IdleTmux):
-    async def new_session(self, name, command, cwd=None, env=None):
+    async def new_session(self, name, command, cwd=None, env=None, depends_on=()):
         self.live.add(name)
 
     async def capture(self, name):

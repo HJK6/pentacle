@@ -147,8 +147,6 @@ def test_groups_stamps_and_uses_the_committed_goal(tmp_path, memory):
 
 
 def test_cutoff_and_bounded_audit_positions(tmp_path, memory, monkeypatch):
-    import thread_tags
-
     write_spec(memory, GOAL, "## Status\nInitial status")
     save(memory, stamp(), at=CUTOFF - 1)
     same_second = save(memory, stamp(), at=CUTOFF)
@@ -178,18 +176,11 @@ def test_cutoff_and_bounded_audit_positions(tmp_path, memory, monkeypatch):
         assert {row["pointer"]["commit"] for row in await timeline(h.ledger, goal=GOAL)} == {same_second, last}
 
         async def unexpected_write(fn):
-            pytest.fail("idle or disabled filing submitted a writer job")
-
-        def pause(conn):
-            with conn:
-                thread_tags.set_setting(conn, thread_tags.FILING, "off")
+            pytest.fail("idle filing submitted a writer job")
 
         with monkeypatch.context() as patch:
             patch.setattr(h.ledger, "write", unexpected_write)
             assert (await filing.tick())[SOURCE] == 0
-            await h.store.submit(pause)
-            save(memory, stamp(), request="paused")
-            assert await filing.tick() == {}
         assert await h.store.read_feature(cursor) == [(201, last)]
     run(tmp_path, body)
 

@@ -2,10 +2,11 @@
 
 State spans chunks, but is committed by ingest only when its byte offset advances.
 Deltas remain pane-only. Duplicate finals are compared to the last model flush.
+A stamped successful result ends the turn. `pentacle_at` is when the REPL stored the record.
 """
 from __future__ import annotations
 import json
-from claude_jsonl_norm import _stamp_jsonl_event_identity
+from claude_jsonl_norm import _format_turn_duration_text, _stamp_jsonl_event_identity
 from cursor_admission import _PLAN, plan_notice
 
 TURN_REFUSED = 'Cursor refused this turn. The plan does not cover it or its allowance is used up.'
@@ -26,6 +27,8 @@ def normalize_cursor_stream_records(records, *, host, session_name, session_id, 
             continue
         kind, text, extra = None, '', {}
         typ = record.get('type')
+        at = record.get('pentacle_at')
+        timestamp = at if isinstance(at, str) else ''
         if typ == 'user':
             state['last_flush'] = None
             text, kind = _text(record), 'USER'
@@ -35,6 +38,7 @@ def normalize_cursor_stream_records(records, *, host, session_name, session_id, 
                 state['last_flush'] = text
                 kind = 'ASSIST_TEXT'
             elif 'timestamp_ms' not in record and text != state.get('last_flush'):
+                # No final answer phase: the turn's end settles a Cursor message, and other readers match that phase alone.
                 kind = 'ASSIST_TEXT'
         elif typ == 'tool_call':
             calls = record.get('tool_call')
@@ -69,7 +73,15 @@ def normalize_cursor_stream_records(records, *, host, session_name, session_id, 
         elif typ == 'result':
             # Usage is counted by ingest. A failed turn's single notice comes
             # from the REPL's turn_failed record, never from this record.
-            pass
+            # Only the new REPL stamps result records. Backfilling an older
+            # result on restart would append its summary after a later USER
+            # and make that unanswered message look settled.
+            if timestamp and record.get('subtype') == 'success' and not record.get('is_error'):
+                duration = record.get('duration_ms')
+                timed = type(duration) is int and duration >= 0
+                text = _format_turn_duration_text(duration, None) if timed else 'Turn finished'
+                kind = 'SYSTEM'
+                extra = {'subtype':'turn-summary'}
         elif typ == 'pentacle_repl':
             event = record.get('event')
             if event == 'plan':
@@ -88,7 +100,7 @@ def normalize_cursor_stream_records(records, *, host, session_name, session_id, 
             continue
         payload = {'host':host, 'provider':'cursor', 'session_name':session_name,
                    'session_id':session_id, 'stream_id':f'{host}:{session_name}',
-                   'timestamp':'', 'kind':kind, 'text':text,
+                   'timestamp':timestamp, 'kind':kind, 'text':text,
                    'raw':{'source':'structured', 'transport':'cursor-stream-json', 'provider':'cursor',
                           'host':host, 'session_name':session_name, 'source_session_identity':session_id,
                           **extra}}

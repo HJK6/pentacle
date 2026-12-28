@@ -194,16 +194,11 @@ async def test_handoff_changes_who_can_finish(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_reply_fields_and_earliest_refusal_on_transport(tmp_path, monkeypatch):
     from test_thread_post_wire import connected, snapshot
-    from test_thread_registry import BASE, configure
 
     monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "fixture")
     async with daemon(tmp_path) as h, connected(h) as request:
         await setup(h)
         valid = dict(type="thread_ledger.thread.reply", message_id="first", state="final", message="Content")
-        await setting(h, MODE, "off")
-        await configure(h, BASE)
-        assert (await request({"type": valid["type"]}))["error_code"] == "thread_disabled"
-        await configure(h)
         for value in ("off", "post"):
             await setting(h, MODE, value)
             assert (await request({"type": valid["type"]}))["error_code"] == "thread_lead_publish_off"
@@ -257,7 +252,6 @@ async def test_transport_refuses_stale_token_in_every_mode(tmp_path, monkeypatch
 
 @pytest.mark.asyncio
 async def test_retired_writer_with_still_recorded_lead(tmp_path, monkeypatch):
-    from test_thread_registry import BASE, configure
     from test_thread_lead_moves import assert_recorded
 
     monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "fixture")
@@ -269,10 +263,8 @@ async def test_retired_writer_with_still_recorded_lead(tmp_path, monkeypatch):
 
         async def interpose(operation):
             monkeypatch.setattr(h.ledger, "write", write)
-            await configure(h, BASE)
-            await move(h, "transfer", with_lane=False)
-            await configure(h)
-            await assert_recorded(h, h.source, False)
+            target = await move(h, "transfer", with_lane=False)
+            await assert_recorded(h, target, True)
             return await write(operation)
 
         monkeypatch.setattr(h.ledger, "write", interpose)

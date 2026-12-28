@@ -38,7 +38,6 @@ def test_correction_keeps_question_exclusive(tmp_path):
     async def body(h):
         await h.route("input")
         ledger = h.ledger
-        await ledger.request("setting.set", {"name": tags.KINDS, "value": KINDS}, OPERATOR)
         base = {"subject": "operator_message:input"}
 
         # A fresh question classification is bare and exclusive.

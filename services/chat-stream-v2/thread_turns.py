@@ -199,7 +199,7 @@ async def tick(ledger):
         def operation(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                return tags.setting(conn, tags.FILING) == "on" and step(conn, *args)
+                return step(conn, *args)
         return await ledger.write(operation, settle_on_cancel=True)
 
     fresh, waiting = await ledger.store.read_feature(due)

@@ -31,6 +31,8 @@ prompt substituted. A marker anywhere in the prompt picks the turn:
   [stub:plan]         ActionRequiredError on stderr split over two writes, exit 1
   [stub:plan-result]  the same refusal plus an error result record, exit 1
   [stub:error]        an error result record of another class, exit 1
+  [stub:no-result]    repeats the prompt, then exits 0 without a result
+  [stub:silent]       exits 0 without any record
   [stub:mismatch]     init names a different chat (identity mismatch)
 
 Any other prompt replays the recorded one-word reply as ``OK <last word>``.
@@ -128,6 +130,8 @@ def turn(folder, state, args):
         for record in recorded(state, 'cursor_tool.ndjson', init_chat, prompt):
             emit(record)
         return 0
+    if '[stub:silent]' in prompt:
+        return 0
     stream = recorded(state, 'cursor_auto.ndjson', init_chat, prompt)
     head = [r for r in stream if r.get('type') in ('system', 'user')]
     for record in head:
@@ -147,6 +151,8 @@ def turn(folder, state, args):
         emit({'type': 'result', 'subtype': 'error', 'is_error': True, 'session_id': chat,
               'result': 'stub provider detail'})
         return 1
+    if '[stub:no-result]' in prompt:
+        return 0
     if '[stub:slow]' in prompt:
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])
         log_call(folder, 'turn_child', child_pid=child.pid)

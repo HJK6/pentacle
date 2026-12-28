@@ -202,3 +202,42 @@ def test_lookup_indexes_build_after_ready_and_retry_on_restart(tmp_path, caplog)
             asyncio.run(step())
         finally:
             assert store.stop()
+
+
+def test_restart_reads_only_cancelled_spawn_outcomes(tmp_path, monkeypatch):
+    path = str(tmp_path / "sessions.db")
+    first = Store(path)
+    first.start()
+
+    def seed(conn):
+        with conn:
+            conn.executemany("INSERT INTO v2_spawn_outcomes(host,session_name,request_id,state,updated_at) "
+                             "VALUES('h',?,?,?,1)", [(f"s{n}", f"r{n}", "cancelled" if n == 7 else "delivered")
+                                                     for n in range(50)])
+    asyncio.run(first.submit(seed))
+    assert first.stop()
+
+    statements = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    store = Store(path)
+    store.start()
+    monkeypatch.undo()
+    try:
+        backfill, = [sql for sql in statements if sql.startswith("INSERT OR IGNORE INTO v2_spawn_cancellations")]
+
+        def check(conn):
+            plan = [row["detail"] for row in conn.execute("EXPLAIN QUERY PLAN " + backfill)]
+            return plan, [tuple(row) for row in conn.execute(
+                "SELECT session_name,request_id,nonce FROM v2_spawn_cancellations")]
+        plan, tombstones = asyncio.run(store.submit(check))
+        # A full read of every past spawn made a cold start outlast the start limit.
+        assert plan and all("USING INDEX v2_spawn_outcomes_cancelled" in step for step in plan), plan
+        assert tombstones == [("s7", "r7", None)]
+    finally:
+        assert store.stop()

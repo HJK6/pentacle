@@ -1,7 +1,8 @@
 """Closed, inert file metadata contract shared by daemon and CLI.
 
 Extension selects the canonical type; a claimed content-type is never an input.
-This validates format prefixes only, not arbitrary file content or secrets.
+This validates format prefixes only, not arbitrary file content or secrets. The
+three text types have no prefix; a managed upload checks them whole instead.
 """
 from __future__ import annotations
 
@@ -21,7 +22,12 @@ MEDIA_TYPES = {
     ".step": ("model/step", None),
     ".stp": ("model/step", None),
     ".scad": ("application/x-openscad", None),
+    # Text has no signature: the managed upload checks the whole file instead.
+    ".txt": ("text/plain", None),
+    ".csv": ("text/csv", None),
+    ".md": ("text/markdown", None),
 }
+TEXT_MEDIA_TYPES = frozenset({"text/plain", "text/csv", "text/markdown"})
 
 
 class AttachmentError(ValueError):
@@ -47,6 +53,11 @@ def sanitized_filename(value: object) -> str:
     if extension not in MEDIA_TYPES:
         raise AttachmentError("unsupported_type")
     return name
+
+
+def media_type_for(filename: str) -> str:
+    name = sanitized_filename(filename)
+    return MEDIA_TYPES["." + name.rsplit(".", 1)[-1].lower()][0]
 
 
 def validated_media_type(filename: str, prefix: bytes) -> str:

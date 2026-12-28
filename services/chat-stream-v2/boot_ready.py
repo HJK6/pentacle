@@ -69,6 +69,26 @@ def codex_reset_interstitial_visible(pane_text: str) -> bool:
     return not later_composer
 
 
+_LIST_CHOICE = re.compile(r"\s*[›❯]\s*\d+[.)]\s")
+_DIVIDER = re.compile(r"\s*─{8,}")
+
+
+def choice_list_open(pane_text: str) -> bool:
+    """A numbered choice is marked where the input line would be, so Enter would accept it.
+
+    One rule for every list. A draft can look the same, but the input line stands
+    between two dividers or above the status line of its program."""
+    lines = [line for line in (pane_text or "").splitlines() if line.strip()]
+    marked = [i for i, line in enumerate(lines) if line.lstrip().startswith(("›", "❯"))]
+    if not marked or not _LIST_CHOICE.match(lines[marked[-1]]):
+        return False
+    above, below = lines[:marked[-1]], lines[marked[-1] + 1:]
+    if any(_CODEX_MODEL_FOOTER.match(line.strip()) or line.strip().startswith(_CLAUDE_PERMISSION_FOOTERS)
+           for line in below):
+        return False
+    return not (above and _DIVIDER.match(above[-1]) and any(_DIVIDER.match(line) for line in below))
+
+
 def codex_trust_dialog_visible(pane_text: str) -> bool:
     """Current and legacy trust chrome, excluding passive composer history."""
     lines = (pane_text or "").splitlines()[-48:]
@@ -700,6 +720,72 @@ def _codex_prompt_in_native_queue(pane_text: str, prompt: str) -> bool:
         if _codex_prompt_in_lines(queued, prompt):
             return True
     return False
+
+
+_CODEX_PREVIEW_HEADER_RE = re.compile(
+    r"^(?:[•◦]\s*)?(?:messages to be submitted (?:after next tool call|at end of turn)|queued follow-up inputs)\b",
+    re.IGNORECASE,
+)
+
+
+def _codex_waiting_entries(pane_text: str) -> list[list[str]]:
+    """The rows of each message in the queue preview right above the composer.
+
+    Any other output below a preview makes it an old one."""
+    lines = pane_text.splitlines()
+    composer = _last_codex_input_start(lines)
+    entries: list[list[str]] | None = None
+    entry: list[str] | None = None
+    for line in lines[:composer or 0]:
+        stripped = line.strip()
+        if _CODEX_PREVIEW_HEADER_RE.match(stripped):
+            entries = entries or []
+            entry = None
+        elif entries is None or set(stripped) == {"─"}:
+            continue
+        elif not stripped:
+            if entry is not None:
+                entry.append("")  # An empty line of the message takes one of its rows.
+        elif stripped.startswith("↳"):
+            entry = [stripped.removeprefix("↳").strip()]
+            entries.append(entry)
+        elif not line.startswith("  "):
+            entries = None
+        elif stripped.endswith("edit last queued message"):
+            entry = None
+        elif entry is not None:
+            entry.append(stripped)
+    return entries or []
+
+
+def _codex_entry_shows(rows: list[str], prompt: str) -> bool:
+    """Whether Codex shows `prompt` as `rows`: all of it, or three rows and an ellipsis."""
+    text = " ".join(prompt.split())
+    while rows and not rows[-1]:
+        rows = rows[:-1]
+
+    def reach(shown: list[str]) -> int:
+        at = 0
+        for row in filter(None, shown):
+            at += text[at:at + 1] == " "
+            row = " ".join(row.split())
+            if not text.startswith(row, at):
+                return -1
+            at += len(row)
+        return at
+    return bool(text) and (reach(rows) == len(text)
+                           or (len(rows) == 4 and rows[3] == "…" and 0 < reach(rows[:3]) < len(text)))
+
+
+def codex_prompt_newly_queued(before: str, after: str, prompt: str) -> bool:
+    """True when Codex's queue shows one more message like `prompt` than before its paste.
+
+    For the caption of that one send only. A cut preview is no proof of submission."""
+    if _last_codex_input_start(before.splitlines()) is None:
+        return False  # No readable screen before the paste: an older entry could pass for this one.
+    was, now = (sum(_codex_entry_shows(rows, prompt) for rows in _codex_waiting_entries(pane))
+                for pane in (before, after))
+    return now > was
 
 
 def codex_prompt_submitted(pane_text: str, prompt: str) -> bool:

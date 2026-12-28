@@ -9,6 +9,7 @@ import shlex
 import signal
 import threading
 import time
+import uuid
 from collections import Counter, deque
 from contextlib import nullcontext
 from contextvars import ContextVar
@@ -1864,6 +1865,10 @@ class Sessions:
                         fields["pane_pid"] = str(identity["pane_pid"])
                 except Exception:  # noqa: BLE001 - session_state is sufficient proof
                     pass
+            if (current.get("submit_key_generation") and current["submit_key_generation"] == current.get("session_generation")
+                    and fields.get("pane_pid") and fields["pane_pid"] == str(current.get("pane_pid") or "")):
+                # The same process in the same pane keeps the submit key it was started with.
+                fields["session_generation"] = fields["submit_key_generation"] = uuid.uuid4().hex
             row = await self.store.open_session(host, session_name, **fields)
             restored = self._cache(row)
             return {"restored": True, "already_open": False, "liveness": "alive", "session": restored}

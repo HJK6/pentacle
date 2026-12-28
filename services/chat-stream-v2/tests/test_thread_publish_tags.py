@@ -36,13 +36,6 @@ def test_configured_live_kinds_round_trip_through_route(tmp_path, targets):
         await require_tags(h)
         route = await h.route("input")
         message = reply(h, route, tags=targets)
-        with pytest.raises(ValueError, match="^assistant_publish_tags_invalid"):
-            await h.composite.publish(message, actor_stream_id=ROOT)
-        assert not await h.publications(route["dispatch_id"])
-
-        await h.ledger.request("setting.set", {
-            "name": "thread.tags.kinds", "value": "goal,lane,management,idea,issue",
-        }, OPERATOR)
         publication = await h.composite.publish(message, actor_stream_id=ROOT)
         assert publication["tags"] == targets
         for subject, origin in (
@@ -249,7 +242,8 @@ def test_none_only_reaches_previously_untagged_operator_message(tmp_path):
             if key == "corrected":
                 await ledger.request("tag.add", {"subject": "operator_message:" + key,
                                                 "tag": "goal:epic_example"}, OPERATOR)
-            await h.composite.publish(reply(h, route, tags=["none"]), actor_stream_id=ROOT)
+            await h.composite.publish(reply(h, route, tags=["none"], none_reason="No work lane applies"),
+                                      actor_stream_id=ROOT)
         for name, kind in (("unclassified", "none"), ("corrected", "goal")):
             rows = (await ledger.request("tags", {"subject": "operator_message:" + name}, OPERATOR))["episodes"]
             assert [row["target_kind"] for row in rows] == [kind]
@@ -268,7 +262,8 @@ def test_batch_union_and_rollback(tmp_path, monkeypatch, fail_after_member):
         head, corrected, none, desk = [await h.route(k) for k in ("head", "corrected", "none", "desk")]
         h.composite.broadcast = h.broadcast
         await ledger.request("tag.add", {"subject": "operator_message:corrected", "tag": "goal:epic_prior"}, OPERATOR)
-        await ledger.request("tag.add", {"subject": "operator_message:none", "tag": "none"}, OPERATOR)
+        await ledger.request("tag.add", {"subject": "operator_message:none", "tag": "none",
+                                         "none_reason": "No work lane applies"}, OPERATOR)
         def mark_desk(conn):
             with conn:
                 conn.execute("UPDATE v2_assistant_composite_routes SET route_json=json_set(route_json,'$.desk_dispatch',1) "
@@ -308,7 +303,23 @@ def test_batch_union_and_rollback(tmp_path, monkeypatch, fail_after_member):
     run_dispatch(body, strict=False)
 
 
-def test_untagged_replay_across_switch_and_goal_without_lane(tmp_path):
+def test_replay_of_a_stored_untagged_publication_keeps_its_event(tmp_path, monkeypatch):
+    import thread_tags as tags
+
+    async def body(h):
+        route = await h.route("legacy")
+        # An earlier release accepted a reply without tags.
+        with monkeypatch.context() as earlier:
+            earlier.setattr(tags, "validate_publication_tags", lambda *args, **kwargs: (None, None))
+            stored = await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
+        assert stored["tags"] == []
+        await h.ledger.initialize()
+        again = await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
+        assert again["duplicate"] and again["event_id"] == stored["event_id"] and again["tags"] == []
+    run(tmp_path, body)
+
+
+def test_goal_without_lane_files_a_tagged_publication(tmp_path):
     async def body(h):
         from test_thread_brief import GOAL, OPERATOR, seed_brief
         await h.store.submit(seed_brief)
@@ -317,11 +328,7 @@ def test_untagged_replay_across_switch_and_goal_without_lane(tmp_path):
                 conn.execute("UPDATE v2_work_index_state SET state_json=json_set(state_json,?,NULL)",
                              (f"$.goal_observations.{GOAL}.facts.lane_id",))
         await h.store.submit(no_lane)
-        legacy = await h.route("legacy")
-        stored = await h.composite.publish(reply(h, legacy), actor_stream_id=ROOT)
-        assert stored["tags"] == []
         await require_tags(h)
-        assert (await h.composite.publish(reply(h, legacy), actor_stream_id=ROOT))["tags"] == []
         target = await h.route("target")
         msg = reply(h, target, tags=["goal:" + GOAL])
         msg["message"] = "The tagged result"

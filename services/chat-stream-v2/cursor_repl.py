@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import codecs
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import sys
 import termios
 import time
 import tty
+import unicodedata
 
 from cursor_receipts import receipt_key
 
@@ -46,6 +48,25 @@ def _safe(text: str) -> str:
     return ''.join(c for c in text if c in '\n\t' or c.isprintable()).replace('\x1b', '')
 
 
+def _size():
+    try:
+        return os.get_terminal_size(1)
+    except OSError:
+        return os.terminal_size((80, 24))
+
+
+def _rows(text: str) -> int:
+    """How many rows below its first one the terminal gives this text."""
+    columns, rows, column = _size().columns, 0, 0
+    for char in text:
+        width = 0 if unicodedata.category(char) in ('Mn', 'Me') else 2 if unicodedata.east_asian_width(char) in 'WF' else 1
+        if char == '\n' or column + width > columns:
+            rows, column = rows + 1, 0
+        if char != '\n':
+            column += width
+    return rows
+
+
 class Repl:
     def __init__(self, args):
         self.args = args
@@ -54,6 +75,8 @@ class Repl:
         self.child = None
         self.current = 0
         self.started = 0.0
+        self.shown = ''  # the unterminated line: the prompt or the working line, with its draft
+        self.second = 0
         self.stdout = b''
         self.stderr_class = 'other'
         self.stderr_tail = b''
@@ -66,23 +89,44 @@ class Repl:
         self.escape = ''
         self.fd = None
 
-    def record(self, record: dict) -> None:
+    def record(self, record: dict, *, stamp=True) -> None:
+        if stamp:
+            at = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+            record = {**record, 'pentacle_at': at}
         data = (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
         if os.write(self.fd, data) != len(data):
             raise OSError('short transcript write')
         os.fsync(self.fd)
 
-    def line(self, text: str) -> None:
-        print('\r\x1b[2K' + text, flush=True)
+    def said(self, *messages: str) -> None:
+        """Record admitted messages. Cursor's echo can be missing, late, empty or another text, so it is never stored."""
+        for message in messages:
+            self.record({'type':'user', 'message':{'role':'user', 'content':[{'type':'text', 'text':message}]}})
 
-    def idle(self):
-        print('› ' + _safe(self.draft).replace('\n', '\n  '), end='', flush=True)
+    def end(self, event: str, **fields) -> None:
+        # Messages still queued get no turn any more.
+        self.said(*(message for _, message in self.queue if event in ('identity_mismatch', 'exit')))
+        self.record({'type':'pentacle_repl', 'event':event, **fields})
+
+    def clear(self) -> str:
+        rows, self.shown = _rows(self.shown), ''
+        return '\r\x1b[2K' + '\x1b[A\x1b[2K' * rows
+
+    def line(self, text: str) -> None:
+        print(self.clear() + text, flush=True)
+
+    def prompt(self):
+        text = '› ' + _safe(self.draft).replace('\n', '\n  ').expandtabs()
+        if self.child:
+            self.second = int(time.monotonic() - self.started)
+            text = f'Working ({self.second}s)' + (f' {text}' if self.draft else '')
+        print(self.clear() + text, end='', flush=True)
+        self.shown = text
 
     def admit(self):
         message, self.draft = self.draft.strip(), ''
         if not message:
-            if not self.child:
-                self.idle()
+            self.prompt()
             return
         if message == '/exit':
             self.stopping = True
@@ -99,6 +143,7 @@ class Repl:
             return
         self.current, message = self.queue.popleft()
         self.line(f'▶ #{self.current}')
+        self.said(message)
         args = self.args
         command = [args.agent, '-p', '--trust', '--force', '--disable-auto-update',
                    '--workspace', args.cwd, '--resume=' + args.chat_id,
@@ -117,10 +162,9 @@ class Repl:
             os.set_blocking(self.child.stdout.fileno(), False)
             os.set_blocking(self.child.stderr.fileno(), False)
         except OSError:
-            self.record({'type':'pentacle_repl', 'event':'turn_failed', 'n':self.current,
-                         'exit':127, 'stderr_class':'other'})
+            self.end('turn_failed', n=self.current, exit=127, stderr_class='other')
             self.line(f'! #{self.current} other')
-            self.idle()
+            self.prompt()
 
     def stop_child(self):
         child = self.child
@@ -150,13 +194,13 @@ class Repl:
     def interrupt(self):
         if not self.child:
             self.line('use /exit to close')
-            self.idle()
+            self.prompt()
             return
         self.stop_child()
-        self.record({'type':'pentacle_repl', 'event':'interrupted', 'n':self.current})
+        self.end('interrupted', n=self.current)
         self.line(f'! #{self.current} interrupted')
         if not self.queue:
-            self.idle()
+            self.prompt()
 
     def classify(self, data: bytes):
         # The class name may arrive split across reads; stderr is never stored.
@@ -176,7 +220,7 @@ class Repl:
             if not isinstance(record, dict):
                 continue
             if record.get('type') == 'system' and record.get('subtype') == 'init' and record.get('session_id') != self.args.chat_id:
-                self.record({'type':'pentacle_repl', 'event':'identity_mismatch'})
+                self.end('identity_mismatch')
                 self.failed_identity = True
                 self.queue.clear()
                 self.stop_child()
@@ -185,8 +229,10 @@ class Repl:
             failed = record.get('type') == 'result' and (bool(record.get('is_error')) or record.get('subtype') != 'success')
             if failed:
                 record = _failed_result(record)
-            self.record(record)
             kind = record.get('type')
+            if kind == 'user':
+                continue
+            self.record(record)
             if kind == 'result':
                 self.result_seen = True
                 self.result_error = self.result_error or failed
@@ -233,7 +279,7 @@ class Repl:
                 render_draft = True
 
         if render_draft:
-            print('\r\x1b[2K› ' + _safe(self.draft).replace('\n', '\n  '), end='', flush=True)
+            self.prompt()
 
     def run(self):
         path = Path(self.args.transcript)
@@ -245,7 +291,7 @@ class Repl:
         os.fchmod(self.fd, 0o600)
         self.record({'type':'pentacle_repl', 'version':1, 'session_id':self.args.session_id,
                      'chat_id':self.args.chat_id, 'cwd':self.args.cwd, 'model':self.args.model,
-                     'cli_version':self.args.cli_version})
+                     'cli_version':self.args.cli_version}, stamp=False)
         self.record({'type':'pentacle_repl', 'event':'plan', 'plan':self.args.plan})
         old = termios.tcgetattr(0) if os.isatty(0) else None
         prior_signals = {}
@@ -260,9 +306,12 @@ class Repl:
                 state[1] = old[1]
                 termios.tcsetattr(0, termios.TCSANOW, state)
             print('\x1b[?2004h', end='', flush=True)
-            self.idle()
+            self.prompt()
             while not self.stopping:
                 self.start()
+                if self.child and (not self.shown or int(time.monotonic() - self.started) != self.second
+                                   and _rows(self.shown) < _size().lines):
+                    self.prompt()
                 child = self.child
                 readers = [0] + ([child.stdout, child.stderr] if child else [])
                 ready, _, _ = select.select(readers, [], [], .05)
@@ -283,29 +332,28 @@ class Repl:
                             else:
                                 self.classify(data)
                     if self.child and child.poll() is not None:
-                        # Drain both pipes after exit, before closing the turn.
-                        self.output(child.stdout.read())
+                        # Drain both pipes after exit, before closing the turn. The last line may lack its line end.
+                        self.output((child.stdout.read() or b'') + b'\n')
                         if self.child is not child:
                             continue
                         self.classify(child.stderr.read() or b'')
                         if self.child is None:
                             continue
                         # One failure record per turn, also when an error result was seen.
-                        if self.result_error or (child.returncode and not self.result_seen):
-                            self.record({'type':'pentacle_repl', 'event':'turn_failed', 'n':self.current,
-                                         'exit':child.returncode, 'stderr_class':self.stderr_class})
+                        if self.result_error or not self.result_seen:
+                            self.end('turn_failed', n=self.current, exit=child.returncode, stderr_class=self.stderr_class)
                             self.line(f'! #{self.current} {self.stderr_class}')
                         else:
                             self.line(f'─ #{self.current} done {int((time.monotonic()-self.started)*1000)} ms')
                         # Kill any surviving per-turn descendants even on success.
                         self.stop_child()
                         if not self.queue:
-                            self.idle()
+                            self.prompt()
                     elif self.child and time.monotonic() - self.started > 1200:
                         self.interrupt()
         finally:
             self.stop_child()
-            self.record({'type':'pentacle_repl', 'event':'exit'})
+            self.end('exit')
             os.close(self.fd)
             print('\x1b[?2004l', end='', flush=True)
             if old:

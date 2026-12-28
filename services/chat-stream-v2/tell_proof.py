@@ -59,6 +59,9 @@ class TellDeliveryParseCache:
     def __init__(self) -> None:
         self._entries: dict[str, list] = {}
 
+    def __len__(self) -> int:
+        return len(self._entries)
+
     def decode(self, tell_id: str, reply_text: str):
         entry = self._entries.get(tell_id)
         if entry is None or entry[0] != reply_text:
@@ -372,6 +375,10 @@ class ProjectionDeliveries:
             live_tell_ids = [] if cache is not None else None
             cursor = None
             try:
+                if cache is not None and not cache:
+                    # A new connection usually finds these pages cold. Load them in one statement:
+                    # stepping cold rows hands the interpreter to any busy thread once per row.
+                    conn.execute("SELECT sum(length(reply)) FROM v2_tell_deliveries").fetchone()
                 cursor = conn.execute(
                     "SELECT tell_id,reply,json_extract(reply,'$.delivery.to_stream_id') AS sql_target,"
                     "json_extract(reply,'$.delivery.text') AS sql_text FROM v2_tell_deliveries")

@@ -418,8 +418,7 @@ def register_lead(conn, item):
     Best effort: a hidden, private or otherwise registered lead leads without one. A former lead's
     Chat gives way at once and keeps the messages it has already received."""
     identity, lead = item["thread_id"], item["lead"]
-    if (item["state"] != "open" or tags.setting(conn, tags.APPEND_V2) != "on"
-            or not _visible_lead(conn, item["stream_id"], identity, lead)):
+    if item["state"] != "open" or not _visible_lead(conn, item["stream_id"], identity, lead):
         return
     if conn.execute("SELECT 1 FROM v2_thread_chats WHERE stream_id=? AND generation=?",
                     (lead["stream_id"], lead["generation"])).fetchone():
@@ -643,7 +642,7 @@ def send_binding(conn, stream, generation=None, *, actor=None):
     identity = row["thread_id"]
     binding = dict(stream_id=stream, generation=row["generation"])
     registry.require_enabled(conn)
-    if (tags.setting(conn, tags.FILING) != "on" or not _visible_lead(conn, row["parent"], identity, binding)
+    if (not _visible_lead(conn, row["parent"], identity, binding)
             or registry.canonical_thread_id(conn, identity) != identity):
         raise ValueError("thread_chat_stale")
     if (actor is not None and not row["spawn_key"].startswith(DESK_CHAT)

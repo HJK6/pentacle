@@ -110,7 +110,9 @@ accounts and visibility settings. A seat stays charged while its session is open
 or its spawn reservation still holds. Reporting done leaves an open seat charged.
 A confirmed close or safe reservation settlement frees its slot. The charge follows
 the recorded commissioner through reparenting and restart. Direct operators and
-currently bound protected callers are exempt from refusal.
+currently bound protected callers are exempt from refusal. So is the planner of
+a [Home discussion](reference/thread-ledger.md): the operator's own idea counts
+for the desk that opens it, and the desk's number of seats never blocks it.
 
 Run `agent-orch spawn capacity` from the commissioning seat to see its count and
 limit. Direct operators can use `agent-orch spawn capacity --commissioner HOST:SEAT`.

@@ -100,8 +100,6 @@ def reconcile(conn, parent, after, end, *, probe):
     """Check the same bounded page on the reader and again under the filing write lock."""
     import thread_chat
 
-    if "thread" not in tags.routing_kinds(conn):
-        return
     for seq, tid, sid, old, new, receipt in conn.execute("""SELECT l.sequence,t.thread_id,
             l.lead_stream_id,l.lead_generation,g.generation,o.delivery_receipt
         FROM v2_thread_lead_events l JOIN v2_thread_events e USING(sequence)

@@ -74,6 +74,7 @@ import websockets
 import chat_recovery
 
 from claude_jsonl_norm import normalize_claude_jsonl_records_grouped
+from codex_model_reader import RemoteReader
 from codex_rollout_norm import codex_is_guardian_review, codex_is_native_worker, codex_session_identity, normalize_codex_rollout_records_grouped
 from machine_stats import STATS_INTERVAL_S, WIRE_VERSION as STATS_WIRE_VERSION, sample_machine_stats
 from mirror import _provider_from_session_name
@@ -543,6 +544,7 @@ class Satellite:
         self.sha = self._read_sha()
         self._tails: dict[str, _StreamTail] = {}
         self._load_chat_checkpoint()
+        self._model_reader = RemoteReader()
         self._req = 0
         self._last_update_attempt = 0.0
         self._update_failures = 0
@@ -1461,6 +1463,12 @@ class Satellite:
                 self._queue_provenance(self._pass_provenance.get(f"{self.config.host}:{name}") or ())
         with self._times.part('save'):
             self._save_chat_checkpoint()
+        self._pass_model = self._model_reader.collect([
+            (f"{cfg.host}:{name}", pane.transcript_path,
+             _codex_session_identity_from_bound_path(pane.transcript_path) if pane.transcript_path else "",
+             str(pane.pane_pid or ""))
+            for name, pane in discovered.items()
+            if pane.provider == "codex" or pane.transcript_path and _is_codex_rollout_path(pane.transcript_path)])
         try:
             self._collect_child_usage()
         except Exception as exc:  # child observation cannot interrupt parent delivery
@@ -2063,6 +2071,7 @@ class Satellite:
             "satellite_incarnation": getattr(self, "_incarnation", ""),
         }
         if self.config.host_secret:
+            frame['model_guard'] = getattr(self, '_pass_model', [])
             frame['chat_sources'] = getattr(self, '_pass_sources', [])
             frame['chat_recovery'] = getattr(self, '_pass_recovery', [])
             frame['chat_recovery_pending'] = sum(
@@ -2199,6 +2208,7 @@ class Satellite:
             return None
         if kind != "event.push.ok":
             return None
+        self._model_reader.acknowledge(ack.get("model_guard"))
         usage_was_acknowledged = "usage_recorded" in ack or "usage_replayed" in ack or "usage_rejected" in ack
         provenance_ack = ack.get("usage_provenance")
         if getattr(self, "_provenance_probe_inflight", False):

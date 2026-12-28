@@ -141,7 +141,6 @@ def test_first_classification_preserves_labels_unless_it_replaces_a_link(tmp_pat
 
 def test_read_gives_the_history_label_without_texts(tmp_path, monkeypatch):
     async def body(s):
-        await enable(s.h, "off")  # The legacy reply path requires a live lead.
         page = await history(s.reader, include_thread_origins=True)
         expected = direction(page)
         answer = await read(s.reader, s.one, s.two, s.unfiled, s.post["event_id"], 10 ** 9)
@@ -156,7 +155,7 @@ def test_read_gives_the_history_label_without_texts(tmp_path, monkeypatch):
             s.first: {"title": "First", "home_lane": None, "color_key": "gray", "state": "open",
                       "merged_into": None, "can_reply": True},
             s.second: {"title": "Second", "home_lane": None, "color_key": "gray", "state": "open",
-                       "merged_into": None, "can_reply": False}}
+                       "merged_into": None, "can_reply": True}}
         assert "Synthetic words" not in json.dumps(answer) and "Lead update" not in json.dumps(answer)
     journey(tmp_path, monkeypatch, body)
 
@@ -389,7 +388,6 @@ def test_labels_follow_every_change_and_only_names_and_lanes_send_the_notice(tmp
         from _shared.lane_hues import LANE_HUE_KEYS
         h, post, reply = s.h, s.post["event_id"], (await answered(s))["event_id"]
         await lanes(s)
-        kinds = (await rpc(h, "setting.get", name=tags.KINDS))["value"]
         private = "INSERT INTO v2_thread_direct_starts VALUES (?,'private','operator:foreign','fixture','{}')"
         subject = dict(subject="operator_message:one", stream=COMPOSITE_CHAT, tag="thread:" + s.first)
 
@@ -420,9 +418,6 @@ def test_labels_follow_every_change_and_only_names_and_lanes_send_the_notice(tmp
                                             "WHERE input_identity='one'"), lambda a: str(s.one) not in a["rows"]),
             ("proof back", 0, lambda: s.sql("UPDATE v2_assistant_composite_routes SET delivery_state='landed' "
                                             "WHERE input_identity='one'"), lambda a: str(s.one) in a["rows"]),
-            ("kind off", 1, lambda: rpc(h, "setting.set", name=tags.KINDS, value=",".join(
-                kind for kind in kinds.split(",") if kind != "thread")), lambda a: a["rows"] == {} == a["threads"]),
-            ("kind on", 1, lambda: rpc(h, "setting.set", name=tags.KINDS, value=kinds), lambda a: len(a["rows"]) == 3),
             ("finished", 0, lambda: move(s, "finish", "finish", evidence="Done"),
              lambda a: thread(a)["state"] == "finished" and not thread(a)["can_reply"]),
         ]
@@ -527,23 +522,17 @@ def test_can_reply_is_what_the_apps_read_from_the_thread(tmp_path, monkeypatch):
                      expected_survivor_revision=(await rpc(h, "thread.show", thread_id=s.second))["revision"])
         every = [s.first, s.second, parked, waking, finished, merged]
         seen = {}
-        for v2 in ("off", "on"):
-            await rpc(h, "setting.set", name="thread.append.v2.enabled", value=v2)
-            for cutoff in ("off", "on"):
-                for filing in ("off", "on"):
-                    await rpc(h, "setting.set", name="thread.legacy.cutoff", value=cutoff)
-                    await rpc(h, "setting.set", name=tags.FILING, value=filing)
-                    seen[v2, cutoff, filing] = await replies(h, every)
-        assert seen["on", "on", "on"] == [True, True, True, True, False, False]
-        assert seen["off", "off", "on"][1:] == [False] * 5
+        for cutoff in ("off", "on"):
+            await rpc(h, "setting.set", name="thread.legacy.cutoff", value=cutoff)
+            seen[cutoff] = await replies(h, every)
+        assert seen["on"] == [True, True, True, True, False, False]
         await h.store.mark_closed(*SEAT_B.split(":"), closed_at=tags.timestamp(), pane_status="pane_dead",
                                   expected_generation=h.gen[SEAT_B])
-        assert await replies(h, every) == seen["on", "on", "on"]
+        assert await replies(h, every) == seen["on"]
     journey(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("v2", ["off", "on"])
-def test_can_reply_in_a_registered_chat_needs_its_live_lead(tmp_path, monkeypatch, v2):
+def test_can_reply_in_a_registered_chat_needs_its_live_lead(tmp_path, monkeypatch):
     from test_shared_answering import file_store, plus_chat
     from test_thread_plus_manual import die
     from test_thread_registry import command
@@ -552,7 +541,6 @@ def test_can_reply_in_a_registered_chat_needs_its_live_lead(tmp_path, monkeypatc
     async def body(h):
         async with plus_chat(h, tmp_path, monkeypatch) as c:
             h.ledger = c.ledger
-            await rpc(h, "setting.set", name="thread.append.v2.enabled", value=v2)
             assert await replies(h, [c.tid]) == [True]
             await die(h, c.pane, c.chat)
             await replies(h, [c.tid])
@@ -748,16 +736,13 @@ def test_a_right_that_ends_before_the_send_takes_every_label_back(tmp_path, monk
     journey(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("change", ["kind off", "tag removed", "private", "merged", "refiled", "renamed", "parked"])
+@pytest.mark.parametrize("change", ["tag removed", "private", "merged", "refiled", "renamed", "parked"])
 def test_a_label_that_changes_while_it_is_read_is_not_sent(tmp_path, monkeypatch, change):
     async def body(s):
         h, original, changed = s.h, s.h.store.read_feature, []
-        kinds = (await rpc(h, "setting.get", name=tags.KINDS))["value"]
         subject = dict(subject="operator_message:one", stream=COMPOSITE_CHAT)
         await answered(s)
         changes = {
-            "kind off": lambda: rpc(h, "setting.set", name=tags.KINDS, value=",".join(
-                kind for kind in kinds.split(",") if kind != "thread")),
             "tag removed": lambda: rpc(h, "tag.remove", none_reason="Synthetic reason", tag="thread:" + s.first, **subject),
             "private": lambda: s.sql("INSERT INTO v2_thread_direct_starts VALUES (?,'private','operator:foreign','fixture','{}')",
                                      (s.first,)),

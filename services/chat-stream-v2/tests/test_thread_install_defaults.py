@@ -1,4 +1,4 @@
-"""Installation defaults must distinguish an absent setting from an operator's choice."""
+"""Fixed settings answer the same on every installation, whatever choice it stored before."""
 
 import sqlite3
 from contextlib import closing
@@ -11,29 +11,28 @@ from test_advisor_rule_forward import operator
 from test_assistant_composite_addressing import _run
 from test_send_semantics import HOST
 from test_thread_brief import OPERATOR
-from test_thread_direct import prepare
 from test_thread_filing import insert_receipt
-from test_thread_spawn import SPAWN, choice
 from test_thread_start import START, clients
 from thread_ledger import ThreadLedger
 
 KINDS, APPEND, FILING = tags.KINDS, tags.APPEND_V2, tags.FILING
-DEFAULT_KINDS = "goal,lane,thread"
+FIXED = tags.DEFAULTS[KINDS], "on", "on"
 LOCAL = HOST + ":assistant"
 
 
-@pytest.mark.parametrize(("stored", "expected"), [
-    pytest.param({}, (DEFAULT_KINDS, "on", "on"), id="fresh"),
-    pytest.param({KINDS: "goal,lane"}, ("goal,lane", "off", "off"), id="old-kinds"),
-    pytest.param({KINDS: "idea,thread"}, ("idea,thread", "on", "on"), id="custom"),
-    pytest.param({KINDS: "idea", APPEND: "on", FILING: "on"}, ("idea", "on", "on"), id="explicit"),
-    pytest.param({APPEND: "off"}, (DEFAULT_KINDS, "off", "on"), id="append-off"),
-    pytest.param({FILING: "off"}, (DEFAULT_KINDS, "on", "off"), id="filing-off"),
-    pytest.param({KINDS: "thread,,goal"}, ("goal,lane", "off", "off"), id="invalid-kinds"),
-    pytest.param({APPEND: "true"}, (DEFAULT_KINDS, "off", "on"), id="invalid-append"),
-    pytest.param({FILING: b"on"}, (DEFAULT_KINDS, "on", "off"), id="invalid-filing"),
+@pytest.mark.parametrize("stored", [
+    pytest.param({}, id="fresh"),
+    pytest.param({KINDS: "goal,lane"}, id="old-kinds"),
+    pytest.param({KINDS: "idea,thread"}, id="custom"),
+    pytest.param({KINDS: "idea", APPEND: "on", FILING: "on"}, id="explicit"),
+    pytest.param({APPEND: "off"}, id="append-off"),
+    pytest.param({FILING: "off"}, id="filing-off"),
+    pytest.param({KINDS: "thread,,goal"}, id="invalid-kinds"),
+    pytest.param({APPEND: "true"}, id="invalid-append"),
+    pytest.param({FILING: b"on"}, id="invalid-filing"),
 ])
-def test_read_defaults_without_writing(stored, expected):
+def test_read_defaults_without_writing(stored):
+    """A stored row for a fixed key is ignored and stays for a rollback."""
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
         db.executemany("INSERT INTO kv VALUES (?, ?)", stored.items())
@@ -42,33 +41,7 @@ def test_read_defaults_without_writing(stored, expected):
         assert db.total_changes == before and dict(db.execute("SELECT k,v FROM kv")) == stored
         for key in (tags.HOME_ROUTE, tags.PROTECTED_HOME, tags.START_REQUIRE, tags.ENFORCE, tags.LEAD_MODE):
             assert tags.setting(db, key) == "off"
-        assert actual == expected, "effective settings"
-
-
-@pytest.mark.parametrize("value", ["off", "broken"])
-def test_no_picker_or_launch_without_filing(tmp_path, monkeypatch, value):
-    async def journey(h):
-        await prepare(h)
-        await h.store.put(APPEND, "on")
-        await h.store.put(FILING, value)
-        calls = []
-
-        async def launch(msg):
-            calls.append(msg)
-            raise AssertionError("provider launched without filing")
-
-        monkeypatch.setattr(h.server, "_on_spawn", launch)
-        async with clients(h, tmp_path) as (_, (_, phone)):
-            async with operator(h, phone) as client:
-                data = await client.rpc("thread_ledger.thread.list", overview=True, include_context=True)
-                assert data.get("threads") == [], data
-                assert "chat_spawn" not in data, "picker offered without filing"
-                result = await client.rpc(SPAWN, request_id="no-filing", **choice())
-                assert result.get("error_code") == "thread_spawn_unavailable", result
-                assert not calls
-                assert await h.store.get(FILING) == value
-
-    _run(tmp_path, journey, front_desk=True)
+        assert actual == FIXED, "effective settings"
 
 
 def test_no_assistant_queue_for_local_parent(tmp_path):
@@ -143,7 +116,7 @@ def test_first_activation_excludes_existing_receipts(tmp_path):
     _run(tmp_path, journey)
 
 
-def test_kinds_change_starts_missing_filing_once(tmp_path):
+def test_stored_kinds_without_thread_start_filing_once(tmp_path):
     async def journey(h):
         await h.store.put(KINDS, "goal,lane")
         ledger = h.server.thread_ledger
@@ -155,14 +128,14 @@ def test_kinds_change_starts_missing_filing_once(tmp_path):
             return await h.store.read_feature(lambda c: c.execute(
                 "SELECT happened_at FROM v2_thread_filing_state WHERE source='started'").fetchone())
 
-        assert await activation() is None
-        await ledger.request("setting.set", {"name": KINDS, "value": DEFAULT_KINDS}, OPERATOR)
         first = await activation()
-        assert first and ledger.subscriber_timing, "kinds did not activate filing"
-        await ledger.request("setting.set", {"name": KINDS, "value": "goal,lane"}, OPERATOR)
-        assert not ledger.subscriber_timing
-        await ledger.request("setting.set", {"name": KINDS, "value": DEFAULT_KINDS}, OPERATOR)
+        assert first and ledger.subscriber_timing, "startup did not activate filing"
+        with pytest.raises(ValueError, match="thread_setting_retired"):
+            await ledger.request("setting.set", {"name": KINDS, "value": "goal,lane"}, OPERATOR)
+        await ledger.initialize()
         assert tuple(await activation()) == tuple(first)
+        # An earlier release can still read the stored choice after a rollback.
+        assert await h.store.get(KINDS) == "goal,lane"
         assert await h.store.get(FILING) is None and await h.store.get(APPEND) is None
 
     _run(tmp_path, journey)

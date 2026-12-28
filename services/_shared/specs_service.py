@@ -77,6 +77,14 @@ def _spec_entry_names(directory):
     return frozenset(name for name in os.listdir(directory) if name.lower() == "spec.md")
 
 
+def _folder_stamp(value):
+    return value.st_dev, value.st_ino, value.st_mtime_ns, value.st_ctime_ns
+
+
+# A folder changed this shortly before its capture may change again under the same timestamp.
+FRESH_FOLDER_NS = 2_000_000_000
+
+
 @contextmanager
 def _bounded_directory(path: Path, *, parent_fd: int | None = None):
     """Open and recheck a directory chain without following ancestor symlinks."""
@@ -201,7 +209,7 @@ class _IdentityIndex(Mapping):
 class _AdmissionSeal(NamedTuple):
     captured_at: float
     status_token: tuple | None
-    manifest: Mapping
+    folders: Mapping  # status folder -> item name -> (spec entry names, spec fingerprint, folder stamp)
     current: _IdentityIndex
     tree: _IdentityIndex
     precise: bool
@@ -279,8 +287,11 @@ class SpecResolutionSnapshot:
             self._service._matches_from_index(self._catalog, spec_id))
 
 
-async def spec_resolution_view(specs: Any, *, ids=(), admission=False, tag_view=None, read_tags=None) -> Any:
-    """Coalesce overlapping tree captures with at most 16 admitted callers."""
+async def spec_resolution_view(specs: Any, *, ids=(), admission=False, join=True, tag_view=None, read_tags=None) -> Any:
+    """Coalesce overlapping tree captures with at most 16 admitted callers.
+
+    A caller that grants something durable passes join=False: its view then never comes
+    from a check that began before the request."""
     factory = getattr(specs, "spec_resolution_snapshot", None)
     if not callable(factory):
         return specs
@@ -307,7 +318,7 @@ async def spec_resolution_view(specs: Any, *, ids=(), admission=False, tag_view=
 
     async def capture(*, strict):
         joined = time.monotonic()
-        batch, owner = specs._request_capture(strict=strict, admission=admission)
+        batch, owner = specs._request_capture(strict=strict, admission=admission, join=join)
         if owner:
             async def drive():
                 if not batch.ready.done():
@@ -870,12 +881,12 @@ class SpecsSubsystem:
         return (str(path), value.st_dev, value.st_ino, value.st_size,
                 value.st_mtime_ns, value.st_ctime_ns)
 
-    def _read_identity_input(self, path, *, directory_fd=None, allow_read_fallback=False, metadata_only=False):
+    def _read_identity_input(self, path, *, directory_fd=None, allow_read_fallback=False):
         """Capture one bounded regular file, retaining a permitted read failure."""
         if directory_fd is None:
             with _bounded_directory(path.parent) as directory:
                 return self._read_identity_input(path, directory_fd=directory,
-                                                 allow_read_fallback=allow_read_fallback, metadata_only=metadata_only)
+                                                 allow_read_fallback=allow_read_fallback)
         before = self._identity_fingerprint(path, directory_fd=directory_fd)
         if before is None:
             return None, None, None
@@ -890,7 +901,7 @@ class SpecsSubsystem:
                 read_error = type(exc).__name__
             if fd is not None and self._opened_fingerprint(path, os.fstat(fd)) != before:
                 raise SpecResolutionUnavailable("spec_identity_changed")
-            if fd is not None and not metadata_only:
+            if fd is not None:
                 try:
                     with os.fdopen(fd, "rb", closefd=False) as source:
                         content = source.read()
@@ -908,7 +919,7 @@ class SpecsSubsystem:
         return before, content, read_error
 
     def _scan_folders_by_id(self, status_dirs=None, *, strict=False, identity_only=False,
-                           manifest=None, probe=False):
+                           manifest=None):
         """Capture and seal current bytes; parse only changed content.
 
         Keep only the current tree's inputs. A failed capture never publishes
@@ -936,17 +947,15 @@ class SpecsSubsystem:
                         path = child / "spec.md"
                         try:
                             with _bounded_directory(child, parent_fd=status_fd) as directory:
-                                captured = self._read_identity_input(path, directory_fd=directory, metadata_only=probe)
+                                folder = os.fstat(directory)
+                                captured = self._read_identity_input(path, directory_fd=directory)
                                 if manifest is not None:
+                                    fresh = time.time_ns() - folder.st_ctime_ns < FRESH_FOLDER_NS
                                     try:
-                                        manifest[path] = (_spec_entry_names(directory), captured[0])
+                                        manifest[path] = (_spec_entry_names(directory), captured[0],
+                                                          None if fresh else _folder_stamp(folder))
                                     except OSError:
-                                        if probe:
-                                            raise
                                         manifest[path] = None
-                            if probe:
-                                inputs.setdefault(status_dir, {})[path] = _input_token(captured)
-                                continue
                             fingerprint, content, _read_error = captured
                             token = _input_token(captured)
                             digest = token[1]
@@ -982,11 +991,6 @@ class SpecsSubsystem:
                 with _bounded_directory(status_dir) as status_fd:
                     for path, captured in paths.items():
                         with _bounded_directory(path.parent, parent_fd=status_fd) as directory:
-                            if probe:
-                                if (self._identity_fingerprint(path, directory_fd=directory) != captured[0]
-                                        or _spec_entry_names(directory) != manifest[path][0]):
-                                    raise SpecResolutionUnavailable("spec_identity_changed")
-                                continue
                             current = self._read_identity_input(path, directory_fd=directory)
                         if _input_token(current) != captured:
                             if not identity_only:
@@ -1008,8 +1012,6 @@ class SpecsSubsystem:
                                if entry.is_dir(follow_symlinks=False) and not _is_spec_sync_conflict(path / entry.name)}
                     if current != members:
                         raise SpecResolutionUnavailable("spec_identity_changed")
-            if probe:
-                return
             for path in [path for path in _PARSED_IDENTITIES if path.parent.parent in directories
                          and path not in inputs.get(path.parent.parent, ())]:
                 del _PARSED_IDENTITIES[path]
@@ -1019,6 +1021,44 @@ class SpecsSubsystem:
             else:
                 self._identity_cache = cache
             return index
+
+    def _probe_folders(self, status_dirs, sealed):
+        """Raise unless every item folder still matches the sealed capture.
+
+        An unmoved folder stamp proves its entry names, so only moved or fresh folders are
+        opened. The second pass proves one instant at which the whole tree matched.
+        """
+        for _ in range(2):
+            found = set()
+            for status_dir in status_dirs:
+                if status_dir.is_symlink() or not status_dir.is_dir():
+                    continue
+                found.add(status_dir)
+                expected = sealed.get(status_dir)
+                if expected is None:
+                    raise SpecResolutionUnavailable("spec_identity_changed")
+                with _bounded_directory(status_dir) as status_fd:
+                    with os.scandir(status_fd) as entries:
+                        members = {entry.name for entry in entries if entry.is_dir(follow_symlinks=False)
+                                   and (entry.name in expected or not _is_spec_sync_conflict(status_dir / entry.name))}
+                    if members != expected.keys():
+                        raise SpecResolutionUnavailable("spec_identity_changed")
+                    for name, (entry_names, fingerprint, stamp) in expected.items():
+                        if stamp is None or _folder_stamp(
+                                os.stat(name, dir_fd=status_fd, follow_symlinks=False)) != stamp:
+                            with _bounded_directory(status_dir / name, parent_fd=status_fd) as directory:
+                                if _spec_entry_names(directory) != entry_names:
+                                    raise SpecResolutionUnavailable("spec_identity_changed")
+                        try:
+                            value = os.stat(f"{name}/spec.md", dir_fd=status_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            current = None
+                        else:
+                            current = self._opened_fingerprint(fingerprint and fingerprint[0], value)
+                        if current != fingerprint:
+                            raise SpecResolutionUnavailable("spec_identity_changed")
+            if found != sealed.keys():
+                raise SpecResolutionUnavailable("spec_identity_changed")
 
     def _folders_by_id(self) -> dict[str, list[tuple[str, Path]]]:
         if not self.push_enabled:
@@ -1130,7 +1170,7 @@ class SpecsSubsystem:
             if self._admission_seal is seal:
                 self._admission_seal = None
 
-    def _request_capture(self, *, strict, admission=False):
+    def _request_capture(self, *, strict, admission=False, join=True):
         with self._capture_lock:
             active = self._active_capture
             owner = False
@@ -1138,7 +1178,7 @@ class SpecsSubsystem:
                 batch = self._active_capture = _CaptureBatch()
                 batch.ready.set_result(None)
                 owner = True
-            elif not active.started or (not strict and active.probing):
+            elif not active.started or (join and not strict and active.probing):
                 # Only warm admission callers can join a walk already underway.
                 batch = active
             else:
@@ -1200,10 +1240,10 @@ class SpecsSubsystem:
                 if _input_token(config) != seal.status_token:
                     return None
                 statuses, _ = self._load_statuses(captured=config)
-                manifest = {}
-                self._scan_folders_by_id(status_dirs=self._work_dirs(statuses=statuses),
-                                         strict=True, manifest=manifest, probe=True)
-                match = manifest == seal.manifest and _input_token(self._capture_statuses_input()) == seal.status_token
+                with _IDENTITY_WALK_LOCK:
+                    self._probe_folders(self._work_dirs(statuses=statuses), seal.folders)
+                match = (_input_token(self._capture_statuses_input()) == seal.status_token
+                         and not set(self._work_dirs(statuses=[])).difference(seal.folders))
             if match and self._admission_seal is seal:
                 return self._view_from_seal(seal)
         except SOURCE_READ_ERRORS:
@@ -1252,8 +1292,12 @@ class SpecsSubsystem:
                         raise SpecResolutionUnavailable("spec_identity_changed")
                 precise = any(token[0] and token[0][-1] % 1_000_000_000
                               for token in (config_before, *current.inputs.values()) if token)
+                folders = {path: {} for path, entry in manifest.items() if entry == ()}
+                for path, entry in manifest.items():
+                    if entry:
+                        folders[path.parent.parent][path.parent.name] = entry
                 seal = _AdmissionSeal(self._monotonic(), _input_token(config_before) if root else None,
-                                      MappingProxyType(manifest), current, tree, precise)
+                                      MappingProxyType(folders), current, tree, precise)
                 snapshot = self._view_from_seal(seal)
                 self._identity_cache = {path: (token[0], *current.identities[path.parent], token[1])
                                         for path, token in current.inputs.items()}

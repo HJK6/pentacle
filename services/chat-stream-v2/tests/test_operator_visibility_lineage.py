@@ -25,7 +25,7 @@ class RecordingTmux(StartingPaneTmux):
         self.screen = "READY"
         self.names = set()
 
-    async def new_session(self, name, command, cwd=None, env=None):
+    async def new_session(self, name, command, cwd=None, env=None, depends_on=()):
         self.commands.append(command)
         await super().new_session(name, command, cwd=cwd, env=env)
         self.names.add(name)

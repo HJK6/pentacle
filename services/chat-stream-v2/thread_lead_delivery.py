@@ -42,7 +42,7 @@ def first_tags(conn, stream_id, *, classified=False, store=None):
     Episodes are append-only except for retirement. Under the writer lock the
     last id freezes all prior history, including retired and 'none' episodes.
     """
-    if tags.setting(conn, tags.LEAD_MODE) == "off" or "thread" not in tags.routing_kinds(conn):
+    if tags.setting(conn, tags.LEAD_MODE) == "off":
         yield
         return
     before = conn.execute("SELECT coalesce(max(id),0) FROM v2_thread_tags").fetchone()[0]
@@ -199,7 +199,7 @@ def may_move(conn, notice, metadata, generation, target, target_generation):
         copy = copy_of(conn, identity)
         row = row or copy and (copy["thread_id"],)
         lead = {"stream_id": target, "generation": target_generation}
-        if row and "thread" in tags.routing_kinds(conn) and leads.current_lead(conn, row[0]) == lead:
+        if row and leads.current_lead(conn, row[0]) == lead:
             if not copy:
                 return True
             # Every Home copy names its seat and host, so the next seat gets its own.

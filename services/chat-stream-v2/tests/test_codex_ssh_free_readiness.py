@@ -42,7 +42,7 @@ class CodexTui:
         self.pastes: list[str] = []
         self.staged: dict[str, bytes] = {}
 
-    async def new_session(self, _name, _command, cwd=None, env=None) -> None:
+    async def new_session(self, _name, _command, cwd=None, env=None, depends_on=()) -> None:
         self.alive = True
         self.nonce = str((env or {}).get("PENTACLE_SPAWN_NONCE") or "")
 

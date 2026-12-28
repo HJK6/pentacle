@@ -486,25 +486,22 @@ def test_the_apps_see_when_a_direct_reply_reaches_a_lead(tmp_path, monkeypatch):
             await return_due(h.composite)
         await return_due(h.composite)
         assert shown() is True
-        kinds = ",".join(await h.store.submit(thread_tags.routing_kinds))
         for mode in ("observe", "on"):
             await switch(h, mode)
             await return_due(h.composite)
             assert shown() is True
             for name, wrong, right in ((thread_tags.LEAD_MODE, "observe", "on"), (thread_tags.ENFORCE, "off", "on"),
-                                       (thread_tags.KINDS, "goal,lane", kinds),
                                        (thread_tags.LEAD_PUBLISH_MODE, "post", "reply")):
                 await rpc(h, "setting.set", name=name, value=wrong)
-                assert shown() is (None if name == thread_tags.KINDS else True)
+                assert shown() is True
                 await rpc(h, "setting.set", name=name, value=right)
                 assert shown() is True
             await strict("off")
             assert shown() is True
             await strict("on")
             assert shown() is True
-            # A used Home pauses instead of turning off, and it admits nothing without V2 append.
-            for name, wrong in ((thread_tags.PROTECTED_HOME, "paused"), (thread_tags.PROTECTED_HOME, "off"),
-                                (thread_tags.APPEND_V2, "off")):
+            # A used Home pauses instead of turning off.
+            for name, wrong in ((thread_tags.PROTECTED_HOME, "paused"), (thread_tags.PROTECTED_HOME, "off")):
                 for value in (wrong, "on"):
                     await h.store.submit(lambda conn: (conn.execute(
                         "INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", (name, value)), conn.commit()))
@@ -758,27 +755,6 @@ def test_a_return_never_goes_to_a_former_desk(tmp_path, monkeypatch):
     journey_of(tmp_path, monkeypatch, body)
 
 
-def test_a_returned_message_and_a_new_one_pass_together_without_the_thread_kind(tmp_path, monkeypatch):
-    async def body(h, client):
-        row = await hand_over(h, client)
-        second, own = await say(h, client, "two")
-        await rpc(h, "setting.set", name=thread_tags.KINDS, value="goal,lane")
-        await return_due(h.composite)
-        assert await returned(h) == "kind_off" and set((await pending(h, row))["pending_inputs"]) == {"one", "two"}
-        async with seat(h, SEAT_A) as desk:
-            async def both_inputs(request, tag):
-                return await desk("assistant.classify", composite_stream_id=COMPOSITE_CHAT, dispatch_id=row["dispatch_id"],
-                                  request_id=request, inputs={"one": {"tags": ["thread:" + own]},
-                                                              "two": {"tags": ["thread:" + tag], **mark()}})
-            assert (await both_inputs("other", h.thread))["error_code"] == "assistant_classify_tags_invalid"
-            passed = await both_inputs("both", own)
-            assert passed.get("status") == "committed", passed
-        assert (await saved(h, "two"))["admitted_at"] is None
-        await desk_answer(h, row, reply_to_message_ids=["one", "two"])
-        assert not (await pending(h, second))["pending_inputs"]
-    journey_of(tmp_path, monkeypatch, body)
-
-
 def test_take_back_leaves_a_duty_no_mark_admitted(tmp_path, monkeypatch):
     async def body(h, client):
         from sessions import VerbError
@@ -964,7 +940,7 @@ def test_thread_stays_open_while_the_duty_is(tmp_path, monkeypatch, acknowledged
 
 
 @both
-@pytest.mark.parametrize("change,reason", [("kind", "kind_off"), ("strict", "strict_off"), ("publish", "mode_off"),
+@pytest.mark.parametrize("change,reason", [("strict", "strict_off"), ("publish", "mode_off"),
                                            ("closed", "thread_not_open"), ("lead", "no_lead"), ("route", "route_off")])
 @pytest.mark.parametrize("case", [False, True])
 def test_periodic_return(tmp_path, monkeypatch, acknowledged, change, reason, case):
@@ -974,9 +950,7 @@ def test_periodic_return(tmp_path, monkeypatch, acknowledged, change, reason, ca
             await tick(h, 301)
         assert bool(await cases(h)) is case
         assert await returned(h) is None
-        if change == "kind":
-            await rpc(h, "setting.set", name=thread_tags.KINDS, value="goal,lane")
-        elif change == "publish":
+        if change == "publish":
             await rpc(h, "setting.set", name=thread_tags.LEAD_PUBLISH_MODE, value="post")
         elif change == "lead":
             await rpc(h, "thread.lead.clear", thread_id=h.thread)

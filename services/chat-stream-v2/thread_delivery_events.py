@@ -1021,7 +1021,7 @@ class DeliveryFiling:
     async def tick(self, joins):
         def process(conn, write=False, *, initial_backfill=None, archive_page=None):
             current = self.after_notice, self.after_tell
-            if tags.setting(conn, tags.FILING) != "on" or not (started := _state(conn, "started")):
+            if not (started := _state(conn, "started")):
                 return False, current, None, None
 
             start = tags.instant(started["happened_at"])

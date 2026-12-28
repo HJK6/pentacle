@@ -1905,10 +1905,11 @@ class AssistantLaneRulings:
                 return
             try:
                 if current["action"] == "question":
-                    intent.pop("_auth_context", None)
+                    asker = intent.pop("_auth_context", None)
                     # Ruling recovery starts alongside the notification store.
                     await self.server.notify._await_ready()
-                    result = await self.server.notify._prompt_publish(intent, request_id=f"ruled-question:{rid}")
+                    result = await self.server.notify._prompt_publish(
+                        intent, request_id=f"ruled-question:{rid}", released_for=asker)
                     if result.get("type") != "prompt.ask.ok":
                         await self._mark(rid, "release_blocked", result)
                         return

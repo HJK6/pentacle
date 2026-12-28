@@ -151,10 +151,9 @@ def test_recheck_before_desk_input_and_rearm(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("case", ["desk", "finished", "disabled"])
+@pytest.mark.parametrize("case", ["desk", "finished"])
 def test_staffing_rechecks_scope_and_desk(tmp_path, monkeypatch, case):
     from test_thread_wake import decide
-    from test_thread_registry import BASE
 
     monkeypatch.chdir(tmp_path)
 
@@ -164,10 +163,8 @@ def test_staffing_rechecks_scope_and_desk(tmp_path, monkeypatch, case):
         assert len(await notices(h)) == 1
         if case == "desk":
             await h.move_to_b()
-        elif case == "finished":
-            await decide(h, h.thread, "finish", "close", evidence="Done")
         else:
-            await rpc(h, "setting.set", name="thread.tags.kinds", value=BASE)
+            await decide(h, h.thread, "finish", "close", evidence="Done")
         await drain(h)
         await sweep(h)
         await sweep(h)
