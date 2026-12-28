@@ -147,32 +147,32 @@ async def admit(ledger, origin, auth, publisher, *, kind, key, question_key=None
     return await ledger.write(check)
 
 
-async def authorized_handler(ledger, origin, auth, *, item, allow_lead=True, feedback_write=False):
-    """Check thread access in addition to each item's existing audience rules."""
+def read_handler(conn, ledger, origin, auth, *, item, allow_lead=True, feedback_write=False):
+    """Check thread access in addition to each item's existing audience rules. It only reads."""
+    role, actor, generation = ledger._authorize(conn, "thread.show", auth)
+    effective = _public(conn, ledger, origin, item)
+    if thread_home.protected(conn, effective):
+        if role not in {"operator", "desk"}:
+            raise ValueError(DENIED)
+        if role == "operator":
+            from thread_record import operator
+
+            operator(ledger, auth)
+    if feedback_write:
+        current = conn.execute(registry.CURRENT + " AND t.thread_id=?",
+                               (ledger.composite_stream, effective)).fetchone()
+        if not current or current["state"] == "finished":
+            raise ValueError(DENIED)
+    handler = _handler(conn, ledger, effective)
+    if role == "seat" and (not allow_lead or handler != {"stream_id": actor, "generation": generation}):
+        raise ValueError(DENIED)
+    return effective, handler
+
+
+async def authorized_handler(ledger, origin, auth, **checks):
     if not ledger or not ledger.available:
         raise ValueError(DENIED)
-
-    def read(conn):
-        role, actor, generation = ledger._authorize(conn, "thread.show", auth)
-        effective = _public(conn, ledger, origin, item)
-        if thread_home.protected(conn, effective):
-            if role not in {"operator", "desk"}:
-                raise ValueError(DENIED)
-            if role == "operator":
-                from thread_record import operator
-
-                operator(ledger, auth)
-        if feedback_write:
-            current = conn.execute(registry.CURRENT + " AND t.thread_id=?",
-                                   (ledger.composite_stream, effective)).fetchone()
-            if not current or current["state"] == "finished":
-                raise ValueError(DENIED)
-        handler = _handler(conn, ledger, effective)
-        if role == "seat" and (not allow_lead or handler != {"stream_id": actor, "generation": generation}):
-            raise ValueError(DENIED)
-        return effective, handler
-
-    return await ledger.write(read)
+    return await ledger.write(lambda conn: read_handler(conn, ledger, origin, auth, **checks))
 
 
 def project(record, binding):

@@ -4271,6 +4271,21 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """Run an advisory main-database read and return materialized results."""
         return await self._read(self._advisory, fn, deadline=None)
 
+    def read_beside_write(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        """Run `fn` on a read-only connection of its own, on the calling thread.
+
+        For a worker that holds another database's write transaction and needs this
+        database's committed state before it commits. Waiting for this store's own threads
+        from there could deadlock. An in-memory Store has no second connection to read."""
+        if self._path in (":memory:", ""):
+            raise RuntimeError("an in-memory store cannot be read beside a write")
+        from pathlib import Path
+        with closing(sqlite3.connect(
+                Path(self._path).absolute().as_uri() + "?mode=ro", uri=True, timeout=1, factory=HistoryConnection)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=1")
+            return fn(conn)
+
     async def read_feature(self, fn: Callable[[sqlite3.Connection], Any], *, slow: bool = False,
                            deadline_s: float | None = None) -> Any:
         """Run a feature's main-database read on the feature reader; the caller waits up to

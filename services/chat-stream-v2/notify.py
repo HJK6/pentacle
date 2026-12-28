@@ -29,7 +29,7 @@ backoff on failure, kill switch `--disable-notification-expiry`.
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 
 from error_adapters import FAMILY_CODES, adapt
 import asyncio
@@ -70,9 +70,12 @@ from _shared.notifications_store import (
     NotificationStoreError,
     NotificationStoreUnhealthy,
     NotificationTerminalState,
+    PlanAnswerRefused,
     QUESTION_STATE_OPEN,
     QUESTION_STATES,
     TERMINAL_STATES,
+    check_plan_answer,
+    plan_revision_of,
 )
 import thread_assets
 from secret_entry import SecretEntry
@@ -132,6 +135,11 @@ QUESTION_OPTION_LABEL_MAX = 40
 QUESTION_OPTION_DESC_MAX = 100
 
 
+#: Lets a seat ask with a plan. Reading, answering and withdrawing a plan question never depend on it.
+PLAN_CARDS_ENV = "PENTACLE_PLAN_CARDS"
+_SWITCH_ON = frozenset({"1", "true", "on", "yes"})
+
+
 def _nullable_text(value: object) -> str:
     text = str(value).strip() if isinstance(value, str) else ""
     return text
@@ -185,6 +193,37 @@ def _without_later(question: dict[str, Any], row: dict[str, Any]) -> dict[str, A
     if _is_secret_view_question(question):
         row = {key: value for key, value in row.items() if key != "snoozed_until"}
     return row
+
+
+def _without_plan(question: Any) -> Any:
+    """The question with only the revision of its plan. The text is read in one place, `prompt.status`."""
+    if plan_revision_of(question) is None:
+        return question
+    envelope = question["envelope"]
+    return {**question, "envelope": {**envelope, "card": _card_without_plan(envelope["card"])}}
+
+
+def _card_without_plan(card: dict[str, Any]) -> dict[str, Any]:
+    plan = card.get("plan")
+    return {**card, "plan": {"revision": plan["revision"]}} if isinstance(plan, dict) and "revision" in plan else {
+        key: value for key, value in card.items() if key != "plan"}
+
+
+def _plan_names(msg: dict[str, Any]) -> dict[str, Any]:
+    return {key: msg.get(key) for key in ("question_id", "notification_id")}
+
+
+def _with_predecessor(envelope: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any]:
+    """Carry the question this one replaces from the request itself. The asker's envelope never names it."""
+    envelope = {key: value for key, value in envelope.items() if key != "supersedes_question_id"}
+    previous = msg.get("supersedes_question_id")
+    if previous is None:
+        return envelope
+    if not isinstance(previous, str) or not _AGENT_QUESTION_ID_RE.fullmatch(previous) or previous == envelope["question_id"]:
+        raise ValueError("supersedes_question_id must name another question")
+    if plan_revision_of({"envelope": envelope}) is None:
+        raise ValueError("a question that replaces a plan needs a plan")
+    return {**envelope, "supersedes_question_id": previous}
 
 
 def _decline_credential(question, msg):
@@ -758,6 +797,60 @@ class Notify(SecretViewNotify):
         read = self.thread_ledger.write if admitting and self.thread_ledger is not None else store.read_feature
         return await read(lambda conn: native_access(conn, producer, auth, allow_lead=allow_lead))
 
+    def _access_beside_write(self, question, auth, *, allow_lead):
+        """`_private_question_allowed` for the store's worker to ask inside its write transaction."""
+        from thread_direct import native_access, reserved_name
+        ledger = self.thread_ledger
+        private = reserved_name(question.get("producer_stream_id"))
+        if not question.get("origin_thread_id") and not private:
+            return None
+        store = ledger.store if ledger is not None else getattr(self._comms, "store", None)
+
+        def read(conn, current):
+            if origin := current.get("origin_thread_id"):
+                try:
+                    thread_assets.read_handler(conn, ledger, origin, auth, item=current, allow_lead=allow_lead)
+                except ValueError:
+                    return False
+            return not private or native_access(conn, current["producer_stream_id"], auth, allow_lead=allow_lead)
+
+        return lambda current: store is not None and store.read_beside_write(lambda conn: read(conn, current))
+
+    def _plan_answer(self, question, msg, *, voice=False):
+        """What the store checks again as it saves an answer to a plan. Nothing for any other question."""
+        if plan_revision_of(question) is None:
+            return {}
+        auth = msg.get("_auth_context") or {}
+        return {"plan_revision": msg.get("plan_revision"), "plan_names": _plan_names(msg),
+                "plan_access": self._access_beside_write(question, auth, allow_lead=False),
+                "agent": {"auth": auth, "voice": voice} if auth.get("token_verified") is True else None}
+
+    async def _save_answer(self, nid, *, plan=None, **fields):
+        """Resolve the card. While an agent answers a plan for the operator, no other seat becomes the desk
+        between the last check of its place and the commit."""
+        plan = dict(plan or {})
+        agent = plan.pop("agent", None)
+        async with AsyncExitStack() as held:
+            if agent and self._notice_store is not None:
+                try:
+                    # Only voice may queue here. A relay holds the host transfer lock, which a report submit
+                    # wants under the review lock, which a thread publish wants under this fence.
+                    async with asyncio.timeout(None if agent["voice"] else 0):
+                        await held.enter_async_context(self._notice_store.front_desk_fence())
+                except TimeoutError:
+                    raise PlanAnswerRefused("plan_answer_busy", "the operator's answer is not stored yet, "
+                                            "run the same command again") from None
+            if agent and agent["voice"] and not await self._is_bound_front_desk(agent["auth"]):
+                raise PlanAnswerRefused("voice_answer_seat_unauthorized")
+            return await self._db.call("resolve_notification", nid, **fields, **plan)
+
+    async def _check_plan(self, question, revision, names):
+        """Refuse a wrong plan answer early, with nothing written. The store checks again as it commits."""
+        if plan_revision_of(question) is None:
+            return None
+        record = await self._db.call("get_notification", str(question.get("notification_id") or ""))
+        return check_plan_answer(question, (record or {}).get("resolution"), revision, names)
+
     async def _private_notification_allowed(self, record, auth):
         question = await self._agent_question_for_notification(record)
         return await self._private_question_allowed(question, auth)
@@ -781,7 +874,7 @@ class Notify(SecretViewNotify):
         if envelope.get("allow_custom") is True:
             payload["allow_custom"] = True
         if isinstance(envelope.get("card"), dict) and _servable_card(envelope["card"], envelope):
-            payload["card"] = copy.deepcopy(envelope["card"])
+            payload["card"] = copy.deepcopy(_card_without_plan(envelope["card"]))
             design = payload["card"].get("design")
             if isinstance(design, dict):
                 # Computed at delivery, never stored: is this still the library's selected revision?
@@ -910,7 +1003,8 @@ class Notify(SecretViewNotify):
             payload["value"] = resolution["value"]
         elif isinstance(action, dict) and "value" in action:
             payload["value"] = action["value"]
-        for key in ("actor_class", "actor_stream_id", "actor_client", "actor_verified", "claimed_by", "source"):
+        for key in ("actor_class", "actor_stream_id", "actor_client", "actor_verified", "claimed_by", "source",
+                    "plan_revision"):
             if key in resolution:
                 payload[key] = resolution[key]
         return payload
@@ -1207,7 +1301,12 @@ class Notify(SecretViewNotify):
             return self._prompt_error(str(msg.get("request_id") or ""), "question_read_failed",
                                       message="the question could not be read; try again")
         async with self._secret_name_held(question):
-            return await self._prompt_dispatch(msg)
+            reply = await self._prompt_dispatch(msg)
+        # The full plan leaves in one place: the open question an authorized reader asked for by its ID.
+        if msg.get("type") != "prompt.status" or (reply.get("question") or {}).get("state") != QUESTION_STATE_OPEN:
+            reply = {**reply, **({"question": _without_plan(reply["question"])} if "question" in reply else {}),
+                     **({"questions": [_without_plan(q) for q in reply["questions"]]} if "questions" in reply else {})}
+        return reply
 
     async def _prompt_dispatch(self, msg: dict[str, Any]) -> dict[str, Any]:
         async with self._host_transfer_lock:
@@ -1262,6 +1361,7 @@ class Notify(SecretViewNotify):
                         and not raw.get("_assistant_composite_question_proxy")
                         and not auth.get("assistant_composite_question_proxy")):
                     envelope, actions = self._validate_prompt_envelope_and_actions(raw, msg.get("actions"))
+                    envelope = _with_predecessor(envelope, msg)
                     row = await self._lane_rulings.question_row(str(auth["stream_id"]), str(auth["session_generation"]), str(envelope.get("question_id") or ""))
                     if row:
                         intent = json.loads(row["intent_json"])
@@ -1325,6 +1425,9 @@ class Notify(SecretViewNotify):
             if verb == "prompt.list":
                 return await self._prompt_list(msg, request_id)
             return self._prompt_error(request_id, "prompt_unknown_command", command=verb)
+        except PlanAnswerRefused as exc:
+            return self._prompt_error(request_id, exc.code, question_id=str(msg.get("question_id") or ""),
+                                      message=exc.message or exc.code)
         except QuestionFormatError as exc:
             error_code = "ack_removed" if exc.rule == "ack_removed" else "prompt_invalid"
             return self._prompt_error(request_id, error_code, message=str(exc),
@@ -1355,6 +1458,7 @@ class Notify(SecretViewNotify):
             if refused is not None:
                 return refused
         envelope, actions = self._validate_prompt_envelope_and_actions(envelope, msg.get("actions"))
+        envelope = _with_predecessor(envelope, msg)
         await self._require_card_blobs(envelope)
         producer = str(envelope.get("producer_stream_id") or "").strip()
         question_id = str(envelope.get("question_id") or "")
@@ -1382,6 +1486,14 @@ class Notify(SecretViewNotify):
             return self._prompt_error(request_id, "stream_ownership_unverified",
                                       question_id=question_id,
                                       message="prompt.ask requires a verified producer stream token")
+        if plan_revision_of({"envelope": envelope}) is not None:
+            if assistant_proxy:
+                raise QuestionFormatError(
+                    field="card", rule="plan_asker_refused",
+                    message="a question answered by chat reply cannot carry a plan; ask with prompt ask instead")
+            self._require_plan_fits(msg, envelope, actions)
+            if not self.plan_cards_on and await self._db.call("get_agent_question", question_id) is None:
+                return self._plan_disabled(request_id, question_id)
         # An open visible seat or the authenticated current assistant may ask.
         # Other hidden/subagent seats must ask their parent by a normal tell.
         # Rechecked here under the current session inventory before creation.
@@ -1522,6 +1634,31 @@ class Notify(SecretViewNotify):
         return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
 
     @property
+    def plan_cards_on(self) -> bool:
+        return os.environ.get(PLAN_CARDS_ENV, "").strip().lower() in _SWITCH_ON
+
+    def _plan_disabled(self, request_id: str, question_id: str) -> dict:
+        return self._prompt_error(request_id, "plan_disabled", question_id=question_id,
+                                  message="plans on question cards are turned off here")
+
+    @staticmethod
+    def _require_plan_fits(msg: dict, envelope: dict, actions: list) -> None:
+        """Refuse a question no reader could receive. The largest reply repeats the envelope's fields in the
+        question, its columns and its notification, and holds the plan once."""
+        from server import WS_MAX_SIZE, _encode_frame
+
+        def size(value: Any) -> int:
+            return len(_encode_frame(value).encode("utf-8"))
+
+        card = envelope["card"]
+        rest = size({**envelope, "card": _card_without_plan(card)})
+        largest = max(size({key: value for key, value in msg.items() if key != "_auth_context"}),
+                      3 * rest + 2 * size(actions) + size(card["plan"]) + 4096)
+        if largest > WS_MAX_SIZE:
+            raise QuestionFormatError(field="envelope", rule="frame_size", limit=WS_MAX_SIZE, actual=largest,
+                                      message="the question is too large for one message frame")
+
+    @property
     def secret_entry(self) -> SecretEntry:
         """The `secret.put` handler, made on first use so it needs nothing from construction."""
         entry = self.__dict__.get("_secret_entry")
@@ -1534,7 +1671,7 @@ class Notify(SecretViewNotify):
         enabled = self.__dict__.get("_secret_cards_enabled")
         if enabled is not None:
             return bool(enabled())
-        return os.environ.get(SECRET_CARDS_ENV, "").strip().lower() in {"1", "true", "on", "yes"}
+        return os.environ.get(SECRET_CARDS_ENV, "").strip().lower() in _SWITCH_ON
 
     async def _check_secret_ask(self, envelope: dict, assistant_proxy: bool) -> None:
         if not self.secret_cards_on():
@@ -1938,7 +2075,9 @@ class Notify(SecretViewNotify):
                     field="card", rule="card_blob_mismatch",
                     message=f"gives a size or picture type that differs from the stored blob ({blob['sha'][:12]})")
 
-    async def _prompt_publish(self, frozen: dict, request_id: str, *, spec_omitted: bool = False) -> dict:
+    async def _prompt_publish(self, frozen: dict, request_id: str, *, spec_omitted: bool = False,
+                              released_for: dict | None = None) -> dict:
+        """`released_for` is the asker of a held question, whose place in its thread is checked again now."""
         envelope, actions = frozen["envelope"], frozen["actions"]
         question_id = str(envelope.get("question_id") or "")
         generation = envelope.get("producer_session_generation")
@@ -1979,10 +2118,19 @@ class Notify(SecretViewNotify):
             client_notification = await self._serialize(existing_notification)
             return {
                 "type": "prompt.ask.ok", "request_id": request_id, "ok": True,
-                "question": existing, "notification": client_notification,
+                "question": _without_plan(existing), "notification": client_notification,
             }
+        if plan_revision_of({"envelope": envelope}) is not None and not self.plan_cards_on:
+            return self._plan_disabled(request_id, question_id)
 
         origin = frozen.get("origin_thread_id")
+        if origin and released_for is not None and plan_revision_of({"envelope": envelope}) is not None:
+            try:
+                await thread_assets.admit(self.thread_ledger, origin, released_for, envelope["producer_stream_id"],
+                                          kind="question", key=question_id, question_key=question_id,
+                                          plain_question=not collect_blobs(envelope["card"], envelope["options"]))
+            except ValueError as exc:
+                return self._prompt_error(request_id, str(exc), question_id=question_id)
         if not origin:
             from thread_direct import reserved_name
             from work_goal_tracking import QUESTION_BINDING
@@ -2001,11 +2149,18 @@ class Notify(SecretViewNotify):
         async with self._wait_question_input:
             if origin:
                 await self._require_report(envelope, origin)
-            question = await self._db.call(
-                "create_agent_question", envelope=envelope, actions=actions,
-                severity=frozen["severity"], origin_thread_id=frozen.get("origin_thread_id"),
-                **({"expire_check": expire_check} if expire_check is not None else {}),
-            )
+            previous = envelope.get("supersedes_question_id")
+            try:
+                question = await self._db.call(
+                    "create_agent_question", envelope=envelope, actions=actions,
+                    severity=frozen["severity"], origin_thread_id=frozen.get("origin_thread_id"),
+                    **({"expire_check": expire_check} if expire_check is not None else {}),
+                    **({"supersedes": previous} if previous is not None else {}),
+                )
+            except PlanAnswerRefused as exc:
+                return self._prompt_error(request_id, exc.code, question_id=question_id, message=exc.message or exc.code)
+        if previous is not None:
+            await self._question_replaced(previous)
         await thread_assets.finish_admission(self.thread_ledger, question, "question")
         notification = await self._db.call("get_notification", str(question.get("notification_id") or ""))
         client_notification = await self._serialize(notification)
@@ -2022,8 +2177,15 @@ class Notify(SecretViewNotify):
                 await self._broadcast({"type": "notification", "notification": client_notification})
         return {
             "type": "prompt.ask.ok", "request_id": request_id, "ok": True,
-            "question": question, "notification": client_notification,
+            "question": _without_plan(question), "notification": client_notification,
         }
+
+    async def _question_replaced(self, question_id: str) -> None:
+        """Take the retired question off every screen before its successor appears."""
+        question = await self._db.call("get_agent_question", question_id)
+        record = await self._db.call("get_notification", str(question["notification_id"]))
+        await self._question_guard_changed(record)
+        await self._broadcast_notification_by_id(record["notification_id"])
 
     @staticmethod
     def _prompt_notice_material(envelope: dict, actions: object) -> dict[str, Any]:
@@ -2039,7 +2201,7 @@ class Notify(SecretViewNotify):
             },
             "actions": list(actions) if isinstance(actions, list) else [],
         }
-        for field in ("home_people", "home_message_ids"):
+        for field in ("home_people", "home_message_ids", "supersedes_question_id"):
             if field in envelope:
                 material["envelope"][field] = envelope[field]
         # Only a typed question adds the key: a question held or stored before cards
@@ -2108,6 +2270,7 @@ class Notify(SecretViewNotify):
             )
         if not _question_mutation_authorized(msg, question, allow_verified_agent_relay=True):
             return self._prompt_error(request_id, "question_unauthorized", question_id=qid)
+        await self._check_plan(question, msg.get("plan_revision"), _plan_names(msg))
         # Only the server's composite reply route may carry its own operator message as the source.
         proxy_source = (msg.get("_answer_source") if auth.get("assistant_composite_question_answer_proxy") is True
                         and isinstance(msg.get("_answer_source"), dict) else None)
@@ -2165,7 +2328,7 @@ class Notify(SecretViewNotify):
         if question.get("state") == "open" and not await self._producer_is_current(question):
             expired = await self._expire_stale_question(question)
             return error(request_id, "question_producer_gone", question_id=qid,
-                         question=expired,
+                         question=_without_plan(expired),
                          message="the asking session is gone; the question expired"), None, None, False
         if await self._report_stale(question):
             return error(request_id, "report_stale", question_id=qid,
@@ -2181,12 +2344,13 @@ class Notify(SecretViewNotify):
             return error(request_id, "answer_source_unverified", question_id=qid,
                          message="source verification is unavailable here"), None, None, False
         envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
+        plan = self._plan_answer(question, msg, voice=provenance["actor_class"] == "front_desk_voice_answer")
         text = msg.get("text") if isinstance(msg.get("text"), str) else None
         selections = list(msg["selections"]) if isinstance(msg.get("selections"), list) else None
         try:
             return await self._apply_answer_payload(question, envelope, text, selections, provenance,
                                                     request_id, error, source, preflight, recovering_home_answer,
-                                                    _decline_credential(question, msg))
+                                                    _decline_credential(question, msg), plan)
         except ReviewError as exc:
             if not preflight:
                 await self._resume_pending(exc)
@@ -2196,7 +2360,7 @@ class Notify(SecretViewNotify):
                          message="that chat message already answered another question"), None, None, False
 
     async def _apply_answer_payload(self, question, envelope, text, selections, provenance, request_id, error, source,
-                                    preflight, recovering_home_answer, decline_credential_id):
+                                    preflight, recovering_home_answer, decline_credential_id, plan):
         qid = str(question.get("question_id") or "")
         if str(envelope.get("response_mode") or "") != "free_text":
             # A choice accepts selected values, nonblank text alone, or both.
@@ -2206,7 +2370,7 @@ class Notify(SecretViewNotify):
                 question, value=None, selections=selections,
                 custom_text=choice_text, note=None, actor_provenance=provenance, request_id=request_id,
                 decline_credential_id=decline_credential_id,
-                answer_source=source, preflight=preflight, recovering_home_answer=recovering_home_answer)
+                answer_source=source, preflight=preflight, recovering_home_answer=recovering_home_answer, plan=plan)
         else:
             if selections:
                 return error(request_id, "prompt_invalid", question_id=qid,
@@ -2216,7 +2380,7 @@ class Notify(SecretViewNotify):
                              message="text must be a non-empty string"), None, None, False
             question, client, already = await self._answer_free_text(
                 question, text=text, note=None, actor_provenance=provenance, request_id=request_id,
-                answer_source=source,
+                answer_source=source, plan=plan,
             )
         return None, question, client, already
 
@@ -2265,6 +2429,8 @@ class Notify(SecretViewNotify):
             await self._await_ready()
             async with self._secret_name_held(await self._db.call("get_agent_question", qid) if qid else None):
                 return await self._voice_answer(msg, request_id, qid)
+        except PlanAnswerRefused as exc:
+            return self._voice_error(request_id, exc.code, question_id=qid, message=exc.message or exc.code)
         except InvalidNotification as exc:
             return self._voice_error(request_id, "prompt_invalid", question_id=qid, message=str(exc))
         except NotificationNotFound:
@@ -2303,9 +2469,15 @@ class Notify(SecretViewNotify):
         if item is None:
             return self._voice_error(request_id, "voice_answer_question_not_bound",
                                      recording_id=recording_id, question_id=qid)
+        question = await self._db.call("get_agent_question", qid)
+        if plan_revision_of(question) is not None:
+            # Both the take and this answer name the plan, also on a repeat of an acknowledged answer.
+            if not await self._private_question_allowed(question, auth, allow_lead=False):
+                return self._voice_error(request_id, "question_unauthorized", question_id=qid)
+            for revision, names in ((item.get("plan_revision"), item), (msg.get("plan_revision"), msg)):
+                await self._check_plan(question, revision, _plan_names(names))
         if qid in binding["acks"]:
             return self._voice_ok(request_id, binding["acks"][qid], replayed=True)
-        question = await self._db.call("get_agent_question", qid)
         if question is None:
             return self._voice_error(request_id, "question_not_found", question_id=qid)
         if _is_secret_view_question(question):
@@ -2609,15 +2781,15 @@ class Notify(SecretViewNotify):
 
     # -- prompt answer/cancel helpers (lifted) ----------------------------
 
-    async def _answer_free_text(self, question, *, text, note, actor_provenance, request_id="", answer_source=None):
+    async def _answer_free_text(self, question, *, text, note, actor_provenance, request_id="", answer_source=None, plan=None):
         qid = str(question.get("question_id") or "")
         nid = str(question.get("notification_id") or "")
         try:
-            record = await self._db.call("resolve_notification", nid, action_kind="resolved",
-                                         by=actor_provenance["by"], actor_provenance=actor_provenance,
-                                         selections=[], text=text, note=note, v2_answer_delivery=await self._answer_owner(question),
-                                         answer_source=answer_source,
-                                         expected_question_owner=(question["producer_stream_id"], question.get("producer_session_generation")))
+            record = await self._save_answer(nid, plan=plan, action_kind="resolved",
+                                             by=actor_provenance["by"], actor_provenance=actor_provenance,
+                                             selections=[], text=text, note=note, v2_answer_delivery=await self._answer_owner(question),
+                                             answer_source=answer_source,
+                                             expected_question_owner=(question["producer_stream_id"], question.get("producer_session_generation")))
         except NotificationTerminalState:
             return await self._db.call("get_agent_question", qid), None, True
         replayed = bool(record.get("_resolution_replayed"))
@@ -2626,7 +2798,7 @@ class Notify(SecretViewNotify):
 
     async def _answer_choice(self, question, *, value, selections, custom_text, note, actor_provenance, request_id="",
                              answer_source=None, preflight=False, submit_id=None, recovering_home_answer=False,
-                             decline_credential_id=None):
+                             decline_credential_id=None, plan=None):
         if value is not None and selections is not None:
             raise InvalidNotification("value cannot be combined with selections")
         if value is not None:
@@ -2669,8 +2841,8 @@ class Notify(SecretViewNotify):
             if owner is not None:
                 owner["report_submit_id"] = submit_id
         try:
-            record = await self._db.call(
-                "resolve_notification", nid, action_kind=action_kind, by=actor_provenance["by"],
+            record = await self._save_answer(
+                nid, plan=plan, action_kind=action_kind, by=actor_provenance["by"],
                 actor_provenance=actor_provenance, choice=choice, decline_credential_id=decline_credential_id,
                 expected_question_owner=(question["producer_stream_id"], question.get("producer_session_generation")),
                 v2_answer_delivery=owner, selections=selections, custom_text=custom_text, note=note,
@@ -2721,7 +2893,7 @@ class Notify(SecretViewNotify):
         try:
             record = await self._db.call(
                 "resolve_notification", nid, action_kind="resolved", by=actor_provenance["by"],
-                actor_provenance=actor_provenance, note=note,
+                actor_provenance=actor_provenance, note=note, plan_withdrawal=True,
                 expected_question_owner=(question["producer_stream_id"], question.get("producer_session_generation")),
             )
         except NotificationTerminalState:
@@ -2781,6 +2953,9 @@ class Notify(SecretViewNotify):
             if verb == "notification.resolve":
                 return await self._notif_resolve(msg, request_id)
             return self._notif_error(request_id, "notification_unknown_command", command=verb)
+        except PlanAnswerRefused as exc:
+            return self._notif_error(request_id, exc.code, notification_id=str(msg.get("notification_id") or ""),
+                                     message=exc.message or exc.code)
         except ReviewError as exc:
             await self._resume_pending(exc)
             return self._notif_error(request_id, str(exc), notification_id=msg.get("notification_id"))
@@ -2944,6 +3119,7 @@ class Notify(SecretViewNotify):
             return self._notif_error(
                 request_id, "question_unauthorized", notification_id=nid
             )
+        await self._check_plan(question, msg.get("plan_revision"), _plan_names(msg))
         if _is_secret_view_question(question) and not (
                 _secret_view_answer_allowed(msg) and msg.get("action_kind") in (None, *_SECRET_ACTION_KINDS)):
             return self._notif_error(request_id, "secret_view_answer_refused", notification_id=nid)
@@ -3050,8 +3226,8 @@ class Notify(SecretViewNotify):
                 "action_kind": action_kind or "resolved", "action_id": action_id,
                 "choice": choice, "selections": selections, "text": text,
                 "custom_text": custom_text, "note": note, **provenance}})
-        record = await self._db.call(
-            "resolve_notification", nid, action_kind=action_kind or "resolved",
+        record = await self._save_answer(
+            nid, plan=self._plan_answer(question, msg), action_kind=action_kind or "resolved",
             by=provenance["by"], actor_provenance=provenance,
             decline_credential_id=_decline_credential(question, msg),
             before_report_answer=self._report_guard(question),

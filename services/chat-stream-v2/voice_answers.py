@@ -118,6 +118,10 @@ def normalize_voice_answers(raw: object) -> dict[str, Any]:
         prompt = item.get("prompt", "")
         if not isinstance(prompt, str) or len(prompt) > _PROMPT_MAX:
             raise VoiceAnswersInvalid("invalid_payload")
+        if item.get("plan_revision") is not None:
+            # The plan this take was recorded against, exactly as named. Never filled in or corrected here.
+            _text(item["plan_revision"])
+            fields["plan_revision"] = item["plan_revision"]
         normalized_items.append({**fields, "prompt": prompt, "segment": {"start_s": start, "end_s": end}})
     return {
         "version": VOICE_ANSWERS_VERSION,
@@ -138,7 +142,8 @@ def dispatch_block(binding: dict[str, Any] | None) -> str:
                          stale_keys=binding.get("stale_keys")),
         "items": [
             {key: item.get(key) for key in (
-                "key", "question_id", "producer_stream_id", "prompt", "segment", "stale")}
+                "key", "question_id", "producer_stream_id", "prompt", "segment", "stale",
+                *(("plan_revision",) if "plan_revision" in item else ()))}
             for item in binding.get("items") or [] if isinstance(item, dict)
         ],
     }
@@ -149,6 +154,8 @@ def dispatch_block(binding: dict[str, Any] | None) -> str:
         "item at a time, with the daemon verb voice_answer.answer {recording_id, question_id, "
         "selections?, text?}; leave ambiguous or absent answers unanswered and never guess an option. "
         "Name answered sessions only from answered acknowledgements.\n"
+        + ("An item with a plan_revision answers that exact plan: pass its plan_revision unchanged.\n"
+           if any("plan_revision" in item for item in payload["items"]) else "") +
         "<voice-answers-binding-json>\n"
         f"{encoded}\n"
         "</voice-answers-binding-json>"

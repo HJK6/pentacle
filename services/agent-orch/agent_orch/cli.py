@@ -3450,11 +3450,27 @@ def _is_secret_card_ask(args: argparse.Namespace) -> bool:
         getattr(args, key, None) for key in question_card_cli.SECRET_FLAGS)
 
 
+def _superseded_question_id(args: argparse.Namespace) -> str | None:
+    supersedes = getattr(args, "supersedes", None)
+    if supersedes is None:
+        return None
+    if not supersedes.strip():
+        raise prompt_protocol.PromptValidationError("--supersedes requires the previous question ID")
+    previous = prompt_protocol.normalize_question_id(supersedes)
+    # Named now, so the comparison holds for the ID this ask will carry.
+    args.question_id = prompt_protocol.normalize_question_id(getattr(args, "question_id", None))
+    if previous == args.question_id:
+        raise prompt_protocol.PromptValidationError("--supersedes requires a different question ID")
+    return previous
+
+
 def prompt_ask(args: argparse.Namespace) -> int:
     envelope = None
     durable = None
     ruling_request_id = None
     try:
+        # Both the previous ID and the card are checked before any picture is uploaded.
+        previous = _superseded_question_id(args)
         envelope = _prompt_envelope_from_args(args)
         warning = question_card_cli.no_own_answer_warning(envelope.get("card"))
         if warning and getattr(args, "allow_custom", False):
@@ -3465,6 +3481,8 @@ def prompt_ask(args: argparse.Namespace) -> int:
             envelope["home_people"] = args.home_person
         payload = {"type": "prompt.ask", "envelope": envelope,
                    "actions": prompt_protocol.notification_actions(envelope), "severity": "info"}
+        if previous is not None:
+            payload["supersedes_question_id"] = previous
         if getattr(args, "thread_id", None) is not None:
             payload["thread_id"] = args.thread_id
         config = load_config()
@@ -3557,8 +3575,10 @@ def prompt_ask(args: argparse.Namespace) -> int:
             print("agent-orch prompt ask: the daemon could not be reached; the secret card was not asked",
                   file=sys.stderr)
             return 1
-        if getattr(args, "thread_id", None) is not None:
-            # A lost acknowledgement must not create a second, unbound question.
+        if (getattr(args, "thread_id", None) is not None
+                or getattr(args, "supersedes", None) is not None
+                or question_card_cli.has_plan(args)):
+            # An inline retry would lose the thread, replacement ID or plan revision.
             response, exit_code, _ = _direct_rpc_transport_error("prompt", None, exc)
             if envelope:
                 response["question_id"] = envelope["question_id"]
@@ -3618,6 +3638,9 @@ def prompt_answer(args: argparse.Namespace) -> int:
     source = getattr(args, "source_message_id", None)
     if source is not None:
         payload["source_message_id"] = source
+    revision = getattr(args, "plan_revision", None)
+    if revision is not None:
+        payload["plan_revision"] = revision
     try:
         response = asyncio.run(
             prompt_answer_once(
@@ -3702,6 +3725,8 @@ def voice_answer_answer(args: argparse.Namespace) -> int:
         payload["selections"] = selections
     if text is not None:
         payload["text"] = text
+    if args.plan_revision is not None:
+        payload["plan_revision"] = args.plan_revision
     try:
         response = asyncio.run(
             voice_answer_once(
@@ -7925,6 +7950,8 @@ def build_parser() -> argparse.ArgumentParser:
     home_target = prompt_ask_parser.add_mutually_exclusive_group()
     home_target.add_argument("--home-message", action="append", help="Original Home input ID. Repeat for a joint question.")
     home_target.add_argument("--home-person", action="append", help="Name for an unlinked Home card. Repeat to share.")
+    prompt_ask_parser.add_argument(
+        "--supersedes", metavar="QUESTION_ID", help="Replace this previous question in the same request.")
     prompt_ask_parser.add_argument("--thread-id", type=_thread_id_arg, help="Source thread ID. The desk uses its protected home after cutoff.")
     prompt_ask_parser.add_argument("--spec-id", type=_spec_id_arg)
     prompt_ask_parser.add_argument("--from", dest="from_stream_id")
@@ -8006,6 +8033,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--source-message-id",
         help="Original chat message ID when relaying the operator's chat reply. Required for a question "
              "that guards a start; the daemon verifies it and refuses before changing the card.")
+    prompt_answer_parser.add_argument(
+        "--plan-revision", help="Exact revision of the plan shown for this answer. No revision is inferred.")
     prompt_answer_parser.add_argument("--timeout", type=float, default=30.0)
     prompt_answer_parser.set_defaults(func=prompt_answer)
 
@@ -8027,6 +8056,8 @@ def build_parser() -> argparse.ArgumentParser:
     voice_answer_answer_parser.add_argument("question_id")
     voice_answer_answer_parser.add_argument(
         "--recording-id", required=True, help="The voice take's recording id from its bound turn.")
+    voice_answer_answer_parser.add_argument(
+        "--plan-revision", help="The bound item's plan_revision, unchanged. No revision is inferred.")
     voice_answer_answer_parser.add_argument(
         "--text", help="Free-text answer (free_text questions, or custom text on a choice).")
     voice_answer_answer_parser.add_argument(
