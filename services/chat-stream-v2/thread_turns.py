@@ -213,13 +213,9 @@ async def tick(ledger):
 
 
 def audit(conn):
-    """Counts for the desk. A run that the operator may not read is counted without its name or thread."""
-    rows = [dict(row) for row in conn.execute("SELECT * FROM v2_thread_turn_periods ORDER BY assignment_sequence")]
-    shown = [row for row in rows if row["birth"] and row["state"] != "unproven" and not row["withheld"]
-             and not _vetoed(conn, row["stream_id"], row["birth"])]
-    return dict(periods=[{k: row[k] for k in ("thread_id", "assignment_sequence", "stream_id", "state", "filed")} for row in shown],
-                other_periods=len(rows) - len(shown), withheld=sum(row["withheld"] for row in rows),
-                unproven=sum(row["unproven"] for row in rows))
+    """Totals only, for every caller. A run, thread or lead named here would tell what a read withholds."""
+    return dict(conn.execute("""SELECT COALESCE(sum(filed),0) AS filed,COALESCE(sum(withheld),0) AS withheld,
+        COALESCE(sum(unproven),0) AS unproven FROM v2_thread_turn_periods""").fetchone())
 
 
 # -- the operator's read ---------------------------------------------------------

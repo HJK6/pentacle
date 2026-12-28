@@ -163,6 +163,7 @@ def test_turns_keep_the_audience_and_visibility_rules(tmp_path, monkeypatch, cas
         shown = {(row["subject_stream"], row["text"]) for row in page["entries"] if row.get("full_text")
                  and row["subject_kind"].startswith("direct_")}
         assert shown == ({turn for turn in h.said if turn[0] == old} if case == "hidden" else set())
+        assert (await names_nothing(h, tid, old, lead["stream_id"], lead["generation"]))["filed"]
 
     journey(tmp_path, monkeypatch, body)
 
@@ -175,8 +176,15 @@ def texts(page):
     return [row["text"] for row in reversed(page["entries"]) if row["subject_kind"] == "direct_reply"]
 
 
-async def audit(h):
-    return (await h.ledger.request("audit", {}, OPERATOR))
+async def names_nothing(h, *identities):
+    """The audit counts turns. It names no run, thread or lead, whoever asks."""
+    for caller in (seat(h, SEAT_A), OPERATOR):
+        result = await h.ledger.request("audit", {}, caller)
+        line, = [line for line in result["text"].splitlines() if line.startswith("agent turns")]
+        assert set(result["agent_turns"]) == {"filed", "withheld", "unproven"}
+        assert all(type(count) is int for count in result["agent_turns"].values())
+        assert not any(identity in line + json.dumps(result["agent_turns"]) for identity in identities)
+    return result["agent_turns"]
 
 
 async def reuse_name(h, stream, **fields):
@@ -232,11 +240,7 @@ def test_visibility_belongs_to_the_exact_run(tmp_path, monkeypatch, veto, when):
             assert any(text[:14] in row["opening_words"] for row in compact["entries"]) is shown
             assert any(row["subject_stream"] == stream for row in compact["entries"]) is shown
             await asyncio.sleep(0)
-        # The desk sees that something is withheld, never whose it is.
-        result = await audit(h)
-        assert (stream in json.dumps(result["agent_turns"])) is shown
-        assert any(line.startswith("agent turns") and stream in line for line in result["text"].splitlines()) is shown
-        assert result["agent_turns"]["other_periods"] == (0 if shown else 1)
+        await names_nothing(h, stream, tid)
 
     journey(tmp_path, monkeypatch, body)
 

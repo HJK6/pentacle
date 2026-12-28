@@ -427,8 +427,10 @@ with the same key, limit and full text. The database marks a run for good
 in the transaction that hides it or gives it a protected role
 (`v2_run_marks`), so nothing of it is read again, also when it is shown again
 or another run takes its name. Runs from before this table are judged by
-their last recorded state. The audit names only periods that the operator can
-read and gives totals for the rest. Seats and the desk never read a turn. The live Chat
+their last recorded state. Which roles are protected is the operator's own
+setting, so taking a role out of it shows the turns of its agents. The audit
+gives only totals of filed, withheld and unproven turns, to every caller.
+Seats and the desk never read a turn. The live Chat
 keeps showing its own transcript until it gives way. An answer that is also
 filed the ordinary way follows its tags and appears once. A message that the
 operator sent to a registered Chat is read in full by its admission stamp,

@@ -1930,11 +1930,7 @@ class ThreadLedger:
                 lines.extend(_delivery_audit_lines(coverage))
                 lines.extend(thread_request.audit_lines(result["request_coverage"]))
                 lines.extend(start_threads.audit_lines(result["starts_without_thread"]))
-                agent_turns = result["agent_turns"]
-                lines.extend(f"agent turns {period['thread_id']} {period['stream_id']} {period['state']}: {period['filed']} filed"
-                             for period in agent_turns["periods"])
-                lines.append(f"agent turns not shown: {agent_turns['other_periods']} periods, "
-                             f"{agent_turns['withheld']} withheld, {agent_turns['unproven']} unproven")
+                lines.append("agent turns: " + ", ".join(f"{count} {name}" for name, count in result["agent_turns"].items()))
                 for surface, comparison in result["delivery_cutover"].items():
                     retired = f", {comparison['retired']} retired" if comparison["retired"] else ""
                     lines.append(f"resolver active {surface}: {comparison['admitted']} admissions, "
