@@ -735,6 +735,18 @@ def _confirm_links(conn, ledger, identity, auth, records, rows):
         source["full_text"] = available[subject]
 
 
+def _subjects(records):
+    return {tuple(record["source"][field] for field in SOURCE_FIELDS)
+            for record in records if record["source"] is not None}
+
+
+def shown(conn, ledger, identity, actor, records):
+    """The facts whose source this reader may still see, by sequence."""
+    resolved = _resolve_sources(conn, ledger, identity, actor, _subjects(records))
+    return {record["sequence"] for record in records if (source := record["source"]) is None
+            or resolved.get(tuple(source[field] for field in SOURCE_FIELDS)) == source}
+
+
 def read(conn, ledger, args, role, actor, generation, auth):
     from server import WS_MAX_SIZE
 
@@ -748,17 +760,13 @@ def read(conn, ledger, args, role, actor, generation, auth):
         raise ValueError(INVALID)
     records, frontiers = _history(conn, identity)
     objective, checks, decisions, superseded, progress = _fold(records)
-    subjects = {tuple(record["source"][field] for field in SOURCE_FIELDS)
-                for record in records if record["source"] is not None}
-    resolved = _resolve_sources(conn, ledger, identity, actor, subjects)
-    combined = _combined_direct(conn, identity, role, subjects)
+    allowed = shown(conn, ledger, identity, actor, records)
+    combined = _combined_direct(conn, identity, role, _subjects(records))
     visible = {}
     for record in records:
         source = record["source"]
-        if source is not None:
-            subject = tuple(source[field] for field in SOURCE_FIELDS)
-            if resolved.get(subject) != source:
-                continue
+        if record["sequence"] not in allowed:
+            continue
         item = dict(record, source=_display_source(source, combined))
         if item["kind"] == "decision":
             item["active"] = item["sequence"] not in superseded

@@ -75,6 +75,8 @@ def test_publish_parser_supports_repeated_tag(tail):
      "thread.replace.v1", {"thread_id": "key", "request_id": "r1", "target": {"model": "m", "effort": "high"}, "prompt": "Go on"}),
     (["thread", "replace", "key", "--request-id", "r1"], "thread.replace.v1",
      {"thread_id": "key", "request_id": "r1", "target": {}}),
+    (["thread", "confirm", "key", "--operation-id", "op"], "thread.replace.confirm.v1",
+     {"thread_id": "key", "operation_id": "op"}),
     (["thread", "replace-dismiss", "key", "--operation-id", "op"], "thread.replace.dismiss.v1",
      {"thread_id": "key", "operation_id": "op"}),
     (["timeline", "--thread", "key", "--full"], "timeline", {"thread": "key", "full": True}),

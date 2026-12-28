@@ -55,13 +55,13 @@ def _vetoed(conn, stream, birth):
                 or thread_direct.reserved_name(stream) or thread_direct.membership(conn, stream) is not None)
 
 
-def readable(conn, identity, stream, generation, birth):
-    """The live Chat shows its own transcript."""
+def readable(conn, identity, stream, generation, birth, *, live_too=False):
+    """The live Chat shows its own transcript to the operator. A lead has only the thread."""
     lead = thread_leads.current_lead(conn, identity)
     live = (lead == dict(stream_id=stream, generation=generation) and thread_leads.seat_active(conn, stream, generation)
             and conn.execute("SELECT 1 FROM v2_thread_chats WHERE thread_id=? AND stream_id=? AND generation=?",
                              (identity, stream, generation)).fetchone())
-    return not live and not _vetoed(conn, stream, birth)
+    return (live_too or not live) and not _vetoed(conn, stream, birth)
 
 
 # -- filing --------------------------------------------------------------------
@@ -224,13 +224,14 @@ def audit(conn):
 class Turns:
     """The caller has proved the operator and the audience of every member."""
 
-    def __init__(self, conn, members):
+    def __init__(self, conn, members, *, live_too=False):
         self.conn = conn
         self.members = json.dumps(sorted(members))
         periods = conn.execute("""SELECT assignment_sequence,thread_id,stream_id,generation,birth FROM v2_thread_turn_periods
             WHERE birth IS NOT NULL AND thread_id IN (SELECT value FROM json_each(?))""", (self.members,)).fetchall()
         self.allowed = json.dumps([p["assignment_sequence"] for p in periods
-                                   if readable(conn, p["thread_id"], p["stream_id"], p["generation"], p["birth"])])
+                                   if readable(conn, p["thread_id"], p["stream_id"], p["generation"], p["birth"],
+                                               live_too=live_too)])
 
     def rows(self, limit, *, before=None, after_key=None):
         """One exact page in the timeline's own order and key. An ordinary filing of the same answer replaces its turn."""

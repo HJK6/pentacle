@@ -511,18 +511,21 @@ def _matches_reservation(row, reservation):
 
 
 def timeline_reader(conn, ledger, identity, auth):
-    """Prove the whole audience once for this operator read. No proof is reused for sending.
+    """The operator's read: filed texts and the turns of the agents that led the thread."""
+    thread_direct.operator(auth)
+    return filed_reader(conn, ledger, identity)
 
-    Returns the reader of filed texts and the turns of the agents that led the thread."""
+
+def filed_reader(conn, ledger, identity, *, live_too=False):
+    """Prove the whole audience once for this read. No proof is reused for sending."""
     from thread_turns import Turns
 
-    thread_direct.operator(auth)
     sources = _public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
     # Only the survivor of a merge shows its members.
     members = set(sources) if sources[0] == identity else {identity}
     absorbed = members - {identity}
     combined = len(members) > 1
-    turns = Turns(conn, members)
+    turns = Turns(conn, members, live_too=live_too)
 
     def read(row):
         subject = row["subject_kind"], row["subject_stream"], row["subject_id"]
@@ -533,7 +536,7 @@ def timeline_reader(conn, ledger, identity, auth):
             return None
         filed = links[0][1]
         body = _timeline_body(conn, filed, row, native_only=filed != identity,
-                              absorbed=absorbed if filed == identity else (), combined=combined)
+                              absorbed=absorbed if filed == identity else (), combined=combined, live_too=live_too)
         return turns.text(row) if body is None else body
 
     return read, turns
@@ -661,7 +664,7 @@ def _input_before_merge(conn, survivor, absorbed, stream, key):
         return chat
 
 
-def _plus_body(conn, identity, row, *, absorbed=(), combined=False):
+def _plus_body(conn, identity, row, *, absorbed=(), combined=False, live_too=False):
     """Read only an operator's filed claim on a Chat's thread or its proven native turn."""
     import thread_native
     from store_work_lanes import _binding_streams_conn
@@ -676,7 +679,7 @@ def _plus_body(conn, identity, row, *, absorbed=(), combined=False):
     if not chat or chat["stream_id"] != stream:
         return None
     if row["subject_kind"] == "direct_message":
-        return _plus_input(conn, chat, key, filed_in=identity, combined=combined)
+        return _plus_input(conn, chat, key, filed_in=identity, combined=combined, live_too=live_too)
     event_id = row["pointer"]["event_id"]
     event = tags.bound_event(conn, event_id)
     if (not event or event["stream_id"] != stream or not (entry := tags.direct_reply_entry(event))
@@ -695,12 +698,12 @@ def _plus_body(conn, identity, row, *, absorbed=(), combined=False):
         if not plan:
             key = _prior_question(conn, identity, row, event, chat["generation"])
             return entry.text if key and _plus_input(conn, chat, key, answered_in=event["session_created_at"],
-                                                     combined=combined) is not None else None
+                                                     combined=combined, live_too=live_too) is not None else None
         links = [dict(request_id=k, source_event=v[1], source_hash=v[2]) for k, v in plan[3].items()]
     scope = event["session_created_at"], chat["generation"]
     for link in links:
         key = link["request_id"]
-        if _plus_input(conn, chat, key, combined=combined) is None:
+        if _plus_input(conn, chat, key, combined=combined, live_too=live_too) is None:
             return None
         _, source = thread_native._proof(conn, stream, key, scope=scope)
         if (source is None or source["event_id"] != link["source_event"]
@@ -715,7 +718,7 @@ def _plus_body(conn, identity, row, *, absorbed=(), combined=False):
     return entry.text
 
 
-def _plus_input(conn, chat, key, *, answered_in=None, filed_in=None, combined=False):
+def _plus_input(conn, chat, key, *, answered_in=None, filed_in=None, combined=False, live_too=False):
     """Read a filed claim. For a reply without links it must be confirmed in the session that answered."""
     from store import _send_lifecycle_marker, _send_metadata
     from store_work_lanes import _is_composite, _protected
@@ -746,7 +749,7 @@ def _plus_input(conn, chat, key, *, answered_in=None, filed_in=None, combined=Fa
                 WHERE e.thread_id=? AND e.sequence=? AND l.lead_stream_id=? AND l.lead_generation=?""",
                 (chat["thread_id"], stamp.get("assignment_sequence"), stream, generation)).fetchone()):
         from thread_turns import readable
-        if not readable(conn, chat["thread_id"], stream, generation, birth):
+        if not readable(conn, chat["thread_id"], stream, generation, birth, live_too=live_too):
             return None
     elif (not (source := _plus_history_source(conn, chat, birth))
             or _protected(dict(source)) or _is_composite(dict(source))):
@@ -777,14 +780,14 @@ def _plus_input(conn, chat, key, *, answered_in=None, filed_in=None, combined=Fa
     return receipt["display_text"]
 
 
-def _timeline_body(conn, identity, row, *, native_only, absorbed, combined):
+def _timeline_body(conn, identity, row, *, native_only, absorbed, combined, live_too=False):
     kind, stream, key = row["subject_kind"], row["subject_stream"], row["subject_id"]
     if kind == "direct_message":
         reservation = conn.execute("""SELECT * FROM v2_thread_public_appends
             WHERE request_id=? AND lead_stream_id=? AND thread_id=?""",
             (key, stream, identity)).fetchone()
         if reservation is None:
-            return _plus_body(conn, identity, row, absorbed=absorbed, combined=combined)
+            return _plus_body(conn, identity, row, absorbed=absorbed, combined=combined, live_too=live_too)
         if native_only:
             return None
         for receipt in tags.receipt_rows(conn, key, stream):
@@ -798,7 +801,7 @@ def _timeline_body(conn, identity, row, *, native_only, absorbed, combined):
         if not conn.execute("""SELECT 1 FROM v2_thread_public_appends
                 WHERE reply_event_id=? AND reply_stream_id=? AND lead_stream_id=?
                 AND thread_id=?""", (event_id, stream, stream, identity)).fetchone():
-            return _plus_body(conn, identity, row, combined=combined)
+            return _plus_body(conn, identity, row, combined=combined, live_too=live_too)
         if native_only:
             return None
         event = tags.bound_event(conn, event_id)

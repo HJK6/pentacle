@@ -117,6 +117,9 @@ def qualified_leads(conn, stream):
 
 
 def lead_may_read(conn, actor, generation, thread_id):
+    from thread_replace import barred
+    if barred(conn, actor, generation):
+        return False
     expected = {"stream_id": actor, "generation": generation}
     if (lane := store_work_lanes.open_accountable_lane_conn(conn, thread_id)) is not None:
         return store_work_lanes.lane_executor_conn(conn, lane) == expected

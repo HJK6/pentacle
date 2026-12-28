@@ -57,6 +57,7 @@ def pending(msg, source, successor, generation, *, daemon, request_id, key, payl
     else:
         kind = "internal"
     return {
+        **({"operation": msg["_thread_operation"]} if msg.get("_thread_operation") else {}),
         "state": "pending",
         "stage": "post_steps",
         "revision": 0,
@@ -603,7 +604,7 @@ class Operation:
     async def run(self, msg=None):
         gate = getattr(self.ctl, "thread_gate", None)
         try:
-            # A thread's lead moves only after its successor has answered.
+            # A thread's lead moves only after its successor has confirmed.
             decision = await gate.decided(self.receipt) if gate else None
             if decision is False:
                 return {**self.receipt, "stage": "confirm"}

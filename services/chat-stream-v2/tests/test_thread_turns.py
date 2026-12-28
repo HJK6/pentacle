@@ -162,7 +162,10 @@ def test_turns_keep_the_audience_and_visibility_rules(tmp_path, monkeypatch, cas
             page = await read()
         shown = {(row["subject_stream"], row["text"]) for row in page["entries"] if row.get("full_text")
                  and row["subject_kind"].startswith("direct_")}
-        assert shown == ({turn for turn in h.said if turn[0] == old} if case == "hidden" else set())
+        said = {turn for turn in h.said if turn[0] == old}
+        # The thread's lead reads the filed messages in full. The other turns stay with the operator.
+        filed = {turn for turn in said if turn[1].startswith(("Is the map ready?", "Send it to print."))}
+        assert shown == {"hidden": said, "seat": filed}.get(case, set())
         assert (await names_nothing(h, tid, old, lead["stream_id"], lead["generation"]))["filed"]
 
     journey(tmp_path, monkeypatch, body)

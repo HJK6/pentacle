@@ -1,8 +1,9 @@
 """Replace the agent that leads a thread: another model, another account or a crashed agent.
 
 Every caller ends in the ordinary spawn handoff. This module adds the one decision that a
-handoff lacks: the current lead keeps the thread until its replacement has answered. Until then
-new input is held on the thread. A failed attempt closes the replacement and changes nothing else.
+handoff lacks: the current lead keeps the thread until its replacement has confirmed. An operation
+belongs to one exact run on each side. Until exactly one of them holds the thread, new input waits
+on it for both. A failed attempt closes the replacement and changes nothing else.
 """
 import asyncio
 from datetime import datetime, timedelta, timezone
@@ -23,15 +24,20 @@ import thread_tags as tags
 log = logging.getLogger(__name__)
 REPLACE = "thread.replace.v1"
 DISMISS = "thread.replace.dismiss.v1"
-ACTIONS = frozenset({REPLACE, DISMISS})
+CONFIRM = "thread.replace.confirm.v1"
+ACTIONS = frozenset({REPLACE, DISMISS, CONFIRM})
 PROTOCOL = "thread_replace_v1"
 PENDING = "thread_replacement_pending"
 INVALID = "thread_replacement_invalid"
 STALE = "thread_revision_conflict"
+CHANGED = "thread_replacement_source_changed"
+UNANSWERED = "thread_replacement_unanswered"
 PAUSE_LIMIT = timedelta(minutes=10)
 ANSWER_LIMIT = timedelta(seconds=300)
 # The handoff owns its own recovery. This long without a result needs the desk.
 MOVE_LIMIT = timedelta(minutes=10)
+# The new agent can be faster than the record of its own start.
+READY_WAIT = 10.0
 NOTICE = "thread-replace:"
 HISTORY = 12
 TEXT = 2000
@@ -43,7 +49,7 @@ def initialize(conn):
         actor TEXT NOT NULL, actor_generation TEXT, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
         spawn_host TEXT, spawn_key TEXT NOT NULL, source_stream TEXT NOT NULL, source_generation TEXT NOT NULL,
         target_json TEXT, prompt TEXT, state TEXT NOT NULL, started_at TEXT NOT NULL, deadline TEXT NOT NULL,
-        successor_stream TEXT, successor_generation TEXT, answer_event INTEGER, error TEXT,
+        input_cursor INTEGER NOT NULL, successor_stream TEXT, successor_generation TEXT, error TEXT,
         settled_at TEXT, dismissed_at TEXT, UNIQUE(actor,request_id))""")
     conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_replacement_open
         ON v2_thread_replacements(thread_id) WHERE settled_at IS NULL""")
@@ -56,6 +62,12 @@ def _ready(conn):
 def pending(conn, identity):
     return conn.execute("SELECT * FROM v2_thread_replacements WHERE thread_id=? AND settled_at IS NULL",
                         (identity,)).fetchone()
+
+
+def _by_key(conn, key, host=None):
+    """The operation that this spawn belongs to, also after it ended."""
+    return conn.execute("""SELECT * FROM v2_thread_replacements WHERE spawn_key=? AND spawn_host=COALESCE(?,spawn_host)
+        ORDER BY rowid DESC LIMIT 1""", (key, host)).fetchone()
 
 
 def guard(conn, *identities, assigning=False):
@@ -72,8 +84,33 @@ def held(conn, stream):
         WHERE settled_at IS NULL AND (source_stream=? OR successor_stream=?)""", (stream, stream)).fetchone())
 
 
+def _cursor(conn):
+    """The newest input that existed when the operation began."""
+    return conn.execute(f"SELECT COALESCE(max(rowid),0) FROM {tags.ROUTE_TABLE}").fetchone()[0]
+
+
+def input_limit(conn, identity):
+    """The last input that an agent of this thread may see now, or None without a replacement."""
+    row = _ready(conn) and pending(conn, identity)
+    return row["input_cursor"] if row else None
+
+
+def guard_input(conn, identity, stream, key):
+    """Input that came after the request waits for the agent that holds the thread in the end."""
+    limit = input_limit(conn, identity)
+    if limit is not None and conn.execute(f"""SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?
+            AND rowid>?""", (stream, key, limit)).fetchone():
+        raise ValueError(PENDING)
+
+
+def barred(conn, stream, generation):
+    """The new agent has no part in the thread before the old one is proven closed."""
+    return bool(_ready(conn) and conn.execute("""SELECT 1 FROM v2_thread_replacements WHERE settled_at IS NULL
+        AND successor_stream=? AND successor_generation=?""", (stream, generation)).fetchone())
+
+
 def _move(conn, row, state, *, limit=None, **fields):
-    """Compare the state first, so a late answer or a second worker decides nothing."""
+    """Compare the state first, so a late confirmation or a second worker decides nothing."""
     if limit:
         fields["deadline"] = tags.timestamp(datetime.now(timezone.utc) + limit)
     sets = "".join(f",{name}=?" for name in fields)
@@ -99,6 +136,12 @@ def _source(row):
 
 def _successor(row):
     return dict(stream_id=row["successor_stream"], generation=row["successor_generation"])
+
+
+def _changed(conn, row):
+    """The name of the old agent may belong to another run by now. That run is never touched."""
+    seat = _seat_conn(conn, row["source_stream"])
+    return not seat or seat["session_generation"] != row["source_generation"]
 
 
 def _alive(conn, agent):
@@ -205,13 +248,17 @@ def _admit(conn, ledger, args, auth, key, digest):
     operation, now = uuid.uuid4().hex, datetime.now(timezone.utc)
     conn.execute("""INSERT INTO v2_thread_replacements
         (operation_id,thread_id,actor,actor_generation,request_id,payload_hash,spawn_host,spawn_key,source_stream,
-         source_generation,target_json,prompt,state,started_at,deadline) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pausing',?,?)""",
+         source_generation,target_json,prompt,input_cursor,state,started_at,deadline)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pausing',?,?)""",
         (operation, identity, actor, generation, key, digest, target["host"], NOTICE + operation, *source.values(),
-         json.dumps(target, sort_keys=True), args.get("prompt"), tags.timestamp(now), tags.timestamp(now + PAUSE_LIMIT)))
+         json.dumps(target, sort_keys=True), args.get("prompt"), _cursor(conn), tags.timestamp(now),
+         tags.timestamp(now + PAUSE_LIMIT)))
     return pending(conn, identity)
 
 
 async def request(ledger, action, args, auth):
+    if action == CONFIRM:
+        return await _confirmed(ledger, args, auth)
     if action == REPLACE:
         key, digest = _validate(args)
 
@@ -257,49 +304,76 @@ def advertise(conn, item):
         item["replacement_protocol"] = PROTOCOL
 
 
-# -- first input and its answer -----------------------------------------------
-
-
-def _text(conn, row):
-    kind, stream, key = row["subject_kind"], row["subject_stream"], row["subject_id"]
-    if kind == "direct_message":
-        receipt = tags.receipt_rows(conn, key, stream).fetchone()
-        return receipt and receipt["display_text"]
-    if kind == "direct_reply":
-        event = tags.bound_event(conn, int(key))
-        return event and json.loads(event["event_json"]).get("text")
-    if kind == "publication":
-        return tags.publication_text(conn, stream, key)
-    entry = tags.resolve(conn, kind, key, stream)
-    return entry and entry.text
+# -- first input and its confirmation -------------------------------------------
 
 
 def _whole(identity):
     return f"agent-orch thread-ledger timeline --thread {identity} --full"
 
 
-def _packet(conn, identity, source, prompt):
-    from thread_ledger import timeline_rows
+def _packet(conn, ledger, identity, source, operation, prompt):
+    """What the new agent may read itself once it leads the thread, without the work that is still open."""
+    from thread_ledger import lead_view
+    import thread_record
     import thread_status
 
+    auth = dict(token_verified=True, stream_id=source["stream_id"], session_generation=source["generation"])
+    rows, _ = lead_view(conn, ledger, identity, source["stream_id"], auth, limit=4 * HISTORY,
+                        kinds=["direct_message", "direct_reply", "operator_message", "publication"])
     lines = []
-    for row in reversed(timeline_rows(conn, ("thread", identity), limit=HISTORY, actor=source, work=True,
-                                      kinds=["direct_message", "direct_reply", "operator_message", "publication"])):
-        text = _text(conn, row) or row["opening_words"]
-        who = "Operator" if row["subject_kind"] in ("direct_message", "operator_message") else "Agent"
+    for row in rows:
+        if not row.get("full_text") or row["subject_kind"] == "operator_message" and conn.execute(
+                f"""SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=? AND {thread_record.OUTSTANDING}""",
+                (row["subject_stream"], row["subject_id"])).fetchone():
+            continue  # An open message follows as work.
+        text, who = row["text"], "Operator" if row["subject_kind"] in ("direct_message", "operator_message") else "Agent"
         lines.append(f"{who} ({row['happened_at']}): {text[:TEXT]}{'…' if len(text) > TEXT else ''}")
-    objective, _, _, _, progress = thread_status._fold(thread_status._history(conn, identity)[0])
-    facts = [f"Goal: {objective['text']}"] if objective else []
-    if progress:
+    records = thread_status._history(conn, identity)[0]
+    shown = thread_status.shown(conn, ledger, identity, source["stream_id"], records)
+    objective, _, _, _, progress = thread_status._fold(records)
+    facts = [f"Goal: {objective['text']}"] if objective and objective["sequence"] in shown else []
+    if progress and progress["sequence"] in shown:
         facts += [f"{name.title()}: {progress[name]}" for name in ("result", "next", "owner", "outcome") if progress.get(name)]
     return "\n\n".join(filter(None, (
-        f"You are taking over Pentacle thread {identity} from another agent, which still leads it. Read this handoff, "
-        "answer with one short line that starts with Ready, and stop. Do not use tools, send messages or start any work "
-        "until a message tells you that the thread is yours.",
+        f"You are taking over Pentacle thread {identity} from another agent, which still leads it. Read this handoff. "
+        "Then run exactly this command and stop:\n"
+        f"agent-orch thread-ledger thread confirm {identity} --operation-id {operation}\n"
+        "Do not use other tools, send messages or start any work until a message tells you that the thread is yours.",
         prompt and f"Handoff:\n{prompt}",
         facts and "Thread status:\n" + "\n".join(facts),
-        lines and "Latest messages, oldest first:\n" + "\n".join(lines),
+        lines and "Latest messages, oldest first:\n" + "\n".join(reversed(lines[:HISTORY])),
         f"Once the thread is yours, read its whole conversation, newest first, with: {_whole(identity)}")))
+
+
+async def _confirmed(ledger, args, auth):
+    """Only the exact new run confirms, with the ID from its handoff and before the stored deadline."""
+    from thread_lead_publish import writer
+    import thread_record
+
+    run = writer(auth)
+    if set(args) - thread_record.ENVELOPE != {"operation_id"} or not isinstance(args["operation_id"], str):
+        raise ValueError(INVALID)
+
+    def check(conn):
+        row = conn.execute("SELECT * FROM v2_thread_replacements WHERE operation_id=? AND thread_id=?",
+                           (args["operation_id"], args.get("thread_id"))).fetchone()
+        if not row or row["state"] in ("pausing", "starting"):
+            return False
+        if _successor(row) != run:
+            raise ValueError("thread_replacement_unverified")
+        if row["state"] == "confirming" and not _late(row) and not _changed(conn, row) and _alive(conn, run):
+            _move(conn, row, "moving", limit=MOVE_LIMIT)
+        elif row["state"] not in ("moving", "complete"):
+            raise ValueError(UNANSWERED)
+        return True
+
+    end = asyncio.get_running_loop().time() + READY_WAIT
+    while not await _write(ledger, check):
+        if asyncio.get_running_loop().time() >= end:
+            raise ValueError("thread_replacement_not_ready")
+        await asyncio.sleep(0.25)
+    return dict(thread_id=args["thread_id"], operation_id=args["operation_id"], state="confirmed",
+                text="Confirmed. Stop now. A message follows when the thread is yours.")
 
 
 def _led_thread(conn, stream, generation):
@@ -312,25 +386,6 @@ def _led_thread(conn, stream, generation):
     return identity
 
 
-def _answer(conn, row):
-    """The first final answer to the handoff itself, from the exact new session."""
-    from thread_filing import first_native_final
-
-    asked = conn.execute("""SELECT event_id FROM v2_handoff_prompt_events WHERE stream_id=? AND generation=?
-        ORDER BY event_id LIMIT 1""", (row["successor_stream"], row["successor_generation"])).fetchone()
-    source = asked and tags.bound_event(conn, asked[0])
-    final = source and first_native_final(conn, source, tags.archived_event_table(conn))
-    if not final:
-        return None
-    event = json.loads(final["event_json"])
-    model = str((event.get("raw") or {}).get("model") or "")
-    wanted = _seat_conn(conn, row["successor_stream"])["effective_model"] or ""
-    # A provider writes its own errors as an answer from no model.
-    if not (event.get("text") or "").strip() or model and wanted and model.split("[")[0] != wanted.split("[")[0]:
-        raise ValueError("thread_replacement_answer_invalid")
-    return final["event_id"]
-
-
 # -- the handoff's gate -------------------------------------------------------
 
 
@@ -341,49 +396,74 @@ class Gate:
         self.ledger = ledger
 
     async def first_input(self, stream, key, prompt):
-        """The successor of a thread's lead first acknowledges the handoff and changes nothing."""
-        if not prompt or not stream or not self.ledger.available:
-            return prompt
+        """The successor of a thread's lead first confirms the handoff and changes nothing.
+
+        Returns its first input and the operation that the input names."""
+        from sessions import VerbError
+
+        if not self.ledger.available or not stream or not prompt:
+            if (key or "").startswith(NOTICE):
+                raise VerbError(PENDING, "The thread ledger is not available", retryable=True)
+            return prompt, None
 
         def read(conn):
-            source = _seat_conn(conn, stream)
-            identity = source and _led_thread(conn, stream, source["session_generation"])
+            seat = _seat_conn(conn, stream)
+            source = seat and dict(stream_id=stream, generation=seat["session_generation"])
+            row = _by_key(conn, key)
+            if row and not key.startswith(NOTICE):
+                return prompt, row["operation_id"]  # A repeated handoff gets its first result back.
+            if (key or "").startswith(NOTICE):
+                if not row or row["state"] != "starting" or _source(row) != source:
+                    raise VerbError(CHANGED, "The agent of this replacement is no longer the same run")
+                return _packet(conn, self.ledger, row["thread_id"], source, row["operation_id"], prompt), row["operation_id"]
+            identity = source and _led_thread(conn, stream, source["generation"])
             if not identity:
-                return prompt
-            row = pending(conn, identity)
-            if row and row["spawn_key"] != key:
-                from sessions import VerbError
+                return prompt, None
+            if pending(conn, identity):
                 raise VerbError(PENDING, "This thread is already changing its agent", retryable=True)
-            return _packet(conn, identity, stream, prompt)
+            operation = uuid.uuid4().hex
+            return _packet(conn, self.ledger, identity, source, operation, prompt), operation
 
         return await self.ledger.store.read_feature(read, slow=True)
 
     async def decided(self, receipt):
-        """None: an ordinary handoff. False: the replacement has not answered yet. True: move the thread."""
+        """None: an ordinary handoff. False: the replacement has not confirmed yet. True: move the thread."""
+        if not self.ledger.available and (receipt.get("operation") or receipt["key"].startswith(NOTICE)):
+            raise handoffs.Stop(PENDING)
         if not self.ledger.available or "revision" not in receipt:
             return None
-        successor = receipt["successor"], receipt["successor_generation"]
+        source = dict(stream_id=receipt["predecessor"], generation=receipt["source_generation"])
+        successor = dict(stream_id=receipt["successor"], generation=receipt["successor_generation"])
 
         def check(conn):
-            row = conn.execute("""SELECT * FROM v2_thread_replacements WHERE successor_stream=?
-                AND successor_generation=?""", successor).fetchone()
-            if row:
-                return row["state"] in ("moving", "complete")
-            identity = _led_thread(conn, receipt["predecessor"], receipt["source_generation"])
-            if not identity:
-                return None
-            row = pending(conn, identity)
+            row = _by_key(conn, receipt["key"], receipt["host"])
             if row is None:
-                operation, now = uuid.uuid4().hex, tags.timestamp()
+                if receipt["key"].startswith(NOTICE):
+                    raise handoffs.Stop(CHANGED)
+                identity = _led_thread(conn, *source.values())
+                if not identity:
+                    return None
+                if pending(conn, identity):
+                    raise handoffs.Stop(PENDING)
+                # Without an ID in its prompt the successor cannot confirm, and the lead keeps the thread.
+                operation, now = receipt.get("operation") or uuid.uuid4().hex, tags.timestamp()
                 conn.execute("""INSERT INTO v2_thread_replacements
                     (operation_id,thread_id,actor,request_id,payload_hash,spawn_host,spawn_key,source_stream,
-                     source_generation,state,started_at,deadline) VALUES (?,?,'daemon',?,?,?,?,?,?,'starting',?,?)""",
+                     source_generation,input_cursor,state,started_at,deadline)
+                    VALUES (?,?,'daemon',?,?,?,?,?,?,?,'starting',?,?)""",
                     (operation, identity, operation, receipt["payload_hash"], receipt["host"], receipt["key"],
-                     receipt["predecessor"], receipt["source_generation"], now, now))
+                     *source.values(), _cursor(conn), now, now))
                 row = pending(conn, identity)
-            if (row["spawn_key"], row["state"]) != (receipt["key"], "starting"):
+            if _source(row) != source:
+                raise handoffs.Stop(CHANGED)
+            if row["successor_stream"]:
+                if _successor(row) != successor:
+                    raise handoffs.Stop(PENDING)
+                return row["state"] in ("moving", "complete")
+            if row["state"] != "starting":
                 raise handoffs.Stop(PENDING)
-            _move(conn, row, "confirming", limit=ANSWER_LIMIT, successor_stream=successor[0], successor_generation=successor[1])
+            _move(conn, row, "confirming", limit=ANSWER_LIMIT, successor_stream=successor["stream_id"],
+                  successor_generation=successor["generation"])
             return False
 
         return await _write(self.ledger, check)
@@ -440,6 +520,8 @@ async def _pause(ledger, row):
         return (_alive(conn, _source(row))
                 and (live.get("working") or unanswered(conn, row["source_stream"], row["source_generation"])))
 
+    if await _write(ledger, lambda conn: _changed(conn, row) and (_fail(conn, row, CHANGED) or True)):
+        return
     if await _write(ledger, busy):
         return await _write(ledger, lambda conn: _fail(conn, row, "thread_replacement_busy")) if _late(row) else False
     if ledger.filing is not None:
@@ -482,6 +564,14 @@ async def _start(ledger, row):
         if claim and claim["state"] == "failed" and claim["status"] != "open":
             _release(conn, row, claim["host"], claim["session_name"])
             return _fail(conn, row, (claim["reason"] or "spawn_failed").partition(":")[0])
+        if _changed(conn, row):
+            if not claim:
+                return _fail(conn, row, CHANGED)
+            if claim["state"] == "delivered":
+                _move(conn, row, "closing", limit=MOVE_LIMIT, error=CHANGED,
+                      successor_stream=f"{claim['host']}:{claim['session_name']}",
+                      successor_generation=claim["successor_generation"])
+                return None
         if not claim and error:
             return _fail(conn, row, error)
         return "claimed" if claim or not row["target_json"] else "free"
@@ -497,6 +587,7 @@ async def _start(ledger, row):
         await ledger.server.spawnctl.spawn({
             "type": "spawn", "schema": SCHEMA_VERSION, "spawn_profile": "desktop_manual", **json.loads(row["target_json"]),
             "handoff": True, "handoff_from_stream_id": row["source_stream"], "confirm_model_change": True,
+            "_handoff_source_generation": row["source_generation"],
             "request_id": row["spawn_key"], "idempotency_key": row["spawn_key"],
             "initial_prompt": row["prompt"] or "Continue this conversation. Wait for the operator if nothing is open.",
             "_auth_context": _actor(ledger, row)}, ledger.server.sessions.local_host)
@@ -507,25 +598,21 @@ async def _start(ledger, row):
 
 
 async def _confirm(ledger, row):
+    """Wait for the command of the new agent, which moves this state on itself."""
     def check(conn):
-        try:
-            answer = _answer(conn, row) if _alive(conn, _successor(row)) else 0
-        except ValueError:
-            answer = 0
-        if answer:
-            return _move(conn, row, "moving", limit=MOVE_LIMIT, answer_event=answer) and None
-        if answer is None and not _late(row):
+        changed = _changed(conn, row)
+        if not changed and not _late(row) and _alive(conn, _successor(row)):
             return False
-        return _move(conn, row, "closing", limit=MOVE_LIMIT) and None
+        return _move(conn, row, "closing", limit=MOVE_LIMIT, error=CHANGED if changed else UNANSWERED) and None
 
     return await _write(ledger, check)
 
 
 async def _close(ledger, row):
-    """No answer in time. From here a late one changes nothing."""
+    """From here a late confirmation changes nothing."""
     host, name = row["successor_stream"].split(":", 1)
     sessions = ledger.server.sessions
-    await sessions.close(host, name, "thread_replacement_unanswered", close_kind="spawn_rollback",
+    await sessions.close(host, name, row["error"], close_kind="spawn_rollback",
                          expected_generation=row["successor_generation"])
 
     def settle(conn):
@@ -537,9 +624,9 @@ async def _close(ledger, row):
         receipt = json.loads(outcome[0] or "{}").get("handoff") if outcome else None
         if receipt and handoffs.unfinished(receipt):
             handoffs.advance_conn(conn, receipt, state="cancelled", stage="confirm", recovery="complete",
-                                  error_code="thread_replacement_unanswered")
+                                  error_code=row["error"])
         _release(conn, row, host, name)
-        _fail(conn, row, "thread_replacement_unanswered")
+        _fail(conn, row, row["error"])
 
     if await _write(ledger, settle) is False:
         if _late(row):
@@ -555,7 +642,9 @@ async def _finish(ledger, row):
     if receipt and receipt["state"] != "complete":
         receipt = await handoffs.recover(ctl, receipt)
     if receipt and receipt["state"] == "complete":
-        return await _write(ledger, lambda conn: _settle(conn, row) or None)
+        if not await _write(ledger, lambda conn: _settle(conn, row)):
+            await _recover(ledger, row, "thread_replacement_owner_unproven")
+        return
     if not receipt or receipt.get("recovery") == "manual" or _late(row):
         await _recover(ledger, row, (receipt or {}).get("error_code") or "thread_replacement_move_unconfirmed")
     return False
@@ -564,6 +653,10 @@ async def _finish(ledger, row):
 def _settle(conn, row):
     """Read ownership from the records alone. None settles nothing."""
     lead, source, successor = thread_leads.current_lead(conn, row["thread_id"]), _source(row), _successor(row)
+    if not row["successor_stream"] and (claim := _claim(conn, row)):
+        if claim["status"] != "closed":
+            return None  # The start left an agent that the operation never recorded.
+        _release(conn, row, claim["host"], claim["session_name"])
     if lead == successor and _alive(conn, successor) and not _alive(conn, source):
         if _move(conn, row, "complete", error=None, settled_at=tags.timestamp()):
             import thread_chat

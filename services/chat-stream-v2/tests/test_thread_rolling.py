@@ -101,8 +101,8 @@ async def test_no_review_ends_a_thread_that_is_changing_its_agent(tmp_path, stag
         def changing(conn):
             with conn:
                 conn.execute("""INSERT INTO v2_thread_replacements (operation_id,thread_id,actor,request_id,payload_hash,
-                    spawn_key,source_stream,source_generation,state,started_at,deadline)
-                    VALUES ('change',?,'daemon','change','','change','old','one',?,?,?)""",
+                    spawn_key,source_stream,source_generation,input_cursor,state,started_at,deadline)
+                    VALUES ('change',?,'daemon','change','','change','old','one',0,?,?,?)""",
                     (h.thread, stage, tags.timestamp(), tags.timestamp()))
         await h.ledger.write(changing)
         assert "proposal" not in await state(h)

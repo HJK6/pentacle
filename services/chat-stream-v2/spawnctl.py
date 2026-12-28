@@ -2592,7 +2592,7 @@ class SpawnCtl:
         # Capability/provenance metadata must not break a pre-hotfix explicit retry.
         msg = msg.get("_routing_wire", msg)
         volatile = {"request_id", "idempotency_key", "objective_supported", "objective_source", "_verified_continuation",
-                    "_start_thread"}
+                    "_start_thread", "_thread_operation", "_handoff_source_generation"}
         canonical = {k: msg[k] for k in sorted(msg) if k not in volatile}
         if isinstance(canonical.get("_auth_context"), dict):
             canonical["_auth_context"] = {key: value for key, value in canonical["_auth_context"].items()
@@ -2888,7 +2888,9 @@ class SpawnCtl:
         # Accept CLI `initial_prompt`, smoke `prompt`/`brief`, and staged blobs.
         text = await self._brief_from_message(msg)
         if msg.get("handoff") and self.thread_gate is not None:
-            text = await self.thread_gate.first_input(msg.get("handoff_from_stream_id"), idempotency_key or request_id, text)
+            text, operation = await self.thread_gate.first_input(
+                msg.get("handoff_from_stream_id"), idempotency_key or request_id, text)
+            msg = {**msg, "_thread_operation": operation}
         full_brief = self._compose_spawn_brief(
             text,
             parent_stream_id=str(msg.get("parent_stream_id") or ""),
@@ -3101,7 +3103,7 @@ class SpawnCtl:
         source_auth = msg.get("_auth_context") or {}
         handoff_auth_generation = (str(source_auth.get("session_generation") or "") or None
                                    if source_auth.get("token_verified") and source_auth.get("stream_id") == handoff_source
-                                   else None)
+                                   else msg.get("_handoff_source_generation"))
         if not provision and (assigned := effective_assignment(execution_binding)):
             commissioner_options["execution_spec"] = assigned
         if self.commissioner_claim is not None:

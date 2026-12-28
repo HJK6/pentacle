@@ -1316,10 +1316,11 @@ disabled, check `show` after reenabling and assign the successor explicitly.
 
 The operator or the bound front desk can give an open thread a new agent,
 for example with another model, on another account or after a crash. The
-current agent keeps the thread until the new one has answered.
+current agent keeps the thread until the new one has confirmed.
 
 ```sh
 agent-orch thread-ledger thread replace <thread-id> --request-id <key> --model <model>
+agent-orch thread-ledger thread confirm <thread-id> --operation-id <operation-id>
 agent-orch thread-ledger thread replace-dismiss <thread-id> --operation-id <operation-id>
 ```
 
@@ -1337,40 +1338,55 @@ The reply contains `replacement` with its `operation_id`, `state`,
 progress, an operator's client reads the same `thread.show` again and the
 desk repeats its command with the same request ID.
 
-| State | Meaning |
-| --- | --- |
-| `pausing` | The current turn ends first. After ten minutes the replacement fails with `thread_replacement_busy`. |
-| `starting` | The new agent starts with the goal, the latest status and the latest messages of the thread, and with the command that reads all of it. |
-| `confirming` | The new agent has five minutes to answer that handoff. A provider error is not an answer. |
-| `moving` | The thread, its open work and its waiting messages go to the new agent, and the old one closes. |
-| `closing` | No answer came. The new agent is closed. |
-| `complete` | The new agent leads the thread. |
-| `failed` | The new agent is absent or closed. The current agent still leads the thread. |
-| `recovery` | The daemon cannot prove who leads. The desk gets one notice. |
+The new agent first gets a handoff with the goal, the latest status and the
+latest messages. It holds only what `timeline --full` shows a lead: saved
+messages and replies, and Chat messages with the answers matched to them.
+Agent texts without such a match are shown to the operator only. The new
+agent runs the `confirm` command from that handoff. The daemon accepts it only
+from that exact run and before the stored deadline. No other answer counts.
 
-New messages are saved on the thread meanwhile, and neither agent receives
-them. They go once to the new agent on success, or to the current one after a
-failure. If that agent has crashed they keep waiting. The Chat of the
-current agent takes no input during the change, and afterward the
-conversation continues in the thread.
+The operator can read and write in every state. For the agents:
+
+| State | Old agent | New agent | After a restart |
+| --- | --- | --- | --- |
+| `pausing` | Leads. Ends its turn within ten minutes, or the replacement fails. | Does not exist. | Waits on with the same deadline. |
+| `starting` | Leads. | Starts. No access. | The same start continues. It never runs twice. |
+| `confirming` | Leads. | Has its handoff. Can only confirm, for five minutes. | Waits on with the same deadline. A saved confirmation stands. |
+| `moving` | Leads until the record names the new agent. Then it has no access and closes. | No access until the old agent is closed. | The handoff continues after its last saved step. |
+| `complete` | Closed. | Leads. | Nothing is left to do. |
+| `closing` | Leads. | No access. Closes. | The same run is closed. |
+| `failed` | Leads, unless it had crashed. | Closed or never started. | Nothing is left to do. |
+| `recovery` | Has access only while the record names it. | No access. | Reads the record again. It closes nothing. The desk has one notice. |
+
+Until `complete` or `failed`, an old agent that leads can read the thread and
+finish the messages it already had. Messages sent after the request wait.
+Neither agent sees them in its handoff, reads, pending replies or notices.
+Then each goes once to the agent that leads. If that one has crashed they keep
+waiting. The Chat of the old agent takes no input during the change, and
+afterward the conversation continues in the thread.
 
 Only one replacement of a thread runs at a time. Lead changes, parking,
 finishing and merging are refused with `thread_replacement_pending` until
 it ends, also from a review. In `recovery` only `thread lead set` is allowed.
 The desk checks both agents, closes the one that must not lead and, if needed,
-sets the lead. The replacement then settles on the recorded lead. A restart of
-the daemon resumes the saved state and keeps its deadline.
+sets the lead. The replacement then settles on the recorded lead.
 
 A handoff that a thread's lead starts itself with `spawn --handoff` waits for
-the same answer. If its successor fails, the lead gets a notice and continues.
-`thread lead set` and a host transfer assign the lead directly.
+the same confirmation. If its successor fails, the lead gets a notice and
+continues. `thread lead set` and a host transfer assign the lead directly.
 
-| Refusal | Meaning |
+| Refusal or error | Meaning |
 | --- | --- |
-| `thread_replacement_pending` | A replacement of this thread is already running. |
+| `thread_replacement_pending` | A replacement of this thread is already running, or this message waits for its end. |
 | `thread_replacement_unchanged` | The living agent already has this selection. |
 | `thread_replacement_unavailable` | The lead is the front desk, Home, a protected seat or an earlier run. |
 | `thread_replacement_invalid` | The request is malformed, or the model of the current agent is unknown and none was given. |
+| `thread_replacement_busy` | The old agent did not end its turn in time. |
+| `thread_replacement_source_changed` | The name of the old agent belongs to another run now. That run is left alone. |
+| `thread_replacement_unanswered` | The new agent did not confirm in time. |
+| `thread_replacement_unverified` | Another run than the new agent tried to confirm. |
+| `thread_replacement_not_ready` | No start with this operation ID is recorded yet. Run `confirm` again. |
+| `thread_replacement_owner_unproven` | The move ended but no living lead can be proven. |
 | `thread_revision_conflict` | The thread has no lead, or `expected_lead` no longer leads it. |
 
 ### Hand a Home message to its thread's lead

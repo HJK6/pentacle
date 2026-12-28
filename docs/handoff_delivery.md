@@ -54,9 +54,9 @@ proves neither acceptance nor cancellation.
 
 ## Handoff of a thread's lead
 
-When the source leads a thread, custody waits until the successor has answered
-the handoff. Before that the receipt stays pending and the source keeps the
-thread. Without an answer the successor is closed, the receipt ends as
+When the source leads a thread, custody waits until the successor has confirmed
+the handoff with the command it names. Before that the receipt stays pending and
+the source keeps the thread. Without that the successor is closed, the receipt ends as
 `cancelled` with `thread_replacement_unanswered` and the source can start
 another handoff. See [Replace a thread's agent](reference/thread-ledger.md#replace-a-threads-agent).
 

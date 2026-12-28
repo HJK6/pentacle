@@ -348,6 +348,14 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
             WHERE e.subject_kind='operator_message' AND r.stream_id=e.subject_stream
             AND r.input_identity=e.subject_id AND r.error_code=?)""")
         params.append(thread_answer.STOP)
+        limited = (thread_replace.input_limit(conn, thread_registry.canonical_thread_id(conn, identity))
+                   if kind == "thread" else None)
+        if limited is not None:
+            # Input that waits for the thread's next agent is not shown to either of them.
+            where.append("""NOT EXISTS (SELECT 1 FROM v2_assistant_composite_routes r
+                WHERE e.subject_kind='operator_message' AND r.stream_id=e.subject_stream
+                AND r.input_identity=e.subject_id AND r.rowid>?)""")
+            params.append(limited)
     if subjects is not None:
         where.append("""(e.subject_kind,e.subject_stream,e.subject_id) IN (
             SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
@@ -422,6 +430,17 @@ def _read_full_text(conn, row, direct_reader):
         text = None
     row["full_text"] = isinstance(text, str)
     row["text"] = text if row["full_text"] else row["opening_words"]
+
+
+def lead_view(conn, ledger, identity, actor, auth, *, limit, **filters):
+    """The thread as its lead reads it in full. A handoff to a new lead is built from the same rows."""
+    rows, more = _timeline_page(timeline_rows, conn, ("thread", identity), limit=limit, actor=actor, work=True, **filters)
+    try:
+        reader, _ = thread_public_append.filed_reader(conn, ledger, identity, live_too=True)
+    except SOURCE_READ_ERRORS:
+        reader = None  # Unverified public origin or audience keeps the compact projection.
+    enrich_timeline(conn, ledger, rows, identity, "seat", auth, True, reader)
+    return rows, more
 
 
 def _undelivered(conn, ledger, rows, auth):
@@ -1906,13 +1925,15 @@ class ThreadLedger:
                     return thread_turns.merged(stored, turns.rows(
                         limit, before=before and _date(before), after_key=after and _after_key(after)), limit)
 
-                rows, result["has_more"] = _timeline_page(
-                    read_rows, conn, target, limit=args.get("limit", 50), before=args.get("before"),
-                    after_key=args.get("after_key"), anchor_key=anchor, subjects=[subject] if subject else None,
-                    kinds=(entry_kind,) if entry_kind else None, actor=actor,
-                    work=role == "seat" and target[0] == "thread",
-                    exchanges=role in {"operator", "desk"})
-                enrich_timeline(conn, self, rows, target[1], role, auth, full, direct_reader)
+                page = dict(limit=args.get("limit", 50), before=args.get("before"), after_key=args.get("after_key"),
+                            kinds=(entry_kind,) if entry_kind else None)
+                if role == "seat" and full:
+                    rows, result["has_more"] = lead_view(conn, self, target[1], actor, auth, **page)
+                else:
+                    rows, result["has_more"] = _timeline_page(
+                        read_rows, conn, target, anchor_key=anchor, subjects=[subject] if subject else None, actor=actor,
+                        work=role == "seat" and target[0] == "thread", exchanges=role in {"operator", "desk"}, **page)
+                    enrich_timeline(conn, self, rows, target[1], role, auth, full, direct_reader)
                 if anchor is not None and (len(rows) != 1 or tuple(timeline_key(rows[0])) != anchor
                                            or rows[0].get("full_text") is not True):
                     raise ValueError("thread_ledger_source_unavailable")
