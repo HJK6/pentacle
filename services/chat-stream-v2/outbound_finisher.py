@@ -16,6 +16,7 @@ import logging
 import time
 import uuid
 
+import store_attachments as operator_documents
 from receipt_proof import verified_original_generation
 from sessions import VerbError
 from store_voice_operations import iso
@@ -79,6 +80,9 @@ class OutboundFinisher:
                 raise ValueError("invalid_request")
             if not mandate.get("text") and not mandate.get("attachments"):
                 raise ValueError("invalid_request")
+            if operator_documents.has_documents(mandate.get("attachments")):
+                # The send-on-my-behalf request stays images only.
+                raise ValueError("attachment_invalid")
             return mandate
         audio = mandate.get("audio") or upload_audio
         if "text" in mandate or not audio or (

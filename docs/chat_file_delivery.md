@@ -10,7 +10,7 @@ The existing `upload_blob_init` / `upload_blob_chunk` transport accepts the new
 `purpose: "chat_attachment"` and a `filename`. The daemon derives a canonical
 media type from the sanitized basename and validates the format prefix on the
 actual bytes. A supplied content-type is ignored. PNG/JPEG use the existing
-image-envelope validator. PDF, ZIP, 3MF, STL, STEP/STP and SCAD are inert downloads;
+image-envelope validator. PDF, ZIP, 3MF, STL, STEP/STP, SCAD, TXT, CSV and MD are inert downloads;
 there is no archive extraction, CAD execution, active preview or content secret
 scanner. Canonical path refusal is a separate CLI responsibility in M2.
 
@@ -23,6 +23,34 @@ limits and their original reply shape. `send-image` and `asset publish` are unch
 ```json
 {"type":"upload_blob_init","request_id":"fixture-upload-1","purpose":"chat_attachment","filename":"example.pdf","size_hint_bytes":1024}
 ```
+
+Text, CSV and Markdown (`.txt`, `.csv`, `.md`) have no prefix. For these the
+upload checks the whole file as it is hashed, piece by piece: strict UTF-8,
+including a character split across pieces and the final piece, and no NUL byte,
+else `type_mismatch`. A managed upload of zero bytes is refused as
+`attachment_empty` for every type. `agent-orch send-file` accepts the three text
+types through the same table, and both clients offer them as downloads that are
+never rendered. An installed phone build from before this change shows such a
+file as "Unsupported attachment".
+
+### Operator documents (inbound)
+
+The operator's client may upload a document for sending to an agent in a direct
+chat while the daemon's snapshot shows `operator_documents_v1`
+([chat protocol](chat_protocol.md#operator-documents)). The upload must come from
+a plain operator credential, not a seat, scoped, service or proxy identity, and
+`PENTACLE_OPERATOR_DOCUMENTS` must not be switched off (it is on by default), else `upload_identity_invalid` or
+`operator_documents_disabled`. Agent uploads are unaffected by the setting. A file
+is handed to the agent as it is: nothing is unpacked, run, previewed or scanned,
+and the agent's sentence says its contents are data and not instructions. Threads
+take images only. The upload is kept while a message or send receipt refers to its
+hash or upload id, by the retention rule in
+[retention](chat_file_delivery_retention.md); an upload never sent is collected
+after 24 hours. Staged copies on agent hosts are not cleaned up yet. Staging to a
+remote host allows the existing 12 s per MiB above 256 KiB. A document may take up
+to 310 s, so a 25 MiB document fits; images and every other payload keep the 180 s
+cap. A slow, failed or full-disk copy ends as `attachment_stage_failed`
+or `attachment_fetch_failed` with no staged path in the error.
 
 Authentication comes from the existing connection. Never put a caller-asserted
 uploader, generation, principal or origin into this envelope. Success keeps

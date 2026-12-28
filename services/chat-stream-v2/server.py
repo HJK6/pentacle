@@ -69,6 +69,7 @@ from _shared.report_payload_v1 import is_advisor_rule_report
 from comms import (
     ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, note_recipient, validate_send_attachments,
 )
+import store_attachments as operator_documents
 from send_timing import send_counter
 from tmux_transport import sanitize_injectable
 from ingest import BROADCAST_FAILED
@@ -4818,6 +4819,8 @@ class Server:
                 ) else {}),
                 **({"assistant_composite_v1": True} if self._any_composite_enabled() else {}),
                 **({"chat_videos_v1": True} if self.chat_videos is not None and self.chat_videos.takes_films else {}),
+                **({operator_documents.ABILITY: True} if operator_documents.enabled()
+                   and operator_documents.plain_operator(msg.get("_auth_context")) else {}),
                 **({"work_lanes_v1": True} if self.work_lanes is not None else {}),
                 **({"work_lane_updates_v1": True} if self._lane_updates_enabled(msg) else {}),
                 **({"thread_labels_v1": True} if self._thread_labels_enabled(websocket) else {}),
@@ -5776,7 +5779,10 @@ class Server:
             admission = (operator_admission if composite is self.assistant_composite
                          and (literal is None or isinstance(literal, str)) else None)
             try:
-                attachments = await self._validate_assistant_input_attachments(msg.get("attachments"))
+                attachments = await self._existing_composite_documents(composite, msg)
+                if attachments is None:
+                    attachments = await self._validate_assistant_input_attachments(
+                        msg.get("attachments"), document_auth=auth)
                 accepted = await composite.accept_input(
                     {**msg, "attachments": attachments},
                     operator_principal=str(auth.get("operator_principal") or "") or None,
@@ -6001,11 +6007,20 @@ class Server:
 
     async def _validate_assistant_input_attachments(
         self, raw: object, *, owner_credential_id: str | None = None,
+        document_auth: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
+        """Images as always; documents only where the caller passes the live auth."""
         if raw is None or raw == []:
             return []
         try:
-            attachments = validate_send_attachments(raw)
+            if document_auth is not None and operator_documents.has_documents(raw):
+                attachments = await operator_documents.resolve_arrival(
+                    raw, auth=document_auth, attachment_store=self.store,
+                    validate_images=validate_send_attachments)
+            else:
+                attachments = validate_send_attachments(raw)
+        except operator_documents.DocumentError as exc:
+            raise VerbError(exc.code, str(exc)) from exc
         except AttachmentValidationError as exc:
             raise VerbError("attachment_invalid", str(exc)) from exc
         blob_store = getattr(self.comms, "blob_store", None)
@@ -6031,6 +6046,40 @@ class Server:
         """The live catalog's boards for dashboard link checks, or None when no catalog is configured."""
         read = getattr(self, "dashboard_catalog", None)
         return await read() if read is not None else None
+
+    async def _existing_composite_documents(self, composite: Any, msg: dict[str, Any]) -> list[dict] | None:
+        """A repeated document input from its own operator, with the switch on, returns its first result.
+
+        The incoming list must be the stored one, or the repeat is send_request_conflict. Any
+        other repeat returns None and is answered by the arrival checks, as a new input would be.
+        """
+        if not operator_documents.has_documents(msg.get("attachments")):
+            return None
+        identity = str(msg.get("optimistic_id") or "").strip() or str(msg.get("msg_id") or "").strip()
+        if not identity:
+            return None
+        route = await self.store.get_assistant_composite_route(
+            stream_id=composite.config.stream_id, input_identity=identity)
+        if route is None:
+            return None
+        credential = operator_documents.plain_operator(msg.get("_auth_context"))
+        if (not operator_documents.enabled() or credential is None
+                or route.get("actor_stream_id") != "operator:" + credential):
+            return None
+        stored = route.get("attachments")
+        if stored is None:
+            try:
+                stored = json.loads(route.get("attachments_json") or "[]")
+            except (TypeError, ValueError):
+                stored = []
+        try:
+            stored = operator_documents.validate_stored(stored, validate_send_attachments) if stored else []
+            same = operator_documents.same_list(msg.get("attachments"), stored, validate_send_attachments)
+        except (operator_documents.DocumentError, AttachmentValidationError) as exc:
+            raise VerbError("attachment_invalid", str(exc)) from exc
+        if not same:
+            raise VerbError(operator_documents.REQUEST_CONFLICT, "request_id already retained with a different send payload")
+        return stored
 
     async def _assistant_publication_attachments(self, attachment_ids, route):
         """Use the existing authenticated, content-addressed blob boundary."""
