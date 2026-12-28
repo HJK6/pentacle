@@ -55,6 +55,8 @@ def test_publish_parser_supports_repeated_tag(tail):
     (["thread", "open", "--title", "An idea", "--request-id", "retry"], "thread.open",
      {"title": "An idea", "request_id": "retry"}),
     (["thread", "open", "--title", "Another"], "thread.open", {"title": "Another"}),
+    (["thread", "open", "--title", "Vendor search", "--home-lane", "wl-example"], "thread.open",
+     {"title": "Vendor search", "home_lane": "wl-example"}),
     (["thread", "rename", "key", "--title", "New"], "thread.rename", {"thread_id": "key", "title": "New"}),
     (["thread", "park", "key"], "thread.park", {"thread_id": "key"}),
     (["thread", "reopen", "key"], "thread.reopen", {"thread_id": "key"}),

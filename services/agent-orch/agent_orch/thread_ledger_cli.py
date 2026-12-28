@@ -131,6 +131,7 @@ def register(subparsers, handler):
     opening = verb(threads, "open", "Open a new thread", "thread.open")
     opening.add_argument("--title", required=True, help="One plain line")
     opening.add_argument("--request-id", help="Reuse this ID to retry an open without duplicating the thread")
+    opening.add_argument("--home-lane", help="File the new thread under this existing lane ID in the same step")
     for action in ("rename", "park", "reopen", "finish", "show"):
         command = verb(threads, action, f"{action.capitalize()} a thread", "thread." + action)
         command.add_argument("thread_id")
