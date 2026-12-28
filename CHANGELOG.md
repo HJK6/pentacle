@@ -18,7 +18,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 - Pentacle Web now runs from [its own repository](https://github.com/HJK6/pentacle-web). When upgrading from 2.0.0, use [this release’s upgrade guide](UPGRADE.md) to install the matching Web version and keep your existing configuration for rollback. Doctor checks the local Web build separately from the running service.
 - The bundled assistant guidelines now cover threads, so an assistant can start one by itself for a new idea. Advisor guidelines are included for the first time. Both apply only after you [turn on their delivery](docs/assistant.md#supplying-assistant-guidelines).
-- On the web, “All pending” in Threads lists the decisions that wait for you in threads: unanswered questions under “Needs you” and suggestions to close, defer or merge a thread under “Review”. Answer a suggestion with its action, “Not now” or “Keep open”. A note is sent as feedback only and approves nothing. Thread review (`thread.review.rolling`) is on by default once its prerequisites are ready. Upgrades preserve your saved choice. The bound desk can turn review off for a repair and back on afterward, giving a reason each time. See [All pending on Web](docs/thread-ledger.md#all-pending-on-web) and [Rolling review cutover](docs/thread-ledger.md#rolling-review-cutover).
+- On the web, “All pending” in Threads lists the decisions that wait for you in threads: unanswered questions under “Needs you” and suggestions to close, defer or merge a thread under “Review”. Answer a suggestion with its action, “Not now” or “Keep open”. A note is sent as feedback only and approves nothing. Thread review (`thread.review.rolling`) is on by default once its prerequisites are ready. Upgrades preserve your saved choice. The bound desk can turn review off for a repair and back on afterward, giving a reason each time. See [All pending on Web](docs/reference/thread-ledger.md#all-pending-on-web) and [Rolling review cutover](docs/reference/thread-ledger.md#rolling-review-cutover).
 - You can always reply in a thread you opened, including after its agent moves to another account or is replaced. Your reply goes to the agent that leads the thread now.
 - A thread keeps its whole conversation when its agent changes. You see every answer of each agent that led it, in full and in order.
 - A device whose login you revoke can no longer read or write threads, even over a connection it still has open.
@@ -53,12 +53,12 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - A picture you pick or paste in a message on the web stays in that chat until you send or remove it, also when you leave the chat. A second picture no longer replaces one that is still loading, and one added while a message is on its way goes with the next message. Several pictures picked together load at the same time. A reload still loses pictures that were not sent.
 - A message you sent while an agent was busy stays confirmed when a later message contains its words among others, as long as it reached the agent as an input of its own. Before, one such quote left the message waiting for good. A second message with exactly the same words still does.
 - On the web, when two combined threads are separated again, the open thread stops showing the other thread’s messages. Losing access to the other thread also removes its messages. Your draft stays in place.
-- Let the answering agent save a short summary of a long operator message with `agent-orch summary <reference>`. The message itself stays unchanged. The setting `message.summary.enabled` defaults to off. See [Summaries of long messages](docs/thread-ledger.md#summaries-of-long-messages).
+- Let the answering agent save a short summary of a long operator message with `agent-orch summary <reference>`. The message itself stays unchanged. The setting `message.summary.enabled` defaults to off. See [Summaries of long messages](docs/reference/thread-ledger.md#summaries-of-long-messages).
 - Doctor's live reply check now explains how to accept Claude's folder trust question when it blocks the session.
 - A reminder to name a chat, choose a lane or update a thread’s status no longer keeps the thread open after the agent answers.
 - Show on a message that a thread lead answers whether it is waiting, working, acknowledged or answered, next to the thread's name. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
 - Show the answering agent's summary on a long or spoken message once one is saved, with the exact sent text one click away. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
-- Show a thread's saved objective, decisions and success checks as small lines after the messages they came from, written out in full with the source words one click away. A check reads Met or Open with its mark, and a rename says what the thread was renamed to. The Status event log now says Objective set and Superseded, and an objective has a target mark there and on its line. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
+- Show a thread's saved objective, decisions and success checks as small lines after the messages they came from, written out in full with the source words one click away. A check reads Met or Open with its mark, and a rename says what the thread was renamed to. The Status event log now says Objective set and Superseded, and an objective has a target mark there and on its line. See [ordinary thread detail](docs/reference/thread-ledger.md#ordinary-thread-detail-on-web).
 - Codex chats can resume after a restart that changes the device number of the account volume. The chat file must still have its original inode and be on the same volume as the account sessions folder.
 - A message you write in the assistant chat about one thread now also shows in that thread, together with the assistant's answer. Before, it left the thread when its lead handed it back, and it never showed there when the assistant answered it alone. An answer that also covers another subject stays in the assistant chat only.
 - Every lane and project has a symbol, and there are 104 to choose from instead of 24. The web no longer draws letters in place of a symbol: a lane or project whose symbol the app does not know gets one neutral symbol. Saving a lane or project without a valid symbol is refused with a sentence that names close matches; `agent-orch work-lane icons` lists them all. A lane that had no symbol gets one from its title when the service starts.
@@ -99,7 +99,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 - Open a design review in Design as its own screens: a Design address may carry `?set=` with up to twelve screens, the Questions card opens its review that way, and the review is approved or sent back from a bar under its screens. Design's Home starts with the reviews that are waiting, and on a phone a board of more than 24 screens in sections opens as its list of sections. See [Design in the new web](docs/WEB_NEXT.md).
 
-- Read the thread names and colors of loaded chat rows in one small answer with `thread_ledger.labels.read`, offered as `thread_labels_v1`, and hear about a rename or a move to another lane. Rows of the thread overview name a lead that qualifies as `qualified_lead`. See [Read the ledger](docs/thread-ledger.md#read-the-ledger).
+- Read the thread names and colors of loaded chat rows in one small answer with `thread_ledger.labels.read`, offered as `thread_labels_v1`, and hear about a rename or a move to another lane. Rows of the thread overview name a lead that qualifies as `qualified_lead`. See [Read the ledger](docs/reference/thread-ledger.md#read-the-ledger).
 
 - Follow lane changes across devices with the [lane updates feed](services/chat-stream-v2/docs/work-lanes.md#lane-updates-and-shared-seen-marks). Clients that opt into `work_lane_updates_v1` share seen marks and get goal estimates. Read the feed with `agent-orch work-lane updates --json`.
 
@@ -115,7 +115,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Refuse a daemon release while a hold, gate lease, screen lease or spawn freeze is live, unless `--override-windows "<reason>"` is given; the override is recorded and raises one error fact. List the live windows with `agent-orch restart-windows`. See [plain daemon release](docs/plain_daemon_release.md#restart-windows).
 - Keep a running `agent-orch gate run` command alive however long the store stays busy; only the daemon ending the run, the command bound or an interrupt stops it. See [gate runner](docs/gate_queue.md).
 - A seat handoff now carries the retiring seat's unclaimed queued notices and live advisory holds to the successor; the spawn reply reports `notices_moved` and `holds_moved`. Closing a seat releases its advisory holds as `holder_closed`, and host transfer moves them. Gate and screen-contention notices for the front desk follow a desk rebind.
-- Alert the desk once when the thread ledger fails to start or a long-running daemon task stops before shutdown, and close the ledger alert when a later boot starts it. Request entries show their delivery decisions as soon as they are filed, and `agent-orch thread-ledger timeline --after-key` pages across entries that share a timestamp. See the [thread ledger guide](docs/thread-ledger.md).
+- Alert the desk once when the thread ledger fails to start or a long-running daemon task stops before shutdown, and close the ledger alert when a later boot starts it. Request entries show their delivery decisions as soon as they are filed, and `agent-orch thread-ledger timeline --after-key` pages across entries that share a timestamp. See the [thread ledger guide](docs/reference/thread-ledger.md).
 - Start account seats on WSL hosts without a Windows-interop stall: seats and account checks there get a live `WSL_INTEROP`, and a launch waits for at most the one account check already running on its host. See [provider accounts](docs/provider_accounts.md).
 - Open Questions on the web as a card beside the chat, in the Lanes seat. It lists the waiting questions by title, shows one at a time, and draws each typed question as its card: its kind, details, the recommended answer, and a design review that opens the design beside it.
 - Let an agent send a card kind and structured details with a question (`agent-orch prompt ask --kind`, `--card-file`, `--kind review`), delivered to clients with every answer path unchanged, and tell the asking seat when a question is snoozed to a new time. See [typed question cards](docs/typed_question_cards.md).
@@ -123,7 +123,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 ## 2026-12-12
 
 - Keep queued gates running through brief store read timeouts. If retries run out, `agent-orch gate run` reports which step failed.
-- Enable bare management, idea and issue tags for assistant publications and direct-chat corrections. Flag a missing place with a one-line reason and find it in the [thread ledger audit](docs/thread-ledger.md).
+- Enable bare management, idea and issue tags for assistant publications and direct-chat corrections. Flag a missing place with a one-line reason and find it in the [thread ledger audit](docs/reference/thread-ledger.md).
 
 ## 2026-12-05 (3)
 
@@ -136,7 +136,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## 2026-12-05
 
-- Tag assistant publications with goals or lanes. Use `agent-orch thread-ledger` to correct tags, browse timelines, audit gaps, and read goal or lane briefs. [Thread ledger](docs/thread-ledger.md)
+- Tag assistant publications with goals or lanes. Use `agent-orch thread-ledger` to correct tags, browse timelines, audit gaps, and read goal or lane briefs. [Thread ledger](docs/reference/thread-ledger.md)
 
 ## 2026-12-03 (2)
 

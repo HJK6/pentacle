@@ -404,22 +404,22 @@ remain available.
 
 Every input keeps its dispatch ID, delivery and deadline. On an ordinary direct
 dispatch with first-reply enforcement enabled, classify the pending messages
-before publishing. For [a new idea](../thread-ledger.md#start-a-new-idea-with-a-planner),
+before publishing. For [a new idea](thread-ledger.md#start-a-new-idea-with-a-planner),
 the assistant replies first and then assigns a planner. Acknowledge or answer
 each input the assistant owns within 60 seconds of landing.
 
 With `thread.home.route.mode` at `observe` or `on`, give every Home member
-[its mark](../thread-ledger.md#hand-a-home-message-to-its-threads-lead). In `on`
+[its mark](thread-ledger.md#hand-a-home-message-to-its-threads-lead). In `on`
 a message about one thread goes to that thread's lead. In both modes
-[a reply to a thread's line](../thread-ledger.md#reply-to-a-line-in-home) does.
+[a reply to a thread's line](thread-ledger.md#reply-to-a-line-in-home) does.
 
 Skip every input listed under `delegated`, including on a mixed pass.
-The [thread lead](../thread-ledger.md#answer-a-delegated-message) posts and
+The [thread lead](thread-ledger.md#answer-a-delegated-message) posts and
 replies in the same chat and should acknowledge or answer within 60 seconds
 of receiving the copy. After 300 seconds of silence from the original
 landing, the next eligible check returns the duty to the assistant. A duty
 from a mark has no such limit. Follow
-the [return notice](../thread-ledger.md#return-a-message-to-the-assistant)
+the [return notice](thread-ledger.md#return-a-message-to-the-assistant)
 before answering. An acknowledgment removes the silence deadline.
 
 1. Run `agent-orch assistant pending-replies --dispatch-id D`. Recover an
@@ -452,7 +452,7 @@ ordinary thread tags. The exact current desk can supply or correct these
 hints, while the thread's current lead can override them. A decision or
 objective still needs an accepted sourced lead fact. An absent hint remains
 pending. Existing tag grouping and reply duty continue, and replay the same
-classification array verbatim. See [thread message coverage](../thread-ledger.md#message-coverage-and-reminders).
+classification array verbatim. See [thread message coverage](thread-ledger.md#message-coverage-and-reminders).
 
 The daemon verifies landed operator messages for the original seat and
 generation. Question answers, voice answers, context messages, explicit
@@ -490,7 +490,7 @@ A classified first reply derives its tags from the input decisions even
 if the enabled kinds change during recovery. Fresh classifications use the
 current kinds. Explicit first-reply tags must match. When `thread.tags.required` is on, other primary
 publications, including acknowledgments and files, require explicit tags.
-Use the [thread ledger](../thread-ledger.md#publish-and-correct-tags) for the
+Use the [thread ledger](thread-ledger.md#publish-and-correct-tags) for the
 enabled choices, reasons and correction history.
 
 ## Direct-primary questions

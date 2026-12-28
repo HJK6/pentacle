@@ -57,7 +57,7 @@ clients may ignore them:
 - `thread_ledger.labels.read`, advertised by the snapshot capability
   `thread_labels_v1` to an unscoped registered operator, reads the thread names
   and colors of loaded history rows
-  ([Read the ledger](thread-ledger.md#read-the-ledger)).
+  ([Read the ledger](reference/thread-ledger.md#read-the-ledger)).
 - `session_generation` on `request_stream_events` success frames
   ([Event backfill](#event-backfill)), advertised by the snapshot capability
   `history_session_generation: true`.

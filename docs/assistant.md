@@ -42,6 +42,10 @@ It does not create an assistant or advisor.
 ### 2. Check your installation
 
 Open a separate operator shell with the installed `agent-orch` on your path.
+If you use a custom memory directory, export `AGENT_ORCH_MEMORY_REPO` in
+this shell too. Use the same absolute path as the daemon so the update check
+reads the installed rules.
+
 Use the credential file from [bootstrap](#bootstrap-your-own-assistant).
 Adjust the path if you chose another location. Set `AGENT_ORCH_WS_URL` if
 the daemon uses a different address. Keep this login out of daemon and agent environments.
@@ -57,7 +61,7 @@ agent-orch thread-ledger setting get thread.filing.enabled
 Stop if the first read fails. Check the file and address before changing anything.
 Save the current settings so you can restore them. On a fresh install the list
 includes `thread` and both switches are on. For older installs, check
-[how saved settings work](thread-ledger.md#thread-settings) and restore append
+[how saved settings work](reference/thread-ledger.md#thread-settings) and restore append
 and filing if needed. For an explicit `off`, use
 `agent-orch thread-ledger setting set thread.append.v2.enabled on` or
 `agent-orch thread-ledger setting set thread.filing.enabled on` as appropriate.

@@ -365,7 +365,7 @@ delta and reconnect frames. Scoped and Dot clients cannot use the feed.
 ```
 
 A row for a finished thread also has `thread_id`. Its kind is `milestone`. See
-[the close notice](../../../docs/thread-ledger.md#the-desks-review-and-the-close-check).
+[the close notice](../../../docs/reference/thread-ledger.md#the-desks-review-and-the-close-check).
 
 The optional selectors are `lane_id`, projected `goal_id` (requires a lane),
 `kinds` (up to ten kinds), exclusive `before` (positive sequence number), and
