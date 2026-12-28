@@ -661,7 +661,7 @@ Inspect the returned stream and its effective visibility before reporting a conv
 
 Pentacle ships current guidelines for the [assistant](../process/agents/assistant_baseline.md), the [advisor](../process/agents/assistant_authority_baseline.md) and [planners](../process/agents/planner_baseline.md). To have the assistant start threads by itself for new ideas:
 
-1. Make `process/`, or your private copy of it, the memory repository that `agent-orch` uses (`memory_repo_path` in its config or `AGENT_ORCH_MEMORY_REPO`). In a copy you made earlier, replace those three files.
+1. Make `process/`, or your private copy of it, the memory repository that `agent-orch` uses (`memory_repo_path` in its config or `AGENT_ORCH_MEMORY_REPO`). In a copy you made earlier, replace those three files. Keep a private copy as a Git repository with its files committed on `main`, for example with `git init -b main`. Without it, saved specs do not appear in threads and the log repeats an error.
 2. Set `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1` in the daemon environment and restart the daemon.
 3. Turn on the thread settings in this order. Keep any other kinds you already have.
 
@@ -673,8 +673,14 @@ Pentacle ships current guidelines for the [assistant](../process/agents/assistan
    agent-orch thread-ledger setting set thread.tags.required on
    ```
 
-4. Check `assistant_guidelines` in `agent-orch inspect <assistant stream>`. It names the delivered version and whether it matches the files.
-5. Tell the assistant about a new idea without mentioning threads. It answers, opens a thread and puts a planner in charge.
+4. Read `agent-orch thread-ledger setting get thread.new_idea.planner`. It names the model that leads new threads. If your installation cannot use it, set one from its model catalog.
+
+   ```sh
+   agent-orch thread-ledger setting set thread.new_idea.planner <provider>/<model>/<effort>
+   ```
+
+5. Check `assistant_guidelines` in `agent-orch inspect <assistant stream>`. It names the delivered version and whether it matches the files.
+6. Tell the assistant about a new idea without mentioning threads. It answers, opens a thread and puts a planner in charge.
 
 To stop, set `thread.tags.required` and `thread.first_reply_enforcement` to `off`, then `thread.lead.publish.mode` and `thread.delivery.lead.mode` to `off`. Set the environment value to `0` and restart to stop the delivery.
 
