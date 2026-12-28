@@ -1601,7 +1601,7 @@ class ThreadLedger:
                 if (releasing or splitting) and isinstance(identity, str) and current_binding(conn) != (lead, scope):
                     raise ValueError("thread_revision_conflict")
                 if releasing or splitting:
-                    thread_replace.guard(conn, identity, args.get("survivor_id"))
+                    thread_replace.guard(conn, identity, args.get("survivor_id"), assigning=action == "thread.lead.set")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 if action == "thread.list" and args.get("overview") is True and args.get("include_context") is True:
                     overview = organization.overview(conn, self.composite_stream, args.get("state"), actor,

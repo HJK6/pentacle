@@ -1328,7 +1328,7 @@ desk repeats its command with the same request ID.
 | State | Meaning |
 | --- | --- |
 | `pausing` | The current turn ends first. After ten minutes the replacement fails with `thread_replacement_busy`. |
-| `starting` | The new agent starts with the goal, the latest status and the latest messages of the thread. |
+| `starting` | The new agent starts with the goal, the latest status and the latest messages of the thread, and with the command that reads all of it. |
 | `confirming` | The new agent has five minutes to answer that handoff. A provider error is not an answer. |
 | `moving` | The thread, its open work and its waiting messages go to the new agent, and the old one closes. |
 | `closing` | No answer came. The new agent is closed. |
@@ -1344,10 +1344,10 @@ conversation continues in the thread.
 
 Only one replacement of a thread runs at a time. Lead changes, parking,
 finishing and merging are refused with `thread_replacement_pending` until
-it ends. In `recovery` the desk checks both agents, closes the one that must not
-lead and, if needed, uses `thread lead set`. The replacement then settles on
-the recorded lead. A restart of the daemon resumes the saved state and keeps
-its deadline.
+it ends, also from a review. In `recovery` only `thread lead set` is allowed.
+The desk checks both agents, closes the one that must not lead and, if needed,
+sets the lead. The replacement then settles on the recorded lead. A restart of
+the daemon resumes the saved state and keeps its deadline.
 
 A handoff that a thread's lead starts itself with `spawn --handoff` waits for
 the same answer. If its successor fails, the lead gets a notice and continues.

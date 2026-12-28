@@ -58,11 +58,11 @@ def pending(conn, identity):
                         (identity,)).fetchone()
 
 
-def guard(conn, *identities):
-    """A lead or lifecycle change waits for the replacement. The desk may act once it needs recovery."""
+def guard(conn, *identities, assigning=False):
+    """A lead or lifecycle change waits for the replacement. In recovery the thread may be given a lead."""
     for identity in identities:
         row = identity and pending(conn, identity)
-        if row and row["state"] != "recovery":
+        if row and not (assigning and row["state"] == "recovery"):
             raise ValueError(PENDING)
 
 
@@ -274,6 +274,10 @@ def _text(conn, row):
     return entry and entry.text
 
 
+def _whole(identity):
+    return f"agent-orch thread-ledger timeline --thread {identity} --full"
+
+
 def _packet(conn, identity, source, prompt):
     from thread_ledger import timeline_rows
     import thread_status
@@ -294,7 +298,8 @@ def _packet(conn, identity, source, prompt):
         "until a message tells you that the thread is yours.",
         prompt and f"Handoff:\n{prompt}",
         facts and "Thread status:\n" + "\n".join(facts),
-        lines and "Latest messages, oldest first:\n" + "\n".join(lines))))
+        lines and "Latest messages, oldest first:\n" + "\n".join(lines),
+        f"Once the thread is yours, read its whole conversation, newest first, with: {_whole(identity)}")))
 
 
 def _led_thread(conn, stream, generation):
@@ -565,7 +570,8 @@ def _settle(conn, row):
             thread_chat.file_replaced(conn, row["thread_id"])
             _notify(conn, row, tuple(successor.values()), "yours",
                     f"Thread {row['thread_id']} is yours now. Continue from the handoff. Waiting messages follow this one. "
-                    f"Status: agent-orch thread-ledger thread status {row['thread_id']} --json")
+                    f"Read the whole conversation with {_whole(row['thread_id'])} "
+                    f"and its status with agent-orch thread-ledger thread status {row['thread_id']} --json")
         return True
     if lead == source and _alive(conn, source) and not _alive(conn, successor):
         _fail(conn, row, row["error"] or "thread_replacement_failed")

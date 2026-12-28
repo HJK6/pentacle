@@ -183,6 +183,10 @@ def test_new_agent_takes_the_thread_after_its_answer(tmp_path, monkeypatch, chan
 
         after = await show(client, tid)
         assert after["lead"] == fresh and after["lead_qualifies"] and after["replacement"]["state"] == "complete"
+        # The handoff has the latest messages. It names the command that reads the rest.
+        assert f"agent-orch thread-ledger timeline --thread {tid} --full" in pane.handoff
+        whole = await rpc(h, "timeline", seat(h, fresh["stream_id"]), thread=tid, full=True)
+        assert whole["entries"], whole
         old = await h.store.fetch_session(*lead["stream_id"].split(":"))
         new = await h.store.fetch_session(*fresh["stream_id"].split(":"))
         assert (old["status"], old["close_kind"]) == ("closed", "handed_off")
@@ -365,6 +369,12 @@ def test_uncertain_ownership_holds_input_until_the_desk_settles_it(tmp_path, mon
         notice, = [n for n in await notices(h) if n["notice_id"].startswith(replace.NOTICE)]
         assert notice["recipient_stream_id"] == SEAT_A and lead["stream_id"] in notice["body"]
         assert (await ask(client, tid, fresh, key="replace-2"))["error_code"] == replace.PENDING
+        # Ending the thread now would leave an agent that nobody decides about.
+        with pytest.raises(ValueError, match=replace.PENDING):
+            await command(h, "lead.clear", tid)
+        revision = (await command(h, "show", tid))["revision"]
+        with pytest.raises(ValueError, match=replace.PENDING):
+            await command(h, "finish", tid, request_id="done", reason="Done", evidence="Answered", expected_revision=revision)
 
         monkeypatch.setattr(h.sessions, "_close_locked", close)
         if winner == "old":
