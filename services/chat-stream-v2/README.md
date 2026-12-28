@@ -321,8 +321,8 @@ another model or effort, or when the provider refused a turn. This normally take
 service's own host and two on another. Nothing waits for it: input and starts ask only for the stored
 stop, so a message in that second can still reach the wrong model. The refusal is the stronger cause
 and replaces the other one. Codex and Claude agents share the refusal stop; a model difference stops
-only Codex agents. A refusal counts once: a resumed agent is not stopped again for one of an
-earlier run.
+only Codex agents. A refusal counts once: a resumed agent is not stopped again for one that an
+earlier run of it already holds.
 
 A report ends work, so for a Codex agent it is the one exception. The service first reads everything
 the agent had written when the report arrived, for this report and with one deadline. It stores the
