@@ -3,11 +3,12 @@ import json
 
 import pytest
 
+import thread_tags
 from test_assistant_owed import ASSISTANT, ROOT, auth, reply
 from test_thread_brief import OPERATOR
 from test_thread_leads import NEXT, OTHER, close, seat
 from test_thread_publish_tags import prepare_ledger, run
-from test_thread_registry import BASE, UNKNOWN, command, configure, opened, tag, timeline
+from test_thread_registry import UNKNOWN, command, configure, opened, tag, timeline
 
 MODE = "thread.delivery.lead.mode"
 
@@ -123,7 +124,7 @@ def test_only_the_first_set_counts(tmp_path, initial, method):
     ("vacant", "no_lead"), ("closed", "lead_not_live"), ("stale", "lead_not_live"),
     ("final", "already_answered"), ("missing", "no_row"), ("ack", None),
 ])
-def test_ordered_reasons_and_show(tmp_path, case, reason):
+def test_ordered_reasons_and_show(tmp_path, monkeypatch, case, reason):
     async def body(h):
         await setup(h)
         route = await h.route("input")
@@ -144,7 +145,12 @@ def test_ordered_reasons_and_show(tmp_path, case, reason):
             if case == "stale":
                 await seat(h)
         elif case in {"final", "ack"}:
-            await publish(h, route, ack=case == "ack")
+            native = thread_tags.validate_publication_tags
+            with monkeypatch.context() as patch:
+                # A reply saved before tagging was required left its input untagged.
+                patch.setattr(thread_tags, "validate_publication_tags",
+                              lambda *a, **k: native(*a, **k | {"required": False}))
+                await publish(h, route, ack=case == "ack")
         elif case == "missing":
             def drop(c):
                 with c:
@@ -261,7 +267,7 @@ def test_reply_projection_only_first_members(tmp_path, deferred, ack):
     run(tmp_path, body)
 
 
-@pytest.mark.parametrize("case", ["kind_off", "mode_off", "multi", "ack_first", "final_first"])
+@pytest.mark.parametrize("case", ["mode_off", "multi", "ack_first", "final_first"])
 def test_all_replies_in_one_recovery_form_one_set(tmp_path, case):
     async def body(h):
         await setup(h)
@@ -281,11 +287,8 @@ def test_all_replies_in_one_recovery_form_one_set(tmp_path, case):
         h.ledger.available = True
         if case == "mode_off":
             await mode(h, "off")
-        if case == "kind_off":
-            await configure(h, BASE)
         await recover(h)
         await recover(h)
-        await configure(h)
         await mode(h, "on")
         assert not await records(h) and not await copies(h)
         assert await timeline(h, h.thread, kind="operator_message")
@@ -304,7 +307,6 @@ def test_shadow_sees_only_the_original_dispatch(tmp_path, observe_before):
         await setup(h)
         shadow = DeliveryShadow()
         await shadow.start(h.ledger)
-        await h.ledger.request("setting.set", {"name": thread_tags.FILING, "value": "on"}, OPERATOR)
         route = await h.route("one")
         def seed(conn):
             with conn:
@@ -333,25 +335,6 @@ def test_shadow_sees_only_the_original_dispatch(tmp_path, observe_before):
         assert missing["reason"] == "address_unproved" and not missing["decisions"]
         copy, = await copies(h)
         assert "1 attachment" in copy["body"] and "private-file" not in copy["body"]
-    run(tmp_path, body)
-
-
-def test_deferred_classification_with_kind_disabled_and_later_edits(tmp_path):
-    async def body(h):
-        await setup(h)
-        route = await h.route("no-copy")
-        h.ledger.available = False
-        await classify(h, route, ["thread:" + h.thread])
-        h.ledger.available = True
-        await configure(h, BASE)
-        await recover(h)
-        await configure(h)
-        assert await timeline(h, h.thread, kind="operator_message")
-        for label in ("goal:epic_example", "lane:wl-example"):
-            args = {"subject": "operator_message:no-copy", "tag": label}
-            await h.ledger.request("tag.add", args, OPERATOR)
-            await h.ledger.request("tag.remove", args, OPERATOR)
-        assert not await records(h) and not await copies(h)
     run(tmp_path, body)
 
 

@@ -1322,10 +1322,9 @@ def _defer_publication_tags_conn(conn: sqlite3.Connection, stored: dict[str, Any
                                  none_reason, none_reason_present: bool, now: str, derived_none=False) -> None:
     """Validate before saving a filing intent in core storage."""
     import thread_tags
-    required = thread_tags.setting(conn, thread_tags.REQUIRED) == "on"
     targets, reason = thread_tags.validate_publication_tags(
         conn, tags, tags_present=tags_present, none_reason=none_reason,
-        none_reason_present=none_reason_present, required=required and not derived_none, unavailable=True,
+        none_reason_present=none_reason_present, required=not derived_none, unavailable=True,
         accepted="classified_set" in json.loads(stored["canonical_payload_json"]))
     if targets is not None:
         conn.execute(

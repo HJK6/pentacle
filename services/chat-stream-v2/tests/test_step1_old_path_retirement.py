@@ -109,9 +109,8 @@ def test_retired_switch_refuses_off_and_reads_back_effective_on(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filing", ["on", "off"])
-async def test_item_reminder_resolves_with_only_its_admission(tmp_path, monkeypatch, tracking_clock, filing):
-    """Journey: a verified item reminder resolves through the rows whatever filing is set to."""
+async def test_item_reminder_resolves_with_only_its_admission(tmp_path, monkeypatch, tracking_clock):
+    """Journey: a verified item reminder resolves through the rows."""
     from thread_delivery_shadow import DeliveryShadow
     from thread_ledger import ThreadLedger
 
@@ -119,9 +118,6 @@ async def test_item_reminder_resolves_with_only_its_admission(tmp_path, monkeypa
         await adopt(harness, kind="stale")
         ledger = ThreadLedger(harness.store, harness.composite, shadow=DeliveryShadow())
         await ledger.initialize()
-        await ledger.request("setting.set", {"name": "thread.filing.enabled", "value": filing}, OPERATOR)
-        entries = await harness.store.read_feature(
-            lambda conn: conn.execute("SELECT count(*) FROM v2_thread_entries").fetchone()[0])
         await seed_blocked(harness, tracking_clock[0])
         await sweep(harness, tracking_clock)
         reminder, = await _reminders(harness.store)
@@ -129,9 +125,6 @@ async def test_item_reminder_resolves_with_only_its_admission(tmp_path, monkeypa
         assert reminder["meta"]["tracking_resolved"] is True
         saved = await _admission(harness.store, "tracking", ("notice", "", reminder["notice_id"]))
         assert saved["legacy"] is None and saved["comparison"] == "retired"
-        if filing == "off":
-            assert await harness.store.read_feature(
-                lambda conn: conn.execute("SELECT count(*) FROM v2_thread_entries").fetchone()[0]) == entries
 
 
 @pytest.mark.asyncio

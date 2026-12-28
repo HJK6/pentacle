@@ -321,8 +321,6 @@ def _selection_for_launch(conn, server, stream, key, dispatch, actor, generation
         raise ValueError("home_discussion_start_required")
     if key not in json.loads(row["first_response_json"]):
         raise ValueError("home_discussion_ack_required: acknowledge the discussion first")
-    if tags.setting(conn, tags.APPEND_V2) != "on" or tags.setting(conn, tags.FILING) != "on":
-        raise ValueError("home_discussion_chat_unavailable")
     pin, principal, selected = source(conn, stream, key, entry["home_decision"])
     if pin != entry["source"]:
         raise ValueError("home_decision_source_changed")

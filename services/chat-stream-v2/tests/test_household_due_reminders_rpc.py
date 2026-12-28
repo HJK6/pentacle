@@ -98,7 +98,7 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             await server.thread_ledger.initialize()
             composite.thread_ledger = server.thread_ledger
             operator = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
-            for name, value in [(tags.REQUIRED, "on"), (tags.KINDS, "goal,lane,thread"), (tags.APPEND_V2, "on"),
+            for name, value in [(tags.REQUIRED, "on"), (tags.APPEND_V2, "on"),
                                 (tags.LEGACY_CUTOFF, "on"), (tags.PROTECTED_HOME, "on")]:
                 await server.thread_ledger.request("setting.set", {"name": name, "value": value}, operator)
             desk = {"token_verified": True, "stream_id": first, "session_generation": seats[first]["session_generation"]}

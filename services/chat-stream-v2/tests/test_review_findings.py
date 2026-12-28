@@ -136,7 +136,7 @@ async def public_review(h):
     await change("enroll", position="first", checks=["changes"], evidence="review scope",
                  audience="operator", composite=h.composite.config.stream_id)
     await set_state("resume")
-    for setting in (thread_tags.LEGACY_CUTOFF, thread_tags.APPEND_V2, thread_tags.PROTECTED_HOME):
+    for setting in (thread_tags.LEGACY_CUTOFF, thread_tags.PROTECTED_HOME):
         await h.ledger.request("setting.set", {"name": setting, "value": "on"}, OPERATOR)
     await change("grant", enabled=True, evidence="fixture authorization", composite=h.composite.config.stream_id)
     return rid, change
@@ -214,7 +214,7 @@ def test_housekeeping_fixture_remains_read_only(tmp_path):
     from test_thread_lifecycle import decision
     from test_thread_organization import lanes, LANE
     from test_thread_registry import command, configure, opened, tag, OPERATOR
-    from test_assistant_owed import ROOT, reply, owed
+    from test_assistant_owed import ROOT, UNFILED, reply, owed
 
     async def go(h, db):
         await configure(h)
@@ -223,7 +223,7 @@ def test_housekeeping_fixture_remains_read_only(tmp_path):
             tid = await opened(h, "One-off " + str(i))
             route = await h.route("query-" + str(i))
             await tag(h, "query-" + str(i), tid)
-            await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
+            await h.composite.publish(reply(h, route, **UNFILED), actor_stream_id=ROOT)
             return tid
 
         eligible = {await answered(i) for i in range(100)}
@@ -422,7 +422,6 @@ def test_publication_revalidates_at_commit(tmp_path, monkeypatch, race):
 
 def test_publication_switch_and_receipt_recovery(tmp_path):
     import thread_tags
-    from test_thread_registry import OPERATOR
 
     async def go():
         async with fd_harness(tmp_path) as h:
@@ -443,10 +442,10 @@ def test_publication_switch_and_receipt_recovery(tmp_path):
                     item, = [r for r in info["findings"] if r["run"] == run]
                     data = ask(item, f"Approve correction {index}?")
                     if not index:
-                        await h.ledger.request("setting.set", {"name": thread_tags.APPEND_V2, "value": "off"}, OPERATOR)
+                        await h.write_fixture("UPDATE kv SET v=? WHERE k=?", ("off", thread_tags.LEGACY_CUTOFF))
                         assert (await invoke(h, rid, "publish", **data))["error_code"] == "invalid_transition"
                         assert await publication_counts(h) == before
-                        await h.ledger.request("setting.set", {"name": thread_tags.APPEND_V2, "value": "on"}, OPERATOR)
+                        await h.write_fixture("UPDATE kv SET v=? WHERE k=?", ("on", thread_tags.LEGACY_CUTOFF))
                     sent = await invoke(h, rid, "publish", **data)
                     assert sent["thread_id"] == target
                     events.add(sent["event_id"])

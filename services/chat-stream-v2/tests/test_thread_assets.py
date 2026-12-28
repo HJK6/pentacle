@@ -597,7 +597,6 @@ def test_cutover_plain_questions_without_report_assets(tmp_path, monkeypatch, ta
 def test_cutover_question_boundaries_without_report_assets(tmp_path, monkeypatch):
     from test_report_cards_real_assets import _card
     from test_typed_question_cards import _ask as card_ask
-    from test_thread_record import enable as enable_append
 
     async def body(h):
         async with setup(h, tmp_path, monkeypatch, enabled=False) as (thread, notify, _):
@@ -613,7 +612,5 @@ def test_cutover_question_boundaries_without_report_assets(tmp_path, monkeypatch
             assert (await notify.prompt(ask(h, home)))["type"] == "prompt.error"
             other = await opened(h, "Other")
             assert (await notify.prompt(ask(h, other)))["type"] == "prompt.error"
-            await enable_append(h, "off")
-            assert (await notify.prompt(ask(h, thread)))["type"] == "prompt.error"
             assert await notify._db.call("get_agent_question", "q-public") is None
     _run(tmp_path, body, front_desk=True)

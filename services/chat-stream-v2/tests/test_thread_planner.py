@@ -15,7 +15,6 @@ from test_assistant_owed import auth
 from test_thread_brief import OPERATOR
 from test_thread_leads import ADVISOR, OTHER, binding, seat
 from test_thread_publish_tags import run
-from test_thread_registry import BASE, ENABLED, configure
 
 KEY = "thread.new_idea.planner"
 DEFAULT = "claude/claude-fable-5-2/high"
@@ -52,14 +51,12 @@ def test_cli_write(tmp_path):
             assert query(tmp_path, "SELECT v FROM kv WHERE k=?", (KEY,)) == [{"v": value}]
 
 
-@pytest.mark.parametrize("kinds", [BASE, ENABLED], ids=["off", "on"])
-def test_valid_then_invalid_unchanged(tmp_path, kinds):
+def test_valid_then_invalid_unchanged(tmp_path):
     with pytest.raises(profiles.SpawnProfileError) as retired:
         profiles.resolve_fresh_spawn(provider="codex", model="gpt-6.1-sol", effort="high")
     assert retired.value.code == "spawn_model_retired"
 
     async def body(h):
-        await configure(h, kinds)
         assert await get(h) == DEFAULT
         assert await put(h, THREE) == await get(h, auth(h)) == THREE
         assert await put(h, FOUR, auth(h)) == await get(h) == FOUR

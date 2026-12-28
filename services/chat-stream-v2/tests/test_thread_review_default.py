@@ -167,12 +167,10 @@ async def test_missing_dependency_keeps_review_off(tmp_path):
         assert await audit(h) == before and not (await preview(h))["enabled"]
 
 
-@pytest.mark.parametrize("case", ["elapsed", "rebound", "filing-off"])
+@pytest.mark.parametrize("case", ["elapsed", "rebound", "filing-pass"])
 async def test_hourly_problem_only_for_the_bound_desk(tmp_path, case, monkeypatch):
     async with live(tmp_path, preview=False) as h:
         await change(h, "off")
-        if case == "filing-off":
-            await switch(h, tags.FILING, "off")
         stamp = (await audit(h))[-1]["created_at"]
         off = tags.instant(stamp)
 
@@ -187,7 +185,7 @@ async def test_hourly_problem_only_for_the_bound_desk(tmp_path, case, monkeypatc
         async def tick(seconds):
             nonlocal current
             current = now = off + timedelta(seconds=seconds)
-            if case == "filing-off":
+            if case == "filing-pass":
                 await ThreadLedgerFiling(h.ledger).tick(now=now)
             else:
                 await events.drain(h.ledger, now)
@@ -232,11 +230,9 @@ async def test_hourly_problem_only_for_the_bound_desk(tmp_path, case, monkeypatc
             assert await h.store.complete_outbound_notice(later, owner="queue")
             await tick(5 * 3600)
             assert len(await review_notices(h)) == 3, "do not replay missed hours"
-        else:
-            await switch(h, tags.FILING, "on")
         if case != "rebound":
             await enable(h, await preview(h))
-            if case == "filing-off":
+            if case == "filing-pass":
                 with pytest.raises(VerbError, match="thread_review_notice_stale"):
                     await check()
             count = len(await review_notices(h))

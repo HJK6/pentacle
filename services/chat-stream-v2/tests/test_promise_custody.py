@@ -173,7 +173,7 @@ def test_terminal_refusal_follows_new_owner(tmp_path, reason, monkeypatch):
 @pytest.mark.parametrize("stage", ["load-buffer", "paste-buffer", "send-keys"])
 @pytest.mark.parametrize("operation", ["delay", "settle", "cancel", "desk"])
 def test_input_order_and_cancellation(tmp_path, monkeypatch, operation, stage):
-    from test_assistant_owed import ROOT, note
+    from test_assistant_owed import ROOT, UNFILED, note
 
     async def body(h):
         if operation == "desk":
@@ -184,7 +184,7 @@ def test_input_order_and_cancellation(tmp_path, monkeypatch, operation, stage):
             from test_assistant_hot_rebind import _seat
             new = await _seat(h.store, "fixture-root:new")
             await h.route("request")
-            opening = note(h, "opening", ref="message:request", owes="Link", owes_due="+1h")
+            opening = note(h, "opening", ref="message:request", owes="Link", owes_due="+1h", **UNFILED)
             first = await h.composite.publish(opening, actor_stream_id=ROOT)
             clock.at(first["next_check_in"])
             await tick(h)

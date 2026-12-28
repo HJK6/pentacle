@@ -14,7 +14,7 @@ from websockets.asyncio.client import connect
 from store import STREAM_TOKEN_HASH_VERSION
 from test_assistant_recovery_command import CHAT, OLD
 import test_thread_lead_moves as moves
-from test_thread_registry import BASE, OPERATOR, command, configure, timeline
+from test_thread_registry import OPERATOR, command, timeline
 
 VERB = "thread_ledger.thread.post"
 MODE = "thread.lead.publish.mode"
@@ -151,9 +151,6 @@ async def test_request_fields_and_first_refusal(tmp_path):
                 await mode(h, invalid)
         valid = {"thread_id": h.thread, "key": "post", "message": "Hello"}
         before = await h.store.submit(snapshot)
-        await configure(h, BASE)
-        assert (await request({}))["error_code"] == "thread_disabled"
-        await configure(h)
         assert (await request({}))["error_code"] == "thread_lead_publish_off"
         await mode(h, "post")
         for field, value in [
@@ -257,7 +254,7 @@ async def test_handoff_follows_seat(tmp_path):
 @pytest.mark.parametrize("change,error", [
     ("replace", "thread_lead_unverified"), ("clear", "thread_lead_unverified"),
     ("park", "thread_not_open"), ("disable", "thread_lead_publish_off"),
-    ("retire", "thread_lead_unverified"), ("close", "thread_lead_unverified"), ("control", None),
+    ("close", "thread_lead_unverified"), ("control", None),
 ])
 async def test_recheck_at_writer_admission(tmp_path, monkeypatch, change, error):
     async with daemon(tmp_path) as h:
@@ -276,11 +273,6 @@ async def test_recheck_at_writer_admission(tmp_path, monkeypatch, change, error)
                 await command(h, "park", h.thread)
             elif change == "disable":
                 await mode(h, "off")
-            elif change == "retire":
-                await configure(h, BASE)
-                await moves.move(h, "transfer", with_lane=False)
-                await configure(h)
-                await moves.assert_recorded(h, h.source, False)
             elif change == "close":
                 await h.server.sessions.close("node-a", "source", operator_confirm=True)
                 await moves.assert_recorded(h, h.source, False)
@@ -365,5 +357,5 @@ async def test_one_transaction_through_publication_and_filing(tmp_path, monkeypa
         assert [sql for sql in statements if sql.startswith(("BEGIN", "COMMIT", "ROLLBACK"))] == [
             "BEGIN IMMEDIATE", "ROLLBACK" if fail else "COMMIT"]
         assert statements[0] == "BEGIN IMMEDIATE"
-        for fact in (tags.KINDS, MODE, "FROM v2_threads", "FROM v2_host_transfer_retirements"):
+        for fact in (MODE, "FROM v2_threads", "FROM v2_host_transfer_retirements"):
             assert any(fact in sql for sql in statements[1:-1])

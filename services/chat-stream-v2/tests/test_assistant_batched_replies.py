@@ -84,8 +84,6 @@ def land(state, root, identity):
 
 def enable_strict_tags(cli):
     cli("thread-ledger", "setting", "set", "thread.tags.required", "on", "--json")
-    cli("thread-ledger", "setting", "set", "thread.tags.kinds",
-        "goal,lane,management,idea,issue,general_question", "--json")
 
 
 def enable_enforcement(cli):
@@ -712,7 +710,7 @@ def test_generated_commands_distinguish_work_sets_and_recover_partial_reply(tmp_
 
 
 @pytest.mark.parametrize("kind", ["ack", "final"])
-def test_frozen_kind_survives_ledger_recovery_without_enabling_new_decisions(tmp_path, kind):
+def test_frozen_kind_survives_ledger_recovery(tmp_path, kind):
     with daemon(tmp_path) as (_, cli):
         cli("thread-ledger", "setting", "set", "thread.tags.required", "on", "--json")
         enable_enforcement(cli)
@@ -725,15 +723,13 @@ def test_frozen_kind_survives_ledger_recovery_without_enabling_new_decisions(tmp
     with daemon(tmp_path) as (state, cli):
         later = land(state, tmp_path, "later")
         pending = cli("assistant", "pending-replies", "--dispatch-id", later)
-        assert not pending["deferred_pending"] and "general_question" not in pending["enabled_tags"]
+        assert not pending["deferred_pending"]
         assert pending["unfinished_pass"]["reply_sets"] == [group]
         publish = [*shlex.split(group[kind + "_command"])[1:-1], "Answer"]
         accepted = cli(*publish)
         assert accepted["tags"] == ["general_question"]
         assert cli(*publish)["duplicate"]
         assert cli(*args)["receipt"] == saved["receipt"]
-        denied = cli(*classify_args(later, "next", {"later": {"tags": ["general_question"]}}), expected=1)
-        assert denied["error_code"] == "assistant_classify_tags_invalid"
         assert cli(*classify_args(later, "next", {"later": {"tags": [GOAL]}}))["status"] == "committed"
 
 

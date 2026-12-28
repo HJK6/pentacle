@@ -61,12 +61,8 @@ versions remain on the timeline after rollback. Unrecognized events leave
 both fields unchanged. `thread-ledger rebuild` restores event entries from
 that history.
 
-Removing only `thread` from the enabled kinds disables the thread commands
-and `timeline --thread` with `thread_disabled`. New thread tags are refused.
-On unanswered inputs in the assistant's pass, tag corrections and
-`assistant classify --correct` can keep or remove existing thread tags. A removed tag cannot be added back
-while disabled. Already classified replies, retries and deferred filing can
-finish. Add `thread` back to read the retained history.
+`thread` is always an enabled kind, so the thread commands and
+`timeline --thread` are always available.
 
 ### Assistant home at the V2 switch
 
@@ -76,8 +72,8 @@ to the existing composite `send` frame. Keep the same `msg_id` through
 reconnects. A transport retry can have a different `request_id`.
 
 With `thread.legacy.cutoff` on, fresh public home input requires this
-capability, a registered operator, direct primary delivery and
-`thread.append.v2.enabled`. The daemon files the input with the open,
+capability, a registered operator and direct primary delivery.
+The daemon files the input with the open,
 unstaffed public group of the previous home admission or opens a group
 in the same transaction. The title grants no authority. The direct
 dispatch goes to the bound desk. No second worker receives the input.
@@ -176,8 +172,8 @@ Both send a top-level `thread_id`. The daemon verifies the assignment
 and keeps the author even if a different lead later handles the answer
 or feedback. If the question acknowledgment is lost, use
 `agent-orch prompt status "$question_id"`. Never recreate it in chat.
-The setting `thread.assets.writes` defaults to off. With legacy cutoff and
-V2 append both on, ordinary text questions (including text-only decision
+The setting `thread.assets.writes` defaults to off. With `thread.legacy.cutoff`
+on, ordinary text questions (including text-only decision
 cards) can use these same authorized threads while assets stay off. Reports,
 report review cards, designs and cards with images still require asset writes.
 After cutoff, the current desk
@@ -788,7 +784,7 @@ and the current revision. Use `file` with `thread_id`, `expected_filing`
 `linked_lanes` and `goal`. The home lane supplies the color. A null home
 clears filing. An operator override prevents later automatic changes.
 
-With `thread.append.v2.enabled` on, the current desk or the exact current active lead may assign, move or clear
+The current desk or the exact current active lead may assign, move or clear
 the home lane of an open ordinary thread. Read the current filing first:
 
 ```sh
@@ -877,7 +873,7 @@ older daemon ignores `v2_thread_title_origins` and the `lane_declined` and
 `plus_provisional` markers. After an upgrade, the retired notice ids keep
 each reminder from being sent again.
 
-With V2 append enabled, the desk's `thread lead set` also registers the
+The desk's `thread lead set` also registers the
 lead's visible Chat on the thread, whether or not the thread is filed. A
 hidden or private lead leads without a Chat. Repeat the command once the seat
 is visible. When the desk replaces a lead, the new lead's Chat takes over in
@@ -909,7 +905,7 @@ the asking lead. The original operator can see the native input reference
 on the corresponding question in `direct.show`. The survivor includes
 linked question history until the merge is undone.
 
-With V2 append enabled, the current desk can record
+The current desk can record
 an operator decision on a previously filed ordinary thread through
 `thread.finish`, `thread.park` or `thread.reopen`. Supply the original
 `thread_id`, a fresh `expected_revision`, a stable `request_id`, a
@@ -1027,9 +1023,8 @@ authenticated status at answer time. The record carries no credential ID
 or fresh registry check at the instant of the answer. It cannot rule out
 revocation after connection admission.
 
-Enforcement requires protected Home, first-reply enforcement, V2 append,
-filing and the `idea` and `thread` kinds. Turn the switch off before you
-change any of them. Status marks are independent. Either switch can
+Enforcement requires protected Home and first-reply enforcement. Turn the
+switch off before you change either of them. Status marks are independent. Either switch can
 change without the other. A discussion grants no authority to build.
 
 When the switch is on, `assistant pending-replies` lists the protected
@@ -1147,8 +1142,7 @@ Starts' finals.
 
 The assistant handles intake. The ledger stores a choice for the assistant
 to read when starting a planner. The operator and the bound front desk can
-read and write it. The advisor can read it. The setting also works while
-the `thread` kind is disabled.
+read and write it. The advisor can read it.
 
 ```sh
 agent-orch thread-ledger setting get thread.new_idea.planner
@@ -1164,9 +1158,8 @@ checks the account and current model availability. If a launch fails,
 resolve the failure before continuing. Changing the setting leaves existing
 leads and independent spawn commands alone.
 
-1. Verify filing, strict publication, required tags and first-reply
-   enforcement. Keep `idea` enabled, append `thread` to the enabled kinds,
-   set `thread.delivery.lead.mode` to `on`, then set
+1. Verify strict publication and first-reply enforcement. Set
+   `thread.delivery.lead.mode` to `on`, then set
    `thread.lead.publish.mode` to `reply`.
 2. Open the thread. Before binding a lead, classify the first message with
    `idea` and `thread:<thread-id>`. The assistant gives the only first
@@ -1302,13 +1295,8 @@ assignment. A seat can hold one thread even when that assignment no
 longer qualifies. To free it, replace or clear the lead, park the thread or
 finish it.
 
-Removing `thread` from `thread.tags.kinds` disables lead commands, thread
-reads and automatic moves. The history stays intact. If a seat moved while
-disabled, check `show` after reenabling and assign the successor explicitly.
-
 | Refusal | Meaning |
 | --- | --- |
-| `thread_disabled` | Enable the `thread` kind first. |
 | `thread_ledger_unauthorized` | The caller lacks access to this operation or thread. |
 | `thread_transition_invalid` | A lead can be set only on an open thread. |
 | `thread_lead_seat_ineligible` | The seat is the front desk, the composite chat, unknown, closed, retired or a prepared transfer target. |
@@ -1316,7 +1304,7 @@ disabled, check `show` after reenabling and assign the successor explicitly.
 | `thread_lead_being_replaced` | This agent is handing over, or it is closing or has a saved close. Choose the agent that takes over, or another one. Once a handoff has stopped for good and left the agent open, it can lead again. |
 | `thread_lead_seat_busy` | This stream already holds another thread at some generation. |
 | `thread_lead_successor_conflict` | Handoff stopped because the successor holds another thread. The earlier seat keeps its lead. |
-| `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park` and `finish` on that thread, because the daemon cannot identify the seat it named. No thread command repairs it. Turn off the `thread` kind to let handoffs and transfers run again, and report the damaged thread. |
+| `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park` and `finish` on that thread, because the daemon cannot identify the seat it named. No thread command or setting repairs it. Report the damaged thread. |
 | `thread_target_invalid` | Select just one timeline target and use `--full` only with `--thread`. |
 
 ### Replace a thread's agent
@@ -1541,8 +1529,7 @@ desk corrects before the lead acknowledges returns the message to the desk.
 A reply to any other line is an ordinary message for the desk to mark.
 Reminders and retro reports keep their own reply paths.
 
-The chat advertises `home_direct_reply_v1` when protected Home, V2 append
-and the `thread` kind are on. The offer is independent of who can answer.
+The chat advertises `home_direct_reply_v1` when protected Home is on. The offer is independent of who can answer.
 Send once in Home with the exact `reply_to_message_id`. A voice operation
 keeps that ID in its `send_mandate`. Do not combine it with
 `reply_to_question_id`. If protected Home loses the offer, keep the draft
@@ -1562,7 +1549,7 @@ without moving that new reply or its duty.
 
 ### Deliver messages to a thread lead
 
-Enable the `thread` kind in `thread.tags.kinds` first. Start in observation
+Start in observation
 mode and check `delivery` on the thread before enabling copies.
 
 ```sh
@@ -1571,8 +1558,7 @@ agent-orch thread-ledger thread show <thread-id> --json
 agent-orch thread-ledger setting set thread.delivery.lead.mode on
 ```
 
-The default mode is `off`. With either the kind disabled or the mode off,
-filing records no delivery decision. In `observe`, eligible messages get
+The default mode is `off`. With the mode off, filing records no delivery decision. In `observe`, eligible messages get
 `observe_only`. In `on`, the lead gets a copy with the thread ID and title,
 message ID, send time, attachment count and full original text. Attachments
 stay on the original message. The assistant receives the direct dispatch.
@@ -1620,7 +1606,7 @@ awaiting proof.
 
 ### Post as the lead
 
-With the `thread` kind enabled, the operator or front desk can turn on
+The operator or front desk can turn on
 posting. The default is `off`. Run the post commands from the assigned seat.
 
 ```sh
@@ -1649,7 +1635,6 @@ After transport authentication, the first applicable refusal wins in this order.
 
 | Refusal | Meaning |
 | --- | --- |
-| `thread_disabled` | The thread kind is disabled. |
 | `thread_lead_publish_off` | Lead posting is off. |
 | `thread_post_invalid` | The named field is missing, invalid or extra. |
 | `thread_unregistered`, `thread_not_open` | The thread is unknown in this chat, parked or finished. |
@@ -1666,7 +1651,7 @@ new posts and retries while keeping existing lines.
 
 ### Answer a delegated message
 
-Enable the `thread` kind and lead delivery, then set the publication mode.
+Turn on lead delivery, then set the publication mode.
 
 ```sh
 agent-orch thread-ledger setting set thread.delivery.lead.mode on
@@ -1675,8 +1660,7 @@ agent-orch thread-ledger thread show <thread-id>
 ```
 
 The default publication mode `off` disables posts and replies. The `post`
-mode allows posts alone. The `reply` mode allows both. Disabling the
-`thread` kind blocks both commands in every mode.
+mode allows posts alone. The `reply` mode allows both.
 
 Only a new copy admitted during the assistant's first classification can give the
 lead the duty to answer. The decision records `duty=lead` or `duty=assistant`.
@@ -1723,7 +1707,6 @@ inside the publication transaction. Retries go through the same checks.
 
 | Refusal | Meaning |
 | --- | --- |
-| `thread_disabled` | The thread kind is off. |
 | `thread_lead_publish_off` | The mode is not `reply` or strict publication is off. |
 | `thread_reply_invalid` | Supply a string message ID, one state and nonempty text only. |
 | `thread_reply_not_delegated` | No admission gave this message to a lead. |
@@ -2089,8 +2072,7 @@ thread IDs still requires a ruling from the operator. If the desk supplies
 ### Rolling review cutover
 
 Rolling review starts by default as soon as the question store is ready,
-coverage has a start boundary and all five settings are on. These are
-`thread.append.v2.enabled`, `thread.filing.enabled`,
+coverage has a start boundary and all three settings are on. These are
 `thread.status.enforcement.enabled`, `thread.close.check` and
 `thread.close.notice`. This applies to fresh installations and upgrades
 with no saved choice. Restarts and upgrades preserve a saved on or off.
@@ -2119,7 +2101,7 @@ Compare the switch response's `reconciled` count with `open_count`, verify the
 setting and inspect the queue. An exact retry or restart keeps the queue.
 
 While review is explicitly off, the current desk receives one reminder
-per elapsed hour with the reason and switch time, even if filing is off.
+per elapsed hour with the reason and switch time.
 For older saved choices without audit history, the service records the
 first observation once and reports that the original reason and time are
 unknown. The first hour then starts at that observation. Missed hours do
@@ -2569,7 +2551,7 @@ sources, and shows open dispatches and notices with frozen tagged instructions.
 The unread commit count measures memory filing backlog and shows unavailable
 when the Git position cannot be verified.
 
-Reads report each source's reached time and show `paused` when filing is off.
+Reads report each source's reached time. `paused` is always false because filing is always on.
 An operator or current front desk can read, correct and administer the ledger.
 The current ruling advisor can read. A verified seat can read its own stream
 timeline and read or correct its own direct message and reply tags. Scoped
@@ -2886,15 +2868,13 @@ its backlink to the primary reminder.
 Managed desk copies and item reminders always use the rows. An addressed
 blocker still reaches its named seat. Its separately subscribed desk copy
 requires proved lane and recipient evidence. Next-wake desk members retain
-their original delivery IDs. Item reminders resolve from the default rows
-even with filing off; with filing off the only thread write is the saved
-admission. A terminal report's synchronous child-ready notice always uses
-the parent role, at the parent's current generation, whatever filing is
-set to. A placed failure also reaches the lane owner immediately, with one
+their original delivery IDs. Item reminders resolve from the default rows.
+A terminal report's synchronous child-ready notice always uses
+the parent role, at the parent's current generation. A placed failure also reaches the lane owner immediately, with one
 copy when the two seats coincide. A replay re-finds the report's own
 notice and never queues a new one.
 
-Subscribers choose timing from rows whenever filing is on. A typed notice
+Subscribers choose timing from rows. A typed notice
 retains a proved named recipient. A notice addressed to the desk takes its
 timing from the matching desk row. Direct peer tells preserve their existing
 desk admission. The former `thread.delivery.subscriptions.enabled`,
@@ -2962,10 +2942,8 @@ request has no open or closed state. The audit counts requests by
 placement basis, unplaced reason, delivery role and timing, and undelivered
 reason.
 
-`thread.delivery.request.enabled` turns requests on. It defaults to `off`.
-While it is off, or while filing is off, the command is refused with a
-one-line pointer to the old route (a tell to the lane lead or the front desk).
-Turning it off stops new requests, and notices already queued still deliver.
+Requests are always on. `thread.delivery.request.enabled` is a
+[fixed setting](#thread-settings).
 
 ### A lane's rows
 
@@ -3068,32 +3046,30 @@ setting path. See `services/chat-stream-v2/deploy/fleet-checks.md`.
 ## Settings and rebuild
 
 ```sh
-agent-orch thread-ledger setting get thread.tags.required
-agent-orch thread-ledger setting set thread.filing.enabled on
+agent-orch thread-ledger setting get thread.tags.kinds
 agent-orch thread-ledger rebuild
 ```
 
 ### Thread settings
 
-A fresh install or upgrade reads these defaults only for missing keys.
-The service leaves saved choices in place across restarts.
+These settings are fixed on every installation. A read answers the value
+marked retired. Setting a different value is refused with `thread_setting_retired`.
+Setting the same value never replaces a saved choice.
 
-| Key | Missing | Malformed |
-| --- | --- | --- |
-| `thread.tags.kinds` | `goal,lane,thread` | `goal,lane` |
-| `thread.append.v2.enabled` | On if the effective list includes `thread`, otherwise off | Off |
-| `thread.filing.enabled` | On if the effective list includes `thread`, otherwise off | Off |
+| Key | Value |
+| --- | --- |
+| `thread.tags.kinds` | `goal,lane,management,idea,issue,general_question,thread` |
+| `thread.tags.required` | `on` |
+| `thread.append.v2.enabled` | `on` |
+| `thread.filing.enabled` | `on` |
+| `thread.delivery.request.enabled` | `on` |
 
-An explicit switch applies independently of the list. The service never
-writes a missing default into the settings store. `thread.tags.required`,
-Home routing and the desk start guard stay off by default.
+A choice saved by an earlier release is ignored. It stays in the settings
+store, so that release reads it again after a rollback. While the ledger is
+unavailable and no kinds are saved, routing uses the built-in list without
+`thread`. Home routing and the desk start guard stay off by default.
 
-`thread.tags.kinds` accepts a comma-separated list. Custom kinds accept
-IDs of 1–128 letters, digits, underscores, hyphens, dots or colons.
-Install compatible daemon and CLI releases and update automated publishers
-before enabling new kinds. Append `management,idea,issue,general_question`
-as needed to the existing list, preserving configured kinds. Verify the
-current desk has the new help. Set `thread.first_reply_enforcement` to `on`
+Set `thread.first_reply_enforcement` to `on`
 to require classified first replies on the primary assistant. It defaults
 to `off`. Routing continues during a ledger outage. A desk warning and the
 `deferred_pending` count track work until healthy startup reconciles it.
@@ -3101,9 +3077,9 @@ Corrections wait for recovery.
 
 The outbox advances up to 200 raw records per source per pass and checks up
 to 200 waiting replies and 200 waiting answers. An idle pass checks on the
-reader and skips the writer. Filing includes records stamped in or after the
-first-enabled UTC second and resumes from stored positions after a pause.
-On first activation by default, the receipt cursor starts at the last
+reader and skips the writer. Filing starts when the ledger first starts. It
+includes records stamped in or after that UTC second and resumes from stored
+positions after a restart. On first activation without a saved filing choice, the receipt cursor starts at the last
 existing receipt, even if the upgrade falls in the same second.
 Qualifying direct messages can have replies from before the cutoff.
 
@@ -3190,8 +3166,8 @@ ORDER BY r.refused_at, r.id;
 
 Household reminders and account login links supply a short reason and publish with `--tag
 none`. A refusal is reported to the front desk and logs its error code. If a
-tagged retry cannot clear a live refusal, switch `thread.tags.required` off
-while the front desk investigates. Filing can continue.
+tagged retry cannot clear a live refusal, the fault needs a fix or a release
+rollback. Filing can continue.
 
 ## Rollback
 
@@ -3205,7 +3181,8 @@ current front desk binding. Confirm its help and the daemon's guideline
 delivery record for that same binding before restoring earlier settings or
 binaries. The additive tag data stays in the ledger.
 
-Before retiring tagging altogether, switch off the requirement and filing. Withdraw the instruction that
+Retiring tagging altogether means restoring an earlier release, because the
+requirement and filing are always on. Withdraw the instruction that
 asks the front desk to tag publications. Wait for both lists in the audit to
 empty before restoring a release that does not accept the `tags` field. A
 dispatch stays open until its final publication. A classified first response cancels any queued no-reply notice for each covered dispatch.

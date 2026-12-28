@@ -84,10 +84,9 @@ def test_reservation_is_immutable_and_rejects_stale_lead(tmp_path):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("change", ["lead_cleared", "parked", "filing_paused", "lead_restarted", "kind_disabled"])
+@pytest.mark.parametrize("change", ["lead_cleared", "parked", "lead_restarted"])
 def test_interrupted_reservation_reconciles_without_resend_after_state_change(tmp_path, change):
     import thread_public_append
-    import thread_tags as tags
 
     async def journey(h):
         ledger, _ = await prepare(h)
@@ -106,10 +105,6 @@ def test_interrupted_reservation_reconciles_without_resend_after_state_change(tm
         elif change == "parked":
             await command(h, "park", identity, request_id="park", reason="Pause",
                           expected_revision=view["revision"], due_at="2099-01-01T00:00:00Z")
-        elif change == "filing_paused":
-            await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
-        elif change == "kind_disabled":
-            await ledger.request("setting.set", {"name": tags.KINDS, "value": "goal,lane"}, OPERATOR)
         else:
             def replace_generation(conn):
                 with conn:
@@ -331,44 +326,6 @@ def test_crash_before_native_claim_can_resume_same_reservation_once(tmp_path, mo
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_filing_pause_between_send_check_and_input_prevents_delivery(tmp_path, monkeypatch):
-    import thread_public_append
-    import thread_tags as tags
-
-    async def journey(h):
-        ledger, _ = await prepare(h)
-        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
-        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
-        view = await command(h, "lead.set", identity, stream=SEAT_B)
-        args = {"thread_id": identity, "request_id": "race-pause", "expected_lead": view["lead"], "input": "Follow up"}
-        checked = {"value": False, "paused": False}
-        allowed = thread_public_append.delivery_allowed
-        read = h.store.read_feature
-
-        def note_allowed(conn, instance, claim):
-            result = allowed(conn, instance, claim)
-            checked["value"] = result
-            return result
-
-        async def pause_after_check(fn, *args, **kwargs):
-            result = await read(fn, *args, **kwargs)
-            if checked["value"] and not checked["paused"]:
-                checked["paused"] = True
-                await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
-            return result
-
-        monkeypatch.setattr(thread_public_append, "delivery_allowed", note_allowed)
-        monkeypatch.setattr(h.store, "read_feature", pause_after_check)
-        await ledger.request("thread.append", args, OPERATOR)
-        assert checked["paused"]
-        assert h.inputs_at(SEAT_B) == 0
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
-        await ledger.request("thread.append", args, OPERATOR)
-        assert h.inputs_at(SEAT_B) == 1, await h.store.get_send_receipt(SEAT_B, args["request_id"])
-
-    _run(tmp_path, journey, front_desk=True)
-
-
 def test_private_tag_added_after_check_prevents_input(tmp_path, monkeypatch):
     import thread_public_append
     import thread_tags as tags
@@ -403,37 +360,6 @@ def test_private_tag_added_after_check_prevents_input(tmp_path, monkeypatch):
         monkeypatch.setattr(h.store, "read_feature", add_after_check)
         with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
             await ledger.request("thread.append", args, OPERATOR)
-        assert checked["changed"]
-        assert h.inputs_at(SEAT_B) == 0
-
-    _run(tmp_path, journey, front_desk=True)
-
-
-def test_thread_kind_disabled_after_check_prevents_input(tmp_path, monkeypatch):
-    import thread_public_append
-    import thread_tags as tags
-
-    async def journey(h):
-        ledger, _ = await prepare(h)
-        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
-        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
-        view = await command(h, "lead.set", identity, stream=SEAT_B)
-        args = {"thread_id": identity, "request_id": "race-kind", "expected_lead": view["lead"], "input": "Follow up"}
-        checked = {"value": False, "changed": False}
-        allowed, read = thread_public_append.delivery_allowed, h.store.read_feature
-        def note_allowed(conn, instance, claim):
-            result = allowed(conn, instance, claim)
-            checked["value"] = result
-            return result
-        async def disable_after_check(fn, *args, **kwargs):
-            result = await read(fn, *args, **kwargs)
-            if checked["value"] and not checked["changed"]:
-                checked["changed"] = True
-                await ledger.request("setting.set", {"name": tags.KINDS, "value": "goal,lane"}, OPERATOR)
-            return result
-        monkeypatch.setattr(thread_public_append, "delivery_allowed", note_allowed)
-        monkeypatch.setattr(h.store, "read_feature", disable_after_check)
-        await ledger.request("thread.append", args, OPERATOR)
         assert checked["changed"]
         assert h.inputs_at(SEAT_B) == 0
 
@@ -543,11 +469,11 @@ def test_send_fence_releases_writers_after_success(tmp_path):
         claim = {"thread_id": identity, "request_id": args["request_id"], **view["lead"]}
         async with h.comms.hooks.public_delivery.fence(claim):
             with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
-                await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+                await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
             with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
                 await command(h, "rename", identity, title="Changed")
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
-        assert await ledger.store.read_feature(lambda c: tags.setting(c, tags.FILING)) == "off"
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
+        assert await ledger.store.read_feature(lambda c: tags.setting(c, tags.FILING)) == "on"
         assert (await command(h, "rename", identity, title="Changed"))["title"] == "Changed"
 
     _run(tmp_path, journey, front_desk=True)
@@ -567,7 +493,7 @@ def test_fence_releases_after_input_before_receipt_polling(tmp_path, monkeypatch
         observed = []
 
         async def proof(*_args, **_kwargs):
-            await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+            await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
             observed.append("writer-completed")
             return False
 
@@ -606,7 +532,7 @@ def test_crash_holding_fence_recovers_without_stranding_or_double_input(tmp_path
         # gone; it must reconcile any possible input before releasing a fence.
         await ledger.initialize()
         assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         assert h.inputs_at(SEAT_B) == 0
         assert await h.store.read_feature(lambda c: c.execute(
             "SELECT count(*) FROM v2_thread_public_send_fences WHERE request_id=?", (args["request_id"],)).fetchone()[0]) == 0
@@ -658,11 +584,10 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
             monkeypatch.setattr(h.tmux, "paste", original_paste)
             await ledger.initialize()
             with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
-                await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+                await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         await ledger.initialize()
         assert (await command(h, "show", identity, include_context=True))["append_target"] is None
         assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
         await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         assert h.inputs_at(SEAT_B) == 0
         other = (await command(h, "open", caller=desk, title="Other ordinary"))["thread_id"]
@@ -674,7 +599,7 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
         await ledger.initialize()
         target = (await command(h, "show", identity, include_context=True))["append_target"]
         assert (target is None) == armed
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         assert h.inputs_at(SEAT_B) == 0
 
     _run(tmp_path, journey, front_desk=True)
@@ -871,8 +796,6 @@ def test_thread_without_origin_row_reads_without_operator_append_target(tmp_path
 
 
 def test_operator_can_read_exact_append_target_without_sending(tmp_path, monkeypatch):
-    import thread_tags as tags
-
     async def journey(h):
         ledger, _ = await prepare(h)
         desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
@@ -896,9 +819,6 @@ def test_operator_can_read_exact_append_target_without_sending(tmp_path, monkeyp
             monkeypatch.setattr(ledger, "public_append_standing_checker", lambda c, i: status, raising=False)
             assert await target() is None
         monkeypatch.setattr(ledger, "public_append_standing_checker", lambda c, i: False)
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
-        assert await target() is None
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         assert await target() == view["lead"]
         await command(h, "lead.clear", identity)
         assert await target() is None
@@ -988,10 +908,9 @@ def test_interrupted_message_blocks_next_input_until_receiver_ack(tmp_path, monk
             await h.comms.tell({"to_stream_id": SEAT_B, "from_stream_id": SENDER,
                                 "tell_id": "blocked-tell", "text": "next input", "_auth_context": h.peer()})
         import thread_tags as tags
-        from test_thread_registry import BASE, ENABLED
         from test_thread_direct import install_transcript
-        for name, setting in ((tags.FILING, "off"), (tags.KINDS, BASE), (tags.KINDS, ENABLED), (tags.FILING, "on")):
-            await ledger.request("setting.set", {"name": name, "value": setting}, OPERATOR)
+        for name in (tags.FILING, tags.KINDS):
+            await ledger.request("setting.set", {"name": name, "value": tags.DEFAULTS[name]}, OPERATOR)
         assert (await command(h, "show", identity, include_context=True))["append_target"] is None
         other = (await command(h, "open", caller=desk, title="Independent"))["thread_id"]
         other_lead = (await command(h, "lead.set", other, stream=SENDER))["lead"]

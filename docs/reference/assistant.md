@@ -488,8 +488,8 @@ commands. The original classification receipt remains replayable.
 
 A classified first reply derives its tags from the input decisions even
 if the enabled kinds change during recovery. Fresh classifications use the
-current kinds. Explicit first-reply tags must match. When `thread.tags.required` is on, other primary
-publications, including acknowledgments and files, require explicit tags.
+current kinds. Explicit first-reply tags must match. Other primary
+publications, including acknowledgments and files, always require explicit tags.
 Use the [thread ledger](thread-ledger.md#publish-and-correct-tags) for the
 enabled choices, reasons and correction history.
 

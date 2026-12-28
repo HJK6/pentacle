@@ -14,7 +14,6 @@ from test_work_item_tracking import isolated_config
 from thread_source_events import outbound_subjects
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
-SUBSCRIPTIONS = "thread.delivery.subscriptions.enabled"
 PARENT_REPORT = "thread.delivery.parent_report.enabled"
 SUBSCRIBER_TIMING = "thread.delivery.subscriber_timing.enabled"
 
@@ -823,8 +822,6 @@ async def test_resolved_reminder_uses_existing_input_fence(tmp_path, monkeypatch
         lane = await adopt(harness, kind="stale")
         ledger = ThreadLedger(harness.store, harness.composite, shadow=DeliveryShadow())
         await ledger.initialize()
-        for switch in ("thread.filing.enabled", SUBSCRIPTIONS):
-            await ledger.request("setting.set", {"name": switch, "value": "on"}, OPERATOR)
         inputs = record_recipient_input(harness, monkeypatch)
         await seed_blocked(harness, tracking_clock[0])
         await sweep(harness, tracking_clock)

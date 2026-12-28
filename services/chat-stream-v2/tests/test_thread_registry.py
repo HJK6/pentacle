@@ -35,9 +35,9 @@ async def timeline(h, identity, **args):
     return page["entries"]
 
 
-async def tag(h, message, identity, action="add"):
+async def tag(h, message, identity, action="add", **reason):
     return await h.ledger.request("tag." + action, {
-        "subject": "operator_message:" + message, "tag": "thread:" + identity,
+        "subject": "operator_message:" + message, "tag": "thread:" + identity, **reason,
     }, OPERATOR)
 
 
@@ -289,14 +289,10 @@ def test_unknown_publication_target_is_reported_and_stored(tmp_path):
         assert result["tags_unresolved"] == [] and await unknown() == after
         entry, = await timeline(h, registered, kind="publication")
         assert entry["subject_id"] == result["publication_key"]
-        await configure(h, BASE)
-        with pytest.raises(ValueError, match="assistant_publish_tags_invalid"):
-            await h.composite.publish(note(h, "new", ref="message:reference", tags=known["tags"]),
-                                      actor_stream_id=ROOT)
     run(tmp_path, body)
 
 
-def test_role_matrix_and_disabled_commands(tmp_path, monkeypatch):
+def test_role_matrix_for_thread_commands(tmp_path, monkeypatch):
     async def body(h):
         await configure(h)
         ledger = h.ledger
@@ -341,20 +337,11 @@ def test_role_matrix_and_disabled_commands(tmp_path, monkeypatch):
             for action, args in writes + ([] if caller == advisor else reads):
                 with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
                     await ledger.request(action, args, caller)
-        before = await timeline(h, identity)
-        assert any(r["subject_id"] == "mine" for r in before)
-        await configure(h, BASE)
-        for action, args in writes + reads:
-            with pytest.raises(ValueError, match="^thread_disabled$"):
-                await ledger.request(action, args, OPERATOR)
-        with pytest.raises(ValueError, match="thread_tag_invalid"):
-            await ledger.request("tag.add", own, other)
-        await configure(h)
-        assert await timeline(h, identity) == before
+        assert any(r["subject_id"] == "mine" for r in await timeline(h, identity))
     run(tmp_path, body)
 
 
-def test_work_placement_briefs_and_required_reasons_across_switch(tmp_path):
+def test_work_placement_briefs_and_required_reasons_with_a_thread_tag(tmp_path):
     from thread_delivery_events import _placement
 
     async def body(h):
@@ -380,25 +367,19 @@ def test_work_placement_briefs_and_required_reasons_across_switch(tmp_path):
                 views.append((rows, brief))
             return placement, views
 
-        # Hold the brief's filing status fixed while changing only tag kinds.
-        await h.ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
-        await configure(h, BASE)
         for kind, key in work.items():
             await h.ledger.request("tag.add", message | {"tag": f"{kind}:{key}"}, OPERATOR)
         expected = await snapshot()
-        for kinds in (BASE, ENABLED, BASE):
-            await configure(h, kinds)
-            if kinds == ENABLED:
-                await tag(h, "proposal", await opened(h, "Proposal"))
-            assert await snapshot() == expected
-            with pytest.raises(ValueError, match="^assistant_publish_tags_required"):
-                await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
-            last = {"subject": "operator_message:last", "tag": "lane:" + LANE}
-            await h.ledger.request("tag.add", last, OPERATOR)
-            with pytest.raises(ValueError, match="thread_tag_none_reason_required"):
-                await h.ledger.request("tag.remove", last, OPERATOR)
-            result = await h.ledger.request("tag.remove", last | {"none_reason": "No place"}, OPERATOR)
-            assert result["episode"]["none_reason"] == "No place"
+        await tag(h, "proposal", await opened(h, "Proposal"))
+        assert await snapshot() == expected
+        with pytest.raises(ValueError, match="^assistant_publish_tags_required"):
+            await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
+        last = {"subject": "operator_message:last", "tag": "lane:" + LANE}
+        await h.ledger.request("tag.add", last, OPERATOR)
+        with pytest.raises(ValueError, match="thread_tag_none_reason_required"):
+            await h.ledger.request("tag.remove", last, OPERATOR)
+        result = await h.ledger.request("tag.remove", last | {"none_reason": "No place"}, OPERATOR)
+        assert result["episode"]["none_reason"] == "No place"
     run(tmp_path, body)
 
 
@@ -408,7 +389,6 @@ def test_desk_classifies_two_threads_through_cli(tmp_path):
     with daemon(tmp_path) as (state, cli):
         def ledger(*args):
             return cli("thread-ledger", *args, "--json")
-        ledger("setting", "set", tags.KINDS, ENABLED)
         first = ledger("thread", "open", "--title", "First", "--request-id", "retry")["thread_id"]
         assert ledger("thread", "open", "--title", "First", "--request-id", "retry")["thread_id"] == first
         second = ledger("thread", "open", "--title", "Second")["thread_id"]

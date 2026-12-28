@@ -59,7 +59,6 @@ def test_closed_recovery(tmp_path, monkeypatch, route, mobile_first):
                 await asyncio.wait_for(committed.wait(), 3)
             ledger, _ = await restart(h, ledger)
             h.server.handlers.update(ledger.wire_handlers())
-            await enable(h, "off")
             async with operator(h, reader) as peer:
                 found = await peer.rpc(STATUS, request_id="find", original_request_id=KEY, thread_id=source)
                 assert found.get("state") == "saved", found
@@ -101,19 +100,14 @@ def test_only_a_finished_thread_offers_the_closed_send_while_v2_writes_are_on(tm
 
     async def journey(h):
         await prepare(h)
-        await enable(h, "off")
         source, active = await opened(h), await opened(h, "Active")
         await decide(h, source, "finish", "close", evidence="Done")
 
         async def offer(identity):
             return (await show(h, identity, append_protocol="composite_v2")).get("closed_protocol")
 
-        assert await offer(source) is None
-        await enable(h)
         assert await offer(source) == "composite_v2"
         assert await offer(active) is None
-        await enable(h, "off")
-        assert await offer(source) is None
 
     _run(tmp_path, journey, front_desk=True)
 

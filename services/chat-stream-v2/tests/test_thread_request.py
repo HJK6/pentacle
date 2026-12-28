@@ -83,17 +83,14 @@ def test_parentless_hidden_seat_question_is_filed_as_a_request(tmp_path):
     _run(tmp_path, body, front_desk=True)
 
 
-def test_switch_off_refuses_with_the_old_route_and_files_nothing(tmp_path):
+def test_request_switches_are_retired_on(tmp_path):
     async def body(h):
         ledger, _ = await setup_filing(h)
-        assert (await ledger.request("setting.get", {"name": SWITCH}, OPERATOR))["value"] == "off"
-        with pytest.raises(ValueError) as refused:
-            await ledger.request("request", {"words": "Need a review", "request_id": "off-1"}, h.peer())
-        assert str(refused.value).startswith("thread_request_off")
-        assert "lane lead" in str(refused.value)
-        count = await h.store.read_feature(lambda conn: conn.execute(
-            "SELECT COUNT(*) FROM v2_thread_entries WHERE subject_kind='request'").fetchone()[0])
-        assert count == 0 and await _notices(h) == []
+        for name in (SWITCH, "thread.filing.enabled"):
+            switch = await ledger.request("setting.get", {"name": name}, OPERATOR)
+            assert (switch["value"], switch.get("retired")) == ("on", True)
+            with pytest.raises(ValueError, match="thread_setting_retired"):
+                await ledger.request("setting.set", {"name": name, "value": "off"}, OPERATOR)
 
     _run(tmp_path, body, front_desk=True)
 
@@ -479,18 +476,13 @@ def test_invalid_requests_are_refused_and_file_nothing(tmp_path, args, code):
     _run(tmp_path, body, front_desk=True)
 
 
-def test_filing_off_scoped_conflict_and_goal_placement(tmp_path, monkeypatch):
+def test_scoped_conflict_and_goal_placement(tmp_path, monkeypatch):
     import thread_delivery_resolver
 
     async def body(h):
         ledger, _ = await setup_filing(h)
         await _bind_lane_lead(h, SEAT_B)
         await _switch_on(ledger)
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
-        with pytest.raises(ValueError) as refused:
-            await ledger.request("request", {"words": "Need", "request_id": "off-2"}, h.peer())
-        assert str(refused.value).startswith("thread_request_off")
-        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         with pytest.raises(ValueError) as refused:
             await ledger.request("request", {"words": "Need", "request_id": "scoped-1"},
                                  h.peer(scoped_principal="scope:fixture"))

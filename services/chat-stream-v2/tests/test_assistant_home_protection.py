@@ -127,14 +127,10 @@ def test_protected_assistant_home(tmp_path, monkeypatch, mobile_first, enforce):
                 del ack["owes"]
                 assert (await desk("assistant.publish", **ack)).get("event_id")
                 assert await pending() == [key]
-                await enable(h, "off")
                 if mobile_first:
                     await cutoff(h, "off")
-                unavailable_post = await desk("assistant.publish", **dict(post, request_id="proactive-during-rollback"))
-                assert unavailable_post["error_code"] == (
-                    "thread_writer_upgrade_required" if mobile_first else "thread_append_v2_disabled")
-                misplaced = await desk("assistant.publish", **answer, tags=["idea"])
-                assert misplaced.get("error_code") == "thread_writer_upgrade_required", misplaced
+                    unavailable_post = await desk("assistant.publish", **dict(post, request_id="proactive-during-rollback"))
+                    assert unavailable_post["error_code"] == "thread_writer_upgrade_required"
                 final = await desk("assistant.publish", **answer)
                 assert final.get("event_id"), final
                 assert (await desk("assistant.publish", **answer))["duplicate"]
@@ -155,8 +151,6 @@ def test_protected_assistant_home(tmp_path, monkeypatch, mobile_first, enforce):
                 assert calls == [(SEAT_A, key)]
                 await cutoff(h)
                 follow_up = dict(frame, message="And after that?", msg_id="another", request_id="next")
-                assert (await peer.rpc("send", **follow_up))["error_code"] == "thread_append_v2_disabled"
-                await enable(h)
                 assert (await peer.rpc("send", **follow_up)).get("receipt_id")
                 fresh = await input_row(h, "another")
                 assert json.loads(fresh["route_json"])["home_thread_id"] == identity

@@ -574,9 +574,7 @@ def set_mode(conn, ledger, args, role, actor):
 
 def direct_replies(conn, ledger):
     """Offer the Home transport independently of who can answer."""
-    return bool(ledger.composite_stream and "thread" in tags.routing_kinds(conn)
-                and tags.setting(conn, tags.PROTECTED_HOME) == "on"
-                and tags.setting(conn, tags.APPEND_V2) == "on")
+    return bool(ledger.composite_stream and tags.setting(conn, tags.PROTECTED_HOME) == "on")
 
 
 async def show_direct_replies(ledger, shown=None):
@@ -684,7 +682,7 @@ def _case(conn, composite, current, new, now):
 
 def _case_desk(conn, composite):
     from thread_subscription import _desk_recipient
-    return _desk_recipient(conn, composite, filing_required=False)
+    return _desk_recipient(conn, composite)
 
 
 def _case_text(current, cause):

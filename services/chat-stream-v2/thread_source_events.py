@@ -163,8 +163,6 @@ def file_report(conn, row, snapshot=None):
 
 def report_accepted(conn, row):
     """Inline view of the accepted report. A filing fault leaves the report intact."""
-    if tags.setting(conn, tags.FILING) != "on":
-        return
     conn.execute("SAVEPOINT thread_report_projection")
     try:
         tags.ensure_filing_started(conn)

@@ -11,7 +11,7 @@ from spawnctl import SpawnCtl
 from test_assistant_recovery_command import ADVISOR, OLD, fixture
 from test_host_transfer_authority import checkpoint_pointers, claim_bundle, prepare_bundle
 from test_thread_publish_tags import prepare_ledger
-from test_thread_registry import BASE, command, configure, opened
+from test_thread_registry import command, configure, opened
 from thread_ledger import UNAUTHORIZED
 from work_lane_link import FIXTURE_LANE_ID, link_specs
 
@@ -195,21 +195,6 @@ def test_reopened_source_follows_only_after_new_set(tmp_path, path, reset):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("path", ["handoff", "transfer"])
-def test_kind_off_skips_following(tmp_path, path):
-    async def run():
-        async with journey(tmp_path) as h:
-            await set_lead(h)
-            before = await h.store.submit(lead_events)
-            await configure(h, BASE)
-            target = await move(h, path)
-            assert await h.store.submit(lead_events) == before
-            await configure(h)
-            await assert_recorded(h, h.source, False)
-            await assert_refused(h, target)
-    asyncio.run(run())
-
-
 def test_lane_and_lead_roll_back_at_commit(tmp_path, monkeypatch):
     from retention import HistoryConnection
 
@@ -368,7 +353,7 @@ def test_successor_conflict_stops_handoff(tmp_path, monkeypatch, late, stale):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("reason", ["unbound", "stale", "disabled"])
+@pytest.mark.parametrize("reason", ["unbound", "stale"])
 def test_other_lead_only_blocks_an_actual_follow(tmp_path, reason):
     async def run():
         async with journey(tmp_path) as h:
@@ -380,12 +365,9 @@ def test_other_lead_only_blocks_an_actual_follow(tmp_path, reason):
             target = await seat(h, "successor", handoff_from_stream_id=SOURCE)
             await write_conflict(h, other, target)
             before = await h.store.submit(lead_events)
-            if reason == "disabled":
-                await configure(h, BASE)
             result = await handoff(h)
             assert result["state"] == "complete", result
             assert await h.store.submit(lead_events) == before
-            await configure(h)
             await assert_recorded(h, target, True, thread=other)
     asyncio.run(run())
 

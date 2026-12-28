@@ -11,7 +11,7 @@ from test_assistant_owed import ASSISTANT, ROOT, auth, reply
 from test_thread_brief import OPERATOR
 from test_thread_leads import NEXT, binding, close, seat
 from test_thread_publish_tags import prepare_ledger, require_tags, run
-from test_thread_registry import BASE, command, configure, opened, tag, timeline
+from test_thread_registry import command, configure, opened, tag, timeline
 
 MODE = "thread.lead.publish.mode"
 DELIVERY = "thread.delivery.lead.mode"
@@ -161,9 +161,7 @@ async def remove_thread(h):
 
 
 async def mutate(h, change):
-    if change == "kind_off":
-        await configure(h, BASE)
-    elif change in {"mode_off", "off"}:
+    if change in {"mode_off", "off"}:
         await setting(h, MODE, "post" if change == "mode_off" else "off")
     elif change == "strict_off":
         await strict(h, False)
@@ -190,7 +188,7 @@ async def mutate(h, change):
 
 @pytest.mark.parametrize("ack", [False, True])
 @pytest.mark.parametrize("change,reason", [
-    ("kind_off", "kind_off"), ("mode_off", "mode_off"), ("off", "mode_off"), ("strict_off", "strict_off"),
+    ("mode_off", "mode_off"), ("off", "mode_off"), ("strict_off", "strict_off"),
     ("retagged", "retagged"), ("other", "retagged"), ("park", "thread_not_open"),
     ("finish", "thread_not_open"), ("lead.clear", "no_lead"), ("close", "no_lead"),
 ])
@@ -223,20 +221,11 @@ def test_return_reasons_with_and_without_acknowledgement(tmp_path, change, reaso
         view = await pending(h)
         if ack:
             assert view["pending_inputs"] == [] and not view["finals_open_passes"]
-            if change == "kind_off":
-                with pytest.raises(ValueError, match="assistant_publish_tags_invalid"):
-                    await assistant(h, tags=["thread:" + h.thread])
             await assistant(h, tags=["issue"])
         else:
             assert view["pending_inputs"] == ["a"]
             key = view["classify_command"].split("--request-id ")[1].split()[0]
-            if change == "kind_off":
-                with pytest.raises(ValueError, match="assistant_classify_tags_invalid"):
-                    await classify(h, request_id=key)
-                choice = {"tags": ["none"], "none_reason": "No eligible place"}
-            else:
-                choice = {"tags": ["issue"]}
-            result = await classify(h, request_id=key, inputs={"a": choice})
+            result = await classify(h, request_id=key, inputs={"a": {"tags": ["issue"]}})
             assert result["status"] == "committed" and "delegated" not in result
             await assistant(h, reply_set=result["pass"]["reply_sets"][0]["digest"])
         notice, = await notices(h, "thread_lead_return")
@@ -253,7 +242,7 @@ def test_return_reasons_with_and_without_acknowledgement(tmp_path, change, reaso
 
 
 @pytest.mark.parametrize("change,code", [
-    ("kind_off", "thread_disabled"), ("mode_off", "thread_lead_publish_off"), ("off", "thread_lead_publish_off"),
+    ("mode_off", "thread_lead_publish_off"), ("off", "thread_lead_publish_off"),
     ("strict_off", "thread_lead_publish_off"), ("replace", "thread_lead_unverified"),
     ("lead.clear", "thread_lead_unverified"), ("close", "thread_lead_unverified"),
     ("park", "thread_lead_unverified"), ("return", "thread_reply_returned: lead_silent"),

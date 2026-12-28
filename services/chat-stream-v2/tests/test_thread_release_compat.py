@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -20,46 +19,27 @@ COMPOSITE = "fixture-host:assistant"
 SEAT = "fixture-host:v2-test"
 
 
-@pytest.mark.parametrize("mode", ["default", "enabled", "enabled_default_kinds", "disabled"])
-def test_instruction_texts_track_switch_and_match_baseline(tmp_path, mode):
+def test_instruction_texts_carry_the_tag_argument(tmp_path):
     async def body(h):
         from test_thread_publish_tags import prepare_ledger
         await prepare_ledger(h)
-        if mode != "default":
-            from test_thread_brief import OPERATOR
-            ledger = h.ledger
-            if mode == "enabled":
-                await ledger.request("setting.set", {"name": "thread.tags.kinds", "value": "goal,lane"}, OPERATOR)
-
-            async def set_required(value):
-                await ledger.request("setting.set", {"name": "thread.tags.required", "value": value}, OPERATOR)
-            await set_required("on")
-            if mode == "disabled":
-                await set_required("off")
         route = await h.route("compat")
         await h.dispatch_user(route, "compat-user")
         await h.ingest("ASSIST_TEXT", "done", "compat-final", final=True)
         notice = await h.store.submit(lambda conn: conn.execute(
             "SELECT body FROM v2_outbound_notices WHERE kind='dispatch_no_reply'").fetchone()[0])
         packet = json.loads(route["route_json"])["direct_envelope"]["wire_body"]
-        if mode == "enabled":
-            assert "--tag <goal:id, lane:id or none>" in packet
-            assert "--tag <goal:id, lane:id or none>" in notice.split("\nFinal: ", 1)[1]
-        elif mode == "enabled_default_kinds":
-            assert "--tag <goal:id, lane:id, thread:id or none>" in packet
-            assert "--tag <goal:id, lane:id, thread:id or none>" in notice.split("\nFinal: ", 1)[1]
-        else:
-            def digest(text):
-                stable = text.replace(route["dispatch_id"], "dispatch-key").replace(h.generation, "seat-generation")
-                return sha256(stable.encode()).hexdigest()
-            # Pin the packet and notice bytes when tags are optional, with generated IDs normalized.
-            assert digest(packet) == "af875bfbba2a43ce22192be69ea8ea7a7efeae6b4a4f18c0326fa2dd4236317a"
-            assert digest(notice) == "4d1fbb192d46888831c5d751991152e2b3a32325dbfffcb5ea9f509cffe51aa1"
+        from thread_tags import tag_argument
+        argument = (await h.store.read_feature(tag_argument)).strip()
+        assert argument.startswith(
+            "--tag <goal:id, lane:id, management, idea, issue, general_question, thread:id or none>")
+        assert argument in packet
+        assert argument in notice.split("\nFinal: ", 1)[1]
     run(body, strict=True)
 
 
 @contextmanager
-def daemon(root, *, filing_off=False):
+def daemon(root):
     (root / "ready.json").unlink(missing_ok=True)
     env = {key: val for key, val in os.environ.items() if not key.startswith(("PENTACLE_", "AGENT_ORCH_"))
            and key not in {"TMUX", "TMUX_PANE"}}
@@ -67,10 +47,8 @@ def daemon(root, *, filing_off=False):
                XDG_STATE_HOME=str(root / "state"), XDG_DATA_HOME=str(root / "data"),
                PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=os.pathsep.join(map(str, (SERVICE, SERVICE.parent, CLI))))
     with (root / "daemon.log").open("a") as log:
-        args = [sys.executable, str(SERVICE / "tests/helpers/owed_process.py"), str(root), "--ledger"]
-        if filing_off:
-            args.append("--filing-off")
-        child = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT)
+        child = subprocess.Popen([sys.executable, str(SERVICE / "tests/helpers/owed_process.py"), str(root), "--ledger"],
+                                 env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
             def ready():
                 assert child.poll() is None, (root / "daemon.log").read_text()
@@ -118,16 +96,7 @@ def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
         wire = wait_for_packet(tmp_path, identity)
         return wire, wire.split("dispatch_id: ", 1)[1].splitlines()[0]
 
-    with daemon(tmp_path, filing_off=True) as (state, cli):
-        wire, first = dispatch(state, "legacy")
-        assert "--tag" not in wire
-        assert cli(*publish_args(first, "legacy", "Legacy final"))["tags"] == []
-        # Filing includes the entire first-enabled second. Keep this legacy
-        # pair before that boundary on both fast and slow test runners.
-        legacy_second = int(time.time())
-        eventually(lambda: int(time.time()) > legacy_second)
-        for setting in ("thread.tags.required", "thread.filing.enabled"):
-            assert cli("thread-ledger", "setting", "set", setting, "on", "--json")["value"] == "on"
+    with daemon(tmp_path) as (state, cli):
         wire, second = dispatch(state, "tagged")
         assert "--tag" in wire
         args = publish_args(second, "tagged", "Tagged final")
@@ -146,14 +115,14 @@ def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
             "--tag", "none", "--none-reason", "No work lane applies")
         for setting in ("thread.tags.required", "thread.filing.enabled"):
             assert cli("thread-ledger", "setting", "get", setting, "--json")["value"] == "on"
-            cli("thread-ledger", "setting", "set", setting, "off", "--json")
-        assert cli("thread-ledger", "timeline", "--goal", "epic_example", "--json")["paused"]
+            refused = cli("thread-ledger", "setting", "set", setting, "off", "--json", expected=1)
+            assert refused["error_code"] == "thread_setting_retired"
+        assert cli("thread-ledger", "timeline", "--goal", "epic_example", "--json")["paused"] is False
 
 
 def test_text_publication_new_tags_and_reason_over_real_socket(tmp_path):
     with daemon(tmp_path) as (state, cli):
         cli("thread-ledger", "setting", "set", "thread.tags.required", "on", "--json")
-        cli("thread-ledger", "setting", "set", "thread.tags.kinds", "goal,lane,management,idea,issue", "--json")
         for number, targets in enumerate((
             ["management"], ["idea"], ["issue"], ["issue", "goal:epic_example"], ["none"],
         )):
@@ -201,9 +170,6 @@ def _assert_file_publication_tags(tmp_path, monkeypatch, capsys, command, target
         assert asyncio.run(operator_send(state["port"], state["credential"], "attachment-ref"))["type"] == "send.result"
         wait_for_packet(tmp_path, "attachment-ref")
         subprocess_cli("thread-ledger", "setting", "set", "thread.tags.required", "on", "--json")
-        if targets != ["none"] or reason is not None:
-            subprocess_cli("thread-ledger", "setting", "set", "thread.tags.kinds",
-                           "goal,lane,management,idea,issue", "--json")
         monkeypatch.setattr(cli, "load_config", lambda: Config(f"ws://127.0.0.1:{state['port']}", "", "fixture-host",
                                                               tmp_path / "cli-state"))
         monkeypatch.setattr("agent_orch.send_boundary.stream_token_from_env", lambda: state["token"])
@@ -278,7 +244,6 @@ def test_primary_tags_switch_does_not_apply_to_secondary_composite(tmp_path):
 
 def test_socket_direct_operator_send_is_filed_without_seat_action(tmp_path):
     with daemon(tmp_path) as (state, cli):
-        cli("thread-ledger", "setting", "set", "thread.filing.enabled", "on", "--json")
         response = asyncio.run(operator_send(state["port"], state["credential"], "direct-input", stream=SEAT))
         assert response["type"] == "send.result"
         rows = eventually(lambda: cli("thread-ledger", "timeline", "--stream", SEAT,

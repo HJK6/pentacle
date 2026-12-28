@@ -182,7 +182,6 @@ def test_no_lead_then_assigned_socket_reads_and_answers(tmp_path, monkeypatch):
         text = "  Original\n" + "Long message " * 200
         saved = await save(h, identity, text=text)
         assert (await status(h, saved))["state"] == "saved"
-        await enable(h, "off")
         server = h.server
         server.host, server.binds, server.port = "127.0.0.1", ["127.0.0.1"], 0
         assert await h.store.grant_stream_token(
@@ -255,7 +254,6 @@ def test_exact_request_history_and_restart(tmp_path, monkeypatch):
                        dict(thread_id=await opened(h, "Elsewhere")), dict(status=True)):
             with pytest.raises(VerbError):
                 await rpc(h, ANSWER, seat(h), request_id="wrong", **(answer(item, seq) | fields))
-        await enable(h, "off")
         ledger, _ = await restart(h, ledger)
         cursor, rows = {}, []
         for i in range(12):

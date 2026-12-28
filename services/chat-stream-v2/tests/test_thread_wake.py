@@ -128,7 +128,6 @@ def test_only_the_last_wake_request_restores_across_restart(tmp_path, monkeypatc
         with pytest.raises(RuntimeError, match="abort settlement"):
             await settle(h, identity, "third", abort=True)
         assert (await show(h, identity))["state"] == "open"
-        await enable(h, "off")
         await settle(h, identity, "third", "  ", drop=True)
         await restart(h, h.ledger)
         restored = await show(h, identity)
@@ -283,10 +282,6 @@ def test_rollback_legacy_replay_and_preexisting_settlement_do_not_wake(tmp_path,
                       expected_lead={"stream_id": SEAT_B, "generation": h.gen[SEAT_B]})
         assert await append(h, identity, "old") == saved
         await settle(h, identity, "old")
-        await enable(h, "off")
-        with pytest.raises(VerbError, match="thread_append_v2_disabled"):
-            await append(h, identity, "new")
-        await enable(h)
         assert (await show(h, identity))["revision"] == parked["revision"]
 
         def abort(conn):

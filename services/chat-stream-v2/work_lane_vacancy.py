@@ -1,6 +1,5 @@
 """Lane vacancies and the durable incident counter shared with thread staffing."""
 
-from functools import partial
 import json
 
 from store_work_lanes import lane_executor_conn, open_accountable_lane_conn
@@ -8,7 +7,7 @@ import thread_subscription
 
 PREFIX = "thread-help:lane-vacancy:"
 ASSIGNMENT = "thread-help:assignment:"
-desk_recipient = partial(thread_subscription._desk_recipient, filing_required=False)
+desk_recipient = thread_subscription._desk_recipient
 
 
 def _incident(conn, lane):

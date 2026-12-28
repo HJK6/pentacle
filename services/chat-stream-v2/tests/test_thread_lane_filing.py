@@ -25,8 +25,6 @@ async def home_only_setup(h):
     identity = (await command(h, "open", caller=desk, title="Synthetic thread"))["thread_id"]
     lead = await seat(h)
     await command(h, "lead.set", identity, caller=desk, stream=lead["stream_id"])
-    await rpc(h, "setting.set", name="thread.append.v2.enabled", value="on")
-    await rpc(h, "setting.set", name="thread.legacy.cutoff", value="on")
     return desk, identity, lead
 
 
@@ -36,22 +34,12 @@ def request(identity, lane, sequence):
 
 
 def test_exact_lead_and_desk_file_move_clear_with_evolution_off(tmp_path):
-    from test_thread_registry import BASE, ENABLED
-
     async def body(h):
         desk, identity, lead = await home_only_setup(h)
         initial = await rpc(h, "thread.show", lead, thread_id=identity, include_context=True)
         assert initial["filing"]["sequence"] == 0
-        await rpc(h, "setting.set", name="thread.tags.kinds", value=BASE)
-        with pytest.raises(VerbError, match="thread_disabled"):
-            await rpc(h, "thread.file", lead, **request(identity, None, 0))
-        await rpc(h, "setting.set", name="thread.tags.kinds", value=ENABLED)
         with pytest.raises(VerbError, match="thread_filing_stale"):
             await rpc(h, "thread.file", lead, **request(identity, None, False))
-        await rpc(h, "setting.set", name="thread.append.v2.enabled", value="off")
-        with pytest.raises(VerbError, match="thread_evolution_disabled"):
-            await rpc(h, "thread.file", lead, **request(identity, None, 0))
-        await rpc(h, "setting.set", name="thread.append.v2.enabled", value="on")
         first = await rpc(h, "thread.file", lead, **request(identity, LANE, 0))
         assert first["home_lane"] == LANE and first["sequence"] > 0
         assert not first["operator_override"]
@@ -559,10 +547,8 @@ def test_cli_filing_and_clear_survive_real_daemon_restart(tmp_path):
     import sqlite3
     from smoke.test_assistant_brief_socket import operator_rpc
     from test_assistant_batched_replies import COMPOSITE, daemon
-    from test_thread_registry import ENABLED
 
     with daemon(tmp_path) as (state, cli):
-        cli("thread-ledger", "setting", "set", "thread.tags.kinds", ENABLED, "--json")
         result = asyncio.run(operator_rpc(state, {"type": "thread_ledger.setting.set",
                                                   "name": "thread.append.v2.enabled", "value": "on"}))
         assert result["type"] == "thread_ledger.setting.set.ok"

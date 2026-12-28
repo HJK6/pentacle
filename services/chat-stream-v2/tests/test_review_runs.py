@@ -226,7 +226,7 @@ def test_real_dispatch_report_coverage_restart(tmp_path, case):
                     import thread_tags
                     await store.submit(lambda c: (c.executemany(
                         "INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",
-                        [(thread_tags.APPEND_V2,"on"), (thread_tags.LEGACY_CUTOFF,"on"),
+                        [(thread_tags.LEGACY_CUTOFF,"on"),
                          (thread_tags.PROTECTED_HOME,"on")]), c.commit()))
                     async def grant():
                         return await surface.recurring_review(operator_message("schedule.recurring.review",

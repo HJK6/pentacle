@@ -660,8 +660,6 @@ def _ownership_changes(conn, lane, payload, *, operation):
         raise ValueError("work_lane_accountable_thread_conflict")
     if old_owner and operation == "bind_thread":
         raise ValueError("work_lane_accountable_thread_already_bound")
-    if not old_owner and "thread" not in tags.routing_kinds(conn):
-        raise ValueError("work_lane_accountable_thread_invalid")
     _accountable_thread(conn, lane, owner)
     lead = _thread_lead(conn, owner, retained=True)
     previous = _bound_pair(lane)
@@ -1254,19 +1252,16 @@ class _WorkLanesStoreMixin:
                 from work_attendance import require_analysis_custody
                 require_analysis_custody(conn, prev, succ)
                 import thread_leads
-                from thread_tags import routing_kinds
                 # Check before question transfer and again under the binding write lock.
                 # Only the exact predecessor moves. Even a stale successor binding reserves its seat.
-                thread_id = None
-                if "thread" in routing_kinds(conn):
-                    thread_id = thread_leads.lead_thread_of(conn, predecessor)
-                    lead = _thread_lead(conn, thread_id, retained=True) if thread_id else None
-                    if lead and lead["generation"] == prev["session_generation"]:
-                        other = thread_leads.lead_thread_of(conn, successor)
-                        if other is not None and other != thread_id:
-                            raise thread_leads.ThreadLeadError("thread_lead_successor_conflict")
-                        thread_leads.require_may_take_thread(conn, successor, succ["session_generation"])
-                        validate_accountable_staffing_conn(conn, thread_id, successor, succ["session_generation"])
+                thread_id = thread_leads.lead_thread_of(conn, predecessor)
+                lead = _thread_lead(conn, thread_id, retained=True) if thread_id else None
+                if lead and lead["generation"] == prev["session_generation"]:
+                    other = thread_leads.lead_thread_of(conn, successor)
+                    if other is not None and other != thread_id:
+                        raise thread_leads.ThreadLeadError("thread_lead_successor_conflict")
+                    thread_leads.require_may_take_thread(conn, successor, succ["session_generation"])
+                    validate_accountable_staffing_conn(conn, thread_id, successor, succ["session_generation"])
                 if check_only:
                     conn.commit()
                     return []

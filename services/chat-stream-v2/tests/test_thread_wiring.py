@@ -43,7 +43,6 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
         filing = thread_filing.ThreadLedgerFiling(h.ledger)
         store = h.store
         writer, feature, slow = store.call_diag, store.feature_read_diag, store.slow_read_diag
-        await h.ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         initial = _ledger_ops(writer)
         assert await filing.tick() == (dict.fromkeys(thread_filing.SOURCES, 0) | {"answers": 0, "replies": 0, "public_receipts": 0})
         assert _ledger_ops(writer) == initial
@@ -73,7 +72,7 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
                                OPERATOR)
         await h.ledger.request("timeline", {"goal": "epic_example"}, OPERATOR)
         await h.ledger.request("tags", {"subject": "spec_completion:ledger-event"}, OPERATOR)
-        assert _ledger_ops(writer)["ThreadLedger.request.locals.mutate"] == 2
+        assert _ledger_ops(writer)["ThreadLedger.request.locals.mutate"] == 1
         assert _ledger_ops(feature).get("ThreadLedger.request.locals.operation.timeline") == 1, "missing timeline label"
         assert _ledger_ops(slow).get("ThreadLedger.request.locals.operation.tags") == 1, "missing tags label"
 
@@ -216,7 +215,8 @@ def test_unvalidated_archive_is_unknown_and_late_rebuild_timeout_keeps_entries(t
     async def body(h):
         from test_assistant_owed import ROOT, reply
         route = await h.route("input")
-        await h.composite.publish(reply(h, route, tags=["none"]), actor_stream_id=ROOT)
+        await h.composite.publish(reply(h, route, tags=["none"], none_reason="No work lane applies"),
+                                  actor_stream_id=ROOT)
         def seed(conn):
             with conn:
                 initialize_start(conn)
@@ -451,7 +451,7 @@ async def test_listener_serves_while_first_ledger_job_runs(tmp_path, monkeypatch
                 assert store.no_reply_final_suffix == ""
             else:
                 assert result["value"] == "on"
-                assert store.no_reply_final_suffix == tags.TAG_ARGUMENT
+                assert store.no_reply_final_suffix == await store.read_feature(tags.tag_argument)
                 bound = await store.open_session("fixture-host", "v2-test", provider="codex", pane_pid="1111")
                 composite = await _fixture_composite(server, store, bound["session_generation"])
                 try:
@@ -480,89 +480,6 @@ async def test_assembly_registers_every_verb_without_store():
         verb = "thread_ledger." + action
         frames = await server._dispatch(json.dumps({"type": verb, "request_id": action}))
         assert frames[0]["type"] == verb + ".error" and frames[0]["error_code"] == "internal_error"
-
-
-def test_instruction_suffix_commits_in_writer_order_and_survives_failed_set(tmp_path, monkeypatch):
-    async def body(h):
-        import sqlite3
-
-        existing = await h.route("notice-input")
-        await h.dispatch_user(existing, "notice-user")
-        native_set = tags.set_setting
-        entered, release = threading.Event(), threading.Event()
-        setting_committed, return_setting = asyncio.Event(), asyncio.Event()
-        packet_prepared, enqueue_packet = asyncio.Event(), asyncio.Event()
-
-        def hold_setting(conn, name, value, *, host=None):
-            result = native_set(conn, name, value, host=host)
-            entered.set()
-            assert release.wait(5)
-            return result
-
-        original_write = h.ledger.write
-        original_update = h.composite._update_route
-
-        async def hold_return(fn):
-            result = await original_write(fn)
-            if fn.__name__ == "mutate":
-                setting_committed.set()
-                await return_setting.wait()
-            return result
-
-        async def hold_packet_update(*args, **kwargs):
-            if kwargs.get("direct_batch"):
-                packet_prepared.set()
-                await enqueue_packet.wait()
-            return await original_update(*args, **kwargs)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(tags, "set_setting", hold_setting)
-            patch.setattr(h.ledger, "write", hold_return)
-            patch.setattr(h.composite, "_update_route", hold_packet_update)
-            route_task = asyncio.create_task(h.route("packet-after-enable"))
-            tasks = [route_task]
-            try:
-                await asyncio.wait_for(packet_prepared.wait(), 3)
-                setting = asyncio.create_task(h.ledger.request("setting.set",
-                    {"name": tags.REQUIRED, "value": "on"}, OPERATOR))
-                tasks.append(setting)
-                assert await asyncio.to_thread(entered.wait, 3)
-                notice_task = asyncio.create_task(h.ingest("ASSIST_TEXT", "done", "notice-final", final=True))
-                tasks.append(notice_task)
-                enqueue_packet.set()
-                async with asyncio.timeout(3):
-                    while h.store._queue.qsize() < 2:
-                        await asyncio.sleep(0)
-                release.set()
-                await asyncio.wait_for(setting_committed.wait(), 3)
-                await notice_task
-                route = await route_task
-                assert not setting.done()
-                body = await h.store.submit(lambda conn: conn.execute(
-                    "SELECT body FROM v2_outbound_notices WHERE notice_id=?",
-                    ("dispatch_no_reply:" + existing["dispatch_id"],)).fetchone()[0])
-                assert tags.TAG_ARGUMENT in body
-                assert tags.TAG_ARGUMENT in json.loads(route["route_json"])["direct_envelope"]["publish_command"]
-            finally:
-                enqueue_packet.set()
-                release.set()
-                return_setting.set()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        def fail_at_commit(conn):
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("CREATE TEMP TABLE ledger_parent(id INTEGER PRIMARY KEY)")
-            conn.execute("""CREATE TEMP TABLE ledger_child(id INTEGER REFERENCES ledger_parent(id)
-                DEFERRABLE INITIALLY DEFERRED)""")
-            conn.execute("""CREATE TEMP TRIGGER ledger_fail_commit AFTER UPDATE ON main.kv
-                WHEN new.k='thread.tags.required' BEGIN INSERT INTO ledger_child VALUES (1); END""")
-        await h.store.submit(fail_at_commit)
-        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
-            await h.ledger.request("setting.set", {"name": tags.REQUIRED, "value": "off"}, OPERATOR)
-        assert h.store.no_reply_final_suffix == tags.TAG_ARGUMENT
-        assert (await h.ledger.request("setting.get", {"name": tags.REQUIRED}, OPERATOR))["value"] == "on"
-
-    run(tmp_path, body)
 
 
 async def _ledger_boot(s, monkeypatch, *, fail):

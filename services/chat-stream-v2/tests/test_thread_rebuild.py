@@ -11,7 +11,6 @@ def test_rebuild_keeps_tags_and_filing_state(tmp_path):
 
     async def body(h):
         ledger = h.ledger
-        await ledger.request("setting.set", {"name": "thread.tags.kinds", "value": "goal,lane,issue"}, OPERATOR)
         route = await h.route("input")
         await h.composite.publish(reply(h, route, tags=["none"], none_reason="A documentation lane is missing"),
                                   actor_stream_id=ROOT)
@@ -35,7 +34,7 @@ def test_answer_cancels_only_the_covered_pending_notice(tmp_path):
     async def body(h):
         from store_routing import _insert_outbound_notice_conn
         from thread_ledger import rollback_wait
-        from thread_tags import TAG_ARGUMENT
+        from thread_tags import tag_argument
         await require_tags(h)
         route = await h.route("input")
         dispatch = route["dispatch_id"]
@@ -48,10 +47,10 @@ def test_answer_cancels_only_the_covered_pending_notice(tmp_path):
                              (dispatch,))
                 _insert_outbound_notice_conn(conn, notice_id="dispatch_no_reply:" + dispatch,
                     kind="dispatch_no_reply", dedupe_key=dispatch, recipient_stream_id=ROOT,
-                    tell_id="notice", body="No reply.\nFinal: agent-orch assistant publish" + TAG_ARGUMENT)
+                    tell_id="notice", body="No reply.\nFinal: agent-orch assistant publish" + tag_argument(conn))
                 _insert_outbound_notice_conn(conn, notice_id="dispatch_no_reply:unrelated",
                     kind="dispatch_no_reply", dedupe_key="unrelated", recipient_stream_id=ROOT,
-                    tell_id="other-notice", body="No reply.\nFinal: agent-orch assistant publish" + TAG_ARGUMENT)
+                    tell_id="other-notice", body="No reply.\nFinal: agent-orch assistant publish" + tag_argument(conn))
         await h.store.submit(create)
         assert await h.store.submit(pending) == {
             "dispatches": [dispatch], "notices": sorted(["dispatch_no_reply:" + dispatch, "dispatch_no_reply:unrelated"])}
@@ -195,7 +194,7 @@ def test_delivered_notice_keeps_dispatch_open_and_cancellation_closes_only_notic
     async def body(h):
         from store_routing import _insert_outbound_notice_conn
         from thread_ledger import rollback_wait
-        from thread_tags import TAG_ARGUMENT
+        from thread_tags import tag_argument
         await require_tags(h)
         route = await h.route("notified")
         dispatch = route["dispatch_id"]
@@ -204,7 +203,7 @@ def test_delivered_notice_keeps_dispatch_open_and_cancellation_closes_only_notic
             with conn:
                 _insert_outbound_notice_conn(conn, notice_id=notice, kind="dispatch_no_reply",
                     dedupe_key=notice, recipient_stream_id=ROOT, tell_id=notice,
-                    body="No reply\nFinal: agent-orch assistant publish" + TAG_ARGUMENT)
+                    body="No reply\nFinal: agent-orch assistant publish" + tag_argument(conn))
                 conn.execute("UPDATE v2_outbound_notices SET delivered_at=created_at WHERE notice_id=?", (notice,))
                 assert rollback_wait(conn) == {"dispatches": [dispatch], "notices": []}
                 conn.execute("UPDATE v2_outbound_notices SET delivered_at=NULL,terminal_at=created_at WHERE notice_id=?",
@@ -322,7 +321,8 @@ def test_rebuild_resolves_events_and_refuses_unavailable_questions(tmp_path):
     run_with_questions(tmp_path, body)
 
 
-def test_audit_counts_reached_never_tagged_messages(tmp_path):
+def test_audit_counts_reached_never_tagged_messages(tmp_path, monkeypatch):
+    import thread_tags
     from test_assistant_owed import ASSISTANT, ROOT, reply
     from test_thread_brief import OPERATOR
     from test_thread_filing import LANDING, enable_event_filing, filed_entries
@@ -331,7 +331,11 @@ def test_audit_counts_reached_never_tagged_messages(tmp_path):
     async def body(h):
         await h.store.submit(enable_event_filing)
         route = await h.route("untagged-route")
-        await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
+        native = thread_tags.validate_publication_tags
+        with monkeypatch.context() as patch:
+            # A publication saved before tagging was required carries no tags.
+            patch.setattr(thread_tags, "validate_publication_tags", lambda *a, **k: native(*a, **k | {"required": False}))
+            await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
         old_key = "publish:" + route["dispatch_id"]
         other_stream = "fixture:secondary-composite"
         await h.store.ensure_assistant_composite_projection(stream_id=other_stream)
@@ -390,7 +394,8 @@ def test_audit_counts_reached_never_tagged_messages(tmp_path):
 
         for kind, keys in (("operator_message", {"untagged-route"}), ("publication", sample | {old_key})):
             for key in keys:
-                await h.ledger.request("tag.add", {"subject": f"{kind}:{key}", "tag": "none"}, OPERATOR)
+                await h.ledger.request("tag.add", {"subject": f"{kind}:{key}", "tag": "none",
+                                                  "none_reason": "No work lane applies"}, OPERATOR)
         audit = await h.ledger.request("audit", {}, OPERATOR)
         assert audit["categories"]["never_tagged"] == {"total": 0, "by_kind": {}, "examples": []}
         assert "never_tagged 0" in audit["text"]

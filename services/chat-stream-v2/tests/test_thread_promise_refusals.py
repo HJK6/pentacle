@@ -5,7 +5,7 @@ import pytest
 from store_routing import _open_direct_dispatches_conn
 from test_advisor_rule_forward import input_row, operator
 from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, _run
-from test_assistant_owed import ASSISTANT, ROOT, auth, note, owed, reply
+from test_assistant_owed import ASSISTANT, ROOT, UNFILED, auth, note, owed, reply
 from test_thread_cutover import cutoff
 from test_thread_direct import prepare
 from test_thread_direct_home import seat
@@ -100,10 +100,10 @@ def test_historical_result_never_settles_existing_promise(tmp_path, monkeypatch,
             monkeypatch.setenv("PENTACLE_ASSISTANT_WORK_LINKS_ENABLED", "1")
             await index(h)
             await observe(h, GUIDE, "completed")
-        fields = {"owes_spec": GUIDE} if linked else {}
+        fields = ({"owes_spec": GUIDE} if linked else {}) | UNFILED
         first = await h.composite.publish(reply(h, source, owes="Send the result", **fields), actor_stream_id=ROOT)
         oid = first["owed_id"]
-        publication = await h.composite.publish(note(h, "past-result", ref="owed:" + oid), actor_stream_id=ROOT)
+        publication = await h.composite.publish(note(h, "past-result", ref="owed:" + oid, **UNFILED), actor_stream_id=ROOT)
         assert publication["event_id"]
 
         monkeypatch.setenv(SWITCH, "1")

@@ -1,7 +1,7 @@
 """Explicit, dated follow-ups use the normal thread writer and the existing due pass."""
 import pytest
 
-from test_assistant_owed import ROOT, reply, owed
+from test_assistant_owed import ROOT, UNFILED, reply, owed
 from test_owed_followup import setup, tick, notices as all_notices, deliver_notices
 from test_thread_leads import NEXT, seat
 from test_thread_posts import prepare
@@ -148,7 +148,7 @@ def test_dated_adoption_atomic_replay_and_pause(tmp_path, monkeypatch, landed):
 
     async def body(h):
         clock = setup(h)
-        request = reply(h, await h.route("old"), owes="Send the build")
+        request = reply(h, await h.route("old"), owes="Send the build", **UNFILED)
         first = await h.composite.publish(request, actor_stream_id=ROOT)
         oid = first["owed_id"]
         task = await remind(h, "task", at="+1h")
@@ -159,7 +159,7 @@ def test_dated_adoption_atomic_replay_and_pause(tmp_path, monkeypatch, landed):
         assert blocked["blocked"] == [oid] and blocked["tasks"] == 1
         assert not await notices(h)
         due = "2034-01-01T10:00:00Z"
-        progress = dict(note(h, "progress", ref="owed:" + oid), message=f"{oid} {due}")
+        progress = dict(note(h, "progress", ref="owed:" + oid, **UNFILED), message=f"{oid} {due}")
         await h.composite.publish(progress, actor_stream_id=ROOT)
         assert (await h.composite.publish(progress, actor_stream_id=ROOT))["duplicate"]
         def set_home(conn):
@@ -246,11 +246,9 @@ def test_enablement_alone_cannot_start_writers(tmp_path, monkeypatch):
 @pytest.mark.retired_evolution_path
 def test_deferred_promise_recovers_without_rehoming(tmp_path, monkeypatch, retain):
     from test_thread_lifecycle import decision
-    from test_thread_record import enable
     monkeypatch.setenv(SWITCH, "1")
 
     async def body(h):
-        await enable(h, "off")
         clock = await start(h)
         first = await post(h, "check", owes="Link", owes_due="+1h")
         oid = first["owed_id"]
@@ -271,9 +269,10 @@ def test_deferred_promise_recovers_without_rehoming(tmp_path, monkeypatch, retai
         import thread_leads
         retained = await h.store.submit(lambda c: thread_leads.current_assignment(c, h.thread, settling=True)
                                         if hasattr(thread_leads, "current_assignment") else None)
-        assert bool(retained) == retain
-        if retained:
-            assert (await pending(h))[0]["overdue"]
+        # A scheduled deferral retains its lead whether or not the thread is filed.
+        assert retained
+        assert (await pending(h))[0]["overdue"]
+        if retain:
             for scope in (dict(lane=LANE), dict(goal=GOAL)):
                 summary = await h.ledger.request("brief", scope, h.lead)
                 assert oid in summary["text"] and "Overdue" in summary["text"]
@@ -281,12 +280,12 @@ def test_deferred_promise_recovers_without_rehoming(tmp_path, monkeypatch, retai
                 await h.ledger.request("brief", dict(goal=GOAL + "-unrelated"), h.lead)
             with pytest.raises(ValueError):
                 await h.ledger.request("brief", dict(lane=LANE), dict(h.lead, session_generation="wrong"))
-            with pytest.raises(ValueError):
-                await command(h, "show", h.thread, caller=dict(h.lead, session_generation="wrong"))
-            with pytest.raises(ValueError):
-                await post(h, "deferred", closes=[oid], expected_revision=1)
+        with pytest.raises(ValueError):
+            await command(h, "show", h.thread, caller=dict(h.lead, session_generation="wrong"))
+        with pytest.raises(ValueError):
+            await post(h, "deferred", closes=[oid], expected_revision=1)
         queued = await notices(h)
-        assert [r["recipient_stream_id"] for r in queued] == ([retained["stream_id"]] if retained else [])
+        assert [r["recipient_stream_id"] for r in queued] == [retained["stream_id"]]
         assert (await command(h, "review"))["overdue"] == [
             dict(owed_id=oid, due_at=first["next_check_in"], thread_id=h.thread)]
         with pytest.raises(ValueError):
@@ -468,7 +467,8 @@ def test_verified_desk_replacement_keeps_author_and_due_marker(tmp_path, monkeyp
     async def body(h):
         clock = setup(h)
         source = await h.route("source")
-        opening = note(h, "opening", ref="message:" + source["input_identity"], owes="Link", owes_due="+1h")
+        opening = note(h, "opening", ref="message:" + source["input_identity"], owes="Link", owes_due="+1h",
+                       **UNFILED)
         result = await h.composite.publish(opening, actor_stream_id=ROOT)
         oid = result["owed_id"]
         clock.at(result["next_check_in"])
@@ -489,7 +489,7 @@ def test_verified_desk_replacement_keeps_author_and_due_marker(tmp_path, monkeyp
         assert shown["item"]["overdue"] and shown["item"]["actor_stream_id"] == ROOT
         section = await Brief(h.store, h.composite).owed(await h.composite.binding(), clock())
         assert oid in str(section) and "Overdue" in str(section)
-        delivery = note(h, "sent", ref="owed:" + oid, closes=[oid], expected_revision=1)
+        delivery = note(h, "sent", ref="owed:" + oid, closes=[oid], expected_revision=1, **UNFILED)
         with pytest.raises(ValueError):
             await h.composite.publish(delivery, actor_stream_id=ROOT)
         delivery["_auth_context"] = replacement

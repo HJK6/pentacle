@@ -29,8 +29,8 @@ async def opened(h, title="Notes"):
     return (await rpc(h, "thread.open", desk, title=title))["thread_id"]
 
 
-async def enable(h, value="on"):
-    await rpc(h, "setting.set", name=SETTING, value=value)
+async def enable(h):
+    await rpc(h, "setting.set", name=SETTING, value="on")
 
 
 async def show(h, identity, **args):
@@ -43,25 +43,19 @@ def test_agentless_admission(tmp_path, monkeypatch):
 
     async def journey(h):
         ledger, _ = await prepare(h)
-        await enable(h, "off")
         identity = await opened(h)
         args = dict(thread_id=identity, request_id="first", input="  Original\n" + "full text " * 64)
         lookup = dict(thread_id=identity, original_request_id="first", request_id="lookup")
         legacy = await show(h, identity)
         assert legacy["append_protocol"] == "composite_v1" and legacy["append_target"] is None
         assert "pending_protocol" not in legacy
-        opted = await show(h, identity, append_protocol="composite_v2")
-        assert opted["pending_protocol"] == "composite_v2" and opted["append_protocol"] != "composite_v2"
         with pytest.raises(VerbError, match="thread_public_append_stale_lead"):
             await rpc(h, "thread.append.v1", **args, expected_lead={
                 "stream_id": SEAT_B, "generation": h.gen[SEAT_B],
             })
-        with pytest.raises(VerbError, match="thread_append_v2_disabled"):
-            await rpc(h, APPEND, **args)
         assert await rpc(h, STATUS, **lookup) == {
             "type": "thread_ledger.thread.append.status.v2.ok", **lookup, "state": "unknown",
         }
-        await enable(h)
         assert (await show(h, identity))["append_protocol"] == "composite_v1"
         detail = await show(h, identity, append_protocol="composite_v2")
         assert detail["append_protocol"] == "composite_v2" and detail["append_target"] is None
@@ -151,13 +145,10 @@ def test_immutable_request_and_current_access(tmp_path, monkeypatch):
         assert (await show(h, other, append_protocol="composite_v2"))["append_protocol"] != "composite_v2"
         with pytest.raises(VerbError, match="thread_transition_invalid"):
             await rpc(h, APPEND, **dict(args, thread_id=other, request_id="closed"))
-        await enable(h, "off")
         assert (await show(h, identity, append_protocol="composite_v2"))["pending_protocol"] == "composite_v2"
         assert await rpc(h, APPEND, **args) == saved
         assert (await rpc(h, STATUS, **check))["state"] == "saved"
         assert len((await rpc(h, PENDING, thread_id=identity, request_id="read"))["pending"]) == 1
-        with pytest.raises(VerbError, match="thread_append_v2_disabled"):
-            await rpc(h, APPEND, **dict(args, thread_id=other, request_id="disabled"))
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -298,7 +289,6 @@ def test_cross_client_recovery(tmp_path, monkeypatch):
                     denied = await phone("thread_ledger." + action, "revoked-" + action, **fields)
                     assert "unauthorized" in denied["error_code"], denied
             async with _socket(url, credential=desktop) as web:
-                await enable(h, "off")
                 status = await web("thread_ledger." + STATUS, "lookup", thread_id=identity, original_request_id="phone")
                 assert status["state"] == "saved" and status["dispatch_id"] == second["dispatch_id"]
                 page = await web("thread_ledger." + PENDING, "read", thread_id=identity)

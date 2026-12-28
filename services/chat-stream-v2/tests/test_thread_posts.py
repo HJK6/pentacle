@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from main import assemble_sessions
-from test_assistant_owed import ASSISTANT, ROOT, note, reply
+from test_assistant_owed import ASSISTANT, ROOT, UNFILED, note, reply
 from test_lifecycle_authority import IdleTmux
 from test_thread_leads import NEXT, OTHER, close, seat
 from test_thread_post_wire import mode, snapshot
 from test_thread_publish_tags import run
-from test_thread_registry import BASE, ENABLED, command, configure, opened, timeline
+from test_thread_registry import command, configure, opened, timeline
 
 
 async def prepare(h):
@@ -27,7 +27,7 @@ async def post(h, key="same", text="A milestone", *, status=False):
 
 
 async def proactive(h, key, text):
-    message = note(h, key, ref="message:source") | {"message": text}
+    message = note(h, key, ref="message:source", **UNFILED) | {"message": text}
     return await h.composite.publish(message, actor_stream_id=ROOT)
 
 
@@ -67,16 +67,15 @@ def test_strict_publication_still_compares_desk_text_under_lead_key(tmp_path, se
 
 
 @pytest.mark.parametrize("setting", ["post", "off"])
-@pytest.mark.parametrize("kinds", [BASE, ENABLED])
-def test_desk_publications_keep_their_original_shapes(tmp_path, setting, kinds):
+def test_desk_publications_keep_their_original_shapes(tmp_path, setting):
     async def body(h):
-        await configure(h, kinds)
         await mode(h, setting)
         route = await h.route("source")
         dispatch = route["dispatch_id"]
         for request, key, selected, identity, state in [
-            (note(h, "notice", ref="message:source"), "notice", "", None, {"note_type": "result", "ref": "message:source"}),
-            (reply(h, route), "publish:" + dispatch, dispatch, "source", {"response_state": "final"}),
+            (note(h, "notice", ref="message:source", **UNFILED), "notice", "", None,
+             {"note_type": "result", "ref": "message:source"}),
+            (reply(h, route, **UNFILED), "publish:" + dispatch, dispatch, "source", {"response_state": "final"}),
         ]:
             result = await h.composite.publish(request, actor_stream_id=ROOT)
             assert not result["duplicate"] and result["publication_key"] == key

@@ -23,8 +23,7 @@ def _operator(ledger, auth):
 
 def available(conn, ledger, auth):
     """Advertise only on an eligible overview. Admission repeats these checks."""
-    if (not ledger.composite_stream or tags.setting(conn, tags.APPEND_V2) != "on"
-            or tags.setting(conn, tags.FILING) != "on"):
+    if not ledger.composite_stream:
         return False
     try:
         registry.require_enabled(conn)
@@ -130,8 +129,6 @@ def _open(conn, ledger, auth, actor, parent, key, body, linked_from=None):
         if not is_start(record.lookup(conn, key), parent, identity):
             raise ValueError(composite.CONFLICT)
     else:
-        if tags.setting(conn, tags.APPEND_V2) != "on":
-            raise ValueError("thread_append_v2_disabled")
         if composite.route(conn, key):
             raise ValueError(composite.CONFLICT)
         title = " ".join(body.split())[:160] or "Image"
