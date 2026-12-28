@@ -222,7 +222,7 @@ export function parseQuestionCard(
   if (isSecretView) {
     if (!keys(raw, ['v', 'kind', 'subkind', 'secret_view']) || !secretView(raw.secret_view)
         || question.response_mode !== 'single_choice' || !Array.isArray(question.options) || options.length !== 1) return null;
-    const decline = options[0] as Obj;
+    const decline = options[0] as unknown as Obj;
     if (!keys(decline, ['label', 'value']) || decline.value !== 'not_shown' || decline.label !== 'Don’t show') return null;
     return raw as unknown as PentacleQuestionCard;
   }
