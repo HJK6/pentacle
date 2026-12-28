@@ -510,24 +510,32 @@ def _matches_reservation(row, reservation):
 
 
 def timeline_reader(conn, ledger, identity, auth):
-    """Prove the whole audience once for this operator read. No proof is reused for sending."""
+    """Prove the whole audience once for this operator read. No proof is reused for sending.
+
+    Returns the reader of filed texts and the turns of the agents that led the thread."""
+    from thread_turns import Turns
+
     thread_direct.operator(auth)
     sources = _public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
     # Only the survivor of a merge shows its members.
     members = set(sources) if sources[0] == identity else {identity}
     absorbed = members - {identity}
     combined = len(members) > 1
+    turns = Turns(conn, members)
 
     def read(row):
         subject = row["subject_kind"], row["subject_stream"], row["subject_id"]
         links = tags.live_tags(conn, subject)
+        if not links:
+            return turns.text(row)
         if len(links) != 1 or links[0][0] != "thread" or links[0][1] not in members:
             return None
         filed = links[0][1]
-        return _timeline_body(conn, filed, row, native_only=filed != identity,
+        body = _timeline_body(conn, filed, row, native_only=filed != identity,
                               absorbed=absorbed if filed == identity else (), combined=combined)
+        return turns.text(row) if body is None else body
 
-    return read
+    return read, turns
 
 
 def _plus_history_source(conn, chat, birth):
@@ -727,8 +735,19 @@ def _plus_input(conn, chat, key, *, answered_in=None, filed_in=None, combined=Fa
             or not str(claim["actor_stream_id"]).startswith("operator:") or not claim["receipt_id"]):
         return None
     birth, generation = _send_lifecycle_marker(_send_metadata(claim) or {}) or (None, None)
-    if (generation != chat["generation"] or not birth or answered_in not in (None, birth)
-            or not (source := _plus_history_source(conn, chat, birth))
+    if generation != chat["generation"] or not birth or answered_in not in (None, birth):
+        return None
+    # The admission stamp names the assignment that took this message. It outlives the session.
+    stamp = (_send_metadata(claim) or {}).get("_registered_chat")
+    if (isinstance(stamp, dict) and all(stamp.get(k) == v for k, v in dict(
+            stream_id=stream, generation=generation, thread_id=chat["thread_id"], registration=chat["spawn_key"]).items())
+            and conn.execute("""SELECT 1 FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
+                WHERE e.thread_id=? AND e.sequence=? AND l.lead_stream_id=? AND l.lead_generation=?""",
+                (chat["thread_id"], stamp.get("assignment_sequence"), stream, generation)).fetchone()):
+        from thread_turns import readable
+        if not readable(conn, chat["thread_id"], stream, generation):
+            return None
+    elif (not (source := _plus_history_source(conn, chat, birth))
             or _protected(dict(source)) or _is_composite(dict(source))):
         return None
     if combined:

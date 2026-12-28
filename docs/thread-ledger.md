@@ -416,6 +416,22 @@ shown the same way, for display only: the read names no question, writes
 nothing and settles nothing. Any native final, member or declaration for
 that turn leaves the reply to its own proof.
 
+The thread owns its history. For a thread that the operator opened, the
+filing pass files every main-line text of the agent that leads it, interim
+and final, once and with its assignment and exact run in `v2_thread_turns`.
+It does so only while the run, its time inside the assignment and its
+visibility can be proved. Existing threads are filed by the same pass from
+the start of each assignment, and a repeat adds nothing. What cannot be
+proved is not filed. `audit` counts it per assignment as `withheld` or
+`unproven`. The operator's timeline adds these turns to its stored entries
+with the same key, limit and full text. A run that is hidden or protected
+later is withheld again, also after another run takes its name. Seats and the
+desk never read them. The live Chat
+keeps showing its own transcript until it gives way. An answer that is also
+filed the ordinary way follows its tags and appears once. A message that the
+operator sent to a registered Chat is read in full by its admission stamp,
+also after that session has closed.
+
 Each of the operator's devices has its own credential. A full timeline read
 returns the same text of an ordinary thread to every unscoped operator
 credential, whichever device opened the thread or sent the message. Scoped

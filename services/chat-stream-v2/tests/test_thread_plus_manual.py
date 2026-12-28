@@ -42,6 +42,18 @@ def previews(page):
     assert not any(end in json.dumps(page) for end in ("END-FIRST", "END-ANSWER", "Critical last line."))
 
 
+async def keeps_its_turns(client, tid, sid, answer, *, message=True):
+    """The answer was filed while its run could be proved. Later damage, or another run of that name, takes nothing."""
+    page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+    full_native(page, sid, str(answer), REPLY)
+    if message:
+        full_native(page, sid, "first", FIRST)
+    else:
+        # The filed message itself points at the wrong receipt.
+        assert not any(row.get("full_text") for row in page["entries"] if row["subject_id"] == "first")
+        assert "END-FIRST" not in json.dumps(page)
+
+
 async def deny_unverified(h, client, tid, sid, answer, case):
     if case == "moved":
         other = await opened(h, "Unrelated thread")
@@ -68,11 +80,13 @@ async def deny_unverified(h, client, tid, sid, answer, case):
                     conn.execute("""UPDATE v2_thread_entries SET pointer_json=json_set(pointer_json,'$.session_created_at','other')
                         WHERE subject_kind='direct_reply' AND subject_stream=?""", (sid,))
         await h.store.submit(corrupt)
-    options = {"kind": "direct_reply"} if case == "reply-pointer" else {}
-    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True, **options))
+    if case == "hidden" and (await h.store.fetch_session(*sid.split(":")))["status"] == "closed":
+        previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
+        return
+    await keeps_its_turns(client, tid, sid, answer, message=case != "pointer")
 
 
-async def deny_retained(h, ledger, client, tid, sid, monkeypatch, case):
+async def deny_retained(h, ledger, client, tid, sid, answer, monkeypatch, case):
     """Damage one piece of the archived newest generation's evidence."""
     def damage(conn):
         import sqlite3
@@ -107,7 +121,10 @@ async def deny_retained(h, ledger, client, tid, sid, monkeypatch, case):
     if case == "protected":
         monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "reserved")
     await ledger.write(damage)
-    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
+    if case == "detached":
+        previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
+    else:
+        await keeps_its_turns(client, tid, sid, answer)
     await assert_open(client, tid)
 
 
@@ -489,7 +506,10 @@ def _manual_plus(tmp_path, monkeypatch, case, *, cleared=False):
                 return
             if case == "unlinked":
                 await rpc(h, "tag.remove", subject="direct_message:first", stream=sid, tag="thread:" + tid)
-                previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True, kind="direct_reply"))
+                # The message was taken off the thread. The answer is still its agent's turn.
+                page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+                assert not any(row["subject_id"] == "first" for row in page["entries"])
+                full_native(page, sid, str(answer), REPLY)
                 return
             if case in {"moved", "hidden", "generation", "pointer", "reply-pointer"}:
                 return await deny_unverified(h, client, tid, sid, answer, case)
@@ -513,12 +533,12 @@ def _manual_plus(tmp_path, monkeypatch, case, *, cleared=False):
                         with conn:
                             conn.execute("DELETE FROM v2_session_generation_history WHERE generation=?", (old["generation"],))
                     await h.store.submit(lose_history)
-                    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
+                    await keeps_its_turns(client, tid, sid, answer)
                     return
                 if case == "resume-protected":
                     monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "reserved")
                     await h.store.update_session(*sid.split(":"), role="reserved")
-                    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
+                    await keeps_its_turns(client, tid, sid, answer)
                     return
                 if case.startswith("resume-retained"):
                     await close_newest(h, pane, sid, same_second=case == "resume-retained-same-second")
@@ -529,7 +549,7 @@ def _manual_plus(tmp_path, monkeypatch, case, *, cleared=False):
                     if case == "resume-retained-both":
                         await restore_live_copy(ledger, sid)
                     elif case not in {"resume-retained", "resume-retained-later"}:
-                        return await deny_retained(h, ledger, client, tid, sid, monkeypatch,
+                        return await deny_retained(h, ledger, client, tid, sid, answer, monkeypatch,
                                                    case.removeprefix("resume-retained-"))
                 if case == "resume-reply":
                     full_native(await client.rpc("thread_ledger.timeline", thread=tid, full=True,
@@ -606,7 +626,7 @@ def file_before_links(conn, sid, tid, answer, keys, block, *, floor):
                                   "other-final", "orphan-member", "declared",
                                   "other-birth", "other-sender", "unconfirmed"])
 def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior):
-    """A filed reply is read in full. One filed before native links needs the filer's own rule."""
+    """Every answer is read in full as the agent's turn. Only a proven link names its question."""
     copied = case in {"other-birth", "other-sender", "unconfirmed"}
     blocked = copied or case in {"other-final", "orphan-member", "declared"}
     if blocked and not prior or copied and prior == "floor":
@@ -711,15 +731,12 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
             # A thread rename can have the same sequence number as the native answer.
             replies = [r for r in page["entries"] if r["subject_kind"] == "direct_reply"
                        and r["subject_stream"] == sid and r["subject_id"] == str(answer)]
-            if unlinked:
-                assert not replies and "END-ANSWER" not in json.dumps(page)
-                return
             row, = replies
             assert row["entry_kind"] == "direct_reply"
-            if blocked:
-                assert not row.get("full_text") and "END-ANSWER" not in json.dumps(page)
-            else:
-                full_native(page, sid, str(answer), REPLY)
+            full_native(page, sid, str(answer), REPLY)
+            if unlinked or blocked:
+                # It is the agent's turn. Nothing claims which question it answered.
+                assert "reply_to_message_ids" not in row
             if case == "two-questions" and not prior:
                 assert row["reply_to_message_ids"] == keys
             if prior and case in {"other-input", "two-questions"}:

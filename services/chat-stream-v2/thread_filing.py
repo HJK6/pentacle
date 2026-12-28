@@ -17,6 +17,7 @@ import thread_direct
 import thread_public_append
 import thread_composite
 import thread_turn_boundary
+import thread_turns
 from receipt_proof import find_bound_event
 from store_work_index import effective_membership_ids_conn
 from thread_placement import ASSIGNMENT
@@ -1059,6 +1060,10 @@ class ThreadLedgerFiling:
                     checked[source] = await self._ask_source(source)
                 except Exception:
                     log.exception("subsystem=thread_filing source=%s action=page_failed", source)
+            try:
+                await thread_turns.tick(self.ledger)
+            except Exception:
+                log.exception("subsystem=thread_filing source=turns action=page_failed")
             try:
                 await self._ask_chat_changes()
             except Exception:

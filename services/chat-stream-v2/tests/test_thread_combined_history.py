@@ -158,7 +158,7 @@ def test_combined_history(tmp_path, monkeypatch, reverse, case):
             page = await read()
             assert page.get("type") == "thread_ledger.timeline.ok", page
             for key, text in turns.items():
-                if case in ("denied", "missing") or (case in ("generation", "wrong-source") and key[0] == sid):
+                if case in ("denied", "missing") or (case == "wrong-source" and key == (sid, "forest")):
                     row, = [r for r in page["entries"] if (r["subject_stream"], r["subject_id"]) == key]
                     assert not row.get("full_text") and row["opening_words"] == rows[key]["opening_words"]
                     assert text.split()[-1] not in json.dumps(page)
@@ -226,8 +226,9 @@ def test_combined_proof_conflicts(tmp_path, monkeypatch, reverse, change):
             for key, original in rows.items():
                 exact = await client.rpc("thread_ledger.timeline", thread=target, full=True,
                                          limit=1, anchor_key=timeline_key(original))
-                visible = (key[0] != sid or change == "unstamped"
-                           or change.startswith("member-") and original["subject_kind"] == "direct_message")
+                # A conflicting receipt closes the message. The answer stays readable as the agent's own turn.
+                visible = (key[0] != sid or change == "unstamped" or change.startswith("member-")
+                           or original["subject_kind"] == "direct_reply")
                 item, = [r for r in page["entries"] if (r["subject_stream"], r["subject_id"]) == key]
                 assert item["opening_words"] == original["opening_words"]
                 facts = [fact for fact in status["events"] + status["current"]["decisions"]

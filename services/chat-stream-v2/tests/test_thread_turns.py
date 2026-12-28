@@ -1,0 +1,326 @@
+"""The thread shows every turn of whichever agent led it, in full and in order, after any change of agent."""
+import time
+
+import pytest
+
+import test_send_semantics
+from claude_jsonl_norm import normalize_claude_jsonl_record
+from store import Store
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+from test_send_semantics import HOST
+from test_thread_direct import OPERATOR, install_transcript
+from test_thread_plus_manual import Pane, seat, show
+from test_thread_record import rpc
+from test_thread_registry import command
+from test_thread_spawn import SPAWN, SpawnCtl, _native_machine, choice, clients, enable, operator, prepare
+import thread_tags as tags
+
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+LONG = " and one more reason" * 20
+
+
+async def says(h, stream, text, key, *, role="assistant", final=True, model=None, at=None, **raw):
+    host, name = stream.split(":", 1)
+    event, = normalize_claude_jsonl_record({
+        "type": role, "sessionId": "native-" + name, "uuid": key, "timestamp": at or tags.timestamp(), **raw,
+        "message": {"role": role, "content": [{"type": "text", "text": text}],
+                    **({"model": model} if model else {}),
+                    **({"stop_reason": "end_turn" if final else "tool_use"} if role == "assistant" else {})},
+    }, host=host, session_name=name)
+    return await h.store.append_session_event(stream, event, identity=key, limit=1000)
+
+
+def spoken(page):
+    return [(row["subject_stream"], row["text"]) for row in reversed(page["entries"])
+            if row["subject_kind"] in ("direct_message", "direct_reply", "operator_message")]
+
+
+def journey(tmp_path, monkeypatch, body, *, timed=False):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "turns.db")))
+
+    async def run(h):
+        ledger, filing = await prepare(h)
+        h.composite.thread_ledger = ledger
+        ctl = SpawnCtl(h.store, h.sessions, tmux=Pane(), machine=_native_machine(tmp_path))
+        monkeypatch.setattr(h.server, "spawnctl", ctl)
+        monkeypatch.setattr(h.sessions, "tmux", ctl.tmux)
+        async with clients(h, tmp_path) as devices, operator(h, devices[1][1]) as client:
+            await enable(h)
+            first = await client.rpc(SPAWN, request_id="open", **choice())
+            old = first["chat"]["stream_id"]
+            install_transcript(h, monkeypatch)
+            said = []
+
+            async def ask(key, text):
+                if timed:
+                    time.sleep(1.05)
+                sent = await client.rpc("send", to_stream_id=old, request_id=key, optimistic_id=key, text=text)
+                assert sent["submission_confirmed"], sent
+                if timed:
+                    time.sleep(1.05)  # A sent message is filed under its full second.
+                said.append((old, text))
+
+            async def answer(stream, text, key, **options):
+                await says(h, stream, text, key, **options)
+                said.append((stream, text))
+
+            # An answer can come before the final one, and other agents write in between.
+            await ask("first", "Is the map ready?" + LONG)
+            await answer(old, "Yes, apart from the legend." + LONG, "interim", final=False)
+            await says(h, old, "Report from another agent.", "peer", role="user")
+            await answer(old, "The legend is ready now." + LONG, "final")
+            await ask("second", "Send it to print.")
+            await says(h, old, "Private reasoning", "side", isSidechain=True)
+            for _ in range(2):
+                await filing.tick()
+
+            async def hand_over():
+                target = await h.sessions.open(HOST, "successor", provider="claude", pane_status="pane_alive",
+                                               bootstrap_state="ready", handoff_from_stream_id=old)
+                result = await ctl._finish_handoff({"handoff_from_stream_id": old}, HOST + ":successor")
+                assert result["state"] == "complete", result
+                return dict(stream_id=HOST + ":successor", generation=target["session_generation"])
+
+            async def read(file=True, **options):
+                if file:
+                    await filing.tick()
+                page = await client.rpc("thread_ledger.timeline", thread=first["thread_id"], full=True, **options)
+                assert page["type"] == "thread_ledger.timeline.ok", page
+                if page["entries"]:
+                    last = page["entries"][-1]
+                    assert page["next_key"] == [last[k] for k in ("happened_at", "subject_id", "subject_kind", "subject_stream")]
+                return page
+
+            h.first, h.said, h.answer, h.filing = first, said, answer, filing
+            await body(h, client, read, hand_over)
+
+    _run(tmp_path, run, front_desk=True)
+
+
+def test_every_turn_stays_after_an_account_handoff(tmp_path, monkeypatch):
+    async def body(h, client, read, hand_over):
+        tid, old = h.first["thread_id"], h.first["chat"]["stream_id"]
+        # The live Chat shows its own transcript. The thread adds no second copy.
+        assert not any(row["subject_id"] and row.get("full_text") for row in (await read())["entries"]
+                       if row["subject_kind"] == "direct_reply")
+        lead = await hand_over()
+        await says(h, old, "A stray line after the change", "stray")
+        await h.answer(lead["stream_id"], "I sent it to print." + LONG, "new-final")
+        detail = await show(client, tid)
+        assert detail["lead"] == lead and "chat" not in detail
+        assert spoken(await read()) == h.said
+
+        # The same answers, no matter how small the pages are. Nothing repeats and nothing is missing.
+        found, key = [], None
+        while True:
+            page = await read(limit=2, **({"after_key": key} if key else {}))
+            found = spoken(page) + found
+            if not page["has_more"]:
+                break
+            key = page["next_key"]
+        assert found == h.said
+        assert [text for _, text in spoken(await read(kind="direct_reply"))] == [
+            text for stream, text in h.said if text.startswith(("Yes", "The legend", "I sent"))]
+        compact = await client.rpc("thread_ledger.timeline", thread=tid)
+        assert not any("text" in row or row.get("full_text") for row in compact["entries"])
+
+        # A second change of agent adds the next period and keeps the earlier ones.
+        await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
+        await says(h, lead["stream_id"], "No longer in charge", "late")
+        await h.answer(SEAT_B, "The print arrived.", "third")
+        assert spoken(await read()) == h.said
+        await command(h, "lead.clear", tid, caller=seat(h, SEAT_A))
+        assert spoken(await read()) == h.said
+
+    journey(tmp_path, monkeypatch, body, timed=True)
+
+
+@pytest.mark.parametrize("case", ["standing", "desk", "seat", "hidden", "no-opening"])
+def test_turns_keep_the_audience_and_visibility_rules(tmp_path, monkeypatch, case):
+    async def body(h, client, read, hand_over):
+        tid, old = h.first["thread_id"], h.first["chat"]["stream_id"]
+        lead = await hand_over()
+        await h.answer(lead["stream_id"], "I sent it to print.", "new-final")
+        if case == "desk":
+            page = await rpc(h, "timeline", seat(h, SEAT_A), thread=tid, full=True)
+        elif case == "seat":
+            h.gen[lead["stream_id"]] = lead["generation"]
+            page = await rpc(h, "timeline", seat(h, lead["stream_id"]), thread=tid, full=True)
+        else:
+            if case == "standing":
+                h.ledger.public_append_standing_checker = lambda conn, source: source == tid
+            elif case == "hidden":
+                await h.store.update_session(*lead["stream_id"].split(":"), visibility="hidden")
+            elif case == "no-opening":
+                def forget(conn):
+                    with conn:
+                        conn.execute("DELETE FROM v2_thread_chats WHERE thread_id=?", (tid,))
+                await h.store.submit(forget)
+            page = await read()
+        shown = {(row["subject_stream"], row["text"]) for row in page["entries"] if row.get("full_text")
+                 and row["subject_kind"].startswith("direct_")}
+        assert shown == ({turn for turn in h.said if turn[0] == old} if case == "hidden" else set())
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def keys(page):
+    return [(row["subject_kind"], row["subject_stream"], row["subject_id"]) for row in page["entries"]]
+
+
+def texts(page):
+    return [row["text"] for row in reversed(page["entries"]) if row["subject_kind"] == "direct_reply"]
+
+
+async def periods(h):
+    return {row["stream_id"]: row for row in (await h.ledger.request("audit", {}, OPERATOR))["agent_turns"]}
+
+
+async def reuse_name(h, stream, **fields):
+    """Another run takes the name of a closed agent."""
+    host, name = stream.split(":")
+    row = await h.store.fetch_session(host, name)
+    if row["status"] == "open":
+        await h.store.mark_closed(host, name, closed_at=tags.timestamp(), pane_status="pane_dead",
+                                  expected_generation=row["session_generation"])
+    time.sleep(1.05)
+    await h.sessions.open(host, name, provider="claude", pane_status="pane_alive", **fields)
+    await h.sessions.refresh()
+
+
+@pytest.mark.parametrize("veto", [dict(visibility="hidden"), dict(role="reserved")])
+@pytest.mark.parametrize("when", ["before-filing", "after-filing", "hidden-then-reused", "earlier-run", "later-run"])
+def test_visibility_belongs_to_the_exact_run(tmp_path, monkeypatch, veto, when):
+    if "role" in veto:
+        monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "reserved")
+
+    async def body(h, client, read, hand_over):
+        lead = await hand_over()
+        stream = lead["stream_id"]
+        await h.answer(stream, "From the first run.", "one")
+        shown = ["From the first run."]
+        if when == "before-filing":
+            await h.store.update_session(*stream.split(":"), **veto)
+            shown = []
+        elif when == "after-filing":
+            assert texts(await read())[-1:] == shown
+            await h.store.update_session(*stream.split(":"), **veto)
+            shown = []
+        elif when == "hidden-then-reused":
+            assert texts(await read())[-1:] == shown
+            await h.store.update_session(*stream.split(":"), **veto)
+            assert not any(text in shown for text in texts(await read()))
+            await reuse_name(h, stream)
+            shown = []
+        elif when == "earlier-run":
+            # The veto was real while this run existed. A visible run under the same name proves nothing about it.
+            await h.store.update_session(*stream.split(":"), **veto)
+            await reuse_name(h, stream)
+            shown = []
+        else:
+            # What was proved for this run stays, whatever takes the name later.
+            assert texts(await read())[-1:] == shown
+            await reuse_name(h, stream, **veto)
+        assert [text for text in texts(await read()) if text.startswith("From")] == shown
+        compact = await client.rpc("thread_ledger.timeline", thread=h.first["thread_id"])
+        assert any("From the first" in row["opening_words"] for row in compact["entries"]) is bool(shown)
+        period = (await periods(h))[stream]
+        assert (period["filed"], bool(period["withheld"]), bool(period["unproven"])) == {
+            "before-filing": (0, True, False), "after-filing": (1, False, False), "hidden-then-reused": (1, False, False),
+            "earlier-run": (0, False, True), "later-run": (1, False, False)}[when]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_a_turn_less_than_a_millisecond_from_a_change_keeps_its_agent(tmp_path, monkeypatch):
+    async def body(h, client, read, hand_over):
+        tid, lead = h.first["thread_id"], await hand_over()
+
+        def move(conn):
+            with conn:
+                conn.execute("""UPDATE v2_thread_events SET created_at='2099-01-01T00:00:00.200100Z' WHERE sequence=(
+                    SELECT max(sequence) FROM v2_thread_events WHERE thread_id=? AND operation='lead_set')""", (tid,))
+        await h.store.submit(drop_immutable)
+        await h.store.submit(move)
+        await says(h, lead["stream_id"], "Just before", "before", at="2099-01-01T00:00:00.200000Z")
+        await says(h, lead["stream_id"], "At the change", "at", at="2099-01-01T00:00:00.200100Z")
+        assert [text for text in texts(await read()) if "change" in text or "before" in text] == ["At the change"]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def drop_immutable(conn):
+    with conn:
+        for (name,) in conn.execute("""SELECT name FROM sqlite_schema WHERE type='trigger'
+                AND tbl_name='v2_thread_events'""").fetchall():
+            conn.execute(f'DROP TRIGGER "{name}"')
+
+
+def test_many_turns_at_one_moment_page_exactly_and_an_archive_copy_adds_none(tmp_path, monkeypatch):
+    async def body(h, client, read, hand_over):
+        lead = await hand_over()
+        moment = tags.timestamp()
+        for n in range(80):
+            await says(h, lead["stream_id"], f"Line {n}", f"line-{n}", at=moment)
+        whole = keys(await read(limit=200))
+        assert len(whole) == len(set(whole)) and len([1 for t in texts(await read(limit=200)) if t.startswith("Line")]) == 80
+
+        async def walk():
+            seen, key = [], None
+            while True:
+                page = await read(file=False, limit=2, **({"after_key": key} if key else {}))
+                seen += keys(page)
+                if not page["has_more"]:
+                    return seen
+                key = page["next_key"]
+        assert await walk() == whole
+
+        # Retention copies an event before it deletes it. Filing from either place, or from both again, changes nothing.
+        from retention import Schema, ensure_archive
+
+        def copy(conn):
+            import sqlite3
+            ensure_archive(conn.history_archive_path, Schema(conn))
+            archive = sqlite3.connect(conn.history_archive_path)
+            names = [row[1] for row in conn.execute("PRAGMA table_info(session_event_tail)")]
+            rows = conn.execute(f"SELECT {','.join(names)} FROM session_event_tail").fetchall()
+            with archive:
+                archive.executemany(f"INSERT OR IGNORE INTO session_event_tail({','.join(names)}) "
+                                    f"VALUES ({','.join('?' * len(names))})", map(tuple, rows))
+            archive.close()
+            with conn:
+                conn.execute("UPDATE v2_thread_turn_periods SET cursor=0,state='open',filed=0")
+        await h.ledger.write(copy)
+        assert keys(await read(limit=200)) == whole
+        assert await h.store.submit(lambda c: c.execute("SELECT count(*) FROM v2_thread_turns").fetchone()[0]) >= 80
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("case", ["pruned", "filed-later", "moved", "removed"])
+def test_filed_turns_outlive_their_run_and_follow_an_ordinary_filing(tmp_path, monkeypatch, case):
+    async def body(h, client, read, hand_over):
+        tid, old = h.first["thread_id"], h.first["chat"]["stream_id"]
+        await hand_over()
+        before = await read()
+        final = next(row for row in before["entries"] if (row.get("text") or "").startswith("The legend"))
+        subject = dict(subject="direct_reply:" + final["subject_id"], stream=old)
+        if case == "pruned":
+            def prune(conn):
+                with conn:
+                    for table in ("v2_session_generation_history", "v2_session_generations", "sessions"):
+                        conn.execute(f"DELETE FROM {table} WHERE host=? AND session_name=?", old.split(":"))
+            await h.store.submit(prune)
+            assert spoken(await read()) == h.said
+            return
+        other = (await command(h, "open", title="Another thread"))["thread_id"]
+        await rpc(h, "tag.add", tag="thread:" + (other if case == "moved" else tid), **subject)
+        if case == "removed":
+            await rpc(h, "tag.remove", tag="thread:" + tid, **subject)
+        page = await read()
+        assert keys(page).count(("direct_reply", old, final["subject_id"])) == (1 if case == "filed-later" else 0)
+        if case == "filed-later":
+            assert spoken(page) == h.said
+
+    journey(tmp_path, monkeypatch, body, timed=True)

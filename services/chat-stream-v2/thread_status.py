@@ -718,7 +718,7 @@ def _confirm_links(conn, ledger, identity, auth, records, rows):
     from thread_public_append import timeline_reader
 
     try:
-        read_body = timeline_reader(conn, ledger, identity, auth)
+        read_body, _ = timeline_reader(conn, ledger, identity, auth)
     except SOURCE_ERRORS:
         return
     available = {}
