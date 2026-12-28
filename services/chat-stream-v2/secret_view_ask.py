@@ -55,6 +55,8 @@ class SecretViewNotify:
               or envelope.get("context") is not None or envelope.get("default_action") is not None
               or envelope.get("title") != sv.TITLE or envelope.get("body") != sv.BODY):
             rule = "secret_view_request_invalid"
+        elif not sv.view_name_allowed(view["name"]):
+            rule = "secret_view_name_not_allowed"
         else:
             return None
         return self._prompt_error(request_id, rule, question_id=envelope.get("question_id"))

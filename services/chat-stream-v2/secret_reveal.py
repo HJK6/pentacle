@@ -227,6 +227,8 @@ class SecretReveal:
             raise Refused("secret_view_expired")
         if not await self._notify._producer_is_current(question):
             raise Refused("secret_view_closed")
+        if not sv.view_name_allowed(card["secret_view"]["name"]):
+            raise Refused("secret_view_name_not_allowed")
         return question, card["secret_view"]
 
     async def _active_key(self, credential_id: str) -> dict:
@@ -304,7 +306,7 @@ class SecretReveal:
             raise Refused("secret_view_challenge_invalid")
 
         def valid():
-            return self._current(msg, admission, principal, row["expires_at"])
+            return sv.view_name_allowed(row["name"]) and self._current(msg, admission, principal, row["expires_at"])
 
         if not valid():
             raise Refused("secret_view_closed")

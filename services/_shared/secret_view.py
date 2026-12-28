@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
 import struct
@@ -37,6 +38,18 @@ def valid_parameter_path(name: Any) -> bool:
     parts = name[1:].split("/")
     return (2 <= len(parts) <= 10 and parts[0].lower() != "aws"
             and all(part not in (".", "..") and _SEGMENT.fullmatch(part) for part in parts))
+
+
+def view_name_allowed(name: str) -> bool:
+    """An absent list preserves normal access. A configured list must be entirely valid."""
+    raw = os.environ.get("PENTACLE_SECRET_VIEW_ALLOWED_NAMES")
+    if raw is None:
+        return True
+    try:
+        names = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(names, list) and all(valid_parameter_path(item) for item in names) and name in names
 
 
 def switch_on(environ: dict[str, str] | None = None) -> bool:

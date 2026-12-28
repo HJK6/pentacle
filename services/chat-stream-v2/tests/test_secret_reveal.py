@@ -763,3 +763,50 @@ async def test_failed_read_receipt_cannot_commit_without_audit(simulated, monkey
     assert (await j.question())["answer"]["text"] == sv.FAILED
     assert j.store.reads == [PARAM]
     assert [r["outcome"] for r in await j.notify._db.call("secret_view_audit_rows")] == ["asked", "could_not_read"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names", [
+    "", "[]", "null", "{}", "not-json", json.dumps(PARAM), json.dumps([PARAM, ""]),
+    json.dumps([PARAM + "-next"]), json.dumps([PARAM.upper()]), json.dumps([PARAM + "/child"]),
+    json.dumps([PARAM.rsplit("/", 1)[0]]), json.dumps([PARAM + " "]), json.dumps([PARAM + "/../other"]),
+])
+async def test_view_allowlist_refuses_before_creating_a_card(journey, monkeypatch, names):
+    monkeypatch.setenv("PENTACLE_SECRET_VIEW_ALLOWED_NAMES", names)
+    reply = await journey.ask()
+    assert reply.get("error_code") == "secret_view_name_not_allowed"
+    assert await journey.question() is None and not journey.store.reads
+
+
+@pytest.mark.asyncio
+async def test_view_allowlist_exact_match_and_old_card(journey, monkeypatch):
+    monkeypatch.setenv("PENTACLE_SECRET_VIEW_ALLOWED_NAMES", json.dumps(["/example/other", PARAM]))
+    assert (await journey.ask())["type"] == "prompt.ask.ok"
+    assert (await journey.open())["ok"]
+    monkeypatch.setenv("PENTACLE_SECRET_VIEW_ALLOWED_NAMES", "[]")
+    assert (await journey.open()).get("error_code") == "secret_view_name_not_allowed"
+    assert not journey.store.reads
+
+
+@pytest.mark.asyncio
+async def test_view_allowlist_permits_one_read_of_the_listed_entry(simulated, monkeypatch):
+    monkeypatch.setenv("PENTACLE_SECRET_VIEW_ALLOWED_NAMES", json.dumps([PARAM]))
+    await simulated.ask()
+    challenge = (await simulated.open())["challenge"]
+    assert (await simulated.redeem(challenge))["ok"]
+    assert simulated.store.reads == [PARAM]
+
+
+@pytest.mark.asyncio
+async def test_view_allowlist_tightened_after_claim(simulated, monkeypatch):
+    await simulated.ask()
+    challenge = (await simulated.open())["challenge"]
+    release = simulated.reveal._release
+
+    async def restrict_then_release(*args):
+        monkeypatch.setenv("PENTACLE_SECRET_VIEW_ALLOWED_NAMES", "[]")
+        return await release(*args)
+
+    monkeypatch.setattr(simulated.reveal, "_release", restrict_then_release)
+    assert not (await simulated.redeem(challenge))["ok"]
+    assert not simulated.store.reads
