@@ -422,11 +422,13 @@ and final, once and with its assignment and exact run in `v2_thread_turns`.
 It does so only while the run, its time inside the assignment and its
 visibility can be proved. Existing threads are filed by the same pass from
 the start of each assignment, and a repeat adds nothing. What cannot be
-proved is not filed. `audit` counts it per assignment as `withheld` or
-`unproven`. The operator's timeline adds these turns to its stored entries
-with the same key, limit and full text. A run that is hidden or protected
-later is withheld again, also after another run takes its name. Seats and the
-desk never read them. The live Chat
+proved is not filed, and `audit` counts it. The operator's timeline adds these turns to its stored entries
+with the same key, limit and full text. The database marks a run for good
+in the transaction that hides it or gives it a protected role
+(`v2_run_marks`), so nothing of it is read again, also when it is shown again
+or another run takes its name. Runs from before this table are judged by
+their last recorded state. The audit names only periods that the operator can
+read and gives totals for the rest. Seats and the desk never read a turn. The live Chat
 keeps showing its own transcript until it gives way. An answer that is also
 filed the ordinary way follows its tags and appears once. A message that the
 operator sent to a registered Chat is read in full by its admission stamp,

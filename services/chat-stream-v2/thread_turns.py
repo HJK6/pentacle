@@ -24,36 +24,44 @@ def initialize(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_turn_periods (
         assignment_sequence INTEGER PRIMARY KEY REFERENCES v2_thread_events(sequence),
         thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id), stream_id TEXT NOT NULL, generation TEXT NOT NULL,
-        cursor INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'open', filed INTEGER NOT NULL DEFAULT 0,
-        withheld INTEGER NOT NULL DEFAULT 0, unproven INTEGER NOT NULL DEFAULT 0, veto INTEGER NOT NULL DEFAULT 0)""")
+        birth TEXT, cursor INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'open',
+        filed INTEGER NOT NULL DEFAULT 0, withheld INTEGER NOT NULL DEFAULT 0, unproven INTEGER NOT NULL DEFAULT 0)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_turns (
         event_id INTEGER PRIMARY KEY,
         assignment_sequence INTEGER NOT NULL REFERENCES v2_thread_turn_periods(assignment_sequence),
         thread_id TEXT NOT NULL, stream_id TEXT NOT NULL, happened_at TEXT NOT NULL, opening_words TEXT NOT NULL,
         session_created_at TEXT NOT NULL, written_at TEXT NOT NULL)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_thread_turns_page ON v2_thread_turns(assignment_sequence,happened_at)")
+    # A run is marked in the transaction that hides it or gives it a role, and keeps the mark for good. Its birth
+    # names it, because a new run rewrites the same row. Which roles are protected is the reader's question.
+    if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='v2_run_marks'").fetchone():
+        return
+    conn.execute("""CREATE TABLE v2_run_marks (stream_id TEXT NOT NULL, birth TEXT NOT NULL, mark TEXT NOT NULL,
+        PRIMARY KEY(stream_id,birth,mark)) WITHOUT ROWID""")
+    mark = """INSERT OR IGNORE INTO v2_run_marks
+        SELECT {0}host||':'||{0}session_name,{0}created_at,'hidden' {1} COALESCE({0}visibility,'default') NOT IN ('default','visible')
+        UNION ALL SELECT {0}host||':'||{0}session_name,{0}created_at,'role:'||{0}role {1} COALESCE({0}role,'')<>''"""
+    for name, event in (("opened", "INSERT"), ("changed", "UPDATE OF visibility,role,created_at")):
+        conn.execute(f"CREATE TRIGGER v2_run_marks_{name} AFTER {event} ON sessions BEGIN {mark.format('NEW.', 'WHERE')}; END")
+    # An older run has only its last state. A change before this table existed left no record.
+    conn.execute(mark.format("", "FROM sessions WHERE"))
 
 
-def _withheld(conn, seat, stream):
-    """What the operator may not read from this run. Asked when a turn is filed and again on every read."""
-    return bool(seat["visibility"] not in ("default", "visible") or _is_composite(dict(seat)) or _protected(dict(seat))
-                or stream in _binding_streams_conn(conn, None) or thread_direct.reserved_name(stream)
-                or thread_direct.membership(conn, stream) is not None)
+def _vetoed(conn, stream, birth):
+    """What the operator may not read from this run, whatever became of it or took its name later."""
+    marks = {row[0] for row in conn.execute("SELECT mark FROM v2_run_marks WHERE stream_id=? AND birth=?", (stream, birth))}
+    return bool("hidden" in marks or any(_protected({"role": mark[5:]}) for mark in marks if mark.startswith("role:"))
+                or _is_composite({"stream_id": stream}) or stream in _binding_streams_conn(conn, None)
+                or thread_direct.reserved_name(stream) or thread_direct.membership(conn, stream) is not None)
 
 
-def readable(conn, identity, stream, generation):
-    """A later veto on this same run counts, also the last one known before another run took its name.
-
-    The live Chat shows its own transcript."""
-    seat, _ = thread_chat.session_row(conn, stream)
-    if not seat or seat["session_generation"] != generation:
-        return conn.execute("SELECT 1 FROM v2_thread_turn_periods WHERE stream_id=? AND generation=? AND veto=1",
-                            (stream, generation)).fetchone() is None
+def readable(conn, identity, stream, generation, birth):
+    """The live Chat shows its own transcript."""
     lead = thread_leads.current_lead(conn, identity)
     live = (lead == dict(stream_id=stream, generation=generation) and thread_leads.seat_active(conn, stream, generation)
             and conn.execute("SELECT 1 FROM v2_thread_chats WHERE thread_id=? AND stream_id=? AND generation=?",
                              (identity, stream, generation)).fetchone())
-    return not live and not _withheld(conn, seat, stream)
+    return not live and not _vetoed(conn, stream, birth)
 
 
 # -- filing --------------------------------------------------------------------
@@ -106,16 +114,20 @@ def _file(conn, period):
     """File one page and move the cursor in the same transaction. True asks for another page."""
     run = _run(conn, period)
     if run is None:
-        # The saved texts of the whole name. Which run each belongs to is what cannot be proved.
-        count = conn.execute(f"SELECT count(*) FROM main.session_event_tail WHERE stream_id=? AND event_id>? AND {SPOKEN}",
-                             (period["stream_id"], period["cursor"])).fetchone()[0]
-        conn.execute("UPDATE v2_thread_turn_periods SET state='unproven',unproven=? WHERE assignment_sequence=?",
-                     (count, period["assignment_sequence"]))
+        # Without a known birth these are the texts of the whole name. Which run each belongs to cannot be proved.
+        count = conn.execute(f"""SELECT count(*) FROM main.session_event_tail WHERE stream_id=? AND event_id>?
+            AND session_created_at=COALESCE(?,session_created_at) AND {SPOKEN}""",
+            (period["stream_id"], period["cursor"], period["birth"])).fetchone()[0]
+        conn.execute("UPDATE v2_thread_turn_periods SET state=?,unproven=? WHERE assignment_sequence=?",
+                     ("done" if period["birth"] and not count else "unproven", count, period["assignment_sequence"]))
         return False
     seat, start, end = run
     newest = max(period["cursor"], _newest(conn, period, seat["created_at"]))
     events = _events(conn, period, seat["created_at"], PAGE)
-    hidden, withheld, now = _withheld(conn, seat, period["stream_id"]), 0, tags.timestamp()
+    # A run that retention moved away before the marks existed still has its last state.
+    hidden = (_vetoed(conn, period["stream_id"], seat["created_at"]) or _protected(dict(seat))
+              or seat["visibility"] not in ("default", "visible"))
+    withheld, now = 0, tags.timestamp()
     for event in events:
         try:
             when = tags.instant(event["event_ts"])
@@ -133,9 +145,9 @@ def _file(conn, period):
             words, event["session_created_at"], now))
     more = len(events) == PAGE
     cursor = events[-1]["event_id"] if more else newest
-    conn.execute("""UPDATE v2_thread_turn_periods SET cursor=?,withheld=withheld+?,state=?,
+    conn.execute("""UPDATE v2_thread_turn_periods SET birth=?,cursor=?,withheld=withheld+?,state=?,
         filed=(SELECT count(*) FROM v2_thread_turns t WHERE t.assignment_sequence=v2_thread_turn_periods.assignment_sequence)
-        WHERE assignment_sequence=?""", (cursor, withheld, "open" if more or not _over(conn, end) else "done",
+        WHERE assignment_sequence=?""", (seat["created_at"], cursor, withheld, "open" if more or not _over(conn, end) else "done",
                                          period["assignment_sequence"]))
     return more
 
@@ -162,15 +174,6 @@ def _over(conn, end):
                                                  (tags.timestamp(end), SETTLED)).fetchone()[0])
 
 
-def _vetoes(conn):
-    """Runs whose own seat was hidden, protected or opened again since it was last seen."""
-    return [(int(veto), row["stream_id"], row["generation"]) for row in conn.execute("""SELECT DISTINCT p.stream_id,p.generation,p.veto
-        FROM v2_thread_turn_periods p JOIN v2_session_generations g ON g.host=substr(p.stream_id,1,instr(p.stream_id,':')-1)
-            AND g.session_name=substr(p.stream_id,instr(p.stream_id,':')+1) AND g.generation=p.generation""")
-        if (seat := thread_chat.session_row(conn, row["stream_id"])[0])
-        and (veto := _withheld(conn, seat, row["stream_id"])) != bool(row["veto"])]
-
-
 def _open(conn):
     return conn.execute("SELECT * FROM v2_thread_turn_periods WHERE state='open' ORDER BY assignment_sequence").fetchall()
 
@@ -180,13 +183,12 @@ async def tick(ledger):
     parent = ledger.composite_stream
 
     def due(conn):
-        return (_periods(conn, parent) or _vetoes(conn),
+        return (_periods(conn, parent),
                 [period["assignment_sequence"] for period in _open(conn) if _due(conn, period)])
 
-    def refresh(conn):
+    def register(conn):
         conn.executemany("""INSERT OR IGNORE INTO v2_thread_turn_periods(assignment_sequence,thread_id,stream_id,generation)
             VALUES (?,?,?,?)""", map(tuple, _periods(conn, parent)))
-        conn.executemany("UPDATE v2_thread_turn_periods SET veto=? WHERE stream_id=? AND generation=?", _vetoes(conn))
 
     def page(conn, sequence):
         period = conn.execute("SELECT * FROM v2_thread_turn_periods WHERE assignment_sequence=? AND state='open'",
@@ -200,9 +202,9 @@ async def tick(ledger):
                 return tags.setting(conn, tags.FILING) == "on" and step(conn, *args)
         return await ledger.write(operation, settle_on_cancel=True)
 
-    changed, waiting = await ledger.store.read_feature(due)
-    if changed:
-        await write(refresh)
+    fresh, waiting = await ledger.store.read_feature(due)
+    if fresh:
+        await write(register)
         _, waiting = await ledger.store.read_feature(due)
     for sequence in waiting:
         # One page of one period at a time, so a long history never holds the writer.
@@ -211,8 +213,13 @@ async def tick(ledger):
 
 
 def audit(conn):
-    return [dict(row) for row in conn.execute("""SELECT thread_id,assignment_sequence,stream_id,state,filed,withheld,unproven
-        FROM v2_thread_turn_periods ORDER BY assignment_sequence""")]
+    """Counts for the desk. A run that the operator may not read is counted without its name or thread."""
+    rows = [dict(row) for row in conn.execute("SELECT * FROM v2_thread_turn_periods ORDER BY assignment_sequence")]
+    shown = [row for row in rows if row["birth"] and row["state"] != "unproven" and not row["withheld"]
+             and not _vetoed(conn, row["stream_id"], row["birth"])]
+    return dict(periods=[{k: row[k] for k in ("thread_id", "assignment_sequence", "stream_id", "state", "filed")} for row in shown],
+                other_periods=len(rows) - len(shown), withheld=sum(row["withheld"] for row in rows),
+                unproven=sum(row["unproven"] for row in rows))
 
 
 # -- the operator's read ---------------------------------------------------------
@@ -224,10 +231,10 @@ class Turns:
     def __init__(self, conn, members):
         self.conn = conn
         self.members = json.dumps(sorted(members))
-        periods = conn.execute("""SELECT assignment_sequence,thread_id,stream_id,generation FROM v2_thread_turn_periods
-            WHERE thread_id IN (SELECT value FROM json_each(?))""", (self.members,)).fetchall()
+        periods = conn.execute("""SELECT assignment_sequence,thread_id,stream_id,generation,birth FROM v2_thread_turn_periods
+            WHERE birth IS NOT NULL AND thread_id IN (SELECT value FROM json_each(?))""", (self.members,)).fetchall()
         self.allowed = json.dumps([p["assignment_sequence"] for p in periods
-                                   if readable(conn, p["thread_id"], p["stream_id"], p["generation"])])
+                                   if readable(conn, p["thread_id"], p["stream_id"], p["generation"], p["birth"])])
 
     def rows(self, limit, *, before=None, after_key=None):
         """One exact page in the timeline's own order and key. An ordinary filing of the same answer replaces its turn."""

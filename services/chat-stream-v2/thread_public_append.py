@@ -745,7 +745,7 @@ def _plus_input(conn, chat, key, *, answered_in=None, filed_in=None, combined=Fa
                 WHERE e.thread_id=? AND e.sequence=? AND l.lead_stream_id=? AND l.lead_generation=?""",
                 (chat["thread_id"], stamp.get("assignment_sequence"), stream, generation)).fetchone()):
         from thread_turns import readable
-        if not readable(conn, chat["thread_id"], stream, generation):
+        if not readable(conn, chat["thread_id"], stream, generation, birth):
             return None
     elif (not (source := _plus_history_source(conn, chat, birth))
             or _protected(dict(source)) or _is_composite(dict(source))):

@@ -1,4 +1,6 @@
 """The thread shows every turn of whichever agent led it, in full and in order, after any change of agent."""
+import asyncio
+import json
 import time
 
 import pytest
@@ -173,8 +175,8 @@ def texts(page):
     return [row["text"] for row in reversed(page["entries"]) if row["subject_kind"] == "direct_reply"]
 
 
-async def periods(h):
-    return {row["stream_id"]: row for row in (await h.ledger.request("audit", {}, OPERATOR))["agent_turns"]}
+async def audit(h):
+    return (await h.ledger.request("audit", {}, OPERATOR))
 
 
 async def reuse_name(h, stream, **fields):
@@ -189,46 +191,52 @@ async def reuse_name(h, stream, **fields):
     await h.sessions.refresh()
 
 
-@pytest.mark.parametrize("veto", [dict(visibility="hidden"), dict(role="reserved")])
-@pytest.mark.parametrize("when", ["before-filing", "after-filing", "hidden-then-reused", "earlier-run", "later-run"])
+@pytest.mark.parametrize("veto", [dict(visibility="hidden"), dict(role="reserved")], ids=["hidden", "protected"])
+@pytest.mark.parametrize("when", ["before-filing", "after-filing", "undone-unseen", "undone-later", "reused-unseen", "reused-later",
+                                  "earlier-run", "later-run"])
 def test_visibility_belongs_to_the_exact_run(tmp_path, monkeypatch, veto, when):
-    if "role" in veto:
-        monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "reserved")
+    """Once a run was hidden or protected the operator reads nothing of it, however short that was."""
+    monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "reserved")
+    text = "From the first run."
 
     async def body(h, client, read, hand_over):
-        lead = await hand_over()
-        stream = lead["stream_id"]
-        await h.answer(stream, "From the first run.", "one")
-        shown = ["From the first run."]
-        if when == "before-filing":
-            await h.store.update_session(*stream.split(":"), **veto)
-            shown = []
-        elif when == "after-filing":
-            assert texts(await read())[-1:] == shown
-            await h.store.update_session(*stream.split(":"), **veto)
-            shown = []
-        elif when == "hidden-then-reused":
-            assert texts(await read())[-1:] == shown
-            await h.store.update_session(*stream.split(":"), **veto)
-            assert not any(text in shown for text in texts(await read()))
-            await reuse_name(h, stream)
-            shown = []
-        elif when == "earlier-run":
-            # The veto was real while this run existed. A visible run under the same name proves nothing about it.
-            await h.store.update_session(*stream.split(":"), **veto)
-            await reuse_name(h, stream)
-            shown = []
-        else:
-            # What was proved for this run stays, whatever takes the name later.
-            assert texts(await read())[-1:] == shown
+        stream = (await hand_over())["stream_id"]
+        await h.answer(stream, text, "one")
+
+        async def change(**fields):
+            await h.store.update_session(*stream.split(":"), **fields)
+
+        async def undo():
+            await change(visibility="default", role=None)
+
+        if when not in ("before-filing", "earlier-run"):
+            assert texts(await read())[-1:] == [text]
+        if when == "later-run":
             await reuse_name(h, stream, **veto)
-        assert [text for text in texts(await read()) if text.startswith("From")] == shown
-        compact = await client.rpc("thread_ledger.timeline", thread=h.first["thread_id"])
-        assert any("From the first" in row["opening_words"] for row in compact["entries"]) is bool(shown)
-        period = (await periods(h))[stream]
-        assert (period["filed"], bool(period["withheld"]), bool(period["unproven"])) == {
-            "before-filing": (0, True, False), "after-filing": (1, False, False), "hidden-then-reused": (1, False, False),
-            "earlier-run": (0, False, True), "later-run": (1, False, False)}[when]
+        else:
+            await change(**veto)
+        if when in ("undone-later", "reused-later"):
+            assert text not in texts(await read())
+        if when.startswith("undone"):
+            await undo()
+        elif when.startswith("reused") or when == "earlier-run":
+            await undo()
+            await reuse_name(h, stream)
+
+        shown = when == "later-run"
+        tid = h.first["thread_id"]
+        for _ in range(2):
+            page = await read()
+            assert (text in texts(page)) is shown
+            compact = await client.rpc("thread_ledger.timeline", thread=tid)
+            assert any(text[:14] in row["opening_words"] for row in compact["entries"]) is shown
+            assert any(row["subject_stream"] == stream for row in compact["entries"]) is shown
+            await asyncio.sleep(0)
+        # The desk sees that something is withheld, never whose it is.
+        result = await audit(h)
+        assert (stream in json.dumps(result["agent_turns"])) is shown
+        assert any(line.startswith("agent turns") and stream in line for line in result["text"].splitlines()) is shown
+        assert result["agent_turns"]["other_periods"] == (0 if shown else 1)
 
     journey(tmp_path, monkeypatch, body)
 
