@@ -553,11 +553,16 @@ async def _deliver(ledger, direct, turn, attempt, actor, body, auth):
 
 
 async def request(ledger, action, args, auth):
+    from thread_record import operator as current_operator
+
     client, actor = auth, operator(auth)
     # Only normalized, server-proved operator identity enters native effects.
     auth = {"operator_authenticated": True, "operator_principal": actor}
     if action == SHOW:
-        return await ledger.store.read_feature(lambda c: _show(c, ledger, args.get("thread_id"), actor), slow=True)
+        def show(conn):
+            current_operator(ledger, client)
+            return _show(conn, ledger, args.get("thread_id"), actor)
+        return await ledger.store.read_feature(show, slow=True)
     # Lock only direct requests; durable writer reservations protect lifecycle
     # conflicts. On cancellation the committed key remains recoverable.
     async with ledger.direct_lock:

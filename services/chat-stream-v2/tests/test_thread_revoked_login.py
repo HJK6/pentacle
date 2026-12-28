@@ -63,7 +63,7 @@ def journey(tmp_path, monkeypatch, action, body):
             await command(h, "lead.set", h.thread, stream=SEAT_B, caller=seat(h, SEAT_A))
             h.lead = dict(stream_id=SEAT_B, generation=h.gen[SEAT_B])
             install_transcript(h, monkeypatch)
-            if action == "tag.add":
+            if action in ("tag.add", "tags"):
                 for n in range(2):
                     await client.rpc("send", to_stream_id=h.chat["stream_id"], request_id=f"question-{n}",
                                      optimistic_id=f"question-{n}", text=f"Question {n}")
@@ -100,6 +100,33 @@ def test_a_revoked_login_writes_nothing_on_its_open_connection(tmp_path, monkeyp
         refused = await write(1)
         assert "unauthorized" in refused.get("error_code", ""), refused
         assert await h.store.submit(records) == before and h.tmux.inputs == inputs
+
+    journey(tmp_path, monkeypatch, action, body)
+
+
+READERS = {
+    "thread.direct.show": lambda h: dict(thread_id=h.private["thread_id"]),
+    "thread.show": lambda h: dict(thread_id=h.thread, include_context=True),
+    "thread.list": lambda h: {},
+    "timeline": lambda h: dict(thread=h.thread, full=True),
+    "tags": lambda h: dict(subject="direct_message:question-0", stream=h.chat["stream_id"]),
+    "thread.status": lambda h: dict(thread_id=h.thread),
+    "thread.pending.v2": lambda h: dict(thread_id=h.thread),
+    "thread.append.status.v2": lambda h: dict(thread_id=h.thread, original_request_id="saved"),
+    "rows.list": lambda h: dict(lane=LANE),
+}
+
+
+@pytest.mark.parametrize("action", READERS)
+def test_a_revoked_login_reads_nothing_on_its_open_connection(tmp_path, monkeypatch, action):
+    async def body(h, client, revoke):
+        args = READERS[action](h)
+        allowed = await client.rpc("thread_ledger." + action, request_id="read-1", **args)
+        assert allowed["type"] == f"thread_ledger.{action}.ok", allowed
+        revoke()
+        refused = await client.rpc("thread_ledger." + action, request_id="read-2", **args)
+        assert "unauthorized" in refused.get("error_code", ""), refused
+        assert set(refused) <= {"type", "request_id", "error", "error_code"}, refused
 
     journey(tmp_path, monkeypatch, action, body)
 
