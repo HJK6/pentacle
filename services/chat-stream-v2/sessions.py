@@ -9,7 +9,7 @@ import shlex
 import signal
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -24,13 +24,22 @@ from v2_runtime import iso_now
 from session_summary import (MESSAGE_SUMMARY_FIELDS, TOOL_SUMMARY_FIELDS, apply_message_summary, apply_tool_summary,
                              event_timestamp_epoch as _event_timestamp_epoch)
 
+#: Each seat that a close is ending right now, with the number of closes. A stopped daemon ends them with it.
+closing_seats: Counter[str] = Counter()
+
+
 def _closing_seat(close):
-    """While a close runs, its seat is given no thread."""
+    """Name the seat in `closing_seats` for as long as this close runs."""
     @wraps(close)
     async def run(self, host, session_name, *args, **kwargs):
-        import thread_leads
-        with thread_leads.closing(f"{host}:{session_name}"):
+        sid = f"{host}:{session_name}"
+        closing_seats[sid] += 1
+        try:
             return await close(self, host, session_name, *args, **kwargs)
+        finally:
+            closing_seats[sid] -= 1
+            if not closing_seats[sid]:
+                del closing_seats[sid]
     return run
 
 

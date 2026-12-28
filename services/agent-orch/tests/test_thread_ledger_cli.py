@@ -232,7 +232,8 @@ def test_thread_ledger_seat_does_not_load_an_operator_credential(monkeypatch, tm
 
 
 @pytest.mark.parametrize("verb", ["thread.read.v2", "thread.answer.v2", "thread.merge.preview",
-                                  "thread.merge", "thread.merge.undo.preview", "thread.merge.undo"])
+                                  "thread.merge", "thread.merge.undo.preview", "thread.merge.undo", "thread.replace.v1",
+                                  "thread.replace.confirm.v1", "thread.replace.dismiss.v1"])
 def test_thread_v2_seat_does_not_load_an_operator_credential(monkeypatch, tmp_path, verb):
     _assert_no_operator_credential(monkeypatch, tmp_path, {
         "type": "thread_ledger." + verb, "stream": "fixture:seat",

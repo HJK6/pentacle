@@ -292,6 +292,50 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread replace",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "replace",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--request-id",
+      "fixture",
+      "--effort",
+      "high"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread confirm",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "confirm",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--operation-id",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread replace-dismiss",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "replace-dismiss",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--operation-id",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread show",
     "argv": [
       "thread-ledger",

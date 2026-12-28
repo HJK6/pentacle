@@ -1,7 +1,5 @@
 """Thread leads are derived from immutable events, including after a custody move."""
 
-from collections import Counter
-from contextlib import contextmanager
 import json
 
 from store_assistant_binding import _seat_conn
@@ -89,28 +87,16 @@ def seat_active(conn, stream_id, generation):
             and authority_state(conn, stream_id, generation) is None)
 
 
-# The seats that a close is ending right now. A stopped daemon ends its closes with it.
-_closing = Counter()
-
-
-@contextmanager
-def closing(stream_id):
-    _closing[stream_id] += 1
-    try:
-        yield
-    finally:
-        _closing[stream_id] -= 1
-
-
 def may_take_thread(conn, stream_id, generation):
     """Whoever sets a lead asks this in the same transaction. A run that is on its way out takes no thread.
 
     Its handoff counts from the claim of the successor until it has ended without closing this run. An owed
     close of an archived thread does not count: that close keeps an agent which has other work by then."""
     import handoff
+    from sessions import closing_seats
     from store import SELF_CLOSE_INTENT_PREFIX
 
-    if _closing[stream_id] > 0 or conn.execute("SELECT 1 FROM kv WHERE k=?", (
+    if stream_id in closing_seats or conn.execute("SELECT 1 FROM kv WHERE k=?", (
             SELF_CLOSE_INTENT_PREFIX + json.dumps([stream_id, generation]),)).fetchone():
         return False
     claim = conn.execute("""SELECT o.state,o.delivery_receipt,s.status FROM v2_handoff_successors h

@@ -12,7 +12,7 @@ import test_send_semantics
 import thread_leads
 import thread_replace as replace
 from _shared.spawn_profiles import catalog
-from sessions import VerbError
+from sessions import VerbError, closing_seats
 from start_threads import StartThreads
 from store import SELF_CLOSE_INTENT_PREFIX, Store
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
@@ -550,6 +550,7 @@ def test_a_closing_run_takes_no_thread(tmp_path, monkeypatch, close):
             monkeypatch.setattr(h.store, "mark_closed", ending)
             await h.sessions.close(*SEAT_B.split(":"), "done", expected_generation=run[1], admission_guard=last_check)
             assert asked and (await show(client, tid))["lead"] == lead
+            assert SEAT_B not in closing_seats
             return
         key = SELF_CLOSE_INTENT_PREFIX + json.dumps(run)
         await h.store.put(key, "{}")
