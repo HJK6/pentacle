@@ -459,11 +459,14 @@ class RoutingIntegrity:
 
         def _snapshot(conn):
             episode = conn.execute("SELECT * FROM v2_routing_integrity WHERE stream_id=?", (stream_id,))
-            return (*read_hook_position(conn, *key, limit=ROUTING_PAGE_LIMIT),
-                    session_row_conn(conn, host, session_name), episode.fetchone())
+            saved, page = read_hook_position(conn, *key, limit=ROUTING_PAGE_LIMIT)
+            # A resumed run stores its transcript again. A refusal that an earlier run holds is settled.
+            refused = next((raw for seq, event in page if (raw := _claude_refusal(event))
+                            and not self.store.recorded_in_other_run_conn(conn, stream_id, generation, seq)), None)
+            return saved, page, refused, session_row_conn(conn, host, session_name), episode.fetchone()
 
         while True:
-            saved, page, row, episode = await self.store.submit(_snapshot)
+            saved, page, refused, row, episode = await self.store.submit(_snapshot)
             if row is None or str(row.get("created_at") or "") != generation:
                 return outcome
             last = (saved[2] if saved else {}).get("tuple")
@@ -482,7 +485,6 @@ class RoutingIntegrity:
                     last = effective
                     plan.append((self._observe_tuple_locked, self.store.apply_routing_integrity,
                                  {"effective": tuple(effective), "observed_at": at}))
-            refused = next((raw for _seq, event in page if (raw := _claude_refusal(event))), None)
             ops, staged = [], []
             for method, store_write, kwargs in plan:
                 held: list = []
