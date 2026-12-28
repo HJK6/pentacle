@@ -12,11 +12,15 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 Stable versions, newest first, and the dated section each one cut (the manifest
 stays authoritative; see [releasing](docs/releasing.md)):
 
+- 3.0.0: 2026-12-28
 - 2.0.0: 2026-12-25
 
 ## Unreleased
 
 - Cursor chats show the plan and turn notices. New sessions show when messages arrived and when work ends. An unanswered message keeps the chat open, including after a service restart.
+- A question can carry its plan. Read it on the card and answer that exact version. A changed plan asks again. This is [off until you turn it on](docs/typed_question_cards.md#plans).
+
+## 2026-12-28
 
 ### Keep a conversation going
 
@@ -28,7 +32,6 @@ stays authoritative; see [releasing](docs/releasing.md)):
 ### Find what needs your attention
 
 - On Web, open **Threads → All pending** for unanswered questions and suggestions to close, defer or combine threads. You can add a note to your choices before sending.
-- A question can carry its plan. Read it on the card and answer that exact version. A changed plan asks again. This is [off until you turn it on](docs/typed_question_cards.md#plans).
 - Read a thread recap alongside the original messages. Open a summary to see the full text, or trace a decision back to the message it came from.
 - Web keeps your draft when a question moves. If a thread fails to load, Web retries without clearing the conversation. When you switch accounts, the previous account’s unsent text and pictures stay out of view.
 - Play, seek through or save a video from a conversation. Open a picture at full size before answering a question.
