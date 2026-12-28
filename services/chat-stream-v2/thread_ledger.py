@@ -1018,6 +1018,9 @@ class ThreadLedger:
         except sqlite3.Error:
             return True  # Cannot establish that this installation excludes threads.
 
+    async def retry_archive_closes(self, stream_id=None):
+        await thread_archive.sweep(self, stream_id)
+
     async def close_blocked(self, target):
         return await self.write(lambda conn: thread_public_append.close_blocked(conn, target))
 

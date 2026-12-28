@@ -7621,8 +7621,7 @@ class Server:
         """Close agents whose thread was archived while they were busy."""
         ledger = getattr(self, "thread_ledger", None)
         if ledger and ledger.available:
-            from thread_archive import sweep
-            await sweep(ledger, stream_id)
+            await ledger.retry_archive_closes(stream_id)
 
     async def _retry_self_close_intent(self, key: str, value: str) -> None:
         try:
