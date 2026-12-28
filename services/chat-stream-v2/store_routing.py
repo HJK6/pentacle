@@ -2710,6 +2710,8 @@ class _RoutingStoreMixin:
             nonlocal stream_id, destination, route_id
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if destination is not None or open_thread is not None:
+                    operator_origin()  # The login may have ended while this write waited.
                 _claim_scoped_request(conn)
                 if open_thread is not None:
                     # Resolve the destination under the same writer as the USER and receipt.

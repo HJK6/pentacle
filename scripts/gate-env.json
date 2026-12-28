@@ -207,9 +207,7 @@
           ],
           "timeout_s": 900,
           "max_timeout_s": 7200,
-          "npm_build": [
-            "prestart"
-          ],
+          "npm_build": [],
           "strict_capabilities": false
         },
         "v2-merge-ci": {
@@ -261,7 +259,6 @@
         "web-gate": {
           "kind": "web_gate",
           "pass_env": [
-            "PENTACLE_WEB_GATE_SCENARIOS",
             "PENTACLE_WEB_GATE_CONSUMER_ROOT"
           ],
           "needs": [
@@ -271,10 +268,7 @@
             "tmux"
           ],
           "npm_ci": true,
-          "npm_build": [
-            "prestart",
-            "build:web"
-          ],
+          "npm_build": [],
           "process_listing": true,
           "capabilities": "v2_host",
           "timeout_s": 1800,

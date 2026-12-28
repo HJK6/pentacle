@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+from web_checkout import web_checkout  # noqa: E402
 import gate_attempts as ga  # noqa: E402
 import gate_routing as routing  # noqa: E402
 from instruction_snapshot import ENV_NAME, instruction_snapshot  # noqa: E402
@@ -513,7 +514,7 @@ def check_chrome(run, checkout, env, minimum):
     # Use the browser harness's own resolver, then bind its selection by absolute
     # path so every browser consumer launches the binary that was checked.
     try:
-        probe = run(["node", "-e", "console.log(require('./test/e2e/web_gate').resolveChrome())"],
+        probe = run(["node", "-e", "console.log(require('./test/e2e/lib/chrome_resolver.cjs').resolveChrome())"],
                     cwd=str(checkout), env=env, capture_output=True, text=True, timeout=30)
         selected = probe.stdout.strip() if probe.returncode == 0 else ""
         path = shutil.which(selected, path=env["PATH"]) if selected else None
@@ -1125,29 +1126,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             target = dict(target, kind="prepare", capabilities=None, preflight_script=None,
                           npm_ci=False, npm_build=[], process_listing=False,
                           needs=[name for name in target["needs"] if name != "tmux"])
-        # This explicitly selected integration file boots the same fixture as web-gate.
-        # Reuse its declared prerequisites before preparing the exact child context.
         selected_files = set()
         if subject_target["kind"] == "npm_test":
             node_tools, tool_failures = resolve_toolchain(config, ["node"])
             if tool_failures:
                 raise SetupFailure(tool_failures)
             selected_files = discover_npm_files(run_child, node_tools["node"]["path"], checkout, selection)
-        interrupt_selected = "test/e2e/web_gate_interrupt.test.js" in selected_files
-        web_selected = bool(selected_files & {
-            "test/e2e/web_gate_interrupt.test.js", "test/e2e/web_wrap_paste_gate.test.js",
-            "test/e2e/web_wrap_paste_served.test.js"})
-        browser_needed = args.target == "web-gate" or web_selected or bool(selected_files & {
-            "test/e2e/console_capture.test.js", "test/e2e/viewport_live.test.js", "test/e2e/web_gate.js"})
+        browser_needed = args.target == "web-gate" or bool(selected_files & {
+            "test/e2e/console_capture.test.js", "test/e2e/viewport_live.test.js"})
         needs_browser = browser_needed
         if queuing:
-            web_selected = interrupt_selected = browser_needed = False
-        if web_selected:
-            web = profile["targets"]["web-gate"]
-            target = dict(target, npm_build=web["npm_build"], test_file_timeout_ms=web["timeout_s"] * 1000)
-        if interrupt_selected:
-            target = dict(target, **{key: web[key] for key in ("needs", "capabilities", "npm_build")},
-                          test_file_timeout_ms=web["timeout_s"] * 1000)
+            browser_needed = False
         pass_env = {}
         for name in args.pass_env:
             if name not in os.environ:
@@ -1282,6 +1271,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             verified_tools, tool_fail = check_host_tools(run_child, config, target, env, system=system)
             failures += tool_fail
             toolchain.update(verified_tools)
+        browser_root = checkout
+        if target["kind"] == "web_gate":
+            try:
+                browser_root = web_checkout(checkout, env)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise SetupFailure([fail("dependencies", "pinned Web build unavailable: " + str(exc))]) from exc
         if browser_needed:
             chrome, tool_fail = check_chrome(run_child, checkout, env, config["tools"]["chrome"]["minimum_major"])
             failures += tool_fail
@@ -1303,13 +1298,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         if target.get("process_listing"):
             # Node's runner currently needs process listing to reap its owned groups.
             failures += check_process_listing(run_child, env)
-        if args.command == "run" and (args.target == "web-gate" or web_selected):
+        if args.command == "run" and target["kind"] == "web_gate":
             # Optional npm dependencies can be silently dropped by a successful install.
             # Probe from the exact checkout on both fresh and reused preparations.
             terminal_failure = None
             try:
                 probe = run_child(["node", "-e", "require('node-pty')"],
-                                  cwd=str(checkout), env=env, capture_output=True, text=True, timeout=10)
+                                  cwd=str(browser_root), env=env, capture_output=True, text=True, timeout=10)
                 if probe.returncode:
                     terminal_failure = "node-pty is unavailable: " + probe.stderr[-400:]
             except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1321,8 +1316,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if not npm_info.get("reused") and "ci_output_tail" in npm_info:
                     state["extra"]["npm"] = {"ci_output_tail": npm_info["ci_output_tail"]}
                 failures.append(fail("dependencies", terminal_failure))
-        if web_selected and not (checkout / "renderer/dist/web/next/index.html").is_file():
-            failures.append(fail("dependencies", "selected web integration needs the web build"))
         if target.get("preflight_script") and not runner_preflight and not failures:
             failures += run_preflight_script(run_child, checkout / target["preflight_script"], env)
         if failures:

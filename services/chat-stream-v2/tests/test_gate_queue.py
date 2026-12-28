@@ -22,7 +22,7 @@ OP = {"operator_authenticated": True, "operator_principal": "operator:test"}
 LOCAL = {"peer_loopback": True}
 RESOURCE = "gate-runner:fixture"
 
-# The gate command and release command come from docs/live_codex_smoke.md and
+# The gate command and release command come from docs/internal/live_codex_smoke.md and
 # docs/plain_daemon_release.md. The soak command is the launch agent's argv in
 # deploy/com.pentacle.nightly-soak.plist. The coordinated helper path is pinned
 # by deploy/coordinated_runtime.py and the reserved-process contract.

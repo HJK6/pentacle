@@ -4,6 +4,10 @@ Pentacle consists of the Python daemon, the `agent-orch` CLI, the process
 workspace and Pentacle Web. The Node web host serves the browser renderer and
 connects it to terminal attachments and the daemon.
 
+Use the [Pentacle Web checkout](https://github.com/HJK6/pentacle-web) at
+the revision in `releases/web.commit` for paths under `server/`, `renderer/`
+and `main/`. The daemon and CLI paths refer to this repository.
+
 ## Process boundaries
 
 | Process or module | Responsibility |
@@ -68,7 +72,9 @@ is separate from structured-chat RPCs.
 
 ## Web host and browser boundary
 
-`npm run web` builds the renderer and starts `server/`. The build copies
+In Pentacle Web, `npm run build:web` builds the renderer. Follow
+[Start a local host](https://github.com/HJK6/pentacle-web#start-a-local-host)
+to validate the descriptor and start the server. The build copies
 `renderer/next/index.html` into `renderer/dist/web/next/` and bundles the app
 and Design embed entry points. The host injects computed configuration as
 `window.__PENTACLE_CONFIG__`; `get-config` and `/api/config` strip the daemon
@@ -85,11 +91,12 @@ calls with registered handlers and the explicit classifications in
 - `UNIMPLEMENTED`: retained channel names have no host handler. Optional dashboard RPCs without
   a public provider remain unavailable.
 
-A loopback bind is single-user and open to clients that can reach it. A routable
-bind requires a web-login token. Behind `tailscale serve`, an authenticated
-loopback host can instead admit allow-listed Tailscale identities. Authentication
-controls who connects; a connected operator has the full supported client
-surface. See [web host security and protocol](../server/README.md).
+The local host uses a separate login token. With a trusted Tailscale proxy,
+the host can admit the configured identity on loopback instead. See the
+[Web host guide](https://github.com/HJK6/pentacle-web#start-a-local-host)
+for origin, login and operator settings.
+
+## Hosted profile instances
 
 A hosted profile supplies the daemon credential and terminal transports for a
 browser-only client. Separate instances can use separate profiles, ports and

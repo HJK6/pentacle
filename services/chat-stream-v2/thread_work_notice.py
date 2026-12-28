@@ -78,7 +78,7 @@ def _decision(conn, ledger, row, scan):
         return
     try:
         thread_registry.require_enabled(conn)
-        thread_composite._sources(conn, ledger, thread, reply=assigned == thread)
+        thread_composite._sources(conn, ledger, thread)
         if assigned != thread:
             thread_composite._sources(conn, ledger, assigned)
     except ValueError as exc:

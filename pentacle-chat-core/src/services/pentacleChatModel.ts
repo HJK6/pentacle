@@ -178,6 +178,7 @@ export type PentacleTranscriptItem = {
   // Typed lane-update card payload when publish_kind === 'lane_update'; `text` stays the summary.
   laneUpdate?: PentacleLaneUpdate;
   dashboardLink?: DashboardLink;
+  secretView?: { name: string; state: 'pending' | 'shown' | 'failed' | 'expired' | 'declined' };
   // Present on `agent-question-answer` rows: the durable notification this row echoes, so a
   // client holding the same answer as a resolved-notification projection can render one of them
   // rather than both.

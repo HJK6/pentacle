@@ -312,7 +312,7 @@ def _run_tier(tier: str, evidence: Path, timeout: float, *, basetemp: Path, mani
     env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(REPO_ROOT / 'scripts'), env.get('PYTHONPATH', ''))))
     # The fleet gate is strict: a capability a managed test requires must be present, never a green skip.
     # Only a sandbox that truly lacks tmux/ps/lsof may opt out by exporting PENTACLE_TEST_STRICT_CAPABILITIES=0;
-    # never a fleet, merge or deploy gate, and never CI (see docs/TEST_CAPABILITIES.md).
+    # never a fleet, merge or deploy gate, and never CI (see docs/internal/TEST_CAPABILITIES.md).
     env.setdefault("PENTACLE_TEST_STRICT_CAPABILITIES", "1")
     if tier == "soak":
         env["SOAK_TIER"] = os.environ.get("SOAK_TIER", "full")

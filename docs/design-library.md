@@ -164,7 +164,7 @@ node lib/design_styles.cjs pentacle mobile > "$DROP/payload/roles.css"
 Changing `data-theme` on the root switches the same text between `dark`,
 `light` and `cosmic`. Load the custom fonts with local `@font-face` rules.
 Tag the relevant text in the existing controls. On Web these roles follow
-`.card-title`, `body` and `.start` in the [Web stylesheet](../renderer/next/style.css).
+`.card-title`, `body` and `.start` in the [Web stylesheet](https://github.com/HJK6/pentacle-web/blob/main/renderer/next/style.css).
 On mobile they follow the Summon sheet title, shared body scale in Rajdhani
 medium and the sheet's submit text, including its actual ink colour.
 
@@ -172,10 +172,13 @@ Projects named `pentacle` or starting with `pentacle-` share these definitions.
 Other projects can opt in with a writer-owned `lib/design_styles/<project>.json`.
 Use the surface, theme and role as keys, for example
 `{"web":{"paper":{"body":{"font":"serif","size":16,"color":"#112233"}}}}`.
-Keep the source outside the submitted mock. For a mobile style change regenerate
-the derived values from a reviewed app revision and review the diff.
+Keep the source outside the submitted mock. Regenerate the text roles for the client that
+changed and review the diff. The Web gate checks the roles against the pinned
+stylesheet. The writer uses only the saved roles and runs without either client.
 
 ```sh
+node scripts/design-web-styles.cjs "$WEB_REPO" "$(cat releases/web.commit)" > web-styles.tmp &&
+  mv web-styles.tmp lib/design_web.json
 node scripts/design-mobile-styles.cjs "$MOBILE_REPO" "$REVISION" > mobile-styles.tmp &&
   mv mobile-styles.tmp lib/design_mobile.json
 ```
@@ -605,14 +608,17 @@ keys when focus is outside editable controls and the prototype has not handled
 the key. Other viewers keep their normal keyboard behavior.
 
 ```sh
-node --test test/design_library.test.js test/design_document_compat.test.js test/design_library_http.test.js
+node scripts/run-tests.js test/design_library.test.js test/design_document_compat.test.js
 PENTACLE_TEST_REAL_CHROME=1 node --test --test-name-pattern 'real encoder' test/design_library.test.js
 node test/e2e/design_load_probe.cjs --url https://<web host> --out /private/load-evidence \
   --screen /next/design/<project>/<board>/<screen> --board /next/design/<project>/<board>
 node test/e2e/design_library_probe.cjs --drop /private/design-drop \
   --dependencies /private/dependencies.json --out /private/probe-evidence
-npm run build:web
 ```
+
+Build the [pinned Web checkout](developer_onboarding.md#5-run-the-web-client)
+and run `node scripts/run-tests.js test/design_library_http.test.js` there
+for the host HTTP tests.
 
 Set `PENTACLE_TEST_DESIGN_DROP` to include a real private drop in the unit import
 check.

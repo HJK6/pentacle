@@ -34,9 +34,11 @@ def parser():
     update = commands.add_parser("update", help="check releases or prepare the upgrade checklist")
     common(update)
     modes = update.add_mutually_exclusive_group()
-    for mode in ("check", "prepare", "backup"):
+    for mode in ("check", "prepare", "backup", "install-rules", "verify-rules", "restore-rules"):
         modes.add_argument("--" + mode, action="store_true")
     update.add_argument("--ack-required-actions", action="store_true")
+    update.add_argument("--stage-rules", type=Path, metavar="DIR", help="stage shared rules for a memory publisher")
+    update.add_argument("--from-plan", action="store_true", help="save rule rollback data in the current upgrade plan")
     return result
 
 
@@ -83,8 +85,11 @@ def doctor_text(value):
 
 def main(argv=None, *, default_install=None):
     args = parser().parse_args(argv)
-    defaults = {"install": str(default_install or Path(__file__).resolve().parents[2]),
-                "config": os.environ.get("PENTACLE_CONFIG") or "~/.config/pentacle/pentacle.config.js",
+    from .discovery import separate_web
+    install = getattr(args, "install", None) or default_install or Path(__file__).resolve().parents[2]
+    config = "host.json" if separate_web(Path(install).expanduser()) else "pentacle.config.js"
+    defaults = {"install": str(install),
+                "config": os.environ.get("PENTACLE_CONFIG") or "~/.config/pentacle/" + config,
                 "daemon_url": os.environ.get("PENTACLE_DAEMON_URL"),
                 "web_url": os.environ.get("PENTACLE_WEB_URL") or "http://127.0.0.1:7795",
                 "release_remote": os.environ.get("PENTACLE_RELEASE_REMOTE") or OFFICIAL_REMOTE, "json": False}

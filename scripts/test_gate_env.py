@@ -879,27 +879,17 @@ class EntrypointReceipts(Tmp):
         self.assertEqual([e["state"] for e in events], ["started", "terminal"])
         self.assertEqual(events[-1]["effective_selection"], REAL_CONFIG["profiles"]["pentacle"]["targets"]["npm-test"]["default_patterns"])
         self.assertEqual(default_needs, [["node"]])
-        interrupt = self.tmp / "co/test/e2e/web_gate_interrupt.test.js"
-        interrupt.parent.mkdir(parents=True)
-        interrupt.write_text("")
+
+    def test_web_gate_requires_browser_and_interrupt_dependencies(self):
         observed = []
         def toolchain(config, needs):
             observed.append(needs)
-            if needs == ["node"]:
-                return {"node": {"path": "node", "version": "22.4.1", "sha256": "aa", "realpath": "node"}}, []
             return {}, [ge.fail("toolchain", "fixture setup failure")]
         with mock.patch.multiple(ge, resolve_toolchain=toolchain,
-                                 pick_locale=lambda *a, **k: ("en_US.UTF-8", None), check_layout=lambda *a, **k: [],
-                                 discover_npm_files=lambda *a: {"test/e2e/web_gate_interrupt.test.js"}):
-            self.assertEqual(self.run_main("--target", "npm-test", "--select", "test/e2e/web_gate_interrupt.test.js",
-                                           "--spec", "s", "--series", "x", "--purpose", "negative_control"), 3)
-        self.assertEqual(observed, [["node"], REAL_CONFIG["profiles"]["pentacle"]["targets"]["web-gate"]["needs"]])
-        with mock.patch.multiple(ge, resolve_toolchain=toolchain,
-                                 pick_locale=lambda *a, **k: ("en_US.UTF-8", None), check_layout=lambda *a, **k: [],
-                                 discover_npm_files=lambda *a: {"test/e2e/web_gate_interrupt.test.js"}):
-            self.assertEqual(self.run_main("--target", "npm-test", "--select", "test/e2e/*.test.js",
-                                           "--spec", "s", "--series", "x", "--purpose", "negative_control"), 3)
-        self.assertEqual(observed[-1], REAL_CONFIG["profiles"]["pentacle"]["targets"]["web-gate"]["needs"])
+                                 pick_locale=lambda *a, **k: ("en_US.UTF-8", None), check_layout=lambda *a, **k: []):
+            self.assertEqual(self.run_main("--target", "web-gate", "--spec", "s", "--series", "x",
+                                           "--purpose", "negative_control"), 3)
+        self.assertEqual(observed, [REAL_CONFIG["profiles"]["pentacle"]["targets"]["web-gate"]["needs"]])
 
     def test_unresolved_config_failure_never_fabricates_scope(self):
         self.run_main("--target", "npm-test", patch_load=ge.SetupFailure([ge.fail("config", "fixture malformed config")]))
@@ -1034,6 +1024,7 @@ class EnvironmentContract(Tmp):
 
     def setUp(self):
         EntrypointReceipts.setUp(self)
+        (self.tmp / "web").mkdir()  # cwd of the standalone node-pty probe
         self.tools = self.tmp / "tools"
         self.tools.mkdir()
         self.config = ge.load_config()
@@ -1070,12 +1061,9 @@ exit 0
         shutil.copyfile(HERE / "lib/test-runner.js", runner)
         (co / "services/chat-stream-v2/requirements.txt").touch()
         (co / "package-lock.json").write_text("{}")
-        (co / "renderer/dist/web/next").mkdir(parents=True)
-        (co / "renderer/dist/web/next/index.html").touch()
         (co / "test/e2e").mkdir(parents=True)
-        for name in ("web_wrap_paste_gate", "web_gate_interrupt", "viewport_live"):
+        for name in ("console_capture", "viewport_live"):
             (co / "test/e2e" / (name + ".test.js")).touch()
-        (co / "test/e2e/web_gate.js").touch()
         (co / "test/unit.test.js").touch()
 
     def run_policy(self, *args):
@@ -1106,7 +1094,7 @@ exit 0
                                  ensure_python_env=prepare, ensure_npm_env=lambda *a: ({}, []),
                                  check_capabilities=lambda *a: [], check_dependencies=lambda *a: [],
                                  check_process_listing=lambda *a: [], run_preflight_script=lambda *a, **kw: [],
-                                 build_command=subject_command), mock.patch.dict(os.environ, {"PATH": str(self.tools)}), \
+                                 web_checkout=lambda core, env: self.tmp / "web", build_command=subject_command), mock.patch.dict(os.environ, {"PATH": str(self.tools)}), \
                 mock.patch.object(ga, "new_attempt_id", return_value=attempt_id), \
                 mock.patch.object(ge.tempfile, "mkdtemp", return_value=str(relocated_evidence)):
             code = self.run_main("--spec", "s", "--series", "environment", "--purpose", "diagnostic", *args)
@@ -1163,7 +1151,7 @@ exit 0
                      ("--target", "npm-test", "--select", "test/e2e/./viewport_live.test.js"),
                      ("--target", "npm-test", "--select", "test/e2e//viewport_live.test.js"),
                      ("--target", "npm-test", "--select", "test/e2e/viewport**.ts"),
-                     ("--target", "npm-test", "--select", "test/e2e/web_gate.js")):
+                     ("--target", "npm-test", "--select", "test/e2e/console_capture.test.js")):
             with self.subTest(args=args):
                 code, events = self.run_policy(*args)
                 self.assertEqual(code, 3)
@@ -1189,7 +1177,7 @@ exit 0
     def test_explicit_browser_selections_keep_the_qualified_browser(self):
         for selector in ("test/e2e/viewport_live.test.js", "test/e2e/./viewport_live.test.js",
                          "test/e2e//viewport_live.test.js", "test/e2e/viewport**.ts",
-                         "test/e2e/web_gate.js"):
+                         "test/e2e/console_capture.test.js"):
             with self.subTest(selector=selector):
                 code, events = self.run_policy("--target", "npm-test", "--select", selector)
                 self.assertEqual(code, 0)
@@ -1268,16 +1256,15 @@ exit 0
 class WebTerminalPreflight(Tmp):
     run_main = EntrypointReceipts.run_main
 
-    def case(self, target="web-gate", *, reused=False, probe_rc=1, web=False, timeout=False):
+    def case(self, target="web-gate", *, reused=False, probe_rc=1, timeout=False):
         checkout = self.tmp / "co"
         checkout.mkdir(exist_ok=True)
         (checkout / "package-lock.json").write_text("{}")
         installed = checkout / "node_modules/.package-lock.json"
         installed.parent.mkdir()
         installed.write_text("{}")
-        (checkout / "renderer/dist/web/next").mkdir(parents=True)
-        (checkout / "renderer/dist/web/next/index.html").write_text("fixture")
-        selected = "test/e2e/web_wrap_paste_gate.test.js" if web else "test/unit.test.js"
+        self.web_target = target == "web-gate"
+        selected = "test/unit.test.js"
         (checkout / selected).parent.mkdir(parents=True, exist_ok=True)
         (checkout / selected).touch()
         prepared = self.tmp / "ws/prepared/fixture"
@@ -1303,11 +1290,12 @@ class WebTerminalPreflight(Tmp):
                                                                                "sha256": "aa", "realpath": "node"}}, []),
                 pick_locale=lambda *a: ("C.UTF-8", None), check_layout=lambda *a: [],
                 check_host_tools=lambda *a, **k: ({}, []), check_chrome=lambda *a: (None, []),
+                web_checkout=lambda core, env: self.tmp / "web",
                 prepared_key=lambda *a: "fixture", ensure_python_env=lambda *a: (None, {}, []),
                 build_env=lambda *a, **k: {}, check_scratch=lambda *a: [],
                 check_node_npm=lambda *a: [], check_process_listing=lambda *a: [],
                 run_preflight_script=lambda *a, **kw: [], group_alive=lambda *a: False,
-                discover_npm_files=lambda *a: ({selected} if web else set()),
+                discover_npm_files=lambda *a: {selected},
                 build_command=lambda *a: (["synthetic-subject"], {"cwd": checkout,
                     "classify": lambda rc, to: ("pass", None, {})})), \
                 mock.patch.object(ge.subprocess, "run", side_effect=runner), \
@@ -1331,7 +1319,7 @@ class WebTerminalPreflight(Tmp):
         self.assertIn("Cannot find module", failure)
         self.assertLess(len(failure), 600)
         self.assertEqual(len(probes), 1)
-        self.assertEqual(probes[0][1]["cwd"], str(self.tmp / "co"))
+        self.assertEqual(probes[0][1]["cwd"], str(self.tmp / ("web" if self.web_target else "co")))
         self.assertLessEqual(probes[0][1]["timeout"], 30)
         if fresh:
             tail = terminal["detail"]["npm"]["ci_output_tail"]
@@ -1346,9 +1334,6 @@ class WebTerminalPreflight(Tmp):
 
     def test_reused_web_missing_terminal_is_setup_before_subject(self):
         self.assert_missing(self.case(reused=True), fresh=False)
-
-    def test_selected_npm_web_also_requires_terminal(self):
-        self.assert_missing(self.case("npm-test", web=True), fresh=True)
 
     def test_passing_terminal_probe_preserves_subject(self):
         code, subjects, events, _, probes = self.case(probe_rc=0)
@@ -1372,25 +1357,50 @@ class WebTerminalPreflight(Tmp):
         self.assertEqual(len(probes), 1)
 
 
-class PythonChromePolicy(unittest.TestCase):
-    def test_selenium_launch_retains_executable_headless_and_keychain_flags(self):
-        import ast
-        source = (HERE.parent / "test/e2e/report_selection_copy_gate.py").read_text()
-        tree = ast.parse(source)
-        flags = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.For) or not isinstance(node.iter, (ast.Tuple, ast.List)):
-                continue
-            if not any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                       and call.func.attr == "add_argument" and call.args
-                       and isinstance(call.args[0], ast.Name) and isinstance(node.target, ast.Name)
-                       and call.args[0].id == node.target.id for statement in node.body for call in ast.walk(statement)):
-                continue
-            flags += [e.value for e in node.iter.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
-        self.assertIn("--headless=new", flags)
-        self.assertIn("--use-mock-keychain", flags)
+class WebCheckout(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.core = self.tmp / "core"
+        self.pin = self.core / "releases/web.commit"
+        self.pin.parent.mkdir(parents=True)
+        self.web = self.tmp / "pentacle-web"
+        self.web.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.web)], check=True)
+        subprocess.run(["git", "-C", str(self.web), "-c", "user.name=Fixture", "-c",
+                        "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "web"], check=True)
+        self.sha = subprocess.check_output(["git", "-C", str(self.web), "rev-parse", "HEAD"], text=True).strip()
+        self.pin.write_text(self.sha + "\n")
 
+    def test_only_exact_clean_separate_build_is_accepted(self):
+        for suffix in ("", "\r\n", "\n\n", " \n"):
+            self.pin.write_text(self.sha + suffix)
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                ge.web_checkout(self.core, {})
+        self.pin.write_text("0" * 40 + "\n")
+        with self.assertRaisesRegex(ValueError, "separate"):
+            ge.web_checkout(self.core, {})
+        self.pin.write_text(self.sha + "\n")
+        with self.assertRaisesRegex(ValueError, "separate"):
+            ge.web_checkout(self.core, {"PENTACLE_WEB_GATE_CONSUMER_ROOT": str(self.core)})
+        (self.web / "untracked").touch()
+        with self.assertRaisesRegex(ValueError, "clean"):
+            ge.web_checkout(self.core, {})
 
+    def test_checks_built_assets_and_design_roles_before_browser(self):
+        actual = subprocess.run
+        calls = []
+        def run(argv, **kw):
+            if argv[0] != "node":
+                return actual(argv, **kw)
+            self.assertTrue(kw["check"])
+            calls.append((kw["cwd"], argv))
+        with mock.patch.object(subprocess, "run", side_effect=run):
+            self.assertEqual(ge.web_checkout(self.core, {}), self.web)
+            moved = self.web.rename(self.tmp / "elsewhere")
+            self.assertEqual(ge.web_checkout(self.core, {"PENTACLE_WEB_GATE_CONSUMER_ROOT": str(moved)}), moved)
+        for repo in (self.web, moved):
+            self.assertIn((repo, ["node", "scripts/verify-build.cjs", self.sha]), calls)
+            self.assertIn((self.core, ["node", "scripts/design-web-styles.cjs", str(repo), self.sha, "--check"]), calls)
 
 
 class WrapperInterruption(Tmp):
@@ -1790,7 +1800,7 @@ class FleetPlacement(Tmp):
             self.assertIsNotNone(ge.routing.placement(self.config, self.targets["shared-pytest"], selection, [], []))
         npm = self.targets["npm-test"]
         self.assertIsNone(ge.routing.placement(self.config, npm, [], ["test/e2e/lib/verdict.test.js"], []))
-        self.assertTrue(ge.routing.placement(self.config, npm, [], ["test/e2e/web_gate.js"], [], browser=True))
+        self.assertTrue(ge.routing.placement(self.config, npm, [], ["test/e2e/console_capture.test.js"], [], browser=True))
 
     def test_unreachable_or_ineligible_runner_never_defaults_local(self):
         for status in ({}, {"resource": "gate-runner:worker", "snapshot_available": True,

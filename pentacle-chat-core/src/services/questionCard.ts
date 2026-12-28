@@ -5,6 +5,7 @@ import type {
   PentacleQuestionCardBlock,
   PentacleQuestionCardKind,
   PentacleQuestionCardSecret,
+  PentacleQuestionCardSecretView,
 } from '../types/pentacle';
 
 // Strict reader of the optional `card` object of a question envelope. Same rules as the phone's
@@ -135,6 +136,25 @@ function secret(value: unknown): value is PentacleQuestionCardSecret {
   return new Set(fields.map((field) => field.id)).size === fields.length && fields.some((field) => field.secret === true);
 }
 
+// Match the service grammar exactly. Never normalize the signed identity.
+function isSecretViewName(name: unknown): name is string {
+  if (typeof name !== 'string' || name.length > 1290 || !name.startsWith('/')) return false;
+  const parts = name.slice(1).split('/');
+  return parts.length >= 2 && parts.length <= 10 && parts[0].toLowerCase() !== 'aws' &&
+    parts.every((part) => part !== '.' && part !== '..' && /^[A-Za-z0-9_.-]{1,128}$/.test(part));
+}
+
+function secretView(value: unknown): value is PentacleQuestionCardSecretView {
+  if (!isObj(value) || !keys(value, ['store', 'name', 'asker_stream_id', 'asker_generation', 'asker_display_name', 'created_at', 'expires_at'])) return false;
+  return value.store === 'ssm' && isSecretViewName(value.name)
+    && typeof value.asker_stream_id === 'string' && STREAM_ID.test(value.asker_stream_id) && !/\s/.test(value.asker_stream_id)
+    && typeof value.asker_generation === 'string' && !!value.asker_generation.trim()
+    && typeof value.asker_display_name === 'string' && !!value.asker_display_name.trim()
+    && Number.isSafeInteger(value.created_at) && Number.isSafeInteger(value.expires_at)
+    && (value.created_at as number) > 0 && (value.expires_at as number) <= 8640000000000
+    && (value.expires_at as number) - (value.created_at as number) === 600;
+}
+
 function entry(value: unknown) {
   return isObj(value) && keys(value, ['type', 'unit', 'min', 'max', 'step', 'initial']) && value.type === 'number'
     && typeof value.unit === 'string' && [...value.unit].length <= 4
@@ -174,7 +194,7 @@ export function parseQuestionCard(
   if (!question) return null;
   const raw = question.card;
   if (!isObj(raw)) return null;
-  if (!keys(raw, ['v', 'kind'], ['subkind', 'recommended', 'deadline', 'blocks', 'blocks_after', 'input', 'design', 'report', 'secret'])) return null;
+  if (!keys(raw, ['v', 'kind'], ['subkind', 'recommended', 'deadline', 'blocks', 'blocks_after', 'input', 'design', 'report', 'secret', 'secret_view'])) return null;
   if (raw.v !== 1 || typeof raw.kind !== 'string' || !KINDS.includes(raw.kind as PentacleQuestionCardKind)) return null;
   const kind = raw.kind as PentacleQuestionCardKind;
   const options: readonly unknown[] = question.options ?? [];
@@ -185,7 +205,7 @@ export function parseQuestionCard(
     const ok = (kind === 'approval' && APPROVAL_SUBKINDS.includes(raw.subkind as string))
       || (kind === 'action' && raw.subkind === 'code')
       || (kind === 'review' && raw.subkind === 'report')
-      || (kind === 'input' && raw.subkind === 'secret');
+      || (kind === 'input' && (raw.subkind === 'secret' || raw.subkind === 'secret_view'));
     if (!ok) return null;
   }
   if (raw.deadline !== undefined && !line(raw.deadline, 60)) return null;
@@ -197,6 +217,15 @@ export function parseQuestionCard(
   }
   // A secret entry card is never a text box: its own fields, a single choice of the one decline, no input.
   const isSecret = kind === 'input' && raw.subkind === 'secret';
+  const isSecretView = kind === 'input' && raw.subkind === 'secret_view';
+  if (isSecretView !== (raw.secret_view !== undefined)) return null;
+  if (isSecretView) {
+    if (!keys(raw, ['v', 'kind', 'subkind', 'secret_view']) || !secretView(raw.secret_view)
+        || question.response_mode !== 'single_choice' || !Array.isArray(question.options) || options.length !== 1) return null;
+    const decline = options[0] as Obj;
+    if (!keys(decline, ['label', 'value']) || decline.value !== 'not_shown' || decline.label !== 'Don’t show') return null;
+    return raw as unknown as PentacleQuestionCard;
+  }
   if (isSecret !== (raw.secret !== undefined)) return null;
   if (isSecret) {
     if (!secret(raw.secret) || raw.input !== undefined || raw.recommended !== undefined || raw.design !== undefined || raw.report !== undefined) return null;
@@ -220,4 +249,33 @@ export function parseQuestionCard(
   if (isReport && values.join('\n') !== REPORT_OPTIONS.join('\n')) return null;
   if (raw.subkind === 'routine' && options.length !== 2) return null;
   return raw as unknown as PentacleQuestionCard;
+}
+
+/** Read only daemon question records, never message text, for a particular chat. */
+export function parseSecretViewNotification(record: any, streamId: string, threadId?: string | null, generation?: string | null) {
+  const question = record?.question;
+  const card = parseQuestionCard(question);
+  const view = card?.secret_view;
+  const direct = view?.asker_stream_id === streamId;
+  const home = question?.assistant_home === true && record?.surfaced_to_stream_id === streamId;
+  if (record?.producer !== 'agent_question.v1' || !view || !streamId
+      || (!direct && !home) || question?.producer_stream_id !== view.asker_stream_id
+      || (direct && generation && view.asker_generation !== generation)
+      || typeof question?.question_id !== 'string' || !question.question_id
+      || typeof record?.notification_id !== 'string' || !record.notification_id) return null;
+  const associations = [question.thread_id, question.current_thread_id, question.origin_thread_id, record.thread_id, record.origin_thread_id].filter(value => value != null);
+  if (associations.some(value => typeof value !== 'string' || !value
+      || (threadId ? value !== threadId : !(home && !direct)))) return null;
+  const qState = question.state;
+  const nState = record.state;
+  let state: 'pending' | 'shown' | 'failed' | 'expired' | 'declined';
+  if (qState === 'open' && nState === 'open') state = 'pending';
+  else if (qState === 'expired' || nState === 'expired') state = 'expired';
+  else if (qState === 'answered' || qState === 'consumed') {
+    if (question.answer?.text === 'Shown') state = 'shown';
+    else if (question.answer?.text === 'Failed') state = 'failed';
+    else if (question.answer?.selections?.length === 1 && question.answer.selections[0] === 'not_shown') state = 'declined';
+    else return null;
+  } else return null;
+  return { id: question.question_id as string, name: view.name, createdAt: view.created_at, state };
 }

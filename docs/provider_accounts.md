@@ -1,9 +1,13 @@
 # Named provider accounts
 
-Named accounts are optional and **default OFF**. They let concurrent agents on
-one host use independent subscription logins. Authorized launch callers choose an
-account; the front desk controls saved host/provider defaults. A default change affects
-future launches; each running agent keeps its original home and login generation.
+Use named accounts to choose between provider logins on the same machine.
+This feature is off by default. If you use one login, you can leave it off.
+
+To choose a login for one new session, [check the available accounts](#controls)
+and pass the account name when starting it. Changing the default affects future
+sessions. To switch an existing chat, [move the conversation](#move-a-conversation).
+If the account is missing, ask the host owner to check
+[enrollment](#private-configuration-and-enrollment) and [availability](#usage-availability-and-re-login).
 
 ## Controls
 

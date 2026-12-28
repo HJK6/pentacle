@@ -66,7 +66,7 @@ def operator(ledger, auth):
     return actor
 
 
-def authorize_subject(conn, ledger, subject, role, auth, *, history=False):
+def authorize_subject(conn, ledger, subject, role, auth):
     """Apply the public audience to both original text and tag metadata."""
     kind, stream, key = subject
     if not stream.startswith("thread:"):
@@ -82,7 +82,7 @@ def authorize_subject(conn, ledger, subject, role, auth, *, history=False):
     if role == "operator":
         operator(ledger, auth)
     registry.require_enabled(conn)
-    composite._sources(conn, ledger, stream.removeprefix("thread:"), history=history)
+    composite._sources(conn, ledger, stream.removeprefix("thread:"))
     return True
 
 
@@ -189,7 +189,7 @@ MEDIA_PROTOCOL = "thread_media_v1"
 def advertise(conn, ledger, current, auth):
     try:
         operator(ledger, auth)
-        composite._sources(conn, ledger, current["thread_id"], reply=True)
+        composite._sources(conn, ledger, current["thread_id"])
         current["pending_protocol"] = PROTOCOL
         if (current["state"] == "finished" and not current.get("merged_into")
                 and tags.setting(conn, tags.APPEND_V2) == "on"):
@@ -201,23 +201,10 @@ def advertise(conn, ledger, current, auth):
     current.update(append_protocol=PROTOCOL, append_target=None, media_protocol=MEDIA_PROTOCOL)
 
 
-class ReplySource(composite.ThreadSource):
-    """Check the same thread on admission and when verifying the saved USER event."""
-
-    def require_sources(self, conn):
-        composite._sources(conn, self.ledger, self.identity, reply=True)
-
-
 @dataclass(frozen=True)
-class Destination(ReplySource):
+class Destination(composite.ThreadSource):
     auth: dict = field(repr=False)
     decision: dict | None = field(default=None, kw_only=True)
-
-    def require_sources(self, conn):
-        if self.decision is not None:
-            composite.ThreadSource.require_sources(self, conn)
-        else:
-            super().require_sources(conn)
 
     def metadata(self):
         result = {"admission_mode": "thread_v2", "thread_id": self.identity, "parent": self.composite}
@@ -391,7 +378,7 @@ def read(conn, ledger, action, args, auth):
     fields = ("original_request_id",) if action == STATUS else ("limit", "after_key")
     identity, request = _fields(args, *fields)
     registry.require_enabled(conn)
-    sources = composite._sources(conn, ledger, identity, reply=True)
+    sources = composite._sources(conn, ledger, identity)
     result = {"thread_id": identity, "request_id": request}
     stream = "thread:" + identity
     if action == STATUS:

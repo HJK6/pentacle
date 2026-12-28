@@ -75,6 +75,48 @@ test('nothing to read gives nothing', () => {
   assert.equal(parseQuestionCard({ card: 'spend', options: [] }), null);
 });
 
+test('phone-only view card accepts only the complete public daemon metadata', () => {
+  const question = () => ({ response_mode: 'single_choice', options: [{ label: 'Don’t show', value: 'not_shown' }] as unknown[], card: {
+    v: 1, kind: 'input', subkind: 'secret_view', secret_view: {
+      store: 'ssm', name: '/example/Name-1', asker_stream_id: 'host:agent',
+      asker_generation: 'generation', asker_display_name: 'Agent', created_at: 1000, expires_at: 1600,
+    },
+  } });
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/secret_view_names_v1.json'), 'utf8'));
+  for (const name of fixture.accepted) {
+    const q = question();
+    q.card.secret_view.name = name;
+    assert.equal(parseQuestionCard(q)?.secret_view?.name, name);
+  }
+  for (const name of fixture.refused) {
+    const q = question();
+    q.card.secret_view.name = name;
+    assert.equal(parseQuestionCard(q), null);
+  }
+  const changes: Array<(q: any) => void> = [
+    q => { q.card.secret_view.name = 'example'; },
+    q => { q.card.secret_view.name = '/example//name'; },
+    q => { q.card.secret_view.name = '/example/name\n'; },
+    q => { q.card.secret_view.name = '/' + 'x'.repeat(1011); },
+    q => { q.card.secret_view.store = 'other'; },
+    q => { delete q.card.secret_view.asker_generation; },
+    q => { q.card.secret_view.asker_stream_id = 'agent'; },
+    q => { q.card.secret_view.expires_at += 1; },
+    q => { q.card.secret_view.expires_at = '1600'; },
+    q => { q.card.secret_view.extra = true; },
+    q => { q.card.blocks = []; },
+    q => { q.options = []; },
+    q => { q.options = [{ label: 'Skip', value: 'skip' }]; },
+    q => { delete q.options; },
+    q => { q.response_mode = 'free_text'; },
+    q => { q.card.kind = 'decision'; },
+  ];
+  for (const change of changes) {
+    const q = question(); change(q);
+    assert.equal(parseQuestionCard(q), null);
+  }
+});
+
 test('limits count Unicode code points', () => {
   const question = variant('spend', (q) => { q.card.blocks[0].value = '😀'.repeat(24); });
   assert.ok(parseQuestionCard(question));

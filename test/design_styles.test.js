@@ -33,7 +33,7 @@ test('publish catches a late body font override even when the two engines agree 
 const { webThemes, projectStyles, stylesheet } = require('../lib/design_styles.cjs');
 const { chromium } = require('playwright');
 const recorder = require('../lib/design_record.cjs');
-const fonts = path.join(__dirname, '../renderer/next/fonts');
+const fonts = path.join(__dirname, 'fixtures');
 const styles = projectStyles('pentacle-example');
 
 function scratch(t) {
@@ -43,8 +43,10 @@ function scratch(t) {
 }
 
 test('the app styles follow source changes and projects have separate definitions', t => {
-  const css = fs.readFileSync(path.join(fonts, '../style.css'), 'utf8');
-  const changed = webThemes(css.replace('500 13.5px var(--display)', '500 18px var(--display)'));
+  const css = ':root,.sw-dark{--display:Rajdhani;--ink:#fff}.sw-light{--ink:#111}.sw-cosmic{--ink:#abc}' +
+    ['.card-title', 'body', '.start'].map(selector =>
+      selector + '{font:500 18px var(--display);color:var(--ink)}').join('');
+  const changed = webThemes(css);
   assert.equal(changed.light.title.size, 18);
   assert.equal(styles.web.light.title.size, 13.5);
   assert.equal(styles.mobile.light.title.font, 'Cinzel_600SemiBold');

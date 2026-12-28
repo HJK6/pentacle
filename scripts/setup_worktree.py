@@ -13,8 +13,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-WEB_INPUTS = ("package.json", "package-lock.json", "pentacle-chat-core/package.json",
-              "scripts/prepare-native.js")
+NODE_INPUTS = ("package.json", "package-lock.json", "pentacle-chat-core/package.json")
 REQ = "services/chat-stream-v2/requirements.txt"
 
 
@@ -79,29 +78,28 @@ def cache_key(root):
         ["node", "-p", "JSON.stringify([process.platform,process.arch,process.versions])"],
         ["npm", "--version"])]
     inputs = []
-    for name in WEB_INPUTS:
+    for name in NODE_INPUTS:
         path = root / name
         if path.parent.is_symlink() or path.is_symlink():
             raise ValueError(f"Expected a checkout-local input at {name}")
         inputs.append(hashlib.sha256(path.read_bytes()).hexdigest())
-    return hashlib.sha256(json.dumps(["web-v1", versions, inputs]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(["node-v1", versions, inputs]).encode()).hexdigest()
 
 
-def prepare_web(root, cache, cleanup):
+def prepare_node(root, cache, cleanup):
     key = cache_key(root)
     entry = cache / key
     if not os.path.lexists(entry):
         with tempfile.TemporaryDirectory(dir=cache) as tmp:
             build = Path(tmp) / "build"
-            for name in WEB_INPUTS:
+            for name in NODE_INPUTS:
                 (build / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(root / name, build / name)
             if cache_key(build) != key:
                 raise ValueError("Inputs changed during preparation")
-            # Use prebuilt packages for Web and skip native builds tied to the seed path.
+            # Use prebuilt packages for test tooling and skip native builds tied to the seed path.
             run("npm", "ci", "--ignore-scripts", "--include=dev", "--include=optional",
                 "--no-audit", "--no-fund", cwd=build)
-            run("node", "scripts/prepare-native.js", cwd=build)
             run("node", "-e", "require('ws');require('esbuild').transformSync('let x=1')", cwd=build)
             (build / "digest").write_text(digest(build / "node_modules"))
             build.rename(entry)
@@ -124,7 +122,7 @@ def main():
     with os.fdopen(fd, "r+b") as lock, ExitStack() as cleanup:
         fcntl.flock(lock, fcntl.LOCK_EX)
         require_empty(ROOT)
-        prepare_web(ROOT, cache, cleanup)
+        prepare_node(ROOT, cache, cleanup)
         # Virtual environments contain absolute paths. Let uv clone cached
         # wheels and create this checkout's own launchers and editable link.
         env = ROOT / ".venv"

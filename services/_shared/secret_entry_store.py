@@ -71,7 +71,8 @@ def _iso(moment: Any) -> str:
 class SsmSecretStore:
     """The entered-secrets store over a boto3 SSM client (injected in tests)."""
 
-    def __init__(self, client: Any = None, *, prefix: str | None = None) -> None:
+    def __init__(self, client: Any = None, *, prefix: str | None = None, for_view: bool = False) -> None:
+        self._for_view = for_view
         self._client = client
         self.prefix = prefix or entered_prefix()
 
@@ -90,7 +91,11 @@ class SsmSecretStore:
                     "the secret store needs the boto3 package, which is not installed in this runtime"
                 )
             pin_library_loggers()
-            self._client = boto3.client("ssm", region_name=os.environ.get("AWS_REGION") or DEFAULT_REGION)
+            options = {}
+            if self._for_view:
+                from botocore.config import Config
+                options["config"] = Config(connect_timeout=3, read_timeout=8, retries={"total_max_attempts": 1})
+            self._client = boto3.client("ssm", region_name=os.environ.get("AWS_REGION") or DEFAULT_REGION, **options)
         return self._client
 
     def put(self, name: str, field_id: str, value: str) -> None:
@@ -144,6 +149,20 @@ class SsmSecretStore:
         if failed:
             raise SecretStoreError("the secret store could not be read")
         return found
+
+    def get_parameter(self, path: str) -> str:
+        """One parameter by its exact path, decrypted: the secret view read. No version or label selector."""
+        pin_library_loggers()
+        failed = False
+        try:
+            return self.client.get_parameter(Name=path, WithDecryption=True)["Parameter"]["Value"]
+        except BaseException as exc:  # noqa: BLE001 - the library's text may hold the value
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, SecretStoreError)):
+                raise
+            failed = True
+        if failed:
+            raise SecretStoreError("the secret store could not be read")
+        return ""
 
     def get_fields(self, name: str) -> dict[str, str]:
         """Every field of one name, decrypted. An unknown name is an empty mapping."""

@@ -35,6 +35,14 @@ def safe_sha(value):
     return value if isinstance(value, str) and SHA.fullmatch(value) else None
 
 
+def web_commit(root: Path):
+    try:
+        pin = (root / "releases/web.commit").read_text(encoding="ascii")
+    except (OSError, ValueError):
+        return None
+    return safe_sha(pin.removesuffix("\n"))
+
+
 def release_manifest(root: Path, remote: str, *, write_cache=True, fetch=True) -> dict:
     source = "official" if remote == OFFICIAL_REMOTE else "custom"
     remote_digest = hashlib.sha256(remote.encode()).hexdigest()

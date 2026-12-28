@@ -10,15 +10,15 @@ working directories.
 Follow [developer onboarding](developer_onboarding.md) for a scratch daemon and
 web host. The root [quick start](../README.md#quick-start) is the complete
 developer walkthrough. The web host prints the local URL to open in a browser;
-for a shared HTTPS deployment, use the [web host guide](../server/README.md)
+for a shared HTTPS deployment, use the [web host guide](https://github.com/HJK6/pentacle-web#start-a-local-host)
 and its authentication requirements.
 
 ## BRANDING
 
-Use the shipped artwork and palette unchanged, or customize these existing
-source files in your own checkout. There is no separate branding config file;
-`PENTACLE_CONFIG` and browser profiles configure connections and host identity,
-not an arbitrary global brand palette.
+Use the shipped artwork and palette or customize them in the
+[Pentacle Web checkout](https://github.com/HJK6/pentacle-web) at the commit in `releases/web.commit`.
+Run the branding commands below from that checkout. The host profile
+controls connections and host identity.
 
 ### Bring your own logo
 
@@ -51,7 +51,7 @@ the controls and text contrast in each theme. Host labels and colors come
 from the [web configuration](desktop_config.md#hosts-and-identity).
 
 After replacing artwork or editing tokens, run `npm run build:web`, then restart
-your web host as usual (`node server --profile <name>` for a named profile).
+your web host as usual (`node server --config /absolute/path/to/host.json`).
 The host serves a frozen snapshot from startup, so rebuilding without restarting
 a running host keeps the old branding. Reload the page and verify the primary
 controls and favicon. Choose dark/light
@@ -91,16 +91,15 @@ files unchanged uses our defaults from the outset.
 
 ## Host profiles and terminals
 
-Choose a browser profile with `node server --profile <name>`. Keep private
-endpoints, host inventories and credentials in an untracked
-`configs/<name>.local.js`; keep tracked examples generic. The [profile guide](../configs/README.md)
-covers profile selection and shape, while [configuration reference](desktop_config.md)
-covers shared client settings.
+Follow [Start a local host](https://github.com/HJK6/pentacle-web#start-a-local-host) in the Web checkout.
+Keep the descriptor, data-only profile, login secret and separate daemon
+credential outside both checkouts. Validate the descriptor before starting
+the host.
 
 The web host talks to the daemon over its configured WebSocket URL. The daemon
 creates sessions and runs providers; the web profile maps daemon host IDs to
 terminal transports. See
-[web host profiles](../configs/README.md#browser-profile-shape)
+[web host profiles](https://github.com/HJK6/pentacle-web/blob/main/docs/configuration.md#connection-and-terminal-transport)
 and [daemon setup](../services/chat-stream-v2/README.md) before adding remote
 machines. A display label alone does not configure a terminal transport.
 
@@ -178,14 +177,14 @@ deployments present different picker lists from the same public code.
 ## Web client controls
 
 Use the [workspace guide](WEB_NEXT.md) for chat and terminal controls,
-pane placement, updates and microphone selection. The [web host](../server/README.md)
+pane placement, updates and microphone selection. The [web host](https://github.com/HJK6/pentacle-web#start-a-local-host)
 handles the browser connection. The daemon supplies the session inventory.
 
 ## Verification
 
 | Symptom | First check |
 |---|---|
-| Chats is empty | Check the WebSocket URL and `agent-orch list`. |
+| No conversations appear | Check the WebSocket URL and `agent-orch list`. |
 | The assistant shows as separate backend sessions | Set `features.chatUi: true` in the web host config; it requests the assistant composite from the daemon. |
 | Terminal attach fails | Check the selected host ID and its configured tmux transport. |
 | Local daemon exits | Run the daemon command directly and inspect its startup error. |

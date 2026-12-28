@@ -39,7 +39,7 @@ outcome. Unclassified items are the legacy reconciliation group; they create no
 prompt.
 
 The work section is the generated queue described in
-[work links](assistant-owed-items.md#work-links): one row per nonterminal spec
+[work links](assistant-owed-items.md#legacy-work-links): one row per nonterminal spec
 in the work index, attention first, then active, ready, backlog, waiting and
 parked. Its header counts every row before the preview and the specs in no
 lane; `agent-orch assistant owed queue` reads them all. An unavailable work

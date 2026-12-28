@@ -7,8 +7,8 @@ or a certification of every assertion or installed client/provider combination.
 
 [E2E harness](E2E_HARNESS.md) owns environment setup and gates;
 [test runner](TEST_RUNNER.md) owns npm discovery and cleanup;
-[capabilities](TEST_CAPABILITIES.md) owns capability/skip classification.
-[Test selection](TEST_SELECTION.md) and [selective release](SELECTIVE_RELEASE.md)
+[capabilities](internal/TEST_CAPABILITIES.md) owns capability/skip classification.
+[Test selection](internal/TEST_SELECTION.md) and [selective release](internal/SELECTIVE_RELEASE.md)
 own advisory change selection. CI, merge and deployment gates remain required.
 
 ## Advisor admission cases
@@ -155,7 +155,7 @@ and `test/e2e/web_chat_width_gate.cjs`. Neither changes the reference flow.
 | Daemon `tests/smoke/`; `tests/soak/` | 8; 3 | Same runner: smoke explicitly selects its directory; soak is opt-in with `-m soak`. Merge is unit + smoke, not soak or exhaustive repin. |
 | `services/agent-orch/tests/` | 81 | `cli-pytest --select tests`; separate Public checks contracts partition. |
 | `services/_shared/tests/` | 8 | `shared-pytest --select tests`; separate from daemon tiers. |
-| Root `test/` | 205 | Root npm shallow globs select 203 JS/TS tests. `test/test_specs_parser.py` and `test/test_voice_reply.py` are outside those globs; their focused commands are documented in [public boundary](public_boundary.md) and [room microphone conversation](room_mic_conversation.md), respectively. These explicit entries do not establish required-CI inclusion. |
+| Root `test/` | 205 | Root npm shallow globs select 203 JS/TS tests. `test/test_specs_parser.py` and `test/test_voice_reply.py` are outside those globs; their focused commands are documented in [public boundary](internal/public_boundary.md) and [room microphone conversation](room_mic_conversation.md), respectively. These explicit entries do not establish required-CI inclusion. |
 | `test/e2e/`; `test/e2e/lib/`; `test/e2e/scenarios/` | 7; 7; 31 | Outside root npm shallow globs. Explicit npm selections can run nested tests. Default browser invocation uses the registry below, not a recursive scenario-directory glob. |
 | `pentacle-chat-core/tests/` | 44 | Public checks frontend runs `npm --prefix pentacle-chat-core test`: TS tests plus `typecheck:test`. `typeContracts.ts` is typecheck support, not an executed `.test.ts` file. |
 | `mic-server/test/` | 24 | Public checks contracts explicitly runs `PYTHONPATH=mic-server python3 -m pytest mic-server/test`. |
@@ -181,28 +181,13 @@ Smoke and the standalone unit cap remain 900s. The capacity budget remains
 unchanged until the new candidate meets its timing acceptance.
 
 
-[`gate_web.py`](../scripts/gate_web.py) invokes
-[`web_gate.js`](../test/e2e/web_gate.js) and the separate interrupt test.
-The browser gate uses the 39 registered names in
-[`lib/web_scenarios.js`](../test/e2e/lib/web_scenarios.js); imported scenario
-helpers are support/registered behavior, not independent test nodes. It also
-uses `lib/seed_web_gate.py` and `lib/web_gate_daemon.py`. After a successful
-unfiltered run with its owned profile, it additionally invokes
-`web_chat_history_retention_gate.cjs`, `web_chat_history_paging_gate.cjs` and
-`web_default_pane_gate.cjs`. External profiles and scenario filters bypass those
-three follow-ons. `test/e2e/scenarios/*.js` is a separate legacy population;
-matching names alone do not establish default execution.
-
-Other E2E entries such as `send_refusal_gate.cjs`,
-`web_host_recovery_gate.cjs`, `web_assistant_direct_entry_gate.cjs`,
-`web_chat_history_transport_gate.cjs`, `web_popouts_gate.cjs`,
-`web_sidebar_resize_gate.cjs`, `web_chat_width_gate.cjs`,
-`own_assistant_bootstrap_gate.py` and `report_selection_copy_gate.py` are
-separately invocable. No default browser-wrapper invocation was established for
-them. Their fixture/assets directories, `configs/`, `file_delivery/`, daemon
-`tests/cosmo_e2e/` support and conftests are not extra passing tests. In the
-reconciliation, 427 paths have no established top-level selection rule;
-that includes support/dependency files, not 427 missing tests.
+[`gate_web.py`](../scripts/gate_web.py) invokes the pinned Web runner for
+`installed-client-seam` against the candidate daemon and runs its interruption
+test. The [installed client check](E2E_HARNESS.md#installed-client-seam)
+uses the seed and daemon helpers in this repository. The Web repository owns
+the full scenario registry, `own-assistant-current-app` cold start, report
+selection, voice and recovery journeys. Count only scenarios actually named
+in a run's verdict. Earlier census totals above describe the audited snapshot.
 
 ## Find a behavior
 

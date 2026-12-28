@@ -51,14 +51,6 @@
       "purpose": "Runner negative control or pinned repository discovery expectation; authored for TH-H1"
     },
     {
-      "path": "test/fixtures/root_runner/remove_global_websocket.cjs",
-      "synthetic": true,
-      "contains_real_traffic": false,
-      "sha256": "4f17d6e02d37609b24319a77958cfdce7bc02608ef82735ab0d5780ec99c77fc",
-      "bytes": 115,
-      "purpose": "Runner negative control or pinned repository discovery expectation; authored for TH-H1"
-    },
-    {
       "path": "test/fixtures/root_runner/term_zero.js",
       "synthetic": true,
       "contains_real_traffic": false,

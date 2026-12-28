@@ -1,13 +1,20 @@
 # agent-orch
 
-Direct CLI for orchestrating agent sessions through `chat_streamd`. Lets one agent spawn, drive, and observe other agents without the leader's LLM context having to read raw tmux scrollback.
+Use this CLI to see what is running, contact an agent and collect its result.
+[Set up the CLI and check the connection](../../docs/agent_orchestration_setup.md#install-and-configure-the-cli)
+before issuing commands. Run `agent-orch list` to find a stream and
+`agent-orch inspect <stream>` to check its state.
+
+For the command syntax, see [Commands](#commands). For a missing reply, check
+[delivery after a timeout](#inspect-after-a-wait-timeout) before resending.
+For a conversation about an idea, start with [Threads](../../docs/thread-ledger.md).
+
+## Supporting spawn admission
 
 Advisor reviews can use [short per-request sessions](../../docs/advisor_sessions.md).
 `assistant advise` submits a work-scoped request, `assistant answer` answers it,
 and `assistant authority --session-kinds` controls the gradual rollout. The
 default empty list preserves the bound-advisor behavior.
-
-## Supporting spawn admission
 
 An immediate parented worker, evaluator, planner, advisory reviewer (`reviewer-advisory`),
 or helper without a role can spawn with an objective and no manual spec
@@ -75,8 +82,8 @@ and blob fetches use the checked `send_uncredentialed` path. Builders and queued
 requests retain credential policies and opaque caller inputs, and resolve identity
 again when sending, including retries and reconnect replay.
 
-The fixed service identities are `altum-bot-cd`,
-`amaterasu:wmi-pg-dailybackup` and `work-report-reader`. The first two use only
+The [fixed service identities](agent_orch/send_boundary.py) cover deployment,
+backup and report lookup. Deployment and backup use only
 the private, user-owned token file named by `AGENT_ORCH_STREAM_TOKEN_FILE`;
 the reader uses only `PENTACLE_WORK_REPORT_READER_TOKEN`, preserving its bytes.
 Conflicting service identity sources or unusable service credentials stop the
@@ -456,17 +463,18 @@ agent-orch notify --ask "Re-run the scrape?" --button Yes --button No --await-an
 
 The non-seat CD path is deliberately narrower. Set `PENTACLE_SYSTEM_PRODUCER_STREAM_ID=altum-bot-cd` on the daemon alongside `PENTACLE_SYSTEM_PRODUCER_STREAM_TOKEN_FILE`; invoke `notify --message ... --from altum-bot-cd --producer altum-bot-cd` with the matching secret available only through a user-owned mode-0600 `AGENT_ORCH_STREAM_TOKEN_FILE`. Its RPC hello must use `snapshot:false` and `mode:rpc`. Create accepts only ordinary card fields, absent or empty actions, and dedup keys `pipeline|<failure_class>|YYYY-MM-DD`, `census|<function>|<invariant>|YYYY-MM-DD`, or `infra-census|<stack>|YYYY-MM-DD`. It has no list, resolve, answer, prompt, TTL, spawn, schedule, grant, asset, or arbitrary producer authority. A collision with an existing actionable or answer-bound row fails closed.
 
-The WMI backup path is a second fixed principal, `amaterasu:wmi-pg-dailybackup`.
+For WMI backups, use the exact backup identity from [the service list](agent_orch/send_boundary.py).
 Enable it on the daemon with `PENTACLE_WMI_BACKUP_STREAM_TOKEN_FILE` pointing to a
 separately issued, user-owned private file (mode 0600). No second identity setting
 is needed. Keep both host copies outside synced/memory trees; never reuse a CD,
 operator or seat credential. The systemd unit sets only
 `Environment=AGENT_ORCH_STREAM_TOKEN_FILE=/private/local/wmi-backup-token` and
-invokes the installed CLI with a labelled, sanitized operational message:
+uses that identity for both sender and producer. Set `BACKUP_ID` to the
+registered value before using this example.
 
 ```sh
-agent-orch notify --from amaterasu:wmi-pg-dailybackup \
-  --producer amaterasu:wmi-pg-dailybackup --destination pentacle-updates \
+agent-orch notify --from "$BACKUP_ID" \
+  --producer "$BACKUP_ID" --destination pentacle-updates \
   --title 'Synthetic WMI backup failure' --message 'Synthetic receipt; no real failure forced.' \
   --severity critical --dedup-key 'wmi-backup|synthetic|2026-10-06'
 ```
@@ -814,7 +822,7 @@ agent-orch model-routing approve --expected-revision 5 --host node-b \
 
 ## Spawn visibility
 
-Use explicit `--visibility default` for a conversation the operator requested, including when parented to another agent; inspect the effective visibility before reporting it available. Omitted fresh parented work is hidden for every role, including Nexus and QA. Fresh parentless spawns (including `--top-level`) retain `default`. Omitted handoff and native Claude resume inherit the predecessor's stored visibility. Explicit `default`, `nested`, and `hidden` override ordinary inheritance; genuine configured FD and protected Daff seats remain hidden. Visibility changes no lifecycle or rebind authority.
+Use explicit `--visibility default` for a conversation the operator requested, including when parented to another agent; inspect the effective visibility before reporting it available. Omitted fresh parented work is hidden for every role, including Nexus and QA. Fresh parentless spawns (including `--top-level`) retain `default`. Omitted handoff and native Claude resume inherit the predecessor's stored visibility. Explicit `default`, `nested`, and `hidden` override ordinary inheritance; genuine configured FD and protected secondary assistant seats remain hidden. Visibility changes no lifecycle or rebind authority.
 
 ### Start a Claude seat without account tools
 
@@ -887,7 +895,7 @@ Web chat shows the successor’s initial prompt as a **System handoff** note. Ex
 
 **Retrying a handoff.** The CLI caches each immediate handoff request for its source before sending it. Running the same invocation again resends that exact request under the stored key, even with a fresh `--request-id`, so a retired source gets its receipt without reading the fleet. A changed invocation, such as another `--account`, sends the new request under a new key. Handoff keys include the source stream, so two seats never share one. Reusing the cached key through `--idempotency-key`, or through `--request-id` without `--idempotency-key`, with a changed request is refused locally with `idempotency_key_conflict`. If the daemon refuses a changed request, the CLI restores the earlier cached request unless another invocation has replaced it meanwhile.
 
-The daemon keeps one record per source seat generation, authenticated by that seat's token when it sends its own handoff. The spawn claim writes it atomically, before any pane exists, and it names the one successor: its stream and the generation it opens under. Keys are kept only as evidence and decide nothing, so handoffs without a key or request id are bound the same way, and seats that share a key keep separate records. Once a generation has a record, every other handoff request for it is refused with `handoff_replacement_unproved`, `earlier_key` and `earlier_successor`, whatever its key or payload. Only an exact replay of the admitted request returns that attempt. A reopened source has a new generation and its own record, and a token of the earlier generation is refused. A request refused before its claim, such as a blocked account pool, made no seat, so a corrected request may follow it. An attempt that reached its claim and then failed is never replaced automatically, even when no pane or process remains: its initial prompt travels at boot, before the handoff finishes, so the seat may already have worked, and a detached child reparented to PID 1 can leave the source's process group and session, so no supported host proves cleanup. Spawn records and pane or process observations can only refuse a replacement, never authorize one. A missed reply is never grounds for a second launch; automatic replacement on timeout would need a successor that starts inert until the daemon admits it, which does not exist. Before moving children, prompts, work lanes, watches, custody or authority, the daemon checks that the successor is the recorded one at the recorded generation. A seat that is not gets no authority, then is closed through the normal session close, and the source keeps working. The source stays open on its current account and the cached request is kept. Escalate to the release owner, who disposes of the earlier attempt; there is no verb for that disposal yet, and records are never pruned. Automatic Daff recovery follows the same rule: it retries only attempts refused before their claim, and on `handoff_replacement_unproved` it stops at once, marks Daff degraded and tells the primary once. Roll out the daemon before this CLI and roll them back together: an older daemon keeps no records and would launch a changed request. A cache written by an older CLI has no intent digest and always replays.
+The daemon keeps one record per source seat generation, authenticated by that seat's token when it sends its own handoff. The spawn claim writes it atomically, before any pane exists, and it names the one successor: its stream and the generation it opens under. Keys are kept only as evidence and decide nothing, so handoffs without a key or request id are bound the same way, and seats that share a key keep separate records. Once a generation has a record, every other handoff request for it is refused with `handoff_replacement_unproved`, `earlier_key` and `earlier_successor`, whatever its key or payload. Only an exact replay of the admitted request returns that attempt. A reopened source has a new generation and its own record, and a token of the earlier generation is refused. A request refused before its claim, such as a blocked account pool, made no seat, so a corrected request may follow it. An attempt that reached its claim and then failed is never replaced automatically, even when no pane or process remains: its initial prompt travels at boot, before the handoff finishes, so the seat may already have worked, and a detached child reparented to PID 1 can leave the source's process group and session, so no supported host proves cleanup. Spawn records and pane or process observations can only refuse a replacement, never authorize one. A missed reply is never grounds for a second launch; automatic replacement on timeout would need a successor that starts inert until the daemon admits it, which does not exist. Before moving children, prompts, work lanes, watches, custody or authority, the daemon checks that the successor is the recorded one at the recorded generation. A seat that is not gets no authority, then is closed through the normal session close, and the source keeps working. The source stays open on its current account and the cached request is kept. Escalate to the release owner, who disposes of the earlier attempt; there is no verb for that disposal yet, and records are never pruned. Automatic recovery of the secondary assistant follows the same rule: it retries only attempts refused before their claim, and on `handoff_replacement_unproved` it stops at once, marks it degraded and tells the primary once. Roll out the daemon before this CLI and roll them back together: an older daemon keeps no records and would launch a changed request. A cache written by an older CLI has no intent digest and always replays.
 
 For Claude spawns, `opus`, `opus-5` and `opus-5.6` select `claude-opus-5-6`, which is also the omitted-Claude default. `sonnet` and `sonnet-5.6` select `claude-sonnet-5-6`. `opus-5.5` and `sonnet-5.5` still select `claude-opus-5-5` and `claude-sonnet-5-5`. The full IDs `claude-opus-5` and `claude-opus-4-8` still select Opus 5 and Opus 4.8.
 
@@ -1980,7 +1988,7 @@ must stay hermetic: no real tmux, provider credentials or live daemon.
 
 ## Setup And Smoke
 
-Use `../../docs/agent_orchestration_setup.md` as the canonical setup guide. It covers `chat_streamd` venv setup, machine config, shared auth token, macOS LaunchAgent, Linux systemd, `agent-orch` install, CLI config, and the minimal smoke test.
+Follow [orchestration setup](../../docs/agent_orchestration_setup.md). It covers `chat_streamd` venv setup, machine config, shared auth token, macOS LaunchAgent, Linux systemd, `agent-orch` install, CLI config, and the minimal smoke test.
 
 ### Round-trip recipe
 
@@ -2083,7 +2091,7 @@ The `repo` command family is absent from ordinary CLI help and direct repo RPCs 
 
 ### Lane completion and work disposition
 
-Session closure and lane completion retain their authority, generation and revision checks; they do not parse spec acceptance criteria, parked declarations or follow-up receipts. They do not automatically move work items. The memory publisher retains its ordinary lifecycle/closure checks. The canonical [work Lifecycle](https://github.com/HJK6/triforce-memory/blob/main/work/README.md#lifecycle) owns attendance and the outgoing lead/report recipient's disposition duties.
+Session closure and lane completion retain their authority, generation and revision checks; they do not parse spec acceptance criteria, parked declarations or follow-up receipts. They do not automatically move work items. The memory publisher retains its ordinary lifecycle/closure checks. See the [work lifecycle](../../process/docs/config/development_process.md#spec-lifecycle) for the steps to record before closing work.
 
 ### Unattended work and report context
 
@@ -2159,7 +2167,7 @@ the successful chain. Matching artifacts reuse retained turn evidence without
 creating the prospective generation; only a changed provider target needs a new
 native turn. See [provider accounts](../../docs/provider_accounts.md).
 
-Test and proof actors use the [test prompt settings](../../docs/test_prompt_profiles.md),
+Test and proof actors use the [test prompt settings](../../docs/internal/test_prompt_profiles.md),
 exposed by `agent-orch profiles`; they pass explicit model/effort values.
 
 ### Change a future advisor template model

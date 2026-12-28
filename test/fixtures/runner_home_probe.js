@@ -5,11 +5,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { desktopRuntimePath } = require('../../main/runtime_paths');
 
 test('test runner child writes only to its assigned home', () => {
   const home = os.homedir();
-  const marker = desktopRuntimePath();
+  // The suite runner owns the child's runtime directory independently of the Web host.
+  const runtime = process.env.PENTACLE_RUNTIME_DIR;
+  assert.equal(runtime, path.join(home, '.pentacle'));
+  const marker = path.join(runtime, 'desktop-runtime.json');
   fs.mkdirSync(path.dirname(marker), { recursive: true });
   fs.writeFileSync(marker, 'fixture-runtime-marker\n');
   console.log(`MARKER_PROBE_JSON=${JSON.stringify({ home, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE })}`);

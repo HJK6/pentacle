@@ -55,3 +55,15 @@ for (const failing of [false, true]) {
     }
   });
 }
+
+test('runtime fixture manifest pins the synthetic runner probe', () => {
+  const crypto = require('node:crypto');
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/runtime_paths/MANIFEST.json')));
+  assert.deepEqual(manifest.files.map(row => row.path).sort(),
+    [fixture]);
+  for (const row of manifest.files) {
+    assert.equal(row.synthetic, true);
+    assert.equal(row.contains_real_traffic, false);
+    assert.equal(crypto.createHash('sha256').update(fs.readFileSync(path.resolve(__dirname, '..', row.path))).digest('hex'), row.sha256);
+  }
+});

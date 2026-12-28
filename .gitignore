@@ -1,8 +1,6 @@
 node_modules/
 dist/
 out/
-/renderer/dist/chat_core.bundle.js
-/.ui-review/desktop-chat/
 .env
 /.env.*
 *.log

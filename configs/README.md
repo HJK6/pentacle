@@ -1,43 +1,14 @@
 # Web host profiles
 
-Pentacle Web is the browser/PWA served by the web host. Configure the host with `node server --profile <name>`. The name resolves
-to `configs/<name>.local.js`, then `configs/<name>.js`; an argument containing a
-path separator or ending in `.js` is used verbatim. Keep private endpoints and
-topology in a gitignored `configs/<name>.local.js`; tracked examples stay
-share-safe. See the [web host guide](../server/README.md) for build, run and
-authentication details.
+Follow [Start a local host](https://github.com/HJK6/pentacle-web#start-a-local-host)
+in the Web checkout at the revision named by `releases/web.commit`.
+Keep endpoints and credentials in private files outside the checkout.
 
 ## Browser profile shape
 
-A web host uses two independent credentials, both server-side (`get-config` and
-`/api/config` strip `chatStream.token`/`tokenPath` from the browser):
-
-- **`--token-file <path>`** — the *web login*. Required for any routable
-  `--bind`; the browser posts the token once at `/login` for the auth cookie.
-- **`chatStream.tokenPath`** (in the profile) — the *chat-stream daemon*
-  credential. A credentialed v2 daemon refuses an implicit default path
-  (`operator_auth_v2_private_path_required`), so a web host that talks to one must
-  name it: a mode-0600 file in a mode-0700 directory, no symlink ancestors.
-
-The web host resolves local terminals, the `remote` transport, top-level
-`hosts` entries, and SSH targets in `peers[]`. For a browser profile, keep the
-daemon host roster and the terminal transport mappings aligned:
-
-- `chatStream.hosts` — the host ID roster (labels, colours, and the set the
-  renderer reverse-maps daemon sessions onto).
-- top-level `hosts` — `{ id: { host, user, port, tmux } }` SSH transports for the
-  non-local roster ids.
-- `chatStream.localHost` / `chatStream.hostMap.local` — the daemon identity of the
-  machine the web host runs on, so its local sessions attach locally while the
-  others attach over SSH.
-
-`remote` and `peers[]` remain supported terminal transport inputs. See the
-[web host guide](../server/README.md#websocket-protocol-cc) for resolution
-behavior and the [shared configuration reference](../docs/desktop_config.md) § Hosts for
-the shared client fields.
-
-The web host's flags, wire protocol and security posture are in
-[`server/README.md`](../server/README.md).
+The [Web settings reference](https://github.com/HJK6/pentacle-web/blob/main/docs/configuration.md)
+covers host IDs, terminal transport and private paths. Use a separate
+browser login secret and daemon credential. The host keeps both private.
 
 ## Fleet release targets
 

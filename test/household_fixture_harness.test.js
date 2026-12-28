@@ -18,12 +18,6 @@ test('fixture env permits only loopback and never writes a token on refusal', ()
 test('fixture mode owns a 0600 synthetic token and wraps only insecure permission', () => {
   assert.deepEqual(probe('http://127.0.0.1:1'), { wrapped: true, exists: true, mode: '0o600', insecure: true, self: 'operator', partner: 'Partner Fixture', url: 'http://127.0.0.1:1', token_owned: true });
 });
-test('web gate starts and stops fake Cosmo only in hermetic path and passes env across restarts', () => {
-  const source = fs.readFileSync(path.join(__dirname, 'e2e/web_gate.js'), 'utf8');
-  assert.match(source, /if \(!profile && !args\.servedUrl\) \{\s+runtime\.fakeCosmo = await startFakeCosmo\(\);\s+runtime\.modelerFixture = await startHostedModelerFixture\(scratch, \(\) => hostPort\);\s+daemon = await startDaemon/);
-  assert.equal((source.match(/PENTACLE_WEB_GATE_COSMO_URL: runtime\.fakeCosmo\?\.url \|\| ''/g) || []).length, 2);
-  assert.match(source, /if \(runtime\.fakeCosmo\) await runtime\.fakeCosmo\.close\(\)/);
-});
 test('real daemon Household translates synthetic fixture rows and all six routes', async t => {
   const { startFakeCosmo } = require('./e2e/lib/fake_cosmo_server');
   const { execFile } = require('node:child_process');
@@ -46,64 +40,4 @@ test('real daemon reports one delayed fixture mutation as unknown and reconciles
   assert.deepEqual(JSON.parse(stdout), { unknown: true, readback: true });
   assert.equal(fake.calls.filter(call => call.method === 'POST' && call.path === '/events').length, 1);
   assert.equal(fake.calls.filter(call => call.method === 'GET').length, 24);
-});
-
-test('generic fixture integration retains the current catalog wiring', () => {
-  const source = fs.readFileSync(path.join(__dirname, 'e2e/web_gate.js'), 'utf8');
-  assert.match(source, /const catalogFixtures = require\('\.\/lib\/dashboard_catalog_fixture'\)/);
-  assert.match(source, /catalogFixtures\.buildCatalogFixture\(scratch, \{ hostedUrl: runtime\.modelerFixture\.url \}\)/);
-  assert.match(source, /catalogSpecId: catalog\.specId, catalogRoot: catalog\.root/);
-  assert.match(source, /modelerFixtureUrl: runtime\.modelerFixture\?\.url, catalog \}/);
-});
-
-for (const [label, profile, closeFails] of [
-  ['hermetic startup failure', null, false],
-  ['fixture cleanup failure', null, true],
-  ['external profile failure', '/synthetic/profile', false],
-]) test(`actual web gate owns fixture lifecycle on ${label}`, async t => {
-  const os = require('node:os');
-  const vm = require('node:vm');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'generic-fixture-gate-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const observations = { starts: 0, closes: 0, runtimeCleanup: 0 };
-  const context = {
-    module: { exports: {} }, __dirname: path.join(root, 'e2e'),
-    process: { env: {}, execPath: process.execPath, on() {}, removeListener() {}, listeners: () => [] },
-    console: { log() {}, error() {} }, Buffer, Date, setTimeout, clearTimeout,
-    require(name) {
-      if (name === 'os') return { ...os, tmpdir: () => root };
-      if (name === 'child_process') return {
-        execFileSync() { throw new Error('synthetic daemon setup failure'); },
-        spawn() { throw new Error('unexpected process launch'); },
-      };
-      if (name === './lib/fake_cosmo_server') return {
-        async startFakeCosmo() {
-          observations.starts++;
-          return { url: 'http://127.0.0.1:1', async close() {
-            observations.closes++;
-            if (closeFails) throw new Error('synthetic fixture cleanup failure');
-          } };
-        },
-      };
-      if (name === './lib/runtime_directory') return {
-        withRuntimeDirectory: run => run(root, () => { observations.runtimeCleanup++; }),
-      };
-      if (name === path.resolve(root, '../test/e2e/lib/fixture_web.js')) return {
-        async main() { throw new Error('synthetic external host setup failure'); },
-      };
-      if (name.startsWith('./lib/')) return {};
-      return require(name);
-    },
-  };
-  const filename = path.join(__dirname, 'e2e/web_gate.js');
-  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), context, { filename });
-  assert.equal(await context.module.exports.run({ profile, keep: false, python: 'synthetic-python', timeoutMs: 100 }), 1);
-  assert.deepEqual(observations, { starts: profile ? 0 : 1, closes: profile ? 0 : 1, runtimeCleanup: 1 });
-  const reportRoot = path.join(root, 'e2e/runs');
-  const verdict = JSON.parse(fs.readFileSync(path.join(reportRoot, fs.readdirSync(reportRoot)[0], 'web_gate/verdict.json')));
-  assert.equal(verdict.status, 'FAIL');
-  assert.equal(verdict.fixture_auth_cleanup.registry_removed, true);
-  assert.equal(verdict.fixture_auth_cleanup.token_removed, true);
-  if (closeFails) assert.match(verdict.cleanup_error, /synthetic fixture cleanup failure/);
-  assert.ok(!fs.readdirSync(root).some(name => name.startsWith('pentacle-web-gate-')));
 });

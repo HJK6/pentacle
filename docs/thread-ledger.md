@@ -1,30 +1,40 @@
-# Thread ledger
+# Follow an idea in Threads
 
-The thread ledger follows work by thread, goal, lane or chat stream. Entries point to
-the original records and show their opening words, with whitespace collapsed
-and a limit of 160 characters. Tags and their correction history are durable.
-Each timeline is derived from the ledger and its source records.
+A thread keeps one conversation together. Open **Threads** to find it again,
+read the replies and pick up where you left off.
 
-## Follow an idea
+## Let the assistant start one
 
-On a fresh install, open **Threads** and choose **New thread** (the plus
-button on the phone). Choose a provider and a model, then choose
-**Start thread** (**Start agent** on the phone).
-Only your explicit choice starts a Chat. You can do this without setting
-up an assistant. On the local Web app, pair the browser first.
+If you already use an assistant, ask the installation owner to
+[turn on automatic threads](assistant.md#supplying-assistant-guidelines).
+Automatic threads are off by default. Once it’s on, talk to your assistant as usual.
 
-If **New thread** is missing, check the operator connection and read the
-effective settings with the operator CLI.
+1. Send a new idea, such as “I want to think through how to organize my screenshots so I can find the right one later.”
+2. Look for a short reply from the assistant. Open **Threads** and select the new title. A second agent, the planner, should join the discussion.
+3. Reply in that thread. Check that the planner answers. Reload and open the same title to check that the conversation is still there.
 
-```sh
-agent-orch thread-ledger setting get thread.tags.kinds
-agent-orch thread-ledger setting get thread.append.v2.enabled
-agent-orch thread-ledger setting get thread.filing.enabled
-```
+Try “How many minutes are in two hours?” in the assistant chat.
+A quick question should get a direct answer without starting another thread.
+An existing discussion can also continue under its current title.
 
-The picker requires the `thread` kind and both switches on. See
-[the defaults](#thread-settings) before changing an upgraded installation.
-If you opt in, keep the other enabled kinds when adding `thread`.
+## Start one yourself
+
+You can do this without an assistant. On local Web, [pair the browser](../server/README.md#local-threads) first.
+
+1. Open **Threads** and choose **New thread**. On the phone, tap **+**.
+2. Choose a provider and model you can use. Select **Start thread** on Web or **Start agent** on the phone.
+3. Send your first message. Wait for the agent’s reply, then reopen the thread to continue.
+
+## If something is missing
+
+- **No New thread button.** Check that the client has an operator connection. The installation needs the `thread` kind, append and filing. See [thread settings](#thread-settings).
+- **No automatic thread.** Confirm the assistant received its [guidelines](assistant.md#supplying-assistant-guidelines). Try a new topic that needs discussion.
+- **A title appears but nobody joins.** Ask the assistant to check the planner request. The chosen model must be available and the launch must fit your installation’s rules. A request awaiting review can still be declined. Keep the original request to avoid starting a second planner.
+
+## Thread commands and protocol
+
+The ledger follows work by thread, goal, lane or chat stream. Entries link to
+original records and show up to 160 characters of their opening words.
 
 To create a named entry without starting a Chat, use the operator CLI.
 
@@ -375,22 +385,24 @@ through Chat after the start receipt, contextual `show.chat` and live
 session agree on the stream and generation. A lead alone cannot open
 Chat. Saved history remains available if the bound session goes away.
 
-For a thread created through the Chat picker, replies become available
-when the bound front desk assigns a different live lead and the original
-session is confirmed closed. These can happen in either order. If the desk
-acts first, the filing pass checks for closure and verifies that the same
-assignment still holds, including for transfers made before an upgrade.
-Refresh the thread after filing to see the composer. The original Chat
-registration stays with its first generation. The daemon starts no agent
-and forwards no old input. An interrupted operator request with a verified
-receipt stays in the original history as unanswered until a reply is proven.
+Opening a thread through the Chat picker makes it the operator's for good.
+The daemon reads that right from the saved opening alone. It never depends
+on who leads the thread now or led it before, so replies stay available
+after an account handoff, a desk or operator assignment, a resume or a
+crash. Every send still checks the audience, the thread's state and merges,
+and like every other operator write it checks that the sender's login is
+still valid at that moment. A thread without a saved opening stays closed.
+The original Chat registration stays with its first agent. The daemon starts
+no agent and forwards no old input. Once a replaced Chat is confirmed closed,
+an interrupted operator request with a verified receipt stays in the
+original history as unanswered until a reply is proven.
 
 Use a fresh contextual show. With legacy writes enabled, `composite_v1`
 names the new lead in `append_target`. Send that exact pair as
 `expected_lead`. With `composite_v2`, the target is null. A fresh request
 is saved to the thread and the lead receives a reference to read and
-answer. Losing the verified assignment or restoring the old session
-revokes the composer. Earlier authorized history remains readable in full,
+answer. Only the current lead can read and answer it. Without a live lead it
+waits for the desk. Earlier authorized history remains readable in full,
 also after a resumed session closes and moves to the archive. The archived
 session counts only if it closed within the latest run. Otherwise those
 entries show their opening words.
@@ -755,8 +767,7 @@ no event. A stale sequence conflicts even for the same value. After a lost
 reply or conflict, read again before deciding whether a change is needed.
 The narrow mode excludes protected Home, private/direct or ambiguous
 sources, merged and non-open threads, operator overrides, linked lane or
-goal filings, and unauthenticated or former leads. It accepts a proved
-ordinary Plus Chat without extending that Chat's send or append authority.
+goal filings, and unauthenticated or former leads.
 Unmarked requests allow only the desk's initial placement, including exact
 retry and registration. Other filing, linked lanes and goals are refused
 with `thread_evolution_disabled`.
@@ -1247,8 +1258,7 @@ successor in the custody transaction. Closing a seat ends its access. When
 the same visible seat resumes its verified Claude or Codex conversation,
 the filing pass records a new lead event on the open thread. It checks the
 delivered resume against the immediately preceding generation and the
-current assignment. A desk transfer keeps its original evidence through
-these events. Earlier messages stay with the generation that received them.
+current assignment. Earlier messages stay with the generation that received them.
 A different conversation or an unverified restart requires a fresh
 assignment. A seat can hold one thread even when that assignment no
 longer qualifies. To free it, replace or clear the lead, park the thread or
@@ -1716,7 +1726,7 @@ reason retires the old episode and keeps its history. Adding a real tag
 resolves the flag. When removing the last required primary assistant tag,
 include `--none-reason TEXT` with `tag remove`. A correction to an unanswered
 input in the assistant's pass invalidates its pending reply commands. Refresh them with
-[`pending-replies`](assistant.md#dispatch-batching).
+[`pending-replies`](reference/assistant.md#dispatch-batching).
 
 ## Thread status and event history
 

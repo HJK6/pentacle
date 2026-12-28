@@ -120,8 +120,7 @@ async def check_guard(tmp_path, case, error):
 
 
 @pytest.mark.usefixtures("virtual_submission_clock")
-def test_live_plus_reassignment_is_metadata_only(tmp_path, monkeypatch):
-    import thread_public_append
+def test_reassigned_lead_files_within_thread_access(tmp_path, monkeypatch):
     from sessions import VerbError
     from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
     from test_thread_lane_filing import request
@@ -149,20 +148,15 @@ def test_live_plus_reassignment_is_metadata_only(tmp_path, monkeypatch):
 
             for actor in (prior, dict(lead, session_generation="stale")):
                 await refused(actor, "thread_ledger_unauthorized")
-            # Neither the original audience nor permission to append follows the filing grant.
-            with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
-                await h.store.submit(lambda c: thread_public_append.ordinary_sources(c, ledger, tid))
-            actual = ledger.composite.owed.binding
-            with monkeypatch.context() as patch:
-                patch.setattr(ledger.composite.owed, "binding", lambda c: dict(actual(c), generation="stale"))
-                await refused(lead, "thread_public_append_unauthorized")
             ledger.public_append_standing_checker = lambda c, s: True
             await refused(lead, "thread_public_append_unauthorized")
             ledger.public_append_standing_checker = lambda c, s: None
             await refused(lead, "thread_public_append_audience_unavailable")
             ledger.public_append_standing_checker = lambda c, s: False
             await h.store.update_session(*chat["stream_id"].split(":"), visibility="hidden")
-            await refused(lead, "thread_public_append_unauthorized")
+            # What becomes of the first agent does not change the thread the operator opened.
+            filed = await rpc(h, "thread.file", lead, **request(tid, None, 0))
+            assert filed["type"] == "thread_ledger.thread.file.ok"
             assert not h.tmux.inputs
 
     _run(tmp_path, journey, front_desk=True)

@@ -19,7 +19,6 @@ import os
 import shlex
 import signal
 import sqlite3
-import subprocess
 import threading
 import time
 import uuid
@@ -758,7 +757,7 @@ def test_dead_window_traffic_is_delivered_once(tmp_path, evidence):
         j.wait_state("restored", timeout=240)
         def tell_count() -> int:
             # A tell to the bound front desk is held by its digest; a hold counts
-            # as the delivery (docs/assistant.md, "Rebinding after a seat resume").
+            # as the delivery (docs/reference/assistant.md, "Rebinding after a seat resume").
             held = [h for h in j.fd.held(traffic["tell_text"]) if h.get("recipient_stream_id") == fm.sid("fd")]
             return j.fd.delivered("fd", traffic["tell_text"]) + len(held)
 
@@ -797,7 +796,7 @@ def _historical_parent(j: Journey, state: str) -> None:
 
 
 def _sidebar(j: Journey) -> dict[str, bool]:
-    """Run the shipped client's filter on a live operator inventory."""
+    """Check the daemon's visibility contract on the live operator inventory."""
     from tools.live_window.core import operator_hello
     # Negotiate the same composite capability as the shipped clients, while
     # reusing the supported operator nonce/proof builder.
@@ -814,15 +813,15 @@ def _sidebar(j: Journey) -> dict[str, bool]:
                 rows = frame.get("sessions")
                 break
     assert isinstance(rows, list), "harness: live inventory absent"
-    script = (
-        "const f=require('./renderer/sidebar_filter');let s='';"
-        "process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>"
-        "process.stdout.write(JSON.stringify(f.filterSidebarSessions(JSON.parse(s)).map(r=>r.stream_id))));"
-    )
-    result = subprocess.run(["node", "-e", script], input=json.dumps(rows), text=True,
-                            cwd=rm.REPO_SERVICES.parent, capture_output=True, timeout=10, check=True)
-    visible = json.loads(result.stdout)
-    return {"backend_absent": fm.sid("fd") not in visible, "composite_present": fm.COMPOSITE in visible}
+    backend = [row for row in rows if row.get("stream_id") == fm.sid("fd")]
+    composite = [row for row in rows if row.get("stream_id") == fm.COMPOSITE]
+    return {
+        "backend_absent": all(row.get("session_kind") == "assistant_backend"
+                              or row.get("visibility") == "hidden" for row in backend),
+        "composite_present": len(composite) == 1
+        and composite[0].get("session_kind") == "assistant_composite"
+        and composite[0].get("visibility") in ("visible", "default"),
+    }
 
 
 def _publish_response(j: Journey, input_id: str, text: str) -> dict[str, bool]:

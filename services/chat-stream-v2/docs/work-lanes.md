@@ -85,7 +85,7 @@ lane with no qualifying presence can pause again on refresh. Session closure
 preserves its historical lane pointer as applicable.
 
 For closing seats and handing off inherited children, see
-[front desk lifecycle authority](../../../docs/assistant.md#fleet-lifecycle-authority).
+[front desk lifecycle authority](../../../docs/reference/assistant.md#fleet-lifecycle-authority).
 The front desk commissions work and handles inherited seats. A lane lead
 carries the lane's execution authority.
 
@@ -175,7 +175,7 @@ assign` or start a new planner. Usage continues to charge the first inherited
 
 ## CLI
 
-Before adopting a lane, follow [Lane organization](../../../docs/web_work_lanes.md#lane-organization).
+Before adopting a lane, follow [Lane organization](../../../docs/reference/web_work_lanes.md#lane-organization).
 
 - Read with `agent-orch work-lane list [--include-done] [--json]` and
   `agent-orch work-lane show <lane> [--members] [--json]`.

@@ -4,7 +4,7 @@ Public `main` is the source of truth for development and runtime releases.
 Start new branches from freshly fetched public `main` and land them here after
 the applicable local gates, independent review and exact-SHA CI checks.
 
-In a fresh checkout with Python 3.11+, Node, uv and filesystem cloning support, run `python3 scripts/setup_worktree.py` for isolated Web and service dependencies.
+In a fresh checkout with Python 3.11+, Node, uv and filesystem cloning support, run `python3 scripts/setup_worktree.py` for isolated test and service dependencies. Use [the Web setup instructions](developer_onboarding.md#5-run-the-web-client) for the client.
 
 ## Private-data exceptions
 
@@ -160,13 +160,12 @@ or previous push commit. Locally run `python3 tools/release_manifest.py verify
 
 ## Hosted instances follow `main`
 
-A persistent web host ([hosted profile instances](ARCHITECTURE.md#hosted-profile-instances))
-runs accepted public code. For runtime-affecting releases, use the assigned
-activation window: fast-forward its checkout, run
-`npm run build:web`, restart the service, then read back `/login` (200),
-`/api/config` without a cookie (401) and the daemon connection. Record the SHA
-and PID of what is actually running; a checkout at the right commit is not a
-deployment. Documentation and guard-only changes do not require a runtime restart.
+Use the Web revision in `releases/web.commit` for a [hosted profile](ARCHITECTURE.md#hosted-profile-instances).
+Follow the [Web release and rollback procedure](https://github.com/HJK6/pentacle-web/blob/main/docs/release.md)
+during the assigned activation window. Verify the running daemon and
+authenticated Web identity against their respective commits, check the
+connection and record both PIDs. Keep the previous package and descriptor
+until the checks pass. Documentation and guard changes alone need no restart.
 
 A release that adds daemon frames or snapshot fields moves the web host and the
 daemon as a pair. An older web host can throw on a newer daemon's frames and exit,
@@ -176,7 +175,7 @@ daemon first, then web host. Never leave the older web host running against the
 newer daemon; if one side must be rolled back alone, stop the web host until the
 pair matches.
 
-Historical private exclusions are reviewed by content; ordinary source and portable tests move through the same public gates. See [Public source boundary](public_boundary.md) for the shipped batch and retained private inputs.
+Historical private exclusions are reviewed by content; ordinary source and portable tests move through the same public gates. See [Public source boundary](internal/public_boundary.md) for the shipped batch and retained private inputs.
 
 ### Historical TH-H5 promotion evidence
 

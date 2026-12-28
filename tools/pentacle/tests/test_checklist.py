@@ -24,7 +24,8 @@ class ChecklistTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="checklist space '")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name).resolve()
+        self.root = Path(self.temp.name).resolve() / "core"
+        self.root.mkdir()
         self.git("init", "-q")
         self.git("config", "user.name", "Example Agent")
         self.git("config", "user.email", "agent@example.invalid")
@@ -48,7 +49,8 @@ class ChecklistTest(unittest.TestCase):
                               {"PATH": "/usr/bin:/bin", "HOME": str(self.root), "PENTACLE_CONFIG": "quote ' and space",
                                "EXTRA": "value ' spaced", "OMITTED_SECRET": "DO_NOT_WRITE", "__PYVENV_LAUNCHER__": sys.executable}, "old")
         self.web = d.Process(123456788, ["/usr/bin/node", str(self.root / "server")], self.root, dict(self.proc.env), "old")
-        self.snapshot = argparse.Namespace(daemon_process=self.proc, web_process=self.web, daemon={}, web={},
+        self.snapshot = argparse.Namespace(daemon_process=self.proc, web_process=self.web, daemon={},
+                                          web_state="ok", web={"ok": True, "build_commit": self.previous},
                                           stores=[self.root / "data store.db"], python=sys.executable,
                                           config_path=self.root / "config with ' quote.js", daemon_url="ws://127.0.0.1:18791",
                                           web_url="http://127.0.0.1:18795")
@@ -144,6 +146,48 @@ class ChecklistTest(unittest.TestCase):
         for name in ("daemon_process", "web_process"):
             with self.subTest(name=name), patch.object(self.snapshot, name, None):
                 self.assert_refused("both be running")
+
+    def test_bundled_token_file_401_accepts_browser_build_and_keeps_launcher(self):
+        login = self.root / "existing login.token"
+        self.web.argv.extend(["--token-file", str(login)])
+        # The discovery layer reports HTTP 401 as a challenge, without a payload.
+        self.snapshot.web_state, self.snapshot.web = "challenge", None
+        with patch.dict(os.environ, {"PENTACLE_VERIFIED_WEB_COMMIT": self.previous}):
+            code, _, err = self.run_update()
+        self.assertEqual(code, 0, err)
+        directory, plan = stores.load_plan(self.root)
+        self.assertEqual(plan["web"]["argv"], self.web.argv)
+        self.assertIn(shlex.join(self.web.argv), (directory / "start-web.sh").read_text())
+        self.assertNotIn("PENTACLE_VERIFIED_WEB_COMMIT", (directory / "plan.env").read_text())
+
+    def test_bundled_web_refuses_unverified_and_conflicting_health(self):
+        for state, payload, observed in (
+                ("challenge", None, ""), ("challenge", None, self.target),
+                ("none", None, self.previous), ("status", None, self.previous),
+                ("ok", {"ok": True, "build_commit": self.target}, self.previous)):
+            with self.subTest(state=state, observed=observed), patch.dict(
+                    os.environ, {"PENTACLE_VERIFIED_WEB_COMMIT": observed}):
+                self.snapshot.web_state, self.snapshot.web = state, payload
+                self.assert_refused("signed-in")
+
+    def test_signed_in_web_requires_the_correct_install_and_verified_commit(self):
+        self.snapshot.web_state, self.snapshot.web = "challenge", None
+        web = self.root.parent / "pentacle-web"
+        self.git("clone", "--quiet", str(self.root), str(web))
+        pin = self.root / "releases/web.commit"
+        pin.parent.mkdir()
+        pin.write_text(self.previous + "\n")
+        with patch.dict(os.environ, {"PENTACLE_VERIFIED_WEB_COMMIT": self.previous}):
+            self.assert_refused("both be running")
+            self.web.cwd = web
+            self.web.argv = ["/usr/bin/node", "server", "--config", str(self.snapshot.config_path)]
+            with patch.dict(os.environ, {"PENTACLE_VERIFIED_WEB_COMMIT": self.target}):
+                self.assert_refused("signed-in")
+            self.snapshot.web_state = "none"
+            self.assert_refused("signed-in")
+            self.snapshot.web_state = "challenge"
+            code, _, err = self.run_update()
+            self.assertEqual(code, 0, err)
 
     def test_no_mode_writes_or_fetches_nothing(self):
         self.args.prepare = False

@@ -1,7 +1,7 @@
 # Releasing a stable version
 
 This runbook cuts, rehearses and publishes a stable Pentacle version such as
-2.0.1 or 2.1.0. Follow it as written; when a step does not fit, change this
+3.0.0. Follow it as written. When a step does not fit, change this
 file through its own reviewed PR before the cut instead of improvising.
 
 ## Sources of truth
@@ -9,6 +9,11 @@ file through its own reviewed PR before the cut instead of improvising.
 - `releases/manifest.json` on public `main` is the only authority for which
   commits are stable versions. The README select block and `UPGRADE.md` block 1
   read its last entry, so neither needs an edit per release.
+- `releases/web.commit` in the selected checkout holds the tested Web
+  commit (40 lowercase hex digits and a newline). Confirm it can be
+  cloned from the public Web repository before cutting core. When first
+  moving from bundled Web, include a required action to use the target
+  release’s UPGRADE.md and preserve the previous configuration.
 - The annotated tag `vX.Y.Z` and the GitHub Release are mirrors written at the
   cut. They point at the same commit as the manifest entry.
 - `CHANGELOG.md` holds the notes. Its preamble has one line per stable version
@@ -26,14 +31,16 @@ never changes once published: correct a wrong entry with a higher version.
 
 ## Cut criteria
 
-- N is a commit on public `main` that passed the scheduled nightly soak (see
+- N is a commit on public `main` that passed the deployed soak after the release freeze (see
   [the E2E harness](E2E_HARNESS.md#scheduled-deployed-release-checks)). Record
-  the soak receipt. A failure unrelated to the release still blocks; wait for a
+  the soak receipt and the deployed service and CLI revisions. Use the same
+  checks and time limits for a release run as for the nightly run.
+  A failure unrelated to the release still blocks. Wait for a
   pass on a later commit and never relax the check.
 - `## Unreleased` in `CHANGELOG.md` at N lists the user-visible changes since the
   previous version (or `Internal changes only.`).
-- The release owner has a resource window for the native rehearsal and a host
-  with the real, signed-in provider CLI.
+- The rehearsal host has capacity, no conflicting work and a real, signed-in
+  provider CLI. Verify the pinned Web checkout before starting.
 
 ## Commits
 
@@ -71,8 +78,9 @@ rehearsal between them:
 ## Native rehearsal
 
 The hosted `contracts` job runs `tools/pentacle/tests/checklist_journey.py` with
-a stub provider on every push. It proves the documented blocks, not a real reply
-and not an upgrade from the published start. The release owner therefore runs
+a stub provider on every push. It exercises the documented blocks against the pinned
+baseline. Only the native run proves a real provider reply and the
+upgrade from the previous published version to C2. The release owner therefore runs
 this rehearsal by hand on C2 with a real, signed-in supported provider CLI
 on macOS. Linux
 evidence for a release is the hosted stub-provider journey only; the release
@@ -80,20 +88,20 @@ notes say so.
 
 ### Isolation
 
-Request a resource window from the host owner first. Never touch the host's
-running daemon, web host, their units or their ports.
+Check host capacity and any competing device, gate or service work. Leave
+the host’s running daemon, Web host, units and ports untouched.
 
 ```sh
 R=$(mktemp -d)                      # owned rehearsal root, removed at the end
-mkdir -p "$R/home" "$R/bin"
-export HOME="$R/home"               # all Pentacle state goes under this home
+mkdir -p "$R/a" "$R/b" "$R/home-a" "$R/home-b" "$R/bin"
+export HOME="$R/home-a"
 printf '#!/bin/sh\nexec %s -S %s "$@"\n' "$(command -v tmux)" "$R/tmux.sock" > "$R/bin/tmux"
 chmod 700 "$R/bin/tmux"
 export PATH="$R/bin:$PATH"          # private tmux server
 ```
 
 Pick two free loopback ports and use them in place of 7791 and 7795 in every
-README command and in the copied config's `chatStream.url`. In the isolated
+README command, Web descriptor, origin and profile’s `chatStream.url`. In the isolated
 home, confirm a real reply from the selected provider before testing. For
 example, run `codex exec 'Reply with OK.'` in the rehearsal checkout and
 check the answer. If needed, sign in for this home and repeat the check.
@@ -122,22 +130,33 @@ bin/pentacle version --json --web-url http://127.0.0.1:WEB
 bin/pentacle doctor --live --json --web-url http://127.0.0.1:WEB --release-remote "$PENTACLE_RELEASE_REMOTE"
 ```
 
-It passes when `version` reports the new version with daemon and web commits
-equal to C2, and doctor exits 0 with `live.reply` ok and zero failed and zero
-warning checks. Also follow the Web steps in a clean browser profile. Check
+Verify that `version` reports the new version and that both the installed
+and running daemon commits equal C2. The signed-in browser’s `/api/health`
+must report `ok` and `build_commit` equal to C2’s `releases/web.commit`.
+Record that commit and the build ID for both passes. Require Doctor to
+exit 0 with `live.reply` and `web.build` passing, no failures, and only
+the sign-in warning with `web.commit` skipped when health needs login.
+If CLI health is available it must also match. Also follow the Web steps in a clean browser profile. Check
 the labels in README and AGENT_SETUP against the installed controls. Send
 a message, read the reply, restart Web and reopen the same conversation in
 that profile. A CLI reply alone cannot verify this path.
 
 ### Pass (b): upgrade from the tested start
 
-In `$R/b`, clone, `git checkout --detach START`, and install by that commit's
-README with the rehearsal ports. Start one conversation and get a reply. Then
+Stop both services from pass (a) and check the ports are free. Leave
+the first installation intact. Deactivate its virtual environment, run
+`export HOME="$R/home-b"` and use a fresh browser profile. Confirm access
+to the same provider in this home. In `$R/b`, clone into `pentacle`,
+`git checkout --detach START` inside that checkout, and install by that
+commit’s README with the rehearsal ports. Start one conversation and get a reply. Then
 export `PENTACLE_CONFIG`, `PENTACLE_DAEMON_URL` and `PENTACLE_WEB_URL` and run
-the nine `UPGRADE.md` blocks to C2, following whichever prepare branch applies.
-Block 9 must pass the same doctor result as pass (a), and the earlier
-conversation must still be readable. Then run the return block, restart both
-processes, and get a new reply at the start commit (block 9 at that commit).
+the blocks from C2’s `UPGRADE.md` in order, following the applicable prepare branch.
+For step 9, point `PENTACLE_CONFIG` at the new descriptor when recording
+the same two JSON results as in pass (a). Verify the same identities,
+signed-in Web build and Doctor checks. Reopen the earlier conversation
+and confirm a new reply. Then run the return block, restart both
+processes with the original configuration, and get a new reply at the
+start commit (step 9 at that commit).
 
 ### Receipt
 
@@ -153,8 +172,8 @@ home path, account name or host name:
   "c2": "<full C2 SHA>",
   "changelog_section": "YYYY-MM-DD",
   "ports": {"daemon": 0, "web": 0},
-  "pass_a": {"version": {}, "doctor": {}},
-  "pass_b": {"version": {}, "doctor": {}, "earlier_conversation_readable": true,
+  "pass_a": {"version": {}, "doctor": {}, "web": {"build_commit": "<Web SHA>", "build_id": "<build ID>"}},
+  "pass_b": {"version": {}, "doctor": {}, "web": {"build_commit": "<Web SHA>", "build_id": "<build ID>"}, "earlier_conversation_readable": true,
              "return_head": "<full START SHA>", "return_reply": true},
   "cleanup": {"processes_stopped": true, "ports_free": true, "tmux_server_killed": true,
               "rehearsal_root_removed": true}

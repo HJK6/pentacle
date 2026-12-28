@@ -229,89 +229,9 @@ def filing(conn, identity):
             "color_key": (resolve_hue(hue[0]) if hue else None) or "gray", "mark": identity}
 
 
-def _desk_plus_assignment(conn, ledger, identity, original_stream):
-    """Find the current desk that wrote the latest exact lead assignment."""
-    lead = thread_leads.current_assignment(conn, identity)
-    if not lead or lead["stream_id"] == original_stream:
-        return None
-    if not thread_leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity):
-        return None
-    desk = ledger.composite.owed.binding(conn)
-    if not desk.get("stream_id") or not desk.get("generation"):
-        return None
-    assigned = conn.execute("""SELECT 1 FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
-        WHERE e.thread_id=? AND e.sequence=? AND e.operation='lead_set'
-          AND e.actor=? AND e.actor_generation=? AND l.lead_stream_id=? AND l.lead_generation=?""",
-        (identity, lead["assignment_sequence"], desk["stream_id"], desk["generation"],
-         lead["stream_id"], lead["generation"])).fetchone()
-    return desk if assigned else None
-
-
-def _desk_reassigned_plus(conn, ledger, identity, original):
-    """Prove metadata custody without transferring the original Chat or its send rights."""
-    import thread_chat
-
-    return bool(_desk_plus_assignment(conn, ledger, identity, original["stream_id"])
-                and thread_chat.visible_seat(conn, ledger.composite_stream, original))
-
-
-def _closed_status_origin(conn, ledger, identity, actor, generation):
-    """The single confirmed Plus origin of an already authorized status successor."""
-    import thread_chat
-    import thread_direct
-    import thread_public_append as native
-
-    sources, missing = native._source_scope(conn, ledger, identity)
-    if (sources != [identity] or len(missing) != 1 or not ledger.composite.enabled
-            or thread_direct.reserved_name(actor) or thread_direct.membership(conn, actor) is not None
-            or thread_leads.handoff_in_flight(conn, actor, generation)):
-        return None
-    chat = thread_chat._plus(conn, identity)
-    if not chat:
-        return None
-    stream = chat["stream_id"]
-    if (thread_direct.reserved_name(stream) or thread_direct.membership(conn, stream) is not None
-            or not thread_chat._closed(conn, chat)):
-        return None
-    if not conn.execute("""SELECT 1 FROM v2_thread_filing_state
-            WHERE source='plus_started' AND subject_stream=? AND subject_id=?
-            AND NOT EXISTS (SELECT 1 FROM v2_thread_former_chats
-                WHERE thread_id=? AND (stream_id<>? OR spawn_key<>?))""",
-            (stream, identity, identity, stream, chat["spawn_key"])).fetchone():
-        return None
-    desk = _desk_plus_assignment(conn, ledger, identity, stream)
-    if not desk or not thread_leads.seat_active(conn, desk["stream_id"], desk["generation"]):
-        return None
-    native._nonstanding_sources(conn, sources, getattr(ledger, "public_append_standing_checker", None))
-    return chat
-
-
-def _home_filing_sources(conn, ledger, identity):
-    """Allow a proved ordinary Plus registration for this metadata write only."""
-    import thread_chat
-    import thread_direct
-    import thread_public_append as native
-
-    sources, missing = native._source_scope(conn, ledger, identity)
-    thread_home.require_ordinary(conn, *sources)
-    checker = getattr(ledger, "public_append_standing_checker", None)
-    if sources == [identity] and len(missing) == 1:
-        chat = thread_chat._plus(conn, identity)
-        if (chat and not thread_direct.reserved_name(chat["stream_id"])
-                and thread_direct.membership(conn, chat["stream_id"]) is None):
-            registered = conn.execute("""SELECT 1 FROM v2_thread_filing_state
-                WHERE source='plus_started' AND subject_stream=? AND subject_id=?""",
-                (chat["stream_id"], identity)).fetchone()
-            binding = {"stream_id": chat["stream_id"], "generation": chat["generation"]}
-            if registered and (thread_chat._visible_lead(conn, ledger.composite_stream, identity, binding)
-                               or thread_chat.manual_source(conn, ledger.composite_stream, identity)
-                               or _desk_reassigned_plus(conn, ledger, identity, binding)):
-                return native._nonstanding_sources(conn, sources, checker)
-    return native._public_sources(conn, ledger, identity, checker)
-
-
 def require_home_filing_scope(conn, ledger, identity, actor, generation, *, role):
     """Shared authority and source proof for ordinary thread metadata writes."""
+    import thread_composite
     import thread_leads
 
     if role not in {"desk", "seat"} or not generation or not thread_leads.seat_active(conn, actor, generation):
@@ -327,7 +247,7 @@ def require_home_filing_scope(conn, ledger, identity, actor, generation, *, role
     if role == "seat" and (thread_leads.current_lead(conn, identity) != {"stream_id": actor, "generation": generation}
                            or not thread_leads.lead_may_read(conn, actor, generation, identity)):
         raise ValueError("thread_ledger_unauthorized")
-    return _home_filing_sources(conn, ledger, identity)
+    return thread_composite._sources(conn, ledger, identity)
 
 
 LANE_NOTICE = "thread_lane"

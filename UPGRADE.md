@@ -6,6 +6,28 @@ fresh check, stop there. If an update is available, review the notes and
 required actions before starting. Keep the [setup help](README.md#setup-help)
 handy for Doctor findings.
 
+## Before stopping anything
+
+For a [fresh install](README.md#quick-start), start with the README. For
+**2.0.0 to 3.0.0**, use this guide from the target release. The bundled
+checklist starts the old Web host.
+
+- Check `node --version` on the Web host. Use Node 22.x, at least 22.18.
+  Keep sign-in on. Stop here for multiple allowed logins or any non-loopback
+  listener, even when it requires a token. The new host requires loopback.
+- Save drafts and record your browser address, profile path, login method,
+  catalog and Design paths. Keep the original configuration, credentials,
+  binding files and launch command for rollback.
+- For a normal install, reserve an unused `../pentacle-web` path. Step 7
+  installs the matching Web app there with `bin/install-web`. A Tailscale
+  login alone does not require a saved Threads scope.
+- **Managed Web or an existing Tailscale Threads binding** (a saved
+  `thread-storage-scope.v1.json` beside the profile) needs the
+  [managed procedure](#managed-web) below. Do not run the sibling
+  checkout steps or stop the job first.
+
+## Upgrade a local checkout
+
 Your agent follows this checklist from the top directory of the install. The
 supported shell is Bash. Run each fenced block as written in its own Bash
 process. The recorded plan carries state between steps; leave it in place until
@@ -18,6 +40,8 @@ there is no stable release yet; block 1 then stops with that message and
 changes nothing. Cached information is labelled and never proves
 that an install is up to date. A custom release remote is labelled custom.
 
+If your memory directory is custom, export `AGENT_ORCH_MEMORY_REPO` with its
+absolute path in the update shell before you start.
 For non-default settings, export `PENTACLE_CONFIG`, `PENTACLE_DAEMON_URL` and
 `PENTACLE_WEB_URL` in the environment of blocks 1 and 2. Forks and rehearsals also
 set `PENTACLE_RELEASE_REMOTE`. Later blocks recover those values from the plan.
@@ -42,12 +66,28 @@ open SQLite stores; backup verifies copies only after both processes stop.
    rm -rf .pentacle-deploy/upgrade-helper
    mkdir -p .pentacle-deploy/upgrade-helper
    git show FETCH_HEAD:releases/manifest.json > .pentacle-deploy/upgrade-helper/manifest.json
-   git archive --format=tar -o .pentacle-deploy/upgrade-helper/helper.tar "$stable" bin tools/pentacle
+   git archive --format=tar -o .pentacle-deploy/upgrade-helper/helper.tar "$stable" bin tools/pentacle \
+     services/agent-orch/agent_orch/__init__.py services/agent-orch/agent_orch/role_baseline.py
    tar -xf .pentacle-deploy/upgrade-helper/helper.tar -C .pentacle-deploy/upgrade-helper
    printf '%s\n' "$stable" > .pentacle-deploy/upgrade-helper/COMMIT
    ```
 
-2. Prepare, with both processes still running. Exit status 2 means it refused and nothing was changed; when it lists required actions, do them and run the second form. Preparation needs a readable web health answer: a web host with sign-in on cannot be prepared until its health is readable on loopback, for example by restarting it once without sign-in, listening on 127.0.0.1 only, for the upgrade, and turning sign-in back on after block 9:
+2. Prepare with both processes running. Keep sign-in enabled. If Web asks
+   for a login, sign in as usual and open `/api/health` in that browser.
+   Verify `ok` is true and compare the full `build_commit` with the
+   **installed** revision before switching code.
+
+   - **Bundled Web (2.0.0)** must match `git rev-parse HEAD` in the
+     Pentacle checkout.
+   - **Separate Web** must match both `releases/web.commit` and
+     `git -C ../pentacle-web rev-parse HEAD`.
+
+   On a match, export the observed `build_commit` as
+   `PENTACLE_VERIFIED_WEB_COMMIT` for the prepare commands only. Never
+   export a login or cookie. If health is already readable without a
+   login, the helper checks it directly. Stop on missing or mismatched
+   health. Exit 2 means the helper refused. Only use the second command
+   after completing the listed required actions.
 
    ```bash
    set -eu
@@ -60,6 +100,12 @@ open SQLite stores; backup verifies copies only after both processes stop.
    test -f services/chat-stream-v2/main.py
    python3 .pentacle-deploy/upgrade-helper/bin/pentacle update --prepare --ack-required-actions --install "$PWD"
    ```
+
+   Preparation checks the shared rules before either service stops. If
+   a shared file has local edits, review the private diff on this machine.
+   Keep the edited file and stop, or move your additions to the suggested
+   private file, set the edited shared file aside and repeat preparation.
+   Do not share the diff. Leave the original private files in place.
 
 3. Stop the web host, then the daemon, the way they were started. Agent sessions keep running in tmux.
 
@@ -82,51 +128,127 @@ open SQLite stores; backup verifies copies only after both processes stop.
    git checkout --detach "$target"
    ```
 
-6. Install:
+6. Install daemon dependencies from the selected checkout.
 
    ```bash
    set -eu
    test -f services/chat-stream-v2/main.py
    plan_dir=$(cat .pentacle-deploy/upgrade-current)
    . "$plan_dir/plan.env"
-   npm ci
    "$py" -m pip install -r services/chat-stream-v2/requirements.txt -e services/agent-orch
    ```
 
-7. Build:
-
-   ```bash
-   set -eu
-   test -f services/chat-stream-v2/main.py
-   npm run build:web
-   ```
-
-8. Start the web host with `start-web.sh` and then the daemon with `start-daemon.sh` from the plan directory, each kept running the way that process was kept running before (the same terminal, tmux window or supervisor).
-
-9. Verify. It must exit 0; if it does not, send us `bin/pentacle doctor --json`:
+7. Install Web. The first move from 2.0.0 leaves the old Web configuration
+   in place. Later upgrades use the existing clean Web checkout. Stop on
+   any error and keep the plan for rollback.
 
    ```bash
    set -eu
    test -f services/chat-stream-v2/main.py
    plan_dir=$(cat .pentacle-deploy/upgrade-current)
    . "$plan_dir/plan.env"
+   if git cat-file -e "$previous:releases/web.commit" 2>/dev/null; then
+     bin/install-web --update
+   else
+     bin/install-web
+   fi
+   "$py" bin/pentacle update --install-rules --from-plan
+   ```
+
+   This also installs the release’s assistant, advisor and planner rules
+   and their linked procedure. The upgrade keeps your private files and
+   delivery preference. Private instructions load after shared text.
+
+8. Start the daemon with the plan’s `start-upgraded-daemon.sh`. On the first
+   move, use the [Quick start](README.md#quick-start) example to create
+   the Web descriptor and data-only profile. Preserve the daemon
+   credential, host name, addresses, ports, `dashboards.catalogRoot`,
+   `dashboards.designLibraryRoot` and any `catalogSpecId`. Use empty
+   directories only if no catalog or Design library existed.
+
+   - **Token login:** set `token_file` in `host.json` to the same absolute
+     path used by `--token-file`. Leave that file unchanged and separate
+     from the daemon credential. Create a new Web login only if you had none.
+   - **Tailscale without a binding:** keep the trusted proxy, HTTPS origin,
+     single allowed login and existing operator access. Use the
+     [Tailscale settings](https://github.com/HJK6/pentacle-web#start-a-local-host)
+     and omit `token_file`. No saved scope is required.
+   - **Already paired locally:** set the descriptor’s `profile` to the
+     **exact original path**, usually `$HOME/.config/pentacle/pentacle.config.js`
+     expanded to an absolute path. A different filename breaks pairing.
+     With Web stopped, move the original file to an unused private backup
+     name and put the data-only profile at the original path (mode 0600).
+     Keep the same browser profile and address. If asked to pair again,
+     stop and check the path, directory and credential. Leave the binding intact.
+   - **No prior binding:** use the new `profile.js` from Quick start and
+     leave the old file untouched.
+
+   Validate and start Web from its own checkout as in Quick start step 4.
+   Keep the original `start-web.sh` for rollback. For a nondefault
+   descriptor, set `PENTACLE_WEB_DESCRIPTOR` for step 9.
+
+9. Verify. Sign in, compare the served `build_commit` at `/api/health`
+   with the new `releases/web.commit` and reopen an earlier conversation.
+   Confirm a new reply. Doctor must exit 0 with `live.reply` passing.
+
+   Threads are included and on by default. Upgrades keep saved settings.
+   If **New thread** is missing, check the [thread settings](docs/thread-ledger.md#thread-settings).
+   Keep existing kinds when adding `thread` to a saved list.
+
+   ```bash
+   set -eu
+   test -f services/chat-stream-v2/main.py
+   plan_dir=$(cat .pentacle-deploy/upgrade-current)
+   . "$plan_dir/plan.env"
+   if test -f releases/web.commit; then
+     export PENTACLE_CONFIG="${PENTACLE_WEB_DESCRIPTOR:-$HOME/.config/pentacle/host.json}"
+   fi
    bin/pentacle doctor --live
+   if test "$(git rev-parse HEAD)" = "$target"; then
+     "$py" bin/pentacle update --verify-rules
+   fi
    ```
 
-Going back is its own block, not a repeat of the steps above. Stop the web host and then the daemon, run the block, start both with the same two launchers, and finish with block 9 when that commit has a doctor, otherwise with a short message in a new session that gets a reply. It selects no release, applies no ancestry check, and leaves the plan directory and its copies in place:
+   The last check reports disabled delivery, a pending or stale delivery,
+   or the identity loaded by the bound assistant. When enabled, use the
+   [operator shell](docs/assistant.md) for the delivery check. For a custom
+   bootstrap path, export `OPERATOR_CREDENTIAL` as the file path in that
+   shell only. For pending delivery, repeat `bin/pentacle update --verify-rules` in that shell
+   after the next eligible context reading. New planners use the updated
+   text at launch.
+
+**Going back.** Stop Web, then the daemon. The return block restores
+the previous shared files before changing versions. It leaves private
+files in place and stops for review if a shared file changed.
+If you moved the original profile to a backup, set the new file aside and
+restore the original file at its exact path **before restarting Web**.
+Use the original `start-web.sh` and `start-daemon.sh` unchanged, with
+the same browser profile. Verify sign-in and reopen the conversation
+and run step 9 if that release has Doctor. Otherwise, send a short message
+and check the reply. The return block skips release selection and ancestry
+checks and keeps the plan and its copies.
 
    ```bash
    set -eu
    test -f services/chat-stream-v2/main.py
    plan_dir=$(cat .pentacle-deploy/upgrade-current)
    . "$plan_dir/plan.env"
+   "$py" .pentacle-deploy/upgrade-helper/bin/pentacle update --restore-rules --install "$PWD"
    git checkout --detach "$previous"
-   npm ci
+   if test -f releases/web.commit; then
+     git -C ../pentacle-web checkout --detach "$(cat releases/web.commit)"
+     (cd ../pentacle-web && npm ci && npm run build:web)
+   else
+     npm ci
+     npm run build:web
+   fi
    "$py" -m pip install -r services/chat-stream-v2/requirements.txt -e services/agent-orch
-   npm run build:web
    ```
 
-Because both processes are stopped before the checkout changes and started together afterwards, an older web host never runs against a newer daemon.
+Confirm the previous daemon revision and its matching Web build. A
+bundled release uses the daemon commit for both. A split release lists
+its Web commit in the restored `releases/web.commit`. Use your old
+descriptor path for rollback if you customized it.
 
 ## If the previous version cannot start
 
@@ -155,3 +277,17 @@ could not run or a checklist helper refused. Unexpected internal errors exit
 `bin/pentacle doctor --json` when requesting help; its fixed findings omit
 credentials, environment values, URLs and personal names. Keep raw config,
 tokens, plan files, launchers and provider transcripts private.
+
+## Managed Web
+
+A managed Tailscale Threads binding requires the staged
+`releases/<sha>-web/app` layout. A sibling checkout cannot read that
+binding. Keep the job running and follow the
+[Web release and recovery guide](https://github.com/HJK6/pentacle-web/blob/main/docs/release.md)
+with the Web SHA from the target release’s `releases/web.commit`.
+Coordinate the daemon upgrade and database backup with the release owner.
+Keep the original profile and binding in place. Check the same nonempty
+Threads namespace before switching, after the staged start and after restart.
+Use the transaction’s `put-back` on failure and verify the original scope
+and history. If the existing job cannot use that procedure, stop before
+changing either service.

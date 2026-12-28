@@ -55,10 +55,10 @@ def _response(record):
     return {"state": state, "dispatch_id": record["route_id"]}
 
 
-def _sources(conn, ledger, identity, *, allow_home=False, history=False, reply=False):
+def _sources(conn, ledger, identity, *, allow_home=False):
     return native._public_sources(conn, ledger, identity,
                                   getattr(ledger, "public_append_standing_checker", None),
-                                  allow_home=allow_home, history=history, reply=reply)
+                                  allow_home=allow_home)
 
 
 def _ready(conn, ledger):
@@ -110,13 +110,15 @@ class ThreadSource:
             _file_input(conn, record, self.identity)
 
     async def save(self, actor, body, auth, *, attachments=None, meta=None):
+        from thread_record import operator
+
         return await self.ledger.store.admit_assistant_composite_input(
             stream_id=self.stream,
             input_identity=self.key,
             input_request_id=self.key,
             body=body,
             actor_stream_id=actor,
-            operator_admission=lambda: thread_direct.operator(auth),
+            operator_admission=lambda: operator(self.ledger, auth),
             attachments=attachments or [], meta=meta,
             reply_to_message_id=None,
             reply_to_question_id=None,
@@ -235,7 +237,9 @@ async def admit(ledger, args, auth):
 
 
 def status(conn, ledger, args, auth):
-    actor = thread_direct.operator(auth)
+    from thread_record import operator
+
+    actor = operator(ledger, auth)
     identity = _identity(args)
     key = thread_direct._key(args.get("original_request_id"))
     read = thread_direct._key(args.get("request_id"))

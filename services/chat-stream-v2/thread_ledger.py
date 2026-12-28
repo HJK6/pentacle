@@ -442,7 +442,7 @@ def _undelivered(conn, ledger, rows, auth):
             continue
         if stream not in sources:
             try:
-                thread_composite._sources(conn, ledger, stream.removeprefix("thread:"), history=True)
+                thread_composite._sources(conn, ledger, stream.removeprefix("thread:"))
                 sources[stream] = True
             except SOURCE_READ_ERRORS:
                 sources[stream] = False
@@ -470,12 +470,11 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, direct_reade
                         FROM v2_assistant_composite_publications WHERE stream_id=? AND event_id=?
                         ORDER BY reply_to_message_id""", (row["subject_stream"], ref[1]))]
                     if len(links) > 1 and all(thread_record.authorize_subject(
-                            conn, ledger, ("operator_message", row["subject_stream"], m), role, auth,
-                            history=True) for m in links):
+                            conn, ledger, ("operator_message", row["subject_stream"], m), role, auth) for m in links):
                         row["reply_to_message_ids"] = links
             stream = row["subject_stream"]
             if stream not in checked and row.get("request_id") and thread_record.authorize_subject(
-                    conn, ledger, ("operator_message", stream, row["request_id"]), role, auth, history=True):
+                    conn, ledger, ("operator_message", stream, row["request_id"]), role, auth):
                 checked.add(stream)
         if full:
             _read_full_text(conn, row, direct_reader)
@@ -1375,6 +1374,9 @@ class ThreadLedger:
 
     def _authorize(self, conn, action, auth):
         role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
+        if (role == "operator" and not auth.get("operator_authority_source")
+                and (action in WRITES or "credential_id" in auth)):
+            thread_record.operator(self, auth)
         if action in thread_subscription.ACTIONS and role not in {"operator", "desk"}:
             raise ValueError(UNAUTHORIZED)
         if action in thread_request.ACTIONS or action in thread_status.ACTIONS:
@@ -1635,9 +1637,7 @@ class ThreadLedger:
                                                  register_detached=(lambda c, source, assigned: thread_home.register_detached_source(
                                                      c, self, self.composite_stream, source, assigned)) if splitting else None,
                                                  questions_path=self.questions_path, report_error=report_error,
-                                                 guard=lambda c, thread: thread_review.guard_close(
-                                                     c, self, thread, actor,
-                                                     desk_finish=cleanup is not None and action == "thread.finish"))
+                                                 guard=lambda c, thread: thread_review.guard_close(c, self, thread, actor))
                 if action == "thread.lead.set" and role == "desk":
                     thread_chat.register_lead(conn, dict(result, stream_id=self.composite_stream))
                 if cleanup is not None:
@@ -1668,8 +1668,8 @@ class ThreadLedger:
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)
                     thread_record.guard_merge(conn, self, identity, args["survivor_id"])
-                if action == "thread.lead.set" and role == "desk" and lead != result.get("lead"):
-                    thread_chat.record_manual_change(conn, result, lead)
+                if action in ("thread.lead.set", "thread.lead.clear") and lead != result.get("lead"):
+                    thread_chat.file_replaced(conn, identity)
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,
                                                             result["thread_id"], actor, generation)

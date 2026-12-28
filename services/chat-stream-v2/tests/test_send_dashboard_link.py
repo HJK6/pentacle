@@ -1,7 +1,5 @@
 """Links to catalog boards on the caller's own chat: the board table, text-only links and refusals."""
 import hashlib
-import re
-from pathlib import Path
 
 import pytest
 
@@ -11,7 +9,6 @@ from sessions import VerbError
 from test_send_image import FakeBlobStore, FakeTmux, PNG, SHA, STREAM, _att, _new_comms, _open, _run, _server
 from test_send_design_link import LINK as DESIGN_LINK
 
-ROOT = Path(__file__).resolve().parents[3]
 JPEG = b"\xff\xd8\xff\xe0fixture-jpeg"
 JPEG_SHA = hashlib.sha256(JPEG).hexdigest()
 WEB = {"script": "web/fixture.js", "sha256": "b" * 64}
@@ -203,11 +200,9 @@ def test_board_table():
     assert validate_catalog_link({"dashboard": "fixture-adapter"}, BOARDS) == {"dashboard": "fixture-adapter"}
 
 
-def test_web_host_actions_match_web():
-    source = (ROOT / "renderer/next/hosted_dashboards.js").read_text()
-    match = re.search(r"const NEXT_ACTIONS = new Set\(\[([^\]]*)\]\)", source)
-    assert match, "renderer/next/hosted_dashboards.js must declare NEXT_ACTIONS"
-    assert set(re.findall(r"'([A-Za-z]+)'", match.group(1))) == NEXT_WEB_HOST_ACTIONS
+def test_web_host_actions_are_asset_reads_only():
+    # The Web checkout checks this contract against its pinned daemon too.
+    assert NEXT_WEB_HOST_ACTIONS == {"assetList", "assetGet"}
 
 
 def test_daemon_reads_boards_from_the_configured_catalog_only(tmp_path):

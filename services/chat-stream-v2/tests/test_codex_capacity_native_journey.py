@@ -1,4 +1,4 @@
-"""Real isolated tmux + inert native writer + ingest + Comms + rendered DOM.
+"""Real isolated tmux + inert native writer + ingest + Comms + published retry state.
 
 No provider binary or account is invoked; every pane/socket/file is test-owned.
 """
@@ -111,10 +111,8 @@ for n,line in enumerate(sys.stdin,2):
             assert await store.submit(lambda c:c.execute('SELECT count(*) FROM v2_tell_deliveries').fetchone()[0])==3
             await retry.refresh(sid)
             row=sessions.get(sid)
-            root=Path(__file__).resolve().parents[3]
-            render="const ui=require('./renderer/chat_ui_state'); const s=JSON.parse(process.argv[1]); const html=ui.renderSessionStatusCardView(s); if(!/exhausted.*manual action needed/.test(html)||!html.includes('3/3'))process.exit(1);"
-            child=await asyncio.create_subprocess_exec('node','-e',render,json.dumps(row),cwd=str(root))
-            assert await child.wait()==0
+            assert row['capacity_retry']['state'] == 'exhausted'
+            assert row['capacity_retry']['attempts_used'] == 3
         finally:
             stop.set()
             for task in tasks: task.cancel()

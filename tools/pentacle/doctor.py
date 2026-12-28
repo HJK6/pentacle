@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from . import discovery as d
-from .install import commit, identity, release_manifest, safe_sha
+from .install import commit, identity, release_manifest, web_commit
 from .releases import OFFICIAL_REMOTE, VERSION, ancestor
 
 # id, dependencies, failure finding, fix. Success and blocked text are fixed too.
@@ -24,15 +24,17 @@ CHECKS = [
     ("source.remote", ["prereq.git"], "The checkout origin differs from the official remote.", "Confirm that this is the intended checkout."),
     ("source.release", ["prereq.git"], "This checkout is a development build.", "Follow UPGRADE.md to select a stable release."),
     ("source.latest", ["prereq.git"], "Latest stable release is unknown, cached, or ahead of this install.", "Connect to the release source and run pentacle update --check."),
-    ("deps.node", ["prereq.node"], "Node packages do not match the lock file.", "Run npm ci in the checkout."),
+    ("deps.node", ["prereq.node"], "Node packages do not match the lock file.", "Run npm ci in the checkout that hosts Web."),
     ("deps.python", ["prereq.python"], "The daemon interpreter cannot satisfy its requirements.", "Install the daemon requirements in its own interpreter."),
     ("deps.cli", ["prereq.python"], "agent-orch is missing or imports from another install.", "Install services/agent-orch with the daemon interpreter and add its bin directory to PATH."),
     ("daemon.reachable", [], "No daemon welcome arrived within ten seconds.", "Start the daemon and check the configured connection."),
     ("daemon.commit", ["daemon.reachable", "prereq.git"], "The daemon commit differs from the checkout.", "Restart the installed daemon from the matching release."),
     ("daemon.process", ["daemon.reachable"], "The local daemon uses another checkout or interpreter.", "Run the daemon from this checkout and its interpreter."),
     ("daemon.service", ["daemon.reachable"], "The daemon unit is unreadable or does not run this checkout's daemon.", "Correct the installed daemon unit to run this checkout's daemon, preferably by absolute path."),
+    ("web.build", ["prereq.git"], "The local Web checkout or build does not match this release.",
+     "Follow the README to check out releases/web.commit in ../pentacle-web and rebuild there."),
     ("web.reachable", [], "Web health did not answer.", "Start the web host and check its connection."),
-    ("web.commit", ["web.reachable", "prereq.git"], "The served web commit differs from the checkout.", "Build the web client and restart its host from the matching release."),
+    ("web.commit", ["web.reachable", "prereq.git"], "The served Web commit does not match the expected version.", "Build the web client and restart its host from the matching release."),
     ("config.readable", ["prereq.node"], "The selected config is missing or could not load.", "Create or repair the selected Pentacle config."),
     ("config.warnings", ["config.readable"], "The config has warnings.", "Review the supported config fields in docs/desktop_config.md."),
     ("config.permissions", ["config.readable"], "The token or config directory is missing or readable by other users.", "Make the config directory private and the token readable only by its owner."),
@@ -43,6 +45,9 @@ CHECKS = [
 
 # Further fixed outcomes of one check: fact value -> (status, finding, fix).
 VARIANTS = {
+    "prereq.node": {
+        "web_version": ("fail", "Pentacle Web needs Node.js 22.18 or newer.", "Install Node.js 22.18 or newer."),
+    },
     "providers.executables": {
         "unconfigured": ("warn", "No local provider executable is configured.",
                          "For local chat, sign in to a provider and restart the daemon with --claude-bin or --codex-bin."),
@@ -57,7 +62,7 @@ VARIANTS = {
     },
     "web.reachable": {
         "challenge": ("warn", "The web host asks for sign-in, so web health and version are unverified.",
-                      "Nothing is required; UPGRADE.md explains preparing a sign-in web host for upgrade."),
+                      "Check /api/health in the signed-in browser and compare build_commit with the expected Web version."),
         "status": ("fail", "Web health answered with an unexpected HTTP status or payload.",
                    "Check that the configured web URL serves this Pentacle web host and restart it."),
         "none": ("fail", "Web health did not answer.", "Start the web host and check its connection."),
@@ -68,6 +73,9 @@ VARIANTS = {
 def evaluate(facts, *, live=False):
     checks, by_id = [], {}
     for check_id, dependencies, finding, fix in CHECKS:
+        # Only split installs have a Web build check. Only the bundled loader emits warnings.
+        if check_id in {"web.build", "config.warnings"} and check_id not in facts:
+            continue
         blocked = [key for key in dependencies if by_id[key]["status"] != "ok"]
         status = facts.get(check_id, "fail")
         status, finding, fix = VARIANTS.get(check_id, {}).get(status, (status, finding, fix))
@@ -241,10 +249,13 @@ class Snapshot:
 
     def facts(self, *, live=False):
         facts = {}
+        split = d.separate_web(self.root)
+        web = self.root.parent / "pentacle-web" if split else self.root
+        minimum = (22, 18, 0) if split else (22, 12, 0)
         node = d.run(["node", "--version"])
         match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)\s*", node.stdout)
         facts["prereq.os"] = "ok" if sys.platform in {"darwin", "linux"} else "fail"
-        facts["prereq.node"] = "ok" if node.returncode == 0 and match and tuple(map(int, match.groups())) >= (22, 12, 0) else "fail"
+        facts["prereq.node"] = "ok" if node.returncode == 0 and match and tuple(map(int, match.groups())) >= minimum else "fail"
         facts["prereq.python"] = "ok" if sys.version_info >= (3, 11) else "fail"
         facts["prereq.tmux"] = "ok" if shutil.which("tmux") else "fail"
         head = self.identity["install"]["commit"]
@@ -258,9 +269,24 @@ class Snapshot:
             facts["source.release"] = "unknown"
         recent = self.manifest["source"] == "fetched" or (self.manifest["source"] == "cache" and self.manifest["age_days"] <= 7)
         facts["source.latest"] = "ok" if recent and self.identity["latest"]["commit"] == head and head else "warn"
+        expected_web = head
+        if split:
+            expected_web = web_commit(self.root)
+            dist = web / "renderer/dist/web"
+            stamp = d.read_json(dist / "build-commit.json")
+            try:
+                assets = all(path.is_file() and path.stat().st_size for path in
+                             (dist / "next/index.html", dist / "next/bundle.js"))
+            except OSError:
+                assets = False
+            matches = (assets and expected_web and commit(web) == expected_web and isinstance(stamp, dict)
+                       and stamp.get("schema_version") == 1 and stamp.get("build_commit") == expected_web)
+            facts["web.build"] = "ok" if matches else "fail"
+            if facts["prereq.node"] == "fail":
+                facts["prereq.node"] = "web_version"
         if facts["prereq.node"] == "ok":
-            packages = d.run(["node", "-e", NODE_DEPS, self.root], cwd=self.root)
-            listing = d.run(["npm", "ls", "--all", "--json"], cwd=self.root, timeout=120)  # A full tree listing can be slow.
+            packages = d.run(["node", "-e", NODE_DEPS, web], cwd=web)
+            listing = d.run(["npm", "ls", "--all", "--json"], cwd=web, timeout=120)  # A full tree listing can be slow.
             facts["deps.node"] = "ok" if packages.returncode == listing.returncode == 0 else "fail"
         if facts["prereq.python"] == "ok":
             result = d.run([self.python, "-c", PYTHON_DEPS, self.root / "services/chat-stream-v2/requirements.txt"], cwd=self.root)
@@ -288,7 +314,7 @@ class Snapshot:
         facts["daemon.reachable"] = "ok" if self.daemon is not None else "fail"
         facts["daemon.commit"] = "ok" if head and self.identity["daemon"]["commit"] == head else "fail"
         facts["web.reachable"] = self.web_state
-        facts["web.commit"] = "ok" if head and self.identity["web"]["build_commit"] == head else "fail"
+        facts["web.commit"] = "ok" if expected_web and self.identity["web"]["build_commit"] == expected_web else "fail"
         proc = self.daemon_process
         local = d.loopback(self.daemon_url)
         checkout = proc.checkout("daemon") if proc else None
@@ -296,7 +322,8 @@ class Snapshot:
         facts["daemon.process"] = "skip" if not local else "ok" if checkout == self.root and own_interpreter else "fail"
         facts["daemon.service"] = "skip" if not local else service_fact(self.daemon_unit, self.root)
         facts["config.readable"] = "ok" if self.config is not None else "fail"
-        facts["config.warnings"] = "warn" if (self.config or {}).get("warnings") else "ok"
+        if not split:
+            facts["config.warnings"] = "warn" if (self.config or {}).get("warnings") else "ok"
         token = Path((self.config or {}).get("token_path") or "~/.config/pentacle-stream/token").expanduser()
         facts["config.permissions"] = "ok" if private_config(self.config_path, token) else "fail"
         facts["providers.executables"] = self.provider_status()

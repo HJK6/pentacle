@@ -1,6 +1,6 @@
 # Pentacle Web workspace
 
-Open `/` and choose **Chats**. Use the chat header to switch between
+Open `/` and select a conversation. Use the chat header to switch between
 the conversation and its terminal. Closing the card leaves the session
 running. **Delete** asks for confirmation before closing the session.
 

@@ -95,41 +95,13 @@ node --check scripts/run-tests.js
 node --check scripts/lib/test-runner.js
 ```
 
-## Reproduced failure and honest local limits
+## Running the suites
 
-The unchanged runner never terminated the synthetic hanging fixture; an outer
-owned-process timeout stopped it after3.011s. In a controlled missing-global-
-WebSocket environment, the original microphone transport test opened two owned
-listeners, threw during construction before entering its finally block, and
-remained open. The new runner attributed `test/web_mic_adapter.test.js` as a
-1551ms timeout with the ReferenceError. The test-only repair supplies its
-already-declared ws implementation and enters cleanup before resource acquisition;
-all six existing tests/assertions then pass (278ms in the focused measurement).
-No product transport behavior changed.
+Run `npm ci` and `npm test` in this checkout for core tools and shared
+fixtures. Historical file names in the discovery corpus are synthetic
+inputs to the runner tests.
 
-The pristine Node24 baseline safe subset did NOT hang:141 files/1118 tests passed
-in17.971s. An initial archive-only run failed the Git-metadata assertion; using
-an authentic pinned checkout fixed that environment without changing the test.
-Do not interpret either fact as proof that the fleet's reported full-suite hang
-is resolved. Three unchanged files were not run locally under the packet's
-no-live boundary:
-
-- test/web_server.test.js: real default-server tmux operations and an unowned
-  loopback daemon connection
-- test/web_auth.test.js: unowned loopback daemon connection
-- test/pre_push_hook.test.js: real ps fallback in the test and executed hook
-
-They remain in default discovery and unchanged. Local gates explicitly select
-safe files and disclose those three as `not_run` in the handoff receipt, not as
-pytest/Node skips. The fleet owns the complete npm test run at the exact head.
-The candidate safe subset contains the141 original files plus the new runner
-proof. Its final counts, duration and slowest-ten table are in the PR receipt.
-Serial per-file isolation adds wall time compared with the old parallel call;
-it makes attribution, deadlines and cleanup deterministic.
-
-Install the unchanged lockfile dependencies. On a fleet host use plain `npm ci`:
-the root postinstall must run (on macOS it makes the node-pty spawn helper
-executable; without it `test/web_server.test.js` fails). The sandbox-only variant exercised in the
-authoring workspace is `npm ci --ignore-scripts --no-audit --no-fund`, followed by
-`npm rebuild node-pty`; writable npm/node-gyp cache directories are environment
-settings only. No dependency, pin or workflow file changes are included.
+The browser and host suites now run in the [pinned Web checkout](developer_onboarding.md#5-run-the-web-client).
+Install dependencies there with scripts enabled so the terminal tests can
+start the native helper. Run the [installed client check](E2E_HARNESS.md#installed-client-seam)
+from the daemon checkout to exercise the two together.

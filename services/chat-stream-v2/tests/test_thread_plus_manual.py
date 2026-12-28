@@ -1,4 +1,4 @@
-"""A desk decision and confirmed death may reopen only the ordinary thread composer."""
+"""A replaced Chat keeps its history, and the operator keeps the thread's ordinary composer."""
 import asyncio
 import json
 import time
@@ -108,7 +108,7 @@ async def deny_retained(h, ledger, client, tid, sid, monkeypatch, case):
         monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "reserved")
     await ledger.write(damage)
     previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
-    await assert_closed(client, tid)
+    await assert_open(client, tid)
 
 
 async def close_newest(h, pane, sid, *, same_second=False):
@@ -172,11 +172,11 @@ async def resume_plus(h, client, tid, old, machine):
     assert new["session_generation"] != old["generation"]
     assert "chat" not in await show(client, tid)
     legacy = await show(client, tid, legacy=True)
-    assert not legacy.get("append_target") and legacy["lead"]["stream_id"] == SEAT_B
+    assert legacy["append_target"] == legacy["lead"] and legacy["lead"]["stream_id"] == SEAT_B
     refused = await client.rpc("thread_ledger.thread.append.v1", thread_id=tid, request_id="blocked-v1",
-                               input="No", expected_lead=legacy["lead"])
-    assert refused.get("error_code") == "thread_public_append_unauthorized", refused
-    await assert_closed(client, tid)
+                               input="No", expected_lead=dict(stream_id=sid, generation=new["session_generation"]))
+    assert refused.get("error_code") == "thread_public_append_stale_lead", refused
+    await assert_open(client, tid)
     assert h.inputs_at(SEAT_B) == 1
 
 
@@ -201,6 +201,10 @@ async def die(h, pane, old, stamp=None):
     assert await h.sessions.mark_reconciled_dead(host, name, expected_generation=old["generation"],
                                                  presumed_dead_at=stamp, closed_at=stamp)
     await h.sessions.refresh()
+
+
+async def assert_open(client, tid):
+    assert (await show(client, tid)).get("append_protocol") == "composite_v2"
 
 
 async def assert_closed(client, tid):
@@ -269,8 +273,14 @@ def test_manual_plus(tmp_path, monkeypatch, case):
     _manual_plus(tmp_path, monkeypatch, case)
 
 
+@pytest.mark.parametrize("case", ["claimed", "late", "retry-claim", "landed", "before-claim"])
+def test_cleared_lead_keeps_unanswered_messages(tmp_path, monkeypatch, case):
+    """Taking the lead away before the next assignment must not lose what the closed Chat still owes."""
+    _manual_plus(tmp_path, monkeypatch, case, cleared=True)
+
+
 def test_close_after_desk_assignment(tmp_path, monkeypatch):
-    """A desk assignment alone cannot enable replies. Confirmed closure completes the transfer."""
+    """Replies work at once. Unanswered messages are filed when the replaced Chat closes."""
     _manual_plus(tmp_path, monkeypatch, "before")
 
 
@@ -278,7 +288,7 @@ def test_close_while_assignments_keep_arriving(tmp_path, monkeypatch):
     _manual_plus(tmp_path, monkeypatch, "before-growth")
 
 
-def _manual_plus(tmp_path, monkeypatch, case):
+def _manual_plus(tmp_path, monkeypatch, case, *, cleared=False):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "manual.db")))
 
@@ -367,6 +377,8 @@ def _manual_plus(tmp_path, monkeypatch, case):
                         conn.execute("UPDATE v2_thread_chats SET spawn_key='desk-chat-'||thread_id")
                 await h.store.submit(change_origin)
             options = {} if case == "operator" else {"caller": desk}
+            if cleared:
+                await command(h, "lead.clear", tid, **options)
             result = await command(h, "lead.set", tid, stream=SEAT_B, **options)
             lead = {"stream_id": SEAT_B, "generation": h.gen[SEAT_B]}
             assert result["lead"] == lead
@@ -377,9 +389,8 @@ def _manual_plus(tmp_path, monkeypatch, case):
             if case.startswith("before"):
                 if case in {"before-claim", "before-growth"}:
                     await filing.tick()
-                await assert_closed(client, tid)
+                await assert_open(client, tid)
                 if case == "before-reassigned":
-                    # Even the same successor under a later decision cannot inherit the first grant.
                     await command(h, "lead.clear", tid, caller=desk)
                     await command(h, "lead.set", tid, stream=SEAT_B, caller=desk)
                 await die(h, pane, old)
@@ -395,7 +406,8 @@ def _manual_plus(tmp_path, monkeypatch, case):
             if case in {"unknown", "live", "operator", "closed", "other-origin", "before-reassigned"}:
                 for _ in range(3):
                     await filing.tick()
-                await assert_closed(client, tid)
+                # Only a thread without its operator opening stays closed.
+                await (assert_closed if case == "other-origin" else assert_open)(client, tid)
                 return
             if case != "before-claim":
                 ledger, filing = await restart(h, ledger)
@@ -545,7 +557,7 @@ def _manual_plus(tmp_path, monkeypatch, case):
                 await h.store.update_session(*SEAT_B.split(":"), pane_status="pane_dead")
             else:
                 return
-            await assert_closed(client, tid)
+            await assert_open(client, tid)
             history = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
             assert sum(r.get("text") == "Second response" for r in history["entries"]) == 1, history
             if case.startswith("resume"):

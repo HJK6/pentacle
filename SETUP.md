@@ -1,14 +1,10 @@
 # Pentacle setup
 
-Follow [Quick start in README](README.md#quick-start) to clone and select the
-latest stable release, install dependencies,
-start the daemon, build the web client with `npm run build:web` and serve it with `node server`. See
-[the web host reference](server/README.md).
-
-Copy `pentacle.config.example.js` to a private file and select it with
-`PENTACLE_CONFIG`. Use the [web configuration reference](docs/desktop_config.md)
-for host names, colours, local identity, terminal transports, microphone and
-limits settings. It also explains config warnings and upgrading an existing install.
+Follow [Quick start](README.md#quick-start) to install the daemon and its
+tested Web revision. See [Web host settings](https://github.com/HJK6/pentacle-web/blob/main/docs/configuration.md)
+for host names, terminal transports and microphone settings. The
+[daemon limits reference](docs/desktop_config.md#limits-health-contract)
+explains how the daemon reports usage.
 
 For setup performed by an agent, follow [the agent checklist](AGENT_SETUP.md).
 For remote clients, read [network and authentication setup](docs/REMOTE_AUTH.md).

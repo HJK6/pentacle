@@ -20,6 +20,6 @@ rows.
 
 ## Regression Coverage
 
-`test/sidebar_filter.test.js` covers direct hidden/nested exclusion, missing
+[The Web sidebar test](https://github.com/HJK6/pentacle-web/blob/main/test/sidebar_filter.test.js) covers direct hidden/nested exclusion, missing
 visibility fail-closed behavior, and degraded-to-reconnected inventory
 replacement.

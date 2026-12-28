@@ -2,11 +2,6 @@
 
 // Public contract guard for the platform-neutral chat core.
 //
-// The shared chat core owns event interpretation, reconciliation, and session
-// selection. Desktop adapters may call those functions, but must not copy the
-// canonical implementations into renderer/ or main/. Keeping this boundary
-// explicit makes the adapter safe to reuse in another UI.
-
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -15,14 +10,6 @@ const path = require('node:path');
 const repoRoot = path.join(__dirname, '..');
 const coreRoot = path.join(repoRoot, 'pentacle-chat-core');
 const coreSrcRoot = path.join(coreRoot, 'src');
-
-const CANONICAL_SYMBOLS = [
-  'interpretEvent',
-  'coalesceEvents',
-  'optimisticMatchesUser',
-  'applyEvent',
-  'selectSession',
-];
 
 const SKIP_DIR_NAMES = new Set([
   'node_modules',
@@ -94,47 +81,7 @@ function stripCommentsAndStrings(source) {
   return out;
 }
 
-function definitionRegexFor(symbol) {
-  const escaped = symbol.replace(/[.*+?^()|[\]\\]/g, '\\$&');
-  return new RegExp(
-    `^\\s*(?:export\\s+)?(?:async\\s+)?function\\s+${escaped}\\s*\\(` +
-    `|^\\s*(?:export\\s+)?(?:const|let|var)\\s+${escaped}\\s*=`,
-  );
-}
-
-const DEFINITION_REGEXES = CANONICAL_SYMBOLS.map((symbol) => ({
-  symbol,
-  regex: definitionRegexFor(symbol),
-}));
-
-function findDefinitions() {
-  const files = [
-    ...walk(path.join(repoRoot, 'renderer')),
-    ...walk(path.join(repoRoot, 'main')),
-  ];
-  const found = [];
-  for (const file of files) {
-    const rel = path.relative(repoRoot, file).split(path.sep).join('/');
-    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-    for (let i = 0; i < lines.length; i += 1) {
-      const code = lines[i].replace(/\/\/.*$/, '');
-      for (const { symbol, regex } of DEFINITION_REGEXES) {
-        if (regex.test(code)) found.push(`${rel}:${i + 1}: defines ${symbol}`);
-      }
-    }
-  }
-  return found;
-}
-
 const coreFiles = () => walk(coreSrcRoot);
-
-test('desktop adapters do not reimplement public chat-core functions', () => {
-  assert.deepEqual(
-    findDefinitions(),
-    [],
-    'import canonical behavior from the public chat-core package',
-  );
-});
 
 test('public chat-core source stays platform-neutral', () => {
   assert.ok(coreFiles().length > 0, 'public core source is present');
@@ -164,7 +111,7 @@ test('public chat-core source stays platform-neutral', () => {
   assert.deepEqual(offenders, []);
 });
 
-test('desktop vendored core declares and packages its production hash imports', () => {
+test('shared chat core declares and packages its production hash imports', () => {
   const corePackage = JSON.parse(fs.readFileSync(path.join(coreRoot, 'package.json'), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package-lock.json'), 'utf8'));
   assert.equal(corePackage.dependencies?.['@noble/hashes'], '^2.2.0');

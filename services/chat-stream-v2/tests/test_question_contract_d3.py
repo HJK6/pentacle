@@ -308,6 +308,34 @@ def test_canonical_answer_choice_and_free_text(tmp_path):
     _run(go())
 
 
+def test_answering_one_of_two_questions_leaves_the_other_open(tmp_path):
+    async def go():
+        sessions = _FakeSessions({
+            "hosta:v2-lead": {"visibility": "visible", "status": "open", "session_generation": "g1"},
+        })
+        notify = _notify(tmp_path, sessions=sessions)
+        await notify.start()
+        try:
+            for question in ("q-first", "q-second"):
+                await notify.prompt(_ask(question, producer="hosta:v2-lead"))
+            answered = await notify.prompt({
+                "type": "prompt.answer", "request_id": "ans-first", "question_id": "q-first",
+                "selections": ["yes"], "_auth_context": {"operator_authenticated": True},
+            })
+            assert answered["type"] == "prompt.answer.ok"
+
+            async def state(question):
+                status = await notify.prompt({"type": "prompt.status", "question_id": question})
+                return status["question"]["state"]
+            assert (await state("q-first"), await state("q-second")) == ("answered", "open")
+            listed = await notify.prompt({"type": "prompt.list", "open": True})
+            assert [q["question_id"] for q in listed["questions"]] == ["q-second"]
+        finally:
+            await notify.stop()
+
+    _run(go())
+
+
 def test_choice_answered_with_text_only(tmp_path):
     # AC4: a choice question accepts nonblank text ALONE (no selection); the text
     # maps to the stored custom_text (opus advisory 1 coverage).

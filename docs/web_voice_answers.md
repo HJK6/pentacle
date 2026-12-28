@@ -12,8 +12,8 @@ in another box or a chat, discards the previous take. Hiding the page ends the
 recording and puts its words behind the typed text; nothing is sent. See
 [microphone selection](web_mic_source.md) for input settings.
 
-[Review controls](../renderer/next/question_voice.js) use
-[browser dictation](../renderer/next/question_dictation.js). Dictation
+[Review controls](https://github.com/HJK6/pentacle-web/blob/main/renderer/next/question_voice.js) use
+[browser dictation](https://github.com/HJK6/pentacle-web/blob/main/renderer/next/question_dictation.js). Dictation
 returns text to the field. Its caller handles feedback, comments and
 answers. Clients sending a recording bound to several questions use the
 separate wire contract below.
@@ -56,7 +56,7 @@ bound-item count without syncing unrelated mobile changes.
 
 ## Verification
 
-See [question tests](../test/next_questions.test.js) and
-[report review tests](../test/next_report_questions.test.js). The multi-question
+See [question tests](https://github.com/HJK6/pentacle-web/blob/main/test/next_questions.test.js) and
+[report review tests](https://github.com/HJK6/pentacle-web/blob/main/test/next_report_questions.test.js). The multi-question
 binding fixtures exercise a separate client flow. A passing fixture does
 not establish browser microphone permission or successful live transcription.

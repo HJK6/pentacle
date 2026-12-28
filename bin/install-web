@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Install the Web revision selected by this daemon checkout.
+set -eu
+cd "$(dirname "$0")/.."
+remote=https://github.com/HJK6/pentacle-web.git
+web=../pentacle-web
+pin=$(cat releases/web.commit)
+if ! [[ "$pin" =~ ^[0-9a-f]{40}$ ]] || ! printf '%s\n' "$pin" | cmp -s - releases/web.commit; then
+  echo 'Invalid Web revision in releases/web.commit.' >&2
+  exit 1
+fi
+
+if [[ $# == 0 ]]; then
+  if [[ -e "$web" || -L "$web" ]]; then
+    echo 'Keep your existing files. First install needs an unused ../pentacle-web path.' >&2
+    exit 1
+  fi
+  git clone --no-checkout "$remote" "$web"
+elif [[ $# == 1 && "$1" == --update ]]; then
+  if [[ -L "$web" || ! -e "$web/.git" || "$(git -C "$web" remote get-url origin)" != "$remote" ]]; then
+    echo 'Expected an existing Pentacle Web checkout at ../pentacle-web.' >&2
+    exit 1
+  fi
+  changes=$(git -C "$web" status --porcelain)
+  if [[ -n "$changes" ]]; then
+    echo 'Save your changes in ../pentacle-web before upgrading.' >&2
+    exit 1
+  fi
+  git -C "$web" fetch origin
+else
+  echo 'Usage: bin/install-web [--update]' >&2
+  exit 2
+fi
+
+cd "$web"
+git checkout --detach "$pin"
+test "$(git rev-parse HEAD)" = "$pin"
+npm ci
+npm run build:web
+node scripts/verify-build.cjs "$pin" >/dev/null
+printf 'Installed Pentacle Web %s\n' "$pin"
