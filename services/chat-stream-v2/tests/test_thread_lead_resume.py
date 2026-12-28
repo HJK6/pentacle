@@ -58,7 +58,6 @@ def test_resume_after_restart(tmp_path, monkeypatch, case):
             target = SEAT_B if transferred else sid
             host, name = target.split(":")
             if transferred:
-                # The desk transfers before closure. There is no plus_change to inherit.
                 await close_lead(h, dict(stream_id=target, generation=h.gen[target]))
                 new = await h.sessions.open(host, name, pane_status="pane_alive",
                                             provider="codex" if codex else "claude",
@@ -121,7 +120,8 @@ def test_resume_after_restart(tmp_path, monkeypatch, case):
                 assert after["lead"] == dict(stream_id=target, generation=previous), "conflicting transcript inherited lead"
             if case not in {"original", "successor", "codex", "matched-id"}:
                 assert not after.get("lead_qualifies") and not after.get("chat")
-                assert not after.get("append_target") and after.get("append_protocol") != "composite_v2"
+                # The operator keeps the thread, but nothing is typed into an unverified seat.
+                assert not after.get("append_target") and after.get("append_protocol") == "composite_v2"
                 assert h.inputs_at(target) == (0 if transferred else 1)
                 return
             live = dict(stream_id=target, generation=generation)

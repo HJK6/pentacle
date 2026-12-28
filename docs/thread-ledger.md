@@ -375,22 +375,23 @@ through Chat after the start receipt, contextual `show.chat` and live
 session agree on the stream and generation. A lead alone cannot open
 Chat. Saved history remains available if the bound session goes away.
 
-For a thread created through the Chat picker, replies become available
-when the bound front desk assigns a different live lead and the original
-session is confirmed closed. These can happen in either order. If the desk
-acts first, the filing pass checks for closure and verifies that the same
-assignment still holds, including for transfers made before an upgrade.
-Refresh the thread after filing to see the composer. The original Chat
-registration stays with its first generation. The daemon starts no agent
-and forwards no old input. An interrupted operator request with a verified
-receipt stays in the original history as unanswered until a reply is proven.
+Opening a thread through the Chat picker makes it the operator's for good.
+The daemon reads that right from the saved opening alone. It never depends
+on who leads the thread now or led it before, so replies stay available
+after an account handoff, a desk or operator assignment, a resume or a
+crash. Every send still checks the sender's credential, the audience, the
+thread's state and merges. A thread without a saved opening stays closed.
+The original Chat registration stays with its first agent. The daemon starts
+no agent and forwards no old input. Once a replaced Chat is confirmed closed,
+an interrupted operator request with a verified receipt stays in the
+original history as unanswered until a reply is proven.
 
 Use a fresh contextual show. With legacy writes enabled, `composite_v1`
 names the new lead in `append_target`. Send that exact pair as
 `expected_lead`. With `composite_v2`, the target is null. A fresh request
 is saved to the thread and the lead receives a reference to read and
-answer. Losing the verified assignment or restoring the old session
-revokes the composer. Earlier authorized history remains readable in full,
+answer. Only the current lead can read and answer it. Without a live lead it
+waits for the desk. Earlier authorized history remains readable in full,
 also after a resumed session closes and moves to the archive. The archived
 session counts only if it closed within the latest run. Otherwise those
 entries show their opening words.
@@ -755,8 +756,7 @@ no event. A stale sequence conflicts even for the same value. After a lost
 reply or conflict, read again before deciding whether a change is needed.
 The narrow mode excludes protected Home, private/direct or ambiguous
 sources, merged and non-open threads, operator overrides, linked lane or
-goal filings, and unauthenticated or former leads. It accepts a proved
-ordinary Plus Chat without extending that Chat's send or append authority.
+goal filings, and unauthenticated or former leads.
 Unmarked requests allow only the desk's initial placement, including exact
 retry and registration. Other filing, linked lanes and goals are refused
 with `thread_evolution_disabled`.
@@ -1247,8 +1247,7 @@ successor in the custody transaction. Closing a seat ends its access. When
 the same visible seat resumes its verified Claude or Codex conversation,
 the filing pass records a new lead event on the open thread. It checks the
 delivered resume against the immediately preceding generation and the
-current assignment. A desk transfer keeps its original evidence through
-these events. Earlier messages stay with the generation that received them.
+current assignment. Earlier messages stay with the generation that received them.
 A different conversation or an unverified restart requires a fresh
 assignment. A seat can hold one thread even when that assignment no
 longer qualifies. To free it, replace or clear the lead, park the thread or

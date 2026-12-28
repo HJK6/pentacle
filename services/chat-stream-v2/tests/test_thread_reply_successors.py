@@ -6,8 +6,6 @@ import uuid
 import pytest
 
 import test_send_semantics
-import thread_chat
-import thread_direct
 import thread_tags as tags
 from _shared.notifications_store import NotificationStore
 from store import Store
@@ -19,7 +17,7 @@ from test_thread_labels import app_reply, replies
 from test_thread_lane_filing import request
 from test_thread_lead_resume import resume
 from test_thread_overlap import restart
-from test_thread_plus_manual import Pane, assert_closed, seat, show
+from test_thread_plus_manual import Pane, seat, show
 from test_thread_record import rpc
 from test_thread_registry import command
 from test_thread_review import cleanup, reviewed, switch
@@ -69,7 +67,6 @@ async def closed_origin(h, client, filing, patch, desk):
                               expected_generation=h.gen[sid], close_kind="manager_close",
                               death_evidence="terminated")
     await h.sessions.refresh()
-    assert await h.store.read_feature(lambda c: thread_chat.closed_source(c, tid))
     return tid, original, point
 
 
@@ -103,7 +100,7 @@ async def reply(h, client, tid, expected):
     detail = await show(client, tid)
     assert detail["lead_qualifies"] and detail["lead"]["stream_id"] == expected
     assert "chat" not in detail and "chat_resume" not in detail
-    assert (await show(client, tid, legacy=True))["append_target"] is None
+    assert (await show(client, tid, legacy=True))["append_target"] == detail["lead"]
     assert await replies(h, [tid]) == [True], "desk successor is missing the operator reply route"
     assert app_reply(detail) and detail["append_protocol"] == "composite_v2"
     assert detail["append_target"] is None
@@ -126,9 +123,8 @@ async def finish(h, client, tid, point, desk, case):
     await rpc(h, "thread.update", seat(h, FINAL), thread_id=tid, key="file",
               changes=[dict(kind="filing", point=point["point"], home=HOME)])
     assert (await reviewed(h, desk, identity=tid))["placed"]
-    if case == "no-reply":
+    if case == "closed-lead":
         await close_lead(h, dict(stream_id=FINAL, generation=h.gen[FINAL]))
-        assert await replies(h, [tid]) == [False]
     revision = (await command(h, "show", tid))["revision"]
     for _ in range(2):
         result = await cleanup(h, desk, key="agreed", identity=tid, expected_revision=revision)
@@ -141,7 +137,7 @@ async def finish(h, client, tid, point, desk, case):
 
 
 @pytest.mark.parametrize("case", ["second", "visible", "hidden", "operator-middle", "cleared",
-                                  "private-seat", "wrong-desk", "open-point", "filed", "no-reply"])
+                                  "open-point", "filed", "closed-lead"])
 def test_desk_successors(tmp_path, monkeypatch, case):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "successors.db")))
@@ -187,17 +183,8 @@ def test_desk_successors(tmp_path, monkeypatch, case):
                 assert await h.store.read_feature(lambda c: transfer(c, tid)) == before
                 *_, middle, last = await h.store.read_feature(lambda c: assignments(c, tid))
                 assert last[1:] == (SEAT_A, h.gen[SEAT_A], SENDER, h.gen[SENDER], FINAL, h.gen[FINAL])
-                if case == "private-seat":
-                    membership = thread_direct.membership
-                    monkeypatch.setattr(thread_direct, "membership",
-                                        lambda c, sid: "thr-" + "a" * 32 if sid == FINAL else membership(c, sid))
-                if case == "wrong-desk":
-                    binding = h.ledger.composite.owed.binding
-                    monkeypatch.setattr(h.ledger.composite.owed, "binding",
-                                        lambda c: dict(binding(c), generation="other-generation"))
-                if case in ("operator-middle", "cleared", "private-seat", "wrong-desk"):
-                    assert await replies(h, [tid]) == [False]
-                    await assert_closed(client, tid)
+                if case in ("operator-middle", "cleared"):
+                    await reply(h, client, tid, FINAL)
                     return
                 assert middle[1:] == (SEAT_A, h.gen[SEAT_A], SEAT_B, h.gen[SEAT_B], SENDER, h.gen[SENDER])
                 if case in ("visible", "hidden"):

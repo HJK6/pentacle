@@ -302,14 +302,14 @@ def obligations(conn, ledger, identity, actor):
     import thread_reply_duty
     import thread_work
 
-    if not coverage.scoped(conn, ledger, identity, ("open",), review_history=True) or not coverage.activation(conn):
+    if not coverage.scoped(conn, ledger, identity, ("open",)) or not coverage.activation(conn):
         raise ValueError(coverage.UNAVAILABLE)
     tags.archived_event_table(conn)
     coverage.require_records(conn, identity, actor, status._rows(
         conn, identity, actor, kinds=coverage.INPUT_KINDS, own=True))
     records, _ = status._history(conn, identity)
     seen = thread_points.visible(conn, ledger, identity, actor, records, strict=True)
-    pending = coverage.pending(conn, ledger, identity, actor, records, limit=None, strict=True, review_history=True)
+    pending = coverage.pending(conn, ledger, identity, actor, records, limit=None, strict=True)
     sources = registry.thread_source_ids(conn, identity)
     held = sum(len(thread_reply_duty.show(conn, ledger.composite_stream, key)[0]["held"]) for key in sources)
     from thread_organization import waiting
@@ -370,7 +370,7 @@ def omissions(conn, ledger, identity, actor, *, failed=False):
         FROM {coverage.TABLE} c LEFT JOIN v2_outbound_notices n ON n.notice_id=c.reminder_claim
         WHERE c.thread_id=? AND {condition}""", (identity,))}
     return coverage.pending(conn, ledger, identity, actor, status._history(conn, identity)[0],
-                            subjects=flagged, limit=None, strict=True, review_history=True) if flagged else []
+                            subjects=flagged, limit=None, strict=True) if flagged else []
 
 
 def binding(conn, ledger):
@@ -478,7 +478,7 @@ def holder(conn, identity):
 
 def _pending(conn, ledger, identity, actor):
     return coverage.pending(conn, ledger, identity, actor, status._history(conn, identity)[0],
-                            limit=None, strict=True, review_history=True)
+                            limit=None, strict=True)
 
 
 def _claim(conn, identity, source):

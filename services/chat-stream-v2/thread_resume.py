@@ -39,15 +39,6 @@ def continues(conn, tid, stream, sequence, original, current, *, through=None):
     return predecessors(conn, tid, stream, sequence, original, current, through=through) is not None
 
 
-def successor(conn, tid, sequence, lead):
-    """The transfer grant still names the first desk decision, even after several resumes."""
-    latest = thread_leads.current_assignment(conn, tid)
-    if (latest and latest["stream_id"] == lead["stream_id"]
-            and continues(conn, tid, lead["stream_id"], sequence, lead["generation"],
-                          latest["generation"], through=latest["assignment_sequence"])):
-        return dict(stream_id=lead["stream_id"], generation=latest["generation"])
-
-
 def _verified(conn, stream, old, new, receipt):
     seat = _seat_conn(conn, stream)
     if (not seat or seat["provider"] not in {"claude", "codex"} or seat["pane_status"] != "pane_alive"

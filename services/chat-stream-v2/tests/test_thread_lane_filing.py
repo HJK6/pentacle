@@ -308,9 +308,6 @@ def test_renamed_operator_plus_uses_guarded_filing_on_real_socket(tmp_path, monk
                 before = await client.rpc("thread_ledger.thread.show", thread_id=identity, include_context=True,
                                           append_protocol="composite_v2")
                 assert before["chat"] == binding and before["filing"]["sequence"] == 0
-                legacy = await desk("thread_ledger.thread.file", thread_id=identity, home_lane=first_lane,
-                                    expected_filing=0)
-                assert legacy["error_code"] == "thread_public_append_unauthorized"
                 first = await desk("thread_ledger.thread.file", **request(identity, first_lane, 0))
                 assert first["type"] == "thread_ledger.thread.file.ok", first
                 assert first["home_lane"] == first_lane and not first["operator_override"]

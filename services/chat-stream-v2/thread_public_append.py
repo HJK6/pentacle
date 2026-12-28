@@ -266,19 +266,16 @@ def _source_scope(conn, ledger, identity):
     return sources, missing
 
 
-def ordinary_sources(conn, ledger, identity, *, allow_home=False, history=False, reply=False):
+def ordinary_sources(conn, ledger, identity, *, allow_home=False):
     """Require an immutable positive origin for every linked thread source."""
+    from thread_chat import operator_opened
+    from thread_home import reviewed_open
+    from thread_start import proven
+
     sources, missing = _source_scope(conn, ledger, identity)
     for source, key, opening in missing:
-        from thread_chat import closed_source, manual_source
-        from thread_home import reviewed_open
-        from thread_start import proven
         reviewed_home = allow_home and reviewed_open(conn, ledger.composite_stream, source, opening)
-        if (not reviewed_home and not proven(conn, ledger, source, key, opening)
-                and not (len(sources) == 1 and source == identity
-                         and (manual_source(conn, ledger.composite_stream, identity, history=history,
-                                            reply_ledger=ledger if reply else None)
-                              or history and closed_source(conn, identity)))):
+        if not (reviewed_home or proven(conn, ledger, source, key, opening) or operator_opened(conn, source)):
             raise ValueError("thread_public_append_unauthorized")
     return sources
 
@@ -368,12 +365,12 @@ def _definitely_not_started(conn, reservation, receipts, *, composite_route=None
         return False
 
 
-def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False, history=False, reply=False):
+def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False):
     if not allow_home:
         from thread_home import require_ordinary
 
         require_ordinary(conn, identity)
-    sources = ordinary_sources(conn, ledger, identity, allow_home=allow_home, history=history, reply=reply)
+    sources = ordinary_sources(conn, ledger, identity, allow_home=allow_home)
     if not allow_home:
         require_ordinary(conn, *sources)
     return _nonstanding_sources(conn, sources, is_standing)
@@ -435,8 +432,7 @@ def append_target(conn, ledger, current, auth):
 
 
 def existing_receipt(conn, identity, key, stream):
-    old = conn.execute("""SELECT subject_stream FROM v2_thread_filing_state
-        WHERE source='plus_change' AND subject_id=?""", (identity,)).fetchone()
+    old = conn.execute("SELECT stream_id FROM v2_thread_chats WHERE thread_id=?", (identity,)).fetchone()
     return tags.receipt_rows(conn, key, stream).fetchone() or (old and tags.receipt_rows(conn, key, old[0]).fetchone())
 
 
@@ -511,36 +507,12 @@ def _matches_reservation(row, reservation):
         return False
 
 
-def _combined_history(conn, ledger, identity, checker):
-    """Accept a closed or transferred Chat as history evidence only on its survivor."""
-    from thread_chat import closed_source, manual_source
-    from thread_home import require_ordinary
-    from thread_start import proven
-
-    sources, missing = _source_scope(conn, ledger, identity)
-    require_ordinary(conn, *sources)
-    native_only = False
-    for source, key, opening in missing:
-        if proven(conn, ledger, source, key, opening):
-            continue
-        if not (manual_source(conn, ledger.composite_stream, source, history=True) or closed_source(conn, source)):
-            raise ValueError("thread_public_append_unauthorized")
-        # This proof cannot unlock a public append reservation, even on the survivor.
-        native_only = True
-    _nonstanding_sources(conn, sources, checker)
-    return frozenset(sources), native_only
-
-
 def timeline_reader(conn, ledger, identity, auth):
     """Prove the whole audience once for this operator read. No proof is reused for sending."""
     thread_direct.operator(auth)
-    checker = getattr(ledger, "public_append_standing_checker", None)
-    sources = thread_registry.thread_source_ids(conn, identity)
-    if len(sources) > 1 and sources[0] == identity:
-        members, native_only = _combined_history(conn, ledger, identity, checker)
-    else:
-        _public_sources(conn, ledger, identity, checker, history=True)
-        members, native_only = {identity}, False
+    sources = _public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
+    # Only the survivor of a merge shows its members.
+    members = set(sources) if sources[0] == identity else {identity}
     absorbed = members - {identity}
     combined = len(members) > 1
 
@@ -550,7 +522,7 @@ def timeline_reader(conn, ledger, identity, auth):
         if len(links) != 1 or links[0][0] != "thread" or links[0][1] not in members:
             return None
         filed = links[0][1]
-        return _timeline_body(conn, filed, row, native_only=native_only or filed != identity,
+        return _timeline_body(conn, filed, row, native_only=filed != identity,
                               absorbed=absorbed if filed == identity else (), combined=combined)
 
     return read
@@ -558,13 +530,15 @@ def timeline_reader(conn, ledger, identity, auth):
 
 def _plus_history_source(conn, chat, birth):
     """Only the original generation contributes history. A newer seat can only veto the read."""
-    from thread_chat import _closed, manual_source, session_row
+    from thread_chat import _closed, session_row
 
     if old := _closed(conn, chat):
         return old if old["created_at"] == birth else None
-    # The desk change witnessed affirmative death before the original session row was replaced.
+    # The filer witnessed affirmative death before the original session row was replaced.
     # Generation history records database times in ms. The exact session birth is on the claim.
-    if not manual_source(conn, None, chat["thread_id"], history=True):
+    if not conn.execute("""SELECT 1 FROM v2_thread_filing_state
+            WHERE source='plus_change' AND subject_stream=? AND subject_id=?""",
+            (chat["stream_id"], chat["thread_id"])).fetchone():
         return None
     current, archived = session_row(conn, chat["stream_id"])
     if not current:

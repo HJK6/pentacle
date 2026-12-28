@@ -213,13 +213,11 @@ def _drop_source(conn, ledger, identity, actor, source):
     return found[0]
 
 
-def save(conn, ledger, identity, key, actor, generation, requested, facts, records, saved_at, *, closed_origin=None):
+def save(conn, ledger, identity, key, actor, generation, requested, facts, records, saved_at):
     """Save the batch's statements and return each point change's number.
 
     `facts` maps a change's index to its stored fact, new or unchanged.
     """
-    from thread_status import _closed_origin_source
-
     items, _, _, owner = fold_counted(conn, identity, records)
     points = {index: owner[fact["sequence"]] for index, fact in facts.items() if fact["sequence"] in owner}
     points.update((index, change["point"]) for index, change in enumerate(requested) if change["kind"] == "filing")
@@ -235,18 +233,10 @@ def save(conn, ledger, identity, key, actor, generation, requested, facts, recor
         if "home" in change:
             if "replaced_by" in known.get(number, {"replaced_by": None}):
                 raise ValueError("thread_point_unavailable")
-            if closed_origin is not None and any(
-                    _closed_origin_source(conn, ledger, identity, actor, closed_origin, _subject(source)) != source
-                    for source in items[number]["sources"]):
-                raise ValueError("thread_point_unavailable")
             home = change["home"]
             source = None
             if home["kind"] == "dropped":
                 source = _drop_source(conn, ledger, identity, actor, home["source"])
-                if closed_origin is not None:
-                    witness = _closed_origin_source(conn, ledger, identity, actor, closed_origin, _subject(source))
-                    if witness != source:
-                        raise ValueError("thread_point_drop_source_invalid")
                 home = {"kind": "dropped", "source": source}
             elif not _exists(conn, home["kind"], home["id"]):
                 raise ValueError("thread_point_home_not_found")
