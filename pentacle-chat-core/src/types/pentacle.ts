@@ -60,14 +60,14 @@ export interface PentacleSendAcceptance {
 // type.
 export interface ChatAttachment {
   key: string; // blob sha — the durable ref the client sends on the wire.
-  mime: string; // post HEIC→transcode: "image/jpeg" | "image/png".
+  mime: string; // Canonical image or managed file MIME.
   width?: number; // px, for bubble layout.
   height?: number; // px, for bubble layout.
   bytes?: number; // size after client-side compression.
   sha256?: string; // content hash (dedupe; local BlobStore parity).
   size?: number; // managed files and videos: stored bytes.
   filename?: string; // managed files and videos: the sender's file name.
-  upload_id?: string; // videos: "vid-" + 32 hex, the id on the Web host video route.
+  upload_id?: string; // documents: the daemon's upload record. Videos: "vid-" + 32 hex, the id on the Web host video route.
   duration_ms?: number; // videos: length.
   still?: ChatVideoStill; // videos: the JPEG still, loaded like any chat picture by its key.
 }
