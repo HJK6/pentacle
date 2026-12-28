@@ -339,6 +339,8 @@ def initialize_history_pair(conn) -> None:
     pair_id = row["pair_id"] if row else None
     archive = _open_archive(path, create=bool(row and not row["archive_ready"]))
     try:
+        # A kill while the file is made must leave no marker table without its row.
+        archive.execute("BEGIN")
         identity = _history_file_identity(path)
         if pair_id is None:
             marker = archive.execute("SELECT 1 FROM sqlite_master WHERE name='v2_receipt_route_archive'").fetchone()
