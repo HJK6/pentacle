@@ -480,7 +480,47 @@ async def test_one_card_per_asker_and_close_prevents_read(simulated, verb):
     assert (await j.question())["answer"]["selections"] == ["not_shown"]
     assert not (await j.redeem(challenge))["ok"] and not j.store.reads
     assert [r["outcome"] for r in await j.notify._db.call("secret_view_audit_rows")] == ["asked", "declined"]
+    row = (await j.notify._db.call("secret_view_audit_rows"))[-1]
+    assert row["credential_id"] == CREDENTIAL and row["key_fingerprint"] is None
+    assert CREDENTIAL not in json.dumps(response)
     assert (await j.ask(qid="q-second"))["type"] == "prompt.ask.ok"
+
+
+@pytest.mark.asyncio
+async def test_new_card_after_deadline_without_sweep(journey):
+    j = journey
+    await j.ask()
+    j.now += 599
+    assert (await j.ask(qid="q-next"))["type"] == "prompt.error"
+    j.now += 1
+    assert (await j.ask(qid="q-next"))["type"] == "prompt.ask.ok"
+    assert (await j.question())["state"] == "expired"
+    assert [r["outcome"] for r in await j.notify._db.call("secret_view_audit_rows")] == [
+        "asked", "expired", "asked"]
+    assert not j.store.reads
+
+
+@pytest.mark.asyncio
+async def test_late_store_result_cannot_release_or_retry(simulated, monkeypatch):
+    j = simulated
+    await j.ask()
+    monkeypatch.setattr(secret_reveal, "READ_TIMEOUT_SECONDS", 0.05, raising=False)
+    done = threading.Event()
+    def slow_read(path):
+        j.store.reads.append(path)
+        threading.Event().wait(0.35)
+        done.set()
+        return j.value
+
+    j.store.get_parameter = slow_read
+    reply = await j.redeem((await j.open())["challenge"])
+    released = reply["ok"] or "padded_value" in reply
+    assert not released
+    assert (await j.question())["answer"]["text"] == "Failed"
+    assert await asyncio.to_thread(done.wait, 2)
+    assert not (await j.open())["ok"] and j.store.reads == [PARAM]
+    assert [r["outcome"] for r in await j.notify._db.call("secret_view_audit_rows")] == [
+        "asked", "could_not_read"]
 
 
 @pytest.mark.asyncio
