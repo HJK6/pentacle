@@ -448,7 +448,9 @@ leads, with `unmatched: true` and the note "answer without a certain question"
 for an answer that belongs to no single message. A Chat text is there
 completely or not at all, so nothing of a hidden or protected run shows, also
 no opening words. The live Chat keeps showing its own transcript until it
-gives way. An answer that is also filed the ordinary way follows its tags and
+gives way. The title is the exception: without a chosen one it comes from the
+first message, so that first question can show in the title even if its run is
+hidden or protected. An answer that is also filed the ordinary way follows its tags and
 appears once. A message that the operator sent to a registered Chat is read in
 full by its admission stamp, also after that session has closed.
 
@@ -1311,6 +1313,7 @@ disabled, check `show` after reenabling and assign the successor explicitly.
 | `thread_transition_invalid` | A lead can be set only on an open thread. |
 | `thread_lead_seat_ineligible` | The seat is the front desk, the composite chat, unknown, closed, retired or a prepared transfer target. |
 | `thread_lead_handoff_in_flight` | The successor's proved predecessor is still active at its original generation. |
+| `thread_lead_being_replaced` | This agent is handing over, or it is closing or has a saved close. Choose the agent that takes over, or another one. Once a handoff has stopped for good and left the agent open, it can lead again. |
 | `thread_lead_seat_busy` | This stream already holds another thread at some generation. |
 | `thread_lead_successor_conflict` | Handoff stopped because the successor holds another thread. The earlier seat keeps its lead. |
 | `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park` and `finish` on that thread, because the daemon cannot identify the seat it named. No thread command repairs it. Turn off the `thread` kind to let handoffs and transfers run again, and report the damaged thread. |
@@ -1391,7 +1394,7 @@ continues. `thread lead set` and a host transfer assign the lead directly.
 | `thread_ledger_unauthorized` | The caller is not the operator, the bound desk or the living lead of this thread. |
 | `thread_replacement_pending` | A replacement of this thread is already running, or this message waits for its end. |
 | `thread_replacement_unchanged` | The living agent already has this selection. Its own request may keep it. |
-| `thread_replacement_unavailable` | The lead is the front desk, Home, a protected seat or an earlier run. |
+| `thread_replacement_unavailable` | The lead is the front desk, Home, a protected seat or an earlier run, or it asked for its own replacement and is no longer alive. The operator and the desk can still replace a dead agent. |
 | `thread_replacement_invalid` | The request is malformed, or the model of the current agent is unknown and none was given. |
 | `thread_replacement_busy` | The old agent did not end its turn in time. |
 | `thread_replacement_source_changed` | The name of the old agent belongs to another run now. That run is left alone. |

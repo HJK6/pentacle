@@ -56,8 +56,10 @@ proves neither acceptance nor cancellation.
 
 An agent that leads an open thread hands over only with `thread-ledger thread
 replace`. `spawn --handoff` refuses it before anything starts. That operation
-uses this same custody move after its successor has confirmed. If an agent gets a
-thread while its ordinary successor starts, the move stops and the desk decides.
+uses this same custody move after its successor has confirmed. Once an ordinary
+handoff has claimed its successor, its agent is given no thread: `thread lead
+set` refuses it with `thread_lead_being_replaced`. If it got one just before
+that, the move stops and the desk decides.
 Protected seats keep their own handoff. See
 [Replace a thread's agent](reference/thread-ledger.md#replace-a-threads-agent).
 

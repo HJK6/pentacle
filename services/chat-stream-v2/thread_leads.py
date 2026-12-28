@@ -1,5 +1,9 @@
 """Thread leads are derived from immutable events, including after a custody move."""
 
+from collections import Counter
+from contextlib import contextmanager
+import json
+
 from store_assistant_binding import _seat_conn
 from store_host_transfer import authority_state, transferred_seats
 import store_work_lanes
@@ -8,9 +12,9 @@ from thread_lifecycle import LEAD_RELEASE_EVENTS, STATE_EVENTS, scheduled_deferr
 
 
 class ThreadLeadError(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, reason=None):
         self.code = code
-        super().__init__(code)
+        super().__init__(f"{code}: {reason}" if reason else code)
 
 
 # Only a set that is still the last binding decision counts. Keep broken
@@ -85,6 +89,47 @@ def seat_active(conn, stream_id, generation):
             and authority_state(conn, stream_id, generation) is None)
 
 
+# The seats that a close is ending right now. A stopped daemon ends its closes with it.
+_closing = Counter()
+
+
+@contextmanager
+def closing(stream_id):
+    _closing[stream_id] += 1
+    try:
+        yield
+    finally:
+        _closing[stream_id] -= 1
+
+
+def may_take_thread(conn, stream_id, generation):
+    """Whoever sets a lead asks this in the same transaction. A run that is on its way out takes no thread.
+
+    Its handoff counts from the claim of the successor until it has ended without closing this run. An owed
+    close of an archived thread does not count: that close keeps an agent which has other work by then."""
+    import handoff
+    from store import SELF_CLOSE_INTENT_PREFIX
+
+    if _closing[stream_id] > 0 or conn.execute("SELECT 1 FROM kv WHERE k=?", (
+            SELF_CLOSE_INTENT_PREFIX + json.dumps([stream_id, generation]),)).fetchone():
+        return False
+    claim = conn.execute("""SELECT o.state,o.delivery_receipt,s.status FROM v2_handoff_successors h
+        LEFT JOIN v2_spawn_outcomes o USING(host,session_name) LEFT JOIN sessions s USING(host,session_name)
+        WHERE h.source_stream_id=? AND h.source_generation=?""", (stream_id, generation)).fetchone()
+    if not claim:
+        return True
+    receipt = json.loads(claim["delivery_receipt"] or "{}").get("handoff")
+    if receipt:
+        return not handoff.unfinished(receipt)
+    return claim["state"] in ("failed", "cancelled") and claim["status"] != "open"
+
+
+def require_may_take_thread(conn, stream_id, generation):
+    if not may_take_thread(conn, stream_id, generation):
+        raise ThreadLeadError("thread_lead_being_replaced", "This agent is being replaced or closed. "
+                              "Choose the agent that takes over, or another one.")
+
+
 def qualifies(conn, thread_id):
     lead = current_lead(conn, thread_id)
     return lead is not None and lead_may_read(conn, lead["stream_id"], lead["generation"], thread_id)
@@ -148,6 +193,7 @@ def _write(conn, thread_id, operation, stream_id, generation, previous, actor, a
 def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, actor_generation, *, handoff=False):
     from store_work_lanes import sync_accountable_staffing_conn, validate_accountable_staffing_conn
 
+    require_may_take_thread(conn, stream_id, generation)
     validate_accountable_staffing_conn(conn, thread_id, stream_id, generation)
     sequence = _write(conn, thread_id, "lead_set", stream_id, generation, previous, actor, actor_generation)
     # Restoring even the same lead must not collect inputs sent while it was detached.

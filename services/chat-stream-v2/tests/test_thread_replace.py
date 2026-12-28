@@ -14,7 +14,7 @@ import thread_replace as replace
 from _shared.spawn_profiles import catalog
 from sessions import VerbError
 from start_threads import StartThreads
-from store import Store
+from store import SELF_CLOSE_INTENT_PREFIX, Store
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
 from test_thread_account_handoff import PromptPane, named_accounts
 from test_thread_direct import install_transcript, native_event
@@ -340,6 +340,10 @@ async def as_lead(h, tid, agent, key="own-1", **fields):
     return await rpc(h, replace.REPLACE, seat(h, agent["stream_id"]), request_id=key, thread_id=tid, **fields)
 
 
+async def selected(h, stream):
+    await h.store.update_session(*stream.split(":"), effective_model=choice()["model"], effective_effort=choice()["effort"])
+
+
 async def hand_over(h, client, source, key="cli", **fields):
     reply = await client.rpc("spawn", schema="SpawnRequestV2", request_id=key, idempotency_key=key, handoff=True,
                             handoff_from_stream_id=source, **dict(dict(initial_prompt="Finish the open map."), **fields), **choice())
@@ -423,6 +427,28 @@ def test_only_the_living_lead_replaces_itself(tmp_path, monkeypatch, caller):
     journey(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("way", ["direct", "scheduled"])
+def test_a_dead_lead_does_not_replace_itself(tmp_path, monkeypatch, way):
+    async def body(h, client, pane, filing, tid, lead):
+        # The mirror has seen the pane end. The session is still open until the reconciler closes it.
+        await h.store.update_session(*lead["stream_id"].split(":"), pane_status="pane_dead")
+        assert (await h.store.fetch_session(*lead["stream_id"].split(":")))["status"] == "open"
+        with pytest.raises(VerbError, match="thread_replacement_unavailable"):
+            if way == "direct":
+                await as_lead(h, tid, lead)
+            else:
+                auth = dict(seat(h, lead["stream_id"]), service_authenticated=True, service_actor="daemon:scheduler")
+                await h.server.spawnctl.thread_gate.planned(dict(
+                    type="spawn", request_id="fire", idempotency_key="plan-1", handoff=True,
+                    handoff_from_stream_id=lead["stream_id"], _auth_context=auth, **choice()))
+        assert pane.created == 1 and (await row(h, tid))["state"] is None
+        # The operator and the desk still replace it.
+        assert (await ask(client, tid, lead, target=target()))["replacement"]["state"] == "pausing"
+        await reach(h, tid, "confirming")
+
+    journey(tmp_path, monkeypatch, body)
+
+
 def test_a_thread_has_one_way_to_a_new_agent(tmp_path, monkeypatch):
     async def body(h, client, pane, filing, tid, lead):
         for prompt in ("Finish the open map.", None):
@@ -432,17 +458,17 @@ def test_a_thread_has_one_way_to_a_new_agent(tmp_path, monkeypatch):
         assert pane.created == 1 and (await show(client, tid))["lead"] == lead
         assert (await row(h, tid))["state"] is None
 
-        # An agent without a thread hands off as before, unless it gets a thread while its successor starts.
+        # An agent without a thread hands off as before, unless it gets a thread just before its successor is claimed.
         gate = h.server.spawnctl.thread_gate
-        await h.store.update_session(*SEAT_B.split(":"), effective_model=choice()["model"], effective_effort=choice()["effort"])
-        decided = gate.decided
+        await selected(h, SEAT_B)
+        first_input = gate.first_input
 
-        async def gets_a_thread(receipt):
-            result = await decided(receipt)
+        async def gets_a_thread(*args):
+            result = await first_input(*args)
             await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
             return result
 
-        monkeypatch.setattr(gate, "decided", gets_a_thread)
+        monkeypatch.setattr(gate, "first_input", gets_a_thread)
         reply = await hand_over(h, client, SEAT_B, "late")
         assert (await show(client, tid))["lead"] == dict(stream_id=SEAT_B, generation=h.gen[SEAT_B]), reply
         assert (await h.store.fetch_session(*SEAT_B.split(":")))["status"] == "open"
@@ -450,9 +476,114 @@ def test_a_thread_has_one_way_to_a_new_agent(tmp_path, monkeypatch):
     journey(tmp_path, monkeypatch, body)
 
 
+async def refuses_a_thread(h, tid, stream):
+    with pytest.raises(ValueError, match="^thread_lead_being_replaced: This agent is being replaced or closed"):
+        await command(h, "lead.set", tid, stream=stream, caller=seat(h, SEAT_A))
+
+
+@pytest.mark.parametrize("moment", ["started", "lanes-moved", "closing"])
+def test_a_run_that_hands_off_takes_no_thread(tmp_path, monkeypatch, moment):
+    async def body(h, client, pane, filing, tid, lead):
+        await selected(h, SEAT_B)
+        asked = []
+
+        def then_assign(owner, name, *, before=False):
+            step = getattr(owner, name)
+
+            async def run(*args, **kwargs):
+                result = None if before else await step(*args, **kwargs)
+                if not kwargs.get("check_only") and (name != "mark_closed" or args[1] == SEAT_B.split(":")[1]):
+                    await refuses_a_thread(h, tid, SEAT_B)
+                    asked.append(name)
+                return await step(*args, **kwargs) if before else result
+
+            monkeypatch.setattr(owner, name, run)
+
+        then_assign(*{"started": (h.server.spawnctl.thread_gate, "decided"), "lanes-moved": (h.store, "work_lane_handoff"),
+                      "closing": (h.store, "mark_closed")}[moment], before=moment == "closing")
+        reply = await hand_over(h, client, SEAT_B)
+        assert reply["type"] == "spawn.ok" and asked, reply
+        assert (await h.store.fetch_session(*SEAT_B.split(":")))["close_kind"] == "handed_off"
+        assert (await show(client, tid))["lead"] == lead
+        # The agent that took over is an ordinary agent.
+        await command(h, "lead.set", tid, stream=reply["stream_id"], caller=seat(h, SEAT_A))
+        assert (await show(client, tid))["lead"]["stream_id"] == reply["stream_id"]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_a_run_whose_handoff_stopped_can_take_a_thread(tmp_path, monkeypatch):
+    async def body(h, client, pane, filing, tid, lead):
+        await selected(h, SEAT_B)
+
+        async def stopped(*args, **kwargs):
+            raise handoff.Stop("handoff_owner_changed")
+
+        monkeypatch.setattr(h.store, "transfer_watch_custody", stopped)
+        reply = await hand_over(h, client, SEAT_B)
+        outcome = await h.store.get_spawn_outcome(*reply["stream_id"].split(":"))
+        assert outcome["delivery_receipt"]["handoff"]["recovery"] == "manual", outcome
+        await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
+        assert (await show(client, tid))["lead"]["stream_id"] == SEAT_B
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("close", ["checked", "running", "saved"])
+def test_a_closing_run_takes_no_thread(tmp_path, monkeypatch, close):
+    async def body(h, client, pane, filing, tid, lead):
+        run = [SEAT_B, h.gen[SEAT_B]]
+        if close != "saved":
+            mark_closed, asked = h.store.mark_closed, []
+
+            async def last_check(row):
+                if close == "checked":
+                    await refuses_a_thread(h, tid, SEAT_B)
+                    asked.append(row)
+
+            async def ending(*args, **kwargs):
+                if close == "running":
+                    await refuses_a_thread(h, tid, SEAT_B)
+                    asked.append(args)
+                return await mark_closed(*args, **kwargs)
+
+            monkeypatch.setattr(h.store, "mark_closed", ending)
+            await h.sessions.close(*SEAT_B.split(":"), "done", expected_generation=run[1], admission_guard=last_check)
+            assert asked and (await show(client, tid))["lead"] == lead
+            return
+        key = SELF_CLOSE_INTENT_PREFIX + json.dumps(run)
+        await h.store.put(key, "{}")
+        await refuses_a_thread(h, tid, SEAT_B)
+        await h.store.settle_self_close_intent(key, "{}")
+        await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
+        assert (await show(client, tid))["lead"]["stream_id"] == SEAT_B
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_a_new_agent_that_hands_off_itself_takes_no_thread(tmp_path, monkeypatch):
+    async def body(h, client, pane, filing, tid, lead):
+        await ask(client, tid, lead)
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+
+        def claimed(conn):
+            with conn:
+                conn.execute("""INSERT INTO v2_handoff_successors (source_stream_id,source_generation,host,session_name,
+                    successor_generation,request_id,idempotency_key,claimed_at) VALUES (?,?,?,'next','n','r','k',0)""",
+                    (*fresh.values(), HOST))
+        await h.ledger.write(claimed)
+        await pane.reply()
+        assert (await reach(h, tid, "recovery"))["error"] == "thread_lead_being_replaced"
+        assert (await show(client, tid))["lead"] == lead
+        assert (await h.store.fetch_session(*lead["stream_id"].split(":")))["status"] == "open"
+
+    journey(tmp_path, monkeypatch, body)
+
+
 def test_an_agent_without_a_thread_hands_off_as_before(tmp_path, monkeypatch):
     async def body(h, client, pane, filing, tid, lead):
-        await h.store.update_session(*SEAT_B.split(":"), effective_model=choice()["model"], effective_effort=choice()["effort"])
+        await selected(h, SEAT_B)
         reply = await hand_over(h, client, SEAT_B)
         assert reply["type"] == "spawn.ok" and "thread confirm" not in pane.handoff, reply
         assert (await h.store.fetch_session(*SEAT_B.split(":")))["close_kind"] == "handed_off"
@@ -835,6 +966,34 @@ def test_an_unconfirmed_start_stays_with_the_desk_until_its_agent_is_closed(tmp_
         await reach(h, tid, "confirming")
         await pane.reply()
         await reach(h, tid, "complete")
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_an_agent_that_kept_its_thread_in_recovery_can_be_replaced_again(tmp_path, monkeypatch):
+    async def body(h, client, pane, filing, tid, lead):
+        close = h.sessions._close_locked
+
+        async def stuck(host, name, *args, **kwargs):
+            if f"{host}:{name}" != lead["stream_id"]:
+                return dict(failed=True, reason="pane_process_unkillable")
+            return await close(host, name, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.sessions, "_close_locked", stuck)
+            patch.setattr(replace, "ANSWER_LIMIT", timedelta(seconds=1))
+            patch.setattr(replace, "MOVE_LIMIT", timedelta(seconds=1))
+            await ask(client, tid, lead)
+            await reach(h, tid, "recovery")
+        fresh = await successor(h, tid)
+        await h.sessions.close(*fresh["stream_id"].split(":"), "desk", expected_generation=fresh["generation"])
+        await stop_worker(h)
+        await replace.tick(h.ledger)
+        await reach(h, tid, "failed")
+        await command(h, "lead.clear", tid, caller=seat(h, SEAT_A))
+        await command(h, "lead.set", tid, stream=lead["stream_id"], caller=seat(h, SEAT_A))
+        await ask(client, tid, lead, key="replace-2")
+        await reach(h, tid, "confirming")
 
     journey(tmp_path, monkeypatch, body)
 

@@ -150,6 +150,8 @@ def _fail(conn, row, error):
     """Only with the replacement absent or proven closed. The thread never left its lead."""
     if not _move(conn, row, "failed", error=error, settled_at=tags.timestamp()):
         return
+    if (claim := _claim(conn, row)) and claim["status"] == "closed":
+        _release(conn, row, claim["host"], claim["session_name"])
     if row["actor"] == row["source_stream"] and _alive(conn, _source(row)):
         _notify(conn, row, (row["source_stream"], row["source_generation"]), "kept",
                 f"Your replacement on thread {row['thread_id']} failed ({error}). "
@@ -257,7 +259,10 @@ def _admit(conn, ledger, args, auth, key, digest):
     if not seat or seat["session_generation"] != source["generation"] or not _replaceable(conn, ledger, seat):
         raise ValueError("thread_replacement_unavailable")
     target = _target(seat, args["target"])
-    if actor != source["stream_id"] and _alive(conn, source) and _unchanged(seat, target):
+    if actor == source["stream_id"]:
+        if not _alive(conn, source):
+            raise ValueError("thread_replacement_unavailable")  # The operator and the desk replace a dead agent.
+    elif _alive(conn, source) and _unchanged(seat, target):
         raise ValueError("thread_replacement_unchanged")
     operation, now = uuid.uuid4().hex, datetime.now(timezone.utc)
     conn.execute("""INSERT INTO v2_thread_replacements
@@ -700,7 +705,8 @@ def _settle(conn, row):
                     f"Read the whole conversation with {_whole(row['thread_id'])} "
                     f"and its status with agent-orch thread-ledger thread status {row['thread_id']} --json")
         return True
-    if lead == source and _alive(conn, source) and not _alive(conn, successor):
+    claim = _claim(conn, row)
+    if lead == source and _alive(conn, source) and (not claim or claim["status"] == "closed"):
         _fail(conn, row, row["error"] or "thread_replacement_failed")
         return True
     if lead not in (source, successor) and lead and _alive(conn, lead):

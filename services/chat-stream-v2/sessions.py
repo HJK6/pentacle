@@ -13,6 +13,7 @@ from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import wraps
 from typing import Any, Awaitable, Callable
 
 import prockill
@@ -22,6 +23,16 @@ from mirror import _extract_live_state, _provider_from_session_name
 from v2_runtime import iso_now
 from session_summary import (MESSAGE_SUMMARY_FIELDS, TOOL_SUMMARY_FIELDS, apply_message_summary, apply_tool_summary,
                              event_timestamp_epoch as _event_timestamp_epoch)
+
+def _closing_seat(close):
+    """While a close runs, its seat is given no thread."""
+    @wraps(close)
+    async def run(self, host, session_name, *args, **kwargs):
+        import thread_leads
+        with thread_leads.closing(f"{host}:{session_name}"):
+            return await close(self, host, session_name, *args, **kwargs)
+    return run
+
 
 def public_usage(value: object) -> object:
     """Remove account binding from an outward usage snapshot."""
@@ -1882,6 +1893,7 @@ class Sessions:
         if self.hooks.close_blocked is not None and await self.hooks.close_blocked(sid):
             raise VerbError("thread_receiver_pending", "Waiting for receiver confirmation")
 
+    @_closing_seat
     async def close(
         self,
         host: str,
@@ -2085,6 +2097,7 @@ class Sessions:
             operator_override=operator_override,
         )
 
+    @_closing_seat
     async def _close_locked(
         self,
         host: str,
