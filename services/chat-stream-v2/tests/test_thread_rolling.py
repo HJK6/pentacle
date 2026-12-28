@@ -93,6 +93,27 @@ async def test_finish_on_placement_with_existing_authority_and_one_milestone(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["confirming", "recovery"])
+async def test_no_review_ends_a_thread_that_is_changing_its_agent(tmp_path, stage):
+    async with live(tmp_path) as h:
+        card = await suggest(h)
+
+        def changing(conn):
+            with conn:
+                conn.execute("""INSERT INTO v2_thread_replacements (operation_id,thread_id,actor,request_id,payload_hash,
+                    spawn_key,source_stream,source_generation,state,started_at,deadline)
+                    VALUES ('change',?,'daemon','change','','change','old','one',?,?,?)""",
+                    (h.thread, stage, tags.timestamp(), tags.timestamp()))
+        await h.ledger.write(changing)
+        assert "proposal" not in await state(h)
+        with pytest.raises(ValueError, match="thread_revision_conflict"):
+            await send(h, tap(card))
+        with pytest.raises(ValueError, match="thread_replacement_pending"):
+            await reviewed(h, h.desk, review=FINISH)
+        assert (await show(h))["state"] == "open"
+
+
+@pytest.mark.asyncio
 async def test_explicit_preview_dismiss_recover_and_replay(tmp_path):
     async with live(tmp_path) as h:
         card = await suggest(h)

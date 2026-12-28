@@ -9,6 +9,7 @@ import sqlite3
 
 import thread_leads as leads
 import thread_registry as registry
+import thread_replace
 import thread_start
 import thread_tags as tags
 from thread_direct import audience
@@ -56,14 +57,6 @@ def initialize(conn):
         CHECK((lead_stream_id IS NULL) = (lead_generation IS NULL)))""")
 
 
-def _replacement(conn, thread, check):
-    try:
-        import thread_replace
-    except ImportError:
-        return None
-    return getattr(thread_replace, check)(conn, thread)
-
-
 def advertise(conn, ledger, item, auth):
     """Offer the request only where it can be admitted. Admission checks everything again."""
     try:
@@ -73,7 +66,7 @@ def advertise(conn, ledger, item, auth):
     except ValueError:
         return
     if (item["state"] == "finished" or item.get("merged_into") or audience(conn, item["thread_id"]) is not None
-            or _replacement(conn, item["thread_id"], "pending")):
+            or thread_replace.pending(conn, item["thread_id"])):
         return
     item["archive_protocol"] = PROTOCOL
 
@@ -105,7 +98,7 @@ async def request(ledger, args, auth):
             raise ValueError("thread_ledger_unauthorized")
         if audience(conn, thread) is not None:
             raise ValueError("thread_direct_unauthorized")
-        _replacement(conn, thread, "guard")
+        thread_replace.guard(conn, thread)
         if leads.current_lead(conn, thread) != lead:
             raise ValueError("thread_revision_conflict")
         if held not in (None, OTHER_WORK):

@@ -16,6 +16,7 @@ import thread_tags as tags
 import thread_direct
 import thread_public_append
 import thread_composite
+import thread_replace
 import thread_turn_boundary
 import thread_turns
 from receipt_proof import find_bound_event
@@ -546,6 +547,7 @@ def _file_reply(conn, row, decision, ledger=None):
 class ThreadLedgerFiling:
     def __init__(self, ledger, *, delivery_sources=None, clock=time.monotonic):
         self.ledger = ledger
+        ledger.filing = self
         self.clock = clock
         self.delivery_sources = delivery_sources or delivery.SourceJoins()
         self.delivery_filing = delivery.DeliveryFiling(ledger)
@@ -1064,6 +1066,10 @@ class ThreadLedgerFiling:
                 await thread_turns.tick(self.ledger)
             except Exception:
                 log.exception("subsystem=thread_filing source=turns action=page_failed")
+            try:
+                await thread_replace.tick(self.ledger)
+            except Exception:
+                log.exception("subsystem=thread_filing source=replacements action=page_failed")
             try:
                 await self._ask_chat_changes()
             except Exception:

@@ -12,6 +12,7 @@ from store_work_lanes import _validate_chat_pointer_conn
 import thread_direct
 import thread_leads
 import thread_record
+import thread_replace
 import thread_resume
 import thread_registry as registry
 import thread_start
@@ -487,7 +488,8 @@ def include_recent_activity(conn, items, sessions):
 
 def advertise(conn, item):
     """Only the registered generation can open the native Chat surface."""
-    if item["state"] != "open" or item.get("merged_into") or not item["lead_qualifies"]:
+    if (item["state"] != "open" or item.get("merged_into") or not item["lead_qualifies"]
+            or thread_replace.pending(conn, item["thread_id"])):
         return
     lead = item["lead"]
     if receipt_target(conn, lead["stream_id"], lead["generation"]) == item["thread_id"]:
@@ -653,8 +655,16 @@ def send_binding(conn, stream, generation=None, *, actor=None):
     return dict(assignment, thread_id=identity, parent=row["parent"], registration=row["spawn_key"])
 
 
+def input_binding(conn, stream, generation=None, *, actor=None):
+    """The binding for new input, which waits on the thread while its agent changes. Answers are still filed."""
+    binding = send_binding(conn, stream, generation, actor=actor)
+    if binding and thread_replace.pending(conn, binding["thread_id"]):
+        raise ValueError("thread_chat_stale")
+    return binding
+
+
 def verify_binding(conn, stream, original, actor):
-    if send_binding(conn, stream, actor=actor) != original:
+    if input_binding(conn, stream, actor=actor) != original:
         raise ValueError("thread_chat_stale")
 
 
@@ -679,7 +689,7 @@ async def ingress(store, stream, actor, generation=None, expected=None):
 
     try:
         binding = await store.read_feature(
-            lambda c: send_binding(c, stream, generation or (expected or {}).get("generation"), actor=actor))
+            lambda c: input_binding(c, stream, generation or (expected or {}).get("generation"), actor=actor))
         # Without a registration the session is an ordinary Chat, which this message was not written for.
         if expected and (binding is None or any(binding[key] != value for key, value in expected.items())):
             raise ValueError("thread_chat_stale")

@@ -73,8 +73,8 @@ def _register(conn, principal, intent, now):
             now,
         ),
     )
-    from thread_chat import send_binding
-    binding = send_binding(conn, intent["origin_stream_id"], intent["origin_generation"])
+    from thread_chat import input_binding
+    binding = input_binding(conn, intent["origin_stream_id"], intent["origin_generation"])
     if binding:
         conn.execute("UPDATE voice_operations SET data=? WHERE principal=? AND operation_id=?",
                      (json.dumps({"chat_assignment": binding}), principal, intent["operation_id"]))

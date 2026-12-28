@@ -60,6 +60,7 @@ import thread_source_audit
 import thread_tags as tags
 import thread_archive
 import thread_turns
+import thread_replace
 import thread_work
 import thread_status
 import thread_status_enforcement
@@ -71,12 +72,12 @@ ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "bri
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
            | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS | thread_status.ACTIONS
            | {thread_archive.ARCHIVE, thread_review.PLACE, thread_review.DUE, thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
-               thread_rolling.ANSWER, thread_home_route.READ, thread_home_route.TAKE_BACK,
+               *thread_replace.ACTIONS, thread_rolling.ANSWER, thread_home_route.READ, thread_home_route.TAKE_BACK,
                *message_summaries.ACTIONS, "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status", thread_labels.READ})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {thread_status.UPDATE}
           | {thread_archive.ARCHIVE, thread_review.PLACE, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
-              thread_rolling.ANSWER, thread_home_route.TAKE_BACK,
+              *thread_replace.ACTIONS, thread_rolling.ANSWER, thread_home_route.TAKE_BACK,
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 RELABELS = frozenset({"thread.rename", "thread.file"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
@@ -879,6 +880,8 @@ class ThreadLedger:
         self._local_parent = None
         self.questions_path = None
         self.shadow = shadow
+        #: ThreadLedgerFiling, which sets itself here.
+        self.filing = None
         self.memory_root, _ = _resolve_specs_memory_root()
         self._ready = asyncio.Event()
         #: Phone push for a finished thread. Only the primary assistant's ledger gets one.
@@ -1172,6 +1175,7 @@ class ThreadLedger:
                 thread_reconciliation.initialize(conn)
                 thread_chat.initialize(conn)
                 thread_turns.initialize(conn)
+                thread_replace.initialize(conn)
                 thread_public_append.initialize(conn)
                 organization.initialize(conn)
                 thread_archive.initialize(conn)
@@ -1365,6 +1369,8 @@ class ThreadLedger:
         item["append_target"] = thread_public_append.append_target(conn, self, item, auth)
         if protocol == thread_record.PROTOCOL:
             thread_record.advertise(conn, self, item, auth)
+            if item.get("pending_protocol"):
+                thread_replace.advertise(conn, item)
 
     async def read_brief_facts(self, target, auth, now):
         from thread_brief import read_sections
@@ -1421,6 +1427,8 @@ class ThreadLedger:
             raise ValueError("thread_composite_unavailable")
         if action == thread_archive.ARCHIVE:
             return await thread_archive.request(self, args, auth)
+        if action in thread_replace.ACTIONS:
+            return await thread_replace.request(self, action, args, auth)
         if action == thread_start.START:
             return await thread_start.admit(self, args, auth)
         if action == thread_record.APPEND:
@@ -1604,6 +1612,8 @@ class ThreadLedger:
                     _require_lead(conn, actor, generation, args.get("thread_id"))
                 if (releasing or splitting) and isinstance(identity, str) and current_binding(conn) != (lead, scope):
                     raise ValueError("thread_revision_conflict")
+                if releasing or splitting:
+                    thread_replace.guard(conn, identity, args.get("survivor_id"), assigning=action == "thread.lead.set")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 if action == "thread.list" and args.get("overview") is True and args.get("include_context") is True:
                     overview = organization.overview(conn, self.composite_stream, args.get("state"), actor,

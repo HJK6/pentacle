@@ -12,6 +12,7 @@ import json
 import thread_turn_boundary as boundary
 import thread_direct
 import thread_registry
+import thread_replace
 import thread_tags as tags
 from store_assistant_binding import _seat_conn
 
@@ -403,7 +404,7 @@ def _eligible_lead(conn, ledger, current):
     if current["state"] != "open" or current.get("merged_into") is not None:
         raise ValueError("thread_transition_invalid")
     lead = current.get("lead")
-    if not lead or not current.get("lead_qualifies"):
+    if not lead or not current.get("lead_qualifies") or thread_replace.pending(conn, current["thread_id"]):
         raise ValueError("thread_public_append_stale_lead")
     if lead["stream_id"].partition(":")[0] != getattr(ledger.server, "local_host", None):
         raise ValueError("thread_public_append_remote_deferred")
