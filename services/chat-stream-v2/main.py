@@ -490,6 +490,23 @@ def stop_requester(server: Server, stop: asyncio.Future) -> Callable[..., None]:
     return _request_stop
 
 
+async def open_store(store, stop: asyncio.Future) -> None:
+    """Wait for a slow open, because exiting only makes launchd open the same store again.
+
+    The wait goes in short turns on the same worker, so a stop ends it well inside the
+    time launchd allows and no executor thread outlives the daemon."""
+    deadline = time.monotonic() + STORE_OPEN_TIMEOUT_S
+    while True:
+        try:
+            return await asyncio.to_thread(store.start, STORE_OPEN_TURN_S)
+        except TimeoutError:
+            if stop.done():
+                log.warning("stop requested while the store was opening")
+                raise
+            if time.monotonic() >= deadline:
+                raise
+
+
 def open_spawn_gate(server: Server) -> None:
     """Boot's one spawn-gate opening, which a requested stop overrides."""
     if not server.stopping:
@@ -1510,7 +1527,7 @@ async def run(args: argparse.Namespace) -> int:
     #    (never error); `hello`'s snapshot tolerates an unopened store.
     watchdog.start(asyncio.get_running_loop())
     startup_phase_started = time.monotonic()
-    store.start()
+    await open_store(store, stop)
     await server.thread_ledger.initialize()
     # Bind evidence and notice guards while schedule verbs are still gated.
     if store.schedule_schema_health == "ok":
@@ -1799,6 +1816,9 @@ async def run(args: argparse.Namespace) -> int:
 
 #: How much earlier than its shutdown step Server.close's own waits must end.
 SERVER_CLOSE_MARGIN_S = 0.1
+#: A cold open of a large store reads for tens of seconds on a busy disk.
+STORE_OPEN_TIMEOUT_S = 120.0
+STORE_OPEN_TURN_S = 1.0
 #: How long shutdown lets admitted input finish before stopping anything else.
 SHUTDOWN_INPUT_DRAIN_S = 5.0
 

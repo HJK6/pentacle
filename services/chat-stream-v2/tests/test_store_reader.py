@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 import sqlite3
 import threading
+import time
 
 import pytest
 
@@ -555,6 +556,37 @@ async def test_feature_read_deadline_defaults_to_five_seconds_and_cannot_be_loos
     finally:
         release.set()
     assert await db.read_feature(lambda conn: "next") == "next"
+
+
+@pytest.mark.parametrize("ends_after_deadline", [True, False])
+async def test_feature_timeout_reports_the_reader_state_at_the_deadline(db, ends_after_deadline):
+    """The loop is held past both moments, so the caller always looks after the callback ended."""
+    ended = threading.Event()
+
+    def probe(conn):
+        time.sleep(0.4 if ends_after_deadline else 0.05)
+        ended.set()
+
+    task = asyncio.create_task(db.read_feature(probe, deadline_s=0.2))
+    await asyncio.sleep(0)
+    assert ended.wait(10)
+    time.sleep(0.05 if ends_after_deadline else 0.4)
+    with pytest.raises(store_module.FeatureReadTimeout) as raised:
+        await task
+    assert raised.value.running is ends_after_deadline
+
+
+async def test_queued_feature_timeout_is_not_running(db):
+    entered, release, pause = rendezvous()
+    blocker = asyncio.create_task(db.read_feature(lambda conn: pause()))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        with pytest.raises(store_module.FeatureReadTimeout) as raised:
+            await db.read_feature(lambda conn: pytest.fail("expired read ran"), deadline_s=0.05)
+        assert raised.value.running is False
+    finally:
+        release.set()
+    await blocker
 
 
 async def test_stop_after_a_running_feature_read_timed_out(db):

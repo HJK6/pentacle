@@ -145,6 +145,114 @@ async def test_ledger_read_labels_distinguish_list_views_and_merge_preview(tmp_p
                        for fn, name, slow in calls if fn == "confirm_previews")
 
 
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+def test_running_reply_probe_defers_one_writer_pass(tmp_path, monkeypatch, restart, late):
+    async def body(h):
+        now = datetime.fromisoformat("2026-01-02T01:00:00Z")
+
+        def seed(conn):
+            with conn:
+                initialize_start(conn)
+                for n in range(1, 5):
+                    insert_receipt(conn, n)
+        await h.store.submit(seed)
+        filing = thread_filing.ThreadLedgerFiling(h.ledger)
+        await filing._ask_source("receipts")
+        writer = "ThreadLedgerFiling._ask_replies.locals.write"
+        read = h.store.read_feature
+        decide = filing._replies_decision
+
+        async def short_read(fn, *, slow):
+            return await read(fn, slow=slow, deadline_s=0.25)
+
+        async def delayed_probe(*, late=False):
+            entered, release = threading.Event(), threading.Event()
+
+            async def finished_before_handling(fn, *, slow):
+                # The probe is still working at its deadline and done before the caller looks.
+                try:
+                    return await short_read(fn, slow=slow)
+                except FeatureReadTimeout:
+                    release.set()
+                    await read(lambda conn: None, slow=True)
+                    raise
+
+            def delayed(*args, **kwargs):
+                if kwargs.get("probe"):
+                    entered.set()
+                    assert release.wait(5)
+                return decide(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(filing, "_replies_decision", delayed)
+                patch.setattr(h.store, "read_feature", finished_before_handling if late else short_read)
+                try:
+                    count = await filing._ask_replies(now)
+                    assert entered.is_set()
+                    return count
+                finally:
+                    release.set()
+                    await read(lambda conn: None, slow=True)
+
+        monkeypatch.setattr(thread_filing, "PAGE_SIZE", 1)
+        assert await filing._ask_replies(now) == 1
+        start, end, rest = filing.reply_start, filing.reply_end, filing.reply_rest.copy()
+        assert start[1] == "request-1" and end[1] == "request-4" and start in rest
+        assert await delayed_probe(late=late) == 0
+        assert writer not in _ledger_ops(h.store.call_diag)
+        assert (filing.reply_start, filing.reply_end, filing.reply_rest) == (start, end, rest)
+
+        expired = datetime.fromisoformat("2026-01-03T06:00:00Z")
+
+        def waiting(conn):
+            return [row[0] for row in conn.execute("""SELECT subject_id FROM v2_thread_filing_state
+                WHERE reply_state='waiting' ORDER BY subject_id""")]
+
+        requests = [f"request-{n}" for n in range(1, 5)]
+        assert await h.store.submit(waiting) == requests
+        if restart:
+            assert h.store.stop()
+            reopened = Store(str(tmp_path / "store.db"))
+            reopened.start()
+            try:
+                ledger = thread_ledger.ThreadLedger(reopened, h.composite)
+                await ledger.initialize()
+                fresh = thread_filing.ThreadLedgerFiling(ledger)
+                for n in range(4):
+                    assert await fresh._ask_replies(expired) == 1
+                    assert await reopened.submit(waiting) == requests[n + 1:]
+            finally:
+                reopened.stop()
+                h.store.start()
+            return
+
+        assert await filing._ask_replies(now) == 1
+        assert filing.reply_start[1] == "request-2"
+        assert writer not in _ledger_ops(h.store.call_diag)
+        # The next page gets one deferral, then the writer must decide it.
+        now = expired
+        assert await delayed_probe(late=late) == 0
+        assert filing.reply_start[1] == "request-2"
+        assert await delayed_probe(late=late) == 1
+        assert _ledger_ops(h.store.call_diag)[writer] == 1
+        assert await h.store.submit(waiting) == ["request-1", "request-2", "request-4"]
+        assert await delayed_probe(late=late) == 0
+        assert await filing._ask_replies(now) == 1
+        assert await h.store.submit(waiting) == ["request-1", "request-2"]
+        # A timeout before the callback starts must still take the writer immediately.
+        async def queued(fn, *, slow):
+            raise FeatureReadTimeout("queued")
+
+        monkeypatch.setattr(h.store, "read_feature", queued)
+        assert await filing._ask_replies(now) == 1
+        assert await h.store.submit(waiting) == ["request-2"]
+        assert await filing._ask_replies(now) == 1
+        assert await h.store.submit(waiting) == []
+
+    run(tmp_path, body)
+
+
 def test_reply_round_advances_without_writes_and_resets(monkeypatch, tmp_path):
     async def body(h):
         now = datetime.fromisoformat("2026-01-02T01:00:00Z")

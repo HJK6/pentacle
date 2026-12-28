@@ -3064,6 +3064,12 @@ SPAWN_CANCELLATION_REQUEST_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS v2_spawn_cancellations_request "
     "ON v2_spawn_cancellations (host, request_id) WHERE request_id != ''"
 )
+# Each start repeats the outcome->cancellation backfill. Without this index it reads
+# every past spawn, which outlasts the start limit when those pages are not cached.
+SPAWN_OUTCOME_CANCELLED_INDEX_DDL = (
+    "CREATE INDEX IF NOT EXISTS v2_spawn_outcomes_cancelled "
+    "ON v2_spawn_outcomes (host, session_name) WHERE state='cancelled'"
+)
 # Explicit column list for the outcome->cancellation backfill: the cancellation
 # table has one extra column (nonce), so `SELECT *` no longer aligns.
 _SPAWN_OUTCOME_COLUMNS = (
@@ -3410,6 +3416,8 @@ FEATURE_READ_DEADLINE_S = 5.0
 
 class FeatureReadTimeout(TimeoutError):
     """A feature read passed its deadline; its caller handles it as a reader error."""
+    #: Whether the callback was executing at the deadline, however late the caller looks.
+    running = False
 
 
 def _materialize_history_result(result):
@@ -3743,6 +3751,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "ON v2_spawn_cancellations (host, session_name, COALESCE(request_id, ''))"
             )
             conn.execute(SPAWN_CANCELLATION_REQUEST_INDEX_DDL)
+            conn.execute(SPAWN_OUTCOME_CANCELLED_INDEX_DDL)
             conn.execute(
                 f"INSERT OR IGNORE INTO v2_spawn_cancellations ({_SPAWN_OUTCOME_COLUMNS}, nonce) "
                 f"SELECT {_SPAWN_OUTCOME_COLUMNS}, NULL FROM v2_spawn_outcomes "
@@ -4286,15 +4295,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
-        operation, started = fn, []
+        operation, started, finished = fn, [], []
 
         # Always wrapped, so a timed-out caller knows whether its callback started.
         @wraps(operation)
         def fn(conn):
-            started.append(True)
-            if actor is not None:
-                host_transfer.require_active(conn, *actor)
-            return operation(conn)
+            started.append(time.monotonic())
+            try:
+                if actor is not None:
+                    host_transfer.require_active(conn, *actor)
+                return operation(conn)
+            finally:
+                finished.append(time.monotonic())
         try:
             async with asyncio.timeout(deadline_s):
                 return await self._read(reader, fn, deadline=submitted + deadline_s, fenced=True)
@@ -4311,7 +4323,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 log.warning("feature read timed out: %s %s after %.3f s; reader running %s",
                             store_call_diag.call_name(fn), "running" if ran else "queued",
                             time.monotonic() - submitted, running)
-            raise FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline") from None
+            expired = FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline")
+            at = submitted + deadline_s
+            expired.running = ran and started[0] < at and not (finished and finished[0] < at)
+            raise expired from None
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None,
                            only_idle: bool = False) -> Any:

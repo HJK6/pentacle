@@ -69,13 +69,15 @@ def test_spawn_binding_and_attach_detach_walk_off_loop_once(tmp_path) -> None:
             verbs = UIVerbs(store, sessions, ctl, specs=service)
             walks: list[tuple[str, bool, bool]] = []
             real = service._scan_folders_by_id
+            check = service._probe_folders
             label = ["none"]
 
             def scan(*a, **k):
                 current = threading.current_thread()
                 walks.append((label[0], current is threading.main_thread(), current is store._thread))
-                return real(*a, **k)
+                return (check if k.pop("_check", False) else real)(*a, **k)
             service._scan_folders_by_id = scan
+            service._probe_folders = lambda *a: scan(*a, _check=True)
 
             label[0] = "spawn"
             binding = await ctl._resolve_spec_binding(

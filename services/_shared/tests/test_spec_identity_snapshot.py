@@ -25,6 +25,16 @@ def admission(subject, *ids):
     return asyncio.run(spec_resolution_view(subject, ids=ids, admission=True))
 
 
+def record_walks(subject, monkeypatch, walks, before=lambda: None):
+    """Append True for each check of a sealed tree and False for each full read."""
+    for name, probe in (('_probe_folders', True), ('_scan_folders_by_id', False)):
+        def record(*args, _walk=getattr(subject, name), _probe=probe, **kwargs):
+            walks.append(_probe)
+            before()
+            return _walk(*args, **kwargs)
+        monkeypatch.setattr(subject, name, record)
+
+
 def test_incremental_snapshot_is_immutable_and_retains_only_current_inputs(tmp_path, monkeypatch):
     first = document(tmp_path)
     second = document(tmp_path, 'fixture__two', 'spec_fixture__two')
@@ -66,12 +76,8 @@ def test_polling_matches_cold_uncached_identity_oracle(tmp_path, monkeypatch, ch
         new_path = tmp_path / 'work/in_progress/fixture__new/spec.md'
         new_path.parent.mkdir()
     admission(subject)
-    scan = subject._scan_folders_by_id
     probes = []
-    def record(*args, **kwargs):
-        probes.append(kwargs.get('probe', False))
-        return scan(*args, **kwargs)
-    monkeypatch.setattr(subject, '_scan_folders_by_id', record)
+    record_walks(subject, monkeypatch, probes)
     if change == 'rename':
         path.parent.rename(path.parent.with_name('fixture__renamed'))
     elif change in ('case_rename', 'case_spec'):
@@ -331,15 +337,13 @@ def test_overlapping_warm_admissions_share_probe_but_read_each_bound_spec(tmp_pa
     second = document(tmp_path, 'fixture__two', 'spec_fixture__two')
     subject = service(tmp_path)
     admission(subject)
-    scan, read = subject._scan_folders_by_id, subject._read_identity_input
+    read = subject._read_identity_input
     entered, release = threading.Event(), threading.Event()
     probes, bound_reads = [], []
 
-    def block(*args, **kwargs):
-        probes.append(kwargs.get('probe', False))
+    def block():
         entered.set()
         assert release.wait(5)
-        return scan(*args, **kwargs)
 
     def observe(path, **kwargs):
         captured = read(path, **kwargs)
@@ -347,7 +351,7 @@ def test_overlapping_warm_admissions_share_probe_but_read_each_bound_spec(tmp_pa
             bound_reads.append(path)
         return captured
 
-    monkeypatch.setattr(subject, '_scan_folders_by_id', block)
+    record_walks(subject, monkeypatch, probes, before=block)
     monkeypatch.setattr(subject, '_read_identity_input', observe)
 
     async def run():
@@ -464,25 +468,23 @@ def test_same_metadata_warm_edit_reseals_on_bound_read_or_expiry(tmp_path, monke
 
 def test_early_tuple_change_during_probe_reseals_before_binding(tmp_path, monkeypatch):
     first = document(tmp_path, 'fixture__aaa')
-    second = document(tmp_path, 'fixture__zzz', 'spec_fixture__two')
+    document(tmp_path, 'fixture__zzz', 'spec_fixture__two')
     subject = service(tmp_path)
     admission(subject, 'fixture__two')
-    iterdir = Path.iterdir
-    read = subject._read_identity_input
+    original_stat = os.stat
+    passed = []
 
-    def ordered(path):
-        entries = iterdir(path)
-        return iter(sorted(entries)) if path == first.parent.parent else entries
-
-    def mutate_late(path, **kwargs):
-        result = read(path, **kwargs)
-        if path == second and kwargs.get('metadata_only'):
-            first.write_text('---\nid: spec_fixture__new\n---\n\nChanged during the probe.\n')
+    def mutate_late(name, *args, **kwargs):
+        result = original_stat(name, *args, **kwargs)
+        if name in ('fixture__aaa/spec.md', 'fixture__zzz/spec.md') and name not in passed:
+            passed.append(name)
+            if len(passed) == 2:  # every folder has passed once
+                first.write_text('---\nid: spec_fixture__new\n---\n\nChanged during the probe.\n')
         return result
 
-    monkeypatch.setattr(Path, 'iterdir', ordered)
-    monkeypatch.setattr(subject, '_read_identity_input', mutate_late)
+    monkeypatch.setattr(os, 'stat', mutate_late)
     current = admission(subject, 'fixture__two')
+    assert len(passed) == 2
     assert current.canonical_spec_identity('fixture__one') is None
     assert current.canonical_spec_identity('fixture__new') == 'spec_fixture__new'
 
@@ -559,9 +561,27 @@ def test_same_metadata_warm_unreadable_spec_never_authorizes(tmp_path, monkeypat
     admission(subject)
     calls = deny_fixture_open(path, monkeypatch)
     with pytest.raises(SpecResolutionUnavailable):
-        admission(subject)
-    assert len(calls) == 3  # Warm open, then both strict attempts.
+        admission(subject, 'fixture__one')
+    assert len(calls) == 3  # Its own read, then both strict attempts.
     assert subject._admission_seal is None
+
+
+def test_settled_folders_are_checked_without_opening_them(tmp_path, monkeypatch):
+    first = document(tmp_path)
+    document(tmp_path, 'fixture__two', 'spec_fixture__two')
+    subject = service(tmp_path)
+    monkeypatch.setattr(specs_service, 'FRESH_FOLDER_NS', -10**18)  # the folders count as settled
+    admission(subject)
+    probes, listed = [], []
+    record_walks(subject, monkeypatch, probes)
+    names = specs_service._spec_entry_names
+    monkeypatch.setattr(specs_service, '_spec_entry_names', lambda fd: listed.append(os.fstat(fd).st_ino) or names(fd))
+    assert admission(subject, 'fixture__one').canonical_spec_identity('fixture__one') == 'spec_fixture__one'
+    assert probes == [True] and listed == []
+    # A new summary moves the folder's stamp. Only that folder is opened, once in each pass.
+    first.with_name('summary.md').write_text('# Fixture\n')
+    assert admission(subject, 'fixture__one').canonical_spec_identity('fixture__one') == 'spec_fixture__one'
+    assert probes == [True, True] and listed == [first.parent.stat().st_ino] * 2
 
 
 @pytest.mark.parametrize('operation', ['list', 'stat'])
@@ -578,17 +598,12 @@ def test_probe_errors_fall_back_to_strict(tmp_path, monkeypatch, operation):
             raise OSError('fixture listing failed')
         return original_list(fd)
     def fail_stat(name, *args, **kwargs):
-        fd = kwargs.get('dir_fd')
-        if name == path.name and fd is not None and os.fstat(fd).st_ino == parent.st_ino and not calls:
+        if name == f'{path.parent.name}/spec.md' and kwargs.get('dir_fd') is not None and not calls:
             calls.append(1)
             raise OSError('fixture stat failed')
         return original_stat(name, *args, **kwargs)
-    scan = subject._scan_folders_by_id
     probes = []
-    def record(*args, **kwargs):
-        probes.append(kwargs.get('probe', False))
-        return scan(*args, **kwargs)
-    monkeypatch.setattr(subject, '_scan_folders_by_id', record)
+    record_walks(subject, monkeypatch, probes)
     if operation == 'list':
         monkeypatch.setattr(os, 'listdir', fail_once)
     else:

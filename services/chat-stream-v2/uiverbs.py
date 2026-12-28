@@ -446,8 +446,10 @@ class UIVerbs:
         if source is None:
             raise VerbError("session_not_found", "session does not exist", stream_id=stream_id)
         source_check = spec_binding_source(source)
-        # One tree walk, in a worker thread, serves every comparison below.
-        view = await spec_resolution_view(self._spec_catalog)
+        # One tree walk, in a worker thread, serves every comparison below. An unchanged tree
+        # is not read again; the named items always are.
+        named = (spec_id, *normalize_spec_ids(source.get("spec_ids"), source.get("spec_id")))
+        view = await spec_resolution_view(self._spec_catalog, ids=named, admission=True, join=False)
         resolver = getattr(view, "resolution_for", resolver)
         resolution = resolver(spec_id)
         if resolution != "resolved":
