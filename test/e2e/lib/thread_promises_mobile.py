@@ -61,7 +61,7 @@ def expectations(state, phase, zone):
         options[name + "_TIME"] = r"\Q" + subprocess.check_output([
             "node", "-e", """const {expectedTime} = require(process.argv[1]);
             process.stdout.write(expectedTime(JSON.parse(process.argv[2]), process.argv[3]) || 'settled');""",
-            str(Path(__file__).with_name("thread_promises_scenario.js")), json.dumps(receipt), zone], text=True) + r"\E"
+            str(Path(__file__).with_name("thread_promises_time.js")), json.dumps(receipt), zone], text=True) + r"\E"
     return options
 
 
