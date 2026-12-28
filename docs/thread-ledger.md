@@ -946,8 +946,8 @@ agent-orch thread-ledger setting set assistant.home.discussions enforce \
 agent-orch thread-ledger setting set assistant.home.discussions off --reason "Pause discussions"
 ```
 
-Changes are audited. A ruling is good for one change across discussions,
-status enforcement, the close check and the close notice. An exact retry
+Changes are audited. A supplied ruling is good for one change across discussions,
+status enforcement, rolling review, the close check and the close notice. An exact retry
 by the same desk generation succeeds without another audit entry while
 the change is still current. A failed prerequisite check leaves the
 ruling unused.
@@ -1930,7 +1930,8 @@ each message still pending after its one reminder reached the lead and that
 same lead finished a turn that began after the reminder. The desk digest
 names this command in `due_threads` and copies nothing from it.
 
-With `thread.close.notice` on, a finish by the desk with a reason also
+Write the finish reason in plain words without internal IDs. The operator
+sees the wording directly. With `thread.close.notice` on, a desk finish with a reason
 records one `milestone` update on the home lane. It reads `Thread closed:` and
 the reason, cut at 280 characters, and carries the `thread_id`. Its source ID
 is `thread-finish:<thread ID>:<request ID>`, and a second update with that ID
@@ -1946,36 +1947,50 @@ finish, a park and a reopen send nothing. A failed update or notification
 leaves the finish as it is and is not retried. The setting is `off` by
 default.
 
-The operator can change both settings directly. The bound desk can change them
-with `--ruling-message-id` and `--reason`, as for coverage. Each message is
-used once, so two settings need two messages. To switch either
-one `off` the desk needs only `--reason`, which is recorded.
+The operator can change both settings directly. The current bound desk can
+switch either setting `on` or `off` with a nonempty `--reason`. A trial list of
+thread IDs still requires a ruling from the operator. If the desk supplies
+`--ruling-message-id`, the usual source and single-use checks apply.
 
 ### Rolling review cutover
 
-The bound desk previews the existing ordinary open threads and unfinished
-Home dispatches. Inspect the membership and switch values before enabling.
-The read contains IDs and counts, including unbound Home openings, without
-message contents. It makes no claim and sends no notices.
+Rolling review starts by default as soon as the question store is ready,
+coverage has a start boundary and all five settings are on. These are
+`thread.append.v2.enabled`, `thread.filing.enabled`,
+`thread.status.enforcement.enabled`, `thread.close.check` and
+`thread.close.notice`. This applies to fresh installations and upgrades
+with no saved choice. Restarts and upgrades preserve a saved on or off.
+Leave review running during a compatible forward switch.
+
+The bound desk can switch review off to investigate a problem and back on
+after the repair. Give the reason for each change. The audit records who
+changed it and when. No new operator message is needed. The optional preview
+lists ordinary open threads and unfinished Home dispatches, including unbound
+openings, without message contents. It makes no claim and sends no notices.
 
 ```sh
 agent-orch thread-ledger thread due --preview --json
 agent-orch thread-ledger setting set thread.review.rolling on \
-  --expected-review DIGEST --ruling-message-id REGISTERED_INPUT --reason REASON --json
+  --reason "Delivery recovered and the queue is ready" --json
 agent-orch thread-ledger setting get thread.review.rolling --json
 agent-orch thread-ledger thread due --preview --json
 agent-orch thread-ledger thread due --json
 ```
 
-Keep `thread.append.v2.enabled`, `thread.filing.enabled`,
-`thread.status.enforcement.enabled`, `thread.close.check` and
-`thread.close.notice` on. A desk switch to on needs its own unused registered
-operator ruling. Supply the preview's `digest` for the sorted `open_ids` and
-`home_handoffs`. A changed membership refuses the entire transaction. Preview
-again and account for the change. Enabling queues the existing opens once
-and returns `reconciled`. Verify it against `open_count`, check that the
-switch reads on and review the resulting queue. An exact retry or restart
-keeps the queue. There is no separate seeding command.
+To require unchanged membership, pass the preview's `digest` as
+`--expected-review`. A mismatch in `open_ids` or `home_handoffs` refuses the
+transaction. The digest is optional for the bound desk and remains required
+for direct operator activation. Activation queues the existing opens once.
+Compare the switch response's `reconciled` count with `open_count`, verify the
+setting and inspect the queue. An exact retry or restart keeps the queue.
+
+While review is explicitly off, the current desk receives one reminder
+per elapsed hour with the reason and switch time, even if filing is off.
+For older saved choices without audit history, the service records the
+first observation once and reports that the original reason and time are
+unknown. The first hour then starts at that observation. Missed hours do
+not accumulate. Delivery rechecks the setting, the hour and the desk binding.
+These reminders go only to the desk.
 
 Each outstanding Home opening stays with its own dispatch. Inspect it with
 `agent-orch assistant pending-replies --dispatch-id DISPATCH_ID`. A native

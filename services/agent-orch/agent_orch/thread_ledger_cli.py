@@ -265,14 +265,16 @@ def register(subparsers, handler):
     setter = verb(settings, "set", "Change a setting", "setting.set")
     setter.add_argument("name")
     setter.add_argument("value")
-    setter.add_argument("--expected-review", help="Digest from thread due --preview for rolling activation")
+    setter.add_argument("--expected-review", help=(
+        "Digest from thread due --preview. Optional for the bound desk when enabling rolling review. "
+        "A supplied digest must match the current membership"))
     setter.add_argument("--ruling-message-id", help=(
         "Original registered operator message ID, one use per ruling. The bound desk needs it to change "
-        "status enforcement, enable rolling review, the close check or notice, or set assistant.home.discussions to enforce. "
+        "status enforcement or set assistant.home.discussions to enforce. "
         "Home enforcement also accepts answer:QUESTION_ID for a verified Home discussion approval"))
     setter.add_argument("--reason", help=(
-        "Required for each of these desk changes. A reason alone can switch rolling review, the close check, close notice "
-        "or Home discussions off"))
+        "Required for desk changes. A reason alone lets the bound desk switch rolling review, the close check "
+        "or close notices on or off, or switch Home discussions off"))
 
     subscriptions = actions.add_parser("subscription", help="Manage the primary desk's lane subscriptions")
     commands = subscriptions.add_subparsers(required=True)

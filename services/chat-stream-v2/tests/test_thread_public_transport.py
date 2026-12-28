@@ -17,6 +17,25 @@ import pytest
 from thread_public_transport import local_barrier
 
 
+_RECEIVER_ACK = """import os
+import pathlib
+import sys
+
+def publish_ack(path, text):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(text)
+    os.replace(temporary, path)
+
+out = pathlib.Path(sys.argv[1])
+"""
+_LINE_RECEIVER = _RECEIVER_ACK + "publish_ack(out, sys.stdin.readline())\n"
+_STREAM_RECEIVER = _RECEIVER_ACK + """text = ""
+for line in sys.stdin:
+    text += line
+    publish_ack(out, text)
+"""
+
+
 def test_recovery_waits_for_orphan_before_no_late_input(tmp_path):
     claim = {"stream_id": "localhost:lead", "request_id": "guard-test"}
     root = tmp_path / "thread-public-transport-locks"
@@ -243,10 +262,8 @@ def test_queued_tmux_input_does_not_arrive_after_guarded_client_dies(tmp_path):
     socket = "threads-queue-" + uuid.uuid4().hex[:12]
     signal_name = "threads-gate-" + uuid.uuid4().hex[:12]
     ready, ack = tmp_path / "queued", tmp_path / "receiver-ack"
-    receiver = ("import pathlib,sys; line=sys.stdin.readline(); "
-                "pathlib.Path(sys.argv[1]).write_text(line)")
     subprocess.run([tmux, "-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "target",
-                    sys.executable, "-u", "-c", receiver, str(ack)], check=True, capture_output=True)
+                    sys.executable, "-u", "-c", _LINE_RECEIVER, str(ack)], check=True, capture_output=True)
     guard = Path(__file__).resolve().parents[1] / "thread_public_send_guard.py"
     claim = {"stream_id": "localhost:lead", "request_id": "server-queue"}
     proc = None
@@ -292,10 +309,8 @@ def test_unguarded_receiver_retains_abandoned_draft(tmp_path):
         pytest.skip("tmux unavailable")
     socket = "threads-draft-" + uuid.uuid4().hex[:12]
     ack = tmp_path / "receiver-ack"
-    receiver = ("import pathlib,sys; line=sys.stdin.readline(); "
-                "pathlib.Path(sys.argv[1]).write_text(line)")
     subprocess.run([tmux, "-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "target",
-                    sys.executable, "-u", "-c", receiver, str(ack)], check=True, capture_output=True)
+                    sys.executable, "-u", "-c", _LINE_RECEIVER, str(ack)], check=True, capture_output=True)
     try:
         # Model a successful physical body write followed by sender death before
         # Enter. The app's line discipline may retain the body after quiescence.
@@ -327,12 +342,6 @@ def test_public_service_isolates_draft_at_real_receiver(tmp_path, monkeypatch, i
     socket = "test-thread-receiver-" + uuid.uuid4().hex
     lead_name = SEAT_B.split(":", 1)[1]
     ack = tmp_path / "ack"
-    program = """import pathlib, sys
-out = pathlib.Path(sys.argv[1])
-for line in sys.stdin:
-    with out.open("a") as f:
-        f.write(line)
-"""
     base = [executable, "-L", socket, "-f", "/dev/null"]
     class TestTransport(Tmux):
         def _argv(self, args):
@@ -383,7 +392,7 @@ for line in sys.stdin:
             assert ack.read_text() == "abandoned\n"
             assert submitted == ["abandoned"]
 
-    subprocess.run([*base, "new-session", "-d", "-s", lead_name, sys.executable, "-u", "-c", program, str(ack)],
+    subprocess.run([*base, "new-session", "-d", "-s", lead_name, sys.executable, "-u", "-c", _STREAM_RECEIVER, str(ack)],
                    check=True, capture_output=True)
     try:
         _run(tmp_path, journey, front_desk=True)

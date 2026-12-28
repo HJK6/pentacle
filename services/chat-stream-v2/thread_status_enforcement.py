@@ -94,15 +94,25 @@ def record_setting(conn, name, actor, generation, value, reference=None, reason=
                                       value, reference, reason, tags.timestamp()))
 
 
+def rolling_unset(conn):
+    # A stored off is a decision even when the effective default is still off.
+    return conn.execute("SELECT 1 FROM kv WHERE k=?", (tags.ROLLING,)).fetchone() is None
+
+
+def setting_changed(conn, name, value):
+    return tags.setting(conn, name) != value or (name == tags.ROLLING and rolling_unset(conn))
+
+
 def authorize_desk_setting(conn, ledger, args, actor, generation):
-    """Record a new ruling, or recognize its exact current retry without mutation."""
+    """Audit desk switches and keep supplied rulings bound to their original use."""
     reference, reason = args.get("ruling_message_id"), args.get("reason")
-    name = args["name"]
-    if (reference is None and name in (tags.CLOSE_CHECK, tags.CLOSE_NOTICE, tags.ROLLING, tags.HOME_DISCUSSIONS)
-            and args.get("value") == "off" and isinstance(reason, str) and reason.strip()):
-        if tags.setting(conn, name) == "off":
+    name, value = args["name"], args.get("value")
+    reason_only = (name in (tags.CLOSE_CHECK, tags.CLOSE_NOTICE, tags.ROLLING) and value in ("off", "on")
+                   or name == tags.HOME_DISCUSSIONS and value == "off")
+    if reference is None and reason_only and isinstance(reason, str) and reason.strip():
+        if not setting_changed(conn, name, value):
             return False
-        record_setting(conn, name, actor, generation, "off", reason=reason.strip())
+        record_setting(conn, name, actor, generation, value, reason=reason.strip())
         return True
     if not isinstance(reference, str) or not reference.strip() or not isinstance(reason, str) or not reason.strip():
         raise ValueError("thread_ledger_unauthorized")

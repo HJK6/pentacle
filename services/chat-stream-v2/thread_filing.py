@@ -1020,6 +1020,13 @@ class ThreadLedgerFiling:
             result = await self.ledger.write(write)
         _, self.tell_wait_after, self.tell_wait_end = result
 
+    async def _drain_review(self, now):
+        try:
+            import thread_review_events
+            await thread_review_events.drain(self.ledger, now)
+        except Exception:
+            log.exception("subsystem=thread_review action=resume_failed")
+
     async def tick(self, *, now=None):
         if not self.ledger.available:
             return {}
@@ -1030,6 +1037,8 @@ class ThreadLedgerFiling:
         async with self.lock:
             try:
                 if not await self.ledger.store.read_feature(enabled):
+                    # The desk still needs the hourly off reminder while filing is down.
+                    await self._drain_review(now)
                     return {}
             except Exception:
                 # The source questions and writer checks still own their decisions.
@@ -1081,9 +1090,5 @@ class ThreadLedgerFiling:
                 await thread_composite.dispatch(self.ledger)
             except Exception:
                 log.exception("subsystem=thread_filing source=thread_dispatch action=sweep_failed")
-            try:
-                import thread_review_events
-                await thread_review_events.drain(self.ledger, now)
-            except Exception:
-                log.exception("subsystem=thread_review action=resume_failed")
+            await self._drain_review(now)
             return checked
