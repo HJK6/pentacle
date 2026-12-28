@@ -100,7 +100,7 @@ class TestConnection(SimpleNamespace):
 
 
 def socket():
-    return TestConnection(extensions=[], remote_address=("100.80.1.2", 50123), local_address=("100.80.0.1", 7791),
+    return TestConnection(extensions=[], remote_address=("192.0.2.130", 50123), local_address=("192.0.2.1", 7791),
                            request=SimpleNamespace(headers={}))
 
 
@@ -157,7 +157,7 @@ class Journey:
 @pytest_asyncio.fixture
 async def journey(tmp_path, monkeypatch):
     monkeypatch.setenv(sv.SWITCH_ENV, "1")
-    monkeypatch.setenv(sv.NETWORKS_ENV, "100.64.0.0/10")
+    monkeypatch.setenv(sv.NETWORKS_ENV, "192.0.2.0/24")
     j = Journey(tmp_path)
     await j.start()
     try:
@@ -453,7 +453,7 @@ async def test_restart_while_waiting_for_a_signature(simulated):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("network", ["", "bad", "100.80.0.0/24", "100.80.1.0/24", "100.80.1.2"])
+@pytest.mark.parametrize("network", ["", "bad", "192.0.2.0/25", "192.0.2.128/25", "192.0.2.130"])
 async def test_both_connection_addresses_must_be_vouched_for(journey, monkeypatch, network):
     j = journey
     await j.ask()
@@ -507,16 +507,16 @@ async def test_two_enrolled_phones_only_one_release(simulated):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("origin", "host", "tls", "allowed"), [
-    ("http://100.80.0.1:7791", "100.80.0.1:7791", False, True),
-    ("http://100.80.0.2:7791", "100.80.0.2:7791", False, False),
-    ("https://other.invalid", "100.80.0.1:7791", False, False),
+    ("http://192.0.2.1:7791", "192.0.2.1:7791", False, True),
+    ("http://192.0.2.2:7791", "192.0.2.2:7791", False, False),
+    ("https://other.invalid", "192.0.2.1:7791", False, False),
     ("http://same.invalid:7791", "same.invalid:7791", False, False),
-    ("null", "100.80.0.1:7791", False, False),
-    ("data:opaque", "100.80.0.1:7791", False, False),
-    ("http://100.80.0.1:7792", "100.80.0.1:7792", False, False),
-    ("https://100.80.0.1:7791", "100.80.0.1:7791", False, False),
-    ("http://user@100.80.0.1:7791", "100.80.0.1:7791", False, False),
-    ("http://100.80.0.1:7791/", "100.80.0.1:7791", False, False),
+    ("null", "192.0.2.1:7791", False, False),
+    ("data:opaque", "192.0.2.1:7791", False, False),
+    ("http://192.0.2.1:7792", "192.0.2.1:7792", False, False),
+    ("https://192.0.2.1:7791", "192.0.2.1:7791", False, False),
+    ("http://user@192.0.2.1:7791", "192.0.2.1:7791", False, False),
+    ("http://192.0.2.1:7791/", "192.0.2.1:7791", False, False),
     ("https://native.invalid:7791", "native.invalid:7791", True, True),
     ("https://native.invalid:7791", "other.invalid:7791", True, False),
     ("https://other.invalid:7791", "other.invalid:7791", True, False),
@@ -542,7 +542,7 @@ async def test_mobile_origin_without_key_is_audited_without_read(journey):
     j = journey
     await j.ask()
     j.phone.row = None
-    j.ws.request.headers = {"Origin": "http://100.80.0.1:7791", "Host": "100.80.0.1:7791"}
+    j.ws.request.headers = {"Origin": "http://192.0.2.1:7791", "Host": "192.0.2.1:7791"}
     for _ in range(5):
         assert (await j.open())["error_code"] == "secret_view_no_key"
     audit = await j.notify._db.call("secret_view_audit_rows")
@@ -557,7 +557,7 @@ async def test_bad_native_headers_or_configuration_refused(journey, monkeypatch,
     from websockets.datastructures import Headers
     monkeypatch.setenv(secret_reveal.SERVED_NAMES_ENV, {
         "wildcard": "native.invalid,*.invalid", "unicode": "native.invalid,é.invalid",
-        "unset": "", "literal": "native.invalid,100.80.0.1",
+        "unset": "", "literal": "native.invalid,192.0.2.1",
     }.get(bad, "native.invalid"))
     j = journey
     await j.ask()

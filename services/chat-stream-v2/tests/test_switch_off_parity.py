@@ -15,8 +15,8 @@ import pytest
 from notify import Notify
 from test_question_contract_d3 import _FakeSessions, _actions
 
-LEAD, GEN = "hosta:v2-lead", "g1"
-SUCCESSOR, SUCCESSOR_GEN = "hosta:v2-successor", "g9"
+LEAD, GEN = "fixture:v2-lead", "g1"
+SUCCESSOR, SUCCESSOR_GEN = "fixture:v2-successor", "g9"
 PART = {"source": LEAD, "source_generation": GEN, "target": SUCCESSOR, "target_generation": SUCCESSOR_GEN}
 
 
@@ -137,7 +137,7 @@ async def test_a_handoff_that_main_refuses_is_refused_the_same_way(tmp_path):
         await _seat(notify, tmp_path)
         plain = await _card(notify, "q-mismatch")
         _raw(tmp_path, "UPDATE notifications SET answer_to_stream_id=? WHERE notification_id=?",
-             ("hosta:v2-someone-else", plain["notification_id"]))
+             ("fixture:v2-someone-else", plain["notification_id"]))
         before = _rows(tmp_path)
         with pytest.raises(Exception, match="handoff question/card owner mismatch"):
             await notify.transfer_questions_for_handoff({"stream_id": LEAD, "session_generation": GEN},
@@ -202,7 +202,7 @@ async def test_a_host_projection_that_main_refuses_is_refused_the_same_way(tmp_p
         await _seat(notify, tmp_path)
         plain = await _card(notify, "q-mismatch")
         _raw(tmp_path, "UPDATE notifications SET answer_to_stream_id=? WHERE notification_id=?",
-             ("hosta:v2-someone-else", plain["notification_id"]))
+             ("fixture:v2-someone-else", plain["notification_id"]))
         before = _rows(tmp_path)
         with pytest.raises(Exception, match="migration question owner mismatch"):
             await notify.project_host_transfer([dict(PART)])

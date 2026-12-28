@@ -21,14 +21,14 @@ from test_secret_put import _files, _forms
 from test_secret_reveal import PARAM, VIEW, Phone, ViewStore, _view_ask, stub_approvals
 
 QID = "q-socket-view"
-TAILNET = (("100.80.1.2", 50123), ("100.80.0.1", 7791))
+TAILNET = (("192.0.2.130", 50123), ("192.0.2.1", 7791))
 
 
 @pytest.fixture(autouse=True)
 def _switch(monkeypatch):
     stub_approvals(monkeypatch)
     monkeypatch.setenv(sv.SWITCH_ENV, "1")
-    monkeypatch.setenv(sv.NETWORKS_ENV, "100.64.0.0/10")
+    monkeypatch.setenv(sv.NETWORKS_ENV, "192.0.2.0/24")
 
 
 def _windows(value):
