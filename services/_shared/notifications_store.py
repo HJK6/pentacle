@@ -152,6 +152,8 @@ QUESTION_STATE_ANSWERED = "answered"
 QUESTION_STATE_CONSUMED = "consumed"
 QUESTION_STATE_DISMISSED = "dismissed"
 QUESTION_STATE_EXPIRED = "expired"
+#: Why a plan question closed when its own asker replaced it.
+PLAN_SUPERSEDED = "plan_superseded"
 QUESTION_STATES = frozenset(
     {
         QUESTION_STATE_OPEN,
@@ -232,6 +234,14 @@ class NotificationResolutionInProgress(NotificationStoreError):
 
 class AnswerSourceReused(NotificationStoreError):
     """The verified chat message already answered another question."""
+
+
+class PlanAnswerRefused(NotificationStoreError, ValueError):
+    """A plan question refused an answer or a replacement. ``code`` is the wire error code."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code, self.message = code, message
 
 
 class InvalidNotification(NotificationStoreError):
@@ -775,6 +785,36 @@ def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> 
     return normalized
 
 
+def plan_revision_of(question: dict | None) -> str | None:
+    """The stored revision of a plan question, None for any other. A plan that no longer reads as one
+    gives a revision no answer can match."""
+    envelope = question.get("envelope") if isinstance(question, dict) else None
+    card = envelope.get("card") if isinstance(envelope, dict) else None
+    if not isinstance(card, dict) or "plan" not in card:
+        return None
+    plan = card["plan"]
+    return str(plan.get("revision") or "") if isinstance(plan, dict) else ""
+
+
+def check_plan_answer(question: dict | None, resolution: dict | None, revision: Any, names: dict[str, Any]) -> str | None:
+    """Refuse an answer that does not name exactly the plan this question shows; return the revision it named.
+
+    ``names`` holds the IDs the request named. One of another question, or any answer to a replaced
+    question, is stale whatever revision it carries."""
+    stored = plan_revision_of(question)
+    if stored is None:
+        return None
+    if (any(value is not None and value != question.get(key) for key, value in names.items())
+            or (resolution or {}).get("reason") == PLAN_SUPERSEDED):
+        raise PlanAnswerRefused("plan_stale", "this answer belongs to another version of the question; open it again")
+    if revision is None:
+        raise PlanAnswerRefused("plan_revision_required", "open this question in an updated Pentacle app to read "
+                                                          "its plan, then answer there")
+    if not stored or revision != stored:
+        raise PlanAnswerRefused("plan_stale", "this answer belongs to another version of the plan; open it again")
+    return stored
+
+
 def _canonical_selections(question: dict | None, selections: list[str] | None) -> list[str]:
     values = list(selections or [])
     if not question or not values:
@@ -801,6 +841,7 @@ def _canonical_resolution_intent(
     note: str | None,
     effective_spawn_spec: dict[str, Any] | None = None,
     source_message_id: str | None = None,
+    plan: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     intent = {
         "notification_id": notification_id,
@@ -818,6 +859,7 @@ def _canonical_resolution_intent(
         # A verified chat source is part of the answer's identity: a retry with
         # another source is a conflict, never a silent replay.
         intent["source_message_id"] = source_message_id
+    intent.update(plan or {})
     return intent
 
 
@@ -1354,6 +1396,7 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
         actions: Iterable[dict] | None = None,
         severity: str = "info",
         expire_check: Callable[[], str | None] | None = None,
+        supersedes: str | None = None,
         now: str | None = None,
     ) -> dict:
         """Create or refresh a durable ``agent_question.v1`` prompt.
@@ -1366,6 +1409,8 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
         written in one transaction, and the check runs under the store lock at
         that write: a card whose deadline passed, or whose switch was turned off,
         while it waited is created already expired and is never open for anyone.
+        With ``supersedes`` the plan question of that ID is retired and this one is created in one
+        transaction: either the old question is open and unanswered, or the new one is, never both or neither.
         """
         actions = list(actions or [])
         question_id = _require_text(envelope.get("question_id"), "question_id")
@@ -1547,6 +1592,22 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
                     raise
                 return written_question()
 
+        if supersedes is not None:
+            with self._lock:
+                self._require_open()
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    if self._get_agent_question_locked(question_id) is not None:
+                        raise InvalidNotification("prompt_question_immutable_conflict")
+                    self._retire_plan_question_locked(supersedes, envelope, origin_thread_id, now=ts)
+                    conflict_check()
+                    write_question(self._create_notification_locked(**notification_fields))
+                    self._conn.commit()
+                except BaseException:
+                    self._conn.rollback()
+                    raise
+                return written_question()
+
         with self._lock:
             self._require_open()
             conflict_check()
@@ -1556,6 +1617,28 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
             write_question(record)
             self._conn.commit()
             return written_question()
+
+    def _retire_plan_question_locked(self, question_id: str, successor: dict[str, Any],
+                                     origin_thread_id: str | None, *, now: str) -> None:
+        """Close an open plan question for the one its own asker replaces it with. Nobody else may do that."""
+        question = self._get_agent_question_locked(question_id)
+        envelope = (question or {}).get("envelope") or {}
+
+        def author(fields: dict[str, Any], origin: str | None) -> tuple:
+            return (_optional_text(fields.get("producer_stream_id")), _optional_text(fields.get("producer_session_generation")),
+                    origin, fields.get("_assistant_composite_question_proxy") is True, fields.get("_home_recipients"))
+
+        if question is None or author({**envelope, **{key: question[key] for key in (
+                "producer_stream_id", "producer_session_generation")}}, question.get("origin_thread_id")
+                                      ) != author(successor, origin_thread_id):
+            raise PlanAnswerRefused("question_unauthorized")
+        if question["state"] != QUESTION_STATE_OPEN or plan_revision_of(question) is None:
+            raise PlanAnswerRefused("plan_supersede_conflict", (
+                "the previous question has no plan" if question["state"] == QUESTION_STATE_OPEN
+                else "the previous question is already closed; read its answer, then ask a new question"))
+        if not self._expire_notification_and_question_locked(
+                str(question["notification_id"]), now=now, extra={"reason": PLAN_SUPERSEDED}):
+            raise PlanAnswerRefused("plan_supersede_conflict", "the previous question is already closed")
 
     def thread_cards_consumed(self, cards):
         """Each proof names one bound publication. Consumed is terminal."""
@@ -1771,6 +1854,14 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
             if question.get("state") != QUESTION_STATE_OPEN:
                 return question
             answer = _normalize_agent_question_answer(question, answer)
+            if plan_revision_of(question) is not None:
+                # This copies an accepted resolution. It is never a way to answer a plan by itself.
+                record = self._get_locked(notification_id)
+                resolution = (record or {}).get("resolution") or {}
+                revision = check_plan_answer(question, resolution, resolution.get("plan_revision"), {})
+                if record["state"] == STATE_OPEN:
+                    raise PlanAnswerRefused("plan_revision_required")
+                answer["plan_revision"] = revision
             envelope = dict(question.get("envelope") or {})
             envelope["updated_at"] = ts
             envelope["answered_at"] = ts
@@ -1871,6 +1962,8 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
         elif state == QUESTION_STATE_EXPIRED:
             envelope["expired_at"] = now
             envelope["expiry"] = payload
+        # Closing a plan without a choice is never kept as an answer to it.
+        answered = state == QUESTION_STATE_DISMISSED and plan_revision_of(question) is None
         view_expiry = state == QUESTION_STATE_EXPIRED and _is_secret_view_question(question)
         with self._secret_view_savepoint_locked(view_expiry):
             self._conn.execute(
@@ -1884,9 +1977,7 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
                     now,
                     now if state == QUESTION_STATE_DISMISSED else None,
                     json.dumps(envelope, separators=(",", ":"), sort_keys=True),
-                    json.dumps(payload, separators=(",", ":"), sort_keys=True)
-                    if state == QUESTION_STATE_DISMISSED
-                    else None,
+                    json.dumps(payload, separators=(",", ":"), sort_keys=True) if answered else None,
                     question["question_id"],
                     QUESTION_STATE_OPEN,
                 ),
@@ -2418,6 +2509,36 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
     # Resolve / expire
     # ------------------------------------------------------------------
 
+    @contextlib.contextmanager
+    def _plan_answer_locked(self, notification_id: str, revision: Any, names: dict[str, Any] | None,
+                            access: Callable[[dict], bool] | None, withdrawal: bool):
+        """Hold one write transaction from the check of a plan answer to its commit.
+
+        The caller's access, the named question and its plan are read inside that transaction, so none of
+        them can change before the answer is saved. Yields the fields a plan answer records. Any other
+        question runs exactly as before."""
+        def question() -> dict | None:
+            row = self._conn.execute(
+                f"SELECT {', '.join(AGENT_QUESTION_COLUMNS)} FROM agent_questions WHERE notification_id = ?",
+                (notification_id,)).fetchone()
+            return _question_row_to_dict(row) if row is not None else None
+
+        self._require_open()
+        if withdrawal or plan_revision_of(question()) is None:
+            yield {}
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            current = question()
+            if current is not None and access is not None and not access(current):
+                raise PlanAnswerRefused("question_unauthorized")
+            record = self._get_locked(notification_id)
+            stored = check_plan_answer(current, (record or {}).get("resolution"), revision, names or {})
+            yield {"plan_revision": stored} if stored is not None else {}
+        finally:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+
     def resolve_notification(
         self,
         notification_id: str,
@@ -2442,12 +2563,19 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
         report_preflight: bool = False,
         secret_view_release: Callable[[sqlite3.Connection], None] | None = None,
         decline_credential_id: str | None = None,
+        plan_revision: Any = None,
+        plan_names: dict[str, Any] | None = None,
+        plan_access: Callable[[dict], bool] | None = None,
+        plan_withdrawal: bool = False,
         now: str | None = None,
     ) -> dict:
         """Resolve an ``open`` notification via an operator/system action.
 
         ``secret_view_release`` is the daemon's own release of a secret view card (never wire data): it
         records Shown or Failed inside the transaction that spends the approval.
+
+        Every resolution of a plan question names its ``plan_revision``, also a repeated one. Only the
+        withdrawal routes pass ``plan_withdrawal``, which never records an answer.
 
         Raises ``NotificationNotFound`` if the row is missing and
         ``NotificationTerminalState`` if it is already resolved. ``action_kind``
@@ -2468,6 +2596,8 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
             raise InvalidNotification("text cannot be combined with custom_text")
         if effective_spawn_spec is not None and not isinstance(effective_spawn_spec, dict):
             raise InvalidNotification("effective_spawn_spec must be an object")
+        if plan_withdrawal and any(field is not None for field in (choice, selections, text, custom_text)):
+            raise InvalidNotification("a withdrawal carries no answer")
 
         ts = now or _iso_now()
         new_state = _ACTION_TO_STATE[action_kind]
@@ -2506,8 +2636,9 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
             source_message_id = answer_source["message_id"]
             resolution["source"] = answer_source
 
-        with self._lock:
-            self._require_open()
+        with self._lock, self._plan_answer_locked(
+                notification_id, plan_revision, plan_names, plan_access, plan_withdrawal) as plan:
+            resolution.update(plan)
             row = self._conn.execute(
                 "SELECT state, resolution, answer_to_stream_id FROM notifications WHERE notification_id = ?",
                 (notification_id,),
@@ -2542,6 +2673,7 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
                     note=note,
                     effective_spawn_spec=effective_spawn_spec,
                     source_message_id=source_message_id,
+                    plan=plan,
                 )
                 if existing_intent == requested_intent and row["state"] in TERMINAL_STATES:
                     replayed = self._get_locked(notification_id)
@@ -2623,6 +2755,8 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
             if secret_view_release is not None and (normalized_answer is None
                                                     or normalized_answer.get("text") not in (_secret_view.SHOWN, _secret_view.FAILED)):
                 raise InvalidNotification("invalid secret view outcome")
+            if normalized_answer is not None:
+                normalized_answer.update(plan)
             canonical_selections = _canonical_selections(question, selections)
             if selections is not None:
                 resolution["selections"] = canonical_selections
@@ -2638,6 +2772,7 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
                 note=note,
                 effective_spawn_spec=effective_spawn_spec,
                 source_message_id=source_message_id,
+                plan=plan,
             )
             resolution["canonical_intent"] = canonical_intent
             source_marker = None
@@ -2670,7 +2805,8 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
             if before_report_answer is not None and normalized_answer is not None:
                 before_report_answer(normalized_answer)
             resolution_json = json.dumps(resolution)
-            self._conn.execute("BEGIN IMMEDIATE")
+            if not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
             try:
                 self._conn.execute(
                     """
@@ -2773,6 +2909,7 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
             action_kind="resolved",
             by=by,
             actor_provenance=actor_provenance,
+            plan_withdrawal=True,
             now=now,
         )
 

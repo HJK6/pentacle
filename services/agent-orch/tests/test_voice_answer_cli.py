@@ -43,6 +43,11 @@ def test_voice_answer_answer_posts_the_binding_scoped_verb(monkeypatch, capsys):
             ["voice-answer", "answer", "q-3", "--recording-id", "rec-2", "--selection", "a", "--selection", "b", "--text", "both"],
             {"type": "voice_answer.answer", "recording_id": "rec-2", "question_id": "q-3", "selections": ["a", "b"], "text": "both"},
         ),
+        (
+            ["voice-answer", "answer", "q-4", "--recording-id", "rec-2", "--select", "approve", "--plan-revision", "a" * 64],
+            {"type": "voice_answer.answer", "recording_id": "rec-2", "question_id": "q-4", "selections": ["approve"],
+             "plan_revision": "a" * 64},
+        ),
     ]
     for argv, expected in cases:
         args = parser.parse_args(argv)

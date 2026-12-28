@@ -4,11 +4,13 @@ An envelope may carry a ``card`` object that says what kind of ask a question is
 shows that kind's details in a fixed place. Answers do not change. This module checks
 the card and the new option keys (``group``/``chip``, ``entry``, ``image``) and raises
 ``CardFormatError`` carrying the field, rule, message, limit and actual so the author
-can fix the exact violation. Limits count Unicode code points.
+can fix the exact violation. Text limits count Unicode code points except for
+the plan, whose limit and revision use its original UTF-8 bytes.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from typing import Any, Iterable
@@ -22,6 +24,7 @@ SUBKINDS = {
     "review": ("report",),
 }
 DEADLINE_MAX = 60
+PLAN_MAX_BYTES = 65_536
 BLOCKS_MAX = 6
 BLOCKS_AFTER_MAX = 2
 GROUP_MAX = 40
@@ -474,10 +477,53 @@ def _check_secret_envelope(card: dict, response_mode: str, options: list) -> Non
               "and no other key")
 
 
+def _check_plan_tables(markdown: str) -> None:
+    """Match the reader's pipe splitting, but reject ragged tables at creation."""
+    previous_width = table_width = None
+    for number, line in enumerate(markdown.split("\n"), 1):
+        if "|" not in line:
+            previous_width = table_width = None
+            continue
+        cells = line.strip().removeprefix("|").removesuffix("|").split("|")
+        if table_width is None and previous_width is not None and re.fullmatch(r"[\s:|]*-[\s:|-]*", line):
+            if not all(re.fullmatch(r":?-+:?", cell.strip()) for cell in cells):
+                _fail("card.plan.markdown", "plan_table", f"table divider at line {number} needs dashes in every cell")
+            table_width = previous_width
+        if table_width is not None and len(cells) != table_width:
+            _fail("card.plan.markdown", "plan_table",
+                  f"table row at line {number} must have {table_width} cells", table_width, len(cells))
+        previous_width = len(cells)
+
+
+def plan_revision(markdown: str) -> str:
+    """Validate the plan and derive its revision without normalizing its text."""
+    field = "card.plan.markdown"
+    if not isinstance(markdown, str):
+        _fail(field, "card_text_type", "must be a string")
+    try:
+        raw = markdown.encode("utf-8")
+    except UnicodeEncodeError:
+        _fail(field, "plan_utf8", "must be valid UTF-8")
+    if len(raw) > PLAN_MAX_BYTES:
+        _fail(field, "plan_size", "exceeds the UTF-8 byte limit", PLAN_MAX_BYTES, len(raw))
+    if not markdown.strip():
+        _fail(field, "card_text_empty", "must contain nonblank text")
+    if "\x00" in markdown:
+        _fail(field, "plan_nul", "must not contain NUL")
+    # A tag that starts a line opens an HTML block even when nothing closes it.
+    if (re.search(r"""<[!?]|</?[A-Za-z][A-Za-z0-9-]*(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>""", markdown)
+            or re.search(r"^ {0,3}</?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)", markdown, re.MULTILINE)):
+        _fail(field, "plan_html", "use Markdown without raw HTML")
+    _check_plan_tables(markdown)
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _check_kind_rules(card: dict, response_mode: str, options: list) -> None:
     kind = card["kind"]
     if kind not in KINDS:
         _fail("card.kind", "card_kind", "must be approval, decision, action, input, check or review")
+    if "plan" in card and kind != "decision":
+        _fail("card.plan", "card_plan_forbidden", "is only for a decision card")
     subkind = card.get("subkind")
     if "subkind" in card and subkind not in SUBKINDS.get(kind, ()):
         _fail("card.subkind", "card_subkind", f"is not a subkind of {kind}")
@@ -548,9 +594,13 @@ def validate_question_card(card: Any, *, response_mode: str, options: list) -> d
         _fail("card.kind", "card_missing_key", "is required")
     _object(card, "card", required=("v", "kind"), optional=(
         "subkind", "recommended", "deadline", "blocks", "blocks_after", "input", "design", "report", "secret",
-        "secret_view"))
+        "secret_view", "plan"))
     _check_options(options, response_mode)
     _check_kind_rules(card, response_mode, options)
+    if "plan" in card:
+        plan = _object(card["plan"], "card.plan", required=("markdown", "revision"))
+        if plan["revision"] != plan_revision(plan["markdown"]):
+            _fail("card.plan.revision", "plan_revision", "must match the lowercase SHA-256 of the plan bytes")
     if "deadline" in card:
         _text(card["deadline"], "card.deadline", DEADLINE_MAX)
     for i, block in enumerate(_list(card.get("blocks", []), "card.blocks", 0, BLOCKS_MAX)):

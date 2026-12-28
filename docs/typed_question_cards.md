@@ -21,6 +21,7 @@ An operator question is a title, a body and up to five options. A **typed card**
 | `deadline` | optional, one line, 60 |
 | `blocks` | optional, up to 6, shown between the title and the answer area in the given order |
 | `blocks_after` | optional, up to 2 `text` blocks, shown after the options |
+| `plan` | optional, only on `decision`: the plan this question asks about, see [Plans](#plans) |
 | `input` | required on `input`; allowed on `action` with subkind `code`; not elsewhere |
 | `design` | required on `review` without subkind `report`; not elsewhere |
 | `report` | required on `review` with subkind `report`; not elsewhere |
@@ -91,9 +92,33 @@ At zero left, Submit answers through the existing route. No unresolved threads m
 
 Older answers, including spoken or text alone, leave the review intact. After normal validation, staged items or a pending final Submit block such answers with `report_unsent_pending` and trigger pending delivery. The guard exempts Skip (exactly `Skipped by operator` with no selections, even when typed), Later or clear via `prompt.snooze`, `prompt.cancel`, an answerless `notification.resolve` and a hold. After every notice and answer the owner or a seat sharing the work item runs `agent-orch asset review <asset_id>` (add `--session <publisher>` for a peer). Answer threads with `agent-orch asset comments reply <asset_id> <comment_id> --text <words>`.
 
+## Plans
+
+A decision can carry the plan it asks about, so the operator reads and answers the same version in one place. `body` stays complete on its own and says that the plan needs an updated app.
+
+`card.plan` is `{markdown, revision}`. `markdown` holds 1 to 65,536 bytes of UTF-8 and is kept byte for byte, line endings included. `revision` is the lowercase SHA-256 of those bytes. The command derives it from the card file, and an ask with a missing or different one is refused. Blank text, NUL, invalid UTF-8, raw HTML and a table with uneven rows are refused, as is a question that would not fit one message frame. Rules: `card_plan_forbidden`, `plan_size`, `plan_utf8`, `plan_nul`, `plan_html`, `plan_table`, `plan_revision`, `frame_size`. Fixture: `test/fixtures/plan_fixtures_v1.json`, the same bytes in the Web and phone repositories.
+
+**Reading.** Only `prompt.status` returns the text, and only while the question is open (Later included) and the reader has access to it. Every other frame carries `plan: {revision}`: the reply to an ask, lists, notifications, snapshots and pushes. A client offers the answers once that read gave it the plan for the question, notification and revision on screen.
+
+**Answering.** Every answer names `plan_revision` at the top level of its request, Skip and a repeated answer included.
+
+| Route | Where the revision goes |
+|---|---|
+| `prompt.answer`, `notification.resolve` | `plan_revision` beside the answer |
+| `voice_answer.answer` | in the request, and in the recording's item for that question; both must match |
+| `agent-orch prompt answer`, `agent-orch voice-answer answer` | `--plan-revision` |
+
+A chat reply cannot answer a plan. So a question that is answered only that way, asked through the composite `question.open`, cannot carry one (`plan_asker_refused`): the assistant asks with `prompt ask`.
+
+The daemon never fills one in. A missing one is refused with `plan_revision_required`, another one, a mismatched pair of IDs or an answer to a replaced question with `plan_stale`. A caller without access gets the access error, which says nothing about the plan. The store checks access, IDs and revision again inside the transaction that saves the answer, and a refusal changes nothing. While an agent answers for the operator, the desk cannot change hands until that answer is saved. If the desk is in use when an agent passes on an answer, `plan_answer_busy` comes back at once: the answer is not stored yet, and the same command is run again. The saved answer and its resolution record the revision. An app that does not know plans therefore cannot answer: its answers are refused and the question stays open. Later, `prompt.cancel`, `notification.resolve_by_dedup` and expiry need no revision. The last three close the question without an answer.
+
+**Replacing.** A changed plan, title, body or option set is a new question. `prompt.ask` takes `supersedes_question_id` (`--supersedes`) beside the envelope. The new question needs a plan too, and its asker, generation, thread and audience must be those of the old one. One transaction closes the old question with the reason `plan_superseded` and creates the new one. If the old question was answered or closed first, the ask is refused with `plan_supersede_conflict` and writes nothing: read the answer, then ask an ordinary question. An answer that arrives after the replacement gets `plan_stale` and is never moved to the new question. While a replacement waits for a desk ruling the old question stays open, and everything is checked again at release, the asker's place in the thread included.
+
+**Off until the clients are out.** The daemon refuses to ask with a plan (`plan_disabled`) until `PENTACLE_PLAN_CARDS` is `1`, `true`, `on` or `yes`. Turn it on only after the Web and phone builds that read plans are released. The switch covers asking alone: questions already asked are read, answered and withdrawn by the same rules while it is off. A daemon from before plans would show such a question as an ordinary card and accept an answer without a revision, so withdraw every open plan question before going back to one.
+
 ## Refusals
 
-A violation is refused at ask time with the existing `QuestionFormatError` shape (`field`, `rule`, `message`, `limit`, `actual`); the command applies the same checks first and prints them. Rules begin `card_`, `option_`, `design_` or `report_`; a missing blob is `card_blob_missing`. This validates the new field only: a question without `card` is accepted exactly as before, and a `card` key, which used to be kept without being read, is now checked. A card already stored that does not pass is not served; clients get the question without `card`.
+A violation is refused at ask time with the existing `QuestionFormatError` shape (`field`, `rule`, `message`, `limit`, `actual`); the command applies the same checks first and prints them. Rules begin `card_`, `option_`, `design_`, `report_` or `plan_`; a missing blob is `card_blob_missing`. This validates the new field only: a question without `card` is accepted exactly as before, and a `card` key, which used to be kept without being read, is now checked. A card already stored that does not pass is not served; clients get the question without `card`.
 
 ## Answers do not change
 
@@ -130,6 +155,7 @@ agent-orch prompt ask --title … --body … --option … --kind approval --subk
 agent-orch prompt ask … --card-file card.json          # blocks, input; image blocks and option images may give "path"
 agent-orch prompt ask … --kind review --design-project P --design-board B --design-label "revision 3" [--design-view V …]
 agent-orch prompt ask --title … --body … --kind review --subkind report --report-asset A [--report-session host:session]
+agent-orch prompt ask … --kind decision --card-file card.json [--supersedes Q]   # plan.markdown in the file
 ```
 
 `--kind`, `--subkind`, `--recommended` and `--deadline` build a card without blocks. `--card-file` is a JSON `card` object; an `image` block or option image may give `path` (PNG or JPEG) instead of `blob`, and the command uploads it. Flags and file combine; a key given both ways is an error. `--option-json` accepts `group`, `chip`, `entry` and `image`.

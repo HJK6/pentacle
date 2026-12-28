@@ -25,6 +25,7 @@ from _shared.question_card import (
     SCREENS_MAX,
     SECRET_DECLINE_LABEL,
     SECRET_DECLINE_VALUE,
+    plan_revision,
     validate_question_card,
 )
 
@@ -65,7 +66,8 @@ def add_arguments(parser) -> None:
     parser.add_argument("--deadline", help="One line, up to 60 characters, shown on the card.")
     parser.add_argument(
         "--card-file", metavar="PATH",
-        help="JSON card object (blocks, input, ...). An image block or option image may give "
+        help="JSON card object (blocks, input, ...). A decision can include plan.markdown. "
+             "The command derives the revision from the exact UTF-8 text. An image block or option image may give "
              '"path" instead of "blob"; the PNG or JPEG is uploaded and the blob written. '
              "Combine with the flags above; a key given both ways is an error.")
     parser.add_argument("--design-project", help="With --kind review: the Design library project.")
@@ -200,7 +202,23 @@ def _read_card_file(path: str) -> dict[str, Any]:
         raise _error(f"--card-file: not valid JSON: {exc}") from exc
     if not isinstance(card, dict):
         raise _error("--card-file: must hold one JSON object")
+    plan = card.get("plan")
+    if isinstance(plan, dict) and "markdown" in plan and "revision" not in plan:
+        try:
+            plan["revision"] = plan_revision(plan["markdown"])
+        except CardFormatError as exc:
+            raise _error(str(exc)) from exc
     return card
+
+
+def has_plan(args) -> bool:
+    """Whether this ask carries a plan, also when it failed before its envelope was built."""
+    if not getattr(args, "card_file", None):
+        return False
+    try:
+        return "plan" in _read_card_file(args.card_file)
+    except PromptValidationError:
+        return True
 
 
 def _picture_holders(card: dict, options: list[PromptOption]) -> list[dict]:
