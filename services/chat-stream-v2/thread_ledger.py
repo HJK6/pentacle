@@ -443,15 +443,30 @@ def _with_turns(turns, **reader):
     return read
 
 
-def lead_view(conn, ledger, identity, actor, auth, *, limit, lead=(), **filters):
-    """The thread as its lead reads it in full. A handoff to a new lead is built from the same rows."""
+def lead_view(conn, ledger, identity, actor, auth, *, limit, lead=(), full=True, after_key=None, byte_budget=None, **filters):
+    """The thread as its lead reads it, page by page. A handoff to a new lead is built from the same rows.
+
+    A Chat text is there completely or not at all: without its proof the whole entry is left out."""
     try:
         reader, turns = thread_public_append.filed_reader(conn, ledger, identity, live_too=True)
     except SOURCE_READ_ERRORS:
         reader = turns = None  # Unverified public origin or audience keeps the compact projection.
-    rows, more = _timeline_page(_with_turns(turns, lead=lead), conn, ("thread", identity), limit=limit, actor=actor,
-                                work=True, **filters)
-    enrich_timeline(conn, ledger, rows, identity, "seat", auth, True, reader)
+    read = _with_turns(turns if full else None, lead=lead)
+    size = max(limit, 50) if type(limit) is int and limit > 0 else limit
+    rows, more = [], True
+    while more and (not rows or len(rows) <= limit):
+        page, more = _timeline_page(read, conn, ("thread", identity), limit=size, after_key=after_key, actor=actor,
+                                    work=True, **filters)
+        after_key = timeline_key(page[-1]) if page else None
+        for row in page:
+            if row["subject_kind"] in ("direct_message", "direct_reply"):
+                proof = dict(row)
+                _read_full_text(conn, proof, reader)
+                if not proof.get("full_text"):
+                    continue
+            rows.append(row)
+    more, rows = more or len(rows) > limit, rows[:limit]
+    enrich_timeline(conn, ledger, rows, identity, "seat", auth, full, reader, byte_budget=byte_budget)
     return rows, more
 
 
@@ -1933,13 +1948,13 @@ class ThreadLedger:
 
                 page = dict(limit=args.get("limit", 50), before=args.get("before"), after_key=args.get("after_key"),
                             kinds=(entry_kind,) if entry_kind else None)
-                if role == "seat" and full:
+                if role == "seat" and target[0] == "thread":
                     rows, result["has_more"] = lead_view(
-                        conn, self, target[1], actor, auth, lead=(actor, generation), **page)
+                        conn, self, target[1], actor, auth, lead=(actor, generation), full=full, **page)
                 else:
                     rows, result["has_more"] = _timeline_page(
                         _with_turns(turns), conn, target, anchor_key=anchor, subjects=[subject] if subject else None, actor=actor,
-                        work=role == "seat" and target[0] == "thread", exchanges=role in {"operator", "desk"}, **page)
+                        exchanges=role in {"operator", "desk"}, **page)
                     enrich_timeline(conn, self, rows, target[1], role, auth, full, direct_reader)
                 if anchor is not None and (len(rows) != 1 or tuple(timeline_key(rows[0])) != anchor
                                            or rows[0].get("full_text") is not True):

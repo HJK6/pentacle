@@ -1239,11 +1239,13 @@ class _WorkLanesStoreMixin:
             return await self.read_feature(_op)
         return await (self.read if read else self.submit)(_op)
 
-    async def work_lane_handoff(self, predecessor: str, successor: str, *, check_only=False) -> list[dict[str, Any]]:
-        """The predecessor's current open-lane binding follows the successor."""
+    async def work_lane_handoff(self, predecessor: str, successor: str, *, check_only=False, guard=None) -> list[dict[str, Any]]:
+        """The predecessor's current open-lane binding follows the successor. `guard(conn)` can refuse the move."""
         def _op(conn):
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if guard is not None:
+                    guard(conn)
                 prev = _session_conn(conn, predecessor)
                 succ = _session_conn(conn, successor)
                 if not prev or not prev.get("session_generation") or not succ or not succ.get("session_generation"):

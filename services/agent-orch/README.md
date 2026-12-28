@@ -889,7 +889,7 @@ After approval, run `agent-orch inspect "$stream_id" --json` with the exact stre
 
 ## Handoff
 
-`agent-orch spawn --handoff` creates a new top-level successor. The CLI sends `handoff:true`, discovers the caller's stream id as `handoff_from_stream_id`, omits `parent_stream_id`, and preserves omitted visibility so the daemon inherits stored presentation. Immediate and delayed handoffs follow the same rule. Cached legacy requests with a stored explicit `default` retain it; same-key replay retains the admitted successor and receipt. `--handoff` is incompatible with `--parent`.
+`agent-orch spawn --handoff` creates a new top-level successor. The CLI sends `handoff:true`, discovers the caller's stream id as `handoff_from_stream_id`, omits `parent_stream_id`, and preserves omitted visibility so the daemon inherits stored presentation. Immediate and delayed handoffs follow the same rule. Cached legacy requests with a stored explicit `default` retain it; same-key replay retains the admitted successor and receipt. `--handoff` is incompatible with `--parent`. An agent that leads a thread uses `thread-ledger thread replace` instead. See [Replace a thread's agent](../../docs/reference/thread-ledger.md#replace-a-threads-agent).
 
 Web chat shows the successor’s initial prompt as a **System handoff** note. Expand a long note to read the delivered text. For staged prompts this is the file pointer that reached the provider. The daemon records the matching event during spawn, so earlier history stays unchanged and later messages with identical text keep their own attribution.
 

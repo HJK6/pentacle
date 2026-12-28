@@ -2888,9 +2888,7 @@ class SpawnCtl:
         # Accept CLI `initial_prompt`, smoke `prompt`/`brief`, and staged blobs.
         text = await self._brief_from_message(msg)
         if msg.get("handoff") and self.thread_gate is not None:
-            text, operation = await self.thread_gate.first_input(
-                msg.get("handoff_from_stream_id"), idempotency_key or request_id, text)
-            msg = {**msg, "_thread_operation": operation}
+            text = await self.thread_gate.first_input(msg.get("handoff_from_stream_id"), msg.get("_thread_operation"), text)
         full_brief = self._compose_spawn_brief(
             text,
             parent_stream_id=str(msg.get("parent_stream_id") or ""),

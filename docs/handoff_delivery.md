@@ -54,11 +54,12 @@ proves neither acceptance nor cancellation.
 
 ## Handoff of a thread's lead
 
-When the source leads a thread, custody waits until the successor has confirmed
-the handoff with the command it names. Before that the receipt stays pending and
-the source keeps the thread. Without that the successor is closed, the receipt ends as
-`cancelled` with `thread_replacement_unanswered` and the source can start
-another handoff. See [Replace a thread's agent](reference/thread-ledger.md#replace-a-threads-agent).
+An agent that leads an open thread hands over only with `thread-ledger thread
+replace`. `spawn --handoff` refuses it before anything starts. That operation
+uses this same custody move after its successor has confirmed. If an agent gets a
+thread while its ordinary successor starts, the move stops and the desk decides.
+Protected seats keep their own handoff. See
+[Replace a thread's agent](reference/thread-ledger.md#replace-a-threads-agent).
 
 ## Recovery boundary
 

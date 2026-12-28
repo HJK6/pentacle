@@ -394,6 +394,10 @@ class Operation:
             owners[sid] = entry
         return owners
 
+    def thread_guard(self):
+        gate = getattr(self.ctl, "thread_gate", None)
+        return {"guard": lambda conn: gate.guard_move(conn, self.receipt)} if gate else {}
+
     async def move(self, source, target):
         """All writers select current source ownership, including late arrivals."""
         r = self.receipt
@@ -418,7 +422,7 @@ class Operation:
         await self.record_step("children", "prompts", children_moved=r["children_moved"] + count)
         async with self.sessions._graph_lock:
             self.stage = "preservation"
-            await self.store.work_lane_handoff(self.source, self.target, check_only=True)
+            await self.store.work_lane_handoff(self.source, self.target, check_only=True, **self.thread_guard())
             await self.sessions._guard_child_preservation(self.source)
             self.stage = "watch_custody"
             await self.store.prepare_handoff_watches(*self.pair)
@@ -430,7 +434,7 @@ class Operation:
             await self.record_step("prompts", "work_lanes", prompts_moved=r["prompts_moved"] + count,
                                    pending_cards=[])
             self.stage = "work_lanes"
-            lanes = await self.store.work_lane_handoff(self.source, self.target)
+            lanes = await self.store.work_lane_handoff(self.source, self.target, **self.thread_guard())
             await self.record_step(
                 "work_lanes",
                 "watch_custody",
@@ -496,7 +500,7 @@ class Operation:
     async def adopt(self):
         """The predecessor died before its replacement. Its thread and waiting notices still move once."""
         self.stage = "work_lanes"
-        await self.store.work_lane_handoff(self.source, self.target)
+        await self.store.work_lane_handoff(self.source, self.target, **self.thread_guard())
         self.stage = "custody"
         await self.store.handoff_custody_move(*self.pair)
 
@@ -605,7 +609,11 @@ class Operation:
         gate = getattr(self.ctl, "thread_gate", None)
         try:
             # A thread's lead moves only after its successor has confirmed.
-            decision = await gate.decided(self.receipt) if gate else None
+            try:
+                decision = await gate.decided(self.receipt) if gate else None
+            except Stop as exc:
+                self.stage = "confirm"
+                return await self.failure(exc)
             if decision is False:
                 return {**self.receipt, "stage": "confirm"}
             self.decided = decision is True

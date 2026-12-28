@@ -84,7 +84,7 @@ def confirm(conn, ledger, args, auth, entries):
 
 def read(conn, ledger, args, auth):
     from server import WS_MAX_SIZE
-    from thread_ledger import enrich_timeline, timeline_key, timeline_rows
+    from thread_ledger import lead_view, timeline_key
 
     source, saved, assignment, result, assigned = _request(conn, ledger, args, auth)
     limit = args.get("limit", 50)
@@ -92,9 +92,8 @@ def read(conn, ledger, args, auth):
         raise ValueError("thread_limit_invalid")
     if not composite._admission_proven(conn, saved, source):
         raise ValueError("thread_ledger_source_unavailable")
-    rows = timeline_rows(conn, ("thread", assigned), limit=limit, after_key=args.get("after_key"),
-                         actor=assignment["stream_id"], work=True)
-    enrich_timeline(conn, ledger, rows, assigned, "seat", auth, True, byte_budget=WS_MAX_SIZE)
+    rows, _ = lead_view(conn, ledger, assigned, assignment["stream_id"], auth, limit=limit, after_key=args.get("after_key"),
+                        lead=(assignment["stream_id"], assignment["generation"]), byte_budget=WS_MAX_SIZE)
     import home_profiles
     if name := home_profiles.source_sender(conn, saved):
         result = dict(result, home_sender=name)
