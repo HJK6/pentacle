@@ -879,6 +879,26 @@ def test_fresh_bootstrap_uses_preexisting_store_schema_not_filename(tmp_path,pre
     asyncio.run(run())
 
 
+def test_interrupted_archive_creation_starts_over_after_restart(tmp_path, monkeypatch):
+    async def run():
+        store = running(tmp_path)
+        try:
+            index = r._receipt_proof_index
+            def crash(conn, prefix):
+                if prefix == "archive": raise RuntimeError("synthetic crash")
+                index(conn, prefix)
+            monkeypatch.setattr(r, "_receipt_proof_index", crash)
+            with pytest.raises(RuntimeError, match="synthetic crash"): await append(store)
+            with closing(sqlite3.connect(tmp_path / "sessions_archive.db")) as c:
+                assert c.execute("SELECT name FROM sqlite_master").fetchall() == []
+            monkeypatch.setattr(r, "_receipt_proof_index", index)
+            store.stop(); store = running(tmp_path)
+            assert (await append(store))["receipt_rowid"] == 1
+            assert len(await combined(store)) == 1
+        finally: store.stop()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('existing_rows',[0,1])
 def test_actual_legacy_store_never_bootstraps_missing_archive_after_restart(tmp_path,existing_rows):
     async def run():
