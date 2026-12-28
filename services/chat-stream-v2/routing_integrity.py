@@ -25,6 +25,7 @@ from context_adapters import (
     parse_codex_context_reading,
 )
 from inventory import InventoryEmitter
+from session_summary import event_timestamp_epoch
 from store_routing import advance_hook_position, read_hook_position
 from store_specs import normalize_spec_ids, session_row_conn
 
@@ -482,7 +483,10 @@ class RoutingIntegrity:
                     last = effective
                     plan.append((self._observe_tuple_locked, self.store.apply_routing_integrity,
                                  {"effective": tuple(effective), "observed_at": at}))
-            refused = next((raw for _seq, event in page if (raw := _claude_refusal(event))), None)
+            # A resumed run is stored again from its first message. What an earlier run was refused is settled.
+            began = event_timestamp_epoch(generation)
+            refused = next((raw for _seq, event in page if (raw := _claude_refusal(event)) and not (
+                began and (event_timestamp_epoch(event.get("timestamp")) or began) < began)), None)
             ops, staged = [], []
             for method, store_write, kwargs in plan:
                 held: list = []
