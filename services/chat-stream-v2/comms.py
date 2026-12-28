@@ -58,6 +58,7 @@ from boot_ready import (
     claude_command_exactly_in_active_draft,
     claude_composer_empty,
     claude_prompt_ready,
+    codex_prompt_newly_queued,
     codex_reset_interstitial_visible,
     codex_tui_session_visible,
     prompt_in_native_queue,
@@ -387,6 +388,8 @@ class SendPlan:
     use_transcript_proof: bool = False
     #: The send was proven by its queue-map entry (S2 PR 2): provider_queued.
     queued_proof: bool = False
+    #: Codex's screen just before the paste: only a queue entry that came after it is this send's.
+    codex_before: str | None = None
     qa_commission: dict[str, Any] | None = None
     receiver: PublicReceiver | None = None
     opening_fences: AsyncExitStack | None = None
@@ -2541,6 +2544,7 @@ class Comms:
                 before = await tmux.capture(name)
                 await self._assert_codex_pane_input_safe(target, before)
 
+        plan.codex_before = before
         # A local Claude or Codex seat proves from its transcript; every other
         # seat, a remote one included, keeps the pane baseline (S2 PR 2).
         plan.use_transcript_proof = provider in ("codex", "claude") and self._ingest_reads(target)
@@ -2963,7 +2967,7 @@ class Comms:
                 provider_queued = plan.queued_proof or (
                     (provider != "claude" or not plan.use_transcript_proof)
                     and pane_mode_reason is None
-                    and await self._prompt_in_native_queue(target, provider, plan.wire_text)
+                    and await self._prompt_in_native_queue(target, provider, plan.wire_text, before=plan.codex_before)
                 )
                 queued_policy = getattr(self, "queued_send_now", None)
                 if (provider_queued and provider == "claude" and queued_policy is not None
@@ -3026,7 +3030,9 @@ class Comms:
             provider_queued=provider_queued,
         )
 
-    async def _prompt_in_native_queue(self, target: str, provider: str, wire_text: str, *, strict=False) -> bool:
+    async def _prompt_in_native_queue(
+        self, target: str, provider: str, wire_text: str, *, strict=False, before: str | None = None,
+    ) -> bool:
         """One post-delivery capture: is the prompt held in the native queue?
 
         Purely informational; any capture failure answers False so the send's
@@ -3041,6 +3047,8 @@ class Comms:
         except Exception:  # noqa: BLE001 - informational probe only
             if strict: raise
             return False
+        if isinstance(pane, str) and before is not None:
+            return codex_prompt_newly_queued(before, pane, wire_text)
         return isinstance(pane, str) and prompt_in_native_queue(pane, wire_text, provider)
 
     @staticmethod

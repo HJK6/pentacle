@@ -11,6 +11,8 @@ even when the provider redraws its interface.
 from __future__ import annotations
 from pathlib import Path
 
+import pytest
+
 from boot_ready import (  # noqa: E402
     claude_composer_empty,
     claude_prompt_ready,
@@ -18,6 +20,7 @@ from boot_ready import (  # noqa: E402
     claude_prompt_submitted,
     claude_tui_readiness,
     codex_prompt_in_active_draft,
+    codex_prompt_newly_queued,
     codex_prompt_submitted,
     submission_proven_after,
 )
@@ -295,6 +298,69 @@ def test_codex_159_bulleted_queue_header_is_native_queue() -> None:
     assert prompt_in_native_queue(CODEX_159_QUEUED, "some other message", "codex") is False
     # The pre-0.159 unbulleted shape still matches.
     assert prompt_in_native_queue(SAMPLE_QUEUED, SAMPLE_BODY, "codex") is True
+
+
+# Codex 0.177.3 (pending_input_preview.rs): each waiting message shows at most three
+# lines, then an ellipsis, under one of three headers.
+CODEX_LONG = ("Please hand this work to somebody else so that you can look into the open questions first. "
+              "I do not want to split your attention. If the work is almost done, finish it first and then "
+              "we can talk about the open questions and the other two things from yesterday")
+
+
+CODEX_CUT = ("  ↳ Please hand this work to somebody else so that you can look into the open\n"
+             "    questions first. I do not want to split your attention. If the work is\n"
+             "    almost done, finish it first and then we can talk about the open questions\n"
+             "    …\n")
+CODEX_HEADERS = [
+    "• Messages to be submitted after next tool call (press esc to interrupt and send\n  immediately)\n",
+    "• Messages to be submitted at end of turn\n",
+    "• Queued follow-up inputs\n",
+]
+
+
+def _codex_pane(preview="", below=""):
+    return f"◦ Working (4s • esc to interrupt)\n\n{preview}{below}\n› Ask Codex to do anything\n\n  GPT-6-Luna low\n"
+
+
+@pytest.mark.parametrize("header", CODEX_HEADERS)
+def test_codex_shows_one_more_cut_message_than_before_the_paste(header) -> None:
+    other = "  ↳ [from hostb:v2-0000aaaa] another message waits here too\n"
+    now = _codex_pane(header + other + CODEX_CUT)
+    assert codex_prompt_newly_queued(_codex_pane(), now, CODEX_LONG) is True
+    assert codex_prompt_newly_queued(_codex_pane(header + other), now, CODEX_LONG) is True
+    assert codex_prompt_newly_queued(now, _codex_pane(header + other + CODEX_CUT + CODEX_CUT), CODEX_LONG) is True
+    hint = "    ⇧ + ← edit last queued message\n"
+    assert codex_prompt_newly_queued(_codex_pane(), _codex_pane(header + CODEX_CUT + hint), CODEX_LONG) is True
+    assert codex_prompt_newly_queued(_codex_pane(), _codex_pane(header + "  ↳ short one\n" + hint), "short one") is True
+    gaps = header + "  ↳ First part.\n\n    Second part.\n    …\n"
+    assert codex_prompt_newly_queued(_codex_pane(), _codex_pane(gaps), "First part.\n\nSecond part.\n\nThird part.") is True
+    # The landing proof and the account cap ask for the whole text, as before.
+    assert codex_prompt_submitted(now, CODEX_LONG) is False
+    assert prompt_in_native_queue(now, CODEX_LONG, "codex") is False
+
+
+@pytest.mark.parametrize("before, after, prompt", [
+    # An older entry with the same beginning, and a screen that never changed.
+    (_codex_pane(CODEX_HEADERS[2] + CODEX_CUT), _codex_pane(CODEX_HEADERS[2] + CODEX_CUT), CODEX_LONG[:-12] + " another end"),
+    # The same entry in another section now.
+    (_codex_pane(CODEX_HEADERS[0] + CODEX_CUT), _codex_pane(CODEX_HEADERS[1] + CODEX_CUT), CODEX_LONG),
+    # An old preview further up, below it an input and its reply.
+    (_codex_pane(), _codex_pane(CODEX_HEADERS[2] + CODEX_CUT, "› an older input\n• Its reply.\n"), CODEX_LONG),
+    (_codex_pane(), _codex_pane(CODEX_HEADERS[2] + CODEX_CUT, "• Its reply.\n"), CODEX_LONG),
+    (_codex_pane(), _codex_pane(CODEX_HEADERS[2] + CODEX_CUT + "    ⇧← edit last queued message\n", "• Its reply.\n"), CODEX_LONG),
+    # No readable screen before the paste.
+    ("", _codex_pane(CODEX_HEADERS[2] + CODEX_CUT), CODEX_LONG),
+    # A longer entry, a joined word, another word, a message that is not cut, and one cut too early.
+    (_codex_pane(), _codex_pane(CODEX_HEADERS[2] + "  ↳ operator order\n    for someone else\n"), "operator order"),
+    (_codex_pane(), _codex_pane(CODEX_HEADERS[2] + CODEX_CUT.replace("this work", "thiswork")), CODEX_LONG),
+    (_codex_pane(), _codex_pane(CODEX_HEADERS[2] + CODEX_CUT), CODEX_LONG.replace("somebody", "nobody")),
+    (_codex_pane(), _codex_pane(CODEX_HEADERS[2] + CODEX_CUT.replace("    …\n", "")), CODEX_LONG),
+    (_codex_pane(), _codex_pane(CODEX_HEADERS[2] + "  ↳ Please hand this work\n    …\n"), CODEX_LONG),
+    (_codex_pane(), _codex_pane(CODEX_HEADERS[2] + CODEX_CUT), ""),
+], ids=["same-beginning", "moved", "old-section", "old-section-reply", "old-section-hint", "no-screen", "longer", "joined-word", "other-word",
+        "not-cut", "cut-early", "empty"])
+def test_codex_queue_preview_of_another_message_does_not_count(before, after, prompt) -> None:
+    assert codex_prompt_newly_queued(before, after, prompt) is False
 
 
 # -- gemini --------------------------------------------------------------------

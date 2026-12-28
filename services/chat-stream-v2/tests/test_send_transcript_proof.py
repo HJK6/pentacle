@@ -689,6 +689,41 @@ def test_a_remote_codex_send_keeps_the_pane_proof(tmp_path):
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("queue, queued", [("joins", True), ("older entry only", False), ("empty", False)])
+def test_a_long_local_codex_send_says_queued_before_its_proof(tmp_path, queue, queued):
+    """Codex cuts the waiting message, and its transcript has no enqueue record."""
+    from test_submission_predicates import CODEX_CUT, CODEX_HEADERS, CODEX_LONG, _codex_pane
+
+    class CutQueueTmux(FakeTmux):
+        screen = _codex_pane(CODEX_HEADERS[2] + CODEX_CUT if queue == "older entry only" else "")
+
+        async def paste(self, _name, text, *, on_enter=None):
+            self.pastes.append(text)
+            if queue == "joins":
+                self.screen = _codex_pane(CODEX_HEADERS[2] + CODEX_CUT)
+            on_enter(time.monotonic())
+
+        async def capture(self, _name):
+            return self.screen
+
+    async def go():
+        tmux = CutQueueTmux()
+        tmux.screen = CutQueueTmux.screen
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        ingest = bare_ingest(sessions)
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        try:
+            await sessions.open(HOST, NAME, provider="codex", bootstrap_state="ready")
+            text = CODEX_LONG if queue == "joins" else CODEX_LONG[:-12] + " another end"
+            result = await comms.send(_send(comms, "send-cut", text))
+            assert tmux.pastes == [text]
+            assert (result["delivery"], result["submission_confirmed"]) == ("committed_pending_proof", False), result
+            assert result.get("provider_queued", False) is queued
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
 @pytest.mark.parametrize("mid_turn", [False, True])
 def test_with_no_ingest_a_local_claude_send_keeps_the_pane_proof(tmp_path, mid_turn):
     """Review A1: under --disable-ingest no transcript is read, so the base path runs."""

@@ -43,6 +43,8 @@ acknowledgement. This adds no dispatch or receipt mutation.
 
 Claude Code and Codex accept input typed during a running turn into their own queue and submit it when the turn yields. The daemon reports confirmed queue admission as `landed`, with `provider_queued: true` in the send result and `reason: "provider_queued"` in the physical receipt. A new alias of a queued attempt records `reason: "coalesced_replay:<winner>;provider_queued"`. Exact replays preserve the queued flag and observe the existing receipt.
 
+Codex shows only the beginning of a long queued message, which proves no landing. The service compares the queue shown right before the paste with the one after it, and only one more such entry counts for this send. The send result stays `committed_pending_proof` and still carries `provider_queued: true`, so a client can show **Queued**. That is a caption only: the client still treats the message as unproven. The receipt does not store the flag, so a client that restarts before the landing shows **Sending** again.
+
 Client captions for the latest uncorrelated client-origin row: `provider_queued` → **Queued**; `landed` without it (optimistic status `acked`) → **Sent** at once, without waiting for the transcript echo; otherwise **Sending**. The correlated USER echo then applies the rules above. `provider_queued` is distinct from `committed_pending_proof` (submission proof not yet surfaced) and from the client-side hold (`turn_queued`, which alone drives queued-send flushing); it does not change `PentacleSendState`.
 
 ## Pre-admission refusal recovery

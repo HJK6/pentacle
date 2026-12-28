@@ -308,10 +308,15 @@ def test_retired_codex_control_leaves_ordinary_queued_delivery_intact(tmp_path):
             assert await h.store.get_send_receipt(SID, 'selected') == before
 
             body = 'ordinary queued input'
-            h.tmux.screen = (
-                'OpenAI Codex\n• Messages to be submitted after next tool call\n'
-                f'  {body}\n› \n  gpt-6-test high'
-            )
+            h.tmux.screen = 'OpenAI Codex\n› \n  gpt-6-test high'
+            paste = h.tmux.paste
+
+            async def joins_the_queue(*args, **options):
+                pasted = await paste(*args, **options)
+                h.tmux.screen = ('OpenAI Codex\n• Messages to be submitted after next tool call\n'
+                                 f'  ↳ {body}\n› \n  gpt-6-test high')
+                return pasted
+            h.tmux.paste = joins_the_queue
             result = await h.comms.send({
                 'host': 'fixture', 'session_name': 'v2-capacity',
                 'text': body, 'request_id': 'ordinary-codex-send', '_auth_context': AUTH,
