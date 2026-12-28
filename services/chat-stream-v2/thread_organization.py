@@ -453,8 +453,8 @@ def _registered_route_operator(ledger, route):
             and _registered_operator(ledger, route["actor_stream_id"]))
 
 
-def told_here(conn, ledger, reference, actor, thread_id):
-    """Whether this is a verified message of the operator in this very thread. A word in another one closes nothing here."""
+def told_here(conn, ledger, reference, actor, thread_id, after):
+    """Whether this is a verified message of the operator in this very thread, filed after `after`. A word in another one closes nothing here."""
     import thread_status
 
     entry = tags.resolve(conn, "direct_message", reference)
@@ -463,7 +463,9 @@ def told_here(conn, ledger, reference, actor, thread_id):
     if entry and entry.author == "operator":
         subjects.append(entry.subject)
     return bool(_operator_reference(conn, ledger, reference, actor, thread_id=thread_id)) and any(
-        thread_status.resolve_source(conn, ledger, thread_id, actor, subject) for subject in subjects)
+        thread_status.resolve_source(conn, ledger, thread_id, actor, subject) and (not after or conn.execute(
+            f"SELECT 1 FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH} AND rowid>?", (*subject, after)).fetchone())
+        for subject in subjects)
 
 
 def _operator_reference(conn, ledger, reference, actor, *, thread_id=None, registered=False):

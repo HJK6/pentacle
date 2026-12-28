@@ -232,8 +232,11 @@ async def test_a_later_word_to_keep_the_thread_ends_the_finish_that_waits(tmp_pa
         # The regular check had read the finish just before that word.
         assert await lifecycle.repeat(h.ledger, intent) is None
         assert (await show_thread(h))["state"] == "open"
-        # A new Delete is the newest word.
-        assert (await h.ledger.request("thread.archive.v1", before, OPERATOR))["state"] == "finished"
+        # A repeat of that Delete is still the earlier word. The apps give a new Delete an ID of its own.
+        with pytest.raises(ValueError, match="thread_kept_open"):
+            await h.ledger.request("thread.archive.v1", before, OPERATOR)
+        again = dict(fields(await show_thread(h)), request_id="again")
+        assert (await h.ledger.request("thread.archive.v1", again, OPERATOR))["state"] == "finished"
 
 
 async def fence(h, sql):
@@ -275,6 +278,23 @@ async def test_a_finish_is_written_once_and_never_changed(tmp_path):
                 await lifecycle.close(h.ledger, dict(intent, request_id="other"), caller)
         await settle()
         assert len(h.phones.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_approval_that_waited_closes_nothing_once_the_operator_wrote_again(tmp_path, monkeypatch):
+    async with live(tmp_path) as h:
+        card, reasons = await suggest(h), waits(monkeypatch)
+        with pytest.raises(ValueError, match="thread_report_pending"):
+            await send(h, tap(card))
+        intent = json.loads((await task(h))["finish_intent"])
+        await input_source(h, "more", "Wait, one more question")
+        reasons.clear()
+        with pytest.raises(ValueError, match="thread_revision_conflict"):
+            await lifecycle.repeat(h.ledger, intent)
+        for key in ("tap", "again"):
+            with pytest.raises(ValueError):
+                await send(h, tap(card, key=key))
+        assert (await command(h, "show", h.thread))["state"] == "open"
 
 
 @pytest.mark.asyncio

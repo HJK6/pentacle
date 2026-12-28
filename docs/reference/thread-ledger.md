@@ -323,7 +323,8 @@ asked for, that finish is withdrawn. The answer then has `finish_withdrawn: true
 
 A repeat with the same ID returns the first result. A changed thread is
 refused with `thread_revision_conflict` and never finished by the repeat of a
-waiting finish. On a daemon without an assistant nobody could take the open
+waiting finish. A finish that was refused or withdrawn while it waited stays so:
+the same request gets the same refusal, whoever sends it. On a daemon without an assistant nobody could take the open
 things over, so such a thread stays open with the refusal named after the
 first of them.
 
@@ -2370,7 +2371,9 @@ like any other answer. It settles only the messages named with `--covers`.
 All others belong to the desk from that moment, also while the finish waits,
 and what the agent writes afterwards answers none of them. The same request
 with other words or other messages is refused with `thread_request_conflict`.
-An agent that is refused when it closes itself reads this command.
+One message of the operator closes a thread once, with or without a request ID.
+If something new came while that finish waited, only a later message of the
+operator can start another one. An agent that is refused when it closes itself reads this command.
 
 The lead and desk can read the source references for gaps in
 `remaining_work_sources` alongside `pending`. A proven turn can combine

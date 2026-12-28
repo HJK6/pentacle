@@ -144,13 +144,14 @@ def confirm_ready(conn, thread_id, stream, key, reference, desk):
     assigned = conn.execute("SELECT created_at FROM v2_thread_events WHERE sequence=?",
                             (lead["assignment_sequence"],)).fetchone()[0]
     causes = _causes(task)
-    since = max(tags.instant(at) for at in (assigned, *(causes[name]["at"] for name in (LOSS, DONE) if name in causes)))
+    # A finish that waits was decided for the thread, whoever leads it. It ends by itself or by a new decision.
+    ending = [name for name in causes if name != FINISH or not task["finish_intent"]]
+    since = max(tags.instant(at) for at in (assigned, *(causes[name]["at"] for name in ending)))
     # The agent's own message to this desk proves both that it runs and that it can answer.
     if ((delivery.get("from_stream_id"), delivery.get("to_stream_id")) != (stream, desk[0])
             or told["created_at"] < since.timestamp()):
         raise ValueError("thread_ready_reference_invalid")
-    # A finish that waits was decided for the thread, whoever leads it. It ends by itself or by a new decision.
-    _drop(conn, task, *(causes if not task["finish_intent"] else (LOSS, DONE)), kind="ready", **receipt)
+    _drop(conn, task, *ending, kind="ready", **receipt)
     return dict(thread_id=thread_id, task_id=task["task_id"], state="ready")
 
 
@@ -186,12 +187,12 @@ def _body(scan, task, lead, problem):
     if owed and thread_leads.gone(conn, lead):  # Until there is an agent the desk may answer itself.
         lines += ["To read them and answer yourself:", f"{ledger} pending-replies {thread} --json"]
     if lead and not problem:
-        if LOSS in causes or DONE in causes:
+        if LOSS in causes or DONE in causes or not intent:  # Only a finish that waits is decided.
             lines += [f"To go on with {lead['stream_id']}, let it read the thread and tell you so. Then:",
                       f"{ledger} lead set {thread} --stream {lead['stream_id']} --ready-for {_ready_key(task, lead)} --reference TELL_ID"]
     else:
         lines += _new_agent(scan, task)
-    return "\n".join([*lines, "To finish it. What is still open becomes yours:", f"{ledger} finish {thread} --reason \"WHY\""])
+    return "\n".join([*lines, "To finish it. What is still open becomes yours:", f"{ledger} finish {thread} --reason \"ONE LINE FOR THE OPERATOR\""])
 
 
 def _new_agent(scan, task):
@@ -237,6 +238,7 @@ async def retry(ledger):
                 with conn:
                     task = open_task(conn, thread)
                     if task and task["finish_intent"]:
+                        thread_registry.lifecycle.refuse(conn, intent, code)
                         causes = _causes(task)
                         causes[FINISH].update(refused=code, at=tags.timestamp())
                         conn.execute("UPDATE v2_thread_review_jobs SET finish_intent=NULL,task_due_at=NULL,task_reasons=? "

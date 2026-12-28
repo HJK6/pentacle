@@ -32,6 +32,11 @@ def initialize(conn):
         survivor_id TEXT REFERENCES v2_threads(thread_id))""")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_lifecycle_survivor
         ON v2_thread_lifecycle_events(survivor_id,sequence)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_finish_decisions (
+        request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, operator_source TEXT,
+        intent_json TEXT NOT NULL, entries INTEGER NOT NULL, refused TEXT)""")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_finish_instruction
+        ON v2_thread_finish_decisions(thread_id,operator_source) WHERE operator_source IS NOT NULL""")
 
 
 def details(conn, sequence):
@@ -579,6 +584,43 @@ def lead_words(identity):
             f"agent-orch thread-ledger timeline --thread {identity} --full --json")
 
 
+def decide(conn, intent, actor):
+    """One instruction is one decision, with its writer and the state it was made on, however often it is sent."""
+    conn.execute("""INSERT OR IGNORE INTO v2_thread_finish_decisions(request_id,thread_id,operator_source,intent_json,entries)
+        VALUES (?,?,?,?,(SELECT coalesce(max(rowid),0) FROM v2_thread_entries))""",
+        (intent["request_id"], intent["thread_id"], intent.get("operator_source"),
+         json.dumps({**intent, "actor": actor}, sort_keys=True)))
+
+
+def decided(conn, intent, actor):
+    """The stored decision that this request repeats, or None for a new one. What was refused stays refused, for everybody."""
+    row = conn.execute("""SELECT intent_json,refused FROM v2_thread_finish_decisions
+        WHERE thread_id=:thread_id AND operator_source=:source OR request_id=:request_id
+        ORDER BY operator_source IS :source DESC""", dict(
+            thread_id=intent["thread_id"], source=intent.get("operator_source"), request_id=intent["request_id"])).fetchone()
+    if not row:
+        return None
+    if row["refused"]:
+        raise ValueError(row["refused"])
+    stored = json.loads(row["intent_json"])
+    free = ("request_id", "expected_revision", "final")  # The words are compared with the ones that were published.
+    if {name: value for name, value in stored.items() if name not in free} != {
+            **{name: value for name, value in intent.items() if name not in free}, "actor": actor}:
+        raise ValueError("thread_request_conflict")
+    del stored["actor"]
+    return stored
+
+
+def used(conn, identity):
+    """How far the thread was filed at the last instruction of the operator to close it. Only a later one is a new one."""
+    return conn.execute("""SELECT coalesce(max(entries),0) FROM v2_thread_finish_decisions
+        WHERE thread_id=? AND operator_source IS NOT NULL""", (identity,)).fetchone()[0]
+
+
+def refuse(conn, intent, code):
+    conn.execute("UPDATE v2_thread_finish_decisions SET refused=? WHERE request_id=?", (code, intent["request_id"]))
+
+
 def waiting(conn, identity):
     """The finish of this thread that has to wait, as its task stored it, or None."""
     import thread_staffing
@@ -594,6 +636,8 @@ def withdraw(conn, identity):
     task = thread_staffing.open_task(conn, identity)
     if not task or thread_staffing.FINISH not in thread_staffing._causes(task):
         return False
+    if intent := waiting(conn, identity):
+        refuse(conn, intent, "thread_kept_open")
     conn.execute("UPDATE v2_thread_review_jobs SET finish_intent=NULL,task_due_at=NULL WHERE thread_id=?", (identity,))
     thread_staffing._drop(conn, task, thread_staffing.FINISH)
     return True
@@ -629,6 +673,9 @@ def finish(conn, ledger, intent, actor, review):
     current["open_owed_ids"] = open_owed(conn, stream, thread_source_ids(conn, identity))
     if replay(conn, identity, action, args, writer, generation):
         return current
+    if refused := conn.execute("SELECT refused FROM v2_thread_finish_decisions WHERE request_id=? AND refused IS NOT NULL",
+                               (args["request_id"],)).fetchone():
+        raise ValueError(refused[0])
     if canonical_thread_id(conn, identity) != identity:
         raise ValueError("thread_merged")
     lead = leads.current_lead(conn, identity)
@@ -645,6 +692,7 @@ def finish(conn, ledger, intent, actor, review):
     try:
         _require_quiet(conn, identity, review, consent=actor["role"] == "operator")
     except Wait as wait:
+        decide(conn, args, actor)
         intent = {**args, "actor": actor, "wait_code": wait.code, "retry_at": wait.retry_at and tags.timestamp(wait.retry_at)}
         task = thread_staffing.require_task(conn, identity, thread_staffing.FINISH, intent=intent)
         return {**current, "task_id": task, "wait_code": wait.code, "retry_at": intent["retry_at"]}

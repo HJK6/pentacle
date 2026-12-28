@@ -419,7 +419,8 @@ def last_words(conn, ledger, identity, writer, key, message, members):
     tags.apply_tag(conn, tags.publication_entry(conn, stored, event=stored["event"]), ("thread", identity), "add",
                    origin="publish", actor=writer["stream_id"], generation=writer["generation"], preserve_source=True)
     thread_native.credit(conn, identity, final=stored["event_id"],
-                         members={tuple(item) for item in members if item[0] == "direct_message"})
+                         members={(kind, chat, member) for kind, chat, member in members if kind == "direct_message"
+                                  and _answers_direct(conn, ledger, writer, identity, chat, member)})
     if ledger.composite.enabled:
         thread_duties.take_messages(conn, ledger, identity, thread["title"])
     return stored["event_id"], stored

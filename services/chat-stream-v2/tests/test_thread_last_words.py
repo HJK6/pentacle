@@ -5,18 +5,21 @@ import pytest
 
 from close_waiting import CloseWaiting
 from sessions import VerbError
-from test_assistant_composite_addressing import SEAT_B, _run
+from test_assistant_composite_addressing import SEAT_B, SENDER, _run
 from test_shared_answering import file_store
 from test_thread_answer import save, seat
 from test_thread_archive import desk, enable, led, status
 from test_thread_assets import services
-from test_thread_credit import ask, journey, leave
+from test_thread_credit import ask, finished, journey, leave, reply
 from test_thread_direct import native_event
+from test_thread_evolution import decide
 from test_thread_finish import duties
 from test_thread_overlap import restart
 from test_thread_record import rpc
 from test_thread_registry import command, opened
-from test_thread_task import waits
+from test_thread_review import reviewed
+from test_thread_task import SEAT_A, case, close_both, published, waits
+from test_thread_work_notice import bind
 from thread_items import commands
 import thread_lifecycle as lifecycle
 
@@ -134,4 +137,109 @@ def test_the_refused_agent_reads_the_command_that_closes_both(tmp_path, monkeypa
         said, = [entry for entry in page["entries"] if entry["subject_id"] == "close"]
         done = await close(c, members=[[said[field] for field in ("subject_kind", "subject_stream", "subject_id")]])
         assert done["state"] == "finished" and await duties(c.h) == []
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_an_agent_that_closes_both_after_the_desk_waits_like_the_desk(tmp_path, monkeypatch, held):
+    """The command as the refusal prints it, without a request ID, while another finish of the thread waits."""
+    async def scenario(world):
+        await save(world.h, world.h.thread, "close", "Close this and yourself")
+        reasons = [] if held else waits(monkeypatch)
+        if held:
+            await reviewed(world.h, world.auth(SEAT_A), keep_open=True)
+        first = await rpc(world.h, "thread.finish", world.auth(SEAT_A), thread_id=world.h.thread, reason="Settled")
+        fields = dict(thread_id=world.h.thread, operator_source="close", final="All set.")
+        second = await rpc(world.h, "thread.finish", world.auth(SEAT_B), **fields)
+        assert first["wait_code"] == second["wait_code"] and await published(world) == ["All set."]
+        if not held:
+            reasons.clear()
+            assert (await rpc(world.h, "thread.finish", world.auth(SEAT_B), **fields))["state"] == "finished"
+            assert await published(world) == ["All set."]
+    case(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+@pytest.mark.parametrize("request_id", ["both", "another", None])
+@pytest.mark.parametrize("checked", [True, False])
+def test_the_same_instruction_never_closes_a_thread_that_went_on(tmp_path, monkeypatch, replaced, request_id, checked):
+    """The operator wrote again while the finish waited. Only what they write after that can close the thread."""
+    async def scenario(world):
+        h, reasons = world.h, waits(monkeypatch)
+        assert (await close_both(world, request_id="both"))["wait_code"]
+        await save(h, h.thread, "more", "Wait, one more question")
+        if replaced:
+            await bind(h, SENDER)
+        reasons.clear()
+        if checked:
+            await world.pass_(600)
+            assert (await world.task())["finish_intent"] is None
+        words = await published(world)
+        fields = dict(thread_id=h.thread, reason="Settled", operator_source="close", final="All set. The legend is on the map.")
+        again = fields | ({"request_id": request_id} if request_id else {})
+        for agent in (SEAT_B, SENDER if replaced else SEAT_B):
+            for _ in range(2):
+                with pytest.raises(VerbError) as refused:
+                    await rpc(h, "thread.finish", world.auth(agent), **again)
+                assert refused.value.code == "thread_revision_conflict" or not checked and agent == SENDER
+        assert (await command(h, "show", h.thread))["state"] == "open" and await published(world) == words
+        lead = SENDER if replaced else SEAT_B
+        await save(h, h.thread, "now", "Now close it and yourself")
+        fresh = dict(fields, operator_source="now", final="Both are done.")
+        assert (await rpc(h, "thread.finish", world.auth(lead), **fresh))["state"] == "finished"
+        assert await published(world) == [*words, "Both are done."]
+        await decide(h, "reopen", h.thread, "again")
+        await bind(h, lead)
+        assert (await rpc(h, "thread.finish", world.auth(lead), **fresh))["state"] == "open"
+        assert (await command(h, "show", h.thread))["state"] == "open"
+    case(tmp_path, monkeypatch, scenario)
+
+
+def test_an_older_message_is_no_new_instruction(tmp_path, monkeypatch):
+    async def scenario(world):
+        h, reasons = world.h, waits(monkeypatch)
+        await save(h, h.thread, "older", "What about the legend?")
+        assert (await close_both(world))["wait_code"]
+        await save(h, h.thread, "more", "Wait, one more question")
+        reasons.clear()
+        await world.pass_(600)
+        with pytest.raises(VerbError, match="thread_cleanup_unauthorized"):
+            await rpc(h, "thread.finish", world.auth(SEAT_B), thread_id=h.thread, operator_source="older", final="Done.")
+        assert (await command(h, "show", h.thread))["state"] == "open"
+    case(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("ended", ["wrote", "held"])
+def test_a_repeated_request_of_the_desk_gets_the_same_refusal(tmp_path, monkeypatch, ended):
+    async def scenario(world):
+        h, reasons = world.h, waits(monkeypatch)
+        fields = dict(thread_id=h.thread, request_id="desk", reason="Settled")
+        assert (await rpc(h, "thread.finish", world.auth(SEAT_A), **fields))["wait_code"]
+        if ended == "wrote":
+            await save(h, h.thread, "more", "Wait, one more question")
+        else:
+            await reviewed(h, world.auth(SEAT_A), keep_open=True)
+        reasons.clear()
+        await world.pass_(600)
+        with pytest.raises(VerbError, match="thread_revision_conflict" if ended == "wrote" else "thread_kept_open"):
+            await rpc(h, "thread.finish", world.auth(SEAT_A), **fields)
+        assert (await command(h, "show", h.thread))["state"] == "open"
+    case(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_last_words_leave_the_desk_what_it_already_has(tmp_path, monkeypatch, named):
+    async def body(c):
+        c.h.composite.thread_ledger = c.ledger
+        await ask(c, "old")
+        await finished(c)
+        await decide(c.h, "reopen", c.tid, "again")
+        await command(c.h, "lead.set", c.tid, stream=SEAT_B, caller=c.desk)
+        await save(c.h, c.tid, "close", "Close this and yourself")
+        await command(c.h, "finish", c.tid, caller=seat(c.h, SEAT_B), operator_source="close", final="Closing.",
+                      members=[["operator_message", "thread:" + c.tid, "close"]] + [["direct_message", c.sid, "old"]] * named)
+        await c.filing.tick()
+        await c.h.composite.owed.tick()
+        assert "old" not in await c.links() and await duties(c.h) == ["message"]
+        assert (await reply(c, "old"))["state"] == "answered"
     journey(tmp_path, monkeypatch, body)

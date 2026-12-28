@@ -21,10 +21,11 @@ from test_thread_record import rpc
 from test_thread_replace import HOST, another, ask, journey, reach, send, successor
 from test_thread_registry import command
 from test_thread_spawn import choice
+from test_thread_task import waits
 from thread_reply_duty import return_due
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
-LOSSES = ("closed", "dead", "stopped", "account", "no_account", "failed", "lost_successor", "stuck", "cleared")
+LOSSES = ("closed", "dead", "stopped", "account", "no_account", "failed", "lost_successor", "stuck", "cleared", "went_on")
 
 
 def lines(text, *words):
@@ -91,6 +92,15 @@ async def lose(h, client, pane, monkeypatch, tid, lead, how):
         await meter(h, lead, spare=20 if how == "account" else 100)
     elif how == "cleared":
         await command(h, "lead.clear", tid, caller=seat(h, SEAT_A))
+    elif how == "went_on":
+        # Nobody is lost. The operator wrote again while a finish had to wait, so that finish no longer fits.
+        reasons = waits(monkeypatch)
+        assert (await command(h, "finish", tid, caller=seat(h, SEAT_A), request_id="early", reason="Settled"))["wait_code"]
+        await send(client, tid, "more")
+        reasons.clear()
+        with monkeypatch.context() as later:
+            later.setattr(staffing, "time", lambda: time() + 60)
+            await staffing.retry(h.ledger)
     elif how == "failed":
         monkeypatch.setattr(replace, "ANSWER_LIMIT", replace.timedelta(seconds=1))
         await run(h, monkeypatch, lines((await due(h, tid))["text"], "replace")[0])
@@ -144,10 +154,11 @@ def test_each_command_of_the_task_does_what_it_says(tmp_path, monkeypatch, how, 
         item = await due(h, tid)
         text = item["text"]
         assert len(lines(text, "finish")) == 1 and len(lines(text, "replace", "set")) == 1, text
-        assert bool(lines(text, "replace")) == (how not in ("no_account", "stuck", "cleared")), text
+        assert bool(lines(text, "replace")) == (how not in ("no_account", "stuck", "cleared", "went_on")), text
+        assert bool(lines(text, "--ready-for")) == (how == "went_on") and "ONE LINE FOR THE OPERATOR" in lines(text, "finish")[0]
         if which == "answer":
             # An agent that is only out of usage may still come back and answer.
-            assert bool(found := lines(text, "pending-replies")) == (how not in ("account", "no_account", "stuck")), text
+            assert bool(found := lines(text, "pending-replies")) == (how not in ("account", "no_account", "stuck", "went_on")), text
             for line in found:
                 [group] = (await run(h, monkeypatch, line))["reply_sets"]
                 assert group["members"] == ["waiting"]
@@ -167,6 +178,11 @@ def test_each_command_of_the_task_does_what_it_says(tmp_path, monkeypatch, how, 
             assert (await due(h, tid))["text"].count("replace") == 0
             await pane.reply()
             await reach(h, tid, "complete")
+        elif how == "went_on":
+            lead = item["lead"]["stream_id"]
+            await h.tell(tell_id="read", to_stream_id=SEAT_A, from_stream_id=lead, text="I have read it.", _auth_context=seat(h, lead))
+            await run(h, monkeypatch, lines(text, "set")[0].replace("TELL_ID", "read"))
+            assert await h.store.read_feature(lambda conn: staffing.due(conn, h.ledger, SEAT_A)) == []
         else:
             await run(h, monkeypatch, lines(text, "set")[0].replace("AGENT", SENDER))
             assert (await due(h, tid))["lead"]["stream_id"] == SENDER

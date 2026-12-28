@@ -1464,17 +1464,6 @@ class ThreadLedger:
         intent = {name: args[name] for name in FINISH_FIELDS if name in args}
         said = []
 
-        def decided(conn):
-            """The revision this very request was first decided on, or None for a new one."""
-            prior = conn.execute("SELECT request_json FROM v2_thread_lifecycle_events WHERE request_id=?",
-                                 (intent.get("request_id"),)).fetchone()
-            waits = own and not prior and thread_registry.lifecycle.waiting(conn, identity)
-            if waits and waits["request_id"] == intent["request_id"]:
-                if waits.get("members") != intent.get("members"):
-                    raise ValueError("thread_request_conflict")
-                return waits["expected_revision"]
-            return json.loads(prior[0])["expected_revision"] if prior else None
-
         def authorize(conn):
             thread_registry.require_enabled(conn)
             role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
@@ -1486,47 +1475,50 @@ class ThreadLedger:
                 raise ValueError(UNAUTHORIZED)
             return "lead", actor, generation
 
-        def last_words(conn):
-            """First in the transaction: a finish that has to wait keeps them too, so that the agent can leave."""
-            _, actor, generation = authorize(conn)
-            key = f"thread-final:{identity}:{intent['request_id']}"
-            if first := decided(conn):
-                intent["expected_revision"] = first
-            elif not conn.execute("SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key=?", (key,)).fetchone():
-                if (thread_leads.current_lead(conn, identity) != {"stream_id": actor, "generation": generation}
-                        or not thread_leads.may_act(conn, actor, generation)):
+        def admit(conn):
+            """First in the transaction. The same instruction is the decision that is stored, and only a new one is judged."""
+            lifecycle = thread_registry.lifecycle
+            role, actor, generation = authorize(conn)
+            who, writer = dict(role=role, actor=actor, generation=generation), {"stream_id": actor, "generation": generation}
+            stored = lifecycle.decided(conn, intent, who)
+            if stored:
+                intent.clear()
+                intent.update(stored)
+            if not own:
+                return
+            if not stored:
+                if thread_leads.current_lead(conn, identity) != writer or not thread_leads.may_act(conn, actor, generation):
                     raise ValueError(UNAUTHORIZED)
-                if not organization.told_here(conn, self, args["operator_source"], actor, identity):
+                if not organization.told_here(conn, self, args["operator_source"], actor, identity, lifecycle.used(conn, identity)):
                     raise ValueError("thread_cleanup_unauthorized")
                 if thread_registry.revision(conn, identity, self.questions_path) != intent["expected_revision"]:
                     raise ValueError("thread_revision_conflict")
-            intent["final"], stored = thread_answer.last_words(
-                conn, self, identity, {"stream_id": actor, "generation": generation}, key, args["final"], members)
-            if stored:
-                said.append(stored)
+            # Before anything can wait: a finish that has to wait keeps the words too, so that the agent can leave.
+            intent["final"], published = thread_answer.last_words(
+                conn, self, identity, writer, f"thread-final:{identity}:{intent['request_id']}", args["final"], members)
+            if published:
+                said.append(published)
                 # The answer itself belongs to the thread. Only what comes after it is a change.
                 intent["expected_revision"] = thread_registry.revision(conn, identity, self.questions_path)
+                lifecycle.decide(conn, intent, who)
 
-        def same_request(conn):
-            """Without its ID, the repeated command of a lead means the finish that already waits."""
-            _, actor, generation = authorize(conn)
-            waits = own and thread_registry.lifecycle.waiting(conn, identity)
-            if waits and (waits["actor"]["actor"], waits["actor"]["generation"]) == (actor, generation):
-                intent.setdefault("request_id", waits["request_id"])
+        def revision(conn):
+            """What this very request was finished on, or the state now."""
+            prior = conn.execute("SELECT request_json FROM v2_thread_lifecycle_events WHERE request_id=?",
+                                 (intent.get("request_id"),)).fetchone()
+            return json.loads(prior[0])["expected_revision"] if prior else thread_registry.revision(conn, identity, self.questions_path)
 
-        await self.store.read_feature(same_request)
+        await self.store.read_feature(authorize)
         if intent.get("expected_revision") is None:
             if self.filing is not None:
                 await self.filing.tick()  # The finish files first, which would change the revision read here.
-
-            intent["expected_revision"] = await self.store.read_feature(
-                lambda conn: decided(conn) or thread_registry.revision(conn, identity, self.questions_path))
+            intent["expected_revision"] = await self.store.read_feature(revision)
         intent["reason"] = intent.get("reason") or "Finished"
         if intent.get("request_id") is None:  # The same request against the same state is the same finish.
             intent["request_id"] = "finish-" + hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest()[:32]
         try:
             result = await thread_registry.lifecycle.close(self, intent, auth, authorize=authorize,
-                                                           admit=last_words if own else None)
+                                                           admit=admit)
         except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
             raise ValueError("thread_ledger_source_unavailable") from exc
         for stored in said:

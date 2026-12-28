@@ -330,7 +330,9 @@ def _review_submit_and_close_order(tmp_path, monkeypatch, *, barrier):
                 await answer_question(notify)
                 await h.queue.drain_once(force=True)
                 await rpc(h, "thread.lead.clear", thread_id=identity)
-                assert (await decide(h, identity, "finish", "close", evidence="receipt"))["state"] == "finished"
+                with pytest.raises(VerbError, match="thread_revision_conflict"):  # The thread went on, so that decision is over.
+                    await decide(h, identity, "finish", "close", evidence="receipt")
+                assert (await decide(h, identity, "finish", "close-again", evidence="receipt"))["state"] == "finished"
 
     _run(tmp_path, journey, front_desk=True)
 
