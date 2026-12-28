@@ -29,7 +29,16 @@ def initialize(c):
     CREATE TABLE IF NOT EXISTS review_outputs(
         run TEXT PRIMARY KEY, rule TEXT NOT NULL, publication TEXT UNIQUE, message TEXT,
         target TEXT, receipt TEXT, recorded TEXT);
+    CREATE TABLE IF NOT EXISTS review_questions(
+        finding TEXT NOT NULL, revision INTEGER NOT NULL, publication TEXT UNIQUE NOT NULL,
+        actor TEXT NOT NULL, created TEXT NOT NULL, due TEXT NOT NULL, message TEXT NOT NULL,
+        target TEXT, receipt TEXT, recorded TEXT, cancelled TEXT,
+        PRIMARY KEY(finding,revision));
     """)
+    # A grant to send whole reports never authorizes a decision, in either direction.
+    if "questions_enabled" not in {r[1] for r in c.execute("PRAGMA table_info(review_scopes)")}:
+        c.execute("ALTER TABLE review_scopes ADD COLUMN questions_enabled INTEGER DEFAULT 0")
+    c.execute("UPDATE review_scopes SET granted=0,automated=0 WHERE granted OR automated")
 
 
 def enroll(c, rid, data, operator):
@@ -45,10 +54,10 @@ def enroll(c, rid, data, operator):
     if existing:
         if (existing["audience"], existing["composite"]) != (audience, composite):
             raise VerbError("invalid_transition", "a review cannot change audiences")
-        c.execute("UPDATE review_scopes SET granted=0, automated=0 WHERE rule=?", (rid,))
+        c.execute("UPDATE review_scopes SET questions_enabled=0 WHERE rule=?", (rid,))
         return
-    c.execute("INSERT INTO review_scopes(rule,audience,composite,opening) VALUES(?,?,?,?)",
-              (rid, audience, composite, "review-open-" + rid))
+    c.execute("INSERT INTO review_scopes(rule,audience,composite) VALUES(?,?,?)",
+              (rid, audience, composite))
 
 
 def check_due(c, rid, now):
@@ -68,7 +77,7 @@ def observe(c, run, report, now):
         return False
     accepted = acceptance(report)
     due = stamp(recurrence.next_occurrence(json.loads(run["recurrence"]), instant(accepted)))
-    fresh = []
+    fresh = False
     for item in items:
         key = item["key"].strip()
         finding = item.get("prior") or str(uuid.uuid5(uuid.UUID(identity), key))
@@ -79,20 +88,12 @@ def observe(c, run, report, now):
         c.execute("""INSERT INTO review_findings(finding,rule,run,state,revision,summary,owner,due)
             VALUES(?,?,?,'open',1,?,'desk',?)""", (finding, rid, identity, item["summary"], due))
         issue(c, rid, finding, "decision_due", due)
-        fresh.append(f"- {item['summary'].strip()} [{finding}]")
-    if fresh and scope["audience"] == "operator" and run["automated"]:
-        c.execute("INSERT INTO review_outputs(run,rule,publication,message) VALUES(?,?,?,?)",
-                  (identity, rid, "loop-review:" + identity, "Review findings\n" + "\n".join(fresh)))
-        issue(c, rid, "output-" + identity, "publication_pending", now)
-    else:
-        # Manual ownership is permanent for this batch. A later grant must
-        # never mint an automatic publication key for already relayed output.
-        manual = fresh and scope["audience"] == "operator"
-        receipt = ("manual:" if manual else "") + report["report_id"]
-        c.execute("INSERT INTO review_outputs(run,rule,receipt,recorded) VALUES(?,?,?,?)",
-                  (identity, rid, receipt, accepted))
-        if fresh:
-            issue(c, rid, "batch-" + identity, "manual_findings" if manual else "private_findings", now)
+        fresh = True
+    # A report has one private intake receipt. Later desk choices have independent deadlines.
+    c.execute("INSERT INTO review_outputs(run,rule,receipt,recorded) VALUES(?,?,?,?)",
+              (identity, rid, report["report_id"], accepted))
+    if fresh:
+        issue(c, rid, "batch-" + identity, "private_findings", now)
     return True
 
 
@@ -121,8 +122,11 @@ def read(c, rid, data, now):
         finding = one(c, "SELECT * FROM review_findings WHERE rule=? AND finding=?", rid, identity)
         if not finding:
             raise VerbError("not_found", "unknown finding")
-        return dict(finding=finding, observations=[dict(row) for row in c.execute(
+        return dict(finding=finding, check=one(c, "SELECT * FROM review_issues WHERE subject=?", identity),
+            observations=[dict(row) for row in c.execute(
             "SELECT * FROM review_observations WHERE finding=? ORDER BY rowid DESC LIMIT 100", (identity,))],
+            questions=[dict(row) for row in c.execute(
+            "SELECT * FROM review_questions WHERE finding=? ORDER BY revision DESC LIMIT 100", (identity,))],
             decisions=[dict(row) for row in c.execute(
             "SELECT * FROM review_decisions WHERE finding=? ORDER BY revision DESC LIMIT 100", (identity,))])
     after = data.get("after", "")
@@ -133,6 +137,9 @@ def read(c, rid, data, now):
         ORDER BY finding LIMIT 51""", (rid, after, bool(data.get("overdue")), now))]
     outputs = [dict(r) for r in c.execute("""SELECT run,publication,target,message FROM review_outputs
         WHERE rule=? AND receipt IS NULL ORDER BY rowid LIMIT 50""", (rid,))]
+    outputs.extend(dict(r) for r in c.execute("""SELECT q.*,f.run FROM review_questions q
+        JOIN review_findings f USING(finding) WHERE f.rule=? AND q.receipt IS NULL
+        AND q.cancelled IS NULL ORDER BY q.due LIMIT 50""", (rid,)))
     return {"findings": rows[:50], "after": rows[49]["finding"] if len(rows)>50 else None,
             "pending": outputs, "scope": one(c, "SELECT * FROM review_scopes WHERE rule=?", rid)}
 
@@ -140,7 +147,7 @@ def read(c, rid, data, now):
 def future(data, now):
     try:
         due = stamp(instant(required(data.get("due"))))
-        if due > now:
+        if now is None or due > now:
             return due
     except (ValueError, OverflowError):
         pass
@@ -162,7 +169,7 @@ def reused_proof(c, row, evidence, now):
         "SELECT evidence FROM review_observations WHERE finding=?", (row["finding"],)))
 
 
-def decide(c, rid, action, data, actor, now):
+def decide(c, rid, action, data, actor, now, *, operator):
     key = required(data.get("finding"))
     row = one(c, "SELECT * FROM review_findings WHERE rule=? AND finding=?", rid, key)
     if not row:
@@ -172,9 +179,20 @@ def decide(c, rid, action, data, actor, now):
     scope = one(c, "SELECT * FROM review_scopes WHERE rule=?", rid)
     evidence = required(data.get("evidence"), 2048)
     state = row["state"]
+    prior = one(c, "SELECT disposition FROM review_issues WHERE subject=?", key)
+    proof = json.loads(prior["disposition"] or "{}") if prior else {}
+    if "outstanding" in proof and proof.get("revision") == row["revision"]:
+        data = dict(data, reconciliation=proof)
     if action == "accept" and state == "open":
         if scope["audience"] == "operator":
-            required(data.get("approval"))
+            if not operator:
+                raise VerbError("not_authorized", "operator decision required")
+            question = one(c, "SELECT publication FROM review_questions WHERE finding=? AND revision=?",
+                           key, row["revision"])
+            from review_publication import decision_key
+            if (not question or
+                    required(data.get("approval")) != decision_key(key, row["revision"])):
+                raise VerbError("invalid_transition", "approval must match this choice")
         row.update(state="accepted", owner=required(data.get("owner")),
                    objective=required(data.get("objective")), due=future(data, now))
     elif action == "dismiss" and state in ("open", "accepted"):
@@ -186,7 +204,11 @@ def decide(c, rid, action, data, actor, now):
                 WHERE finding=? AND observed>?""", key, previous["at"]):
             raise VerbError("invalid_transition", "supply a new observation for the regression")
         if state == "dismissed":
+            if scope["audience"] == "operator" and not operator:
+                raise VerbError("not_authorized", "operator decision required")
             approval = required(data.get("approval"))
+            if scope["audience"] == "operator" and approval != f"reopen:{key}:{row['revision']}":
+                raise VerbError("invalid_transition", "reconsideration must match the dismissed choice")
             for detail, in c.execute("SELECT detail FROM review_decisions WHERE finding=?", (key,)):
                 prior = json.loads(detail).get("approval")
                 if isinstance(prior, str) and prior.strip() == approval:
@@ -211,6 +233,9 @@ def decide(c, rid, action, data, actor, now):
             row["due"] = future(data, now)
     else:
         raise VerbError("invalid_transition", "invalid finding transition")
+    if state == "open":
+        from review_publication import cancel
+        cancel(c, row, now)
     row["revision"] += 1
     c.execute("""UPDATE review_findings SET state=:state,revision=:revision,owner=:owner,due=:due,
         objective=:objective,work=:work,link=:link WHERE finding=:finding""", row)
