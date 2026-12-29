@@ -639,6 +639,11 @@ class Tmux:
         that key keep the few milliseconds between look and Enter."""
         if phase == "not_started":
             self.agents.check(f"{self.host}:{name}")  # Before a delivery is reserved. The key asks again.
+        if await self.input_choice_open(name, phase):
+            raise VerbError("choice_list_open", "The agent shows a list that waits for a choice", phase=phase)
+
+    async def input_choice_open(self, name: str, phase: str = "not_started") -> bool:
+        """Read only the visible input screen. A choice in scrollback cannot hold new input."""
         try:
             rc, screen = await self.run("capture-pane", "-p", "-J", "-t", _input_target(name))
         except VerbError as exc:
@@ -649,8 +654,7 @@ class Tmux:
             if recipient is not None and _pane_gone(screen):
                 raise recipient.gone()
             raise VerbError("screen_unreadable", screen.strip() or "capture-pane failed", phase=phase)
-        if choice_list_open(screen):
-            raise VerbError("choice_list_open", "The agent shows a list that waits for a choice", phase=phase)
+        return choice_list_open(screen)
 
     async def paste_compact(self, name: str, text: str) -> str | None:
         """Keep a compaction command out of copy mode, including a late mode entry."""

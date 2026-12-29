@@ -2734,6 +2734,10 @@ class Comms:
         from account_pool_control import operator
         if operator(plan.message.get("_auth_context") or {}):
             plan.meta["pool_input"]={"reason":"direct_operator_order","wire_text":plan.wire_text}
+        choice_route = None
+        if (reason == "choice_list_open" and plan.message.get("_assistant_composite_backend_dispatch") is True
+                and plan.message.get("_desk_choice_route")):
+            choice_route = (plan.message["_desk_choice_route"], plan.message["_assistant_expected_generation"])
         return await self.store.append_send_receipt(
             to_stream_id=str(plan.route["final_target"]),
             request_id=request_id,
@@ -2752,6 +2756,7 @@ class Comms:
             actor_trusted=actor_trusted,
             meta_json=json.dumps(plan.meta, separators=(",", ":"), sort_keys=True),
             alias_binding=plan.message.get("_assistant_alias_binding"),
+            choice_route=choice_route,
         )
 
     async def _send_result(

@@ -148,6 +148,8 @@ def place(conn, ledger, args, role, actor, generation, *, check_only=False):
     if withdrawn:
         result["finish_withdrawn"] = True
         result["text"] += "\nThe finish that was waiting is withdrawn. The thread stays open."
+        if withdrawn is not True:
+            result["text"] += f" It was the operator's {withdrawn}."
     return result
 
 

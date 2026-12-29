@@ -249,7 +249,7 @@ def test_wire_hello_authentication_finishes_before_back_to_back_rpc(monkeypatch)
                 assert json.loads(await ws.recv())["error_code"] == "authentication_required"
                 assert calls == []
                 assert not daemon._host_stats_clients
-                actual_peer = next(iter(daemon._clients))
+                actual_peer = next(iter(daemon._client_send_locks))
                 assert daemon._frame_for_client(actual_peer, "session.inventory", {"sessions": []}) is None
                 await ws.send(json.dumps({
                     "type": "hello", "client": "agent-orch", "from_stream_id": "local:seat",

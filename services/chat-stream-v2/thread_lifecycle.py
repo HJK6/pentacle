@@ -430,7 +430,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     sequence = _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
     if decision.get("work_tags"):
         thread_work.apply(conn, identity, sequence, decision["work_tags"])
-    goes_on(conn, operation, actor, {identity, survivor} - {None}, questions_path)
+    goes_on(conn, operation, actor, {identity, survivor} - {None}, questions_path, approved="ruling_id" in decision)
     if operation == "merged":
         import thread_staffing
         thread_staffing.merged(conn, identity, survivor)
@@ -684,10 +684,11 @@ def later_word(conn, identity, questions_path):
                  (state(conn, identity, questions_path), identity, before))
 
 
-def goes_on(conn, operation, actor, threads, questions_path):
-    """An instruction given before belongs to the thread as it was. Only the operator can put off what they asked for."""
-    if operation in {"reopened", "merged", "merge_undo_open", "merge_undo_finished"} or (
-            operation == "parked" and actor.startswith("operator:")):
+def goes_on(conn, operation, actor, threads, questions_path, *, approved=False):
+    """An instruction given before belongs to the thread as it was. Only the operator can put off what they asked for,
+    in person or by approving what the desk proposed."""
+    if operation in {"reopened", "wake_confirmed", "merged", "merge_undo_open", "merge_undo_finished"} or (
+            operation == "parked" and (approved or actor.startswith("operator:"))):
         for identity in threads:
             later_word(conn, identity, questions_path)
 
@@ -718,18 +719,21 @@ def waiting(conn, identity):
 
 
 def withdraw(conn, identity):
-    """The later word is to keep the thread open, so a finish that still waits is over. Returns whether there was one."""
+    """The later word is to keep the thread open, so a finish that still waits is over. Returns whether there was one, or
+    what the operator had asked for."""
     import thread_staffing
 
     task = thread_staffing.open_task(conn, identity)
     ending = (thread_staffing.FINISH, thread_staffing.ENDED)
     if not task or not set(ending) & set(thread_staffing._causes(task)):
         return False
+    asked = None
     if intent := waiting(conn, identity):
+        asked = thread_staffing.asked(conn, intent)
         refuse(conn, intent, "thread_kept_open")
     conn.execute("UPDATE v2_thread_review_jobs SET finish_intent=NULL,task_due_at=NULL WHERE thread_id=?", (identity,))
     thread_staffing._drop(conn, task, *ending)
-    return True
+    return asked or True
 
 
 def finish(conn, ledger, intent, actor, review, *, words=None):

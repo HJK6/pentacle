@@ -5,6 +5,13 @@ and native pane and uses the pinned stall checker's local paste and Gmail
 adapters. The job keeps its own private state and outbox. The stall checker
 continues to use its own config and outbox.
 
+An operator message held by a choice on the local desk stays queued until the
+choice closes. In on or passive mode the first check at least five minutes after
+admission sends one email to the configured operator address. It includes no
+message text. The timer skips pane input while the daemon reports the wait and
+clears the incident when the wait ends. Install the updated timer with the daemon
+to enable this check. Keep the timer's existing private state across restarts.
+
 The timer installer accepts a full commit SHA and an owner-only JSON config.
 The local fields are:
 

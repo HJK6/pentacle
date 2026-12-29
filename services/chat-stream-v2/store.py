@@ -9442,6 +9442,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         actor_stream_id: str | None = None,
         actor_trusted: bool = False,
         meta_json: str = "{}",
+        choice_route: tuple[str, str] | None = None,
         alias_binding: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Append one immutable send receipt and return its safe wire shape.
@@ -9533,16 +9534,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         proof.update(binding)
                         metadata = json.dumps(decoded, separators=(",", ":"), sort_keys=True)
             receipt_state, receipt_delivery, confirmed, receipt_reason = outcome
-            return _insert_send_receipt_row(
-                conn, to_stream_id=target, request_id=request, receipt_id=receipt,
-                state=receipt_state, optimistic_id=optimistic_id, wire_digest=wire_digest,
-                display_text=display_text, content_kind=kind,
-                attachments_json=encoded_attachments, delivery=receipt_delivery,
-                submission_confirmed=confirmed, reason=receipt_reason,
-                attempts=receipt_attempts, created_at=timestamp, from_stream_id=from_stream_id,
-                actor_stream_id=actor_stream_id, actor_trusted=actor_trusted,
-                meta_json=metadata,
-            )
+            # A choice discovered at the final guard is a proven pre-paste refusal.
+            # Commit the receipt and release the matching intent together, so even
+            # a restart before the caller sees this result cannot strand it.
+            with conn:
+                if choice_route and outcome == ("not_landed", "not_landed", False, "choice_list_open"):
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._requeue_desk_choice(conn, *choice_route, target, request, timestamp)
+                return _insert_send_receipt_row(
+                    conn, to_stream_id=target, request_id=request, receipt_id=receipt,
+                    state=receipt_state, optimistic_id=optimistic_id, wire_digest=wire_digest,
+                    display_text=display_text, content_kind=kind,
+                    attachments_json=encoded_attachments, delivery=receipt_delivery,
+                    submission_confirmed=confirmed, reason=receipt_reason,
+                    attempts=receipt_attempts, created_at=timestamp, from_stream_id=from_stream_id,
+                    actor_stream_id=actor_stream_id, actor_trusted=actor_trusted,
+                    meta_json=metadata,
+                )
 
         receipt = await self.submit(_op)
         return receipt

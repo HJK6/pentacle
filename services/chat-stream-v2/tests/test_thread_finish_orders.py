@@ -78,6 +78,8 @@ STARTS = {"thread": "the close message stands in the thread", "chat": "it stands
           "main": "it stands in the main chat and is filed in the thread",
           "legacy": "the thread was held and released by a version without a mark for it",
           "plain": "it comes from that version too, with a preview and without a hold"}
+#: The agents that swaps start, one after the other. A swap takes two actions and a long order has ten.
+STARTED = tuple(f"{SEAT_A.partition(':')[0]}:started-{number}" for number in range(1, 6))
 TOKEN = re.compile(r"[mxuy!+]?[0-9]|[!+~^]?[A-Za-z]|\.")
 
 
@@ -297,7 +299,7 @@ class World:
         if survivor:
             args.update(survivor_id=survivor, expected_survivor_revision=registry.revision(self.conn, survivor))
         elif kind == "lead.set":
-            args = dict(thread_id=self.t, stream=self.successor())
+            args = dict(thread_id=self.t, stream=SENDER if self.lead() and self.lead()["stream_id"] == SEAT_B else SEAT_B)
         with self.conn.point("registry"):
             result = registry.request(self.conn, self.stream, "thread." + kind, args, "operator:fixture", None)
             if kind == "lead.set":
@@ -305,7 +307,8 @@ class World:
         return result
 
     def successor(self):
-        return SENDER if self.lead() and self.lead()["stream_id"] == SEAT_B else SEAT_B
+        """The agent of the running swap. Each one has a new name. Only the desk can assign an agent that has led before."""
+        return STARTED[self.sql("SELECT count(*) FROM v2_thread_replacements WHERE thread_id=?", self.t).fetchone()[0] - 1]
 
     def alive(self, stream, alive=True):
         self.sql("UPDATE sessions SET pane_status=? WHERE host=? AND session_name=?",
@@ -551,6 +554,11 @@ class Model:
         return request
 
     def again(self, request, writer):
+        if request.key not in self.admitted and self.current and request.kind == self.current.kind == "A" and (
+                request.frame[1]["operator_source"] == self.current.frame[1]["operator_source"]):
+            # It was not taken then. Now a finish with the same message of the operator waits, and this is the same one with
+            # another ID, as `x` sends it.
+            request = self.current
         if request.key not in self.admitted and request.kind in "WPVDQA":
             return self.arrive(request, True)
         if self.valid and self.current.key == request.key and self.current.writer == writer and not self.waits(request, True):
@@ -980,7 +988,9 @@ async def world(fix, start, monkeypatch):
     desk = fix.auth(SEAT_A)
     other, neighbour, done = [await opened(h, title) for title in ("Survivor", "Neighbour", "Finished")]
     await rpc(h, "thread.lead.set", desk, thread_id=h.thread, stream=SEAT_B)  # Set by the desk it also gets a chat.
-    for seat in (SEAT_B, SENDER):
+    for seat in STARTED:
+        h.gen[seat] = (await h.sessions.open(*seat.split(":"), provider="claude", pane_status="pane_alive"))["session_generation"]
+    for seat in (SEAT_B, SENDER, *STARTED):
         await fix.tells(seat, "proof-" + seat)
     await rpc(h, APPEND, thread_id=h.thread, request_id="preview", input="Show first")
     conn = sqlite3.connect(":memory:", factory=Branch, check_same_thread=False, cached_statements=2048)
@@ -989,8 +999,9 @@ async def world(fix, start, monkeypatch):
     # What follows in the file is only a model for the messages in memory.
     letters = {}
     install_transcript(h, monkeypatch)
-    for seat in (SEAT_B, SENDER):
-        await rpc(h, "thread.lead.set", desk, thread_id=h.thread, stream=seat)
+    for seat in (SEAT_B, SENDER, *STARTED):
+        if seat not in STARTED:  # An agent of a swap gets no chat in the thread.
+            await rpc(h, "thread.lead.set", desk, thread_id=h.thread, stream=seat)
         sent = await h.server._on_send(dict(type="send", to_stream_id=seat, request_id="letter", optimistic_id="letter-shown",
                                             text="Question letter", _auth_context=OPERATOR))
         assert sent["submission_confirmed"]
@@ -1071,7 +1082,8 @@ async def world(fix, start, monkeypatch):
 #: Longer orders that the complete run of three cannot reach. Each of them was once wrong, in the service or in the model.
 LONGER = ["s l n J o", "s l n . J o", "s l j J O", "s l n s l O", "s l j Z J O", "J s l n J O", "s l s l j A", "S l s l j D C",
           "P Q S 1", "P Q s 1", "f W Z q F s 2", "Q L V d f 3 4 C", "S k w", "G H U", "s e",
-          "s h . l o", "s h . l J O", "s h c . l o", "S c h . l o", "s h k o", "S c O k o", "b z o", "z b o", "z s . l o"]
+          "W O Y F O 1", "W O Y F O N 1", "W O Y F O J 1",
+          "s l s h l w", "s h . l o", "s h . l J O", "s h c . l o", "S c h . l o", "s h k o", "S c O k o", "b z o", "z b o", "z s . l o"]
 #: The same with a merge, which is not possible once a message stands in an agent's chat.
 MERGES = ["I c g o", "i c g o", "I c g c o", "I W g C", "M g J o", "W M g C"]
 

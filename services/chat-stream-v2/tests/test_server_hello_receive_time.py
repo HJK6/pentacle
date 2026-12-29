@@ -75,6 +75,7 @@ def test_non_handshake_count_covers_the_whole_connection(daemon, caplog, deliver
                 await daemon._send_direct(socket, [{"type": "counter.fixture"}])
                 await socket.receive(kind="counter.fixture")
             elif delivery in {"broadcast", "before_rejection"}:
+                daemon._clients.add(socket)  # as after an accepted hello
                 await daemon.broadcast({"type": "counter.fixture"})
                 await socket.receive(kind="counter.fixture")
             if delivery in {"handshake", "before_rejection"}:
