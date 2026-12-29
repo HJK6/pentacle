@@ -1,4 +1,4 @@
-"""Fixed diagnostic vocabulary; never interpolate raw discovery data."""
+"""Keep shared findings free of titles and discovery errors."""
 from __future__ import annotations
 
 import json
@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+from collections import Counter
 from pathlib import Path
 
 from . import discovery as d
@@ -333,6 +334,27 @@ class Snapshot:
             facts["live.reply"] = probe(self)
         return facts
 
+    def atlas_names(self):
+        # Isolate the installed client's credentials, dependencies and timeout.
+        if self.daemon is None:
+            return None
+        env = self.cli_environment()
+        env["PYTHONPATH"] = os.pathsep.join((str(self.root / "services"), str(self.root / "services/agent-orch")))
+        result = d.run([self.python, "-m", "_shared.atlas_names"], env=env, cwd=self.root)
+        if result.returncode:
+            return None
+        try:
+            rows = json.loads(result.stdout)
+            if isinstance(rows, list) and all(
+                isinstance(row, list) and len(row) == 3 and row[0] in ("lane", "project", "goal")
+                and isinstance(row[1], str) and type(row[2]) is int and 0 < row[2] < len(row[1])
+                for row in rows
+            ):
+                return rows
+        except ValueError:
+            pass
+        return None
+
     def provider_status(self):
         proc = self.daemon_process
         if not d.loopback(self.daemon_url):
@@ -367,7 +389,25 @@ class Snapshot:
         return "ok" if all(p.is_dir() for p in paths) and len(set(paths)) == 1 else "fail"
 
 
-def report(snapshot: Snapshot, *, live=False):
+def report(snapshot: Snapshot, *, live=False, show_titles=False):
     checks = evaluate(snapshot.facts(live=live), live=live)
+    names = snapshot.atlas_names()
+    if not names:
+        checks.append({"id": "atlas.names", "status": "skip" if names is None else "ok",
+                       "finding": "Check skipped." if names is None else "Check passed.",
+                       "fix": "", "blocked_by": []})
+    elif show_titles:
+        for index, (kind, title, limit) in enumerate(names, 1):
+            # Titles can contain control characters. Keep every finding on one line.
+            name = "".join(c if c.isprintable() else " " for c in title)
+            checks.append({"id": f"atlas.names.{index}", "status": "warn", "blocked_by": [],
+                           "finding": f"Long {kind} name “{name}” ({len(title)} characters).",
+                           "fix": f"When renaming, use {limit} characters or fewer."})
+    else:
+        counts = Counter(kind for kind, _, _ in names)
+        for kind, count in counts.items():
+            checks.append({"id": f"atlas.names.{kind}", "status": "warn", "blocked_by": [],
+                           "finding": f"{count} long {kind} name{'s' if count != 1 else ''}.",
+                           "fix": "Run pentacle doctor without --json to see the names."})
     summary = {status: sum(c["status"] == status for c in checks) for status in ("ok", "warn", "fail", "skip")}
     return {"schema_version": 1, "identity": snapshot.identity, "checks": checks, "summary": summary}

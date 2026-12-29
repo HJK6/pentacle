@@ -43,6 +43,7 @@ class DoctorTest(unittest.TestCase):
         for state, status, exit_code in (("ok", "ok", 0), ("challenge", "warn", 0), ("status", "fail", 1), ("none", "fail", 1)):
             with self.subTest(state=state):
                 snapshot = object.__new__(Snapshot)
+                snapshot.daemon = None
                 facts = self.facts()
                 facts["web.reachable"] = state
                 snapshot.identity = {}
@@ -294,6 +295,128 @@ exports.loadConfig = () => {
                 self.assertEqual(result["source"], "none")
                 self.assertIsNone(result["data"])
                 self.assertEqual(result["release_remote"], "official" if "github.com" in remote else "custom")
+
+
+class AtlasNamesTest(unittest.TestCase):
+    def test_shared_json_counts_names_by_kind_and_only_terminal_prints_titles(self):
+        from pentacle.cli import main
+        snap = unittest.mock.Mock(identity={})
+        snap.facts.return_value = {key: 'ok' for key, *_ in CHECKS}
+        titles = [['lane', 'A' * 21, 20], ['project', 'B' * 21, 20],
+                  ['goal', 'C' * 33, 32], ['goal', 'D' * 34, 32]]
+        snap.atlas_names.return_value = titles
+        shared, terminal = io.StringIO(), io.StringIO()
+        with patch('pentacle.doctor.Snapshot', return_value=snap), patch('pentacle.cli.version_text'):
+            with contextlib.redirect_stdout(shared):
+                self.assertEqual(main(['doctor', '--json']), 0)
+            with contextlib.redirect_stdout(terminal):
+                self.assertEqual(main(['doctor']), 0)
+        result = json.loads(shared.getvalue())
+        for _, title, _ in titles:
+            self.assertNotIn(title, shared.getvalue())
+            self.assertIn(title, terminal.getvalue())
+        warnings = {c['id']: c['finding'] for c in result['checks'] if c['status'] == 'warn'}
+        self.assertEqual(result['summary']['warn'], 3)
+        self.assertEqual(warnings, {'atlas.names.lane': '1 long lane name.',
+                                    'atlas.names.project': '1 long project name.',
+                                    'atlas.names.goal': '2 long goal names.'})
+
+    def test_warning_lists_only_long_names_and_never_fails_doctor(self):
+        from pentacle.doctor import report
+        snap = unittest.mock.Mock(identity={})
+        snap.facts.return_value = {key: 'ok' for key, *_ in CHECKS}
+        snap.atlas_names.return_value = [['lane', 'A' * 21, 20], ['project', 'B' * 21, 20],
+                                         ['goal', 'C' * 33, 32]]
+        result = report(snap, show_titles=True)
+        self.assertEqual(result['summary']['fail'], 0)
+        warnings = [c for c in result['checks'] if c['status'] == 'warn']
+        self.assertEqual(len(warnings), 3)
+        for item, (kind, title, limit) in zip(warnings, snap.atlas_names.return_value):
+            self.assertIn(kind, item['finding'].lower())
+            self.assertIn(title, item['finding'])
+            self.assertIn(str(limit), item['fix'])
+
+    def test_no_service_or_permission_skips_the_check_without_echoing_errors(self):
+        from pentacle.doctor import report
+        snap = Snapshot.__new__(Snapshot)
+        snap.identity, snap.python, snap.root = {}, sys.executable, Path.cwd()
+        snap.cli_environment = lambda: {}
+        snap.facts = lambda **kw: {key: 'ok' for key, *_ in CHECKS}
+        with patch.object(d, 'run', return_value=unittest.mock.Mock(returncode=1, stdout='private')) as run:
+            for snap.daemon in (None, {'type': 'welcome'}):
+                result = report(snap)
+                self.assertNotIn('private', json.dumps(result))
+                self.assertEqual(result['summary']['fail'], 0)
+                self.assertIn('atlas.names', [c['id'] for c in result['checks'] if c['status'] == 'skip'])
+            self.assertEqual(run.call_count, 1)
+
+    def test_diagnostics_render_only_validated_titles_on_one_line(self):
+        from pentacle.doctor import report
+        snap = Snapshot.__new__(Snapshot)
+        snap.identity, snap.python, snap.root, snap.daemon = {}, sys.executable, Path.cwd(), {}
+        snap.cli_environment = lambda: {}
+        snap.facts = lambda **kw: {key: 'ok' for key, *_ in CHECKS}
+        raw = unittest.mock.Mock(returncode=0)
+        with patch.object(d, 'run', return_value=raw):
+            raw.stdout = json.dumps([['lane', 'Example legacy name\nwith a break', 20]])
+            warning = report(snap, show_titles=True)['checks'][-1]
+            self.assertEqual(warning['status'], 'warn')
+            self.assertIn('name with a break', warning['finding'])
+            for raw.stdout in ('[]', 'private error', '[["unknown", "private", 1]]'):
+                value = report(snap)
+                self.assertEqual(value['checks'][-1]['status'], 'ok' if raw.stdout == '[]' else 'skip')
+                self.assertNotIn('private', json.dumps(value))
+
+    def test_finished_lanes_and_their_goals_and_hidden_projects_do_not_warn(self):
+        import asyncio
+        services = Path(__file__).resolve().parents[3] / 'services'
+        with patch.object(sys, 'path', [str(services), *sys.path]):
+            from _shared.atlas_names import long_names
+
+        async def read(request):
+            if request['type'] == 'work_lanes.list':
+                lanes = [{'state': 'paused', 'title': 'Visible paused lane name', 'goals_total': 0, 'goals': []}]
+                if request.get('include_done'):
+                    lanes.extend({'state': 'done', 'title': f'Finished example lane {i}', 'goals_total': 0, 'goals': []}
+                                 for i in range(32))
+                    lanes[-1].update(goals_total=1, goals=[{'state': 'not_started', 'title': 'X' * 33}])
+                return {'type': 'work_lanes.list.ok', 'lanes': lanes}
+            self.assertEqual(request['type'], 'work_projects.list')
+            return {'type': 'work_projects.list.ok',
+                    'projects': [{'title': 'Hidden project heading', 'open_lanes': 1},
+                                 {'title': 'Visible project heading', 'open_lanes': 2}]}
+
+        self.assertEqual(asyncio.run(long_names(read)),
+                         [['lane', 'Visible paused lane name', 20], ['project', 'Visible project heading', 20]])
+
+    def test_authenticated_reads_expand_only_incomplete_goals_and_follow_both_cursors(self):
+        import asyncio
+        services = Path(__file__).resolve().parents[3] / 'services'
+        with patch.object(sys, 'path', [str(services), *sys.path]):
+            from _shared.atlas_names import long_names
+        calls = []
+        short = {'state': 'in_progress', 'title': 'é' * 32}
+        long = {'state': 'not_started', 'title': 'Z' * 33}
+        pages = [
+            {'lanes': [{'lane_id': 'x', 'title': 'A' * 21, 'goals': [short], 'goals_total': 1}],
+             'next_before_updated_at': 'time', 'next_before_lane_id': 'x'},
+            {'lanes': [{'lane_id': 'y', 'title': 'B' * 20, 'goals': [long], 'goals_total': 2}]},
+            {'projection': {'goals': [long, dict(long, state='done')]}},
+            {'projects': [{'title': 'C' * 20, 'open_lanes': 2}], 'next_after_project_id': 'p', 'next_after_created_at': 'time'},
+            {'projects': [{'title': 'D' * 21, 'open_lanes': 2}]},
+        ]
+
+        async def read(request):
+            calls.append(dict(request))
+            return {'type': request['type'] + '.ok', **pages.pop(0)}
+
+        self.assertEqual(asyncio.run(long_names(read)),
+                         [['lane', 'A' * 21, 20], ['goal', 'Z' * 33, 32], ['project', 'D' * 21, 20]])
+        self.assertEqual([c['type'] for c in calls], ['work_lanes.list', 'work_lanes.list', 'work_lanes.show',
+                                                       'work_projects.list', 'work_projects.list'])
+        self.assertEqual(calls[1]['before_lane_id'], 'x')
+        self.assertEqual(calls[2]['lane_id'], 'y')
+        self.assertEqual(calls[4]['after_project_id'], 'p')
 
 
 if __name__ == "__main__":

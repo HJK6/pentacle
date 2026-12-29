@@ -104,7 +104,7 @@ def main(argv=None, *, default_install=None):
                 value = snapshot.identity
                 print(json.dumps(value)) if args.json else version_text(value)
                 return 0
-            value = report(snapshot, live=args.live)
+            value = report(snapshot, live=args.live, show_titles=not args.json)
             print(json.dumps(value)) if args.json else doctor_text(value)
             return 1 if value["summary"]["fail"] else 0
         from .update import update
