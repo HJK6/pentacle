@@ -1175,8 +1175,10 @@ class _WorkLanesStoreMixin:
                 if row is not None and lane_id in project["lanes"]:
                     row["project_id"] = project["project_id"]
                     break
+            # Membership already decoded the full index in this read transaction.
+            state = snapshot["state"]
             if with_updates and row:
-                work_lane_updates.screens(conn, [row], detail=True)
+                work_lane_updates.screens(conn, [row], detail=True, state=state)
             internal_members = row["_members"] if row is not None else members_conn(conn, lane, snapshot)
             # Public Store members retain the observation contract. Projection
             # keeps its private last-good/freshness inputs in _projection_row.
@@ -1186,7 +1188,7 @@ class _WorkLanesStoreMixin:
             return {"lane": lane, "events": events, "events_total": total, "updates": updates,
                     "members": public_members,
                     **(work_lane_slices.detail(conn, lane_id) if with_slices else {}),
-                    "_projection_row": row, "_work_index": index_status_conn(conn),
+                    "_projection_row": row, "_work_index": index_status_conn(conn, state=state),
                     "_trail_events": trail_events_conn(conn, lane_id), "_unblocks": unblocks_conn(conn)}
         def coherent(conn):
             with hue_transaction(conn, begin="BEGIN"):
