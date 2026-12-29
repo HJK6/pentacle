@@ -6843,7 +6843,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser = subparsers.add_parser("start", help="Deprecated no-op; verbs connect direct to chat_streamd.")
     accept_retired_option(start_parser, "--workspace", takes_value=True)
     accept_retired_option(start_parser, "--force")
-    start_parser.add_argument("--as", dest="as_override", help=argparse.SUPPRESS)
+    accept_retired_option(start_parser, "--as", takes_value=True)
     start_parser.set_defaults(func=start)
 
     stop_parser = subparsers.add_parser("stop", help="Deprecated no-op; no local wrapper is running.")
