@@ -28,7 +28,7 @@ from commit_wake import CommitWake
 
 from assistant_router import AssistantRouterProcessError
 import voice_answers as voice_answers_v1
-from sessions import input_begins
+from sessions import VerbError, input_begins
 from send_metadata import voice_context_from_route, voice_context_dispatch_block
 from store_work_lanes import PRODUCT_OPERATIONS as WORK_LANE_PRODUCT_OPERATIONS
 
@@ -426,6 +426,9 @@ class AssistantComposite:
         self.dashboard_boards = dashboard_boards
         self._worker: asyncio.Task[None] | None = None
         self._worker_lock = asyncio.Lock()
+        self.desk_queue_held = False
+        self._choice_timer: asyncio.TimerHandle | None = None
+        self.choice_wait: tuple[str, str, str, str] | None = None
         # Set by _wake_worker; consumed at each worker exit decision so a wake
         # that races the worker's exit (worker-exit wake race) is never lost.
         self._worker_rewake = False
@@ -965,12 +968,17 @@ class AssistantComposite:
         if self.broadcast is not None:
             await self.broadcast({"type": "working.state", **self.working_payload()})
 
-    async def refresh_activity(self, *, broadcast=True):
+    async def refresh_activity(self, *, broadcast=True, desk_queue_held: bool | None = None):
         if not self.enabled:
             return
         async with self._activity_lock:
             next_activity = await self.store.assistant_composite_activity_summary(stream_id=self.config.stream_id)
             changed = next_activity != self._activity
+            # Admission and an actual wait both have routing_state=queued. Send
+            # a fresh frame on the transition even when the rows did not change.
+            if desk_queue_held is not None and self.desk_queue_held != desk_queue_held:
+                self.desk_queue_held = desk_queue_held
+                changed = True
             self._activity = next_activity
             if changed and broadcast and self.broadcast is not None:
                 await self.broadcast({"type": "working.state", **self.working_payload()})
@@ -1475,6 +1483,49 @@ class AssistantComposite:
         re-queued during a dead window replays to the current binding."""
         self._wake_worker()
 
+    def _wake_after_choice(self):
+        self._choice_timer = None
+        self._wake_worker()
+
+    def _defer_choice(self, route_id: str, created_at: str, target: str, generation: str) -> None:
+        self.choice_wait = (route_id, created_at, target, generation)
+        if self._choice_timer is None:
+            self._choice_timer = asyncio.get_running_loop().call_later(2, self._wake_after_choice)
+
+    def _clear_choice(self) -> None:
+        self.choice_wait = None
+        if self._choice_timer is not None:
+            self._choice_timer.cancel()
+            self._choice_timer = None
+
+    async def _waiting_for_choice(self) -> bool:
+        # Probe before the claim. There is no safe replay of an ambiguous intent.
+        if self.sessions is None or self.config.name != primary_assistant_name() or not self.config.direct_primary:
+            return False
+        head = await self.store.next_desk_input(self.config.stream_id)
+        if not head:
+            return False
+        try:
+            binding = await self.store.get_assistant_binding(
+                env_binding=self._env_binding(), name=self.env_config.name)
+            target, generation = binding["stream_id"], binding["generation"]
+            host, _, name = target.partition(":")
+            if await self._target_generation(target) != generation:
+                return False
+            if host == self.sessions.local_host:
+                tmux = self.sessions.tmux
+            elif self.sessions.hosts and host in self.sessions.hosts.peers:
+                tmux = self.sessions.hosts.tmux_for(host)
+            else:
+                return False
+            if not await asyncio.wait_for(tmux.input_choice_open(name), timeout=2):
+                return False
+        except (VerbError, OSError, asyncio.TimeoutError, ValueError, KeyError, AttributeError):
+            # Unavailable observation leaves the ordinary guarded transport in charge.
+            return False
+        self._defer_choice(*head, target, generation)
+        return True
+
     async def _run_worker(self) -> None:
         # One claim/classification at a time.  A dispatch is detached before
         # the next route is claimed, so a slow model/lead cannot serialize
@@ -1506,17 +1557,27 @@ class AssistantComposite:
                                 failed_home_answers.add(input_id)
                                 log.warning("Assistant home answer recovery failed for input %s (%s)",
                                             input_id, type(exc).__name__)
+                    if await self._waiting_for_choice():
+                        if not self.desk_queue_held:
+                            await self.refresh_activity(desk_queue_held=True)
+                        if self._worker_rewake:
+                            continue
+                        return
+                    self._clear_choice()
                     route = await self.store.claim_assistant_composite_route(
                         stream_id=self.config.stream_id, owner=self._owner,
                         public_home=self.config.name == primary_assistant_name(),
                     )
+                    if route is not None or self.desk_queue_held:
+                        await self.refresh_activity(desk_queue_held=False)
                     if route is None:
                         if self._worker_rewake:
                             continue
                         return
-                    await self.refresh_activity()
                     try:
                         await self._classify_one(route)
+                        if self.choice_wait and not self._worker_rewake:
+                            return
                     except _DirectBindingChanged:
                         # This route has no allocated dispatch. Re-claim normally
                         # once; repeated mutation retains it for a later wake.
@@ -1531,6 +1592,7 @@ class AssistantComposite:
                         # once; otherwise pause rather than busy-spin while still
                         # unbound.  A later wake (recovery `recover()` or a manual
                         # `_on_assistant_rebind`) resumes processing.
+                        await self.refresh_activity(desk_queue_held=True)
                         if self._worker_rewake:
                             continue
                         return
@@ -1542,6 +1604,7 @@ class AssistantComposite:
 
     async def stop(self) -> None:
         """Cancel non-authoritative in-process workers before store shutdown."""
+        self._clear_choice()
         tasks = [task for task in (self._worker, *self._dispatch_tasks) if task is not None and not task.done()]
         for task in tasks:
             task.cancel()
@@ -2121,6 +2184,14 @@ class AssistantComposite:
         else:
             state = "uncertain"
         reason = str(result.get("reason") or "")
+        if delivery == "not_landed" and reason == "choice_list_open" and self.config.direct_primary:
+            # Only the receipt transaction can release this intent. Pause on a
+            # confirmed release even if the preflight probe is unavailable.
+            head = await self.store.next_desk_input(self.config.stream_id)
+            if head and head[0] == route["route_id"]:
+                self._defer_choice(*head, route["route_target"], route["route_target_generation"])
+                await self.refresh_activity(desk_queue_held=True)
+                return
         failure_code = (reason if re.fullmatch(r"[a-z][a-z0-9_]{0,127}", reason)
                         else "assistant_dispatch_failed") if state == "failed" else None
         await receipt(state, failure_code if state == "failed" else "dispatch_receipt_ambiguous" if state == "uncertain" else None)

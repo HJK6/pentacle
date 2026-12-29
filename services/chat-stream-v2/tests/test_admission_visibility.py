@@ -37,7 +37,7 @@ def test_holder_correlation_ages_transfer_detach_and_privacy(monkeypatch):
     monkeypatch.setattr(server_module, "_monotonic", lambda: now[0])
     daemon = assemble_server()
     first, second = object(), object()
-    daemon._clients.update((first, second))
+    daemon._client_send_locks.update({first: None, second: None})
     principal = ("credential", "CANARY_CREDENTIAL_VALUE")
     ordinary = daemon._admission_pools["ordinary"]
     parked = daemon._admission_pools["parked"]
@@ -65,7 +65,7 @@ def test_holder_correlation_ages_transfer_detach_and_privacy(monkeypatch):
         assert len(transferred["principals"]) == 2
         assert all(r["tasks"] == 1 for r in transferred["principals"])
         assert "CANARY_SEAT_VALUE" not in json.dumps(transferred)
-        daemon._clients.remove(first)
+        daemon._client_send_locks.pop(first)
         detached = snapshot(daemon)["pools"]["parked"]["connections"]
         assert detached[0]["connection_id"] == "conn-a" and detached[0]["active"] is False
         assert snapshot(assemble_server())["pools"]["ordinary"]["usage"]["tasks"] == 0

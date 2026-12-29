@@ -17,6 +17,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- The service sends updates only after sign-in, and stops them when the sign-in ends. A client that reads updates has to send `hello` first. The apps and `agent-orch` already do. A connection that neither signs in nor has a request answered is closed after a minute, but not while its request is being worked on. A satellite that is switched off sends nothing, so it now reconnects every minute.
 - Cursor chats show the plan and turn notices. New sessions show when messages arrived and when work ends. An unanswered message keeps the chat open, including after a service restart.
 - A question can carry its plan. Read it on the card and answer that exact version. A changed plan asks again. This is [off until you turn it on](docs/typed_question_cards.md#plans).
 - A thread whose agent closed, crashed, was stopped or ran out of usage no longer waits unnoticed. Your assistant is told at once and reminded until the thread has a working agent or is finished. Your messages are kept, and while no agent leads the thread your assistant can answer them.

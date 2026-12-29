@@ -507,3 +507,60 @@ def test_an_uncertain_desk_mail_still_absorbs_the_outage(tmp_path):
     f.answer = False
     step(f, tmp_path, 3)
     assert f.sent == 1
+
+
+@pytest.mark.parametrize("mode, busy", [("on", False), ("on", True), ("passive", True)])
+def test_choice_wait_alarms_once_after_five_minutes(tmp_path, mode, busy):
+    f = start(tmp_path)
+    f.mode = mode
+    f.busy = busy
+    ping = f.ping
+    f.ping = lambda *args: {**ping(*args), "choice_wait": {"id": "route-1", "since": 10000}}
+    f.now = 10299
+    f.timer(tmp_path).run()
+    assert not f.mails
+    f.now += 1
+    f.timer(tmp_path).run()
+    assert [mail["reason"] for mail in f.mails] == ["choice_wait"]
+    f.now += 600
+    f.timer(tmp_path).run()
+    assert len(f.mails) == 1 and not f.pasted
+    assert any(row.get("failure", {}).get("reason") == "choice_wait"
+               for _, pending, _ in f.pings for row in pending)
+    f.ping = ping
+    f.timer(tmp_path).run()
+    assert not read_json(tmp_path / "state.json").get("choice_episode")
+
+
+def test_choice_alarm_uses_operator_mail_without_message_data(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tools.desk_heartbeat import Checker
+
+    outbox = []
+
+    class Mail:
+        def __init__(self, config, root, **kwargs):
+            self.save = kwargs["save"]
+
+        def attempt_send(self, path, record, *args):
+            outbox.append(dict(record))
+            record["state"] = "sent"
+            self.save(path, record)
+
+    config = tmp_path / "checker.json"
+    save_json(config, {"operator_address": "operator@example.invalid"})
+    checker = Checker({"checker_config": str(config), "local_host": "fixture"}, tmp_path)
+    monkeypatch.setattr(checker, "modules", lambda group: None)
+    monkeypatch.setitem(sys.modules, "mail", SimpleNamespace(validate=lambda value: value, Mail=Mail))
+    f = start(tmp_path)
+    f.mail = checker.mail
+    f.busy = True
+    ping = f.ping
+    wait = {"id": "private-route", "since": f.now - 301, "text": "private-message"}
+    f.ping = lambda *args: {**ping(*args), "choice_wait": wait}
+    for _ in range(2):
+        f.timer(tmp_path).run()
+    assert len(outbox) == 1 and not f.pasted
+    assert outbox[0]["to"] == "operator@example.invalid"
+    assert "choice" in outbox[0]["subject"] and "queued" in outbox[0]["body"]
+    assert "private-" not in str(outbox)
