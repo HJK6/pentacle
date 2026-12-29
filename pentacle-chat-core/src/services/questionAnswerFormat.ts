@@ -237,3 +237,33 @@ export function buildPentacleQuestionAnswerText({
   });
   return `${intro}\n\n${blocks.join('\n\n')}`;
 }
+
+export type SavedQuestionAnswer = { selectedIndices: number[]; text: string; note: string };
+
+export function privateQuestionCard(card: unknown): boolean {
+  if (!card || typeof card !== 'object') return false;
+  if ('input' in card && card.input && typeof card.input === 'object' &&
+      'type' in card.input && card.input.type === 'code') return true;
+  return 'secret' in card || 'secret_view' in card ||
+    ('subkind' in card && (card.subkind === 'secret' || card.subkind === 'secret_view'));
+}
+
+// Only a confirmed, readable answer can become a completed card. Indices are
+// one-based like the live question model. Never seed them from a recommendation.
+export function savedQuestionAnswer(question: {
+  state?: string; card?: unknown; answer?: Record<string, unknown> | null;
+  options?: readonly { value?: unknown; label?: string }[];
+}): SavedQuestionAnswer | null {
+  const { state, card, answer, options } = question;
+  if (!answer || (state !== 'answered' && state !== 'consumed') || privateQuestionCard(card)) return null;
+  const words = (value: unknown) => typeof value === 'string' && value.trim() ? value : '';
+  const text = words(answer.custom_text) || words(answer.text);
+  if (text.trim() === QUESTION_SKIP_TEXT) return null;
+  const old = answer.value;
+  const value = old && typeof old === 'object' && 'answer' in old ? old.answer : old;
+  const values = Array.isArray(answer.selections) ? answer.selections : value == null ? [] : [value];
+  const selectedIndices = Array.isArray(options) ? options.flatMap((option, index) =>
+    words(option?.label) && values.includes(option.value ?? option.label) ? [index + 1] : []) : [];
+  if (!text && !selectedIndices.length) return null;
+  return { selectedIndices, text, note: words(answer.note) };
+}
