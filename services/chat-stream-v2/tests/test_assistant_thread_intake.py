@@ -181,6 +181,9 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
             posted = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Checking sound.", **extra)
             assert posted["publication_key"]
             if mode.startswith("posted_"):
+                handoff, = (await pending(h, row))["home_handoffs"]
+                assert not handoff.get("acknowledge_threads")
+                assert not handoff.get("answer_here_threads")
                 await rpc(h, "thread.lead.clear", thread_id=h.thread)
                 handoff, = (await pending(h, row))["home_handoffs"]
                 assert not handoff.get("acknowledge_threads")
