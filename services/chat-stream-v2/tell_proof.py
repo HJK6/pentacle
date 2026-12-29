@@ -360,6 +360,7 @@ class ProjectionDeliveries:
 
     def __init__(self, *, target=None):
         self._target = target
+        self._indexed = None
         self._by_target = None
         self._by_input = None
         self._legacy = False
@@ -368,11 +369,18 @@ class ProjectionDeliveries:
     def for_proof(self, target):
         # A warm full lookup covers every recipient. History also retains
         # indexed lookups, which cover only one recipient and its rivals.
-        if self._target in (None, target) and (self._by_target is not None or self._legacy):
+        if self._target in (None, target) and (
+                self._indexed is not None or self._by_target is not None or self._legacy):
             return self
         page = ProjectionDeliveries(target=target)
         page.reuse, self.reuse = self.reuse, None
         return page
+
+    def _index_covers(self, conn):
+        # The lookup and this coverage check share one delivery revision.
+        if self._indexed is None:
+            self._indexed = _all_tells_indexed(conn)
+        return self._indexed
 
     def rows_for(self, conn, target, text):
         if self._target is not None and self._target != target:
@@ -396,7 +404,7 @@ class ProjectionDeliveries:
                     conn.execute("SELECT sum(length(reply)) FROM v2_tell_deliveries").fetchone()
                 query = ("SELECT tell_id,reply,json_extract(reply,'$.delivery.to_stream_id') AS sql_target,"
                          "json_extract(reply,'$.delivery.text') AS sql_text FROM v2_tell_deliveries")
-                if self._target is not None and _all_tells_indexed(conn):
+                if self._target is not None and self._index_covers(conn):
                     # Like _rival_rows, include rows SQLite cannot attribute.
                     keyed = f"{query} WHERE {DELIVERY_PROOF_VALID} AND {DELIVERY_PROOF_TARGET}"
                     cursor = conn.execute(f"{keyed}=? UNION ALL {keyed} IS NULL", (target,))
@@ -447,6 +455,19 @@ class ProjectionDeliveries:
         return row["text_digest"]
 
     def candidates(self, conn, target, text):
+        # Most visible inputs have no matching tell. Only a possible match
+        # needs the recipient's full set of rivals, including normalized forms.
+        if (self is getattr(conn, "projection_deliveries", None) and self._target == target
+                and self._by_target is None and not self._legacy
+                and _lookup_string(target) and _lookup_string(text)):
+            try:
+                if self._index_covers(conn) and not conn.execute(
+                        f"SELECT 1 FROM v2_tell_deliveries WHERE {DELIVERY_PROOF_VALID} "
+                        f"AND {DELIVERY_PROOF_TARGET}=? AND {DELIVERY_PROOF_WIRE}=? LIMIT 1",
+                        (target, text)).fetchone():
+                    return []
+            except sqlite3.Error:
+                pass  # Let the usual lookup select the legacy path if necessary.
         if self.rows_for(conn, target, text) is None:
             return None
         return list(self._by_input.get((target, text), []))

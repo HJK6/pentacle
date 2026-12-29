@@ -196,12 +196,15 @@ async def test_wire_history_builds_deliveries_again_only_after_commit(daemon, mo
         finally:
             await frames.aclose()
     builds = [sql for sql in statements if sql.startswith("SELECT tell_id,reply,json_extract")]
-    assert len(builds) == (2 if mutate else 1), builds
+    # The second page rechecks the index on deletion, but no rival set is needed.
+    checks = [sql for sql in statements if sql.startswith("SELECT (SELECT count(*) FROM v2_tell_deliveries)")]
+    assert len(checks) == (2 if mutate else 1)
+    assert len(builds) == 1
     assert seen[store.history_read_diag] == [WIRE_PAGE, WIRE_PAGE]
 
 
 @pytest.mark.asyncio
-async def test_wire_history_changing_deliveries_do_not_rescan_other_recipients(daemon):
+async def test_wire_history_skips_rivals_on_pages_without_a_matching_tell(daemon):
     store = daemon.store
     await open_history(store)
     await append(store)
@@ -211,7 +214,8 @@ async def test_wire_history_changing_deliveries_do_not_rescan_other_recipients(d
         with conn:
             conn.executemany("INSERT INTO v2_tell_deliveries VALUES(?,?,1)", (
                 (f"background-{i}", json.dumps({"delivery": {
-                    "to_stream_id": f"host:other-{i % 40}", "text": f"other {i}"}, "padding": "p" * 2600}))
+                    "to_stream_id": TARGET if i < 8000 else f"host:other-{i % 40}",
+                    "text": f"other {i}"}, "padding": "p" * 2600}))
                 for i in range(11000)))
             conn.executemany(
                 "INSERT INTO session_event_tail(stream_id,session_created_at,event_key,event_json,recorded_at) "
@@ -221,12 +225,12 @@ async def test_wire_history_changing_deliveries_do_not_rescan_other_recipients(d
 
     await store.submit(seed)
     await daemon.sessions.refresh()
-    unrelated_rows = 0
+    delivery_rows = 0
 
     def count_rows(cursor, row):
-        nonlocal unrelated_rows
+        nonlocal delivery_rows
         if cursor.description[0][0] == "tell_id" and str(row[0]).startswith("background-"):
-            unrelated_rows += 1
+            delivery_rows += 1
         return sqlite3.Row(cursor, row)
 
     def change(conn):
@@ -249,7 +253,8 @@ async def test_wire_history_changing_deliveries_do_not_rescan_other_recipients(d
     assert sum(map(len, answer)) == 300
     assert answer[-1][0]["daemon_seq"] == tell
     assert answer[-1][0]["raw"]["input_provenance"]["kind"] == "peer"
-    assert unrelated_rows == 0
+    # Only the last page contains a possible tell. Check its full rival set once.
+    assert delivery_rows == 8000
 
 
 @pytest.mark.asyncio
@@ -272,9 +277,9 @@ async def test_wire_history_switches_recipient_without_a_delivery_write(daemon):
         page = await store.fetch_session_event_page(recipient, history=True, **args)
         assert page and page == await store.fetch_session_event_page(recipient, **args)
     builds = [sql for sql in statements if sql.startswith("SELECT tell_id,reply,json_extract")]
-    assert len(builds) == 3
-    assert [TARGET in sql for sql in builds] == [True, False, True]
-    assert other in builds[1]
+    probes = [sql for sql in statements if sql.startswith("SELECT 1 FROM v2_tell_deliveries WHERE json_valid")]
+    assert len(probes) == 3 and other in probes[1]
+    assert len(builds) == 2 and all(TARGET in sql for sql in builds)
 
 
 @pytest.mark.asyncio

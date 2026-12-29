@@ -239,7 +239,10 @@ async def test_commit_between_snapshot_and_revision_read(db, monkeypatch):
     assert dumps(await page(db)) == dumps(expected)  # The page and its key share one snapshot.
     assert landed and int(builds) == 1
     after = await page(db)
-    assert int(builds) == 2
+    # The new revision has no matching tells on this page.
+    assert int(builds) == 1
+    assert sum(sql.startswith("SELECT (SELECT count(*) FROM v2_tell_deliveries)")
+               for sql in builds.statements) == 2
     assert dumps(after) != dumps(expected)
     assert dumps(after) == dumps(await fresh(db))
 
