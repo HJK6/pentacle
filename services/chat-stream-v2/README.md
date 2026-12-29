@@ -120,6 +120,8 @@ For delivered handoffs, startup and the bounded recurring spawn pass resume
 unfinished custody from the original delivery receipt. No new worker or
 configuration is required. See [handoff delivery and recovery](../../docs/handoff_delivery.md)
 for exact-generation checks, manual stops and the separate host-transfer limit.
+After a lost reply, a retired protected assistant can repeat its original
+handoff request and key even if the service supplied the objective.
 
 Cancelled remote spawns retain exact cleanup ownership until creation commands
 are terminal and the pane is absent. See [remote creation cleanup](docs/remote-creation-cleanup.md)
