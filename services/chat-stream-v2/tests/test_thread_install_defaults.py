@@ -40,8 +40,9 @@ def test_read_defaults_without_writing(stored):
         before = db.total_changes
         actual = tuple(tags.setting(db, key) for key in (KINDS, APPEND, FILING))
         assert db.total_changes == before and dict(db.execute("SELECT k,v FROM kv")) == stored
-        for key in (tags.HOME_ROUTE, tags.PROTECTED_HOME, tags.START_REQUIRE, tags.ENFORCE, tags.LEAD_MODE):
+        for key in (tags.HOME_ROUTE, tags.PROTECTED_HOME, tags.ENFORCE, tags.LEAD_MODE):
             assert tags.setting(db, key) == "off"
+        assert tags.setting(db, tags.START_REQUIRE) == "on"
         assert actual == FIXED, "effective settings"
 
 

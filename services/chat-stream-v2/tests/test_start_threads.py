@@ -41,7 +41,7 @@ class Desk:
     """The configured front desk on a real daemon assembly; only tmux is fake."""
 
     @classmethod
-    async def open(cls, env, mode="on"):
+    async def open(cls, env, mode=None):
         self = cls()
         self.store = env.store
         self.ctl, self.sessions, self.tmux, self.caller, self.home, self.target, composite = await front_desk(env)
@@ -52,7 +52,8 @@ class Desk:
         await self.ledger.initialize()
         assert self.ledger.init_error is None
         await self.set("thread.tags.kinds", ENABLED)
-        await self.set(SWITCH, mode)
+        if mode is not None:
+            await self.set(SWITCH, mode)
         self.comms = FakeComms()
         self.schedules = WindowSchedule(env.store, self.sessions, self.comms, self.ctl, local_host=HOST)
         self.schedules.mark_store_ready()
@@ -231,9 +232,19 @@ async def test_off_asks_nothing_and_stores_a_given_choice(env):
     assert "thread_id" not in inserted["schedule"] and "no_thread_reason" not in inserted["schedule"]
 
 
-def test_the_switch_is_off_by_default_and_takes_two_values():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", ["off", "invalid"])
+async def test_saved_or_damaged_start_pause_survives_initialization(env, stored):
+    await env.store.put(SWITCH, stored)
+    desk = await Desk.open(env)
+    assert not desk.ledger.start_required
+    assert (await desk.spawn())["type"] == "spawn.ok"
+    assert (await rows(env.store, "SELECT v FROM kv WHERE k=?", SWITCH))[0]["v"] == stored
+
+
+def test_the_switch_is_on_by_default_and_takes_two_values():
     import thread_tags as tags
-    assert tags.DEFAULTS[SWITCH] == "off"
+    assert tags.DEFAULTS[SWITCH] == "on"
     assert [tags.setting_value(SWITCH, value) for value in ("off", "on")] == ["off", "on"]
     with pytest.raises(ValueError, match="thread_setting_invalid"):
         tags.setting_value(SWITCH, "observe")
@@ -365,6 +376,21 @@ async def test_an_edit_keeps_or_replaces_the_stored_choice(env):
     fired = await desk.schedules.schedule_run(desk.call("schedule.run", schedule_id=once["schedule_id"]))
     assert (await desk.kept(fired["spawn"]["stream_id"].split(":", 1)[1]))["thread_id"] == identity
     assert (await desk.kept((await desk.fire_rule(rule["recurring_id"])).split(":", 1)[1]))["thread_id"] == identity
+
+
+@pytest.mark.asyncio
+async def test_existing_schedules_without_a_choice_still_fire_after_upgrade(env):
+    desk = await Desk.open(env, "off")
+    once = (await desk.schedules.schedule_insert(desk.once()))["schedule"]
+    rule = (await desk.schedules.recurring_create(desk.rule()))["recurring"]
+    await change(env.store, "DELETE FROM kv WHERE k=?", SWITCH)
+    await desk.ledger.initialize()
+    assert desk.ledger.start_required
+    await desk.fire_rule(rule["recurring_id"])
+    fired = await desk.schedules.schedule_run(desk.call(
+        "schedule.run", schedule_id=once["schedule_id"]))
+    assert fired["spawn"]["stream_id"]
+    assert await rows(env.store, "SELECT * FROM v2_start_threads") == []
 
 
 @pytest.mark.asyncio

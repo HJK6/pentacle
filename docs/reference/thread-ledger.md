@@ -1300,9 +1300,9 @@ A wrong choice, or both together, returns `spawn_thread_invalid`. When the
 ledger cannot be read, a start with `--thread` returns the retryable
 `thread_ledger_unavailable`. A start with `--no-thread` needs no read.
 
-`thread.start.require.mode` is `off` or `on` and defaults to `off`, where a
-start needs neither argument. With `on`, a new start by the bound front desk
-must carry one. Otherwise it returns `spawn_thread_required` with both forms,
+`thread.start.require.mode` defaults to `on` on new and upgraded installations.
+An explicit `off` or a damaged setting leaves the choice optional.
+With `on`, a new start by the bound front desk must carry one argument. Otherwise it returns `spawn_thread_required` with both forms,
 before anything is launched, reserved, scheduled or held for a ruling. This
 includes a planner, a start without a prompt and a start on another host.
 Other callers, handoffs, resumed seats, host transfers and recovery are not

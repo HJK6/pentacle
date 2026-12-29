@@ -156,6 +156,7 @@ async def test_explicit_planner_spawn_ignores_setting(ruling_spec_root, held):
         await server.thread_ledger.request("setting.set", dict(name=KEY, value=FOUR), desk)
         msg = dict(type="spawn", role="planner", host=host, session_name="planner",
                    objective="Plan a garden", request_id="plan", idempotency_key="plan",
+                   no_thread_reason="Check an explicit planner launch",
                    visibility="hidden", self_close_on_completion=False, parent_stream_id=desk["stream_id"],
                    command="stub", ready_marker="READY", provider="claude", model="claude-fable-5-2",
                    effort="high", _auth_context=desk)

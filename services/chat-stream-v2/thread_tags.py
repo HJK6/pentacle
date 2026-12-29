@@ -76,7 +76,7 @@ DEFAULTS = {
     ASSET_WRITES: "off",
     EVOLUTION: "off",
     LANE_OWNERSHIP: "off",
-    START_REQUIRE: "off",
+    START_REQUIRE: "on",
     PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off", HOME_ROUTE: "off",
     STATUS_ENFORCEMENT: "on",
