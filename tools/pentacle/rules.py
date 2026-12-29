@@ -225,10 +225,12 @@ def restore(root, directory):
 def delivery_proof(operator):
     binding = operator.rpc({"type": "assistant.binding"})
     if binding.get("type") != "assistant.binding.ok":
-        raise Refused("Cannot read the current assistant binding.")
+        raise Refused("Cannot verify delivery. Cannot read the current assistant binding.")
     stream = binding.get("stream_id")
+    if binding.get("source") == "unconfigured" and stream == binding.get("generation") == "":
+        return None  # Only an explicit unbound response can skip automatic delivery.
     if not stream or not binding.get("generation"):
-        return {}
+        raise Refused("Cannot verify delivery. The current assistant binding is incomplete.")
     view = operator.rpc({"type": "inspect_stream", "stream_id": stream, "event_tail": 0})
     if view.get("type") != "inspect_stream.ok":
         raise Refused("Cannot inspect the bound assistant.")
@@ -266,8 +268,16 @@ def verify(root, url):
     proc = d.listener(url)
     if proc is None:
         raise Refused("Cannot verify guideline delivery without the local daemon.")
-    if proc.env.get("PENTACLE_ASSISTANT_GUIDELINES_ENABLED", "").lower() not in ("1", "yes", "true", "on"):
+    enabled = proc.env.get("PENTACLE_ASSISTANT_GUIDELINES_ENABLED")
+    automatic = enabled is None
+    if automatic:
+        enabled = proc.env.get("PENTACLE_ASSISTANT_COMPOSITE_ENABLED", "").strip()
+    if enabled.lower() not in ("1", "yes", "true", "on"):
         print("Assistant guidelines disabled. Rules installed but not delivered.")
+        return
+    proof = inspect_delivery(root, url)
+    if automatic and proof is None:
+        print("Assistant delivery disabled without a bound desk. Rules installed.")
         return
     paths = delivery_environment(memory, proc.env)
     if memory_root(proc.env) != memory or any(proc.env.get(k, base) != paths[k]
@@ -275,8 +285,7 @@ def verify(root, url):
         raise Refused("The running daemon needs the installed memory and shared-then-private paths.")
     identity = digest("".join(body(file_bytes(memory / name))
                               for name in paths[FRONT].split(os.pathsep)).encode())
-    proof = inspect_delivery(root, url)
-    if not (proof.get("seat") == "front_desk" and proof.get("delivery_status") == "delivered"
+    if not (proof and proof.get("seat") == "front_desk" and proof.get("delivery_status") == "delivered"
             and proof.get("matches_current") is True and proof.get("identity") == identity):
         raise Refused("Assistant delivery pending or stale. Check the bound assistant again after the next eligible reading.")
     print("Assistant loaded the current rules. Delivered identity " + identity[:12] + ".")

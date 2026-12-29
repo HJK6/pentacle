@@ -596,7 +596,14 @@ planner about a change that affects its current work.
 
 ## Guideline delivery
 
-[Enable or stop delivery](../assistant.md#supplying-assistant-guidelines) in the daemon environment.
+[Check or stop delivery](../assistant.md#supplying-assistant-guidelines) in the daemon environment.
+With a bound desk, the daemon checks all four installed rules against the
+installation record and the shared files in this release before delivery.
+The planner file can include the private text appended during installation.
+If a shared file is missing or has changed, review it and run
+`bin/pentacle update --install-rules` from the installed checkout.
+An explicit `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1` retains manual file
+selection without the automatic check. Use it only for a set you maintain yourself.
 The daemon finds the memory repository through
 agent-orch's existing `AGENT_ORCH_MEMORY_REPO` or `memory_repo_path` configuration.
 `PENTACLE_ASSISTANT_GUIDELINES_FRONT_DESK_FILES` and

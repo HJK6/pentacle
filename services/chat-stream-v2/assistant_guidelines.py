@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -24,9 +25,33 @@ log = logging.getLogger('chat_streamd_v2.assistant_guidelines')
 DEFAULT_FRONT_DESK = ('agents/assistant_baseline.md',)
 DEFAULT_ADVISOR = ('agents/assistant_authority_baseline.md',)
 DELIVERY_TOKEN = object()
+RULES_RECORD = Path(__file__).resolve().parents[2] / ".pentacle-deploy/rules.json"
 
 
-def read_set(paths: tuple[str, ...], config: Any = None) -> tuple[str, str] | None:
+def _installed_rules(root: Path) -> dict[str, str]:
+    """Use the updater's committed hashes and deliver the same bytes we checked."""
+    record = json.loads(RULES_RECORD.read_bytes())
+    if (not isinstance(record, dict) or not isinstance(record.get("hashes"), dict)
+            or not re.fullmatch("[0-9a-f]{40}", str(record.get("commit", "")))):
+        raise ValueError("missing rules record")
+    expected = (*DEFAULT_FRONT_DESK, *DEFAULT_ADVISOR, "agents/assistant_conversation_baseline.md",
+                "agents/planner_baseline.md")
+    verified = {}
+    for name in expected:
+        path = root / name
+        if path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1:
+            raise ValueError("invalid installed rule")
+        data = path.read_bytes()
+        public = (Path(__file__).resolve().parents[2] / "process" / name).read_bytes()
+        # The installer appends the owner's private planner instructions only here.
+        matches = data.startswith(public) if name == "agents/planner_baseline.md" else data == public
+        if not public or not matches or hashlib.sha256(data).hexdigest() != record["hashes"].get(name):
+            raise ValueError("installed rule differs from release")
+        verified[name] = data.decode().replace("\r\n", "\n").replace("\r", "\n")
+    return verified
+
+
+def read_set(paths: tuple[str, ...], config: Any = None, *, installed=False) -> tuple[str, str] | None:
     try:
         config = config or (SimpleNamespace() if os.environ.get('AGENT_ORCH_MEMORY_REPO') is not None else load_config())
         root = resolve_memory_repo_path(config)
@@ -36,14 +61,19 @@ def read_set(paths: tuple[str, ...], config: Any = None) -> tuple[str, str] | No
     if root is None:
         log.warning('guidelines memory repository unavailable')
         return None
-    root = root.resolve()
+    try:
+        root = root.resolve()
+        verified = _installed_rules(root) if installed else {}
+    except (OSError, ValueError, RuntimeError):
+        return None
     parts = []
     for item in paths:
         try:
             path = (root / item).resolve()
             if not path.is_relative_to(root) or Path(item).is_absolute():
                 raise ValueError('path outside memory repository')
-            parts.append(_strip_front_matter(path.read_text(encoding='utf-8')))
+            content = verified[item] if item in verified else path.read_text(encoding='utf-8')
+            parts.append(_strip_front_matter(content))
         except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
             log.warning('guidelines file %s unavailable: %s', item, exc)
             return None
@@ -55,7 +85,8 @@ class AssistantGuidelines:
     def __init__(self, store: Any, composite: Any, rulings: Any, comms: Any, *, env=None):
         self.store, self.composite, self.rulings, self.comms = store, composite, rulings, comms
         env = os.environ if env is None else env
-        self.enabled = str(env.get('PENTACLE_ASSISTANT_GUIDELINES_ENABLED', '')).lower() in {'1', 'true', 'yes', 'on'}
+        self._automatic = 'PENTACLE_ASSISTANT_GUIDELINES_ENABLED' not in env
+        self._explicit = str(env.get('PENTACLE_ASSISTANT_GUIDELINES_ENABLED', '')).lower() in {'1', 'true', 'yes', 'on'}
         self.paths = {
             'front_desk': tuple(filter(None, env.get('PENTACLE_ASSISTANT_GUIDELINES_FRONT_DESK_FILES', os.pathsep.join(DEFAULT_FRONT_DESK)).split(os.pathsep))),
             'advisor': tuple(filter(None, env.get('PENTACLE_ASSISTANT_GUIDELINES_ADVISOR_FILES', os.pathsep.join(DEFAULT_ADVISOR)).split(os.pathsep))),
@@ -64,8 +95,23 @@ class AssistantGuidelines:
         from assistant_brief import Brief
         self.brief = Brief(store, composite)
 
+    @property
+    def enabled(self):
+        if not self._automatic:
+            return self._explicit
+        cfg = self.composite.config
+        return (getattr(cfg, 'enabled', False) and getattr(cfg, 'direct_primary', False)
+                and self.paths['front_desk'][:1] == DEFAULT_FRONT_DESK
+                and self.paths['advisor'][:1] == DEFAULT_ADVISOR)
+
     def load(self, seat):
+        # A short-lived advisor's launch brief is independent of delivery to bound seats.
         return read_set(self.paths[seat]) if self.paths[seat] else None
+
+    def _delivery(self, seat):
+        if self._automatic:
+            return read_set(self.paths[seat], installed=True)
+        return self.load(seat)
 
     async def _read_record(self, seat):
         raw = await self.store.get('assistant.guidelines.' + seat)
@@ -123,7 +169,7 @@ class AssistantGuidelines:
                 receipt = await get(record.get('tell_id')) if callable(get) else None
                 if receipt and (receipt.get('reply') or {}).get('delivery_status') == 'delivered':
                     record = {**record, 'delivery_status': 'delivered'}
-            current = self.load(role)
+            current = self._delivery(role)
             matching_seat = (record.get('stream_id'), record.get('generation')) == (stream, binding['generation'])
             delivered = (record if record.get('delivery_status') == 'delivered'
                          else record.get('previous_delivery') or {}) if matching_seat else {}
@@ -164,7 +210,7 @@ class AssistantGuidelines:
                     record['pending_reason'] = 'compaction'
                     await self._write_record('front_desk', record)
                 return False
-            loaded = self.load('front_desk')
+            loaded = self._delivery('front_desk')
             if loaded is None:
                 if same:
                     record['pending'] = True
@@ -215,7 +261,7 @@ class AssistantGuidelines:
         binding = await self.rulings.binding()
         if binding.get('state') != 'ready' or target != binding.get('stream_id') or not binding.get('generation'):
             return None
-        loaded = self.load('advisor')
+        loaded = self._delivery('advisor')
         if loaded is None:
             return None
         record = await self._reconcile('advisor', await self._read_record('advisor'))

@@ -186,3 +186,68 @@ class Rules(unittest.TestCase):
                 self.assertEqual(self.command("--verify-rules")[0], 2)
                 binding["type"] = "assistant.binding.error"
                 self.assertEqual(self.command("--verify-rules")[0], 2)
+
+    def test_automatic_delivery_still_requires_a_receipt(self):
+        self.assertEqual(self.command("--install-rules")[0], 0)
+        env = rules.delivery_environment(self.memory, {})
+        env["PENTACLE_ASSISTANT_COMPOSITE_ENABLED"] = "1"
+        env["PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID"] = "local:desk"
+        env["PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION"] = "g1"
+        with patch.object(rules.d, "listener", return_value=SimpleNamespace(env=env)), patch.object(
+                rules, "inspect_delivery", return_value={}) as inspect:
+            self.assertEqual(self.command("--verify-rules")[0], 2)
+            inspect.assert_called_once()
+            env["PENTACLE_ASSISTANT_GUIDELINES_ENABLED"] = "0"
+            self.assertIn("disabled", self.command("--verify-rules")[1])
+            inspect.assert_called_once()
+
+    def test_automatic_delivery_after_durable_rebind(self):
+        import sqlite3
+        service = Path(__file__).resolve().parents[3] / "services/chat-stream-v2"
+        with patch.object(sys, "path", [str(service), *sys.path]):
+            from store_assistant_binding import ASSISTANT_BINDING_DDL, _binding_conn
+
+        self.assertEqual(self.command("--install-rules")[0], 0)
+        env = rules.delivery_environment(self.memory, {})
+        env.update(PENTACLE_ASSISTANT_COMPOSITE_ENABLED="1", PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID="local:assistant",
+                   PENTACLE_ASSISTANT_ROUTER_ENDPOINT="ssh://fixture/route", PENTACLE_ASSISTANT_ROUTER_ACTION_PATH="/route",
+                   PENTACLE_ASSISTANT_ASTRA_STREAM_ID="local:first", PENTACLE_ASSISTANT_LUNA_STREAM_ID="local:second")
+        db = self.home / "binding.db"
+        with contextlib.closing(sqlite3.connect(db)) as writer:
+            writer.execute(ASSISTANT_BINDING_DDL)
+            writer.execute("INSERT INTO v2_assistant_direct_binding VALUES ('assistant','local:desk','g2',1,'now')")
+            writer.commit()
+        with contextlib.closing(sqlite3.connect(db)) as reader:
+            reader.row_factory = sqlite3.Row
+            binding = _binding_conn(reader, {}, include_target=False)
+        self.assertEqual(binding["source"], "durable")
+        reply = dict(binding, type="assistant.binding.ok")
+        view = dict(type="inspect_stream.ok", stream_id="local:desk", session={"session_generation": "g2"})
+
+        def rpc(msg):
+            if msg["type"] == "assistant.binding":
+                return reply
+            self.assertEqual(msg, {"type": "inspect_stream", "stream_id": "local:desk", "event_tail": 0})
+            return view
+
+        operator = SimpleNamespace(rpc=rpc)
+        with patch.object(rules.d, "listener", return_value=SimpleNamespace(env=env)), patch.object(
+                rules, "inspect_delivery", side_effect=lambda *_: rules.delivery_proof(operator)):
+            self.assertEqual(self.command("--verify-rules")[0], 2)
+            identity = hashlib.sha256(("first " + rules.SHARED[0] + "\n").encode()).hexdigest()
+            proof = dict(seat="front_desk", identity=identity, matches_current=False, delivery_status="delivered")
+            view["assistant_guidelines"] = proof
+            self.assertEqual(self.command("--verify-rules")[0], 2)
+            proof["matches_current"] = True
+            code, text = self.command("--verify-rules")
+            self.assertEqual(code, 0)
+            self.assertIn("Delivered identity", text)
+            for reply in ({"type": "assistant.binding.error"}, {"type": "assistant.binding.ok"},
+                          dict(reply, generation="")):
+                code, text = self.command("--verify-rules")
+                self.assertEqual(code, 2)
+                self.assertIn("Cannot verify", text)
+            reply = dict(type="assistant.binding.ok", source="unconfigured", stream_id="", generation="")
+            code, text = self.command("--verify-rules")
+            self.assertEqual(code, 0)
+            self.assertIn("without a bound desk", text)
