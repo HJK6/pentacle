@@ -124,7 +124,7 @@ def test_continue_thread_needs_its_association(tmp_path, monkeypatch):
 ])
 def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
     import machines
-    from test_thread_home_route import home
+    from test_thread_home_route import home, switch
     monkeypatch.chdir(tmp_path)
     # Match the simulated Claude pane even when only Codex is installed on the test host.
     local = machines.MachineConfig("local", None, claude_bin="/bin/echo", codex_bin="/bin/echo")
@@ -133,6 +133,7 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
     async def journey(h):
         await home(h, monkeypatch)
         assert await h.store.get(tags.HOME_ROUTE) is None
+        await switch(h, "on")
         if mode in ("no_lead", "posted_registered"):
             await rpc(h, "thread.lead.clear", thread_id=h.thread)
         if mode == "posted_registered":
