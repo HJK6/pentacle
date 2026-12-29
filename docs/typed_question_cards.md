@@ -80,7 +80,7 @@ For version 1 the usual transport applies. Accept is `selections: ['accept']`; R
 
 ### Version 2 review
 
-The options and card stay unchanged. Enable version 2 publication with the daemon setting `PENTACLE_REPORT_SCHEMA_2=1` (default off). Follow the [wire frames and refusals](report_assets.md#version-2) for `asset.get` with `report_schema:2`, section accepts, comments and Submit. The operator stages changes against the open publication. Only the operator sees drafts. An upgraded viewer uses the returned review and Submit instead of drawing Reject. Older clients get a version 1 projection and can answer but cannot write comments.
+The options and card stay unchanged. Version 2 publication is on by default. Follow the [wire frames and refusals](report_assets.md#version-2) for `asset.get` with `report_schema:2`, section accepts, comments and Submit. The operator stages changes against the open publication. Only the operator sees drafts. An upgraded viewer uses the returned review and Submit instead of drawing Reject. Older clients get a version 1 projection and can answer but cannot write comments.
 
 A partial `asset.review.submit` leaves the question open. The asking seat receives one line through the superseded-notice outbox.
 
@@ -114,7 +114,11 @@ The daemon never fills one in. A missing one is refused with `plan_revision_requ
 
 **Replacing.** A changed plan, title, body or option set is a new question. `prompt.ask` takes `supersedes_question_id` (`--supersedes`) beside the envelope. The new question needs a plan too, and its asker, generation, thread and audience must be those of the old one. One transaction closes the old question with the reason `plan_superseded` and creates the new one. If the old question was answered or closed first, the ask is refused with `plan_supersede_conflict` and writes nothing: read the answer, then ask an ordinary question. An answer that arrives after the replacement gets `plan_stale` and is never moved to the new question. While a replacement waits for a desk ruling the old question stays open, and everything is checked again at release, the asker's place in the thread included.
 
-**Off until the clients are out.** The daemon refuses to ask with a plan (`plan_disabled`) until `PENTACLE_PLAN_CARDS` is `1`, `true`, `on` or `yes`. Turn it on only after the Web and phone builds that read plans are released. The switch covers asking alone: questions already asked are read, answered and withdrawn by the same rules while it is off. A daemon from before plans would show such a question as an ordinary card and accept an answer without a revision, so withdraw every open plan question before going back to one.
+Plan cards are enabled by default. For older clients, set `PENTACLE_PLAN_CARDS=0`
+in the daemon environment to stop new plan questions. If set, only `1`, `true`,
+`on` or `yes` enable them, ignoring case and surrounding spaces. Other values
+return `plan_disabled`. Existing questions still require the matching revision
+and can be read, answered and withdrawn. A daemon from before plans would show such a question as an ordinary card and accept an answer without a revision, so withdraw every open plan question before going back to one.
 
 ## Refusals
 

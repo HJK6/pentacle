@@ -638,6 +638,8 @@ class FleetChecks:
             config = tags.check_settings(conn, key)
             if config["mode"] == "off":
                 continue
+            if key == "fleet" and config["mode"] == "on" and self.desk(conn) is None:
+                continue
             state = conn.execute("SELECT next_due_at,backoff_until FROM v2_fleet_check_state WHERE key=?", (key,)).fetchone()
             if state and state[1] and now < state[1]:
                 continue

@@ -71,7 +71,9 @@ agent-orch thread-ledger setting set thread.delivery.lead.mode on
 agent-orch thread-ledger setting set thread.lead.publish.mode reply
 ```
 
-Check which planner the assistant will request.
+Without a saved [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner),
+the service looks for a local Claude launcher first, then Codex with Astra.
+Check the selected profile and make sure that provider is signed in.
 
 ```sh
 agent-orch thread-ledger setting get thread.new_idea.planner
@@ -118,6 +120,17 @@ planner choice. Close the shell.
 Set `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0` and restart the daemon to stop
 future deliveries. The switch cannot erase instructions a running agent already received.
 You can still use **New thread** with the [manual prerequisites](thread-ledger.md#start-one-yourself).
+
+## Service defaults
+
+On a new installation or upgrade, the service keeps your saved choices.
+A damaged mode disables that check.
+
+- The front desk names a [thread](reference/thread-ledger.md) for each new start, including scheduled starts, or gives a reason with `--no-thread`. Existing schedules still run.
+- The [close check](reference/thread-ledger.md#the-desks-review-and-the-close-check) follows status counting. Rolling review waits for its sources.
+- [Fleet checks](../services/chat-stream-v2/deploy/fleet-checks.md) start when a desk is bound. To stop them, run `agent-orch heartbeat check-remove fleet`.
+- [Plan cards](typed_question_cards.md#plans) are available by default. Set `PENTACLE_PLAN_CARDS=0` in the daemon environment to stop new ones.
+- [Version 2 reports](report_assets.md#version-2) are enabled by default. Older readers receive version 1.
 
 ## Bootstrap your own assistant
 

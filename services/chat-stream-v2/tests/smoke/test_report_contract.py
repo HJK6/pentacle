@@ -40,8 +40,8 @@ class Client:
     def start(self, enabled=True):
         self.stop()
         env = self.env.copy()
-        if enabled:
-            env['PENTACLE_REPORT_SCHEMA_2'] = '1'
+        if enabled is not None:
+            env['PENTACLE_REPORT_SCHEMA_2'] = '1' if enabled else '0'
         self.proc = subprocess.Popen([sys.executable, SERVICE / 'tests/helpers/report_process.py', self.root],
                                      env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.connection = json.loads(self.proc.stdout.readline())
@@ -156,7 +156,9 @@ def c(tmp_path):
         client.stop()
 
 
-def test_a1_fixtures(c):
+@pytest.mark.parametrize("enabled", [None, True])
+def test_a1_fixtures(c, enabled):
+    c.start(enabled=enabled)
     paths = sorted(FIXTURES.glob('*.v2.json'))
     assert len(paths) >= 17
     for path in paths:
@@ -317,6 +319,14 @@ def test_a3_changes(c):
     del doc['sections'][0]['blocks'][-1]['rows'][0][3]['tone']
     doc['sections'][0]['needs_decision'] = False
     assert c.publish(doc, actor=MATE)['asset']['revision'] == 9
+
+
+@pytest.mark.parametrize("bad", ["", "unexpected"])
+def test_damaged_schema_switch_keeps_legacy_publication(c, bad):
+    c.env["PENTACLE_REPORT_SCHEMA_2"] = bad
+    c.start(enabled=None)
+    c.publish(error='report_schema_off')
+    c.publish(legacy_doc(), asset_id='legacy')
 
 
 def test_a4_cap_and_switch(c):
