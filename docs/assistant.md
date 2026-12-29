@@ -128,6 +128,7 @@ A damaged mode disables that check.
 - The [close check](reference/thread-ledger.md#the-desks-review-and-the-close-check) follows status counting. Rolling review waits for its sources.
 - [Fleet checks](../services/chat-stream-v2/deploy/fleet-checks.md) start when a desk is bound. To stop them, run `agent-orch heartbeat check-remove fleet`.
 - [Plan cards](typed_question_cards.md#plans) are available by default. Set `PENTACLE_PLAN_CARDS=0` in the daemon environment to stop new ones.
+- [Version 2 reports](report_assets.md#version-2) are enabled by default. Older readers receive version 1.
 
 ## Bootstrap your own assistant
 

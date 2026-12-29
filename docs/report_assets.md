@@ -146,7 +146,9 @@ One fixed service principal may publish one kind of report asset without a seat.
 
 ## Version 2
 
-Enable publication with `PENTACLE_REPORT_SCHEMA_2=1` in the daemon environment after a read from the upgraded client appears in its log. The default is off. Disabling publication leaves existing reports readable and reviewable. Use version 2 for decisions once enabled. Publish with the same command as above. Give sections a one-line summary and prefer structured numbers, changes and facts over paragraphs.
+Version 2 publication is on by default. Older readers receive a version 1 projection.
+Set `PENTACLE_REPORT_SCHEMA_2=0` in the daemon environment to stop new version 2 reports.
+If the setting is present, only `1` enables publication. Disabling publication leaves existing reports readable and reviewable. Use version 2 for decisions once enabled. Publish with the same command as above. Give sections a one-line summary and prefer structured numbers, changes and facts over paragraphs.
 
 ```json
 {

@@ -80,7 +80,7 @@ For version 1 the usual transport applies. Accept is `selections: ['accept']`; R
 
 ### Version 2 review
 
-The options and card stay unchanged. Enable version 2 publication with the daemon setting `PENTACLE_REPORT_SCHEMA_2=1` (default off). Follow the [wire frames and refusals](report_assets.md#version-2) for `asset.get` with `report_schema:2`, section accepts, comments and Submit. The operator stages changes against the open publication. Only the operator sees drafts. An upgraded viewer uses the returned review and Submit instead of drawing Reject. Older clients get a version 1 projection and can answer but cannot write comments.
+The options and card stay unchanged. Version 2 publication is on by default. Follow the [wire frames and refusals](report_assets.md#version-2) for `asset.get` with `report_schema:2`, section accepts, comments and Submit. The operator stages changes against the open publication. Only the operator sees drafts. An upgraded viewer uses the returned review and Submit instead of drawing Reject. Older clients get a version 1 projection and can answer but cannot write comments.
 
 A partial `asset.review.submit` leaves the question open. The asking seat receives one line through the superseded-notice outbox.
 
