@@ -202,7 +202,7 @@ def _checked(conn, identity):
     return value == "on" or identity in value.split(",")
 
 
-def guard_close(conn, ledger, identity, actor, *, consent=False):
+def guard_close(conn, ledger, identity, actor, *, consent=False, filings=None):
     """Refuse a finish or merge while the thread's points are unsettled. Runs inside that transaction."""
     from thread_review_events import enabled, guard_home, job
 
@@ -227,24 +227,33 @@ def guard_close(conn, ledger, identity, actor, *, consent=False):
             check_close(conn, identity, ledger.questions_path, None)
             if waiting(conn, identity, ledger.questions_path):
                 raise ValueError("thread_question_pending")
-    # Before cutover, keep the existing enforcement scope.
-    if not _checked(conn, identity) or not enforcement.enabled(conn):
-        return
     try:
-        missing = _missing(conn, ledger, identity, actor)
+        retained = None
+        if filings:
+            import thread_duties
+            # A second merge must leave earlier filings readable as well.
+            for source in registry.thread_source_ids(conn, identity):
+                item = filings.get(source)
+                if item:
+                    pending = thread_duties.filing_work(conn, ledger, source, item)
+                    if source == identity:
+                        retained = pending
+        if not _checked(conn, identity) or not enforcement.enabled(conn):
+            return
+        missing = _missing(conn, ledger, identity, actor, retained)
     except (RetentionError, sqlite3.Error, OSError, KeyError, TypeError) as exc:
         raise ValueError(enforcement.UNAVAILABLE) from exc
     if missing:
         raise ValueError(f"{UNSETTLED}: {identity} " + "; ".join(missing))
 
 
-def _missing(conn, ledger, identity, actor):
+def _missing(conn, ledger, identity, actor, retained=None):
     """What is unsettled. A record that cannot be read would look settled, so each lookup is strict."""
-    from thread_status import _history, _rows
+    from thread_status import SOURCE_FIELDS, _history, _rows
     from thread_review_events import enabled
 
     rolling = enabled(conn)
-    states = ("open", "parked", "finished") if rolling else ("open", "parked")
+    states = ("open", "parked", "finished") if rolling or retained else ("open", "parked")
     try:
         if not enforcement.scoped(conn, ledger, identity, states):
             if rolling:
@@ -262,15 +271,25 @@ def _missing(conn, ledger, identity, actor):
     records, _ = _history(conn, identity)
     seen = points.visible(conn, ledger, identity, actor, records, strict=True)
     missing = []
-    if unfiled := points.open_points(seen):
+    unfiled = points.open_points(seen)
+    if retained:
+        unfiled = [p for p in unfiled if p["point"] not in retained.points]
+    if unfiled:
         missing.append("not filed " + ", ".join(point["id"] for point in unfiled))
-    if pending := enforcement.pending(conn, ledger, identity, actor, records, states=states, strict=True):
+    pending = enforcement.pending(conn, ledger, identity, actor, records, states=states, strict=True,
+                                  limit=None if retained else 10)
+    if retained:
+        pending = [m for m in pending if tuple(m["source"][f] for f in SOURCE_FIELDS) not in retained.messages]
+    if pending:
         missing.append("messages not saved " + ", ".join(item["source"]["subject_id"] for item in pending))
-    record = _record(conn, identity)
-    if (unplaced := _unplaced(record, seen)) is not None:
-        missing.append("not placed by the desk" + (" " + ", ".join(unplaced) if unplaced else ""))
-    if _kept_open(record):
-        missing.append("kept open" + (" until " + record["keep_open_until"] if record["keep_open_until"] else ""))
+    # The desk can place or hold a thread only while it is open or parked.
+    current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (ledger.composite_stream, identity)).fetchone()
+    if current["state"] in ("open", "parked"):
+        record = _record(conn, identity)
+        if (unplaced := _unplaced(record, seen)) is not None:
+            missing.append("not placed by the desk" + (" " + ", ".join(unplaced) if unplaced else ""))
+        if _kept_open(record):
+            missing.append("kept open" + (" until " + record["keep_open_until"] if record["keep_open_until"] else ""))
     return missing
 
 

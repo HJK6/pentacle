@@ -104,6 +104,22 @@ def open_item(conn, stream, thread, work):
                         "AND state='open'", (stream, SOURCE, f"{thread}:{work}")).fetchone()
 
 
+def filing(conn, stream, thread):
+    """Only a finished source can keep its own filing through a merge."""
+    from thread_lifecycle import details
+
+    row = open_item(conn, stream, thread, "file:" + thread)
+    if not row:
+        return None
+    current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, thread)).fetchone()
+    if not current or current["state"] != "finished":
+        return None
+    _, sequence = registry.thread_membership(conn, thread)
+    if sequence and (details(conn, sequence) or {}).get("source_state") != "finished":
+        return None
+    return row
+
+
 def responsible(conn, ledger, thread, kind, key, stream=None):
     """Who answers, saves and gets what happens to this now, or None while nobody can."""
     return holder(conn, ledger, thread, work_id(kind, key, stream))
@@ -314,7 +330,7 @@ def _counted(conn, ledger, identity):
         return False
     if not ledger.composite.enabled or not ledger.composite.owed.binding(conn)["stream_id"]:
         raise ValueError("thread_review_no_desk")
-    return enforcement.scoped(conn, ledger, identity, STATES)
+    return enforcement.scoped(conn, ledger, identity, STATES, filing=True)
 
 
 def _unsaved(conn, ledger, identity, open_messages):
@@ -331,6 +347,61 @@ def _unsaved(conn, ledger, identity, open_messages):
     ids = [item["source"]["subject_id"] for item in pending]
     ids += [point["id"] for point in points.open_points(points.visible(conn, ledger, identity, actor, records, strict=True))]
     return tuple(key for key in dict.fromkeys(ids) if key not in open_messages)
+
+
+class Filing(NamedTuple):
+    messages: set  # exact subject triples still to save
+    points: set  # original or newly produced points still to file
+
+
+def filing_work(conn, ledger, thread, row):
+    """Prove every ID against this origin. A vanished tag is not a completed filing."""
+    from thread_points import visible
+    from thread_status import SOURCE_FIELDS, _history, _rows
+
+    owner = desk(conn, ledger)
+    if not owner or not _counted(conn, ledger, thread):
+        raise ValueError(enforcement.UNAVAILABLE)
+    actor = owner["stream_id"]
+    original = ids(row)
+    if not isinstance(original, list) or not original or not all(isinstance(i, str) and i for i in original):
+        raise ValueError(enforcement.UNAVAILABLE)
+    wanted = set(original)
+    start = enforcement.activation(conn)
+    found = {}
+    rows = _rows(conn, thread, actor, kinds=enforcement.COVERAGE_KINDS, own=True)
+    enforcement.require_records(conn, thread, actor, [r for r in rows if r["subject_kind"] in enforcement.INPUT_KINDS])
+    for entry in rows:
+        key = entry["subject_id"]
+        if key in wanted and start and enforcement._eligible(conn, ledger, thread, actor, entry, start, strict=True):
+            if key in found:
+                raise ValueError(enforcement.UNAVAILABLE)
+            found[key] = tuple(entry[field] for field in SOURCE_FIELDS)
+    records, _ = _history(conn, thread)
+    seen = visible(conn, ledger, thread, actor, records, strict=True)
+    numbers = {p["id"] for p in seen}
+    if wanted - found.keys() - numbers or found.keys() & numbers:
+        raise ValueError(enforcement.UNAVAILABLE)
+    subjects = set(found.values())
+    pending = enforcement.pending(conn, ledger, thread, actor, records, states=STATES, filing=True,
+                                  subjects=subjects, limit=None, strict=True) if subjects else []
+    # Before the merge, the desk may save a message as a point or split a point.
+    # Follow each visible replacement until every current part has its own home.
+    by_number = {p["point"]: p for p in seen}
+    remaining = [p["point"] for p in seen if p["id"] in wanted or any(
+        tuple(source[f] for f in SOURCE_FIELDS) in subjects for source in p["sources"])]
+    checked, unfiled = set(), set()
+    while remaining:
+        number = remaining.pop()
+        if number in checked:
+            continue
+        checked.add(number)
+        point = by_number[number]
+        if "replaced_by" in point:
+            remaining.extend(point["replaced_by"])
+        elif point["home"] is None:
+            unfiled.add(number)
+    return Filing({tuple(m["source"][field] for field in SOURCE_FIELDS) for m in pending}, unfiled)
 
 
 def transfer(conn, ledger, thread, left):
@@ -463,6 +534,16 @@ async def reconcile(ledger):
     def write(conn):
         with conn:
             for row, work in done:
+                if work.startswith("file:"):
+                    # Acquire the SQLite writer before reading the current audience, history and filing.
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    thread, _ = split(row["source_id"])
+                    try:
+                        if not _settled(conn, ledger, thread, work, row):
+                            continue
+                    except enforcement.SOURCE_ERRORS:
+                        continue
                 settle(conn, row, work)
             for thread, item in changed:  # The desk has answered the comments, or the operator has sent some.
                 if open_item(conn, stream, thread, item.work):
@@ -490,8 +571,8 @@ def _settled(conn, ledger, thread, work, row):
     if kind == "home":
         return store_routing._member_finalized_conn(conn, ledger.composite_stream, key)
     if kind == "file":
-        return (_counted(conn, ledger, thread)
-                and not set(json.loads(row["source_ids"])) & set(_unsaved(conn, ledger, thread, ())))
+        work_left = filing_work(conn, ledger, thread, row)
+        return not work_left.messages and not work_left.points
     if kind == "lane":
         lane = conn.execute("SELECT work_state,accountable_thread_id FROM v2_assistant_composite_lanes WHERE lane_id=?",
                             (key,)).fetchone()

@@ -138,7 +138,7 @@ def require_authority(conn, stream, action, args, actor, generation, questions_p
         raise denied
 
 
-def check_pending(conn, stream, thread_id, *, preserve_owed=False, replacing=False):
+def check_pending(conn, stream, thread_id, *, preserve_owed=False, replacing=False, retained=()):
     from thread_home_route import marked
     from thread_reply_duty import show
 
@@ -156,7 +156,9 @@ def check_pending(conn, stream, thread_id, *, preserve_owed=False, replacing=Fal
             AND NOT EXISTS (SELECT 1 FROM v2_promise_threads p WHERE p.owed_id=o.owed_id)
             AND t.subject_kind='operator_message'
             AND t.target_kind='thread' AND t.retired_at IS NULL
-            AND t.target_id IN (SELECT value FROM json_each(?)) LIMIT 1""", (stream, sources)).fetchone():
+            AND o.owed_id NOT IN (SELECT value FROM json_each(?))
+            AND t.target_id IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                    (stream, json.dumps(retained), sources)).fetchone():
         raise ValueError("thread_commitment_pending")
 
 
@@ -196,8 +198,8 @@ def transition_guard(conn, stream, thread_id, action, args, actor, generation, q
         require_authority(conn, stream, action, args, actor, generation, questions_path)
     if args.get("expected_revision") != revision(conn, thread_id, questions_path):
         raise ValueError("thread_revision_conflict")
-    if action in {"thread.park", "thread.defer", "thread.finish", "thread.retire", "thread.merge",
-                  "thread.lead.clear", "thread.lead.set"}:
+    # Merge checks both sides together in _merge_plan.
+    if action in {"thread.park", "thread.defer", "thread.finish", "thread.retire", "thread.lead.clear", "thread.lead.set"}:
         check_pending(conn, stream, thread_id, replacing=action == "thread.lead.set")
     if action in {"thread.finish", "thread.retire"}:
         from thread_promises import guard_close
@@ -283,7 +285,7 @@ def _return(conn, stream, thread_id, args):
             "observed_event_sequence": observed_sequence}
 
 
-def _merge_plan(conn, stream, identity, survivor, questions_path, guard=None):
+def _merge_plan(conn, stream, identity, survivor, questions_path, guard=None, *, operator=False):
     from thread_registry import canonical_thread_id, thread_source_ids, revision, CURRENT
     from store_work_lanes import require_accountable_source_retained
 
@@ -299,7 +301,8 @@ def _merge_plan(conn, stream, identity, survivor, questions_path, guard=None):
         raise ValueError("thread_merge_state_conflict")
     from thread_direct import audience, membership
     owner = audience(conn, survivor)
-    for key in (identity, *thread_source_ids(conn, survivor)):
+    sources = (identity, *thread_source_ids(conn, survivor))
+    for key in sources:
         if audience(conn, key) != owner:
             raise ValueError("thread_merge_access_conflict")
         # Legacy direct tags carry no proof of a compatible audience.
@@ -308,13 +311,22 @@ def _merge_plan(conn, stream, identity, survivor, questions_path, guard=None):
                 (key,)):
             if owner is None or membership(conn, row[0]) != key:
                 raise ValueError("thread_merge_access_conflict")
-        check_pending(conn, stream, key)
+    # One filing can join several tags on either side. Exempt only its own owed ID.
+    filings = {}
+    if operator and guard:
+        from thread_duties import filing
+        filings = {k: item for k in sources if (item := filing(conn, stream, k))}
+    retained = [item["owed_id"] for item in filings.values()]
+    for key in sources:
+        check_pending(conn, stream, key, retained=retained)
     from thread_promises import guard_close
     guard_close(conn, stream, identity)
     if guard:
-        # The absorbed thread is frozen by the merge, so both sides settle first.
-        guard(conn, identity)
-        guard(conn, survivor)
+        for side in (identity, survivor):
+            if filings:
+                guard(conn, side, filings)
+            else:
+                guard(conn, side)
     import thread_leads as leads
     links = [dict(row) for row in conn.execute("""SELECT subject_kind,subject_stream,subject_id
         FROM v2_thread_tags WHERE target_kind='thread' AND target_id=? AND retired_at IS NULL
@@ -329,8 +341,9 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     from thread_registry import _show, canonical_thread_id, revision
 
     identity = current["thread_id"]
+    operator = generation is None and isinstance(actor, str) and actor.startswith("operator:")
     if action == PREVIEW:
-        return _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path, guard)
+        return _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path, guard, operator=operator)
     if generation is not None and isinstance(args.get("ruling_id"), str):
         args = dict(args, request_id="ruling:" + args["ruling_id"])
     if replay(conn, identity, action, args, actor, generation):
@@ -406,7 +419,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
         if guard:
             guard(conn, identity)
     elif action == "thread.merge":
-        plan = _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path, guard)
+        plan = _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path, guard, operator=operator)
         survivor = plan["survivor_id"]
         if args.get("expected_survivor_revision") != plan["expected_survivor_revision"]:
             raise ValueError("thread_revision_conflict")

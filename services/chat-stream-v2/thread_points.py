@@ -213,7 +213,7 @@ def _drop_source(conn, ledger, identity, actor, source):
     return found[0]
 
 
-def save(conn, ledger, identity, key, actor, generation, requested, facts, records, saved_at):
+def save(conn, ledger, identity, key, actor, generation, requested, facts, records, saved_at, *, require_home=False):
     """Save the batch's statements and return each point change's number.
 
     `facts` maps a change's index to its stored fact, new or unchanged.
@@ -223,6 +223,8 @@ def save(conn, ledger, identity, key, actor, generation, requested, facts, recor
     points.update((index, change["point"]) for index, change in enumerate(requested) if change["kind"] == "filing")
     if any("home" in change and index not in points for index, change in enumerate(requested)):
         raise ValueError("thread_point_unavailable")
+    if require_home and any("home" not in requested[index] for index in points):
+        raise ValueError("thread_point_home_required")
     if not points:
         return []
     known = {point["point"]: point for point in visible(conn, ledger, identity, actor, records, strict=True)}
