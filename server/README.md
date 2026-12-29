@@ -5,7 +5,7 @@ Use the revision in `releases/web.commit` with this daemon.
 
 ## Local Threads
 
-[Pair a browser with the local host](https://github.com/HJK6/pentacle-web#local-threads).
+[Use Threads in a signed-in browser](https://github.com/HJK6/pentacle-web#local-threads).
 
 ## Websocket protocol (`/cc`)
 

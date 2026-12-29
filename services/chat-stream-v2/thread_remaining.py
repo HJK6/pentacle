@@ -273,4 +273,5 @@ def reconcile(conn, ledger, identity, desk, owner, now):
     if lead and lead[0] == identity:
         inputs = reminders._events(conn, stream, lead[1]["created_at"], reminders.INPUT, 1)
         reminders._claim(conn, ledger, identity, stream, generation, items,
-                         {"input_event": inputs[0]["event_id"] if inputs else None, "quiet": True})
+                         {"input_event": inputs[0]["event_id"] if inputs else None, "quiet": True},
+                         history=history)

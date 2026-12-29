@@ -1,50 +1,60 @@
 # Cursor CLI
 
-Cursor seats use Pentacle's plain terminal REPL over Cursor's print-mode API.
-New chat on Web lists **Cursor**; its model chip reads **Cursor Auto** for
-`auto` and the raw id for any other model. The phone lists Cursor when its
-catalog request names it in `accept_providers`. From the command line:
-
-```sh
-agent-orch spawn --provider cursor --model auto --effort default
-```
-
-Only local seats and the one Cursor account signed in on the machine are
-supported. Cursor is not offered in New thread: threads take their answers
-from Claude and Codex transcripts only. No Settings sign-in control is provided.
+Cursor is off by default. Setting the local Cursor launcher enables **Cursor**
+in **New chat** on Web and on phones that support it. Cursor runs locally with
+the account signed in on the daemon machine. New thread supports only Claude
+and Codex. Use the Cursor command line to sign in.
 
 ## Set up on another machine
 
-The machine must run its own Pentacle daemon; a Cursor chat starts only on the
-machine whose daemon starts it. On a machine with a paid Cursor plan:
+1. Install the Cursor command line on the machine running your Pentacle
+   daemon. Run `agent login` if needed. Check that `agent status --format json`
+   shows `"isAuthenticated": true`. Keep sign-in links, cookies and tokens
+   private. A free plan may limit which models or turns are available.
+2. Copy the **whole** installed release folder to
+   `~/.local/share/pentacle/cursor/releases/<release>/`. Record a digest of
+   the copy. Run the copied `cursor-agent --version` using its full path.
+3. Back up your machine configuration. The daemon uses the first source set
+   in its environment, starting with `PENTACLE_MACHINES_JSON`, then the file
+   named by `PENTACLE_MACHINES_FILE`, then
+   `~/.config/pentacle-stream/machines.json`. Add the two Cursor fields to
+   the local entry without changing other fields or machines. If you have
+   no file or override, create the last file with a single entry like this.
 
-1. Install the Cursor command line with Cursor's installer.
-2. The machine's owner signs in there: `agent login` (with `NO_OPEN_BROWSER=1`
-   it prints a sign-in link to open in a browser). Check with
-   `agent status --format json`, which must show `"isAuthenticated": true`.
-3. Copy the complete installed release folder to
-   `~/.local/share/pentacle/cursor/releases/<release>/` and record a tree digest.
-4. In the daemon's own machine entry (named as its `--local-host`, without
-   `ssh_target`), set `cursor_agent_bin` to the absolute `cursor-agent` launcher
-   inside the copy. The entries come from the first of these that is set for the
-   daemon: `PENTACLE_MACHINES_JSON` (the entries themselves), the file named by
-   `PENTACLE_MACHINES_FILE`, or `~/.config/pentacle-stream/machines.json`.
-5. Set `cursor_version` in the same entry to the copy's `--version` output. A
-   misspelled key is ignored without a message, so check both. Use the daemon's
-   Python and the same two settings, in `services/chat-stream-v2`:
-
-   ```sh
-   python -c 'import machines; print({m.name: (m.cursor_agent_bin, m.cursor_version) for m in machines.load_machines()})'
+   ```json
+   {"machines": [{
+     "name": "laptop",
+     "cursor_agent_bin": "/absolute/path/to/home/.local/share/pentacle/cursor/releases/2026.10.22-27dcf5f/cursor-agent",
+     "cursor_version": "2026.10.22-27dcf5f"
+   }]}
    ```
 
-6. Optional: list the plan's models in `spawn_defaults.local.json` (see
-   [Models](#models)).
-7. Restart the daemon.
-8. Start one Cursor chat from New chat. The chat shows the plan notice; a
-   refusal shows one of the sentences below.
+   Replace `laptop` with the daemon’s `--local-host` (by default the hostname
+   before the first dot). The entry must have no `ssh_target`. Use your own
+   absolute launcher path and the exact version from step 2.
+4. Restart your daemon after current chats are idle. Reopen **New chat**
+   on Web or a compatible phone. Choose **Cursor** and the default model
+   (shown as **Cursor Auto** on Web). If Cursor is missing, check the local
+   name and configuration source. An empty `available_models.cursor` list in
+   `services/_shared/spawn_defaults.local.json` also hides it. Remove only
+   that restriction if you want the picker to offer Cursor.
+5. Start a chat. Check for a plan notice (possibly `unknown`), then send a
+   short message if your allowance permits. A reply verifies the setup.
+   See [Admission](#admission) for start errors. You can also start from
+   the command line.
 
-Sign-in links are temporary authorization material: never paste them, cookies
-or tokens into chat, logs or diagnostics.
+   ```sh
+   agent-orch spawn --provider cursor --model auto --effort default
+   ```
+
+## Switch off
+
+Let pending work finish and close Cursor chats. Remove the two Cursor
+fields from the local entry, or restore your backup. Remove any
+`--cursor-agent-bin` override, restart your daemon and reopen **New chat**.
+Verify Cursor is absent on Web and phone. You can leave the installed
+release and sign-in in place. Hiding Cursor through the model list alone
+keeps explicit command-line starts available.
 
 ## Release pin
 
@@ -93,7 +103,7 @@ and the next start is a fresh attempt, even with a changed selection.
 | Code | Sentence |
 |---|---|
 | `cursor_not_authenticated` | Cursor is signed out on this machine. Sign in with the Cursor command line, then start again. |
-| `provider_executable_missing` | Cursor is not installed or not set up on this machine. (Other providers keep their existing text.) |
+| `provider_executable_missing` | Set cursor_agent_bin to the full path of the pinned Cursor launcher on this machine. (Other providers keep their existing text.) |
 | `cursor_version_mismatch` | The Cursor release on this machine is not the one Pentacle is set to use. |
 | `cursor_status_unreadable` | Cursor did not answer the sign-in check. Try again in a minute. |
 | `cursor_chat_create_failed` | Cursor could not create a chat. Try again in a minute. |

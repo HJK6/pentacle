@@ -29,10 +29,10 @@ async def seat(h, name, **fields):
 
 
 @asynccontextmanager
-async def journey(tmp_path):
+async def journey(tmp_path, *, front_desk=False):
     # Move an ordinary seat alongside the desk and advisor. Their own read
     # privileges would mask a missing grant on the new lead.
-    async with fixture(tmp_path, authority=True) as (store, server, composite, gateway, *_):
+    async with fixture(tmp_path, authority=True, front_desk=front_desk) as (store, server, composite, gateway, *_):
         h = SimpleNamespace(store=store, server=server, composite=composite, gateway=gateway,
                             ctl=SpawnCtl(store, server.sessions, tmux=server.sessions.tmux))
         await prepare_ledger(h)

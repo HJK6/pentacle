@@ -504,3 +504,53 @@ test('rings: a single lane\'s name stands no further than its neighbours, so wit
   assert.ok(nearest!.k * 2 >= limit[nearest!.side], `the nearest clear place, ${nearest!.k * 2} degrees away, lies at or past the neighbour ${limit[nearest!.side]} degrees away`);
   assert.equal(s.names.po, null);
 });
+
+
+// Line widths and vertical extents captured from this fixture in Chromium.
+// At a given text size the same names wrap differently in the two fonts.
+for (const font of [
+  { name: 'system',
+    inner: [[[63.23,27,42],[46,42,54]],[[64.95,27,42],[44.52,41,56],[46,56,68]],[[97.09,27,42],[46,42,54]],[[42.0,27,42],[63.83,41,56],[46,56,68]],[[70.78,27,42],[46,42,54]],[[60.38,27,42],[58.3,41,56],[46,56,68]],[[84.86,27,42],[46,42,54]],[[80.45,27,42],[65.33,41,56],[46,56,68]]],
+    outer: [[[57.14,23,37]],[[58.72,23,37],[39.86,36,50]],[[50.27,23,37],[41.95,36,50]],[[37.55,23,37],[57.69,36,50]],[[64.11,23,37]],[[54.5,23,37],[52.58,36,50]],[[77.09,23,37]],[[73.05,23,37],[59.08,36,50]],[[46.86,23,37]],[[77.03,23,37]],[[44.25,23,37]],[[40.47,23,37]]],
+    single: [[[67.33,32,48],[46,48,60]],[[111.22,32,48],[46,48,60]],[[103.8,32,48],[46,48,60]],[[107.31,32,48],[46,48,60]],[[75.45,32,48],[46,48,60]],[[121.12,32,48],[46,48,60]],[[90.61,32,48],[46,48,60]],[[150.33,32,48],[46,48,60]]],
+  },
+  { name: 'phone',
+    inner: [[[49.0,27,43],[46,42,54]],[[80,27,43],[46,42,54]],[[74,27,43],[46,42,54]],[[75.0,27,43],[46,42,54]],[[55.0,27,43],[46,42,54]],[[85.0,27,43],[46,42,54]],[[64,27,43],[46,42,54]],[[63.0,27,43],[51.0,41,57],[46,56,68]]],
+    outer: [[[43.0,23,38]],[[70,23,38]],[[65.0,23,38]],[[69.0,23,38]],[[49.0,23,38]],[[76,23,38]],[[58,23,38]],[[55.0,23,38],[44,36,51]],[[36,23,38]],[[58,23,38]],[[34,23,38]],[[31.0,23,38]]],
+    single: [[[51.0,31,49],[46,48,60]],[[82,31,49],[46,48,60]],[[75.0,31,49],[46,48,60]],[[80,31,49],[46,48,60]],[[58,31,49],[46,48,60]],[[88,31,49],[46,48,60]],[[68,31,49],[46,48,60]],[[112,31,49],[46,48,60]]],
+  },
+ ]) test('measured names stay clear with the ' + font.name + ' font at 440', () => {
+  type Box = [number, number, number, number];
+  for (let n = 1; n <= 8; n++) for (let m = 0; m <= 12; m++) {
+    const tag = n + '/' + m;
+    const lanes = Array.from({ length: n }, (_, i) => solo('a' + i, 'working', i));
+    const entries = fleetOf(quietSolos(m), [{ id: 'pa', title: 'Atlas', lanes }]);
+    const initial = lanesMapStates(entries, 440);
+    const boxes: Record<string, Box[]> = {};
+    for (const [id, p] of Object.entries(initial.at.pa)) {
+      const source = p.ring === 'out' ? font.outer : m ? font.inner : font.single;
+      boxes[id] = source[Number(id.slice(1))].map(([w,t,b]) => [-w/2,t,w/2,b]);
+    }
+    const result = lanesMapStates(entries, 440, { project: 'pa', boxes });
+    assert.deepEqual(result.plans.pa.outer, initial.plans[''].outer);
+    assert.deepEqual(result.back.pa, []);
+    const crossed = (s: typeof initial, heading: boolean) => {
+      const captions: Box[][] = [];
+      const name = s.names.pa;
+      if (heading && name) captions.push([[name.x - 40, name.y - 7, name.x + 40, name.y + 7]]);
+      for (const [id, p] of Object.entries(s.at.pa)) {
+        if (p.hideLabel) { assert.equal(p.ring, 'out'); continue; }
+        const lines = boxes[id].map(([l,t,r,b]): Box => [p.x+l,p.y+t,p.x+r,p.y+b]);
+        if (captions.some(other => lines.some(a => other.some(b => near(a, b, 0))))) return true;
+        captions.push(lines);
+      }
+      return false;
+    };
+    assert.equal(result.names.pa?.title, 'Atlas', tag);
+    assert.ok(!crossed(result, true), tag);
+    const angle = (p: {x:number;y:number}) => Math.atan2(p.y,p.x);
+    const delta = angle(result.at.pa.a0) - angle(initial.at.pa.a0);
+    assert.ok(Math.cos(delta) >= Math.SQRT1_2 - 1e-10, tag);
+    if (!crossed(initial, false)) assert.deepEqual(result.at.pa, initial.at.pa, tag);
+  }
+});

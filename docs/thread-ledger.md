@@ -19,11 +19,73 @@ An existing discussion can also continue under its current title.
 
 ## Start one yourself
 
-You can do this without an assistant. On local Web, [pair the browser](https://github.com/HJK6/pentacle-web#local-threads) first.
+You can do this without an assistant. Sign in as the owner. On [local Web](https://github.com/HJK6/pentacle-web#local-threads),
+Threads is available in every signed-in browser without a pairing command.
+For another device, follow the [Web setup](https://github.com/HJK6/pentacle-web#threads-on-another-device).
 
 1. Open **Threads** and choose **New thread**. On the phone, tap **+**.
 2. Choose a provider and model you can use. Select **Start thread** on Web or **Start agent** on the phone.
 3. Send your first message. Wait for the agent’s reply, then reopen the thread to continue.
+
+## Save the objective and checks
+
+Give the lead a goal and a way to check it. For example, “Fix the booking
+page so I can reserve a time and see a confirmation.” After the reply, open
+**Status**. If the objective is missing, ask the lead to save it. A chat
+reply alone leaves these fields empty.
+
+**For the lead.** Run `agent-orch thread-ledger thread status THREAD_ID --json`.
+Find the request in `agent-orch thread-ledger timeline --thread THREAD_ID --full --json`.
+Put the objective and any open checks in `changes.json` using the
+[JSON format](reference/thread-ledger.md#thread-status-and-event-history).
+For each source, copy only `subject_kind`, `subject_stream` and `subject_id`
+from the matching message. Save the first batch with
+`agent-orch thread-ledger thread update THREAD_ID --key initial --json < changes.json`.
+Run the status command again to verify the save. Record later decisions
+and changes to checks with a new key for each batch.
+
+In 3.1.0, reminders after a reply are on by default. Upgrading from 3.0.0
+turns them on if you never set `thread.status.enforcement.enabled`.
+A saved `off` stays off. Reminders start with new messages. Ask the lead
+to fill in older threads.
+
+## Finish a discussion
+
+Ask the agent to close the thread when you’re done. You can also ask it
+to close its own chat after saving its final answer. To close the thread
+yourself on Web, open **Thread options** (the three dots), choose **Delete**
+and confirm. This archives the thread and keeps its history. An agent with
+other work stays open.
+
+With an assistant, an unanswered message, open question, report or promise
+can pass to the assistant when the thread closes. You can still answer
+the question on its original card. Without an assistant, settle those items
+before closing.
+
+**Why is the thread still open?** A message may be in transit, a review may
+be saving or the agent may be changing. Finish sending any unsent report
+comments. Pentacle retries a waiting close request when it can.
+
+- If you asked to keep the thread open or to see the result first, the
+  assistant waits. Confirming **Delete** yourself overrides that request.
+- A new message from you in the thread or in its lead agent’s chat cancels
+  a pending close request. So does choosing **Not now** on the close card,
+  writing back on that card or asking to change agents. Ask again when
+  you’re ready. Answering a question or commenting on a report alone
+  doesn’t cancel the request.
+
+After three quiet hours with nothing left to discuss, Pentacle can ask the
+assistant to review the thread for closure. **Silence alone never closes it.**
+See [how closing works](reference/thread-ledger.md#finish-a-thread) for the
+full rules.
+
+## If the agent is gone
+
+If the agent stops, crashes or runs out of usage, your messages stay in the
+thread. Pentacle alerts your assistant, if you have one. It can answer
+while the agent is gone, arrange a replacement or finish the discussion.
+Reminders stop when the agent returns, the assistant confirms a new agent
+has read the thread or the discussion ends.
 
 ## If something is missing
 

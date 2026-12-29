@@ -122,9 +122,13 @@ class UIVerbs:
         rid = str(msg.get("request_id") or "")
         response = {"type": "spawn_catalog_get.ok", "request_id": rid, **spawn_catalog()}
         context = msg.get("_auth_context")
-        if isinstance(context, dict) and context.get("connection_client") == "pentacle-mobile":
-            available = response.get("available_models")
-            if isinstance(available, dict):
+        available = response.get("available_models")
+        if isinstance(available, dict):
+            # Narrow the picker only. Existing chats still need the full model definitions.
+            machine = getattr(self.spawnctl, "machine", None)
+            if not getattr(machine, "cursor_agent_bin", ""):
+                available = response["available_models"] = {p: m for p, m in available.items() if p != "cursor"}
+            if isinstance(context, dict) and context.get("connection_client") == "pentacle-mobile":
                 # Older mobile clients reject additive providers in this optional
                 # narrowing; a newer app names the extra providers it can show.
                 accepted = {"claude", "codex"}

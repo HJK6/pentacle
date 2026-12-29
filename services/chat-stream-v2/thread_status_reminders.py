@@ -352,7 +352,7 @@ def _native_final_current(conn, identity, stream, generation, final):
     return True
 
 
-def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final_at=None):
+def _claim(conn, ledger, identity, stream, generation, items, boundary, *, history, final_at=None):
     from thread_review_events import enabled
     rolling = enabled(conn)
     fresh = {}
@@ -411,12 +411,16 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final
         conn.executemany("""INSERT OR IGNORE INTO v2_thread_remaining_claims
             (thread_id,change_key,notice_id) VALUES (?,?,?)""",
             [(identity, key, notice_id) for key in fresh])
-        body = ensure_notice_marker(notice_id, LEAD_MESSAGE)
+        message = LEAD_MESSAGE
     else:
         lines = [f"{item['source']['subject_kind']} {item['source']['subject_stream']} "
                  f"{item['source']['subject_id']}: {item['missing_action']}" for item in items]
-        body = ensure_notice_marker(notice_id, f"Thread {identity}: finish the missing status coverage.\n"
-            f"agent-orch thread-ledger thread status {identity} --json\n" + "\n".join(lines))
+        message = (f"Thread {identity}: finish the missing status coverage.\n"
+                   f"agent-orch thread-ledger thread status {identity} --json\n" + "\n".join(lines))
+    if not any(fact["kind"] == "objective" for fact in history):
+        message += ("\nThis thread has no saved objective yet. Save it and any open checks with\n"
+                    f"agent-orch thread-ledger thread update {identity} --key initial --json < changes.json")
+    body = ensure_notice_marker(notice_id, message)
     if existing:
         encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
         digest = _outbound_notice_digest(KIND, notice_id, stream, notice_id, body, encoded, "", "")
@@ -521,7 +525,7 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end, *
                 changed(conn, identity, "final")
             return _claim(conn, ledger, identity, stream, generation, items,
                           {"input_event": source["event_id"], "final_event": final["event_id"]},
-                          final_at=tags.instant(final["event_ts"]).timestamp())
+                          history=history, final_at=tags.instant(final["event_ts"]).timestamp())
     try:
         if not await ledger.store.read_feature(coverage.enabled):
             return
@@ -568,7 +572,8 @@ def _explicit_final(conn, ledger, identity, stream, generation, subject, event_i
                              strict=enabled(conn))
     inputs = _events(conn, stream, lead[1]["created_at"], INPUT, 1)
     return _claim(conn, ledger, identity, stream, generation, items,
-                  {"input_event": inputs[0]["event_id"] if inputs else None, "publication_event": event_id})
+                  {"input_event": inputs[0]["event_id"] if inputs else None, "publication_event": event_id},
+                  history=history)
 
 
 def check_input(ledger, owner, conn, tell_id, delivery):
