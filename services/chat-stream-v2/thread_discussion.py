@@ -12,47 +12,85 @@ INTERVAL = timedelta(hours=1)
 INPUTS = (*coverage.INPUT_KINDS, "answer")
 
 
-def position(conn, row):
-    if row["subject_kind"] != "answer":
-        return status._input_position(conn, row)
-    # A question has a single immutable answer. Refiling it cannot create a later input.
-    first = conn.execute(f"SELECT min(id) FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH}",
-                         tuple(row[k] for k in status.SOURCE_FIELDS)).fetchone()[0]
-    return ("answers", first) if first is not None else None
+def cards(conn, ledger, identity):
+    """Consult the question store even before the separate answer filing pass."""
+    import thread_work
+    from thread_registry import thread_source_ids
+
+    if not ledger.questions_path:
+        return
+    sources = thread_source_ids(conn, identity)
+    mapping = thread_work.assignments(conn, sources, "question")
+    origins = set(sources) | {source for source, _ in mapping}
+    tagged = {r[0] for r in conn.execute("""SELECT subject_id FROM v2_thread_tags WHERE subject_kind='question'
+        AND target_kind='thread' AND target_id IN (SELECT value FROM json_each(?)) AND retired_at IS NULL""",
+        (json.dumps(list(sources)),))}
+    with tags.open_questions(ledger.questions_path) as db:
+        for row in db.execute("""SELECT * FROM agent_questions
+                WHERE origin_thread_id IN (SELECT value FROM json_each(?))
+                OR question_id IN (SELECT value FROM json_each(?))""", (json.dumps(list(origins)), json.dumps(list(tagged)))):
+            origin, key = row["origin_thread_id"], row["question_id"]
+            if origin and mapping.get((origin, "question:" + key), origin) not in sources:
+                continue
+            yield row
 
 
-def latest(conn, ledger, identity, actor):
-    """Get the newest verified operator input. Break timestamp ties by admission, never by text or ID."""
+def answers(conn, ledger, identity):
+    for row in cards(conn, ledger, identity):
+        entry = tags.answer_entry(row)
+        if entry and entry.author == "operator" and entry.verified_answer:
+            yield row["question_id"]
+
+
+def ordered(conn, ledger, identity, actor, *, check_filing=True):
+    """One order per physical source. Never use tag arrival or a lexical ID to order ties."""
     from thread_remaining import _activity_rows
 
-    found = None
+    admitted = set(answers(conn, ledger, identity)) if check_filing else set()
+    groups = {}
     for row in _activity_rows(conn, ledger, identity, actor, operator_only=True):
         at = tags.instant(row["happened_at"])
-        if found and at < found[0]:
-            break
         if row["subject_kind"] == "answer":
             with tags.open_questions(ledger.questions_path) as db:
-                card = tags.question_row(db, row["subject_id"])
-                if not card or not json.loads(card["answer"] or "{}").get("actor_verified"):
+                entry = tags.answer_entry(tags.question_row(db, row["subject_id"]))
+                if not entry or not entry.verified_answer:
                     continue
-        place = position(conn, row)
+            admitted.discard(row["subject_id"])
+            place = ("answers", tags.timestamp(at))
+        else:
+            place = status._input_position(conn, row)
         if not place:
             raise ValueError("thread_input_unavailable")
         key = [*(row[name] for name in status.SOURCE_FIELDS), *place]
-        if found and found[1][-2] != place[0]:
-            # Independent stores have no common sequence. Don't guess across a tie.
-            raise ValueError("thread_input_order_unknown")
-        if not found or found[1][-1] < place[1]:
-            found = at, key
-    return found or (None, None)
+        groups.setdefault(place[0], []).append((at, key))
+    if admitted:
+        raise ValueError("thread_revision_conflict")
+    for group in groups.values():
+        group.sort(key=lambda item: item[1][-1], reverse=True)
+    return groups
 
 
-def remember_hold(conn, identity):
+def latest(conn, ledger, identity, actor):
+    return newest(ordered(conn, ledger, identity, actor))
+
+
+def newest(groups):
+    if not groups:
+        return None, None
+    first = max((items[0] for items in groups.values()), key=lambda item: item[0])
+    tied_stores = sum(items[0][0] == first[0] for items in groups.values()) > 1
+    cards = groups.get("answers", [])
+    if tied_stores or (len(cards) > 1 and cards[0][0] == cards[1][0] == first[0]):
+        raise ValueError("thread_input_order_unknown")
+    return first
+
+
+def remember_hold(conn, ledger, identity):
     """A hold is ordered after messages already admitted, even when their tags have yet to arrive."""
     frontier = status._frontier(conn)
     conn.execute("""INSERT INTO v2_thread_review_jobs(thread_id,hold_frontier) VALUES (?,?)
         ON CONFLICT(thread_id) DO UPDATE SET hold_frontier=excluded.hold_frontier""",
-        (identity, json.dumps(dict(at=tags.timestamp(), frontier=frontier))))
+        (identity, json.dumps(dict(at=tags.timestamp(), frontier=frontier, answers=list(answers(conn, ledger, identity))))))
 
 
 def filed(conn, identity, entry):
@@ -61,7 +99,7 @@ def filed(conn, identity, entry):
     if (kind not in INPUTS or entry.author != "operator" or review.TEST_CHAT.match(stream)
             or entry.missing or kind == "answer" and not entry.verified_answer):
         return
-    row = conn.execute("""SELECT r.saved_at,j.hold_frontier FROM v2_thread_reviews r
+    row = conn.execute("""SELECT r.saved_at,r.keep_open_until,j.hold_frontier,j.deadline FROM v2_thread_reviews r
         LEFT JOIN v2_thread_review_jobs j USING(thread_id) WHERE r.thread_id=? AND r.keep_open=1""",
         (identity,)).fetchone()
     if not row:
@@ -73,10 +111,16 @@ def filed(conn, identity, entry):
                                                   pointer=entry.pointer))
         if not place or place[1] <= frontier[place[0]]:
             return
+    elif kind == "answer" and "answers" in held:
+        if key in held["answers"]:
+            return
     elif tags.instant(entry.happened_at) <= tags.instant(held.get("at", row["saved_at"])):
         return
     conn.execute("UPDATE v2_thread_reviews SET keep_open=0,keep_open_until=NULL WHERE thread_id=?", (identity,))
     released(conn, identity, new_input=True)
+    if row["keep_open_until"] and row["deadline"] == row["keep_open_until"]:
+        from thread_review_events import schedule
+        schedule(conn, identity)
 
 
 def released(conn, identity, *, new_input=False):
@@ -88,7 +132,7 @@ def released(conn, identity, *, new_input=False):
 def require_admission(conn, identity):
     from thread_lifecycle import input_in_flight
 
-    if input_in_flight(conn, identity):
+    if input_in_flight(conn, identity, strict=True):
         raise ValueError("thread_revision_conflict")
 
 
@@ -96,9 +140,12 @@ def judged(row, at, key):
     if not row:
         return False
     if row["judgment"]:
-        return json.loads(row["judgment"])["input"] == key
+        saved = json.loads(row["judgment"])
+        if "legacy_at" in saved:
+            return at <= tags.instant(saved["legacy_at"])
+        return saved["input"] == key
     prior = json.loads(row["task_end"] or "{}")
-    if prior.get("kind") not in ("ready", "reviewed"):
+    if prior.get("staffing_only") or prior.get("kind") not in ("ready", "reviewed"):
         return False
     # Legacy decisions did not store a key. Never wake the desk for old or tied input on upgrade.
     return prior["input"] == key if "input" in prior else at <= tags.instant(prior["at"])
@@ -113,7 +160,7 @@ def decision(conn, identity, key, reason):
     if not cause:
         return
     require_admission(conn, identity)
-    if cause.get("input", key) != key or not key:
+    if cause.get("input") != key or not key:
         raise ValueError("thread_revision_conflict")
     # Only an open duty named in this assessment can justify another completion for this input.
     named = {word.strip(".,:;()") for word in reason.split()}
@@ -136,6 +183,8 @@ def completion(conn, ledger, identity, actor, source):
     require_admission(conn, identity)
     row = job(conn, identity)
     subject = list(status._source_identity(source))
+    if subject[0] != "publication" and subject != key[:3]:
+        raise ValueError("thread_revision_conflict")
     if judged(row, at, key):
         decision = json.loads(row["judgment"] or "{}")
         if not decision.get("owed") or subject[0] != "publication":
@@ -160,25 +209,51 @@ def completion(conn, ledger, identity, actor, source):
         require_task(conn, identity, DONE, input=key, early=True)
 
 
-def uncovered(conn, ledger, identity, stream, history):
-    """One group per last progress save. An active question already explains what is owed."""
-    from thread_organization import waiting
-    from thread_work import question_work
-    from thread_registry import thread_source_ids
+def subject_of(source):
+    return tuple(source[name] for name in status.SOURCE_FIELDS)
 
-    at, key = latest(conn, ledger, identity, stream)
+
+def covered(history, groups):
+    """Return the latest actual input with a sourced handoff, irrespective of later build reports."""
+    sources = {subject_of(f["source"]): f for f in history
+               if f["kind"] == "progress" and f["source"]}
+    candidates = []
+    for group in groups.values():
+        for at, key in group:
+            if tuple(key[:3]) in sources:
+                candidates.append((at, key, sources[tuple(key[:3])]))
+                break
+    return max(candidates, key=lambda item: item[0], default=None)
+
+
+def through(record, source, groups):
+    if not record:
+        return False
+    at, key, _ = record
+    subject = subject_of(source)
+    for group in groups.values():
+        for stamp, other in group:
+            if tuple(other[:3]) == subject:
+                if other == key:
+                    return True
+                return other[-1] < key[-1] if key[-2] == other[-2] else stamp < at
+    return False
+
+
+def uncovered(conn, ledger, identity, stream, history):
+    """One reminder group per covered input. A prior question cannot cover a new exchange."""
+    groups = ordered(conn, ledger, identity, stream)
+    at, key = newest(groups)
     if not key or key[0] == "answer":
         return {}
-    objective, _, _, _, progress = status._fold(history)
-    # A kickoff that already saved its objective is not a newly answered exchange on an unrelated turn.
-    for fact in (progress, objective):
-        source = fact and fact["source"]
-        if source and [source[name] for name in status.SOURCE_FIELDS] == key[:3]:
-            return {}
-    if waiting(conn, identity, ledger.questions_path):
+    objective, *_ = status._fold(history)
+    if objective and objective["source"] and subject_of(objective["source"]) == tuple(key[:3]):
         return {}
-    with tags.open_questions(ledger.questions_path) as db:
-        if next(question_work(conn, db, thread_source_ids(conn, identity)), None):
-            return {}
-    group = progress["sequence"] if progress else 0
+    last = covered(history, groups)
+    if last and last[1] == key:
+        return {}
+    if any(card["state"] == "open" and tags.instant(card["created_at"]) >= at
+           for card in cards(conn, ledger, identity)):
+        return {}
+    group = json.dumps(last[1] if last else None, separators=(",", ":"))
     return {f"exchange:{group}": dict(zip(status.SOURCE_FIELDS, key[:3]), happened_at=tags.timestamp(at))}

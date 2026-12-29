@@ -42,7 +42,7 @@ def gaps(conn, ledger, identity, actor, history):
     return _scan(conn, ledger, identity, actor, history)[0]
 
 
-def _scan(conn, ledger, identity, actor, history):
+def _scan(conn, ledger, identity, actor, history, *, strict=False):
     """Collect missing work and whether a verified answer still awaits delivery."""
     _, _, decisions, replaced, progress = status._fold(history)
     active = [item for seq, item in decisions.items() if seq not in replaced and item["kind"] == "decision"]
@@ -54,13 +54,25 @@ def _scan(conn, ledger, identity, actor, history):
         source = item["source"]
         return source and resolved.get(tuple(source[key] for key in status.SOURCE_FIELDS)) == source
 
+    import thread_discussion
+    match_source = strict or bool(progress and progress["source"])
+    groups = thread_discussion.ordered(conn, ledger, identity, actor, check_filing=strict) if match_source else {}
+    handoff = thread_discussion.covered(history, groups)
+    if strict and any(not verified(item) for item in active):
+        raise ValueError(coverage.UNAVAILABLE)
     if progress and progress["source"] and not verified(progress):
+        if strict:
+            raise ValueError(coverage.UNAVAILABLE)
         # Lost access is not evidence that a previously filed next step is missing.
         return {}, False
     missing = {}
     awaiting_delivery = False
     for item in active:
-        if (not progress or item["saved_at"] > progress["saved_at"]) and verified(item):
+        if match_source:
+            if (handoff and handoff[2]["sequence"] >= item["sequence"]
+                    and thread_discussion.through(handoff, item["source"], groups)):
+                continue
+        if (match_source or not progress or item["saved_at"] > progress["saved_at"]) and verified(item):
             missing["decision:" + str(item["sequence"])] = item["source"]
     rows = status._rows(conn, identity, actor, kinds=("answer",), own=True)
     if rows:
@@ -74,7 +86,9 @@ def _scan(conn, ledger, identity, actor, history):
                     continue
                 if card["state"] == "consumed" and progress:
                     processed = json.loads(card["envelope"]).get("consumed_at") or row["happened_at"]
-                    if tags.instant(processed) <= tags.instant(progress["saved_at"]):
+                    current = (handoff and handoff[2]) if match_source else progress
+                    if (current and tags.instant(processed) <= tags.instant(current["saved_at"])
+                            and (not match_source or thread_discussion.through(handoff, row, groups))):
                         continue
                 origin = card["origin_thread_id"]
                 if origin and thread_work.owner(conn, origin, "question:" + row["subject_id"])[0] not in sources:
@@ -185,7 +199,7 @@ def settled(conn, ledger, identity, actor, now, row):
         # A point without a place is no open discussion. The desk takes it over with the finish.
         if (any(left[name] for name in ("messages", "delegated", "questions", "hold"))
                 or row and (row["feedback"] or row["question_needed"] or row["show_first"])
-                or any(_scan(conn, ledger, identity, actor, status._history(conn, identity)[0]))):
+                or any(_scan(conn, ledger, identity, actor, status._history(conn, identity)[0], strict=True))):
             return None, again
         check_close(conn, identity, ledger.questions_path, None)
         guard_close(conn, ledger.composite_stream, identity)
@@ -214,7 +228,11 @@ def required(conn, ledger, identity, actor, kind, cause):
         return False
     if paused(conn, ledger, identity):
         return False
-    missing = gaps(conn, ledger, identity, actor, status._history(conn, identity)[0])
+    history = status._history(conn, identity)[0]
+    missing = gaps(conn, ledger, identity, actor, history)
+    if kind == "failed":
+        import thread_discussion
+        missing.update(thread_discussion.uncovered(conn, ledger, identity, actor, history))
     if kind == "no_lead":
         return not holder(conn, identity) and cause in missing
     return any(key in missing and claim == cause for key, claim in claims(conn, identity).items())
@@ -239,7 +257,11 @@ def reconcile(conn, ledger, identity, desk, owner, now):
     history, _ = status._history(conn, identity)
     missing, awaiting_delivery = _scan(conn, ledger, identity, actor, history)
     claimed = claims(conn, identity)
-    for claim in {claimed[key] for key in missing if key in claimed}:
+    failed = set(missing)
+    if any(key.startswith("exchange:") for key in claimed):
+        import thread_discussion
+        failed.update(thread_discussion.uncovered(conn, ledger, identity, actor, history))
+    for claim in {claimed[key] for key in failed if key in claimed}:
         if conn.execute("""SELECT 1 FROM v2_outbound_notices WHERE notice_id=?
                 AND delivered_at IS NULL AND terminal_at IS NOT NULL""", (claim,)).fetchone():
             events.notice(conn, identity, desk, "failed", claim, "Reminder delivery failed. Read thread due --json.")

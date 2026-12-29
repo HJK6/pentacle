@@ -829,7 +829,7 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
             "open_owed_ids": current["open_owed_ids"]}
 
 
-def input_in_flight(conn, identity):
+def input_in_flight(conn, identity, *, strict=False):
     """The same admission barrier for a discussion review and the eventual finish."""
     from thread_native import chat_input, unfiled_sends
     from thread_registry import thread_source_ids
@@ -842,7 +842,7 @@ def input_in_flight(conn, identity):
     # A send without its receipt can still arrive. Later than this it is the desk's to find out.
     sent = [attempts[0]["created_at"] for thread, _, _, attempts in unfiled_sends(conn) if thread in sources]
     sent += [at for *_, at in chat_input(conn, sources) if at]
-    return any(tags.instant(at) + TRANSIT > datetime.now(timezone.utc) for at in sent)
+    return bool(strict and sent) or any(tags.instant(at) + TRANSIT > datetime.now(timezone.utc) for at in sent)
 
 
 def _require_quiet(conn, identity, review, *, consent):

@@ -322,3 +322,48 @@ async def test_hold_does_not_suppress_an_owed_reply_reminder(tmp_path):
         await turn(h, "Check the question")
         assert len(await lead_messages(h)) == 1
         assert "hold" in (await show(h))["rolling"]
+
+
+async def test_idle_group_extends_before_delivery_and_ignores_unrelated_progress(tmp_path):
+    from thread_status_reminders import notice_current
+
+    async with live(tmp_path, preview=False) as h:
+        old = await decide(h)
+        old.pop("happened_at")
+        for name in ("first", "second"):
+            source = await input_source(h, name)
+            await answered(h)
+            await update(h, name, [dict(kind="mark", source=source, classification="query")])
+            await turn(h, name)
+        rows = await lead_messages(h)
+        active = [r for r in rows if await h.store.submit(lambda c: notice_current(c, h.ledger, r, *h.source))]
+        assert len(active) == 1
+        await update(h, "build", [dict(PROGRESS, source=old, result="More testing")])
+        await turn(h, "Build output")
+        assert len(await lead_messages(h)) == len(rows)
+
+
+async def test_old_question_does_not_hide_new_exchange_or_its_failed_reminder(tmp_path):
+    import thread_remaining
+
+    async with live(tmp_path, preview=False) as h:
+        await decide(h)
+        h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+            "question_id": "old", "dedup_key": "old", "producer_stream_id": h.source[0],
+            "producer_session_generation": h.source[1], "title": "Old question", "body": "Choose",
+            "response_mode": "free_text"})
+        new = await input_source(h, "another")
+        await answered(h)
+        await update(h, "another", [dict(kind="mark", source=new, classification="query")])
+        await turn(h, "Another turn")
+        [ping] = await lead_messages(h)
+
+        def fail(conn):
+            with conn:
+                conn.execute("UPDATE v2_outbound_notices SET terminal_at=? WHERE notice_id=?",
+                             (tags.timestamp(), ping["notice_id"]))
+        await h.store.submit(fail)
+        await events.drain(h.ledger, datetime.now(timezone.utc) + QUIET)
+        assert await h.store.submit(lambda c: thread_remaining.required(
+            c, h.ledger, h.thread, h.source[0], "failed", ping["notice_id"]))
+        assert any(row["recipient_stream_id"] != h.source[0] for row in await review_notices(h))

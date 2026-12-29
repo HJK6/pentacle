@@ -66,6 +66,11 @@ def require_task(conn, thread_id, reason, *, intent=None, **facts):
 
     `intent` is a finish that has to wait. The regular check repeats it at its `retry_at`."""
     task = open_task(conn, thread_id)
+    if not task:
+        # Capture the legacy evidence before unrelated staffing replaces the old receipt.
+        conn.execute("""UPDATE v2_thread_review_jobs SET judgment=json_object('legacy_at',json_extract(task_end,'$.at'))
+            WHERE thread_id=? AND judgment IS NULL AND json_extract(task_end,'$.kind')='ready'
+            AND json_extract(task_end,'$.staffing_only') IS NULL""", (thread_id,))
     causes = _causes(task) if task else {}
     waited = json.loads(task["finish_intent"] or "{}") if task else {}
     if intent and intent["actor"]["role"] == "operator":
@@ -160,7 +165,10 @@ def due(conn, ledger, desk):
         if not standing:
             continue
         lead, problem = standing
-        ready = _ready_key(task, lead) if lead and not problem else None
+        task = scan.present(task)
+        if not task:
+            continue
+        ready = _ready_key(task, lead) if lead and not problem and set(_causes(task)) != {DONE} else None
         items.append(dict(thread_id=row["thread_id"], title=row["title"], task_id=task["task_id"],
                           reasons=list(_causes(task)), since=min(c["at"] for c in _causes(task).values()),
                           retry_at=task["task_due_at"], lead=lead and dict(lead), ready_key=ready,
@@ -185,16 +193,13 @@ def confirm_ready(conn, thread_id, stream, key, reference, desk):
                             (lead["assignment_sequence"],)).fetchone()[0]
     causes = _causes(task)
     # A finish that waits was decided for the thread, whoever leads it. It ends by itself or by a new decision.
-    ending = [name for name in causes if name != FINISH or not task["finish_intent"]]
+    ending = [name for name in causes if name != DONE and (name != FINISH or not task["finish_intent"])]
     since = max(tags.instant(at) for at in (assigned, *(causes[name]["at"] for name in ending)))
     # The agent's own message to this desk proves both that it runs and that it can answer.
     if ((delivery.get("from_stream_id"), delivery.get("to_stream_id")) != (stream, desk[0])
             or told["created_at"] < since.timestamp()):
         raise ValueError("thread_ready_reference_invalid")
-    if DONE in ending and (key_input := causes[DONE].get("input")):
-        receipt["input"] = key_input
-        conn.execute("UPDATE v2_thread_review_jobs SET judgment=?,early_input=NULL WHERE thread_id=?",
-                     (json.dumps(dict(input=key_input)), thread_id))
+    receipt["staffing_only"] = True
     _drop(conn, task, *ending, kind="ready", **receipt)
     return dict(thread_id=thread_id, task_id=task["task_id"], state="ready")
 
@@ -212,7 +217,7 @@ def _owed(conn, thread):
     return sum(not any(thread_duties.taken(conn, stream, source, *item) for source in sources) for item in found)
 
 
-def _body(scan, task, lead, problem):
+def _body(scan, task, lead, problem, *, retry=False):
     """Which thread, why, what it owes, and the commands ready to copy. Each one is accepted as things stand now."""
     conn = scan.conn
     thread, causes, ledger = task["thread_id"], _causes(task), "agent-orch thread-ledger thread"
@@ -220,7 +225,9 @@ def _body(scan, task, lead, problem):
         ORDER BY sequence DESC LIMIT 1""", (thread,)).fetchone()[0]
     why = [problem] if problem else ["It has a new agent that has not told you yet that it has read the thread."] * (LOSS in causes)
     assess = DONE in causes and thread_review_events.enabled(conn)
-    if assess:
+    if retry and DONE in causes:
+        why.append("The same discussion check is still pending.")
+    elif assess:
         why.append("Check replies and handoffs. If discussion remains, use thread place with review kind open. "
                    "Name the pending duty ID in the reason when its resolution should prompt a fresh check.")
     elif DONE in causes:
@@ -446,6 +453,22 @@ class Scan:
             return cause["input"] != key
         return said is not None and said > tags.instant(cause["at"])
 
+    def present(self, task):
+        """Hide an unproven discussion without hiding a separate staffing or finish duty."""
+        causes = _causes(task)
+        if DONE not in causes:
+            return task
+        thread = task["thread_id"]
+        try:
+            if not self._talked(task) and not review._kept_open(review._record(self.conn, thread)):
+                thread_registry.lifecycle.check_close(self.conn, thread, self.ledger.questions_path, None)
+                if causes[DONE].get("input"):
+                    return task
+        except thread_remaining.status.SOURCE_ERRORS:
+            pass
+        del causes[DONE]
+        return dict(task, task_reasons=json.dumps(list(causes.values()))) if causes else None
+
     def notice(self, thread):
         """What the desk has to be told now: one message at the start and then a reminder, never one per input."""
         conn, task = self.conn, open_task(self.conn, thread)
@@ -457,13 +480,9 @@ class Scan:
         lead, problem = standing
         if self._recovered(task, lead, problem):
             return None
-        if set(_causes(task)) == {DONE}:
-            try:
-                if self._talked(task) or review._kept_open(review._record(self.conn, thread)):
-                    return None
-                thread_registry.lifecycle.check_close(self.conn, thread, self.ledger.questions_path, None)
-            except thread_remaining.status.SOURCE_ERRORS:
-                return None
+        task = self.present(task)
+        if not task:
+            return None
         last, number, now = self._last(task), 0, time()
         intent = json.loads(task["finish_intent"] or "{}")
         if intent and not (intent["wait_code"] in ("thread_kept_open", "thread_show_first") and LOSS in _causes(task)):
@@ -493,7 +512,7 @@ class Scan:
                 if now < wait:
                     return None
                 number += 1
-        return f"{self._prefix(task)}{number:06d}", desk, _body(self, task, lead, problem)
+        return f"{self._prefix(task)}{number:06d}", desk, _body(self, task, lead, problem, retry=bool(last and last["delivered_at"]))
 
     @staticmethod
     def _prefix(task):

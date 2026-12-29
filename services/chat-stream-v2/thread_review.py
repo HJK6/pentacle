@@ -142,7 +142,7 @@ def place(conn, ledger, args, role, actor, generation, *, check_only=False):
     withdrawn = hold and registry.lifecycle.withdraw(conn, identity)
     if hold:
         import thread_discussion
-        thread_discussion.remember_hold(conn, identity)
+        thread_discussion.remember_hold(conn, ledger, identity)
         registry.lifecycle.later_word(conn, identity, ledger.questions_path)
     elif prior and prior["keep_open"] and not keep_open:
         import thread_discussion

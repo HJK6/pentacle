@@ -3434,8 +3434,9 @@ asked to review first, a proposed return date or a merge. Check the survivor
 and linked work before choosing a merge. Any words on a recommendation go
 to the lead as feedback, together with the choice. They authorize no change.
 **Not now** dismisses that suggestion until the facts change. **View
-suggestion** reopens it in chat. **Keep open** puts the thread on hold.
-**Release hold** requests a fresh review. Questions remain available on hold.
+suggestion** reopens it in chat. **Keep open** pauses routine review.
+The next accepted message or ordinary question answer resumes it. Questions
+remain available and the list keeps showing the usual preview.
 
 The scoped Web bridge sends one `thread_ledger.thread.review.answer` with
 the observed revision and a stable request ID. A changed thread requires a
