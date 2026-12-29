@@ -6718,7 +6718,10 @@ def usage(args: argparse.Namespace) -> int:
         env_val = os.environ.get("PENTACLE_USAGE_MAX_AGE_SECONDS")
         max_age = int(env_val) if env_val and env_val.isdigit() else usage_readback.DEFAULT_MAX_AGE_SECONDS
     try:
-        rows = usage_readback.read_host(args.host, max_age_s=max_age)
+        from .stream_id import env_stream_id
+        rows = usage_readback.managed_rows(args.host, max_age) if env_stream_id() else None
+        if rows is None:
+            rows = usage_readback.read_host(args.host, max_age_s=max_age)
     except usage_readback.UsageReadbackError as exc:
         print(f"agent-orch usage: {exc}", file=sys.stderr)
         return 1
@@ -8432,7 +8435,7 @@ def build_parser() -> argparse.ArgumentParser:
     usage_parser.add_argument("--json", action="store_true")
     usage_parser.add_argument(
         "--max-age-seconds", type=int, default=None,
-        help="cache freshness cutoff; older Claude-cache reads report 'stale' (default env PENTACLE_USAGE_MAX_AGE_SECONDS or 900)",
+        help="maximum reading age in seconds; older readings report 'stale' (default env PENTACLE_USAGE_MAX_AGE_SECONDS or 900)",
     )
     usage_parser.set_defaults(func=usage)
 

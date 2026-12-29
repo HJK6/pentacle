@@ -393,7 +393,14 @@ unchanged. Volume is about 300 lines a day; no rotation.
 
 ## Per-host collector and the observation tuple
 
-Each host runs its own usage collector on a schedule. On satellite hosts,
+For managed accounts, a bound agent running `agent-orch usage --host <h>`
+reads the service's account status. Active host bindings select quota pools by
+provider and pool ID. The account column shows the alias. A shared pool may
+have a newer observation from a different machine. The service must mark the
+pool fresh and its age must also meet `--max-age-seconds`. Missing limits and
+identity conflicts have no percentage. No satellite timer is needed for this read.
+
+For standalone collection on satellite hosts,
 `services/chat-stream-v2/deploy/install_usage_collector.py` renders a systemd
 user timer or launchd job
 from `deploy/satellite/`. The install, the schedule enable and the release are
@@ -442,7 +449,7 @@ identity). A `failed` or `no_update` collection keeps the old `observed_at` and
 newer account. The history writers and their dedupe are unchanged (one row per
 populated window; `cache` rows dedupe per observation, `probe` rows are one per tick).
 
-`agent-orch usage --host <h>` plucks the host's cadence file and cache in one ssh
+For standalone reads of a peer, the CLI fetches its cadence file and cache in one SSH
 call (allowlisted fields only) and selects per provider: (a) a collector-`ok`,
 account-matched cadence observation within `--max-age-seconds` (default 900) →
 `ok`, `source=cadence-file`; (b) else a newer account-matched cache observation →

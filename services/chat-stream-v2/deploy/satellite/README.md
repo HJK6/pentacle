@@ -369,8 +369,9 @@ to its accepted artifact and PID. Historical records retain their original forma
 
 ## Usage-state collector (separate from the ingest satellite)
 
-Each host also runs the usage-state collector so `agent-orch usage --host <h>` reads a
-fresh, account-stamped quota. It is not part of the ingest satellite and has its own
+Bound agents on managed installations read `agent-orch usage --host <h>` from
+the service's account status. Standalone installations can optionally run a
+usage-state collector independently of the ingest satellite. It has its own
 timer/plist (`pentacle-usage-state-collector.{service,timer}`,
 `com.pentacle.usage-state-collector.plist`, 600 s). Install, verify, enable and roll back
 with `../install_usage_collector.py`; see `docs/usage_accounting.md` § Per-host collector.
