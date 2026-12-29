@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import importlib.util
 import json
 import os
@@ -47,6 +48,8 @@ def release(tmp_path: Path) -> Path:
     checkout = tmp_path / "release"
     (checkout / installer.DAEMON).parent.mkdir(parents=True)
     (checkout / installer.DAEMON).write_text("")
+    (checkout / installer.OBSERVER).parent.mkdir()
+    (checkout / installer.OBSERVER).write_text("")
     _exe(checkout / installer.VENV_PYTHON)
     return checkout
 
@@ -174,13 +177,270 @@ def test_default_install_writes_the_unit_and_starts_nothing(
     assert installer.main(argv, home=home, runner=runner) == 0
 
     report = json.loads(capsys.readouterr().out)
-    assert report["written"] == [str(home / unit)]
+    names = (["pentacle-desk-heartbeat.service", "pentacle-desk-heartbeat.timer"]
+             if systemd else ["com.pentacle.desk-heartbeat.plist"])
+    timers = [(home / unit).parent / name for name in names]
+    assert report["written"] == sorted(str(path) for path in [home / unit, *timers])
     assert (home / unit).read_bytes() == installer.target_files(_params(argv, home))[home / unit]
     manifest = json.loads((home / ".pentacle/daemon-service-preimage/manifest.json").read_text())
-    assert manifest == {str(home / unit): "absent"}
+    assert manifest == {str(home / unit): "absent",
+                        **{str(p): {"observer": hashlib.sha256(p.read_bytes()).hexdigest()} for p in timers}}
     assert (home / ".local/share/pentacle-stream").is_dir()
     assert (home / "Library/Logs/pentacle/chat-streamd-v2").is_dir() is (not systemd)
     assert runner.calls == default_calls
+
+
+@pytest.mark.parametrize("systemd", [False, True], ids=["launchd", "systemd"])
+def test_login_installer_supplies_one_outside_observer(argv, home, monkeypatch, systemd):
+    monkeypatch.setattr(installer, "_systemd", lambda: systemd)
+    params = _params([*argv, "--port", "8877"], home)
+    folder = installer.unit_dir(home)
+    runner = _Runner((0, "inactive") if systemd else LAUNCHD_STOPPED)
+    for _ in range(2):
+        installer.install(params, runner)
+        installer.enable(home, runner)
+    jobs = sorted(folder.glob("*desk-heartbeat*"))
+    assert [p.name for p in jobs] == (["pentacle-desk-heartbeat.service", "pentacle-desk-heartbeat.timer"]
+                                      if systemd else ["com.pentacle.desk-heartbeat.plist"])
+    if systemd:
+        assert _unit_lines(jobs[1].read_bytes(), "OnUnitActiveSec") == ["300s"]
+        command = shlex.split(_unit_lines(jobs[0].read_bytes(), "ExecStart")[0])
+    else:
+        job = plistlib.loads(jobs[0].read_bytes())
+        assert job["RunAtLoad"] and job["StartInterval"] == 300
+        command = job["ProgramArguments"]
+    assert command == [str(params.python), "-B", str(params.release_checkout /
+                       "services/chat-stream-v2/tools/desk_heartbeat.py"), "--observe-port", "8877"]
+    installer.rollback(home, runner)
+    assert not list(folder.glob("*desk-heartbeat*"))
+
+
+@pytest.mark.parametrize("systemd", [False, True])
+def test_standalone_timer_is_never_replaced_enabled_or_removed(params, monkeypatch, systemd):
+    monkeypatch.setattr(installer, "_systemd", lambda: systemd)
+    runner = _Runner((0, "inactive") if systemd else LAUNCHD_STOPPED)
+    existing = installer.observer_files(params)
+    for path in existing:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"existing manual timer")
+    for replace in (False, True):
+        installer.install(params, runner, replace=replace)
+        installer.enable(params.home, runner)
+    installer.rollback(params.home, runner)
+    assert not any("desk-heartbeat" in " ".join(cmd) for cmd in runner.calls)
+    assert all(path.read_bytes() == b"existing manual timer" for path in existing)
+
+
+@pytest.mark.parametrize("systemd", [False, True])
+def test_timer_upgrade_and_replacement_after_install(params, monkeypatch, systemd):
+    from dataclasses import replace
+    monkeypatch.setattr(installer, "_systemd", lambda: systemd)
+    runner = _Runner((0, "inactive") if systemd else LAUNCHD_STOPPED)
+    installer.install(params, runner)
+    upgraded = replace(params, port=8898)
+    installer.install(upgraded, runner, replace=True)
+    jobs = installer.observer_files(upgraded)
+    assert all(path.read_bytes() == content for path, content in jobs.items())
+    assert any(b"8898" in data for data in jobs.values())
+    for path in jobs:
+        path.write_bytes(b"separately managed")
+    installer.rollback(params.home, runner)
+    assert all(path.read_bytes() == b"separately managed" for path in jobs)
+    assert not any("desk-heartbeat" in " ".join(cmd) for cmd in runner.calls)
+
+
+@pytest.mark.parametrize("systemd", [False, True], ids=["launchd", "systemd"])
+def test_failed_replace_keeps_ownership_through_retry_and_rollback(params, monkeypatch, systemd):
+    from dataclasses import replace
+
+    monkeypatch.setattr(installer, "_systemd", lambda: systemd)
+    runner = _Runner((0, "inactive") if systemd else LAUNCHD_STOPPED)
+    installer.install(params, runner)
+    original = installer.target_files(params)
+    manifest = installer.preimage_dir(params.home) / "manifest.json"
+    before = manifest.read_bytes()
+    bad_dir = params.home / "bad-dir"
+    bad_dir.write_text("ordinary file")
+    with pytest.raises(OSError):
+        installer.install(replace(params, port=8898, state_dir=bad_dir), runner, replace=True)
+    assert all(path.read_bytes() == data for path, data in original.items())
+    assert manifest.read_bytes() == before
+
+    corrected = replace(params, port=8898)
+    installer.install(corrected, runner, replace=True)
+    assert all(path.read_bytes() == data for path, data in installer.observer_files(corrected).items())
+    installer.enable(params.home, runner)
+    installer.rollback(params.home, runner)
+    assert not manifest.exists() and not any(path.exists() for path in original)
+
+
+def test_linux_port_change_restarts_only_on_enable_of_changed_daemon(params, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setattr(installer, "_systemd", lambda: True)
+    runner = _Runner((0, "active"))
+    restart = ("systemctl", "--user", "try-restart", installer.SERVICE)
+    for _ in range(2):
+        installer.install(params, runner)
+        installer.enable(params.home, runner)
+    changed = replace(params, port=8898)
+    installer.install(changed, runner, replace=True)
+    installer.install(changed, runner)
+    assert restart not in runner.calls
+    runner.calls.clear()
+    installer.enable(params.home, runner)
+    assert runner.calls == [restart, ("systemctl", "--user", "enable", "--now", installer.SERVICE,
+                                     installer.OBSERVER_TIMER)]
+    for name in (installer.SERVICE, installer.OBSERVER_SERVICE):
+        assert b" 8898" in (installer.unit_dir(params.home) / name).read_bytes()
+    installer.install(changed, runner)
+    installer.enable(params.home, runner)
+    assert runner.calls.count(restart) == 1
+
+
+@pytest.mark.parametrize("systemd", [False, True], ids=["launchd", "systemd"])
+def test_unit_write_failure_preserves_previous_install(params, monkeypatch, systemd):
+    from dataclasses import replace
+
+    monkeypatch.setattr(installer, "_systemd", lambda: systemd)
+    runner = _Runner((0, "inactive") if systemd else LAUNCHD_STOPPED)
+    installer.install(params, runner)
+    original = installer.target_files(params)
+    manifest = installer.preimage_dir(params.home) / "manifest.json"
+    before = manifest.read_bytes()
+    write = installer._write_atomic
+
+    def fail(path, data):
+        if path == manifest and data != before and b'"pending"' not in data:
+            changed = installer.observer_files(replace(params, port=8898))
+            assert all(p.read_bytes() == contents for p, contents in changed.items())
+            raise OSError("cannot publish new ownership")
+        write(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(installer, "_write_atomic", fail)
+        with pytest.raises(OSError, match="publish new ownership"):
+            installer.install(replace(params, port=8898), runner, replace=True)
+    assert manifest.read_bytes() == before
+    assert all(path.read_bytes() == data for path, data in original.items())
+    installer.rollback(params.home, runner)
+    assert not any(path.exists() for path in original)
+
+
+@pytest.mark.parametrize("systemd", [False, True], ids=["launchd", "systemd"])
+def test_interrupt_at_ownership_commit_keeps_only_managed_observers(params, monkeypatch, systemd):
+    from dataclasses import replace
+
+    monkeypatch.setattr(installer, "_systemd", lambda: systemd)
+    runner = _Runner((0, "inactive") if systemd else LAUNCHD_STOPPED)
+    updated = replace(params, port=8898)
+    manifest = installer.preimage_dir(params.home) / "manifest.json"
+    old = installer.observer_files(params)
+    new = installer.observer_files(updated)
+    write = installer._write_atomic
+
+    def interrupt(path, data):
+        if path == manifest and all(p.read_bytes() == contents for p, contents in new.items()):
+            raise KeyboardInterrupt
+        write(path, data)
+
+    for manual in (False, True):
+        installer.install(params, runner)
+        with monkeypatch.context() as patch:
+            patch.setattr(installer, "_write_atomic", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                installer.install(updated, runner, replace=True)
+        outstanding = json.loads(manifest.read_bytes())
+        for path in new:
+            assert installer._owned(path, outstanding)
+            assert set(outstanding[str(path)].values()) == {
+                hashlib.sha256(content).hexdigest() for content in (old[path], new[path])}
+        if manual:
+            for path in new:
+                path.write_bytes(b"independent job")
+                assert not installer._owned(path, outstanding)
+        installer.install(updated, runner, replace=True)
+        installer.enable(params.home, runner)
+        if not manual:
+            final = json.loads(manifest.read_bytes())
+            for path, data in new.items():
+                assert final[str(path)] == {"observer": hashlib.sha256(data).hexdigest()}
+        installer.rollback(params.home, runner)
+        assert not manifest.exists()
+        if manual:
+            assert all(p.read_bytes() == b"independent job" for p in new)
+        else:
+            assert not any(p.exists() for p in new)
+
+
+def test_failed_linux_restart_is_retried_and_rollback_clears_it(params, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setattr(installer, "_systemd", lambda: True)
+    runner = _Runner((0, "inactive"))
+    installer.install(params, runner)
+    installer.install(replace(params, port=8898), runner, replace=True)
+
+    def refuse(cmd):
+        if "try-restart" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "not restarted")
+        return runner(cmd)
+
+    with pytest.raises(installer.InstallError, match="not restarted"):
+        installer.enable(params.home, refuse)
+    installer.enable(params.home, runner)
+    assert sum("try-restart" in c for c in runner.calls) == 1
+    installer.install(params, runner, replace=True)
+    installer.rollback(params.home, runner)
+    installer.install(params, runner)
+    installer.enable(params.home, runner)
+    assert sum("try-restart" in c for c in runner.calls) == 1
+
+
+def test_partial_timer_does_not_leave_an_unmanaged_job(params, monkeypatch):
+    monkeypatch.setattr(installer, "_systemd", lambda: True)
+    runner = _Runner((0, "inactive"))
+    installer.install(params, runner)
+    folder = installer.unit_dir(params.home)
+    service = folder / installer.OBSERVER_SERVICE
+    timer = folder / installer.OBSERVER_TIMER
+    service.unlink()
+    with pytest.raises(installer.InstallError, match="incomplete"):
+        installer.enable(params.home, runner)
+    assert timer.exists()
+    installer.install(params, runner)
+    assert service.exists()
+    installer.rollback(params.home, runner)
+    assert not timer.exists() and not service.exists()
+
+
+def test_missing_observer_tool_prevents_broken_timer(params, monkeypatch):
+    monkeypatch.setattr(installer, "_systemd", lambda: True)
+    (params.release_checkout / installer.OBSERVER).unlink()
+    with pytest.raises(installer.InstallError, match="desk_heartbeat"):
+        installer.install(params, _Runner())
+    assert not installer.unit_dir(params.home).exists()
+
+
+def test_observer_stop_failure_preserves_units_and_rollback_manifest(params, monkeypatch):
+    monkeypatch.setattr(installer, "_systemd", lambda: True)
+    runner = _Runner((0, "inactive"))
+    installer.install(params, runner)
+    before = installer.target_files(params)
+    manifest = installer.preimage_dir(params.home) / "manifest.json"
+    saved = manifest.read_bytes()
+
+    def fail(cmd):
+        if "disable" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "timer still active")
+        return runner(cmd)
+
+    with pytest.raises(installer.InstallError, match="timer still active"):
+        installer.rollback(params.home, fail)
+    assert saved == manifest.read_bytes()
+    assert all(p.read_bytes() == content for p, content in before.items())
+    installer.rollback(params.home, runner)
+    assert not any(p.exists() for p in before)
 
 
 def test_enable_and_rollback_issue_only_the_documented_launchctl_commands(argv, home: Path, monkeypatch, capsys) -> None:
@@ -198,12 +458,19 @@ def test_enable_and_rollback_issue_only_the_documented_launchctl_commands(argv, 
         ("launchctl", "print", f"{domain}/com.pentacle.chat-streamd-v2"),
         ("launchctl", "print", f"{domain}/com.pentacle.chat-streamd-v2"),
         ("launchctl", "bootstrap", domain, str(plist)),
+        ("launchctl", "print", f"{domain}/com.pentacle.desk-heartbeat"),
+        ("launchctl", "print", f"{domain}/com.pentacle.desk-heartbeat"),
+        ("launchctl", "bootstrap", domain, str(plist.with_name("com.pentacle.desk-heartbeat.plist"))),
     ]
 
     runner.calls.clear()
     runner.status = LAUNCHD_STOPPED
     assert installer.main(["--rollback"], home=home, runner=runner) == 0
-    assert runner.calls == [("launchctl", "print", f"{domain}/com.pentacle.chat-streamd-v2")]
+    assert runner.calls == [
+        ("launchctl", "print", f"{domain}/com.pentacle.chat-streamd-v2"),
+        ("launchctl", "print", f"{domain}/com.pentacle.desk-heartbeat"),
+        ("launchctl", "print", f"{domain}/com.pentacle.desk-heartbeat"),
+    ]
     assert not plist.exists()  # the preimage was "absent"
     capsys.readouterr()
 
@@ -216,12 +483,17 @@ def test_enable_and_rollback_issue_only_the_documented_systemctl_commands(argv, 
     runner.calls.clear()
 
     assert installer.main(["--enable"], home=home, runner=runner) == 0
-    assert runner.calls == [("systemctl", "--user", "enable", "--now", "pentacle-chat-streamd-v2.service")]
+    assert runner.calls == [("systemctl", "--user", "enable", "--now", "pentacle-chat-streamd-v2.service",
+                             "pentacle-desk-heartbeat.timer")]
 
     runner.calls.clear()
     runner.status = (0, "inactive\n")
     assert installer.main(["--rollback"], home=home, runner=runner) == 0
-    assert runner.calls == [SYSTEMD_QUERY, ("systemctl", "--user", "daemon-reload")]
+    assert runner.calls == [
+        SYSTEMD_QUERY, ("systemctl", "--user", "disable", "--now", "pentacle-desk-heartbeat.timer"),
+        ("systemctl", "--user", "stop", "pentacle-desk-heartbeat.service"),
+        ("systemctl", "--user", "daemon-reload"),
+    ]
     assert not unit.exists()
     capsys.readouterr()
 
@@ -283,7 +555,9 @@ def test_rollback_proceeds_on_an_explicit_stopped_answer_and_never_stops_the_ser
 
     assert not (home / unit).exists()
     assert not (home / ".pentacle/daemon-service-preimage/manifest.json").exists()
-    assert not any({"bootout", "disable", "stop", "kill"} & set(call) for call in runner.calls)
+    stops = [call for call in runner.calls if {"bootout", "disable", "stop", "kill"} & set(call)]
+    assert stops == ([("systemctl", "--user", "disable", "--now", "pentacle-desk-heartbeat.timer"),
+                      ("systemctl", "--user", "stop", "pentacle-desk-heartbeat.service")] if systemd else [])
     capsys.readouterr()
 
 
@@ -363,12 +637,17 @@ def _installed_unit_responds(attempt_dir, home, isolated_tmux_env, capsys, unit_
     """Return false when the selected loopback port is occupied at daemon startup."""
     port = _free_port()
     runner = _Runner()
-    assert installer.main([
+    args = [
         "--release-checkout", str(REPO), "--python", sys.executable, "--tmux-bin", isolated_tmux_env,
-        "--state-dir", str(attempt_dir / "state"), "--spawn-cwd", str(home),
-        "--port", str(port), "--local-host", "testhost",
-    ], home=home, runner=runner) == 0
-    (installed,) = json.loads(capsys.readouterr().out)["written"]
+        "--state-dir", str(attempt_dir / "state"), "--spawn-cwd", str(home), "--local-host", "testhost",
+    ]
+    if unit_format == "systemd":
+        assert installer.main([*args, "--port", "8877"], home=home, runner=runner) == 0
+        capsys.readouterr()
+        args.append("--replace")
+    assert installer.main([*args, "--port", str(port)], home=home, runner=runner) == 0
+    written = json.loads(capsys.readouterr().out)["written"]
+    (installed,) = (p for p in written if "chat-streamd-v2" in Path(p).name)
     if unit_format == "launchd":
         plist = plistlib.loads(Path(installed).read_bytes())
         command, environment = plist["ProgramArguments"], plist["EnvironmentVariables"]
@@ -412,6 +691,17 @@ def _installed_unit_responds(attempt_dir, home, isolated_tmux_env, capsys, unit_
             time.sleep(0.5)
         assert health.returncode == 0, health.stdout + health.stderr + log.read_text()[-2000:]
         assert json.loads(health.stdout) == []
+        if unit_format == "systemd":
+            import sqlite3
+            from contextlib import closing
+
+            job = installer.unit_dir(home) / installer.OBSERVER_SERVICE
+            observer = shlex.split(_unit_lines(job.read_bytes(), "ExecStart")[0])
+            subprocess.run(observer, env=env, capture_output=True, timeout=20, check=True)
+            db = attempt_dir / "state" / "sessions.db"
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+                receipt = conn.execute("SELECT v FROM kv WHERE k='heartbeat.timer'").fetchone()
+            assert receipt and json.loads(receipt[0])["modes"] == ["off", "passive"]
     finally:
         terminate_process_group(proc)
     assert proc.poll() is not None

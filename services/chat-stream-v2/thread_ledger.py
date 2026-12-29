@@ -2096,7 +2096,11 @@ class ThreadLedger:
                     lines.extend(thread_shadow_audit.lines(comparison))
             else:
                 name = args.get("name")
-                value = tags.setting(conn, name)
+                heartbeat = getattr(self.server, "desk_heartbeat", None) if name == tags.HEARTBEAT_MODE else None
+                if heartbeat is not None:
+                    value = heartbeat.settings(conn, heartbeat.desk(conn))["mode"]
+                else:
+                    value = tags.setting(conn, name)
                 result.update(name=name, value=value)
                 lines = [f"{name} {value}"]
                 if name in tags.RETIRED:

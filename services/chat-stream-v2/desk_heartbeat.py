@@ -155,6 +155,9 @@ class DeskHeartbeat:
             return None
         return row | {"stream_id": stream}
 
+    def settings(self, conn, desk):
+        return tags.heartbeat_settings(conn, local_desk=desk is not None and desk["host"] == self.server.local_host)
+
     def timer_desk(self, row):
         if row is None or row["host"] != self.server.local_host:
             return None
@@ -245,7 +248,7 @@ class DeskHeartbeat:
             last = tags.heartbeat_last_ping(conn)
             recent = conn.execute("""SELECT payload_json,received_at,live_at FROM v2_heartbeat_runs
                                       ORDER BY received_at DESC,rowid DESC LIMIT 20""").fetchall()
-            return tags.heartbeat_settings(conn) | {
+            return self.settings(conn, desk) | {
                 "desk": {key: desk[key] for key in ("stream_id", "session_generation")} if desk else None,
                 "coverage": self.coverage(desk),
                 "timer": tags.heartbeat_timer(conn),
@@ -279,7 +282,7 @@ class DeskHeartbeat:
                 tags.record_heartbeat_run(conn, current, now, live=True, outage=outage)
                 tags.record_heartbeat_timer(conn, timer, now)
                 desk = self.desk(conn)
-                return tags.heartbeat_settings(conn) | {
+                return self.settings(conn, desk) | {
                     "accepted": [*(row["id"] for row in pending), current["id"]],
                     "desk": self.timer_desk(desk),
                     "coverage": self.coverage(desk),

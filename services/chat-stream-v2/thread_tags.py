@@ -304,7 +304,7 @@ def _planner_default():
     return DEFAULTS[PLANNER]
 
 
-def setting(conn, name):
+def setting(conn, name, *, local_desk=False):
     if not isinstance(name, str) or name not in DEFAULTS:
         raise ValueError("thread_setting_invalid")
     if name in RETIRED:
@@ -316,6 +316,11 @@ def setting(conn, name):
         except ValueError:
             # A damaged choice must never opt the operator in.
             return "off" if DEFAULTS[name] == "on" or name == LEAD_PUBLISH_MODE else DEFAULTS[name]
+    if name == HEARTBEAT_MODE and local_desk:
+        timer = heartbeat_timer(conn)
+        # Only the read-only timer may supply a default. Mail-capable timers require consent.
+        if passive_timer_ready(timer) and timer["modes"] in (["off", "passive"], ["passive", "off"]):
+            return "passive"
     return _planner_default() if name == PLANNER else DEFAULTS[name]
 
 
@@ -368,9 +373,7 @@ def set_setting(conn, name, value, *, host=None):
         conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO NOTHING", (name, value))
         return value
     if name == HEARTBEAT_MODE and value == "passive":
-        timer = heartbeat_timer(conn)
-        if (timer is None or timer["version"] < PASSIVE_TIMER_VERSION or "passive" not in timer["modes"]
-                or not 0 <= datetime.now(timezone.utc).timestamp() - timer["at"] <= TIMER_PROOF_S):
+        if not passive_timer_ready(heartbeat_timer(conn)):
             raise ValueError("heartbeat_timer_upgrade_required")
     conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                  (name, value))
@@ -544,8 +547,9 @@ HEARTBEAT_REBUILD_SUBJECTS = """
         WHERE written_at<=? AND ('heartbeat_failure',stream,id)>(?,?,?)"""
 
 
-def heartbeat_settings(conn):
-    return {"mode": setting(conn, HEARTBEAT_MODE), "idle_minutes": int(setting(conn, HEARTBEAT_IDLE))}
+def heartbeat_settings(conn, *, local_desk):
+    return {"mode": setting(conn, HEARTBEAT_MODE, local_desk=local_desk),
+            "idle_minutes": int(setting(conn, HEARTBEAT_IDLE))}
 
 
 def heartbeat_timer(conn):
@@ -554,6 +558,13 @@ def heartbeat_timer(conn):
         return json.loads(row[0]) if row else None
     except ValueError:
         return None
+
+
+def passive_timer_ready(timer):
+    return (isinstance(timer, dict) and type(timer.get("version")) is int
+            and timer["version"] >= PASSIVE_TIMER_VERSION and isinstance(timer.get("modes"), list)
+            and "passive" in timer["modes"] and type(timer.get("at")) in (float, int)
+            and 0 <= datetime.now(timezone.utc).timestamp() - timer["at"] <= TIMER_PROOF_S)
 
 
 def record_heartbeat_timer(conn, timer, now):
