@@ -221,3 +221,48 @@ async def test_disabled_ordinary_digest_does_not_cancel_assignment_notice(tmp_pa
             await s.queue.drain_once(kinds=["assignment_gap", "lane_digest"], force=True)
         assert len(s.provider.pastes) == 1
         assert "fixture:gap" in str(s.provider.pastes[0])
+
+
+@pytest.mark.asyncio
+async def test_restart_idle_reset_retries_once_through_episode_writer(tmp_path, isolated_config, monkeypatch):
+    import work_unattended
+    from work_activity import session_edges
+
+    now = int(time.time())
+    async with instance(tmp_path) as s:
+        await seed_observations(s.store, [])
+        seat = await s.store.open_session("fixture", "gap", provider="codex", pane_status="pane_alive")
+        generation = seat["session_generation"]
+        busy = presence("fixture:gap", generation, True)
+        assert not await sweep(s, [busy], now)
+
+    async with instance(tmp_path, reuse_session=True) as s:
+        assert not await sweep(s, [busy], now + 1)
+        breaks, _ = session_edges(s.store, [dict(busy, working=False)], {})
+        assert breaks == {generation}
+        attempts, writes = [], []
+        original = work_unattended.interrupt_gaps
+        reconcile = s.store.reconcile_work_lane_episodes
+
+        async def record(sink, **kwargs):
+            attempts.append(kwargs.get("interrupt_only"))
+            await reconcile(sink, **kwargs)
+
+        def fail_once(conn, store, generations):
+            writes.append(set(generations))
+            if len(writes) == 1:
+                raise RuntimeError("interrupted writer")
+            original(conn, store, generations)
+
+        monkeypatch.setattr(s.store, "reconcile_work_lane_episodes", record)
+        monkeypatch.setattr(work_unattended, "interrupt_gaps", fail_once)
+        s.inventory.refresh_min_s = 0
+        s.inventory._gap_breaks.update(breaks)
+        for expected in ({generation}, set(), set()):
+            s.inventory.request_emit()
+            await s.inventory._task
+            assert s.inventory._gap_breaks == expected
+        assert attempts == [True, True]
+        assert writes == [{generation}, {generation}]
+        assert not await s.store.submit(lambda conn: conn.execute(
+            "SELECT 1 FROM kv WHERE k=?", ("atlas.assignment:" + generation,)).fetchone())

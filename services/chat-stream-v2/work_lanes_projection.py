@@ -805,10 +805,10 @@ class WorkLanesInventory:
             try:
                 # A reconcile takes interruptions in its writer, after all waiting reads.
                 if not reconcile and self._gap_breaks:
-                    from work_unattended import interrupt_gaps
                     breaks, self._gap_breaks = self._gap_breaks, set()
                     try:
-                        await self.store.submit(lambda conn: interrupt_gaps(conn, self.store, breaks))
+                        await self.store.reconcile_work_lane_episodes(
+                            None, gap_breaks=breaks, interrupt_only=True)
                     except Exception:
                         self._gap_breaks.update(breaks)
                         raise

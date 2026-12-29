@@ -155,7 +155,15 @@ class WorkLaneEpisodesStoreMixin:
                                            now_iso: str | None = None,
                                            question_specs: frozenset[str] | None = None,
                                            goal_questions: frozenset[str] | None = None,
-                                           gap_breaks: set[str] | None = None) -> None:
+                                           gap_breaks: set[str] | None = None,
+                                           interrupt_only: bool = False) -> None:
+        if interrupt_only:
+            # Emit-only passes reset interrupted timers without evaluating the inventory.
+            if gap_breaks:
+                from work_unattended import interrupt_gaps
+                await self.submit(lambda conn: interrupt_gaps(conn, self, gap_breaks))
+            return
+
         from store_work_index import effective_membership_ids_conn
         from store_work_lanes import _now, work_lane_rows_conn
         stamp = now_iso or _now()
