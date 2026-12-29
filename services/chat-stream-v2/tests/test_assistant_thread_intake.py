@@ -1,0 +1,200 @@
+"""Public assistant routing through the writer, notice queue and planner launch."""
+
+import json
+
+import pytest
+
+import thread_tags as tags
+from outbound_notices import OutboundNoticeQueue
+from test_advisor_rule_forward import input_row, operator
+from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, _run
+from test_assistant_home_protection import seat
+from test_home_idea_chat import home as discussion, planner, seeded_start
+from test_thread_direct import native_event, prepare
+from test_thread_home_route import Fenced, classify, desk_answer, journey_of, mark, new_lead, pending, query, reply, say, switch
+from test_thread_record import opened, rpc
+from test_thread_start import clients
+
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+
+
+def ordinary(tmp_path, monkeypatch, check):
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        h.ledger = h.composite.thread_ledger
+
+        async def deliver(row):
+            return {"delivery": "landed"}
+
+        h.composite.dispatch = deliver
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        h.thread = await opened(h, "Playback")
+        h.lead = h.peer(stream_id=SEAT_B, session_generation=h.gen[SEAT_B])
+        await rpc(h, "thread.lead.set", thread_id=h.thread, stream=SEAT_B)
+        async with clients(h, tmp_path) as devices, operator(h, devices[0][1]) as client:
+            await check(h, client)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+async def classify_twice(h, row, spec):
+    key = row["input_identity"]
+    async with seat(h, SEAT_A) as desk:
+        args = dict(dispatch_id=row["dispatch_id"], request_id="classify:" + key, inputs={key: spec})
+        first = await desk("assistant.classify", **args)
+        assert first.get("status") == "committed", first
+        replay = await desk("assistant.classify", **args)
+        assert replay.get("status") == "replayed", replay
+        assert first.get("delegated") == replay.get("delegated")
+        return first
+
+
+async def recipients(h, text, *, instruction=None):
+    transport = Fenced(h.store)
+    queue = OutboundNoticeQueue(h.store, transport)
+    await queue.drain_once(force=True)
+    await queue.drain_once(force=True)
+    if instruction:
+        assert any(instruction in body and text in body for _, body in transport.pasted)
+    return sorted(stream for stream, body in transport.pasted if text in body)
+
+
+@pytest.mark.parametrize("case", ["single", "two", "disabled", "withdrawn"])
+def test_fresh_thread_delivery(tmp_path, monkeypatch, case):
+    async def check(h, client):
+        targets = ["thread:" + h.thread]
+        if case in ("two", "withdrawn"):
+            second = await opened(h, "Captions")
+            await new_lead(h, second)
+            targets.append("thread:" + second)
+        if case == "disabled":
+            await rpc(h, "setting.set", name=tags.LEAD_MODE, value="off")
+        for key in ("first", "second"):
+            text = "Check the ending " + key
+            frame = dict(stream_id=COMPOSITE_CHAT, msg_id=key, request_id="send-" + key, message=text)
+            sent = await client.rpc("send", **frame)
+            await h.composite._run_worker()
+            row = await input_row(h, key)
+            first = await classify_twice(h, row, dict(tags=targets))
+            assert (await client.rpc("send", **frame))["receipt_id"] == sent["receipt_id"]
+            await h.composite._run_worker()
+            if case == "withdrawn":
+                await rpc(h, "tag.remove", subject="operator_message:" + key, tag=targets[1])
+            expected = {"single": [SEAT_B], "disabled": [], "two": [SEAT_B, "fixture:second"],
+                        "withdrawn": [SEAT_B]}[case]
+            assert await recipients(h, text) == sorted(expected)
+            if case == "single":
+                assert [d["message_id"] for d in first["delegated"]] == [key]
+                await desk_answer(h, row, error="thread_lead_holds_reply")
+                await reply(h, "final", key)
+                await desk_answer(h, row, error="thread_lead_holds_reply")
+            else:
+                assert not first.get("delegated")
+                await desk_answer(h, row)
+    ordinary(tmp_path, monkeypatch, check)
+
+
+def test_continue_thread_needs_its_association(tmp_path, monkeypatch):
+    async def check(h, client):
+        await rpc(h, "setting.set", name=tags.HOME_DISCUSSIONS, value="enforce")
+        row, own = await say(h, client, "followup")
+        view = await pending(h, row)
+        decision = dict(kind="continue", reference="thread:" + h.thread)
+        await classify(h, row, own, dict(home_decision=decision, **mark()), error="assistant_mark_thread_mismatch")
+        assert all(word in view["classification_instructions"] for word in
+                   ["issue", "idea", "management", "about_thread_ids", "delegated"])
+        assert (await classify(h, row, own, dict(home_decision=decision, **mark(h.thread))))["delegated"]
+    journey_of(tmp_path, monkeypatch, check)
+
+
+def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch):
+    from test_thread_home_route import home
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        await home(h, monkeypatch)
+        await switch(h, "on")
+        await rpc(h, "setting.set", name=tags.HOME_DISCUSSIONS, value="enforce")
+        async with clients(h, tmp_path) as devices, operator(h, devices[0][1]) as client:
+            proposal = "Could we add a transcript?"
+            text = "The ending is silent. " + proposal
+            row, own = await say(h, client, "mixed", text)
+            decision = dict(kind="new_discussion", title="Transcript", quotes=[proposal], attachment_ids=[])
+            spec = dict(tags=["thread:" + own, "issue", "idea"], home_decision=decision, **mark(h.thread))
+            result = await classify_twice(h, row, spec)
+            assert await recipients(h, text, instruction="thread-ledger thread post") == [SEAT_B]
+            posted = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key="issue", message="Checking sound.")
+            assert posted["publication_key"]
+            assert not result.get("delegated")
+            stored = await query(h, "SELECT target_kind FROM v2_thread_tags WHERE subject_id='mixed' AND retired_at IS NULL")
+            assert sorted(tag["target_kind"] for tag in stored) == ["idea", "issue", "thread"]
+            handoff, = (await pending(h, row))["home_handoffs"]
+            assert handoff["missing"] == "acknowledgment"
+            assert handoff["acknowledge_threads"] == ["Colors"]
+            h.planner_provider = "claude"
+            pane = planner(h, tmp_path, monkeypatch)
+            async with seat(h, SEAT_A) as desk:
+                dispatch = row["dispatch_id"]
+                ack = await desk("assistant.publish", request_id="publish:" + dispatch + ":ack",
+                                 composite_stream_id=COMPOSITE_CHAT, dispatch_id=dispatch, reply_to_message_id="mixed",
+                                 response_state="acknowledged", publish_kind="status", message="Colors will check sound. Opening the transcript proposal.")
+                assert ack.get("event_id"), ack
+                for _ in range(2):
+                    opened_chat = await desk("assistant.open-discussion", dispatch_id=dispatch, expected_revision=1)
+                    assert opened_chat.get("thread_id") and opened_chat["thread_id"] != h.thread
+                target = opened_chat["chat"]["stream_id"]
+                assert pane.created == h.inputs_at(target) == 1
+                assert [body for name, body in h.tmux.inputs if name == target.split(":", 1)[1]] == [proposal]
+                await native_event(h, target, "Transcript options", "assistant", "idea-reply")
+                await h.ledger.filing.tick()
+                linked, = (await pending(h, row))["home_handoffs"]
+                assert linked["final_message"].endswith("Transcript options")
+                assert "Checking sound" not in linked["final_message"]
+                final = await desk("assistant.publish", request_id="publish:" + dispatch,
+                                   composite_stream_id=COMPOSITE_CHAT, dispatch_id=dispatch,
+                                   reply_to_message_id="mixed", response_state="final", publish_kind="prose",
+                                   message=linked["final_message"], owes="none")
+                assert final.get("event_id"), final
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("incident", ["desk", "peer", "ended", "unproved", "operator", "none"])
+def test_first_final_after_tell(tmp_path, monkeypatch, incident):
+    async def journey(h, desk, dispatch, classify, publish):
+        planner(h, tmp_path, monkeypatch)
+        start = await seeded_start(h, dispatch, classify, publish)
+        launched = await start("first")
+        target = launched["chat"]["stream_id"]
+        if incident == "ended":
+            from codex_rollout_norm import normalize_codex_rollout_record
+            host, name = target.split(":", 1)
+            event, = normalize_codex_rollout_record(
+                {"type": "event_msg", "timestamp": tags.timestamp(),
+                 "payload": {"type": "task_complete", "turn_id": "opening"}},
+                host=host, session_name=name, session_id="native-" + name)
+            await h.store.append_session_event(target, event, identity="ended", limit=100)
+        if incident in ("desk", "peer", "ended"):
+            origin = SEAT_A if incident == "desk" else SEAT_B
+            result = await h.tell(to_stream_id=target, from_stream_id=origin,
+                                  _auth_context=h.peer(stream_id=origin, session_generation=h.gen[origin]),
+                                  tell_id="note", text="Your review is due.")
+            assert result.get("submission_confirmed"), result
+        elif incident in ("unproved", "operator"):
+            text = "Second question" if incident == "operator" else f"[from {SEAT_A}] [tell:note]\nYour review is due."
+            await native_event(h, target, text, "user", "extra")
+        await native_event(h, target, "The first answer", "assistant", "answer")
+        await h.filing.tick()
+        info = await desk("assistant.pending-replies", dispatch_id=dispatch)
+        entry, = info["home_handoffs"]
+        if incident in ("desk", "peer", "none"):
+            assert len(await query(h, "SELECT 1 FROM v2_thread_native_members WHERE stream=?", target)) == 1
+            assert entry["missing"] == "linked_final"
+            assert entry["final_message"].endswith("The first answer")
+            done = await publish(message=entry["final_message"])
+            assert done["event_id"]
+            assert (await publish(message=entry["final_message"]))["event_id"] == done["event_id"]
+        else:
+            assert not entry.get("final_message")
+    discussion(tmp_path, monkeypatch, journey)
