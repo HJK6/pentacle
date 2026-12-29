@@ -6,6 +6,7 @@ import {
   applyFetchedStreamEvents,
   applyPentacleSnapshotMessage,
   initialPentacleStreamState,
+  interpretPentacleEvent,
   invalidateSessionDetailCache,
   getSessionSendingState,
   isSessionSending,
@@ -451,6 +452,15 @@ test('selectSessionDetail rebuilds when visibleCount or includeDraft changes', (
   assert.equal(oneRow?.transcriptItems.length, 1);
   assert.equal(noDraft?.draftText, '');
   assert.ok(renderedRows() > afterAllRows);
+});
+
+test('only a structured turn summary keeps elapsed time without a message count', () => {
+  const raw = { source: 'structured', transport: 'claude-jsonl', duration_ms: 65000 };
+  const row = event(STREAM_A, 1, { provider: 'claude', kind: 'SYSTEM', text: 'Worked for 1m 5s', raw });
+  assert.equal(interpretPentacleEvent(row).hidden, true);
+  const summary = interpretPentacleEvent({ ...row, raw: { ...raw, subtype: 'turn-summary' } });
+  assert.equal(summary.displayRule, 'activity:turn-summary');
+  assert.equal(summary.text, row.text);
 });
 
 test('selectSessionDetail timing-only system rows filter before visible windowing', () => {

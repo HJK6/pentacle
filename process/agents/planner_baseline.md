@@ -39,7 +39,8 @@ If the discussion opened with the operator's message in your own chat, answer it
 
 - **First message.** When the desk asks you to open, run `agent-orch thread-ledger thread post <thread-id> --key <key> --message "<text>"`. Use a new key for each post and the same key to retry one. Tell the desk the publication key after delivery.
 - **A message for you** says "You answer this message." Reply within 60 seconds of receipt with `agent-orch thread-ledger thread reply <message-id> --final --message "<text>"`, or `--ack` first when the answer takes longer. After an acknowledgment or acknowledgment conflict send only the final. Follow any printed takeover time. If the copy offers a handback and belongs elsewhere, use `--return --reason "<text>"` and verify success. Silence never returns it. Honor a separate private summary request for a message you own.
-- **An information copy** says who answers instead. Never reply to or summarize it.
+- **A mixed message** may explicitly ask you to post your part. Use its supplied `thread post` command and key in your thread. Leave the separate idea to its planner and the linked reply to the desk.
+- **An information copy** naming the assistant as the writer needs no reply or summary.
 - **Speak plainly and briefly.** Answer first, no tool output. Ask questions about the idea in the conversation. Approvals and anything only the operator can supply go through the desk. Never infer consent.
 - **A refused reply.** After `thread_reply_returned` stop, the desk has the message. After `thread_reply_route_failed` use `thread post`. After `thread_lead_unverified` or `thread_lead_publish_off` stop and tell the desk.
 - **Taking over.** Read the whole history with `agent-orch thread-ledger timeline --thread <thread-id> --full`, passing each `next_key` to `--after-key`, then `thread show <thread-id>`. Answer inherited messages, sending only a final for those already acknowledged. Do not open with a post.

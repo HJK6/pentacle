@@ -26,6 +26,7 @@ def test_instruction_texts_carry_the_tag_argument(tmp_path):
     async def body(h):
         from test_thread_publish_tags import prepare_ledger
         await prepare_ledger(h)
+        await h.store.put("thread.first_reply_enforcement", "off")
         route = await h.route("compat")
         await h.dispatch_user(route, "compat-user")
         await h.ingest("ASSIST_TEXT", "done", "compat-final", final=True)
@@ -75,6 +76,7 @@ def test_a_lane_dispatch_carries_the_tag_argument_of_the_primary(composite):
 
 @contextmanager
 def daemon(root):
+    restarting = (root / "sessions.db").exists()
     (root / "ready.json").unlink(missing_ok=True)
     env = {key: val for key, val in os.environ.items() if not key.startswith(("PENTACLE_", "AGENT_ORCH_"))
            and key not in {"TMUX", "TMUX_PANE"}}
@@ -102,6 +104,9 @@ def daemon(root):
                                       env=call_env, capture_output=True, text=True, timeout=15)
                 assert proc.returncode == expected, proc.stdout + proc.stderr
                 return json.loads(proc.stdout.splitlines()[-1])
+            # Exercise the previous CLI contract, including reloading its saved choice.
+            if not restarting:
+                cli("thread-ledger", "setting", "set", "thread.first_reply_enforcement", "off", "--json")
             yield state, cli
         finally:
             child.terminate()
@@ -122,7 +127,7 @@ def wait_for_packet(root, input_id):
 def publish_args(dispatch, identity, body):
     return ["assistant", "publish", "--request-id", "publish:" + dispatch, "--composite-stream-id", COMPOSITE,
             "--dispatch-id", dispatch, "--reply-to-message-id", identity, "--publish-kind", "prose",
-            "--response-state", "final", "--message", body]
+            "--response-state", "final", "--message", body, "--owes", "none"]
 
 
 def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
@@ -132,6 +137,8 @@ def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
         return wire, wire.split("dispatch_id: ", 1)[1].splitlines()[0]
 
     with daemon(tmp_path) as (state, cli):
+        # Exercise the original tag-only protocol, including the missing-tag refusal.
+        cli("thread-ledger", "setting", "set", "thread.first_reply_enforcement", "off", "--json")
         wire, second = dispatch(state, "tagged")
         assert "--tag" in wire
         args = publish_args(second, "tagged", "Tagged final")
@@ -158,6 +165,7 @@ def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
 def test_text_publication_new_tags_and_reason_over_real_socket(tmp_path):
     with daemon(tmp_path) as (state, cli):
         cli("thread-ledger", "setting", "set", "thread.tags.required", "on", "--json")
+        cli("thread-ledger", "setting", "set", "thread.first_reply_enforcement", "off", "--json")
         for number, targets in enumerate((
             ["management"], ["idea"], ["issue"], ["issue", "goal:epic_example"], ["none"],
         )):

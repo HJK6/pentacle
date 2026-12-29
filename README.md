@@ -14,7 +14,7 @@ a custom assistant name. New assistants default to Zephyr.
 | --- | --- |
 | Install Pentacle | [Quick start](#quick-start) takes you from a checkout to your first reply. |
 | Start a conversation about an idea | [Threads](docs/thread-ledger.md) explains how an assistant can open one for you and how to use **New thread** yourself. |
-| Set up my assistant | [Connect your assistant](docs/assistant.md) or [turn on automatic threads](docs/assistant.md#supplying-assistant-guidelines) for an existing one. |
+| Set up my assistant | [Connect your assistant](docs/assistant.md) or [check automatic threads](docs/assistant.md#supplying-assistant-guidelines) for an existing one. |
 | Check progress | Open **Atlas** and [follow a lane](docs/web_work_lanes.md) to see a task’s stage, estimated hours left and checklist. |
 | Connect my phone | Follow [Pentacle Mobile setup](https://github.com/HJK6/pentacle-mobile#getting-started). |
 | Update an installation | [Upgrade](UPGRADE.md) covers preparation, checks and rollback. See the [release notes](https://github.com/HJK6/pentacle/releases) for changes. |
@@ -93,7 +93,7 @@ chmod 700 "$HOME/.config/pentacle"
 
 Setup installs the shared role rules and creates only missing private
 templates. It uses your configured agent-orch memory directory, or
-`$HOME/.config/pentacle/memory` by default. Assistant delivery stays opt-in.
+`$HOME/.config/pentacle/memory` by default. A bound assistant receives verified rules automatically.
 
 **Starting with Zephyr?** After step 1, follow the
 [assistant setup guide](docs/assistant.md#bootstrap-your-own-assistant)

@@ -1237,7 +1237,8 @@ def test_reviewed_lane_rotating_presence_resumes_once_without_widening_stale(tmp
             seen.append((await env.store.reconcile_lane_lifecycle())["resumed"])
             clock[0] += 60
         assert set(captures) == {worker[0] for worker in workers}
-        assert not any(seen[:2])
+        # The hot path already verified this worker. Other seats can finish rotating later.
+        assert seen[0] == [lane["lane_id"]]
         assert [value for batch in seen for value in batch] == [lane["lane_id"]]
         assert (await env.store.get_work_lane(lane["lane_id"]))["lane"]["version"] == lane["version"] + 1
         assert (await env.store.reconcile_lane_lifecycle())["resumed"] == []

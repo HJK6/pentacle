@@ -28,7 +28,7 @@ def cli_schedule_payload(monkeypatch, tmp_path, provider, **flags):
     args = SimpleNamespace(objective='Scheduled start', provider=provider, host=None, role=None, phase=None,
                            spec_id=SPEC, visibility=None, parent=None, handoff=False, resume=None, top_level=True,
                            at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(), delay=None,
-                           initial_prompt='hello', initial_prompt_file=None, timeout=1.0,
+                           initial_prompt='native user prompt', initial_prompt_file=None, timeout=1.0,
                            self_close_on_completion=None, **{'model': None, 'effort': None, **flags})
     cli.spawn(args)
     return {k: v for k, v in captured["payload"].items()
@@ -76,6 +76,38 @@ def test_cli_schedule_rejects_incorrect_profile_default(monkeypatch, tmp_path):
                 await surface.schedule_insert(message("schedule.insert", **payload))
             assert refused.value.code == "spawn_request_invalid"
         finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_cli_schedule_fires_resolved_defaults_once(monkeypatch, tmp_path):
+    payload = cli_schedule_payload(monkeypatch, tmp_path, "codex")
+    assert payload["requested_model"] is None and payload["requested_effort"] is None
+
+    async def run():
+        store, _, pane, ctl, surface, message = await fixture(tmp_path, launch_alias="primary")
+        try:
+            saved = await surface.schedule_insert(message("schedule.insert", **payload))
+            sid = saved["schedule"]["schedule_id"]
+            row = await surface._schedule_target(sid)
+            chosen = (row["resolved_provider"], row["resolved_model"], row["resolved_effort"])
+            assert chosen == ("codex", *catalog()["profiles"]["desktop_manual"]["codex"])
+            dispatched = []
+            spawn = ctl.spawn
+
+            async def capture(msg, host):
+                dispatched.append((msg["provider"], msg["model"], msg["effort"]))
+                return await spawn(msg, host)
+
+            monkeypatch.setattr(ctl, "spawn", capture)
+            request = message("schedule.run", schedule_id=sid)
+            fired = await surface.schedule_run(dict(request))
+            assert fired["schedule"]["state"] == "fired"
+            assert await surface.schedule_run(dict(request)) == fired
+            assert dispatched == [chosen] and pane.launches == 1
+        finally:
+            await asyncio.gather(*tuple(ctl._background_spawns), return_exceptions=True)
             store.stop()
 
     asyncio.run(run())

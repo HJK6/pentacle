@@ -56,6 +56,8 @@ async def exercise(root, *, reuse=False):
             await sessions.refresh()
             await h.ledger.initialize()
             assert h.ledger.available, h.ledger.init_error
+            # Delivery alone leaves publication with the assistant.
+            await store.put(thread_tags.LEAD_PUBLISH_MODE, 'off')
             await configure(h)
             h.thread = await opened(h, "Shipping schedule")
             await command(h, "lead.set", h.thread, stream=LEAD)

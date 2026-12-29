@@ -35,11 +35,37 @@ async def put(h, value, caller=OPERATOR):
 
 
 def test_unset_cli(tmp_path):
-    with daemon(tmp_path) as (_, cli):
+    machines = '[{"name":"fixture-host","claude_bin":"/bin/echo","codex_bin":"/bin/echo"}]'
+    with daemon(tmp_path, extra_env={"PENTACLE_MACHINES_JSON": machines}) as (_, cli):
         assert not query(tmp_path, "SELECT v FROM kv WHERE k=?", (KEY,))
         result = cli("thread-ledger", "setting", "get", KEY, "--json")
         assert (result["name"], result["value"]) == (KEY, DEFAULT)
         assert not query(tmp_path, "SELECT v FROM kv WHERE k=?", (KEY,))
+
+
+@pytest.mark.parametrize("installed, hidden, expected", [
+    ({"claude", "codex"}, None, DEFAULT),
+    ({"claude"}, None, DEFAULT),
+    ({"codex"}, None, "codex/gpt-6.3-astra/high"),
+    ({"claude", "codex"}, "claude", "codex/gpt-6.3-astra/high"),
+])
+def test_unset_uses_local_launcher_and_model(tmp_path, monkeypatch, installed, hidden, expected):
+    import machines
+
+    config = deepcopy(profiles.load_spawn_config())
+    config["available_models"] = {hidden: []} if hidden else {}
+    monkeypatch.setattr(profiles, "load_spawn_config", lambda: config)
+    peer = machines.MachineConfig("other", "remote", claude_bin="/bin/echo", codex_bin="/bin/echo")
+    bins = {key + "_bin": "/bin/echo" if key in installed else str(tmp_path / key) for key in ("claude", "codex")}
+    local = machines.MachineConfig("local", None, **bins)
+    monkeypatch.setattr(machines, "load_machines", lambda: (peer, local))
+
+    async def body(h):
+        assert await get(h) == expected
+        assert await h.store.get(KEY) is None
+        assert await put(h, FOUR) == await get(h) == FOUR
+        assert await put(h, THREE) == await get(h) == THREE
+    run(tmp_path, body)
 
 
 def test_cli_write(tmp_path):
@@ -51,7 +77,12 @@ def test_cli_write(tmp_path):
             assert query(tmp_path, "SELECT v FROM kv WHERE k=?", (KEY,)) == [{"v": value}]
 
 
-def test_valid_then_invalid_unchanged(tmp_path):
+@pytest.fixture
+def local_launchers(monkeypatch):
+    monkeypatch.setenv("PENTACLE_MACHINES_JSON", '[{"name":"fixture","claude_bin":"/bin/echo","codex_bin":"/bin/echo"}]')
+
+
+def test_valid_then_invalid_unchanged(tmp_path, local_launchers):
     with pytest.raises(profiles.SpawnProfileError) as retired:
         profiles.resolve_fresh_spawn(provider="codex", model="gpt-6.1-sol", effort="high")
     assert retired.value.code == "spawn_model_retired"
@@ -103,7 +134,7 @@ def test_reads_after_catalog_retirement(tmp_path, monkeypatch):
     run(tmp_path, body)
 
 
-def test_access(tmp_path):
+def test_access(tmp_path, local_launchers):
     async def body(h):
         desk = auth(h)
         ordinary, advisor = await seat(h, OTHER), await seat(h, ADVISOR)
@@ -156,6 +187,7 @@ async def test_explicit_planner_spawn_ignores_setting(ruling_spec_root, held):
         await server.thread_ledger.request("setting.set", dict(name=KEY, value=FOUR), desk)
         msg = dict(type="spawn", role="planner", host=host, session_name="planner",
                    objective="Plan a garden", request_id="plan", idempotency_key="plan",
+                   no_thread_reason="Check an explicit planner launch",
                    visibility="hidden", self_close_on_completion=False, parent_stream_id=desk["stream_id"],
                    command="stub", ready_marker="READY", provider="claude", model="claude-fable-5-2",
                    effort="high", _auth_context=desk)

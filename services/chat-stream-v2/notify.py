@@ -1643,7 +1643,7 @@ class Notify(SecretViewNotify):
 
     @property
     def plan_cards_on(self) -> bool:
-        return os.environ.get(PLAN_CARDS_ENV, "").strip().lower() in _SWITCH_ON
+        return os.environ.get(PLAN_CARDS_ENV, "1").strip().lower() in _SWITCH_ON
 
     def _plan_disabled(self, request_id: str, question_id: str) -> dict:
         return self._prompt_error(request_id, "plan_disabled", question_id=question_id,

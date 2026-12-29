@@ -40,9 +40,23 @@ def test_read_defaults_without_writing(stored):
         before = db.total_changes
         actual = tuple(tags.setting(db, key) for key in (KINDS, APPEND, FILING))
         assert db.total_changes == before and dict(db.execute("SELECT k,v FROM kv")) == stored
-        for key in (tags.HOME_ROUTE, tags.PROTECTED_HOME, tags.START_REQUIRE, tags.ENFORCE, tags.LEAD_MODE):
-            assert tags.setting(db, key) == "off"
+        assert tags.setting(db, tags.PROTECTED_HOME) == "off"
+        assert tags.setting(db, tags.START_REQUIRE) == "on"
         assert actual == FIXED, "effective settings"
+
+
+@pytest.mark.parametrize("stored", [None, "off", "invalid", "nondefault"])
+def test_default_routing_respects_saved_choices(stored):
+    defaults = {tags.ENFORCE: "on", tags.LEAD_MODE: "on", tags.LEAD_PUBLISH_MODE: "reply", tags.HOME_ROUTE: "on"}
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+        previous = {k: stored for k in defaults} if stored else {}
+        if stored == "nondefault":
+            previous = {tags.LEAD_MODE: "observe", tags.LEAD_PUBLISH_MODE: "post", tags.HOME_ROUTE: "observe"}
+        db.executemany("INSERT INTO kv VALUES (?, ?)", previous.items())
+        expected = {k: "off" for k in defaults} if stored == "invalid" else defaults | previous
+        assert {k: tags.setting(db, k) for k in defaults} == expected
+        assert dict(db.execute("SELECT k,v FROM kv")) == previous
 
 
 def test_no_assistant_queue_for_local_parent(tmp_path):

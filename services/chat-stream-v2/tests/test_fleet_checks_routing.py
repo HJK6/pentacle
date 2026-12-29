@@ -6,6 +6,7 @@ import pytest
 
 from fleet_world import (HOST, OLD, Clock, episodes, lane, make, notices, observe, put, rows, seat)
 from test_assistant_owed import ROOT
+from test_desk_heartbeat import OPERATOR
 from test_thread_publish_tags import run
 
 SPEC, OTHER = "spec_demo__alpha", "spec_demo__beta"
@@ -16,7 +17,8 @@ async def start(h, *, mode="on"):
     clock = Clock()
     feature = make(h, clock)
     await feature.initialize()
-    await put(h, "check.fleet.mode", mode)
+    if mode is not None:
+        await put(h, "check.fleet.mode", mode)
     return feature, clock
 
 
@@ -40,9 +42,10 @@ async def closed_lane_lead(h, specs=(SPEC,), **kwargs):
     return dead
 
 
-def test_working_item_with_a_closed_lane_lead_reaches_the_desk_once(tmp_path):
+@pytest.mark.parametrize("mode", [None, "on"])
+def test_working_item_with_a_closed_lane_lead_reaches_the_desk_once(tmp_path, mode):
     async def body(h):
-        feature, clock = await start(h)
+        feature, clock = await start(h, mode=mode)
         await closed_lane_lead(h)
         await settle(feature, clock)
         (notice,) = await notices(h)
@@ -271,6 +274,25 @@ def test_a_cleared_tracking_notice_does_not_absorb_the_gap(tmp_path):
     run(tmp_path, body)
 
 
+def test_default_waits_for_enrollment_and_remove_survives_restart(tmp_path):
+    async def body(h):
+        feature, clock = await start(h, mode=None)
+        await closed_lane_lead(h)
+        feature.server.assistant_composite = None
+        await settle(feature, clock)
+        assert await verdict(h) is None and not await notices(h)
+        feature.server.assistant_composite = h.composite
+        await settle(feature, clock)
+        assert len(await notices(h)) == 1
+        result = await feature.fleet.remove(OPERATOR, "fleet")
+        assert result["removed"] and result["mode"] == "off"
+        restarted = make(h, clock)
+        await restarted.initialize()
+        clock.advance(600)
+        assert await restarted.fleet.tick() == []
+    run(tmp_path, body)
+
+
 def test_unknown_desk_holds_the_gap_and_sends_nothing(tmp_path):
     async def body(h):
         feature, clock = await start(h)
@@ -340,4 +362,15 @@ def test_an_expected_wait_never_holds_coverage_of_working_items(tmp_path, case):
         await h.store.submit(defer)
         await settle(feature, clock)
         assert len(await notices(h)) == 1
+    run(tmp_path, body)
+
+
+@pytest.mark.parametrize("assignment", [SPEC, OTHER])
+def test_assigned_planner_covers_only_its_current_item(tmp_path, assignment):
+    async def body(h):
+        feature, clock = await start(h)
+        await closed_lane_lead(h)
+        await seat(h, "thread-planner", role="planner", specs=[SPEC] if assignment == SPEC else [OTHER, SPEC])
+        await settle(feature, clock)
+        assert len(await notices(h)) == int(assignment != SPEC)
     run(tmp_path, body)

@@ -252,7 +252,7 @@ def delivering(conn,stream,item,evidence):
             or not payload.get('dispatch_id') and payload.get('note_type')=='result')
 
 
-def publication_effects(conn,stream,key,payload,flags,actor,generation,*,duplicate=False,primary=False):
+def publication_effects(conn,stream,key,payload,flags,actor,generation,*,duplicate=False,primary=False,owes_supported=False):
     """Called after publication's duplicate lookup, within its write transaction."""
     opened=conn.execute('SELECT * FROM v2_assistant_owed WHERE stream_id=? AND opened_by=?',(stream,key)).fetchone()
     closed=[r[0] for r in conn.execute("SELECT owed_id FROM v2_assistant_owed WHERE stream_id=? AND closed_ref=? AND closed_kind='delivered' ORDER BY owed_id",(stream,key))]
@@ -281,7 +281,9 @@ def publication_effects(conn,stream,key,payload,flags,actor,generation,*,duplica
     direct_mode = primary and (thread_promises.enabled() or thread_promises.cutover(conn,stream))
     required=(not direct_mode and payload.get('dispatch_id') and final and ids
               and all(operator_route(conn,stream,i) for i in ids))
-    if required and os.environ.get('PENTACLE_ASSISTANT_OWES_REQUIRED','').lower() in {'1','true','yes','on'} and 'owes' not in flags:
+    setting = os.environ.get('PENTACLE_ASSISTANT_OWES_REQUIRED')
+    enforce = (primary and owes_supported) if setting is None else setting.lower() in {'1','true','yes','on'}
+    if required and enforce and 'owes' not in flags:
         raise ValueError('assistant_publish_owes_required: use --owes none or --owes "<label>"')
     if any(flags.get(f) is not None for f in ('owes_due','owes_spec','owes_shipped','owes_kind','owes_lane')) and flags.get('owes') in (None,'none'):
         raise ValueError('assistant_owed_target_invalid')

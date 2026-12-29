@@ -25,6 +25,7 @@ def _run_guard(tmp_path: Path, args: list[str], *, tmux_env: bool) -> subprocess
         "PENTACLE_REAL_TMUX": str(_fake_tmux(tmp_path)),
         "PENTACLE_FAKE_TMUX_ARGS": str(tmp_path / "args.txt"),
     }
+    env.pop("AGENT_ORCH_STREAM_ID", None)
     if tmux_env:
         env["TMUX"] = "/tmp/tmux-default,123,0"
     else:

@@ -131,11 +131,13 @@ class _Upload:
 
 class ChatVideos:
     def __init__(self, store, blobs, place: FolderPlace, settings: VideoSettings, *,
+                 desk_bound: Callable[[], bool] = lambda: False,
                  preparer: Preparer | None = None, sends_to: Callable[[str], bool] = lambda _stream: False,
                  tell_desk: Callable[[str, str], Awaitable[None]] | None = None, broadcast=None) -> None:
         self.store, self.blobs, self.place, self.settings = store, blobs, place, settings
         #: Every place a row can name. New films go to `place`.
         self.places = {place.name: place}
+        self.desk_bound = desk_bound
         self.preparer = preparer
         if preparer is None and settings.takes_films:
             self.preparer = Preparer(settings.ffmpeg, settings.ffprobe, seconds=settings.prepare_seconds)
@@ -149,7 +151,8 @@ class ChatVideos:
 
     @property
     def takes_films(self) -> bool:
-        return self.settings.enabled and self.preparer is not None
+        return (self.settings.enabled and self.preparer is not None
+                and (not self.settings.requires_desk or self.desk_bound()))
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -191,6 +194,11 @@ class ChatVideos:
 
     async def _on_limits(self, msg: dict) -> dict:
         upload = self.takes_films and self._uploader(msg)["auth_kind"] == "seat"
+        if upload and self.settings.requires_desk:
+            try:
+                await self._check_room(still_bytes=2 + PREPARATION_OVERHEAD)
+            except VerbError:
+                upload = False
         return {"type": "chat_video.limits.ok", "request_id": msg.get("request_id"),
                 "upload": upload, "max_bytes": self.settings.max_bytes}
 

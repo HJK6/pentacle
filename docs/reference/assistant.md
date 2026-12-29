@@ -32,7 +32,7 @@ Through `assistant rebind`, only an authenticated handoff successor or the narro
 
 ### Rebinding after a seat resume
 
-A host logout kills the bound seat's pane. Normally the daemon resumes and rebinds an unprotected bound seat automatically ([Automatic restore of the bound seat](#automatic-restore-of-the-bound-seat)). Use the manual contingency below only after determining that an automatic episode is no longer in flight. A manual `agent-orch spawn --resume <session-id>` reopens the same stream at a new generation while the binding still names the old generation. The configured exception lets a qualified resumed front desk rebind itself:
+A host logout kills the bound seat's pane. If you enabled [automatic restore](#automatic-restore-of-the-bound-seat), the daemon can resume and rebind an eligible Claude desk. Use the manual contingency below only after determining that an automatic episode is no longer in flight. A manual `agent-orch spawn --resume <session-id>` reopens the same stream at a new generation while the binding still names the old generation. The configured exception lets a qualified resumed front desk rebind itself:
 
 1. Set `PENTACLE_ASSISTANT_REBIND_AUTHORIZED_SPEC_IDS` to a JSON array naming one dedicated recovery work item that is attached only to front-desk seats.
 2. A fresh parentless recovery commission requires a configured, qualified recovery work item with matching `spawn_explicit` or `drive_explicit` provenance and a nonblank granting principal. A different-seat handoff requires the existing generation-bound succession proof; inherited membership alone never authorizes rebind. Inherited `handoff_inherited` provenance supports only same-seat recovery where the actor and target both equal the old named binding stream and `clear=false`; live-generation, revision/CAS and visibility checks still apply. The primary exception permits `default` or `hidden`. The daemon hides the actual local bound FD, its bound handoff successor, and a deliberate fresh recovery commission before first open. An ordinary seat carrying inherited recovery tags retains its own visibility. Schedule owner-spec fallback is inherited attribution: fresh scheduled recovery needs the original explicit selection proved by its authenticated admission receipt, including recurring templates and updates. Missing or expired proof grants no recovery exception while ordinary scheduled work continues. Read back topology, provenance, tuple and binding after succession.
@@ -44,7 +44,7 @@ This recipe is for an unprotected front-desk row. When `PENTACLE_ASSISTANT_ROLE`
 
 ### Automatic restore of the bound seat
 
-The daemon can bring a dead bound seat back itself: it resumes the same Claude session on the same stream and moves the binding to the resumed generation. It is off by default.
+The daemon can bring a dead bound seat back itself: it resumes the same Claude session on the same stream and moves the binding to the resumed generation. It is off by default. Restart a Codex desk by hand.
 
 **What it covers.** A direct-primary composite whose bound seat runs on the daemon's own host, is a Claude seat with a recorded session id, and is not role-protected. A role-protected holder, a router-backed composite, a seat on another host and a non-Claude seat are refused and reported as `ineligible`. It never designates lifecycle authority. A lifecycle-manager grant the operator already gave to the bound seat moves with the seat only in the case described under "The lifecycle-manager grant" below.
 
@@ -423,7 +423,13 @@ the [return notice](thread-ledger.md#return-a-message-to-the-assistant)
 before answering. An acknowledgment removes the silence deadline.
 
 1. Run `agent-orch assistant pending-replies --dispatch-id D`. Recover an
-   unfinished pass first. Otherwise use the returned `classify_command` with a
+   unfinished pass first. Follow `classification_instructions` for each
+   subject, including both `issue` and `idea` when applicable. Keep any
+   matching work and thread tags. For two established discussions the desk
+   answers and each eligible lead receives a copy. For a new discussion
+   alongside an existing issue in Home, name the existing thread in the
+   acknowledgment and let its lead post the issue answer there. Use only
+   the planner's exact final for the idea. Use the returned `classify_command` with a
    JSON map on stdin, such as `{"one":{"tags":["issue"]},"two":{"tags":["issue"]}}`.
    Include every pending input with its exact enabled tags. On a mismatch,
    refresh the list and fix the missing or stale entries.
@@ -596,7 +602,14 @@ planner about a change that affects its current work.
 
 ## Guideline delivery
 
-[Enable or stop delivery](../assistant.md#supplying-assistant-guidelines) in the daemon environment.
+[Check or stop delivery](../assistant.md#supplying-assistant-guidelines) in the daemon environment.
+With a bound desk, the daemon checks all four installed rules against the
+installation record and the shared files in this release before delivery.
+The planner file can include the private text appended during installation.
+If a shared file is missing or has changed, review it and run
+`bin/pentacle update --install-rules` from the installed checkout.
+An explicit `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1` retains manual file
+selection without the automatic check. Use it only for a set you maintain yourself.
 The daemon finds the memory repository through
 agent-orch's existing `AGENT_ORCH_MEMORY_REPO` or `memory_repo_path` configuration.
 `PENTACLE_ASSISTANT_GUIDELINES_FRONT_DESK_FILES` and

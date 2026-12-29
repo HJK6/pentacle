@@ -76,18 +76,19 @@ DEFAULTS = {
     ASSET_WRITES: "off",
     EVOLUTION: "off",
     LANE_OWNERSHIP: "off",
-    START_REQUIRE: "off",
+    START_REQUIRE: "on",
     PLANNER: "claude/claude-fable-5-2/high",
-    LEAD_PUBLISH_MODE: "off", HOME_ROUTE: "off",
+    LEAD_PUBLISH_MODE: "reply", HOME_ROUTE: "on",
     STATUS_ENFORCEMENT: "on",
     CLOSE_CHECK: "off",
     CLOSE_NOTICE: "on",
     ROLLING: "off",
-    REQUIRED: "on", KINDS: "goal,lane,management,idea,issue,general_question,thread", ENFORCE: "off", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "on",
-    LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
+    REQUIRED: "on", KINDS: "goal,lane,management,idea,issue,general_question,thread", ENFORCE: "on", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "on",
+    LEAD_MODE: "on", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
     MESSAGE_SUMMARY: "off", MESSAGE_SUMMARY_MIN: "400",
     **{name: "off" if field == "mode" else str(CHECK_KEYS[key]) for name, (key, field) in CHECK_SETTINGS.items()},
+    "check.fleet.mode": "on",
 }
 # Managed desk copies, item reminders, parent reports and subscriber timing always use the
 # rows. The keys stay readable; a stored off is not in effect and cannot be set again.
@@ -283,6 +284,26 @@ def setting_value(name, value):
     raise ValueError("thread_setting_invalid")
 
 
+def _planner_default():
+    """Use an installed local launcher and an advertised fresh model. Spawn owns account selection."""
+    import shutil
+    from _shared.spawn_profiles import catalog
+    from launch import _shell_executable
+    from machines import load_machines
+
+    local = next((m for m in load_machines() if m.is_local), None)
+    if local:
+        available = catalog()["available_models"]
+        for choice in (DEFAULTS[PLANNER], "codex/gpt-6.3-astra/high"):
+            provider, model, effort = choice.split("/")
+            if effort not in available.get(provider, {}).get(model, {}).get("efforts", ()):
+                continue
+            if shutil.which(_shell_executable(getattr(local, provider + "_bin"))):
+                return choice
+    # Preserve the original first-use guidance when neither launcher is ready.
+    return DEFAULTS[PLANNER]
+
+
 def setting(conn, name):
     if not isinstance(name, str) or name not in DEFAULTS:
         raise ValueError("thread_setting_invalid")
@@ -294,8 +315,8 @@ def setting(conn, name):
             return setting_value(name, row[0])
         except ValueError:
             # A damaged choice must never opt the operator in.
-            return "off" if DEFAULTS[name] == "on" else DEFAULTS[name]
-    return DEFAULTS[name]
+            return "off" if DEFAULTS[name] == "on" or name == LEAD_PUBLISH_MODE else DEFAULTS[name]
+    return _planner_default() if name == PLANNER else DEFAULTS[name]
 
 
 def require_legacy_writer(conn):
@@ -384,10 +405,16 @@ def check_settings(conn, key):
 
 
 def remove_check(conn, key):
-    """Clear a check's override so it reads as the default off; its state and evidence stay."""
+    """Stop the check and reset its interval. Preserve state and evidence."""
     if not isinstance(key, str) or key not in CHECK_KEYS:
         raise ValueError("heartbeat_check_unknown")
-    removed = conn.execute("DELETE FROM kv WHERE k IN (?,?)", (f"check.{key}.mode", f"check.{key}.interval_s")).rowcount
+    mode = f"check.{key}.mode"
+    removed = conn.execute("DELETE FROM kv WHERE k=?", (f"check.{key}.interval_s",)).rowcount
+    if DEFAULTS[mode] == "on":
+        removed += conn.execute("""INSERT INTO kv(k,v) VALUES (?, 'off')
+            ON CONFLICT(k) DO UPDATE SET v='off' WHERE v!='off'""", (mode,)).rowcount
+    else:
+        removed += conn.execute("DELETE FROM kv WHERE k=?", (mode,)).rowcount
     check_changed(conn, key, stop=True)
     return bool(removed)
 

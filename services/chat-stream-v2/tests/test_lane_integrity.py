@@ -278,6 +278,28 @@ def test_close_requires_materialized_publisher_revision_and_lock(tmp_path):
     run(body)
 
 
+def test_only_confirmed_loss_of_the_current_worker_pauses_an_active_lane():
+    from test_work_lane_completion import lane_lifecycle_events
+
+    async def body(env):
+        lane, ids = await _actual_work_fixture(env)
+        lid = lane["lane_id"]
+        worker, gen = await env.seat("worker", role="worker", assigned_spec_id=ids[0])
+        for rows in ([], [_lane_activity(worker, "other", dead=True)],
+                     [_lane_activity(worker, gen, age=3600)]):
+            env.store.lane_presence_reader = lambda: rows
+            await env.store.reconcile_lane_lifecycle()
+            assert (await lane_now(env, lid))["work_state"] == "active"
+
+        env.store.lane_presence_reader = lambda: [_lane_activity(worker, gen, dead=True, working=True)]
+        for _ in range(2):
+            await env.store.reconcile_lane_lifecycle()
+            assert (await lane_now(env, lid))["work_state"] == "paused"
+        events = await lane_lifecycle_events(env, lid)
+        assert [event["payload"]["auto"] for event in events] == ["work_stopped"]
+    run(body)
+
+
 @pytest.mark.parametrize("blocked_by", ["lock", "dirty"])
 def test_publisher_stall_blocks_only_completion_and_alerts_after_three_sweeps(tmp_path, blocked_by):
     import fcntl

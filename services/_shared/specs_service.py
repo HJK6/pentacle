@@ -322,7 +322,7 @@ class SpecResolutionSnapshot:
 
 async def spec_resolution_view(specs: Any, *, ids=(), admission=False, join=True, tag_view=None, read_tags=None,
                                assignment_id=None) -> Any:
-    """Coalesce overlapping tree captures with at most 16 admitted callers.
+    """Coalesce tree captures with at most 16 callers and bounded assignment probes.
 
     A caller that grants something durable passes join=False: its view then never comes
     from a check that began before the request."""
@@ -333,7 +333,7 @@ async def spec_resolution_view(specs: Any, *, ids=(), admission=False, join=True
     loop = asyncio.get_running_loop()
     state = getattr(specs, "_resolution_async", None)
     if state is None or state[0] is not loop:
-        state = [loop, set(), 0]
+        state = [loop, set(), 0, asyncio.Semaphore(12), 0]
         specs._resolution_async = state
     timing = [0., 0., 0.]
 
@@ -380,6 +380,25 @@ async def spec_resolution_view(specs: Any, *, ids=(), admission=False, join=True
     def log_capture(outcome):
         log.info("qa_spec_capture outcome=%s executor_queue_ms=%.3f capture_work_ms=%.3f shared_wait_ms=%.3f",
                  outcome, *(seconds * 1000 for seconds in timing))
+
+    # A strict reader holds the parser lock across both full reads. A warm
+    # assignment can prove the same map afresh without touching that cache.
+    # Run these probes off the event loop and bound the waiting burst.
+    if admission and assignment_id and tag_view is None and hasattr(specs, "_busy_assignment_seal"):
+        seal = specs._busy_assignment_seal()
+        if seal is not None and state[4] < 32:
+            state[4] += 1
+            try:
+                async with state[3]:
+                    view = await run(lambda: specs._probe_assignment(seal, assignment_id, ids))
+                if view is not None:
+                    log_capture("reuse")
+                    return view
+            except asyncio.CancelledError:
+                log_capture("cancelled")
+                raise
+            finally:
+                state[4] -= 1
 
     if state[2] >= 16:
         if admission:
@@ -469,6 +488,8 @@ class SpecsSubsystem:
         self._identity_cache = {}
         self._work_observation_cache = {}
         self._observed_declarations = {}
+        self._probe_lock = threading.Lock()
+        self._last_match = None
         self._capture_lock = threading.Lock()
         self._active_capture = self._pending_capture = None
         self._capture_waiters = 0
@@ -1384,6 +1405,32 @@ class SpecsSubsystem:
                     batch.result.set_exception(failure)
                 self._advance_capture()
 
+    def _busy_assignment_seal(self):
+        with self._capture_lock:
+            seal = self._admission_seal
+            if seal is None or not seal.precise or self._monotonic() - seal.captured_at >= 600:
+                return None
+            if self._active_capture is not None and self._active_capture.strict:
+                return seal
+        # A standalone reader may own the global walk without a local batch.
+        if _IDENTITY_WALK_LOCK.acquire(blocking=False):
+            _IDENTITY_WALK_LOCK.release()
+            return None
+        return seal
+
+    def _probe_assignment(self, seal, spec_id, ids):
+        if self._admission_seal is not seal:
+            return None
+        view = self._probe_admission_seal(seal) or self._changed_assignment_view(seal, spec_id)
+        if view is not None:
+            try:
+                view.verify(ids)
+            except SpecResolutionUnavailable:
+                self._discard_admission_seal(seal)
+                return None
+            if self._admission_seal is seal and self._monotonic() - seal.captured_at < 600:
+                return view
+
     def _changed_assignment_view(self, seal, spec_id):
         """One changed body, identical declaration. Never extend or replace the shared seal."""
         owners = seal.tree.owners.get(spec_id, ())
@@ -1418,11 +1465,19 @@ class SpecsSubsystem:
                 if _input_token(config) != seal.status_token:
                     return None
                 statuses, _ = self._load_statuses(captured=config)
-                with _IDENTITY_WALK_LOCK:
-                    self._probe_folders(self._work_dirs(statuses=statuses), seal.folders)
+                # A metadata-only probe needs no parser lock. Share its proof
+                # only if both passes began after this caller read the config.
+                requested = time.monotonic_ns()
+                with self._probe_lock:
+                    last = self._last_match
+                    if last is None or last[0] is not seal or last[1] <= requested:
+                        started = time.monotonic_ns()
+                        self._probe_folders(self._work_dirs(statuses=statuses), seal.folders)
+                        self._last_match = (seal, started)
                 match = (_input_token(self._capture_statuses_input()) == seal.status_token
                          and not set(self._work_dirs(statuses=[])).difference(seal.folders))
-            if match and self._admission_seal is (base or seal):
+            if (match and self._admission_seal is (base or seal)
+                    and self._monotonic() - seal.captured_at < 600):
                 view = self._view_from_seal(seal)
                 view._base_seal = base or seal
                 return view

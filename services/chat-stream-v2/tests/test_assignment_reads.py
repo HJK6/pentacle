@@ -1,10 +1,13 @@
 """A full sweep must not stand between a seat and a fresh assignment observation."""
 import asyncio
 import json
+import threading
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
 
+from _shared.specs_service import spec_resolution_view
 from sessions import VerbError
 from spawnctl import SpawnCtl
 from store_work_index import _state_conn
@@ -566,5 +569,121 @@ async def test_stale_full_fallback_keeps_the_only_owner(tmp_path, monkeypatch, v
         assert active.value.code == 'work_last_owner'
         assert outcomes == [('in_progress', True), ('in_progress', False)]
         assert not r.inv._index_dirty and not r.tmux.kills
+    finally:
+        r.store.stop()
+
+
+@asynccontextmanager
+async def held_reader(r, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    strict = r.specs._strict_capture
+
+    def hold(**kwargs):
+        entered.set()
+        assert release.wait(8)
+        return strict(**kwargs)
+
+    await spec_resolution_view(r.specs, admission=True)
+    monkeypatch.setattr(r.specs, '_strict_capture', hold)
+    reader = asyncio.create_task(spec_resolution_view(r.specs))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        yield r.specs._admission_seal
+    finally:
+        release.set()
+        await reader
+
+
+@pytest.mark.parametrize('verb', ['assign', 'detach'])
+@pytest.mark.parametrize('edited', [False, True])
+async def test_assignment_finishes_during_strict_capture(tmp_path, monkeypatch, verb, edited):
+    r = await rig(tmp_path)
+    try:
+        async with held_reader(r, monkeypatch) as seal:
+            if edited:
+                folder = r.second if verb == 'assign' else r.first
+                with (folder / 'spec.md').open('a') as f:
+                    f.write('\nNew target body.\n')
+            reply = await asyncio.wait_for(command(r, verb), 2)
+            row = await r.store.fetch_session(HOST, r.row['session_name'])
+            if verb == 'assign':
+                assert row['assigned_spec_id'] == NEXT
+                assert 'work_checkpoint' in reply
+            else:
+                assert ITEM not in row['spec_ids']
+            assert r.specs._admission_seal is seal
+    finally:
+        r.store.stop()
+
+
+@pytest.mark.parametrize('change', ['expiry', 'duplicate', 'identity', 'invalidate', 'config'])
+async def test_uncertain_assignment_waits_for_strict_capture(tmp_path, monkeypatch, change):
+    r = await rig(tmp_path)
+    queued = asyncio.Event()
+    enqueue, probe = r.specs._request_capture, r.specs._probe_folders
+
+    def record(**kwargs):
+        if kwargs['admission']:
+            queued.set()
+        return enqueue(**kwargs)
+
+    def alter(*args):
+        probe(*args)
+        if change == 'expiry':
+            monkeypatch.setattr(r.specs, '_monotonic', lambda: seal.captured_at + 600)
+        elif change == 'config':
+            (tmp_path / 'work/statuses.json').write_text(json.dumps({'statuses': r.specs._statuses}))
+        else:
+            r.specs._discard_admission_seal(seal)
+
+    try:
+        async with held_reader(r, monkeypatch) as seal:
+            monkeypatch.setattr(r.specs, '_request_capture', record)
+            if change == 'duplicate':
+                write_item(tmp_path, 'other', status='backlog', epic=None)
+            elif change == 'identity':
+                (r.second / 'spec.md').write_text('---\nid: spec_demo__changed\n---\n')
+            else:
+                monkeypatch.setattr(r.specs, '_probe_folders', alter)
+            update = asyncio.create_task(command(r, 'assign'))
+            await asyncio.wait_for(queued.wait(), 2)
+            assert not update.done()
+            monkeypatch.setattr(r.specs, '_probe_folders', probe)
+        if change in ('duplicate', 'identity'):
+            with pytest.raises(VerbError) as refused:
+                await update
+            assert refused.value.code == 'spec_unresolved'
+            row = await r.store.fetch_session(HOST, r.row['session_name'])
+            assert row['assigned_spec_id'] != NEXT
+        else:
+            await update
+            assert r.specs._admission_seal is not seal
+    finally:
+        r.store.stop()
+
+
+async def test_cancelled_assignment_probe_cannot_grant(tmp_path, monkeypatch):
+    r = await rig(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    probe = r.specs._probe_folders
+
+    def hold(*args):
+        entered.set()
+        assert release.wait(5)
+        return probe(*args)
+
+    try:
+        async with held_reader(r, monkeypatch):
+            monkeypatch.setattr(r.specs, '_probe_folders', hold)
+            update = asyncio.create_task(command(r, 'assign'))
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                update.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await update
+            finally:
+                release.set()
+        row = await r.store.fetch_session(HOST, r.row['session_name'])
+        assert row['assigned_spec_id'] != NEXT
     finally:
         r.store.stop()

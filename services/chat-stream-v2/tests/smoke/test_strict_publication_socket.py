@@ -19,6 +19,12 @@ from v2_runtime import iso_now
 def test_socket_missing_reply_notice_and_copied_ack(tmp_path):
     async def run():
         async with fixture(tmp_path, host='fixture-host') as (_, queue, comms, provider, sessions, store):
+            # The copyable acknowledgment is the opt-out path. Enforced seats get pending-replies.
+            import thread_tags
+            def copied_ack(conn):
+                with conn:
+                    thread_tags.set_setting(conn, thread_tags.ENFORCE, "off")
+            await store.submit(copied_ack)
             target, chat = 'fixture-host:v2-test', 'fixture-host:assistant'
             generation = sessions.get(target)['session_generation']
             await store.update_session('fixture-host', 'v2-test', pane_pid='4242')

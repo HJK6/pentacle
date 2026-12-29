@@ -153,6 +153,7 @@ def test_protected_home_rollback_reopens_original_after_lost_ack(tmp_path, monke
 
     async def journey(h):
         h.composite.thread_ledger, _ = await prepare(h)
+        await h.store.put(thread_tags.ENFORCE, "off")  # Roll back to direct publication.
         await enable(h)
         await cutoff(h)
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)

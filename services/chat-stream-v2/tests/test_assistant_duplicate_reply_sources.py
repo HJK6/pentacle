@@ -180,6 +180,7 @@ def test_input_during_open_dispatch_is_batched_and_one_publication_answers_all()
     async def _go():
         sends, broadcasts, pushes = [], [], []
         store, composite, _generation = await _landed_composite(sends, broadcasts, pushes)
+        await store.put("thread.first_reply_enforcement", "off")  # Legacy batch envelope.
         try:
             head = await _accept(composite, store, "in-a", "pause wmi runs")
             second = await _accept(composite, store, "in-b", "ill figure that out later, just pause for now")
@@ -493,6 +494,7 @@ def test_batch_block_reaches_the_real_main_dispatch_and_envelope_checks_pass(tmp
         composite = None
         try:
             await _open(comms, sessions)
+            await store.put("thread.first_reply_enforcement", "off")  # Legacy batch envelope.
             root = await store.fetch_session(HOST, NAME)
             target = f"{HOST}:{NAME}"
             config = AssistantCompositeConfig.from_env({

@@ -253,7 +253,12 @@ def test_members_working_red_caps_and_surfaces(beyond):
                        assigned_spec_id=specs[-1])
         sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
-        sessions.apply_live("host-a:z-eligible", online=True, working=True)
+        import time
+        from test_work_lanes import seed_lane_work
+        await seed_lane_work(env.store, lid, "in_progress")
+        generation = sessions.get("host-a:z-eligible")["session_generation"]
+        sessions.apply_live("host-a:z-eligible", online=True, working=True, capture_liveness="idle",
+                            capture_generation=generation, capture_observed_at=time.time())
         server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.assistant_composite = env.composite
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)

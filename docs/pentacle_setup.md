@@ -187,7 +187,7 @@ handles the browser connection. The daemon supplies the session inventory.
 | Symptom | First check |
 |---|---|
 | No conversations appear | Check the WebSocket URL and `agent-orch list`. |
-| The assistant shows as separate backend sessions | Set `features.chatUi: true` in the web host config; it requests the assistant composite from the daemon. |
+| The assistant shows as separate backend sessions | Check the assistant configuration and access on the daemon. Web requests the configured assistant automatically. |
 | Terminal attach fails | Check the selected host ID and its configured tmux transport. |
 | Local daemon exits | Run the daemon command directly and inspect its startup error. |
 

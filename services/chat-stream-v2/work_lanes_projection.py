@@ -22,7 +22,7 @@ from typing import Any, Awaitable, Callable, NamedTuple
 import work_lane_updates
 from work_lane_progress import lane_state, lane_progress, seat_live, seat_working, working_spec_ids, member_status_behind
 from store_work_index import member_ids
-from store import StoreReadBusy
+from store import FeatureReadTimeout, StoreReadBusy
 from store_work_lane_episodes import LaneEpisodeSink
 from _shared.lane_icons import resolve_icon
 from _shared.lane_hues import resolve_hue
@@ -150,8 +150,8 @@ def attributed_seats(sessions_by_stream, desk=None):
 
 
 def attribute_members(members: list[dict[str, Any]], sessions_by_stream: dict[str, dict[str, Any]],
-                      questions_by_spec: dict[str, dict[str, Any]] | None, *, seats_by_spec=None) -> list[dict[str, Any]]:
-    from work_attendance import item_lead_live
+                      questions_by_spec: dict[str, dict[str, Any]] | None, *, seats_by_spec=None, executing=None) -> list[dict[str, Any]]:
+    from work_attendance import reported_owner, seat_live as durable_live
 
     by_spec = attributed_seats(sessions_by_stream) if seats_by_spec is None else seats_by_spec
     out = []
@@ -163,11 +163,15 @@ def attribute_members(members: list[dict[str, Any]], sessions_by_stream: dict[st
             live = sessions_by_stream.get(stream)
             if live is None or live.get("session_generation") != row.get("session_generation"):
                 live = row
+            activity = _activity(live)
+            if executing is not None and activity == "working" and executing.get(stream) != member["spec_id"]:
+                activity = "idle"
             seats.append({"stream_id": stream, "role": row.get("role"), "host": row.get("host"),
                           "visibility": row.get("visibility"), "parent_stream_id": row.get("parent_stream_id"),
-                          "activity": _activity(live), "last_activity": live.get("last_activity")})
+                          "activity": activity, "last_activity": live.get("last_activity")})
         question = (questions_by_spec or {}).get(member["spec_id"]) or {}
-        lead = next(((seat, row) for seat, (_, row) in zip(seats, rows) if item_lead_live(row)), None)
+        lead = next(((seat, row) for seat, (_, row) in zip(seats, rows)
+                     if durable_live(row) and reported_owner(row, member["spec_id"])), None)
         lead_seat = None
         if lead:
             seat, row = lead
@@ -211,7 +215,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
                  sessions_by_stream: dict[str, dict[str, Any]] | None = None,
                  questions_by_spec: dict[str, dict[str, Any]] | None = None,
                  worked_by_spec: dict[str, dict[str, Any] | None] | None = None,
-                 seats_by_spec=None) -> dict[str, Any]:
+                 seats_by_spec=None, activity_snapshot=None) -> dict[str, Any]:
     lane = dict(lane)
     if index_available is not None:
         lane["_work_index_available"] = index_available
@@ -220,8 +224,13 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
                                    and (not presence.get("session_generation")
                                         or presence["session_generation"] == lane.get("bound_generation")))
     # Presence supplies activity only; it never grants ownership or activation.
-    lane["_working_specs"] = working_spec_ids(lane, list((sessions_by_stream or {}).values()))
-    lane["_members_working"] = bool(lane["_working_specs"])
+    executing = None
+    lane_only = set()
+    if "_attendance_rows" in lane:
+        from work_activity import project_activity
+        executing, lane_only = activity_snapshot or project_activity(lane["_attendance_rows"], sessions_by_stream or {})
+    lane["_working_specs"] = working_spec_ids(lane, list((sessions_by_stream or {}).values()), executing=executing)
+    lane["_members_working"] = bool(lane["_working_specs"] or lane.get("lane_id") in lane_only)
     # One wait verdict per member over the full membership, before any preview cap.
     wait_views = {m["spec_id"]: view for m in lane.get("_members") or []
                   if (view := expected_waits.view(m, now_iso, index_available=bool(lane.get("_work_index_available")),
@@ -235,14 +244,17 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
             separators=(",", ":")).encode("utf-8")).hexdigest()
     state, reason = lane_state(lane)
     external_summary, external_details = _external_projection(lane)
-    activity = None
-    if sessions_by_stream is not None and questions_by_spec is not None:
-        members = lane.get("_members") or []
+    members = lane.get("_members") or []
+    # Legacy rows without attendance or questions retain their original null signal.
+    # A current service must not let a failed question read enable legacy heuristics.
+    activity = "unknown" if "_attendance_rows" in lane else None
+    if (sessions_by_stream is not None and lane["_members_working"]
+            and (activity is not None or questions_by_spec is not None)):
+        activity = "working"
+    elif sessions_by_stream is not None and questions_by_spec is not None:
         member_ids = {m["spec_id"] for m in members}
         packets = (lane.get("_external_packets") or {}).get("packets", [])
-        if lane["_working_specs"]:
-            activity = "working"
-        elif any(p["spec_id"] in member_ids and p["state"] == "queued" for p in packets):
+        if any(p["spec_id"] in member_ids and p["state"] == "queued" for p in packets):
             activity = "waiting_on_dot"
         elif any((questions_by_spec.get(identity) or {}).get("count") for identity in member_ids):
             activity = "waiting_on_you"
@@ -268,13 +280,14 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
         lane.update(_lead_etas={}, _now=now_iso)
     detail_keys = detail_member_keys()
     if sessions_by_stream is not None and lane.get("_attendance_desk", None) is not False:
-        from work_attendance import item_lead_live
+        from work_attendance import reported_owner, seat_live as durable_live
         by_spec = (attributed_seats(lane.get("_attendance_rows", sessions_by_stream), lane.get("_attendance_desk"))
                    if seats_by_spec is None else seats_by_spec)
         lane["_attended_specs"] = {m["spec_id"] for m in lane.get("_members", []) if by_spec.get(m["spec_id"])}
         if "_updates" in lane:
             for spec in lane["_attended_specs"]:
-                leads = sorted((pair for pair in by_spec[spec] if item_lead_live(pair[1])),
+                leads = sorted((pair for pair in by_spec[spec]
+                                if durable_live(pair[1]) and reported_owner(pair[1], spec)),
                                key=lambda pair: (_ROLE_ORDER.get(pair[1].get("role"), 9), pair[0]))
                 if leads:
                     lane["_lead_etas"][spec] = _status_card(leads[0][1].get("status_card"))["eta_at"]
@@ -286,7 +299,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
                                     if (questions_by_spec or {}).get(m["spec_id"], {}).get("count")), None)
             if question_member is not None and progress["members"]:
                 progress["members"] = [*progress["members"][:-1], question_member]
-        progress["members"] = attribute_members(progress["members"], sessions_by_stream, questions_by_spec, seats_by_spec=by_spec)
+        progress["members"] = attribute_members(progress["members"], sessions_by_stream, questions_by_spec, seats_by_spec=by_spec, executing=executing)
     progress["members"] = [{**{k: v for k, v in member.items()
                                if not k.startswith("_") and (all_members or k not in detail_keys | {"criteria", "checks", "acceptance_error", "transitions"})},
                              "worked": (worked_by_spec or {}).get(member["spec_id"]),
@@ -310,6 +323,10 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
             if not lane.get("_work_index_available") or member.get("observation", {}).get("quality") != "fresh":
                 member["checkpoint_state"] = "unverifiable"
             member["checkpoint_policy_revision"] = member.get("checkpoint_policy_revision") or policy_revision()
+    lead = _lead(lane, presence, now_iso)
+    if activity == "unknown" and lead:
+        # Older phones discard an unknown activity and use this legacy team signal.
+        lead["presence"]["working"] = False
     return {
         **({"activity": activity} if state != "done" and not lane.get("parked_at") else {}),
         **({"waiting": waiting} if waiting and state != "done" and not lane.get("parked_at") else {}),
@@ -324,7 +341,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
         "owner_kind": lane.get("owner_kind"), "version": int(lane["version"]),
         "updated_at": lane.get("updated_at"), "first_admitted_at": lane.get("first_admitted_at"),
         "done_at": lane.get("done_at"),
-        "lead": _lead(lane, presence, now_iso),
+        "lead": lead,
         **({"accountable_thread_id": lane["accountable_thread_id"], "executor": lane.get("executor")}
            if lane.get("accountable_thread_id") else {}),
         "visible_chat": {"stream_id": lane.get("visible_chat_stream_id"),
@@ -339,12 +356,12 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
         **({"visibility_counts": visibility_counts(lane.get("_members") or [], sessions_by_stream, questions_by_spec,
                                                   source_available=lane.get("_work_index_available", False),
                                                   packets=(lane.get("_external_packets") or {}).get("packets", []),
-                                                  waiting=lane["_waits"])}
+                                                  waiting=lane["_waits"], executing=executing)}
            if all_members else {}),
     }
 
 
-def visibility_counts(members, sessions, questions, *, source_available, packets=(), waiting=()):
+def visibility_counts(members, sessions, questions, *, source_available, packets=(), waiting=(), executing=None):
     """Distinct item counts over the complete snapshot; unknowns are explicit.
 
     ``blocked`` stays the raw stored count for older readers; ``waiting`` counts the
@@ -353,7 +370,8 @@ def visibility_counts(members, sessions, questions, *, source_available, packets
     ids = {member["spec_id"] for member in members}
     complete = bool(source_available and all(member.get("observation", {}).get("quality") == "fresh"
                                             for member in members))
-    working = {effective_assignment(row) for row in (sessions or {}).values() if seat_working(row, descendants=False)} & ids
+    working = (set(executing.values()) if executing is not None else
+               {effective_assignment(row) for row in (sessions or {}).values() if seat_working(row, descendants=False)}) & ids
     working |= {r["spec_id"] for r in packets if r["state"] == "working"} & ids
     return {"unfinished": sum(m.get("terminal") not in {"completed", "deprecated"} for m in members) if complete else None,
             "working": len(working) if sessions is not None else None,
@@ -406,7 +424,10 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
         # included once for the selected goal, never in goal previews.
         members = [member for member in projected["members"] if member.get("goal_id") == goal_filter]
         # Full activity is captured before seat caps in project_lane.
-        goal_counts = visibility_counts(members, sessions_by_stream, questions_by_spec,
+        from work_activity import project_activity
+        seats = (shown.get("_projection_row") or {}).get("_attendance_rows")
+        executing = project_activity(seats, sessions_by_stream or {})[0] if seats is not None else None
+        goal_counts = visibility_counts(members, sessions_by_stream, questions_by_spec, executing=executing,
                                        source_available=shown.get("_work_index", {}).get("available", False),
                                        packets=(shown.get("_projection_row", {}).get("_external_packets") or {}).get("packets", []),
                                        waiting={m["spec_id"] for m in members
@@ -461,6 +482,7 @@ def project_lanes(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict
     now_iso = now_iso or _iso_now()
     presence = presence_by_stream or {}
     by_desk = {}
+    activity = {}
     lanes = []
     for row in rows:
         desk = row.get("_attendance_desk")
@@ -468,11 +490,18 @@ def project_lanes(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict
         key = (desk, id(attendance))
         if attendance is not None and desk is not False and key not in by_desk:
             by_desk[key] = attributed_seats(attendance, desk)
+            if "_attendance_rows" in row:
+                from work_activity import project_activity
+                activity[key] = project_activity(attendance, presence)
         lanes.append(project_lane(row, presence.get(str(row.get("bound_stream_id") or "")), now_iso,
                                   index_available=index_available, sessions_by_stream=presence_by_stream,
                                   questions_by_spec=questions_by_spec, worked_by_spec=worked_by_spec,
-                                  seats_by_spec=by_desk.get(key)))
+                                  seats_by_spec=by_desk.get(key), activity_snapshot=activity.get(key)))
     return server_order(lanes)
+
+
+class _InventoryFrame(dict):
+    """Transient pre-cap evidence, separate from the serialized inventory."""
 
 
 def build_frame(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[str, Any]] | None,
@@ -494,23 +523,52 @@ def build_frame(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[s
         selected = [lane_id for lane_id in project["lanes"] if lane_id in included]
         if selected:
             projects.append({key: project[key] for key in ("project_id", "title", "icon", "version")} | {"lanes": selected})
-    return {"type": "work_lanes.inventory", "lanes": frame_lanes, "projects": projects, "counts": counts,
-            "truncated": len(lanes) > cap, "generated_at": now_iso or _iso_now(),
-            "work_index": work_index or {"available": False, "root_configured": False,
-                                         "snapshot_at": None, "last_sweep_at": None, "error": "work_index_unavailable"}}
+    frame = _InventoryFrame(type="work_lanes.inventory", lanes=frame_lanes, projects=projects, counts=counts,
+                            truncated=len(lanes) > cap, generated_at=now_iso or _iso_now(),
+                            work_index=work_index or {"available": False, "root_configured": False,
+                                "snapshot_at": None, "last_sweep_at": None, "error": "work_index_unavailable"})
+    from work_activity import paused_candidates
+    frame.waking = _waking_lanes(lanes)
+    frame.paused = paused_candidates(rows)
+    return frame
+
+
+def _waking_lanes(lanes):
+    return {lane["lane_id"] for lane in lanes
+            if lane.get("state") == "paused" and not lane.get("parked") and lane.get("activity") == "working"}
 
 
 def presence_index(open_sessions: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {str(row.get("stream_id") or ""): row for row in open_sessions if isinstance(row, dict)}
 
 
+class _SessionPresence(dict):
+    """Use one actual observer rotation and timestamp for list, detail and goal pages."""
+
+
 def session_presence(sessions):
+    from store_work_lanes import _presence_snapshot
     try:
         rows = sessions.list_open()
-        return presence_index(rows) if isinstance(rows, list) else None
+        reader = getattr(getattr(sessions, "store", None), "lane_capture_age_reader", None)
+        observed = _presence_snapshot(lambda: rows, reader)
+        if not observed:
+            return None
+        by_stream, now, max_age = observed
+        result = _SessionPresence(by_stream)
+        result.window = now, max_age
+        return result
     except (OSError, RuntimeError, TypeError, ValueError):
         log.exception("work lane session inventory unavailable")
         return None
+
+
+def _inventory_presence(sessions):
+    presence = session_presence(sessions)
+    if presence is None:
+        # The coalesced refresh retries before publishing a partial inventory.
+        raise StoreReadBusy("work lane presence unavailable")
+    return presence
 
 
 def frame_signature(frame: dict[str, Any]) -> str:
@@ -554,6 +612,9 @@ class WorkLanesInventory:
         self.broadcast = broadcast
         self.specs = specs
         self.episode_sink = episode_sink
+        self._gap_breaks = set()
+        self._paused = {}
+        self._waking = set()
         self.sweep_interval_s = float(sweep_interval_s if sweep_interval_s is not None else
                                       os.environ.get("WORK_INDEX_SWEEP_S", "60"))
         self.settle_s = float(settle_s if settle_s is not None else os.environ.get("WORK_INDEX_SETTLE_S", "300"))
@@ -697,8 +758,13 @@ class WorkLanesInventory:
         self.request_emit()
 
     def sessions_changed(self) -> None:
-        """Session inventory changed: reconcile only if a lane input field changed."""
-        if lane_input_signature(self.sessions.list_open()) != self._input_signature:
+        """Record edges before the delayed frame can mask a complete short turn."""
+        from work_activity import session_edges
+        rows = self.sessions.list_open()
+        breaks, waking = session_edges(self.store, rows, self._paused)
+        self._gap_breaks.update(breaks)
+        if waking - self._waking or lane_input_signature(rows) != self._input_signature:
+            self._waking.update(waking)
             self.refresh()
         else:
             self.request_emit()
@@ -737,6 +803,15 @@ class WorkLanesInventory:
             self._last_pass = time.monotonic()
             reconciled = False
             try:
+                # A reconcile takes interruptions in its writer, after all waiting reads.
+                if not reconcile and self._gap_breaks:
+                    breaks, self._gap_breaks = self._gap_breaks, set()
+                    try:
+                        await self.store.reconcile_work_lane_episodes(
+                            None, gap_breaks=breaks, interrupt_only=True)
+                    except Exception:
+                        self._gap_breaks.update(breaks)
+                        raise
                 if updates_only:
                     async with self._lock:
                         await self._push_updates()
@@ -746,7 +821,7 @@ class WorkLanesInventory:
                     continue
                 # Recorded before the reads, so a change during this pass reconciles again.
                 self._reconciles_started += 1
-                self._input_signature = lane_input_signature(self.sessions.list_open())
+                self._input_signature = lane_input_signature(list(_inventory_presence(self.sessions).values()))
                 try:
                     await self.reconcile_index()
                     # Complete, settle and reopen lanes from their goals before the
@@ -755,7 +830,7 @@ class WorkLanesInventory:
                     questions = await self.questions_by_spec()
                     await self.store.reconcile_work_lane_episodes(
                         self.episode_sink, question_specs=None if questions is None else frozenset(questions),
-                        goal_questions=await self.goal_questions(),
+                        goal_questions=await self.goal_questions(), gap_breaks=self._gap_breaks,
                     )
                     reconciled = True
                 except Exception:
@@ -768,7 +843,7 @@ class WorkLanesInventory:
                     # 1800 s default) without decoding observations.
                     self.worked.refresh(await self.store.work_lane_census_spec_ids())
                 await self.emit_if_changed()
-            except StoreReadBusy:
+            except (StoreReadBusy, FeatureReadTimeout):
                 self._emit_dirty = True
                 if reconcile and not reconciled: self._dirty = True
                 log.warning("work lanes refresh busy; retrying")
@@ -968,7 +1043,7 @@ class WorkLanesInventory:
 
     async def current(self, *, read=False, with_updates=False) -> dict[str, Any]:
         rows, work_index, *extra = await self._source_snapshot(read=read, with_updates=with_updates)
-        frame = build_frame(rows, session_presence(self.sessions), work_index=work_index,
+        frame = build_frame(rows, _inventory_presence(self.sessions), work_index=work_index,
                             worked_by_spec=self.worked.values, questions_by_spec=await self.questions_by_spec())
         if extra:
             frame.update(extra[0])
@@ -1019,7 +1094,7 @@ class WorkLanesInventory:
             updates = None
             if self.update_clients:
                 rows, index, extra = await self._source_snapshot(read=True, with_updates=True)
-                inputs = dict(presence_by_stream=session_presence(self.sessions), work_index=index,
+                inputs = dict(presence_by_stream=_inventory_presence(self.sessions), work_index=index,
                               worked_by_spec=self.worked.values, questions_by_spec=await self.questions_by_spec())
                 updates = {**build_frame(rows, **inputs), **extra}
                 for row in rows:
@@ -1027,6 +1102,13 @@ class WorkLanesInventory:
                 frame = build_frame(rows, **inputs)
             else:
                 frame = await self.current(read=True)
+            # A busy edge can wake a paused lane without a durable session edit.
+            # Recheck only on entry, never on every heartbeat or a held lane loop.
+            waking = frame.waking if isinstance(frame, _InventoryFrame) else _waking_lanes(frame["lanes"])
+            self._paused = getattr(frame, "paused", {})
+            if waking - self._waking:
+                self.refresh()
+            self._waking = waking
             signature = frame_signature(json.loads(json.dumps(frame, default=str)))
             force = self._force_emit
             if signature == self._last_signature and not force:

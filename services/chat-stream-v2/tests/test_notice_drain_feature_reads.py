@@ -1,5 +1,6 @@
 """The notice drain's finisher, digest and owed passes ask the feature reader before the writer."""
 import asyncio
+import json
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -104,11 +105,18 @@ def test_quiet_drains_make_no_writer_submits(tmp_path):
         await h.composite.owed.request("open", {"label": "later", "message_id": "a", "due": "+1h"},
                                        {"token_verified": True, "stream_id": ROOT, "session_generation": h.generation})
         await hold(h, "fresh-hold")
+        # A fresh hold needs one reservation for the next wake. Subsequent passes are quiet.
+        h.store.jobs.clear()
+        await queue.drain_once()
+        assert h.store.named("write") == ["FrontDeskDigest.tick"]
+        reserved, = await rows(h, "lane_digest")
+        assert json.loads(reserved["metadata"])["member_notice_ids"] == ["fresh-hold"]
         h.store.jobs.clear()
         for _ in range(3):
             await queue.drain_once()
         assert h.store.named("write") == []
         assert h.store.named("read") == list(PASSES) * 3
+        assert await rows(h, "lane_digest") == [reserved]
     run(tmp_path, body)
 
 
@@ -136,15 +144,26 @@ def test_a_delivered_notice_missing_its_marker_is_repaired_on_the_next_drain(tmp
 
 def test_a_bucket_due_by_time_alone_runs_the_writer(tmp_path):
     async def body(h, queue):
+        start = time.time()
         await hold(h, "aging-hold")
         digest = h.composite.front_desk_digest
         h.store.jobs.clear()
         await digest.tick(now=time.time())
-        assert h.store.named("write") == [] and await rows(h, "lane_digest") == []
+        assert h.store.named("write") == ["FrontDeskDigest.tick"]
+        reserved, = await rows(h, "lane_digest")
+        metadata = json.loads(reserved["metadata"])
+        assert start - 1 <= metadata["deadline"] - digest.deadline_s() <= time.time()
+        assert metadata["front_desk_reserved"] is True
+        assert metadata["member_notice_ids"] == ["aging-hold"]
+        h.store.jobs.clear()
+        await digest.tick(now=metadata["deadline"] - 1)
+        assert h.store.named("write") == []
         # Only the clock moves past the deadline.
         await digest.tick(now=time.time() + digest.deadline_s() + 1)
         assert h.store.named("write") == ["FrontDeskDigest.tick"]
-        assert len(await rows(h, "lane_digest")) == 1
+        due, = await rows(h, "lane_digest")
+        assert due["notice_id"] == reserved["notice_id"]
+        assert json.loads(due["metadata"])["front_desk_reserved"] is False
         assert (await rows(h, HELD_KIND))[0]["terminal_reason"] == "folded_into_digest"
     run(tmp_path, body)
 

@@ -271,8 +271,9 @@ def direct_dispatch_envelope(
         from store_routing import pending_replies_command
         command = pending_replies_command(config.stream_id, dispatch_id)
         instructions = (
-            "Look up pending replies now. Classify every landed input in that pass, then use its current "
-            "reply commands. Give one acknowledgment or final per exact work tag set within 60 seconds "
+            "Look up pending replies now. Follow classification_instructions for each landed input. "
+            "Use the current reply commands and skip delegated inputs. Give one acknowledgment "
+            "or final per exact work tag set within 60 seconds "
             "of each landing. Only none and general_question sets may be split. No owed flags on an "
             "acknowledgment. Use a label instead of --owes none for promised work. "
             "Retry with the same key and payload. Only publication delivers the answer.\n")
@@ -2450,6 +2451,8 @@ class AssistantComposite:
             reply_set=reply_set,
             defer_tag_filing=configured_primary and not ledger_ready, desk_binding=self.owed.binding,
             owed_flags=promises.fields(msg),
+            owes_supported=(self.config.direct_primary
+                            and (msg.get("_auth_context") or {}).get("assistant_owes_v1") is True),
             owed_authorize=lambda conn: self.owed.authorize(conn,msg.get("_auth_context") or {},True),
             public_home=self.config.name == primary_assistant_name(),
             publication_ledger=self.thread_ledger if primary else None,

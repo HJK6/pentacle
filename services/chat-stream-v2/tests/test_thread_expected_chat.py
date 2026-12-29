@@ -145,6 +145,15 @@ def test_a_lead_changed_while_the_service_prepares_the_message(tmp_path, monkeyp
             assert sent.get("delivery") in (None, "not_landed") and inputs(h) == (0, 0)
             # Not landed is no answer: the repeat passes the check like a new message.
             assert (await send(h)).get("error_code") == "thread_chat_stale" and inputs(h) == (0, 0)
+            if kind == "photo":
+                # Only the verified cache entry survives, never a partial transfer.
+                root = h.comms.attachment_materializer.root
+                cached = root / f"{SHA}.png"
+                assert list(root.iterdir()) == [cached] and cached.read_bytes() == PNG
+                await lead(h, SEAT_B)
+                delivered = await send(h, key="current", attachments=PHOTO)
+                assert delivered.get("delivery") == "landed" and inputs(h) == (1, 0)
+                assert list(root.iterdir()) == [cached]
 
     _run(tmp_path, journey, front_desk=True)
 

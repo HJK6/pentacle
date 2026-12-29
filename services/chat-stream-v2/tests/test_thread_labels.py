@@ -183,6 +183,7 @@ async def answered_home(s):
         await enable(s.h)
         await cutoff(s.h)
         await rpc(s.h, "setting.set", name=tags.PROTECTED_HOME, value="on")
+        await rpc(s.h, "setting.set", name=tags.HOME_ROUTE, value="off")  # Desk-owned label.
         assert (await s.reader.rpc("send", stream_id=COMPOSITE_CHAT, msg_id="home", message="Synthetic words of home",
                                    thread_home_v2=True, protected_home_v1=True)).get("receipt_id")
         await s.h.composite._run_worker()

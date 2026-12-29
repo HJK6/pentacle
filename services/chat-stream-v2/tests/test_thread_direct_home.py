@@ -99,7 +99,8 @@ def test_home_direct_answer_after_reopen(tmp_path, monkeypatch, mobile_first, en
                     refused = await desk("assistant.classify", **decision, inputs={key: {"tags": ["idea"]}})
                     assert refused.get("error_code") == "assistant_classify_tags_invalid", refused
                     receipt = await desk("assistant.classify", **decision,
-                                         inputs={key: {"tags": ["thread:" + identity, "idea"]}})
+                                         inputs={key: {"tags": ["thread:" + identity, "idea"],
+                                                       "about_thread_ids": [], "answer": "leads"}})
                     assert receipt.get("status") == "committed", receipt
                 ack = dict(answer, request_id=answer["request_id"] + ":ack", publish_kind="status",
                            response_state="acknowledged", message="Checking")

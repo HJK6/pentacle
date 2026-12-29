@@ -4,14 +4,17 @@ Talk to **Zephyr**, the built-in assistant, in one chat. Ask a quick question,
 bring up a new idea or check on work in a [lane](web_work_lanes.md).
 When a decision needs your input, look in [Questions](typed_question_cards.md).
 
-- **Already chatting with your assistant?** [Set up automatic threads](#supplying-assistant-guidelines).
+- **Already chatting with your assistant?** [Check automatic threads](#supplying-assistant-guidelines).
 - **First installation?** Complete [Quick start](../README.md#quick-start) through step 1, then [connect the assistant](#bootstrap-your-own-assistant).
 - **Prefer to choose an agent yourself?** [Start a thread manually](thread-ledger.md#start-one-yourself). You can skip assistant setup.
 
 ## Supplying assistant guidelines
 
-Automatic threads are optional. The owner enables them for a working assistant.
-Your provider, model access, approvals and limits still apply. Leave the
+An assistant checks each message for matching threads by default. The service
+provides subject rules with `pending-replies` even when file guidelines are off.
+Use steps 1 and 4 to supply and verify additional guidelines. The owner can
+check routing and the planner in steps 2 and 3. Provider access, approvals
+and limits still apply. Leave the
 primary assistant’s [strict publication](reference/assistant.md#direct-replies-and-strict-publication) on.
 
 ### 1. Point the daemon at the instructions
@@ -28,16 +31,18 @@ files committed on `main` and set `PENTACLE_MEMORY_ROOT` to the same directory.
 For a plain directory, leave `PENTACLE_MEMORY_ROOT` unset. It can supply
 guidelines but the daemon cannot file spec changes from it.
 
-Before enabling delivery, check that both files in each list exist. If your
+Check that both files in each list exist. If your
 installation predates private templates, set `AGENT_ORCH_MEMORY_REPO` in the
 owner's shell as well. From the installed checkout, run
 `bin/pentacle update --install-rules` to create the missing templates.
 Review any difference it reports before proceeding.
 
 Set the [ordered file lists](reference/assistant.md#guideline-delivery) in the daemon environment.
-Set `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1` and restart the daemon with
-its existing stores and assistant binding. This switch delivers instructions.
-It does not create an assistant or advisor.
+Restart the daemon with its existing stores and assistant binding.
+A bound desk and its advisor receive the verified rules automatically,
+including after an upgrade. An explicit `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0`
+keeps delivery off. Remove it to use the default. This does not create an
+assistant or advisor.
 
 ### 2. Check your installation
 
@@ -61,17 +66,25 @@ The list includes `thread` and is marked retired. Tag kinds, required tags, appe
 filing and requests are [fixed settings](reference/thread-ledger.md#thread-settings).
 Save your other current settings so you can restore them.
 
-### 3. Enable automatic threads
+### 3. Check automatic threads
 
-Use the same operator shell. Run these three commands in order.
+Fresh installations and updates use `on`, `on`, `reply` and `on` respectively
+when a setting has no saved value. Each saved choice stays in effect, including
+`off`. An invalid value disables that setting. To keep a feature off through
+an update, explicitly save `off` before upgrading. Home routing applies only
+to an enrolled [protected Home](reference/thread-ledger.md#hand-a-home-message-to-its-threads-lead).
+Changing a mode does not resend old messages.
 
 ```sh
-agent-orch thread-ledger setting set thread.first_reply_enforcement on
-agent-orch thread-ledger setting set thread.delivery.lead.mode on
-agent-orch thread-ledger setting set thread.lead.publish.mode reply
+agent-orch thread-ledger setting get thread.first_reply_enforcement
+agent-orch thread-ledger setting get thread.delivery.lead.mode
+agent-orch thread-ledger setting get thread.lead.publish.mode
+agent-orch thread-ledger setting get thread.home.route.mode
 ```
 
-Check which planner the assistant will request.
+Without a saved [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner),
+the service looks for a local Claude launcher first, then Codex with Astra.
+Check the selected profile and make sure that provider is signed in.
 
 ```sh
 agent-orch thread-ledger setting get thread.new_idea.planner
@@ -105,19 +118,48 @@ Check that the planner speaks and the question leaves the thread count unchanged
 ### Turn it off
 
 Tell the assistant to stop opening threads automatically. Reopen the operator shell
-as in step 2. To return to the default modes, run the following in order.
+as in step 2. Settle any outstanding replies. If Home discussions are
+enforced, disable them before disabling first-reply enforcement. To turn
+off all four modes, run the following commands in order.
 
 ```sh
+agent-orch thread-ledger setting set thread.home.route.mode off
 agent-orch thread-ledger setting set thread.first_reply_enforcement off
 agent-orch thread-ledger setting set thread.lead.publish.mode off
 agent-orch thread-ledger setting set thread.delivery.lead.mode off
 ```
 
-Restore any settings that differed from these defaults, including the previous
-planner choice. Close the shell.
+For a rollback, restore the saved choices from step 2, including the planner.
+Close the shell.
 Set `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0` and restart the daemon to stop
 future deliveries. The switch cannot erase instructions a running agent already received.
 You can still use **New thread** with the [manual prerequisites](thread-ledger.md#start-one-yourself).
+
+## Service defaults
+
+These defaults apply to new installations and upgrades. An explicit
+choice for one of these features takes precedence.
+
+- The front desk names a [thread](reference/thread-ledger.md) for each new start, including scheduled starts, or gives a reason with `--no-thread`. Existing schedules still run.
+- The [close check](reference/thread-ledger.md#the-desks-review-and-the-close-check) stays off by default. [Rolling review](reference/thread-ledger.md#rolling-review-cutover) needs that check and its other prerequisites.
+- [Fleet checks](../services/chat-stream-v2/deploy/fleet-checks.md) start when a desk is bound. To stop them, run `agent-orch heartbeat check-remove fleet`.
+- [Plan cards](typed_question_cards.md#plans) are available by default. Set `PENTACLE_PLAN_CARDS=0` in the daemon environment to stop new ones.
+- [Version 2 reports](report_assets.md#version-2) are enabled by default. Older readers receive version 1.
+
+With a bound desk, the service also delivers [verified guidelines](#supplying-assistant-guidelines)
+and [ordinary error alerts](contracts/error-alerts-v1.md#facts-and-delivery).
+Muted alerts stay muted. With the digest enabled, [held messages](front_desk_wake_reduction.md)
+can arrive the next time the desk wakes. Their original deadline still applies.
+
+When the primary desk sends a final prose reply to an operator message,
+the updated CLI requires a [follow-up choice](assistant-owed-items.md#legacy-due-delivery-and-switch)
+unless you use direct promise posts. Older clients can still reply.
+
+[Video uploads](../services/chat-stream-v2/README.md#videos-in-chat)
+need a bound desk, `ffmpeg` and `ffprobe` by default. Size and free space limits still apply.
+
+[Automatic desk recovery](reference/assistant.md#automatic-restore-of-the-bound-seat)
+remains off by default. It supports eligible Claude desks only. Restart a Codex desk by hand.
 
 ## Bootstrap your own assistant
 
@@ -198,8 +240,8 @@ The machine-readable receipt separates `composite_stream_id` (`local:assistant`)
 # Load shared instructions before private preferences.
 export PENTACLE_ASSISTANT_GUIDELINES_FRONT_DESK_FILES=agents/assistant_baseline.md:agents/private/desk.md
 export PENTACLE_ASSISTANT_GUIDELINES_ADVISOR_FILES=agents/assistant_authority_baseline.md:agents/private/advisor.md
-# Uncomment the next line only if you want guideline delivery.
-# export PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1
+# To opt out of automatic delivery, uncomment this line.
+# export PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0
 # Repeat the exact daemon command above with unchanged stores/registry.
 # In a separate shell, repeat the bootstrap invocation above using
 # --readback in place of --dry-run. It is read-only and checks exact binding,

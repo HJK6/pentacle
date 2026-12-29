@@ -1,7 +1,9 @@
 # Fleet checks
 
 Fleet checks are cheap, configurable passes that run on the desk heartbeat's existing 30-second wake. They
-use no model, spawn nothing, and change no lane, item or resolver row. Every check ships with mode `off`.
+use no model, spawn nothing, and change no lane, item or resolver row. The `fleet` check defaults
+to `on` and waits for a bound desk before running. The separate `guidance` check defaults to `off`.
+Upgrades keep saved modes, including `observe` and `off`. A damaged mode disables that check.
 
 ## Settings
 
@@ -27,8 +29,9 @@ agent-orch heartbeat checks
 agent-orch heartbeat check-remove fleet
 ```
 
-A malformed value or an unknown key is refused and nothing is written. `check-remove` deletes the key's
-override so it reads as the default off. Its state, cursor and evidence stay. `heartbeat checks` shows each
+A malformed value or an unknown key is refused and nothing is written. `check-remove` stops the check
+and resets the interval. For `fleet` it saves `off` so a restart cannot switch it back on.
+Its state, cursor and evidence stay. `heartbeat checks` shows each
 key's mode, source (`default` or `override`), last and next evaluation, outstanding reason, failure count,
 last error, cursor and the latest evidence. Both verbs are limited to the operator and the desk; the read is
 lock-free.

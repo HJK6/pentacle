@@ -215,7 +215,15 @@ def validate(conn, stream, key, entry, spec, previous):
     elif kind == "direct_action" and set(decision) == {"kind", "reason"}:
         _line(decision["reason"])
     elif kind == "continue" and set(decision) == {"kind", "reference"}:
-        _reference(conn, stream, key, decision["reference"])
+        reference = decision["reference"]
+        _reference(conn, stream, key, reference)
+        if reference.startswith("thread:"):
+            from thread_home_route import ids_of
+            associations = entry.get("about_thread_ids")
+            if associations is None:
+                associations = ids_of(conn, stream, key)
+            if reference.removeprefix("thread:") not in associations:
+                raise ValueError("assistant_mark_thread_mismatch: include the continued thread in about_thread_ids")
     elif decision != {"kind": "no_action"}:
         raise ValueError("home_decision_invalid")
     entry["home_decision"] = decision
@@ -363,8 +371,10 @@ def sync(conn, stream, entries):
         if not decision:
             continue
         if decision["kind"] != "new_discussion":
-            conn.execute("""DELETE FROM v2_home_discussions WHERE stream_id=? AND input_id=?
-                AND claimed_at IS NULL AND stopped IS NULL""", (stream, key))
+            if conn.execute("""DELETE FROM v2_home_discussions WHERE stream_id=? AND input_id=?
+                    AND claimed_at IS NULL AND stopped IS NULL""", (stream, key)).rowcount:
+                import thread_home_route
+                thread_home_route.withdraw_issue_posts(conn, stream, key)
             continue
         token = hashlib.sha256(json.dumps([stream, key]).encode()).hexdigest()
         conn.execute(f"""INSERT INTO v2_home_discussions(stream_id,input_id,dispatch_id,send_key,mode)
@@ -374,10 +384,10 @@ def sync(conn, stream, entries):
 
 
 def _answer(conn, row):
-    """Only the first final in the proven input's own uninterrupted transcript."""
+    """Credit the opening only when it is the sole human input to the first final."""
     import thread_filing
     from thread_turn_boundary import input_window
-    from thread_native import body_hash
+    from thread_native import body_hash, _machine_input
     proven = _confirmed(conn, row)
     if not proven or proven[0]["receipt_id"] != row["receipt_id"] or not _ready(conn, row):
         return None
@@ -399,7 +409,9 @@ def _answer(conn, row):
         return None
     final = json.loads(candidate["event_json"])
     window = input_window(conn, row["target"], row["birth"], final=candidate)
-    if not window or [r["event_id"] for r in window[0]] != [event["event_id"]]:
+    if not window or window[0][0]["event_id"] != event["event_id"]:
+        return None
+    if any(not _machine_input(conn, json.loads(r["event_json"]), r["event_id"]) for r in window[0][1:]):
         return None
     if final["raw"].get("source_session_identity") != transcript or not final.get("text", "").strip():
         return None
@@ -682,6 +694,20 @@ def lookup(conn, stream, actor, generation, dispatch):
                     failure=row["failure"])
         command = (f"agent-orch assistant open-discussion --dispatch-id {dispatch} "
                    f"--expected-revision {saved['revision']}")
+        if missing == "acknowledgment":
+            import thread_home_route
+            from assistant_thread_origins import _accessible
+            about = thread_home_route.ids_of(conn, stream, row["input_id"])
+            for identity in about:
+                if (not _accessible(conn, stream, identity)
+                        or thread_home_route.issue_answered(conn, stream, row["input_id"], identity)):
+                    continue
+                thread = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
+                assigned = thread_home_route.has_issue_post(conn, stream, row["input_id"], identity)
+                item.setdefault("acknowledge_threads" if assigned else "answer_here_threads", []).append(thread["title"])
+            if item.get("answer_here_threads"):
+                item["instruction"] = ("Answer the parts for answer_here_threads yourself in the acknowledgment. "
+                                       "Do not promise a lead reply for those threads.")
         if missing == "linked_final":
             item["final_message"] = _answer(conn, row)
         elif missing == "opening" and _confirmed(conn, row):

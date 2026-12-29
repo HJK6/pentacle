@@ -403,7 +403,7 @@ class AssetStore:
         body = validate_asset_payload(content_type, body)
         new = review.document(dict(content_type=content_type, body=body))
         if new:
-            if os.environ.get("PENTACLE_REPORT_SCHEMA_2") != "1":
+            if os.environ.get("PENTACLE_REPORT_SCHEMA_2", "1") != "1":
                 raise review.ReviewError("report_schema_off")
             review.project(new)
         normalized_tags = normalize_tags(tags)

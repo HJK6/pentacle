@@ -145,7 +145,8 @@ async def connected(h):
 async def test_request_fields_and_first_refusal(tmp_path):
     async with daemon(tmp_path) as h, connected(h) as request:
         settings = await h.ledger.request("setting.get", {"name": MODE}, OPERATOR)
-        assert settings["value"] == "off"
+        assert settings["value"] == "reply"
+        await mode(h, "off")
         for invalid in ["on", "", 1]:
             with pytest.raises(ValueError, match="^thread_setting_invalid$"):
                 await mode(h, invalid)

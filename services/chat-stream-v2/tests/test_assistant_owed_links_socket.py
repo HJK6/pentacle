@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import threading
+import pytest
 
 from smoke.test_assistant_owed_socket import eventually
 from test_assistant_batched_replies import (COMPOSITE, GOAL, ack_args, classify_args, daemon, enable_enforcement,
@@ -21,6 +22,13 @@ def observe(root, *specs, status="in_progress"):
                       "observation": {"quality": "fresh", "observed_at": "2026-12-16T00:00:00Z", "error": None}}
             conn.execute("INSERT OR REPLACE INTO v2_work_item_observations VALUES (?,?)",
                          (spec, json.dumps({"member": member, "last_good": {"status": status}, "source_hash": "h"})))
+
+
+def land_classified(state, root, cli, name, *, none_reason=None):
+    dispatch = land(state, root, name)
+    tags = {"tags": ["none"], "none_reason": none_reason} if none_reason else {"tags": [GOAL, "issue"]}
+    cli(*classify_args(dispatch, "pass-" + name, {name: tags}))
+    return dispatch
 
 
 def final_args(dispatch, head, *extra):
@@ -109,7 +117,7 @@ def test_concurrent_arrival_keeps_its_own_pass(tmp_path):
 def test_synthetic_result_reaches_the_bound_desk_once(tmp_path):
     with daemon(tmp_path, extra_env=LINKS, owes_required=False) as (state, cli):
         enable_strict_tags(cli)
-        d1 = land(state, tmp_path, "R1")
+        d1 = land_classified(state, tmp_path, cli, "R1")
         observe(tmp_path, GUIDE, TEXTING)
         oid = cli(*final_args(d1, "R1", "--owes", "Kerri guide and texting", "--owes-spec", GUIDE, "--owes-spec", TEXTING))["owed_id"]
         observe(tmp_path, GUIDE, status="completed")
@@ -129,7 +137,7 @@ def test_synthetic_result_reaches_the_bound_desk_once(tmp_path):
 
 def test_ledger_outage_still_records_links_with_the_publication(tmp_path):
     with daemon(tmp_path, extra_env=LINKS, owes_required=False, ledger_fail=True) as (state, cli):
-        d1 = land(state, tmp_path, "L1")
+        d1 = land_classified(state, tmp_path, cli, "L1", none_reason="No work lane applies")
         result = cli("assistant", "publish", "--request-id", "publish:" + d1, "--composite-stream-id", COMPOSITE,
                      "--dispatch-id", d1, "--reply-to-message-id", "L1", "--publish-kind", "prose", "--response-state", "final",
                      "--message", "Working on it", "--owes", "result", "--owes-spec", GUIDE, "--owes-shipped", TEXTING,
@@ -141,7 +149,7 @@ def test_ledger_outage_still_records_links_with_the_publication(tmp_path):
 def test_relink_and_queue_through_the_command_line(tmp_path):
     with daemon(tmp_path, extra_env=LINKS, owes_required=False) as (state, cli):
         enable_strict_tags(cli)
-        d1 = land(state, tmp_path, "Q1")
+        d1 = land_classified(state, tmp_path, cli, "Q1")
         observe(tmp_path, GUIDE, TEXTING)
         oid = cli(*final_args(d1, "Q1", "--owes", "Kerri guide", "--owes-spec", GUIDE))["owed_id"]
         relinked = cli("assistant", "owed", "relink", oid, "--composite-stream-id", COMPOSITE, "--add-spec-id", TEXTING,
@@ -150,3 +158,19 @@ def test_relink_and_queue_through_the_command_line(tmp_path):
         queue = cli("assistant", "owed", "queue", "--composite-stream-id", COMPOSITE)
         assert {row["spec_id"] for row in queue["rows"]} >= {GUIDE, TEXTING}
         assert [p["owed_id"] for p in queue["promises"]] == [oid]
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["fresh", "upgrade"])
+def test_default_requires_disposition_from_current_cli(tmp_path, upgrade):
+    if upgrade:
+        with daemon(tmp_path, owes_required=False, extra_env={"PENTACLE_ASSISTANT_OWES_REQUIRED": "0"}) as (state, cli):
+            first = final_args(land_classified(state, tmp_path, cli, "first"), "first")
+            original = cli(*first)
+    with daemon(tmp_path, owes_required=False) as (state, cli):
+        if upgrade:
+            replay = cli(*first)
+            assert replay["duplicate"] and replay["event_id"] == original["event_id"]
+        args = final_args(land_classified(state, tmp_path, cli, "next"), "next")
+        refusal = cli(*args, expected=1)
+        assert refusal["error_code"] == "assistant_publish_owes_required"
+        assert cli(*args, "--owes", "none")["owed_id"] is None

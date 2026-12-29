@@ -154,7 +154,16 @@ class WorkLaneEpisodesStoreMixin:
     async def reconcile_work_lane_episodes(self, sink: LaneEpisodeSink | None, *,
                                            now_iso: str | None = None,
                                            question_specs: frozenset[str] | None = None,
-                                           goal_questions: frozenset[str] | None = None) -> None:
+                                           goal_questions: frozenset[str] | None = None,
+                                           gap_breaks: set[str] | None = None,
+                                           interrupt_only: bool = False) -> None:
+        if interrupt_only:
+            # Emit-only passes reset interrupted timers without evaluating the inventory.
+            if gap_breaks:
+                from work_unattended import interrupt_gaps
+                await self.submit(lambda conn: interrupt_gaps(conn, self, gap_breaks))
+            return
+
         from store_work_index import effective_membership_ids_conn
         from store_work_lanes import _now, work_lane_rows_conn
         stamp = now_iso or _now()
@@ -164,6 +173,16 @@ class WorkLaneEpisodesStoreMixin:
         def evaluate(conn):
             # Publish this process-local snapshot on the same writer as the input fence.
             self._tracking_question_specs = None
+            interrupted = set()
+
+            def take_breaks():
+                # The event loop only adds to this set during a reconcile. Consume
+                # edges with the writer snapshot, leaving later events for the next pass.
+                if gap_breaks:
+                    interrupted.update(gap_breaks)
+                    gap_breaks.difference_update(interrupted)
+                return interrupted
+
             with store_call_diag.episode_phase(phases, "begin_wait"):
                 conn.execute("BEGIN IMMEDIATE")
             try:
@@ -176,14 +195,19 @@ class WorkLaneEpisodesStoreMixin:
                 open_episode_lanes = {lane_id for lane_id, _ in open_episodes}
                 import work_item_tracking as tracking
                 per_item = tracking.activate(conn, stamp)
-                snapshot = effective_membership_ids_conn(conn) if per_item else None
+                snapshot = effective_membership_ids_conn(conn)
                 # Each observation is decoded once in this transaction and dropped with it.
                 decoded = {} if per_item else None
                 with store_call_diag.episode_phase(phases, "lane_rows_inclusive"):
-                    lanes = work_lane_rows_conn(conn, include_done=True, activity_inputs=per_item,
+                    lanes = work_lane_rows_conn(conn, include_done=True, activity_inputs=per_item, attendance_inputs=True,
                                                 ids_snapshot=snapshot,
                                                 external_config=getattr(self, "external_work_config", None),
                                                 episode_phases=phases, decoded=decoded)
+                from work_unattended import assignment_gaps
+                timers = {}
+                assignment_gaps(conn, self, tracking.epoch(now_iso or _now()), snapshot=snapshot,
+                                persist=True, timers=timers, take_breaks=take_breaks,
+                                seats=lanes[0]["_attendance_rows"] if lanes else None)
                 if per_item:
                     with store_call_diag.episode_phase(phases, "item_tracking_inclusive"):
                         tracking.reconcile(conn, lanes, stamp, getattr(self, "tracking_repeat_seconds", None),
@@ -235,9 +259,12 @@ class WorkLaneEpisodesStoreMixin:
                            "WHERE emitted_ref IS NULL AND kind NOT IN ('stale','lead_lost') "
                            "AND (?=0 OR kind!='status_behind') ORDER BY lane_id,kind,sequence", (per_item,))]
                 conn.commit()
+                self._assignment_timers = timers
                 self._tracking_question_specs = question_specs
                 return pending
             except BaseException:
+                if gap_breaks is not None:
+                    gap_breaks.update(interrupted)
                 conn.rollback()
                 raise
 

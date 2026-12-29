@@ -987,12 +987,13 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
                                     snapshot=ids_snapshot if reuse else None,
                                     decoded=snapshot["members"] if reuse else None,
                                     decoded_ids=set(named) if reuse else None), False
-    from work_attendance import attendance_desk_conn, attendance_rows_conn
+    from work_attendance import attendance_desk_conn
     try:
         desk = attendance_desk_conn(conn)
     except ValueError:
         desk = False  # A corrupt binding cannot identify a potential desk seat.
-    attendance = {seat["stream_id"]: seat for seat in attendance_rows_conn(conn)} if attendance_inputs and lanes else {}
+    from work_activity import focus_rows
+    attendance = focus_rows(conn, snapshot, desk) if attendance_inputs and lanes else {}
     for lane in lanes:
         lane["_attendance_desk"] = desk
         if attendance_inputs:
@@ -1359,11 +1360,13 @@ class _WorkLanesStoreMixin:
         if due is False:
             return {"completed": [], "settled": [], "reopened": [], "resumed": []}
 
+        retired = []
+
         def _op(conn, *, allow_completion=True):
             conn.execute("BEGIN IMMEDIATE")
             try:
                 result = _reconcile_lane_lifecycle_conn(
-                    conn, allow_completion=allow_completion, external_config=getattr(self, "external_work_config", None),
+                    conn, allow_completion=allow_completion, retired=retired, external_config=getattr(self, "external_work_config", None),
                     activity_reader=getattr(self, "lane_presence_reader", None),
                     capture_age_reader=getattr(self, "lane_capture_age_reader", None))
                 conn.commit()
@@ -1372,7 +1375,12 @@ class _WorkLanesStoreMixin:
                 conn.rollback()
                 raise
         from lane_publication import ordered
-        return await self.submit(ordered(self, _op, automatic=True))
+        result = await self.submit(ordered(self, _op, automatic=True))
+        refresh = getattr(self, "lane_assignment_retired", None)
+        if refresh:
+            for stream, generation, old in retired:
+                refresh(stream, generation, old)
+        return result
 
     async def lane_id_for(self, adoption_key: str, composite_stream_id: str) -> str:
         """The lane id a new adopt of ``adoption_key`` would assign; writes nothing."""
@@ -1495,7 +1503,8 @@ def _presence_snapshot(reader, capture_age_reader=None):
             max_age = capture_age_reader(observed)
         else:
             max_age = PresenceConfig.from_env().capture_rotation_age_s(
-                len(observed), ReconcileConfig.from_env().interval_s)
+                sum(row.get("provider") != "composite" for row in observed),
+                ReconcileConfig.from_env().interval_s)
         return rows, time.time(), max_age
     except _ACTIVITY_READ_ERRORS:
         return False
@@ -1512,21 +1521,32 @@ class _LaneActivitySnapshot:
         self.claims = None
         self.presence = presence
 
+    def seats(self):
+        if not hasattr(self, "_seats"):
+            from work_activity import focus_rows
+            from work_attendance import attendance_desk_conn
+            snapshot = getattr(self, "snapshot", None) or effective_membership_ids_conn(self.conn)
+            self._seats = focus_rows(self.conn, snapshot, attendance_desk_conn(self.conn))
+        return self._seats
+
     def _assignments(self, *, automatic):
         from store_specs import effective_assignment
-        from work_attendance import attendance_desk_conn, attendance_rows_conn, item_seat
-
         if automatic not in self.assignments:
-            desk = attendance_desk_conn(self.conn) if automatic else None
+            from work_activity import draining
+            guards = {} if automatic else draining(self.conn)
             grouped = {}
-            for row in attendance_rows_conn(self.conn):
-                if automatic:
-                    if (not item_seat(row, row["stream_id"], desk) or row["pane_status"] == "pane_dead"
-                            or row["offline_since_ts"] is not None):
-                        continue
-                assigned = effective_assignment(row) if row["provider"] != "composite" else None
-                if assigned:
-                    grouped.setdefault(assigned, []).append(row)
+            for row in self.seats().values():
+                focus = row["_focus"]
+                keys = set()
+                if automatic and focus:
+                    keys.update([focus.item] if focus.item else focus.possible)
+                if not automatic and row["provider"] != "composite":
+                    # Keep execution fences even while terminal cleanup is running.
+                    keys.add(effective_assignment(row))
+                    keys.update(guards.get(row["session_generation"], ()))
+                    keys.discard(None)
+                for key in keys:
+                    grouped.setdefault(key, []).append(row)
             self.assignments[automatic] = grouped
         return self.assignments[automatic]
 
@@ -1559,6 +1579,7 @@ class _LaneActivitySnapshot:
         blocking = {"working", "queued"} if drain else {"working"}
         working_specs = {row["spec_id"] for row in packets if row["state"] in blocking}
         has_seats = False
+        missing_capture = local_work = False
         try:
             if drain:
                 from lane_execution import pending_specs
@@ -1580,6 +1601,26 @@ class _LaneActivitySnapshot:
                             continue
                         return False, (), (), "presence"
                     observed = live.get(row["stream_id"])
+                    if automatic:
+                        # A dead pane for this generation is conclusive even if its last capture was busy.
+                        if (observed and observed.get("session_generation") == generation
+                                and observed.get("pane_status") == "pane_dead"):
+                            continue
+                        from work_activity import observed_work
+                        busy = observed_work(row, observed, now, max_age)
+                        if busy is None:
+                            missing_capture = True
+                            continue
+                        focus = row["_focus"]
+                        if not focus.item and focus.lane != lane["lane_id"]:
+                            # An ambiguous worker can prevent a false pause, never wake a lane.
+                            has_seats |= busy
+                            continue
+                        has_seats |= busy or bool(focus.item and row.get("assigned_spec_id"))
+                        if busy:
+                            local_work = True
+                            working_specs.add(identity)
+                        continue
                     if not observed or observed.get("session_generation") != generation:
                         if disconnected:
                             continue
@@ -1600,6 +1641,9 @@ class _LaneActivitySnapshot:
         except _ACTIVITY_READ_ERRORS:
             return False, (), (), "assignment_or_presence"
         working_packets = tuple(sorted(row["tag"] for row in packets if row["state"] in blocking))
+        # One verified agent suffices. Preserve the external-only rule when local inputs are missing.
+        if missing_capture and not local_work:
+            return False, (), (), "presence"
         return bool(has_seats or packets), tuple(sorted(working_specs)), working_packets, None
 
 
@@ -2221,7 +2265,7 @@ def repair_duplicate_lane_leads(conn):
                       expected=lane["version"], payload={"lead": None, "duplicate_lead_kept_on": keep}, stamp=stamp)
 
 
-def _lifecycle_lane_rows_conn(conn, external_config=None) -> list[dict[str, Any]]:
+def _lifecycle_lane_rows_conn(conn, external_config=None, *, activity=None) -> list[dict[str, Any]]:
     """Every product lane that is not done, with just the inputs the lifecycle rule needs.
 
     Lighter than ``work_lane_rows_conn``: only membership, goals and index
@@ -2233,6 +2277,8 @@ def _lifecycle_lane_rows_conn(conn, external_config=None) -> list[dict[str, Any]
         "SELECT * FROM v2_assistant_composite_lanes WHERE work_state!='done'")]
     named = [identity for lane in lanes for identity in effective_member_ids(conn, lane, ids_snapshot)]
     snapshot = effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot)
+    if activity is not None:
+        activity.snapshot = snapshot
     external, external_known = _activity_packets_conn(conn, external_config)
     for lane in lanes:
         lane.pop("hue_open_order", None)
@@ -2281,24 +2327,28 @@ def _lifecycle_change(lane: dict[str, Any], activity: _LaneActivitySnapshot) -> 
 
 def _lifecycle_would_change_conn(conn, external_config, presence) -> bool:
     """Read-only: does any lane have a transition due? Stops at the first."""
-    lanes = _lifecycle_lane_rows_conn(conn, external_config)
+    from work_activity import retire
     activity = _LaneActivitySnapshot(conn, None, presence=presence)
-    return any(_lifecycle_change(lane, activity) for lane in lanes)
+    lanes = _lifecycle_lane_rows_conn(conn, external_config, activity=activity)
+    return retire(activity, write=False) or any(_lifecycle_change(lane, activity) for lane in lanes)
 
 
 def _reconcile_lane_lifecycle_conn(conn, external_config=None, activity_reader=None, capture_age_reader=None,
-                                   *, allow_completion=True) -> dict[str, Any]:
+                                   *, allow_completion=True, retired=None) -> dict[str, Any]:
     stamp = _now()
     completed: list[str] = []
     settled: list[str] = []
     reopened: list[str] = []
     resumed: list[str] = []
+    from work_activity import retire
+    activity = _LaneActivitySnapshot(conn, activity_reader, capture_age_reader)
     try:
-        lanes = _lifecycle_lane_rows_conn(conn, external_config)
+        lanes = _lifecycle_lane_rows_conn(conn, external_config, activity=activity)
+        activity.seats()
     except _ACTIVITY_READ_ERRORS:
         # An unavailable membership read is not a known empty lane.
         return {"completed": completed, "settled": settled, "reopened": reopened, "resumed": resumed}
-    activity = _LaneActivitySnapshot(conn, activity_reader, capture_age_reader)
+    retire(activity, write=True, retired=retired)
     for lane in lanes:
         change = _lifecycle_change(lane, activity)
         if change == "complete" and allow_completion:

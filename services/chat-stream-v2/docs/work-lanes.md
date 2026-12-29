@@ -19,6 +19,7 @@ Clients send `capabilities.work_lanes_v1: true` in `hello`. Only such non-scoped
 - `state` is the stored lane state. The labels are In progress (`active`), Paused (`paused`), Blocked (`blocked`), Parked (`paused` with a `parked` record), and Done (`done`, in detail and history). Clients use the stored state and park record for the label. Lead qualification and activity are separate observations.
 - `lead` is null or `{stream_id, generation, qualifies, status, visibility, presence{online,working,capture_liveness,last_activity}, status_card{goal,active_step,update,eta_at,eta_set_at,updated_at}, eta_stale}`. When `eta_stale` is true, render "ETA stale" instead of `late Xm`.
 - `visible_chat` is `{stream_id, generation|null, kind: composite|session, available: open|history|unavailable}`.
+- Use `activity` for lane activity before looking at the lead, cached detail, goal letters or preview seats. Older services can omit it. The live inventory takes priority over a cached detail. Parked and paused lanes keep their own display.
 - `last_update` is `{update_id, kind, event_id, ts}` or null.
 
 ## List RPC
@@ -68,12 +69,18 @@ duplicate bindings are repaired by keeping the most recently updated open lane
 and recording each cleared binding in an event.
 
 Per refresh, the daemon first [completes finished lanes](#nonempty-lanes-goal-required-creation-automatic-completion-and-reopening).
-For pause and resume it uses the seats on unfinished members in `analysis` or
-`in_progress`, excluding durably disconnected seats, plus current nonterminal
-external packets. Any of this presence keeps a lane active, including an
-idle seat or a queued packet. A paused, unparked lane resumes on verified
-working activity in that set (`work_started`). An active lane pauses when the
-set is certainly empty (`work_stopped`). Unknown data holds the current state.
+For pause and resume, count fresh work by an agent on an explicitly attached
+or assigned item in `analysis` or `in_progress`. Include background work and
+helpers across accounts. A child counts for its own work. A current scoped
+review takes priority over the assignment. Otherwise prefer a valid assignment,
+then a single eligible item. If several possible items share a lane, count that
+lane once and leave the item counts alone. Ambiguous work across lanes cannot
+wake any of them or prove the lane is empty.
+
+An idle assigned agent or a queued external packet still provides presence.
+A paused, unparked lane resumes on verified work by an agent or an external
+packet (`work_started`). An active lane pauses only when presence is certainly
+absent (`work_stopped`). An incomplete read alone cannot change the state.
 These steps leave parked and blocked lanes alone. An exact lane lead contributes
 when it is on a member. The lane lead slot by itself contributes no presence.
 
@@ -726,6 +733,9 @@ or seats left on stopped items. Legacy lanes stored as paused with reason
   - The *effective* assignment is the persisted value. An explicit unassignment (stored as an empty value) is none. For a legacy row (NULL) with a single spec it is that spec; a multi-spec legacy row has none.
   - New commissions persist the assignment they resolved. Handoff, resume and host transfer carry it.
   - Store startup backfills open single-spec rows idempotently.
+  - A fresh completed or deprecated record clears the matching assignment. The daemon preserves its execution guard through cleanup until verified idle or closure.
+  - The fleet check and Atlas include a live planner for their assigned item. This leaves the lane lead, release authority and assignment permissions unchanged.
+- **Unclear assignments.** Run `pentacle doctor` for current busy agents with a missing or ambiguous item and the observed duration. The daemon tells the front desk on the first pass after three minutes of confirmed work, once per agent generation across restarts. A missing reading cannot trigger a notice. This check runs by default and never blocks work.
 - **New commissions.** A spawn from a token-verified agent stream that is not a handoff, resume, daemon fire or ruled release is a new commission. Seat operator elevation does not exempt it. Message text is never inspected.
   - It resolves its assignment from the first `--spec-id`, else from the source seat's effective assignment. Otherwise it is refused with `work_assignment_required`.
   - Lane membership and state are not execution permission.
@@ -1102,8 +1112,10 @@ Open, unparked lanes carry `activity`: `working`, `waiting_on_dot`, `waiting_on_
 
 ### Hourly item notices
 
-On a release-qualified deployment, `PENTACLE_ITEM_TRACKING_RELEASE=1` enables
-per-item tracking. Notices reach the current front desk after the condition qualifies.
+Per-item tracking is on by default. Set `PENTACLE_ITEM_TRACKING_RELEASE=0`
+to disable item notices and reminders for goals with only deprecated items.
+The service honors existing settings on upgrade. Notices reach the current
+front desk after the condition qualifies.
 An unchanged cause repeats from its last delivered notice at
 `WORK_ALERT_REPEAT_S` (default 3,600 seconds).
 

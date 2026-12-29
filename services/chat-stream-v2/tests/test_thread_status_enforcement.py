@@ -54,6 +54,9 @@ async def enable(h):
     from store_lifecycle_authority import front_desk_spec
     from thread_filing import ThreadLedgerFiling
 
+    # Start with desk-owned publications. Tests for lead notices enable delivery explicitly.
+    await h.store.put("thread.first_reply_enforcement", "off")
+    await h.store.put("thread.delivery.lead.mode", "off")
     h.store.lifecycle_front_desk = front_desk_spec(h.composite)
     await h.ledger.request("setting.set", {"name": "thread.filing.enabled", "value": "on"}, OPERATOR)
     filing = ThreadLedgerFiling(h.ledger)

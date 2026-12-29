@@ -782,7 +782,9 @@ def test_resume_seat_eligibility(tmp_path, role, pane, expected, working):
     run(body, str(tmp_path / 'seat.db'))
 
 
-def test_report_changes_detail_revision_and_opens_behind_episode(tmp_path):
+def test_report_changes_detail_revision_and_opens_behind_episode(tmp_path, monkeypatch):
+    # The legacy lane sink carries this notice only when per-item tracking is off.
+    monkeypatch.setenv("PENTACLE_ITEM_TRACKING_RELEASE", "0")
     from work_lanes_projection import project_lane
     from test_work_lane_episodes import RecordingSink
     root = tmp_path / 'memory'

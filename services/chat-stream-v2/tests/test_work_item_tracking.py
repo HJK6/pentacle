@@ -28,7 +28,7 @@ def isolated_config(monkeypatch, tmp_path):
     monkeypatch.setenv("PENTACLE_VOICE_MODE", "off")
     monkeypatch.setenv("WORK_ALERT_GRACE_S", "0")
     monkeypatch.delenv("PENTACLE_ITEM_TRACKING_CLEARANCE_SHA256", raising=False)
-    monkeypatch.delenv("PENTACLE_ITEM_TRACKING_RELEASE", raising=False)
+    monkeypatch.setenv("PENTACLE_ITEM_TRACKING_RELEASE", "0")
     monkeypatch.setattr("store_capacity_retry.load", lambda *_: None)
     monkeypatch.setattr(Store, "get", AsyncMock(return_value=None))
     monkeypatch.setattr(Store, "_strict_publication_state_conn", lambda *a, **k: {"enabled": False})
@@ -95,6 +95,32 @@ async def start(s):
     await seed_observations(s.store, [observed(FIRST),observed(SECOND)])
     await seed_reports(s.store,FIRST,SECOND)
     await drain(s)
+
+
+@pytest.mark.asyncio
+async def test_default_tracking_activates_once_and_respects_explicit_off(tmp_path, monkeypatch, isolated_config):
+    async with instance(tmp_path) as s:
+        await start(s)
+        assert not await notices(s)
+
+        async def activations():
+            return await s.store.submit(lambda c: [tuple(row) for row in c.execute(
+                "SELECT activated_at, basis FROM v2_item_tracking_activation")])
+
+        assert await activations() == []
+        monkeypatch.delenv("PENTACLE_ITEM_TRACKING_RELEASE")
+        await drain(s)
+        assert await dispatch(s) == 2
+        rows = await notices(s)
+        assert {r["meta"]["spec_id"] for r in rows} == {FIRST, SECOND}
+        assert all("unattended" in {cause["condition"] for cause in r["meta"]["tracking_causes"]}
+                   for r in rows)
+        activation, = await activations()
+        assert activation[1] == "expiry"
+        await drain(s)
+        assert await dispatch(s) == 0
+        assert await activations() == [activation]
+        assert len(await notices(s)) == 2
 
 
 @pytest.mark.asyncio

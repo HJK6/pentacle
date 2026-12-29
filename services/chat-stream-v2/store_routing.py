@@ -820,6 +820,33 @@ def direct_reply_commands(route):
     return ack, final
 
 
+CLASSIFICATION_INSTRUCTIONS = (
+    'Pipe one JSON object to classify_command, keyed by each pending input ID, e.g. {"ID":{"tags":["issue"]}}. '
+    "Resolve each subject separately before grouping. Check accessible discussions with agent-orch "
+    "thread-ledger thread list and thread show ID. Honor direct replies and saved marks. Keep the relevant "
+    "goal:<id> or lane:<id>, add issue for a defect and idea for a proposal, both when present. Reserve "
+    "management for running the assistant or fleet. Keep ambiguous inputs at the desk. Never guess a recipient. "
+    "Use only enabled tags. Outside Home use general_question alone for standalone knowledge questions, "
+    "none alone with none_reason when nothing fits, or thread:<id> for each matching thread. "
+    "Mark both established threads when both apply. Only select leads allowed to read the whole input. "
+    "Reuse an existing discussion. Only for a distinct new idea outside Home, run agent-orch thread-ledger "
+    "thread open --title TITLE before classification and include its tag. For that new thread acknowledge, "
+    "read agent-orch thread-ledger setting get thread.new_idea.planner --json, then use agent-orch spawn "
+    "--role planner --no-self-close-on-completion --thread ID "
+    "with that provider, model, effort and account if specified. Share only the idea. Bind the ready lead "
+    "with agent-orch thread-ledger thread lead set ID --stream STREAM before asking it to post. "
+    "In Home retain required_thread_tags as the sole thread tag. For marks_required include about_thread_ids "
+    "([] if none) and answer=leads. Use answer=desk with answer_reason only for operations, cross_lane_ruling "
+    "or lead_unreachable. For home_decisions_required include home_decision with kind continue (reference "
+    "thread:ID matching the association), direct_action (reason), no_action or new_discussion (title, "
+    "attachment_ids, whole=true or exact quotes of just the idea for mixed input). Keep existing associations. "
+    "For new_discussion, check pending-replies again, name acknowledge_threads in the acknowledgment, "
+    "then follow home_handoffs and use its exact linked final. "
+    "Skip delegated inputs. Verify landed copies in thread show or home-routes before claiming delivery. "
+    "Report unavailable planners or missing delivery and retain the follow-up. Do not send a second copy."
+)
+
+
 def pending_replies_command(stream_id, dispatch_id):
     return shlex.join(["agent-orch", "assistant", "pending-replies", "--composite-stream-id", stream_id,
                        "--dispatch-id", dispatch_id])
@@ -3321,6 +3348,7 @@ class _RoutingStoreMixin:
                     key = "classify:" + pending[0]["dispatch_id"]
                     if thread_reply_duty.returned(conn, stream_id, pending_ids[0]):
                         key += ":returned"
+                    base["classification_instructions"] = CLASSIFICATION_INSTRUCTIONS
                     base["classify_command"] = shlex.join([
                         "agent-orch", "assistant", "classify", "--composite-stream-id", stream_id,
                         "--dispatch-id", dispatch_id, "--request-id", key, "--inputs-json", "-"])
@@ -3476,6 +3504,7 @@ class _RoutingStoreMixin:
         defer_tag_filing: bool = False,
         desk_binding=None,
         owed_flags: dict | None = None,
+        owes_supported: bool = False,
         owed_authorize=None,
         public_home: bool = False,
         publication_ledger=None,
@@ -3610,7 +3639,7 @@ class _RoutingStoreMixin:
                 else:
                     stored.update(publication_effects(conn,stream_id,publication_key,saved_payload,
                         owed_flags or {},actor_stream_id,actor_generation,duplicate=stored.get("duplicate",False),
-                        primary=public_home))
+                        primary=public_home, owes_supported=owes_supported))
                 if thread_tags_enabled:
                     from thread_lead_delivery import first_tags
                     with first_tags(conn, stream_id):

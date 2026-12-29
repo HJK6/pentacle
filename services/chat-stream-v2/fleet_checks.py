@@ -29,7 +29,7 @@ from store_routing import _insert_outbound_notice_conn
 from store_work_lanes import _session_conn
 from store_work_index import _decode_observations, _state_conn, effective_membership_ids_conn
 from thread_ledger import _actor_role
-from work_attendance import WORKING_STATUSES, attendance_ids, attendance_rows_conn, item_lead_live, item_seat
+from work_attendance import WORKING_STATUSES, attendance_ids, attendance_rows_conn, item_seat, reported_owner, seat_live
 from work_unattended import _epoch
 
 
@@ -46,7 +46,6 @@ EVIDENCE_KEEP = 500
 GAP_NOTICE, FAULT_NOTICE = tags.CHECK_NOTICE_KINDS
 GUARD_RELEASED = "fleet_gap_released"
 TRANSFER_DONE = ("committed", "complete", "cancelled", "failed", "expired")
-LEAD_ROLES = {"lead", "nexus"}
 CONFIG_ENV = "PENTACLE_FLEET_CHECKS_CONFIG"
 CLOCK_TIME = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 
@@ -117,14 +116,13 @@ def _live(row):
 
 
 def seat_facts(rows, desk, now):
-    """From seat rows: live lead or Nexus owners and uncertain ones per item, and items with a valid future ETA."""
+    """From seat rows: live and uncertain owners per item, and items with a valid future ETA."""
     owners, uncertain, seats, waits = {}, {}, {}, set()
     for row in rows:
         stream = row["stream_id"]
         if not item_seat(row, stream, desk):
             continue
-        lead = row.get("role") in LEAD_ROLES and row.get("pane_status") != "pane_dead"
-        live = item_lead_live(row)
+        live = seat_live(row)
         try:
             card = json.loads(row.get("status_card") or "{}")
         except ValueError:
@@ -132,7 +130,7 @@ def seat_facts(rows, desk, now):
         eta = _epoch(card.get("eta_at")) if isinstance(card, dict) else None
         for spec in attendance_ids(row):
             seats.setdefault(spec, []).append(stream)
-            if lead:
+            if row.get("pane_status") != "pane_dead" and reported_owner(row, spec):
                 (owners if live else uncertain).setdefault(spec, []).append(stream)
             if eta is not None and eta > now and _live(row):
                 waits.add(spec)
@@ -637,6 +635,8 @@ class FleetChecks:
         for key in tags.CHECK_KEYS:
             config = tags.check_settings(conn, key)
             if config["mode"] == "off":
+                continue
+            if key == "fleet" and config["mode"] == "on" and self.desk(conn) is None:
                 continue
             state = conn.execute("SELECT next_due_at,backoff_until FROM v2_fleet_check_state WHERE key=?", (key,)).fetchone()
             if state and state[1] and now < state[1]:

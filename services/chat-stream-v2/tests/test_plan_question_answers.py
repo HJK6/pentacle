@@ -452,18 +452,18 @@ async def test_only_authorized_withdrawal_needs_no_revision(tmp_path, plans, wit
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", ["1", "true", "ON", " yes "])
+@pytest.mark.parametrize("enabled", [None, "1", "true", "ON", " yes "])
 async def test_issuance_switch_never_disables_existing_enforcement(tmp_path, monkeypatch, plans, enabled):
     async with fixture(tmp_path, host="fixture") as env:
         notify = env[0]
         frame = live_request(env, plans)
-        for disabled in (None, "0", "false", "off", "unexpected"):
-            if disabled is None:
-                monkeypatch.delenv(FLAG)
-            else:
-                monkeypatch.setenv(FLAG, disabled)
+        for disabled in ("", "0", "false", "off", "unexpected"):
+            monkeypatch.setenv(FLAG, disabled)
             await refused(notify, frame, "plan_disabled")
-        monkeypatch.setenv(FLAG, enabled)
+        if enabled is None:
+            monkeypatch.delenv(FLAG)
+        else:
+            monkeypatch.setenv(FLAG, enabled)
         question = await issue(notify, frame)
         monkeypatch.setenv(FLAG, "off")
         await refused(notify, live_request(env, plans, qid="q-disabled"), "plan_disabled")

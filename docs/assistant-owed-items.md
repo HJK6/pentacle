@@ -238,7 +238,7 @@ feature reader and does not take the writer.
 
 Each outbox pass queues an overdue open item for the currently bound desk. The durable notice identity includes item, recipient and generation. Its guard retires stale recipients and closed items. Successful delivery records `due_notice_at`; tick also reconciles durable outbox completions if a process stopped before the delivery callback. With no binding, nothing is queued. These notices bypass the digest but retain normal outbox delivery safety.
 
-`PENTACLE_ASSISTANT_OWES_REQUIRED` defaults off. When enabled, a final prose reply to an operator-written dispatch must provide `--owes`. All batch members must be operator-written for this requirement. Desk dispatches, scoped or outside-assistant input, status acknowledgments, questions, other reply kinds and proactive notes do not trigger it. Other owed features work with the switch off. Existing-key retries are compared before this requirement is evaluated.
+With a bound desk and the updated CLI, a final prose reply to an operator-written dispatch needs `--owes none` or `--owes "label"`. This also applies after an upgrade. Older clients can still reply. The updated CLI advertises `assistant_owes_v1` during connection setup. Set `PENTACLE_ASSISTANT_OWES_REQUIRED=0` to pause this check or `1` to require it even for older clients. All batch members must be operator-written for this requirement. Desk dispatches, scoped or outside-assistant input, status acknowledgments, questions, other reply kinds and proactive notes do not trigger it. Other owed features work with the switch off. Existing-key retries are compared before this requirement is evaluated.
 
 ## Per-reminder follow-up
 
@@ -300,4 +300,4 @@ daemon for a group above 16 inputs across restart, an acknowledgment recovered
 once with links, partial finals, a concurrent arrival, a ledger outage and one
 synthetic result delivered to the bound desk.
 
-This source change does not enable the switch, create or change a live reminder or setting, publish guidelines, migrate live records or authorize deployment. The new tables are created empty on start. Rollback leaves the additive table unread and preserves all existing row shapes; disabling the switch removes its sole new mandatory-field refusal.
+The optional [work links](#legacy-work-links) setting controls the extra fields for classified promises. Turning it off leaves existing rows intact. The updated CLI’s [follow-up requirement](#legacy-due-delivery-and-switch) is separate.

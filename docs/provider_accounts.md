@@ -25,7 +25,7 @@ Set the daemon's `PENTACLE_MEMORY_ROOT` and each peer CLI's
 including a bundled `process/` folder. The surrounding checkout still counts.
 Outside it, the hook checks origin or, in its absence, all remotes. It follows
 local clones for up to three steps. Trees without remotes and separate memory
-clones are free. Shell writes and other providers are outside this check.
+clones are free. Claude shell calls are outside this check.
 
 The daemon reads `edit-gate.mode` beside its database on every call. An
 absent file means `observe`. Write `off` for immediate rollback. Use
@@ -44,6 +44,46 @@ Ship the matching CLI and helper release containing `tools/edit_gate.py`
 on every host. Relaunch old seats to pick up the settings. After a provider
 update, replay every launch route against a disposable daemon and verify
 file presence and call counts. A missing hook produces no calls.
+
+## Codex edit observations
+
+Each managed Codex launch supplies a session `PreToolUse` hook for
+`apply_patch` and `Bash`, including unified exec. It uses the same repository,
+memory and attendance checks described above. It always lets the tool run,
+even when Claude enforcement is enabled. The shared `off` setting stops
+recording. The launcher supplies the exact reviewed hash reported by Codex
+`hooks/list` for each session definition. Recheck those hashes when changing
+commands or provider versions. No settings are written to account homes.
+
+The unit is one attempted tool call, even for a patch spanning multiple files.
+The helper recognizes patch headers, literal shell output paths and common
+commands such as `tee`, `sed -i` and `cp`. It cannot establish whether a write
+succeeded. Quoting, complex shell control flow and substitutions can mislead
+it. Script internals, remote writes and later input to a running command can
+escape observation. The counts depend on successful hook and service calls.
+
+For a review window, read the retained `edit_gate` lines in `hourly.log`.
+The process counter `codex.would_refuse` counts calls with no item or only
+known items outside `in_progress`. Each such log entry includes a receipt.
+Check flagged calls against the seat's assignment and instructions. Put only
+confirmed legitimate receipts in a local file, one per line, then run from
+`services/chat-stream-v2`
+
+```sh
+python3 tools/count_codex_edits.py --legitimate reviewed.txt < hourly.log
+```
+
+The report counts distinct flags, confirmed legitimate calls among them and
+reviewed receipts missing from the input. A flag without a review is
+unclassified. Keep review notes and log files outside the repository.
+
+## Shell command protection
+
+A separate Codex Bash hook runs the same `tools/search_root_guard.py` as
+managed Claude accounts. It refuses searches rooted at the filesystem root,
+home or configured extra roots, and `plutil` extractions that overwrite their
+input. The helper supplies the same explanation to both clients. This check
+is independent of work status. Ship both helpers with the host release.
 
 ## Controls
 

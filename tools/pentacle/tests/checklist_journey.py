@@ -619,7 +619,8 @@ const {request} = require('playwright');
             "daemon.reachable", "daemon.commit", "daemon.process", "daemon.service", "web.reachable", "web.commit",
             "config.readable", "config.permissions", "providers.executables")}
         expected.update({"workspace.roots": "skip", "live.reply": "skip", "web.build": "ok",
-                         "web.reachable": "warn", "web.commit": "skip", "atlas.names": "skip"})
+                         "web.reachable": "warn", "web.commit": "skip", "atlas.names": "skip",
+                         "atlas.assignments": "skip"})
         cases = []
 
         def check(name, changes=None, env=None):

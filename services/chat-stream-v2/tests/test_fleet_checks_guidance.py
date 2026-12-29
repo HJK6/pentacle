@@ -25,6 +25,7 @@ async def start(h, mode):
     clock = Clock()
     feature = make(h, clock)
     await feature.initialize()
+    await put(h, "check.fleet.mode", "off")
     feature.retro = await guidance_tables(h)
     await put(h, "check.guidance.mode", mode)
     return feature, clock
@@ -323,6 +324,7 @@ def test_the_private_nine_oclock_anchor_holds_across_both_daylight_transitions(t
         clock = Clock(start_at.timestamp())
         feature = make(h, clock)
         await feature.initialize()
+        await put(h, "check.fleet.mode", "off")
         await put(h, "check.guidance.mode", "observe")
         assert await feature.fleet.tick() == []
         due = (await state(h, "guidance"))["next_due_at"]

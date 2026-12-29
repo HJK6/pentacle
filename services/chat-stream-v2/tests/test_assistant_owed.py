@@ -459,3 +459,14 @@ def test_due_rejects_stale_live_seat_without_rebind(tmp_path,replacement):
         await h.store.submit(replace_seat)
         assert await h.composite.owed.guard(row) is not None
     run(tmp_path,body)
+
+
+def test_older_client_can_still_answer_without_disposition(tmp_path, monkeypatch):
+    monkeypatch.delenv("PENTACLE_ASSISTANT_OWES_REQUIRED", raising=False)
+
+    async def body(h):
+        route = await h.route("legacy-input")
+        result = await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
+        assert result["owed_id"] is None
+
+    run(tmp_path, body)
