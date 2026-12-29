@@ -127,7 +127,7 @@ def wait_for_packet(root, input_id):
 def publish_args(dispatch, identity, body):
     return ["assistant", "publish", "--request-id", "publish:" + dispatch, "--composite-stream-id", COMPOSITE,
             "--dispatch-id", dispatch, "--reply-to-message-id", identity, "--publish-kind", "prose",
-            "--response-state", "final", "--message", body]
+            "--response-state", "final", "--message", body, "--owes", "none"]
 
 
 def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
@@ -137,6 +137,8 @@ def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
         return wire, wire.split("dispatch_id: ", 1)[1].splitlines()[0]
 
     with daemon(tmp_path) as (state, cli):
+        # Exercise the original tag-only protocol, including the missing-tag refusal.
+        cli("thread-ledger", "setting", "set", "thread.first_reply_enforcement", "off", "--json")
         wire, second = dispatch(state, "tagged")
         assert "--tag" in wire
         args = publish_args(second, "tagged", "Tagged final")
@@ -163,6 +165,7 @@ def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
 def test_text_publication_new_tags_and_reason_over_real_socket(tmp_path):
     with daemon(tmp_path) as (state, cli):
         cli("thread-ledger", "setting", "set", "thread.tags.required", "on", "--json")
+        cli("thread-ledger", "setting", "set", "thread.first_reply_enforcement", "off", "--json")
         for number, targets in enumerate((
             ["management"], ["idea"], ["issue"], ["issue", "goal:epic_example"], ["none"],
         )):

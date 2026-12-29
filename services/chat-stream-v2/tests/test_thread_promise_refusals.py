@@ -68,6 +68,12 @@ def test_home_rpc_refuses_combined_answer(tmp_path, monkeypatch, state):
                 denied, = await private_refusals(h)
                 assert "Private reply body" not in str(denied)
                 assert denied["recipient_stream_id"] == SEAT_A
+                lookup = await desk("assistant.pending-replies", dispatch_id=dispatch)
+                mark = {"tags": [lookup["required_thread_tags"][key]],
+                        "about_thread_ids": [], "answer": "leads"}
+                classified = await desk("assistant.classify", dispatch_id=dispatch, request_id="classify:" + dispatch,
+                                        inputs={key: mark})
+                assert classified.get("status") == "committed", classified
                 assert (await desk("assistant.publish", **answer)).get("event_id")
 
     _run(tmp_path, journey, front_desk=True)
@@ -213,7 +219,7 @@ def test_record_answer_refuses_combined_request(tmp_path, monkeypatch):
 
 def test_batch_refusal_is_atomic_and_plain_batch_still_answers(tmp_path):
     from test_assistant_batched_replies import (
-        COMPOSITE, GOAL, ack_args, daemon, enable_strict_tags, land, publication_count, query,
+        COMPOSITE, GOAL, ack_args, classify_args, daemon, enable_strict_tags, land, publication_count, query,
     )
 
     with daemon(tmp_path, extra_env={SWITCH: "1"}) as (state, cli):
@@ -230,6 +236,8 @@ def test_batch_refusal_is_atomic_and_plain_batch_still_answers(tmp_path):
         assert publication_count(tmp_path) == count
         assert not query(tmp_path, "SELECT 1 FROM v2_assistant_composite_routes WHERE answered_by_event_id IS NOT NULL")
         assert len(query(tmp_path, "SELECT 1 FROM v2_outbound_notices WHERE kind=?", (REFUSAL,))) == 1
+        inputs = {key: {"tags": [GOAL, "issue"]} for key in ("first", "second")}
+        assert cli(*classify_args(d1, "plain-pair", inputs))["status"] == "committed"
         plain = cli(*final)
         assert plain["type"] == "assistant.publish.ok"
         assert plain["owed_id"] is None
