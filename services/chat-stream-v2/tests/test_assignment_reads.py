@@ -619,6 +619,9 @@ async def test_assignment_finishes_during_strict_capture(tmp_path, monkeypatch, 
 @pytest.mark.parametrize('change', ['expiry', 'duplicate', 'identity', 'invalidate', 'config'])
 async def test_uncertain_assignment_waits_for_strict_capture(tmp_path, monkeypatch, change):
     r = await rig(tmp_path)
+    if change == 'expiry':
+        # Use an exact start so adding 600 then subtracting the start cannot round down.
+        monkeypatch.setattr(r.specs, '_monotonic', lambda: 100.0)
     queued = asyncio.Event()
     enqueue, probe = r.specs._request_capture, r.specs._probe_folders
 
