@@ -21,7 +21,8 @@ FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "be
           "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags", "ruling_message_id", "due_at",
           "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions", "spec", "source", "after",
           "filing_position", "places", "review", "show_first_message_id", "preview", "expected_review",
-          "next_check", "keep_open", "keep_open_until", "text", "replace", "reference", "prompt", "operation_id")
+          "next_check", "keep_open", "keep_open_until", "text", "replace", "reference", "prompt", "operation_id",
+          "operator_source", "final", "members")
 REPLACEMENT = ("host", "provider", "model", "effort", "account")
 
 
@@ -141,6 +142,12 @@ def register(subparsers, handler):
             command.add_argument("--expected-revision", help="Current revision from thread show")
             command.add_argument("--reason", help="Operator's cleanup reason")
             command.add_argument("--ruling-message-id", help="Original operator message authorizing desk cleanup")
+        if action == "finish":
+            command.add_argument("--operator-source", metavar="ID",
+                                 help="As its lead: the operator's message telling you to close this thread and yourself")
+            command.add_argument("--final", metavar="TEXT", help="Your last answer, required with --operator-source")
+            command.add_argument("--covers", dest="members", nargs=3, action="append", metavar=("KIND", "STREAM", "ID"),
+                                 help="A message this last answer settles, repeat for each")
         if action == "park":
             command.add_argument("--due-at", help="UTC return time for desk cleanup")
         if action == "show":
@@ -212,10 +219,13 @@ def register(subparsers, handler):
     for command in (read, answer):
         command.add_argument("thread_id")
         command.add_argument("original_request_id", help="Saved request ID from the assignment notice")
-        command.add_argument("--assignment-sequence", required=True, type=int, help="Sequence from the assignment notice")
+        command.add_argument("--assignment-sequence", required=command is read, type=int,
+                             help="Sequence from the assignment notice")
     read.add_argument("--limit", type=int, help="History entries per page (1 to 100)")
     read.add_argument("--after-key", type=_after_key, help="JSON next_key from the previous page")
-    answer.add_argument("--dispatch-id", required=True, help="Dispatch ID returned by read")
+    answer.add_argument("--dispatch-id", help="Dispatch ID returned by read")
+    answer.add_argument("--stream", help="As the desk, instead of the sequence and dispatch ID: the agent's chat that got "
+                        "this direct message, which passed to you when its thread was finished")
     answer.add_argument("--message", required=True, help="Final answer to the operator")
     answer.add_argument("--stay-active-reason", help="Why to keep a temporarily resumed thread active after the last answer")
     answer.set_defaults(state="final")
@@ -246,6 +256,9 @@ def register(subparsers, handler):
     assign = verb(leads, "set", "Assign a seat at its current generation", "thread.lead.set")
     assign.add_argument("thread_id")
     assign.add_argument("--stream", required=True, help="The seat's stream ID")
+    assign.add_argument("--ready-for", dest="key", metavar="KEY",
+                        help="As the desk, confirm that this lead is ready. Needs --reference and assigns nobody")
+    assign.add_argument("--reference", metavar="TELL_ID", help="The lead's own tell that it has read the thread")
     verb(leads, "clear", "Remove the lead", "thread.lead.clear").add_argument("thread_id")
     replacement = verb(threads, "replace", "Give an open thread a new agent, which leads it once it has confirmed",
                        "thread.replace.v1")

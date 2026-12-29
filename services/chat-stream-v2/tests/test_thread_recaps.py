@@ -6,6 +6,7 @@ import json
 import pytest
 
 from outbound_notices import ensure_notice_marker
+import thread_staffing as staffing
 import thread_review_events as events
 import thread_tags as tags
 from test_thread_points import untag
@@ -191,8 +192,9 @@ async def test_private_exception_rechecks_at_delivery_and_escalates_only_to_desk
         for _ in range(2):
             await events.drain(h.ledger, due + QUIET)
         desk = [row for row in await review_notices(h) if row["recipient_stream_id"] != h.source[0]]
-        expected = 0 if outcome == "corrected" else 1
-        assert len(desk) == expected
+        # A thread without an agent is one task of its own, never one message per missing step.
+        assert len(desk) == (outcome == "delivery_failure")
+        assert await h.store.read_feature(lambda c: bool(staffing.open_task(c, h.thread))) == (outcome == "no_lead")
         if desk:
             assert desk[0]["recipient_stream_id"] == h.desk["stream_id"]
         assert not h.phones.sent and (await show(h))["state"] == "open"
@@ -287,6 +289,5 @@ async def test_visible_final_keeps_quiet_boundary_after_lead_clears(tmp_path):
         assert not await review_notices(h)
         await events.drain(h.ledger, due)
         await events.drain(h.ledger, due + QUIET)
-        desk, = await review_notices(h)
-        assert desk["recipient_stream_id"] == h.desk["stream_id"]
+        assert not await review_notices(h) and await h.store.read_feature(lambda c: staffing.open_task(c, h.thread))
         assert not await lead_messages(h) and not h.phones.sent

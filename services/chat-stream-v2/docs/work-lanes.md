@@ -730,6 +730,7 @@ or seats left on stopped items. Legacy lanes stored as paused with reason
 - **Checkpoint.** `_shared/work_checkpoint.py` reads the current spec/summary with the existing parser.
   - Unrelated spec body publication is allowed only when a fresh seal proves the same declared identity. Board membership, aliases and uniqueness remain checked; the reported spec and summary are bound to their captured bytes. Membership changes and writes during a bounded read still return unverifiable. Other identity and WIP consumers keep the full byte seal.
   - It reports missing `## Acceptance Criteria`, missing `**Status** —`, and, for open specs, missing `**Next action** —`. It also reports a last `remaining_work_h` declaration that is not numeric, not `n/a — umbrella|coordination` and not `unknown — <reason>`. Each finding carries its exact fix.
+  - A completed item with unresolved acceptance checks is a finding (`acceptance_unresolved`) from the day the rule starts, by `completed_at`. An older one appears under `warnings` only. See [completing an item](../../../process/README.md#create-a-spec). `PENTACLE_COMPLETION_CHECKS=off` in the daemon's environment turns this off.
   - `unknown — <reason>` stays a null estimate on the wire, so the `estimate_missing` FLAG keeps it visible.
   - A new commission's reply and `spec assign` carry the result as a warning, never a refusal.
   - Reports from an open lead with a persisted assignment carry `work_checkpoint` (state, facts, deficiencies) as diagnostic information and store it in `extras`, outside the replay identity. Invalid formatting does not prevent report ingestion; an unreadable memory root returns `unverifiable`. Replays and other seats are unchanged.
@@ -741,7 +742,7 @@ Spec: lane tracking minimal (D1–D2).
 Each projected member (inventory, list and `show --members`) adds:
 
 - `seats` (≤ 8, ordered lead, nexus, planner, worker, qa, other, then by stream), each `{stream_id, role, host, visibility, parent_stream_id, activity: working|idle|offline|unknown, last_activity}`, and `seats_total`. Attribution requires a qualifying open seat on the item through its effective assignment or an explicit grant. Context tags alone confer no attendance.
-- `lead_seat` identifies the qualifying live lead or nexus on the item, or is null. The front desk is excluded from item attendance and ownership. A member with a lead shows In progress. Without a lead use its stored stage, with Ready for an `in_progress` item.
+- `lead_seat` identifies the qualifying live lead or nexus on the item, or is null. The front desk is excluded from item attendance and ownership. Clients show the item's own stored stage, with or without a lead. Without `seats_total` the number of seats is unknown, not zero.
 - `open_questions {count, first_question_id}` counts matching open operator cards that are due for an answer. The oldest due question supplies `first_question_id`. When every question for an item is snoozed, the count is zero and the ID is null. The underlying question snapshot still includes the item while any question for it is open. Counts may lag by one refresh pass.
 
 `prompt ask` without a `spec_id` defaults it to the asker's effective assignment; an explicit `spec_id` wins. Activity is an observation, never progress, intent or a pause: idle does not mean paused or waiting on the operator. `last_activity` is excluded from the frame signature. A client of an older daemon reads the fields as empty/zero.
@@ -916,7 +917,7 @@ conditions in order.
 | --- | --- |
 | Done (`d`) | At least one counted member, all completed. |
 | Working (`w`) | An unfinished member is working through a seat or external packet, before preview caps. |
-| Moving (`m`) | An `in_progress` member has a qualifying lead, or an `analysis` member has an attending seat. When the session inventory is unavailable, use the stored-stage fallback for `analysis`, `in_progress` or `needs_qa`. |
+| Moving (`m`) | A member is `in_progress` or `needs_qa`, with or without a lead, or an `analysis` member has an attending seat. When the session inventory is unavailable, `analysis` counts without a seat. |
 | Blocked (`b`) | A member is blocked. |
 | Queued (`q`) | Everything else, including goals with no members. |
 
@@ -964,7 +965,9 @@ to 120 JSON bytes) and `recent`. `blocked_by` is parsed but never sent.
 **Progress trail.** `item_change` payload `prior`/`next` gain `status_line` and
 `blocked_line`; `prior.status_line` is null when the policy revision changed.
 `recent` lists at most six newest-first entries: `note` (`text`, a valid Status
-line replaced by a different valid line), `checks` (`count`, the checked rise),
+line replaced by a different valid line), `checks` (`count`, the rise in passes,
+and `waived`, the rise in waivers; without `waived` the entry is from an older
+reading and `count` covers both), a new parser on an unchanged file adds none,
 `done` (stage became completed) and `blocked` (`text`, the `blocked_line` then,
 or null). Every entry has `at`, `spec_id` and `kind`. It appears on
 `projection.recent` for the whole lane, on `selected_goal` for that goal's
@@ -1099,7 +1102,7 @@ An unchanged cause repeats from its last delivered notice at
 
 | Cause | Condition | Repair |
 | --- | --- | --- |
-| `unattended` | A fresh `in_progress` item has no qualifying lead. | Assign a lead or move the item to its real status. |
+| `unattended` | A fresh `in_progress` item has no qualifying lead, and no live current lead of an open thread has it as its assignment. | Assign a lead or move the item to its real status. |
 | `seats_on_stopped_item` | A fresh item outside `analysis` and `in_progress` has at least one seat. | Close or detach the seats, or move the item to a working status if work is starting. |
 | `no_progress` | A working-status item has a seat, or an unfinished member of an open lane has a nonterminal packet, and its progress clock exceeds `WORK_LANE_STALE_H` (default 24 hours). | Update the item's Status with progress or move it to its real status. |
 

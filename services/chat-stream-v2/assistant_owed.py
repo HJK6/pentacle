@@ -144,9 +144,11 @@ def opening_stream(conn, item):
     # V2 retains its native publication and inputs. The composite owns the due scan.
     import thread_promises
     row = thread_promises.binding(conn, item["owed_id"])
-    if row and not row["home"]:
+    if row:
         publication_row = conn.execute("""SELECT stream_id FROM v2_assistant_composite_publications
             WHERE publication_key=? AND event_id=?""", (item["opened_by"], row["opening_event"])).fetchone()
+        if row["home"]:  # A promise that came home from a finished thread keeps its original publication.
+            return publication_row[0] if publication_row else item["stream_id"]
         if not publication_row:
             raise ValueError("assistant_owed_source_invalid")
         if publication_row[0] not in (item["stream_id"], "thread:" + row["thread_id"]):
@@ -406,7 +408,9 @@ class OwedItems:
                 primary = self.composite.config.name == primary_assistant_name()
                 active = primary and (thread_promises.enabled() or thread_promises.cutover(conn, stream))
                 task = isinstance(oid, str) and owed_followup.kind_of(conn, oid) == "task"
-                refuses = (action == "open" and active or action in {"close", "relink"} and (tracked or active) and not task
+                import thread_duties
+                duty = isinstance(oid, str) and thread_duties.is_item(conn, stream, oid)
+                refuses = (action == "open" and active or action in {"close", "relink"} and (tracked or active) and not task and not duty
                            or action in owed_followup.ACTIONS and tracked)
                 if refuses:
                     raise ValueError("thread_promise_direct_required")
@@ -436,7 +440,10 @@ class OwedItems:
                     owed_links.relink(conn,stream,item,args,auth.get('stream_id') or auth.get('operator_principal'),now)
                     result={'item':self.shown(conn,get(conn,stream,item['owed_id'])),'history':owed_links.history(conn,item['owed_id'])}
                 elif action=='show':
-                    item=get(conn,stream,args.get('owed_id'));src=source(conn,opening_stream(conn,item),item['source_kind'],item['source_id'])
+                    item=get(conn,stream,args.get('owed_id'))
+                    if duty:
+                        conn.commit();return {'item':self.shown(conn,item),'source_text':item['label']}
+                    src=source(conn,opening_stream(conn,item),item['source_kind'],item['source_id'])
                     body=src.get('body') if item['source_kind']=='message' else json.loads(src['canonical_payload_json']).get('message','')
                     result={'item':self.shown(conn,item),'source_text':body}
                     if owed_links.work_row(conn,item['owed_id']):result['history']=owed_links.history(conn,item['owed_id'])
@@ -469,6 +476,10 @@ class OwedItems:
             item.update(thread_id=p["thread_id"],revision=p["revision"],current_key=p["current_key"],
                         opening_event=p["opening_event"],original_due=p["original_due"],
                         overdue=item["state"]=="open" and item["due_at"]<=self.stamp())
+        elif item['source_kind']=='thread':
+            import thread_duties
+            item['thread_id'],item['work']=thread_duties.split(item['source_id'])
+            item['command']=thread_duties.command(conn,item)
         item=owed_followup.attach(conn,item)
         return owed_links.attach(conn,item) if owed_links.work_row(conn,item['owed_id']) else item
 
@@ -621,7 +632,12 @@ class OwedItems:
         import thread_promise_notices as reminders
         from store_routing import _insert_outbound_notice_conn
         from outbound_notices import ensure_notice_marker
+        import thread_duties
         stream=self.composite.config.stream_id;stamped=self.stamp();nowdt=instant(stamped);now=nowdt.timestamp()
+        ledger=getattr(self.composite,'thread_ledger',None)
+        if ledger is not None and ledger.composite_stream==stream:
+            try:await thread_duties.reconcile(ledger)
+            except Exception:log.exception('subsystem=assistant_owed action=duties_unread')  # Reminders do not wait for it.
         def op(conn):
             conn.execute('BEGIN IMMEDIATE')
             try:
@@ -635,6 +651,9 @@ class OwedItems:
                         # A handoff carries the pending notice under its original id; it is this pair's reference.
                         if conn.execute(PENDING_DUE,(stream,row['owed_id'],target,generation)).fetchone():continue
                         body=f"Owed item due: {row['owed_id']}\n{row['label']}\nDue: {row['due_at']}\nSource: {row['source_id']}"
+                        if row['source_kind']=='thread':
+                            ids=thread_duties.ids(row)
+                            body+=('\nIDs: '+', '.join(ids) if ids else '')+'\n'+thread_duties.command(conn,row)
                         _insert_outbound_notice_conn(conn,notice_id=nid,kind='owed_due',dedupe_key=nid,
                             recipient_stream_id=target,tell_id=nid,body=ensure_notice_marker(nid,body),source_stream_id=stream,
                             episode_id=row['owed_id'],metadata={'owed_id':row['owed_id'],'generation':generation})

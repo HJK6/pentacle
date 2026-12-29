@@ -159,6 +159,14 @@ def activate(conn):
     _pin(conn)
 
 
+def start_default(conn):
+    """An installation without a choice of its own counts from the first start that has this default."""
+    from thread_status import _frontier
+
+    if enabled(conn) and cutoff(conn) is None and _frontier(conn) is not None:
+        activate(conn)
+
+
 def _pin(conn):
     conn.execute("INSERT INTO kv(k,v) SELECT ?,v FROM kv WHERE k=? ON CONFLICT(k) DO NOTHING", (START, ACTIVATION))
 

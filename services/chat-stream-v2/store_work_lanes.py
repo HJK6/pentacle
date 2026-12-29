@@ -643,13 +643,14 @@ def lane_executor_conn(conn, lane, *, retained=False):
 
 def _ownership_changes(conn, lane, payload, *, operation):
     """Validate before any state, membership, goal, or publication mutation."""
+    import thread_duties
     import thread_tags as tags
 
     mode = tags.setting(conn, tags.LANE_OWNERSHIP)
     old_owner = lane.get("accountable_thread_id")
     explicit = "accountable_thread_id" in payload
     if not old_owner and not explicit:
-        if mode == "on":
+        if mode == "on" and not thread_duties.lane_held(conn, lane["stream_id"], lane["lane_id"]):
             raise ValueError("work_lane_accountable_thread_required")
         return {}
     if explicit and ((operation == "bind_thread" and mode == "off")
@@ -682,9 +683,13 @@ def _ownership_changes(conn, lane, payload, *, operation):
 
 
 def require_accountable_lane_census(conn):
+    import thread_duties
+
     for row in conn.execute("SELECT * FROM v2_assistant_composite_lanes WHERE work_state IN ('active','paused','blocked')"):
         lane = dict(row)
         owner = lane["accountable_thread_id"]
+        if not owner and thread_duties.lane_held(conn, lane["stream_id"], lane["lane_id"]):
+            continue
         if not owner:
             raise ValueError(f"work_lane_accountable_thread_required: {lane['lane_id']}")
         _accountable_thread(conn, lane, owner)
@@ -697,6 +702,16 @@ def require_accountable_lane_census(conn):
 def require_accountable_source_retained(conn, thread_id):
     if open_accountable_lane_conn(conn, thread_id):
         raise ValueError("thread_accountable_lane_open")
+
+
+def release_accountable_thread_conn(conn, lane, actor, generation, key):
+    """The finish of its thread ends the accountability. State, executor and members stay as they are."""
+    stamp = _now()
+    conn.execute("UPDATE v2_assistant_composite_lanes SET accountable_thread_id=NULL, version=version+1, updated_at=? "
+                 "WHERE lane_id=?", (stamp, lane["lane_id"]))
+    _insert_event(conn, event_id=key, lane=lane, operation="set_owner", source_id=key, actor=actor, generation=generation,
+                  prior=lane["work_state"], nxt=lane["work_state"], expected=lane["version"], stamp=stamp,
+                  payload={"accountable_thread_id": None, "prior_accountable_thread_id": lane["accountable_thread_id"]})
 
 
 def require_lane_thread_drained(conn, lane):

@@ -66,11 +66,16 @@ def pending(conn, identity):
                         (identity,)).fetchone()
 
 
-def guard(conn, *identities, assigning=False):
-    """A lead or lifecycle change waits for the replacement. In recovery the thread may be given a lead."""
+def running(conn, identity):
+    """A replacement that goes on by itself. One in recovery waits for a decision about its thread."""
+    row = pending(conn, identity)
+    return row if row and row["state"] != "recovery" else None
+
+
+def guard(conn, *identities, deciding=False):
+    """A lead or lifecycle change waits for the replacement. In recovery the thread may be given a lead or be finished."""
     for identity in identities:
-        row = identity and pending(conn, identity)
-        if row and not (assigning and row["state"] == "recovery"):
+        if identity and (running if deciding else pending)(conn, identity):
             raise ValueError(PENDING)
 
 
@@ -147,7 +152,7 @@ def _alive(conn, agent):
 
 
 def _fail(conn, row, error):
-    """Only with the replacement absent or proven closed. The thread never left its lead."""
+    """Only with no more than one of the two agents left. Without any the thread has lost its agent, like every other one."""
     if not _move(conn, row, "failed", error=error, settled_at=tags.timestamp()):
         return
     if (claim := _claim(conn, row)) and claim["status"] == "closed":
@@ -156,6 +161,20 @@ def _fail(conn, row, error):
         _notify(conn, row, (row["source_stream"], row["source_generation"]), "kept",
                 f"Your replacement on thread {row['thread_id']} failed ({error}). "
                 "You still lead the thread. Continue the work.")
+
+
+def abandon(conn, identity):
+    """With the finish of its thread a change of agent that got stuck ends too. Returns the agents that may still run."""
+    if not (row := pending(conn, identity)):
+        return []
+    claim = _claim(conn, row)
+    started = (_successor(row) if row["successor_stream"] else
+               claim and dict(stream_id=f"{claim['host']}:{claim['session_name']}", generation=claim["successor_generation"]))
+    if claim and claim["status"] == "closed":
+        _release(conn, row, claim["host"], claim["session_name"])
+    _move(conn, row, "failed", error="thread_finished", settled_at=tags.timestamp())
+    return [agent for agent in (_source(row), started)
+            if agent and thread_leads._seat_open(_seat_conn(conn, agent["stream_id"]), agent["generation"])]
 
 
 # -- admission ---------------------------------------------------------------
@@ -237,16 +256,11 @@ def _replaceable(conn, ledger, seat):
                 or stream in _binding_streams_conn(conn, ledger.composite._env_binding()))
 
 
-def _admit(conn, ledger, args, auth, key, digest):
+def _choice(conn, ledger, args):
+    """The agent of this thread that can be replaced now, its row and the complete choice for the next one."""
     from store_work_lanes import _session_conn
 
-    actor, generation = _authorize(conn, ledger, REPLACE, args, auth)
     identity = args["thread_id"]
-    prior = conn.execute("SELECT * FROM v2_thread_replacements WHERE actor=? AND request_id=?", (actor, key)).fetchone()
-    if prior:
-        if prior["payload_hash"] != digest:
-            raise ValueError("thread_public_append_request_conflict")
-        return prior
     if pending(conn, identity):
         raise ValueError(PENDING)
     shown = thread_registry._show(conn, ledger.composite_stream, identity)
@@ -258,11 +272,31 @@ def _admit(conn, ledger, args, auth, key, digest):
     seat = _session_conn(conn, source["stream_id"])
     if not seat or seat["session_generation"] != source["generation"] or not _replaceable(conn, ledger, seat):
         raise ValueError("thread_replacement_unavailable")
-    target = _target(seat, args["target"])
+    return source, seat, _target(seat, args["target"])
+
+
+def offered(conn, ledger, identity, target):
+    """Whether the desk may order this now, so that nobody is told to run what would be refused."""
+    try:
+        source, seat, target = _choice(conn, ledger, dict(thread_id=identity, target=target))
+    except ValueError:
+        return False
+    return thread_leads.gone(conn, source) or not _unchanged(seat, target)
+
+
+def _admit(conn, ledger, args, auth, key, digest):
+    actor, generation = _authorize(conn, ledger, REPLACE, args, auth)
+    identity = args["thread_id"]
+    prior = conn.execute("SELECT * FROM v2_thread_replacements WHERE actor=? AND request_id=?", (actor, key)).fetchone()
+    if prior:
+        if prior["payload_hash"] != digest:
+            raise ValueError("thread_public_append_request_conflict")
+        return prior
+    source, seat, target = _choice(conn, ledger, args)
     if actor == source["stream_id"]:
         if not _alive(conn, source):
             raise ValueError("thread_replacement_unavailable")  # The operator and the desk replace a dead agent.
-    elif _alive(conn, source) and _unchanged(seat, target):
+    elif not thread_leads.gone(conn, source) and _unchanged(seat, target):
         raise ValueError("thread_replacement_unchanged")
     operation, now = uuid.uuid4().hex, datetime.now(timezone.utc)
     conn.execute("""INSERT INTO v2_thread_replacements
@@ -272,6 +306,8 @@ def _admit(conn, ledger, args, auth, key, digest):
         (operation, identity, actor, generation, key, digest, target["host"], NOTICE + operation, *source.values(),
          json.dumps(target, sort_keys=True), args.get("prompt"), _cursor(conn), tags.timestamp(now),
          tags.timestamp(now + PAUSE_LIMIT)))
+    if actor.startswith("operator:"):  # Whoever changes the agent wants the thread to go on, also when the change fails.
+        thread_registry.lifecycle.later_word(conn, identity, ledger.questions_path)
     return pending(conn, identity)
 
 
@@ -546,13 +582,18 @@ def _late(row):
 
 
 async def _pause(ledger, row):
-    """Let the current turn end. An agent that is gone has none."""
+    """Let the current turn end. An agent that is gone has none, and one that is lost to its thread answers nothing more."""
     from close_waiting import unanswered
+    import thread_staffing
+
+    def lost(conn, lead):
+        return bool(thread_staffing.Scan(conn, ledger).problem(lead))
 
     def busy(conn):
         live = ledger.server.sessions.get(row["source_stream"]) or {}
         return (_alive(conn, _source(row))
-                and (live.get("working") or unanswered(conn, row["source_stream"], row["source_generation"])))
+                and (live.get("working") or not lost(conn, _source(row))
+                     and unanswered(conn, row["source_stream"], row["source_generation"])))
 
     if await _write(ledger, lambda conn: _changed(conn, row) and (_fail(conn, row, CHANGED) or True)):
         return
@@ -661,11 +702,7 @@ async def _close(ledger, row):
         if receipt and handoffs.unfinished(receipt):
             handoffs.advance_conn(conn, receipt, state="cancelled", stage="confirm", recovery="complete",
                                   error_code=row["error"])
-        _release(conn, row, host, name)
-        if _alive(conn, _source(row)):
-            _fail(conn, row, row["error"])
-        else:
-            _ask_desk(ledger, conn, row, row["error"])  # Nobody is left to lead the thread.
+        _fail(conn, row, row["error"])
 
     if await _write(ledger, settle) is False:
         if _late(row):
@@ -699,14 +736,18 @@ def _settle(conn, row):
     if lead == successor and _alive(conn, successor) and not _alive(conn, source):
         if _move(conn, row, "complete", error=None, settled_at=tags.timestamp()):
             import thread_chat
+            import thread_lifecycle
             thread_chat.file_replaced(conn, row["thread_id"])
             _notify(conn, row, tuple(successor.values()), "yours",
                     f"Thread {row['thread_id']} is yours now. Continue from the handoff. Waiting messages follow this one. "
                     f"Read the whole conversation with {_whole(row['thread_id'])} "
-                    f"and its status with agent-orch thread-ledger thread status {row['thread_id']} --json")
+                    f"and its status with agent-orch thread-ledger thread status {row['thread_id']} --json\n"
+                    "Save every decision with its source. When the discussion is over, save its outcome with the source "
+                    f"and done: true. {thread_lifecycle.lead_words(row['thread_id'])}")
         return True
     claim = _claim(conn, row)
-    if lead == source and _alive(conn, source) and (not claim or claim["status"] == "closed"):
+    if (lead == source and (not claim or claim["status"] == "closed")
+            or lead == successor and not _alive(conn, successor) and not _alive(conn, source)):
         _fail(conn, row, row["error"] or "thread_replacement_failed")
         return True
     if lead not in (source, successor) and lead and _alive(conn, lead):
@@ -715,7 +756,7 @@ def _settle(conn, row):
 
 
 def _ask_desk(ledger, conn, row, error):
-    """No living lead can be proven. Keep holding input and ask the desk once."""
+    """An agent may still run that nobody can prove closed. Keep holding input and ask the desk once."""
     if _move(conn, row, "recovery", error=error):
         desk = thread_subscription._desk_recipient(conn, ledger.composite)
         _notify(conn, row, desk, "recovery",

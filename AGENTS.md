@@ -6,7 +6,7 @@ Use this file as the common entry point for agents working in this repository. K
 
 Read the relevant spec and [development process](process/docs/config/development_process.md) before meaningful changes. Classify a small reversible edit as compressed work; otherwise establish scope, ownership, acceptance criteria and the validation plan before implementation. A coordinator is optional. The lead owns the result and implements directly; delegate bounded investigation or independent QA when it helps.
 
-Specs live under `process/work/<status>/<repo>__<topic>/`. The working spec is authoritative; generated catalogs are lookup aids. Claim ownership before editing. Keep one current checkpoint with the next action and exact evidence locations so another agent can resume. See [setup](process/README.md) and [orchestration](process/docs/config/agent_orchestration.md).
+Specs live under `process/work/<status>/<repo>__<topic>/`. The working spec is authoritative; generated catalogs are lookup aids. Claim ownership before editing. Before you start implementing by changing files in a code repository, make sure the work item is in progress and assigned to you. Questions, planning, review and memory work need no start. Keep one current checkpoint with the next action and exact evidence locations so another agent can resume. See [setup](process/README.md) and [orchestration](process/docs/config/agent_orchestration.md).
 
 ## Diagnose and implement
 
@@ -32,4 +32,4 @@ Coordinate conflicting shared resources. Harnesses release only resources they o
 
 Document the shipped behavior and setup. Keep raw receipts in the work item's `_artifacts/` directory, outside the public source distribution when they contain local data. Record artifact, harness, configuration and environment identity with acceptance evidence.
 
-Close only as shipped, tracked or handed off under the development guide. Do not move unfinished acceptance requirements into a new backlog item to claim completion. A real out-of-scope defect may have a separate owned spec. Commit only owned files, run local gates before push, and leave a concise retrospective and a resumable record.
+Close only as shipped, tracked or handed off under the development guide. Complete an item with `process/scripts/complete_work_item.py`; it refuses while an acceptance check is neither ticked nor waived with a reason. Do not move unfinished acceptance requirements into a new backlog item to claim completion. A real out-of-scope defect may have a separate owned spec. Commit only owned files, run local gates before push, and leave a concise retrospective and a resumable record.

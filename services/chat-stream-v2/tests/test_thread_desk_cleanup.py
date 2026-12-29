@@ -7,7 +7,9 @@ from test_thread_brief import LANE
 from test_thread_filing import run_with_questions, seed_question
 from test_thread_organization import lanes
 from test_thread_publish_tags import run
+from store_routing import pending_input
 from test_thread_registry import OPERATOR, command, configure, tag, timeline
+from thread_items import items
 
 
 async def setup(h):
@@ -60,18 +62,17 @@ def test_off_desk_cleanup_requires_exact_scope(tmp_path):
         args = await request(h, tid)
         before = await timeline(h, tid)
         for who, action, updates in [
-            (OPERATOR, "finish", {}), (desk, "retire", {}), (desk, "defer", {}),
+            (desk, "retire", {}), (desk, "defer", {}),
             (desk, "merge", {}), (desk, "merge.undo", {}), (desk, "park", {}),
             (desk, "finish", dict(ruling_message_id="unknown")),
-            (desk, "finish", dict(request_id="")), (desk, "finish", dict(reason="")),
-            (desk, "finish", dict(successor_id=tid)),
+            (desk, "finish", dict(expected_revision="old")),
         ]:
             with pytest.raises(ValueError):
                 await command(h, action, tid, caller=who, **(args | updates))
-        other = (await command(h, "open", caller=desk, title="Unfiled"))["thread_id"]
-        with pytest.raises(ValueError):
-            await command(h, "finish", other, caller=desk, **await request(h, other))
         assert await timeline(h, tid) == before
+        # A thread without a home lane needs none to be finished.
+        other = (await command(h, "open", caller=desk, title="Unfiled"))["thread_id"]
+        assert (await command(h, "finish", other, caller=desk, **await request(h, other)))["state"] == "finished"
     run(tmp_path, body)
 
 
@@ -86,13 +87,15 @@ def test_off_desk_cleanup_protects_work(tmp_path, blocker):
             await h.route("no-final")
             await tag(h, "no-final", tid)
         before = await timeline(h, tid)
-        for action in ("finish", "park"):
-            args = await request(h, tid)
-            if action == "park":
-                args["due_at"] = "2099-01-01T00:00:00Z"
-            with pytest.raises(ValueError, match="thread_question_pending|thread_pending_reply"):
-                await command(h, action, tid, caller=auth(h), **args)
+        with pytest.raises(ValueError, match="thread_question_pending|thread_pending_reply"):
+            await command(h, "park", tid, caller=auth(h), due_at="2099-01-01T00:00:00Z", **await request(h, tid))
         assert await timeline(h, tid) == before
+        assert (await command(h, "finish", tid, caller=auth(h), **await request(h, tid)))["state"] == "finished"
+        # A message of the main chat that nobody handed over was the desk's all along.
+        assert set(await items(h)) == ({"question"} if blocker == "open_card" else set())
+        if blocker == "unanswered":
+            assert "no-final" in await h.store.read_feature(lambda conn: [row[0] for row in conn.execute(
+                "SELECT input_identity FROM v2_assistant_composite_routes r WHERE " + pending_input())])
     run_with_questions(tmp_path, body)
 
 
@@ -244,7 +247,7 @@ def test_exact_retry_when_desk_action_closed_its_own_ruling_source(tmp_path, act
         assert retry["revision"] == first["revision"]
         with pytest.raises(ValueError, match="thread_request_conflict"):
             await command(h, action, tid, caller=desk, **dict(args, reason="Changed"))
-        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+        with pytest.raises(ValueError, match="thread_revision_conflict" if action == "finish" else "thread_cleanup_unauthorized"):
             await command(h, action, tid, caller=desk, **dict(args, request_id="another"))
         assert len(await timeline(h, tid)) == len(before) + 1
 
@@ -401,8 +404,9 @@ def test_desk_cleanup_accepts_exact_same_thread_operator_ruling(tmp_path, action
         args = dict(await request(h, tid), ruling_message_id="local-ruling")
         if action == "park":
             args["due_at"] = "2099-01-01T00:00:00Z"
-        with pytest.raises(ValueError, match="thread_pending_reply"):
-            await command(h, action, tid, caller=desk, **args)
+        if action == "park":
+            with pytest.raises(ValueError, match="thread_pending_reply"):
+                await command(h, action, tid, caller=desk, **args)
         await rpc(h, ANSWER, seat(h), request_id="ruling-answer", **answer(saved, sequence))
         args = dict(await request(h, tid), **{k: v for k, v in args.items()
                                              if k in ("ruling_message_id", "due_at")})
@@ -411,8 +415,9 @@ def test_desk_cleanup_accepts_exact_same_thread_operator_ruling(tmp_path, action
             await command(h, action, other, caller=desk, **wrong)
         with pytest.raises(ValueError):
             await command(h, action, tid, caller=seat(h, SEAT_B), **args)
-        with pytest.raises(ValueError):
-            await command(h, action, tid, caller=OPERATOR, **args)
+        if action == "park":
+            with pytest.raises(ValueError):
+                await command(h, action, tid, caller=OPERATOR, **args)
         before = await timeline(h, tid)
         # A forged operator-looking row must not gain authority.
         def set_origin(conn, origin):

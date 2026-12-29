@@ -55,8 +55,6 @@ async def drop(h, saved, fields):
     with pytest.raises(VerbError, match="thread_direct_unauthorized"):
         await rpc(h, ANSWER, seat(h, FINAL), **fields)
     assert h.inputs_at(FINAL) == 0
-    with pytest.raises(ValueError, match="thread_pending_reply"):
-        await cleanup(h, seat(h, SEAT_A), key="blocked", identity=h.thread, ruling_message_id="ruling")
     result = await rpc(h, ANSWER, **fields)
     assert result["state"] == "dropped" and not result["duplicate"]
     assert (await status(h, saved))["state"] == "dropped" and not await pending(h)

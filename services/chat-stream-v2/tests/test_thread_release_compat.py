@@ -1,4 +1,5 @@
 """Public instructions and mixed CLI/daemon versions across the release switches."""
+import ast
 import asyncio
 from contextlib import contextmanager
 from hashlib import sha256
@@ -9,6 +10,8 @@ import subprocess
 import sys
 
 import pytest
+
+import main
 
 from smoke.test_assistant_owed_socket import eventually, operator_send
 from test_assistant_dispatch_turn_final import run
@@ -36,6 +39,38 @@ def test_instruction_texts_carry_the_tag_argument(tmp_path):
         assert argument in packet
         assert argument in notice.split("\nFinal: ", 1)[1]
     run(body, strict=True)
+
+
+@pytest.mark.parametrize("composite", [COMPOSITE, "fixture-host:second"], ids=["primary", "second"])
+def test_a_lane_dispatch_carries_the_tag_argument_of_the_primary(composite):
+    """The function of the running service, without starting one. A second assistant files no tags."""
+    tree = ast.parse((SERVICE / "main.py").read_text())
+    names = {name: getattr(main, name) for name in ("json", "voice_answers_dispatch_block", "voice_context_dispatch_block",
+                                                    "voice_context_from_route")}
+    sent = []
+
+    class Comms:
+        async def send_assistant_backend(self, message):
+            sent.append(message)
+            return {"delivery": "landed"}
+
+    class Rows:
+        no_reply_final_suffix = " --tag <lane:id or none> (none requires --none-reason)"
+
+        async def get_voice_answer_binding_for_input(self, **_kwargs):
+            return None
+
+        def summary_block_for_route(self, _route):
+            return ""
+    names |= {"store": Rows(), "comms": Comms(), "primary_stream": COMPOSITE}
+    function = next(node for node in ast.walk(tree) if getattr(node, "name", "") == "_dispatch_assistant_route")
+    exec(compile(ast.Module([function], []), "main.py", "exec"), names)
+    asyncio.run(names["_dispatch_assistant_route"]({
+        "stream_id": composite, "route_target": SEAT, "dispatch_id": "d1", "input_identity": "m1", "body": "Please check",
+        "routing_state": "resolved", "route_json": json.dumps({"disposition": "lane", "lane_id": "wl-1"})}))
+    [command] = [line for line in sent[0]["text"].splitlines() if line.startswith("Publish visible prose only with: ")]
+    assert command.endswith("--publish-kind prose --message <text>"
+                            + (Rows.no_reply_final_suffix if composite == COMPOSITE else ""))
 
 
 @contextmanager

@@ -19,6 +19,7 @@ QUIET = timedelta(hours=3)
 INVALID = "thread_place_invalid"
 UNSETTLED = "thread_close_unsettled"
 UNAUTHORIZED = "thread_ledger_unauthorized"
+NOTHING_DUE = "No threads are due."
 STREAM = re.compile(r"[^\s:]+:[^\s]+")
 # Seats the release checks spawn. Sends to them are not the operator's attention.
 TEST_CHAT = re.compile(r"[^:]+:(?:v2-)?fleet-smoke-")
@@ -68,8 +69,9 @@ def status(conn, ledger, identity, role, seen):
     result = {"placed": unplaced is None, "unplaced": unplaced or []}
     if role == "desk":
         result["revision"] = registry.revision(conn, identity, ledger.questions_path)
+        fits = record and record["revision"] == registry.state(conn, identity, ledger.questions_path)
         result["review"] = record and {
-            "revision": record["revision"], "filing_position": record["filing_position"],
+            "revision": result["revision"] if fits else record["revision"], "filing_position": record["filing_position"],
             "next_check": record["next_check"], "places": json.loads(record["places_json"]),
             "keep_open": bool(record["keep_open"]), "keep_open_until": record["keep_open_until"],
             "saved_at": record["saved_at"]}
@@ -133,11 +135,19 @@ def place(conn, ledger, args, role, actor, generation, *, check_only=False):
         if type(keep_open) is not bool or until and not keep_open:
             raise ValueError(INVALID)
     conn.execute("INSERT OR REPLACE INTO v2_thread_reviews VALUES (?,?,?,?,?,?,?,?,?,?)",
-                 (identity, args["expected_revision"], args["filing_position"], next_check,
+                 (identity, registry.state(conn, identity, ledger.questions_path), args["filing_position"], next_check,
                   json.dumps(places, sort_keys=True), int(keep_open), until, actor, generation, tags.timestamp()))
+    # Only the desk's own word sets a hold. One that is carried along, or has ended, says nothing new.
+    hold = keep_open and ("keep_open" in args or "keep_open_until" in args)
+    withdrawn = hold and registry.lifecycle.withdraw(conn, identity)
+    if hold:
+        registry.lifecycle.later_word(conn, identity, ledger.questions_path)
     seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0], strict=True)
     result = {"thread_id": identity, **status(conn, ledger, identity, role, seen)}
     result["text"] = f"{identity} " + ("placed" if result["placed"] else "not placed: " + ", ".join(result["unplaced"]))
+    if withdrawn:
+        result["finish_withdrawn"] = True
+        result["text"] += "\nThe finish that was waiting is withdrawn. The thread stays open."
     return result
 
 
@@ -285,15 +295,14 @@ def _left(conn, ledger, identity, actor, record, started, now):
         if record is None:
             reason = "first_review"
         elif (record["revision"], record["filing_position"]) != (
-                registry.revision(conn, identity, ledger.questions_path), _position(conn, identity)):
+                registry.state(conn, identity, ledger.questions_path), _position(conn, identity)):
             reason = "changed"
     return written and tags.timestamp(written), True, reason
 
 
 def due(conn, ledger, args, role, actor, now=None):
     """Computed from the desk's record, the operator's message times and the coverage rows."""
-    from thread_direct import audience
-    from thread_status import TRANSPORT_FIELDS, _history
+    from thread_status import TRANSPORT_FIELDS
 
     if role != "desk":
         raise ValueError(UNAUTHORIZED)
@@ -303,7 +312,22 @@ def due(conn, ledger, args, role, actor, now=None):
         return thread_review_events.preview(conn, ledger)
     if set(args) - TRANSPORT_FIELDS:
         raise ValueError(INVALID)
-    now = now or datetime.now(timezone.utc)
+    import thread_staffing
+
+    # A thread that waits for the desk is due whether or not reviews are on, and it comes first.
+    tasks = thread_staffing.due(conn, ledger, actor)
+    result = _due(conn, ledger, actor, now or datetime.now(timezone.utc))
+    if tasks:
+        lines = [item["text"] for item in tasks]
+        result["text"] = "\n".join(lines if result["text"] == NOTHING_DUE else [*lines, result["text"]])
+    return {"tasks": tasks, **result}
+
+
+def _due(conn, ledger, actor, now):
+    from thread_direct import audience
+    from thread_status import _history
+    import thread_review_events
+
     if thread_review_events.enabled(conn):
         return thread_review_events.due(conn, ledger, actor, now)
     covered = _coverage(conn)
@@ -344,4 +368,4 @@ def due(conn, ledger, args, role, actor, now=None):
     lines = [f"{item['thread_id']} {item['reason']} {item['title']}" for item in threads]
     lines += [f"{item['thread_id']} missed {item['missing_action']} {item['source']['subject_id']}" for item in missed]
     lines += [f"{item['thread_id']} unknown {item['title']}" for item in unknown]
-    return {"threads": threads, "missed": missed, "unknown": unknown, "text": "\n".join(lines) or "No threads are due."}
+    return {"threads": threads, "missed": missed, "unknown": unknown, "text": "\n".join(lines) or NOTHING_DUE}

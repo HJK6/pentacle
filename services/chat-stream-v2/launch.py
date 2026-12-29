@@ -143,6 +143,9 @@ VISIBLE_SESSION_METADATA_INSTRUCTION = (
     "--include-context --json`; if one of its lane_choices fits the work, run "
     "`agent-orch thread-ledger thread file <thread_id> --expected-filing <filing_sequence> "
     "--home-lane <lane_id>`, otherwise leave it unfiled. Never guess a lane. "
+    "Before you start implementing by changing files in a code repository, make sure your work item is in progress "
+    "and assigned to you: move it if needed, then run `agent-orch spec assign <stream_id> <spec_id>` with your own "
+    "stream_id (PENTACLE_STREAM_ID). Questions, planning, review and memory work need no start. "
     "Execute these commands; do not merely describe them."
 )
 

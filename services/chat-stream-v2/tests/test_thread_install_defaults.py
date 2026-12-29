@@ -139,3 +139,51 @@ def test_stored_kinds_without_thread_start_filing_once(tmp_path):
         assert await h.store.get(FILING) is None and await h.store.get(APPEND) is None
 
     _run(tmp_path, journey)
+
+
+ALWAYS = tags.STATUS_ENFORCEMENT, tags.CLOSE_NOTICE
+
+
+def test_a_new_installation_counts_messages_and_sends_the_closing_line(tmp_path, monkeypatch):
+    import thread_finish_notice
+    import thread_status_enforcement as enforcement
+    from test_assistant_composite_addressing import SEAT_A
+    from test_thread_answer import seat
+    from test_thread_direct import prepare
+
+    sent = []
+    monkeypatch.setattr(thread_finish_notice, "announce", lambda ledger, notice: sent.append(notice["text"]))
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        for name in ALWAYS:
+            assert (await ledger.request("setting.get", {"name": name}, OPERATOR))["value"] == "on"
+            assert await h.store.get(name) is None
+        start = await h.store.read_feature(enforcement.activation)
+        assert start and start["saved_at"]
+        await ledger.initialize()
+        assert await h.store.read_feature(enforcement.activation) == start
+        identity = (await ledger.request("thread.open", {"title": "First"}, OPERATOR))["thread_id"]
+        await ledger.request("thread.finish", {"thread_id": identity, "reason": "All settled"}, seat(h, SEAT_A))
+        assert sent == ["Thread closed: All settled"]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("stored", ["off", "damaged"])
+def test_a_saved_choice_stays_after_an_upgrade(tmp_path, stored):
+    import thread_status_enforcement as enforcement
+
+    async def journey(h):
+        for name in ALWAYS:
+            await h.store.put(name, stored)
+        ledger = h.server.thread_ledger
+        for _ in range(2):
+            await ledger.initialize()
+            assert ledger.available, ledger.init_error
+            for name in ALWAYS:
+                assert await h.store.get(name) == stored
+                assert await h.store.read_feature(lambda conn: tags.setting(conn, name)) == "off"
+            assert await h.store.read_feature(enforcement.cutoff) is None
+
+    _run(tmp_path, journey, front_desk=True)

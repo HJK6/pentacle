@@ -75,6 +75,10 @@ async def title_of(client, identity):
     return (await client.rpc("thread_ledger.thread.show", thread_id=identity))["title"]
 
 
+async def status_switch(h, value):
+    await rpc(h, "setting.set", name="thread.status.enforcement.enabled", value=value)
+
+
 def lead_auth(binding):
     return {"token_verified": True, "stream_id": binding["stream_id"], "session_generation": binding["generation"]}
 
@@ -208,7 +212,9 @@ def test_lead_titling_itself_learns_its_thread_and_files_it_without_pane_input(t
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_title_and_lane_reminders_come_once_after_the_usual_grace(tmp_path, monkeypatch):
+@pytest.mark.parametrize("status", ["default", "off"])
+def test_title_and_lane_reminders_come_once_after_the_usual_grace(tmp_path, monkeypatch, status):
+    """Beside them the lead hears of its status card only when the reminders of its thread are switched off."""
     async def journey(h):
         # Without the first-turn provisional session title, the thread keeps its placeholder.
         monkeypatch.setattr(h.server, "_bootstrap_visible_session_metadata", AsyncMock())
@@ -216,6 +222,8 @@ def test_title_and_lane_reminders_come_once_after_the_usual_grace(tmp_path, monk
             sid = binding["stream_id"]
             job, _, ordinary = job_for(h, binding)
             install_transcript(h, monkeypatch)
+            if status == "off":
+                await status_switch(h, "off")
 
             async def turns(*names):
                 for name in names:
@@ -243,13 +251,45 @@ def test_title_and_lane_reminders_come_once_after_the_usual_grace(tmp_path, monk
             ordinary.tell.assert_not_awaited()
             cards = await h.store.submit(lambda conn: [row[0] for row in conn.execute(
                 "SELECT body FROM v2_outbound_notices WHERE recipient_stream_id=? AND kind LIKE 'status_card%'", (sid,))])
-            assert cards and not any(NUDGE_TITLE_TEXT in body for body in cards)
+            assert not any(NUDGE_TITLE_TEXT in body for body in cards)
+            assert bool(cards) == (status == "off")
             # A restarted daemon reads the durable notices and sends nothing new.
             fresh, _, again = job_for(h, binding)
             await fresh.run_pass()
             assert set(await notices(h, binding)) == {title, lane}
             again.tell.assert_not_awaited()
             assert await title_of(client, identity) == f"New chat · {HOST}"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("status", ["default", "off"])
+def test_a_plus_lead_is_reminded_of_the_status_of_its_thread(tmp_path, monkeypatch, status):
+    """What stands in for the card: one reminder after the turn that left a message without a saved status."""
+    import json
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as (client, filing, identity, binding):
+            sid = binding["stream_id"]
+            _, queue, _ = job_for(h, binding)
+            install_transcript(h, monkeypatch)
+            if status == "off":
+                await status_switch(h, "off")
+            h.sessions.apply_live(sid, working=True)
+            sent = await client.rpc("send", to_stream_id=sid, request_id="plan", optimistic_id="plan", text="Plan the sprint")
+            assert sent.get("submission_confirmed"), sent
+            await filing.tick()
+            await native_event(h, sid, "Here is the plan", "assistant", "answer")
+            h.sessions.apply_live(sid, working=False)
+            if turn := getattr(h.server, "_thread_status_turns", {}).get(sid):
+                await turn
+            rows = await h.store.submit(lambda conn: [dict(row) for row in conn.execute(
+                "SELECT * FROM v2_outbound_notices WHERE recipient_stream_id=? AND kind='thread_status_reminder'", (sid,))])
+            assert len(rows) == (status != "off")
+            for row in rows:
+                assert [item["source"]["subject_id"] for item in json.loads(row["metadata"])["items"]] == ["plan"]
+                await queue.deliver_now(row["notice_id"])
+                assert h.inputs_at(sid) == 2
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -646,7 +686,9 @@ def test_lead_clearing_a_never_filed_lane_answers_the_lane_reminder(tmp_path, mo
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_queued_combined_card_beside_a_plus_title_keeps_only_the_card(tmp_path, monkeypatch):
+@pytest.mark.parametrize("status", ["default", "off"])
+def test_queued_combined_card_beside_a_plus_title_keeps_only_the_card(tmp_path, monkeypatch, status):
+    """With the reminders of its thread the lead needs no card either."""
     from ledger import NUDGE_CARD_TEXT, NUDGE_TITLE_TEXT
 
     async def journey(h):
@@ -659,14 +701,19 @@ def test_queued_combined_card_beside_a_plus_title_keeps_only_the_card(tmp_path, 
             await job.run_pass()
             assert (await notices(h, binding))[f"plus-title-{identity}:{generation}"]["delivered_at"]
             inputs = h.inputs_at(sid)
-            # A legacy combined card queued before the upgrade, not status exempt.
+            if status == "off":
+                await status_switch(h, "off")
+            # A legacy combined card queued before the upgrade.
             await queue.enqueue(kind="status_card_combined", dedupe_key="legacy-card", tell_id="legacy-card",
                                 recipient_stream_id=sid, body="\n".join((NUDGE_TITLE_TEXT, NUDGE_CARD_TEXT)),
                                 metadata={"producer": "nudge_job"})
             assert await queue.deliver_now("legacy-card") is False
-            assert (await h.store.outbound_notice_for_dedupe("legacy-card"))["terminal_reason"].startswith(
-                "title_nudge_stale")
+            ended = (await h.store.outbound_notice_for_dedupe("legacy-card"))["terminal_reason"]
+            assert ended.startswith("title_nudge_stale" if status == "off" else "thread_status_card_exempt")
             card = await h.store.outbound_notice_for_dedupe("legacy-card:card")
+            if status != "off":
+                assert card is None and h.inputs_at(sid) == inputs
+                return
             assert card["kind"] == "status_card" and NUDGE_TITLE_TEXT not in card["body"]
             assert NUDGE_CARD_TEXT in card["body"] and h.inputs_at(sid) == inputs
 
@@ -809,6 +856,7 @@ def test_unreserved_retry_beside_a_plus_title_is_rechecked(tmp_path, monkeypatch
             await two_turns(h, client, filing, sid, first="Operator one")
             await job.run_pass()
             assert (await notices(h, binding))[f"plus-title-{identity}:{generation}"]["delivered_at"]
+            await status_switch(h, "off")  # Otherwise no lead gets a card.
             inputs = h.inputs_at(sid)
             body, meta = ((NUDGE_TITLE_TEXT, {"recipient_generation": generation}) if kind == "title_nudge"
                           else ("\n".join((NUDGE_TITLE_TEXT, NUDGE_CARD_TEXT)), {"producer": "nudge_job"}))

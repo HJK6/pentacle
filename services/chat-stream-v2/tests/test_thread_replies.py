@@ -190,7 +190,7 @@ async def mutate(h, change):
 @pytest.mark.parametrize("change,reason", [
     ("mode_off", "mode_off"), ("off", "mode_off"), ("strict_off", "strict_off"),
     ("retagged", "retagged"), ("other", "retagged"), ("park", "thread_not_open"),
-    ("finish", "thread_not_open"), ("lead.clear", "no_lead"), ("close", "no_lead"),
+    ("finish", "thread_finished"), ("lead.clear", "no_lead"), ("close", "no_lead"),
 ])
 def test_return_reasons_with_and_without_acknowledgement(tmp_path, change, reason, ack):
     async def body(h):
@@ -207,8 +207,9 @@ def test_return_reasons_with_and_without_acknowledgement(tmp_path, change, reaso
         if change in {"retagged", "other"}:
             with pytest.raises(ValueError, match="thread_reply_retagged"):
                 await answer(h)
-        with pytest.raises(ValueError, match="thread_lead_holds_reply"):
-            await assistant(h)
+        if change != "finish":  # The finish returns the message in its own transaction.
+            with pytest.raises(ValueError, match="thread_lead_holds_reply"):
+                await assistant(h)
         await tick(h, 600 if change == "park" else 2)
         await tick(h, 601)
         notice, = await notices(h, "thread_lead_return")

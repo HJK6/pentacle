@@ -12,6 +12,7 @@ import thread_peer_ingress as peer
 import thread_delivery_cutover
 import thread_subscription
 import thread_source_events as source_events
+import thread_status_enforcement
 import thread_tags as tags
 import thread_direct
 import thread_public_append
@@ -433,7 +434,8 @@ def _finals_after(conn, position, archived):
     """The newest final of every stream after this position. One can be archived before the next pass."""
     finals = {}
     for table in ("main.session_event_tail", archived) if archived else ("main.session_event_tail",):
-        for stream, event in conn.execute(f"""SELECT stream_id,max(event_id) FROM {table}
+        # The grouping alone would read the whole index of the streams.
+        for stream, event in conn.execute(f"""SELECT stream_id,max(event_id) FROM {table} NOT INDEXED
                 WHERE event_id>? AND CASE WHEN json_valid(event_json) THEN
                     json_extract(event_json,'$.kind')='ASSIST_TEXT'
                     AND (json_extract(event_json,'$.raw.stop_reason')='end_turn'
@@ -947,6 +949,7 @@ class ThreadLedgerFiling:
         if start is None:
             if not probe:
                 peer.activate(conn, now)
+                thread_status_enforcement.start_default(conn)
             return True, None, None
 
         cursor = conn.execute("SELECT position FROM v2_thread_filing_state WHERE source=?",

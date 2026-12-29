@@ -14,6 +14,7 @@ from test_thread_assets import ask, publish, setup, answer as answer_question, e
 from test_thread_record import opened, rpc, show
 from test_thread_wake import FUTURE, decide, race
 from test_thread_registry import OPERATOR
+from thread_items import items
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
@@ -28,19 +29,25 @@ def test_close_cannot_discard_an_unanswered_request(tmp_path, monkeypatch, actio
         if action == "legacy":
             await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
         before = await show(h, identity)
-        with pytest.raises(VerbError, match="thread_pending_reply"):
+        if action == "retire":
+            with pytest.raises(VerbError, match="thread_pending_reply"):
+                await decide(h, identity, action, "close", evidence="receipt")
+            assert (await show(h, identity))["revision"] == before["revision"]
+        else:
             if action == "legacy":
                 await rpc(h, "thread.finish", thread_id=identity)
             else:
                 await decide(h, identity, action, "close", evidence="receipt")
-        assert (await show(h, identity))["revision"] == before["revision"]
+            assert (await show(h, identity))["state"] == "finished"
+            row = (await items(h))["request"]
+            assert row["source_id"] == f"{identity}:request:{item['request_id']}"
         assert (await status(h, item))["state"] == "saved"
 
     _run(tmp_path, journey, front_desk=True)
 
 
 @pytest.mark.parametrize("kind", ["question", "report"])
-def test_close_checks_origin_after_handoff(tmp_path, monkeypatch, kind):
+def test_close_keeps_the_card_of_an_earlier_lead(tmp_path, monkeypatch, kind):
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
@@ -50,9 +57,12 @@ def test_close_checks_origin_after_handoff(tmp_path, monkeypatch, kind):
             else:
                 assert (await assets.asset(publish(h, identity)))["type"] == "asset.publish.ok"
             await rpc(h, "thread.lead.set", thread_id=identity, stream=SEAT_B)
-            with pytest.raises(VerbError, match="thread_" + kind + "_pending"):
-                await decide(h, identity, "finish", "close", evidence="receipt")
-            assert (await show(h, identity))["lead"]["stream_id"] == SEAT_B
+            assert (await decide(h, identity, "finish", "close", evidence="receipt"))["state"] == "finished"
+            assert (await items(h)).keys() == {kind}
+            if kind == "question":
+                assert (await notify._db.call("get_agent_question", "q-public"))["state"] == "open"
+            else:
+                assert (await review(assets, "get"))["asset"]["review_status"] == "pending_review"
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -70,16 +80,24 @@ def test_close_and_registered_final_use_writer_order(tmp_path, monkeypatch, fina
         version = (await show(h, identity))["revision"]
 
         async def close():
-            error = "thread_revision_conflict" if final_first else "thread_pending_reply"
-            with pytest.raises(VerbError, match=error):
-                await rpc(h, "thread.finish", thread_id=identity, request_id="close", reason="Done",
-                          expected_revision=version, evidence="receipt")
+            args = dict(thread_id=identity, request_id="close", reason="Done", expected_revision=version, evidence="receipt")
+            if final_first:
+                with pytest.raises(VerbError, match="thread_revision_conflict"):
+                    await rpc(h, "thread.finish", **args)
+            else:
+                assert (await rpc(h, "thread.finish", **args))["state"] == "finished"
 
-        final = rpc(h, ANSWER, seat(h), request_id="final", **answer(item, sequence))
+        async def late():
+            # The desk has the message now. Two answers to it must not be possible.
+            with pytest.raises(VerbError, match="thread_"):
+                await rpc(h, ANSWER, seat(h), request_id="final", **answer(item, sequence))
+
         if final_first:
-            await race(h, monkeypatch, final, close())
+            await race(h, monkeypatch, rpc(h, ANSWER, seat(h), request_id="final", **answer(item, sequence)), close())
         else:
-            await race(h, monkeypatch, close(), final)
+            await race(h, monkeypatch, close(), late())
+            assert (await status(h, item))["state"] == "saved" and set(await items(h)) == {"request"}
+            return
         assert (await status(h, item))["state"] == "answered"
         assert (await show(h, identity))["state"] == "open"
         closed = await decide(h, identity, "finish", "close", evidence="receipt")
@@ -109,8 +127,8 @@ def test_security_stop_cannot_be_dropped_or_run_by_closure(tmp_path, monkeypatch
             await rpc(h, ANSWER, seat(h), request_id="final", **answer(item, sequence))
         await rpc(h, "thread.lead.set", thread_id=identity, stream=SENDER)
         assert (await decide(h, identity, "defer", "wait", due_at=FUTURE))["state"] == "parked"
-        with pytest.raises(VerbError, match="thread_pending_reply"):
-            await decide(h, identity, "finish", "finish", evidence="receipt")
+        assert (await decide(h, identity, "finish", "finish", evidence="receipt"))["state"] == "finished"
+        assert (await items(h))["request"]["label"].startswith("Decide on the message held after a refusal")
         assert (await status(h, item))["state"] == "saved"
         assert not h.tmux.inputs
 
@@ -151,14 +169,10 @@ def test_unassigned_item_survives_switch_off_then_resolves(tmp_path, monkeypatch
             await rpc(h, "thread.lead.clear", thread_id=identity)
             await enable_assets(h, "off")
             await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
-            with pytest.raises(VerbError, match="thread_" + kind + "_pending"):
-                await rpc(h, "thread.finish", thread_id=identity)
             other = await opened(h, "Unrelated")
             assert (await rpc(h, "thread.finish", thread_id=other))["state"] == "finished"
             if kind == "question":
                 await answer_question(notify)
-                with pytest.raises(VerbError, match="thread_question_pending"):
-                    await rpc(h, "thread.finish", thread_id=identity)
                 await rpc(h, "thread.lead.set", thread_id=identity, stream=SEAT_B)
                 await notify.recover_once()
                 assert await h.queue.drain_once(force=True) == 1
@@ -216,8 +230,8 @@ def test_schema_two_decision_and_delivery_are_distinct(tmp_path, monkeypatch):
                 assert await notify.open_report_question(SENDER, "findings") is None
                 await h.queue.drain_once(force=True)
             assert await assets._call("submit_pending", submit_id="final")
-            with pytest.raises(VerbError, match="thread_report_pending"):
-                await decide(h, identity, "finish", "closed", evidence="receipt")
+            waits = await decide(h, identity, "finish", "closed", evidence="receipt")
+            assert waits["wait_code"] == "thread_report_pending" and waits["state"] == "open"
             await assets.recover_submits()
             assert not await assets._call("submit_pending", submit_id="final")
             assert (await decide(h, identity, "finish", "closed", evidence="receipt"))["state"] == "finished"
@@ -294,8 +308,7 @@ def _review_submit_and_close_order(tmp_path, monkeypatch, *, barrier):
                     assert (await decide(h, independent, "retire", "unrelated"))["state"] == "finished"
                     release_close.set()
                     if barrier == "preflight":
-                        with pytest.raises(VerbError, match="thread_review_busy"):
-                            await asyncio.wait_for(close, 3)
+                        assert (await asyncio.wait_for(close, 3))["wait_code"] == "thread_review_busy"
                         assert (await show(h, identity))["state"] == "open"
                     else:
                         result = await asyncio.wait_for(close, 3)
@@ -317,7 +330,9 @@ def _review_submit_and_close_order(tmp_path, monkeypatch, *, barrier):
                 await answer_question(notify)
                 await h.queue.drain_once(force=True)
                 await rpc(h, "thread.lead.clear", thread_id=identity)
-                assert (await decide(h, identity, "finish", "close", evidence="receipt"))["state"] == "finished"
+                with pytest.raises(VerbError, match="thread_revision_conflict"):  # The thread went on, so that decision is over.
+                    await decide(h, identity, "finish", "close", evidence="receipt")
+                assert (await decide(h, identity, "finish", "close-again", evidence="receipt"))["state"] == "finished"
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -340,7 +355,7 @@ def test_reused_author_does_not_own_the_previous_threads_question(tmp_path, monk
 
 def test_cancelled_close_holds_locks_until_writer_finishes(tmp_path, monkeypatch):
     import threading
-    import thread_lifecycle
+    import thread_duties
 
     monkeypatch.chdir(tmp_path)
 
@@ -351,15 +366,16 @@ def test_cancelled_close_holds_locks_until_writer_finishes(tmp_path, monkeypatch
             await h.queue.drain_once(force=True)
             lifecycle = h.sessions._lifecycle_lock(*h.sessions.split(SENDER))
             entered, resume = threading.Event(), threading.Event()
-            guard = thread_lifecycle.check_close
+            transfer = thread_duties.transfer
             acquire = assets._review_lock.acquire
             queued = asyncio.Event()
 
             def hold(conn, *args):
-                guard(conn, *args)
+                result = transfer(conn, *args)
                 assert conn.in_transaction
                 entered.set()
                 assert resume.wait(5)
+                return result
 
             async def wait_review():
                 if entered.is_set():
@@ -367,7 +383,7 @@ def test_cancelled_close_holds_locks_until_writer_finishes(tmp_path, monkeypatch
                 return await acquire()
 
             with monkeypatch.context() as patch:
-                patch.setattr(thread_lifecycle, "check_close", hold)
+                patch.setattr(thread_duties, "transfer", hold)
                 patch.setattr(assets._review_lock, "acquire", wait_review)
                 close = asyncio.create_task(decide(h, identity, "finish", "close", evidence="receipt"))
                 try:
@@ -390,7 +406,7 @@ def test_cancelled_close_holds_locks_until_writer_finishes(tmp_path, monkeypatch
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_v1_question_still_blocks_release_and_unbound_report_does_not(tmp_path, monkeypatch):
+def test_v1_question_keeps_its_agent_and_unbound_report_does_not(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
@@ -401,10 +417,11 @@ def test_v1_question_still_blocks_release_and_unbound_report_does_not(tmp_path, 
             legacy = ask(h, identity, "legacy")
             del legacy["thread_id"]
             assert (await notify.prompt(legacy))["type"] == "prompt.ask.ok"
-            with pytest.raises(VerbError, match="thread_question_pending"):
-                await decide(h, identity, "finish", "close", evidence="receipt")
+            closed = await decide(h, identity, "finish", "close", evidence="receipt")
+            assert (closed["state"], closed["agent"]) == ("finished", "closing") and not await items(h)
+            assert (await h.store.fetch_session(*SENDER.split(":")))["status"] == "open"
             await notify.expire_questions_for_closed_producer(SENDER, generation=h.gen[SENDER])
-            assert (await decide(h, identity, "finish", "close", evidence="receipt"))["state"] == "finished"
+            assert (await notify._db.call("get_agent_question", "legacy"))["state"] == "expired"
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -435,8 +452,8 @@ def test_review_waiter_has_priority_and_close_can_retry(tmp_path, monkeypatch):
                 patch.setattr(lock, "acquire", enter)
                 reader = asyncio.create_task(review(assets, "get"))
                 await asyncio.wait_for(waiting.wait(), 3)
-                with pytest.raises(VerbError, match="thread_review_busy"):
-                    await decide(h, identity, "finish", "close", evidence="receipt")
+                waits = await decide(h, identity, "finish", "close", evidence="receipt")
+                assert waits["wait_code"] == "thread_review_busy"
                 assert (await asyncio.wait_for(reader, 3))["type"] == "asset.get.ok"
             assert not lock.locked()
             assert (await decide(h, identity, "finish", "close", evidence="receipt"))["state"] == "finished"
@@ -456,7 +473,7 @@ def test_legacy_finish_rechecks_even_a_return_to_the_same_lead(tmp_path, monkeyp
             async def replace_before_lock(fn, **kwargs):
                 nonlocal changed
                 result = await original(fn, **kwargs)
-                if fn.__name__ == "binding" and not changed:
+                if fn.__name__ == "scope" and not changed:
                     changed = True
                     await rpc(h, "thread.lead.set", thread_id=identity, stream=SEAT_B)
                     await rpc(h, "thread.lead.set", thread_id=identity, stream=SENDER)
@@ -492,7 +509,7 @@ def test_consumed_report_card_decides_only_its_own_revision(tmp_path, monkeypatc
             await rpc(h, "thread.lead.set", thread_id=identity, stream=SENDER)
             updated = await assets.asset(dict(publish(h, identity), body=_body("Second")))
             assert updated["asset"]["revision"] == 2
-            with pytest.raises(VerbError, match="thread_report_pending"):
-                await decide(h, identity, "finish", "second", evidence="receipt")
+            assert (await decide(h, identity, "finish", "second", evidence="receipt"))["state"] == "finished"
+            assert json.loads((await items(h))["report"]["source_id"].partition("report:")[2]) == [SENDER, "findings", 2]
 
     _run(tmp_path, journey, front_desk=True)
