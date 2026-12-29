@@ -560,7 +560,7 @@ def decision(conn, row, archived, windows=None):
     assignment = source and admission(conn, stream, rows)
     if not assignment:
         return None
-    final = filing.first_native_final(conn, source, archived)
+    final = filing.first_native_final(conn, source, archived, windows)
     if (not final or tags.instant(final["event_ts"]) > tags.instant(row["happened_at"]) + filing.REPLY_WINDOW
             or not _still_its_answer(conn, assignment, rows[0]["created_at"], final)):
         return None

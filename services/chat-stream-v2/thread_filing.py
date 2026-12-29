@@ -417,12 +417,26 @@ def _first_final(conn, table, source, transcript):
         {clause} ORDER BY event_id LIMIT 1""", (*args, transcript) if transcript else args).fetchone()
 
 
-def first_native_final(conn, source, archived):
+def first_native_final(conn, source, archived, windows=None):
     """Earliest final in the source transcript, across live and retained history."""
     transcript = (json.loads(source["event_json"]).get("raw") or {}).get("source_session_identity")
+    # Each decision page has its own snapshot. From this input up to (but
+    # excluding) its first final, every later input has the same next final.
+    # A miss covers the rest of that transcript, even across the archive.
+    key = source["stream_id"], source["session_created_at"], transcript
+    position = source["event_id"]
+    if transcript is not None and not isinstance(transcript, str):
+        windows = None
+    if windows is not None and key in windows:
+        start, final = windows[key]
+        if start <= position and (final is None or position < final["event_id"]):
+            return final
     hot = _first_final(conn, "main.session_event_tail", source, transcript)
     cold = _first_final(conn, archived, source, transcript) if archived else None
-    return min((r for r in (hot, cold) if r is not None), key=lambda r: r["event_id"], default=None)
+    final = min((r for r in (hot, cold) if r is not None), key=lambda r: r["event_id"], default=None)
+    if windows is not None:
+        windows[key] = position, final
+    return final
 
 
 def _newest_event(conn, archived):
@@ -502,7 +516,7 @@ def _reply_decision(conn, row, now, archived, ledger, windows):
         return ("no_reply", None) if now >= tags.instant(row["happened_at"]) + REPLY_WINDOW else None
     source = _proven_input(conn, rows, stream, archived, strict=False)
     if source is not None:
-        final = first_native_final(conn, source, archived)
+        final = first_native_final(conn, source, archived, windows)
         if final and tags.instant(final["event_ts"]) <= tags.instant(row["happened_at"]) + REPLY_WINDOW:
             interval = thread_turn_boundary.input_window(conn, stream, source["session_created_at"], final=final, same_transcript=True)
             if interval and [user["event_id"] for user in interval[0]] == [source["event_id"]]:
@@ -584,7 +598,7 @@ class ThreadLedgerFiling:
                 conn.execute("BEGIN IMMEDIATE")
                 thread_chat.reconcile(conn, parent, after, through, PAGE_SIZE, probe=False)
 
-        cursor, through, ready = await self.ledger.store.read_feature(check)
+        cursor, through, ready = await self.ledger.store.read_filing(check)
         self.chat_after, self.chat_through = (cursor, through) if 0 < cursor < through else (0, None)
         if ready:
             await self.ledger.write(write)
@@ -609,7 +623,7 @@ class ThreadLedgerFiling:
         if self.late_proofs_checked:
             return
         try:
-            found = await self.ledger.store.read_feature(missed, slow=True)
+            found = await self.ledger.store.read_filing(missed)
         except Exception:
             # An unknown coverage or a timed-out read is decided again on the writer.
             found = True
@@ -619,7 +633,7 @@ class ThreadLedgerFiling:
 
     async def _ask_public_receipts(self):
         after = self.public_wait_after
-        waiting = await self.ledger.store.read_feature(lambda conn: conn.execute(
+        waiting = await self.ledger.store.read_filing(lambda conn: conn.execute(
             "SELECT 1 FROM v2_thread_public_filing_wait WHERE request_id>? LIMIT 1", (after,)).fetchone() is not None)
         if not waiting:
             self.public_wait_after = ""
@@ -824,7 +838,7 @@ class ThreadLedgerFiling:
             return self._page(conn, source)
 
         try:
-            change = await self.ledger.store.read_feature(question, slow=source == "receipts")
+            change = await self.ledger.store.read_filing(question)
         except Exception:
             # Unknown coverage or a timed-out probe is decided again on the writer.
             change = True
@@ -840,7 +854,7 @@ class ThreadLedgerFiling:
         return spec_change_cursor(conn), int(tags.instant(start[0]).replace(microsecond=0).timestamp())
 
     async def _ask_spec_changes(self):
-        decision = await self.ledger.store.read_feature(self._spec_change_decision)
+        decision = await self.ledger.store.read_filing(self._spec_change_decision)
         if decision is None:
             return 0
         page = await asyncio.to_thread(_spec_change_page, self.ledger.memory_root, *decision)
@@ -876,7 +890,7 @@ class ThreadLedgerFiling:
             return bool(changes), self._page_result(page, last), last
 
         try:
-            change, result, end = await self.ledger.store.read_feature(question, slow=True)
+            change, result, end = await self.ledger.store.read_filing(question)
             self.reply_rest = rest
         except Exception as exc:
             # A probe still working at its deadline is not repeated on the writer at once:
@@ -936,7 +950,7 @@ class ThreadLedgerFiling:
                 return result
 
         try:
-            change, result = await self.ledger.store.read_feature(question)
+            change, result = await self.ledger.store.read_filing(question)
         except Exception:
             change = True
         if change:
@@ -1017,7 +1031,7 @@ class ThreadLedgerFiling:
                 return self._peer_ingress_page(conn, now, after, end)
 
         try:
-            result = await self.ledger.store.read_feature(question)
+            result = await self.ledger.store.read_filing(question)
         except Exception:
             result = True, after, end
         if result[0]:

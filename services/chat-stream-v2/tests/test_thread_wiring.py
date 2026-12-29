@@ -44,13 +44,13 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
         filing = thread_filing.ThreadLedgerFiling(h.ledger)
         store = h.store
         writer, feature, slow = store.call_diag, store.feature_read_diag, store.slow_read_diag
+        background = store.filing_read_diag
         initial = _ledger_ops(writer)
         assert await filing.tick() == (dict.fromkeys(thread_filing.SOURCES, 0) | {"answers": 0, "replies": 0, "public_receipts": 0})
         assert _ledger_ops(writer) == initial
-        assert _ledger_ops(feature)["ThreadLedgerFiling._ask_source.locals.question"] == len(thread_filing.SOURCES) - 1
-        assert _ledger_ops(feature)["ThreadLedgerFiling._ask_answers.locals.question"] == 1
-        assert _ledger_ops(slow)["ThreadLedgerFiling._ask_source.locals.question"] == 1
-        assert _ledger_ops(slow)["ThreadLedgerFiling._ask_replies.locals.question"] == 1
+        assert _ledger_ops(background)["ThreadLedgerFiling._ask_source.locals.question"] == len(thread_filing.SOURCES)
+        assert _ledger_ops(background)["ThreadLedgerFiling._ask_answers.locals.question"] == 1
+        assert _ledger_ops(background)["ThreadLedgerFiling._ask_replies.locals.question"] == 1
 
         def seed(conn):
             with conn:
@@ -82,7 +82,7 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
                     for message in caplog.messages if (prefix := message.partition(" ")[0])
                     in {"store_call_top", "store_read_top"} and (item := json.loads(message[len(prefix) + 1:]))}
 
-        expected = {diag.worker: sum(_ledger_ops(diag).values()) for diag in (writer, feature, slow)}
+        expected = {diag.worker: sum(_ledger_ops(diag).values()) for diag in (writer, feature, slow, background)}
         original = store_call_diag.FEATURE_GROUPS
         with monkeypatch.context() as patch:
             misspelled = tuple((group, ("ThreadLedgr",) if group == "thread_ledger" else names)
@@ -95,7 +95,7 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
             clone._totals = dict(writer._totals)
             clone._summarize(time.monotonic())
             assert counts()[writer.worker] == 0 and expected[writer.worker] > 0
-        for diag in (writer, feature, slow):
+        for diag in (writer, feature, slow, background):
             diag._summarize(time.monotonic())
         assert counts() == expected
 
@@ -160,22 +160,22 @@ def test_running_reply_probe_defers_one_writer_pass(tmp_path, monkeypatch, resta
         filing = thread_filing.ThreadLedgerFiling(h.ledger)
         await filing._ask_source("receipts")
         writer = "ThreadLedgerFiling._ask_replies.locals.write"
-        read = h.store.read_feature
+        read = h.store.read_filing
         decide = filing._replies_decision
 
-        async def short_read(fn, *, slow):
-            return await read(fn, slow=slow, deadline_s=0.25)
+        async def short_read(fn):
+            return await read(fn, deadline_s=0.25)
 
         async def delayed_probe(*, late=False):
             entered, release = threading.Event(), threading.Event()
 
-            async def finished_before_handling(fn, *, slow):
+            async def finished_before_handling(fn):
                 # The probe is still working at its deadline and done before the caller looks.
                 try:
-                    return await short_read(fn, slow=slow)
+                    return await short_read(fn)
                 except FeatureReadTimeout:
                     release.set()
-                    await read(lambda conn: None, slow=True)
+                    await read(lambda conn: None)
                     raise
 
             def delayed(*args, **kwargs):
@@ -186,14 +186,14 @@ def test_running_reply_probe_defers_one_writer_pass(tmp_path, monkeypatch, resta
 
             with monkeypatch.context() as patch:
                 patch.setattr(filing, "_replies_decision", delayed)
-                patch.setattr(h.store, "read_feature", finished_before_handling if late else short_read)
+                patch.setattr(h.store, "read_filing", finished_before_handling if late else short_read)
                 try:
                     count = await filing._ask_replies(now)
                     assert entered.is_set()
                     return count
                 finally:
                     release.set()
-                    await read(lambda conn: None, slow=True)
+                    await read(lambda conn: None)
 
         monkeypatch.setattr(thread_filing, "PAGE_SIZE", 1)
         assert await filing._ask_replies(now) == 1
@@ -241,10 +241,10 @@ def test_running_reply_probe_defers_one_writer_pass(tmp_path, monkeypatch, resta
         assert await filing._ask_replies(now) == 1
         assert await h.store.submit(waiting) == ["request-1", "request-2"]
         # A timeout before the callback starts must still take the writer immediately.
-        async def queued(fn, *, slow):
+        async def queued(fn):
             raise FeatureReadTimeout("queued")
 
-        monkeypatch.setattr(h.store, "read_feature", queued)
+        monkeypatch.setattr(h.store, "read_filing", queued)
         assert await filing._ask_replies(now) == 1
         assert await h.store.submit(waiting) == ["request-2"]
         assert await filing._ask_replies(now) == 1

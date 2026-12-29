@@ -1672,6 +1672,8 @@ class Server:
         fields = dict(conn_id=state.conn_id, action=action, elapsed_ms=round(elapsed * 1000, 3),
                       process_cpu_ms=cpu_ms, checkpoint_overlap="unknown", feature_reader_counted=False,
                       store_scope="completed_writer_history_slow", **timing.fields())
+        if timing.reader_waits is not None:
+            fields["reader_waits"] = timing.reader_waits
         # SQLite's automatic checkpoints aren't observable here. A single off-loop
         # metadata sample can supply a hint. Never wait for it or queue a backlog.
         if not start or not end or end[1] < start[1] or getattr(self, "_request_stat", None) is not None:
@@ -3046,6 +3048,9 @@ class Server:
         decision = _AuthDiagnostic(websocket, "hello" if is_hello else "request", _monotonic())
         token = _CONN_AUTH.set(decision)
         timing = RequestTiming()
+        if (isinstance(msg, dict) and msg.get("type") == "thread_ledger.thread.show"
+                and msg.get("include_context") is True):
+            timing.reader_waits = []
         timing_token = request_timing.set(timing)
         clocks = _request_clocks()
         try:
