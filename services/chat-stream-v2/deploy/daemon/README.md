@@ -84,8 +84,11 @@ python3 daemon_settings.py PENTACLE_MEMORY_ROOT
 python3 daemon_settings.py --file /path/to/daemon.plist
 ```
 
-Each row shows a name and `set` for a nonempty value or `not set` for an
-empty or requested but missing setting. The command never prints values.
+Each row shows a known daemon setting name and `set` for a nonempty value or `not set` for an
+empty or requested but missing setting. The reader counts unknown names
+without displaying them, including names supplied as arguments. It uses
+an exact list in `daemon_settings.py` so a misplaced value cannot become
+a new output name. Add new daemon keys there to show their set state.
 It reads the saved LaunchAgent's `EnvironmentVariables` on macOS and
 `~/.config/pentacle/daemon.env` on Linux. Use `--file` for a specific
 `.plist` or `.env` file. Keep each environment assignment on one line.

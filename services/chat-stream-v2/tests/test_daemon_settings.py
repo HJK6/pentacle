@@ -18,42 +18,43 @@ def invoke(home, *args):
 @pytest.mark.parametrize("fmt", [plistlib.FMT_XML, plistlib.FMT_BINARY])
 def test_launch_agent_prints_only_names_and_presence(tmp_path, fmt):
     path = tmp_path / f"{MARK}.plist"
-    values = {"TOKEN": MARK + "\nEMBEDDED=extra", "EMPTY": "", "PORT": "7791", "ZERO": "0"}
+    values = {"PATH": MARK + "\nEMBEDDED=extra", "EXPO_ACCESS_TOKEN": "", "HOME": "7791", "PENTACLE_MEMORY_ROOT": "0"}
     original = plistlib.dumps({"Label": MARK, "ProgramArguments": [MARK],
                                "EnvironmentVariables": values}, fmt=fmt)
     path.write_bytes(original)
     result = invoke(tmp_path, "--file", path)
     assert result.returncode == 0
-    assert result.stdout == "EMPTY\tnot set\nPORT\tset\nTOKEN\tset\nZERO\tset\n"
+    assert result.stdout == "EXPO_ACCESS_TOKEN\tnot set\nHOME\tset\nPATH\tset\nPENTACLE_MEMORY_ROOT\tset\n"
     assert not result.stderr
     assert path.read_bytes() == original
-    result = invoke(tmp_path, "--file", path, "TOKEN", "ABSENT", "EMPTY")
+    result = invoke(tmp_path, "--file", path, "PATH", "AWS_REGION", "EXPO_ACCESS_TOKEN")
     assert result.returncode == 0
-    assert result.stdout == "ABSENT\tnot set\nEMPTY\tnot set\nTOKEN\tset\n"
+    assert result.stdout == "AWS_REGION\tnot set\nEXPO_ACCESS_TOKEN\tnot set\nPATH\tset\n"
     assert not result.stderr
 
 
 def test_default_source_is_scoped_to_the_daemon(tmp_path):
     if sys.platform == "darwin":
         path = tmp_path / "Library/LaunchAgents/com.pentacle.chat-streamd-v2.plist"
-        data = plistlib.dumps({"EnvironmentVariables": {"LOCAL": MARK}})
+        data = plistlib.dumps({"EnvironmentVariables": {"HOME": MARK}})
     else:
         path = tmp_path / ".config/pentacle/daemon.env"
-        data = f"LOCAL={MARK}\n".encode()
+        data = f"HOME={MARK}\n".encode()
     path.parent.mkdir(parents=True)
     path.write_bytes(data)
     result = invoke(tmp_path)
-    assert (result.returncode, result.stdout, result.stderr) == (0, "LOCAL\tset\n", "")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "HOME\tset\n", "")
 
 
 def test_env_file_never_evaluates_values(tmp_path):
     path = tmp_path / "daemon.env"
-    data = (f"# {MARK}\n; comment\n\nA={MARK}=more\nB = ''\nC=\"\"\nD= \n"
-            "E=$(touch unexpected)\nF=0\nF=\nG=' ' \n")
+    data = (f"# {MARK}\n; comment\n\nAWS_REGION={MARK}=more\nEXPO_ACCESS_TOKEN = ''\nEXPO_PROJECT_ID=\"\"\nHOME= \n"
+            "PATH=$(touch unexpected)\nPENTACLE_MEMORY_ROOT=0\nPENTACLE_MEMORY_ROOT=\nWORK_LANES_REFRESH_MIN_S=' ' \n")
     path.write_text(data)
     result = invoke(tmp_path, "--file", path)
     assert result.returncode == 0
-    assert result.stdout == "A\tset\nB\tnot set\nC\tnot set\nD\tnot set\nE\tset\nF\tnot set\nG\tset\n"
+    assert result.stdout == ("AWS_REGION\tset\nEXPO_ACCESS_TOKEN\tnot set\nEXPO_PROJECT_ID\tnot set\n"
+                             "HOME\tnot set\nPATH\tset\nPENTACLE_MEMORY_ROOT\tnot set\nWORK_LANES_REFRESH_MIN_S\tset\n")
     assert not result.stderr and not (tmp_path / "unexpected").exists()
     assert path.read_text() == data
 
@@ -111,3 +112,35 @@ def test_launch_agent_default_and_release_label(tmp_path, monkeypatch):
     assert daemon_settings.default_file() == folder / "com.pentacle.chat-streamd-v2.plist"
     monkeypatch.setenv("PENTACLE_RELEASE_LAUNCHD_LABEL", "org.example.daemon")
     assert daemon_settings.default_file() == folder / "org.example.daemon.plist"
+
+
+@pytest.mark.parametrize("data", [
+    "PENTACLE_MEMORY_ROOT=c3ludGhldGlj\nTUFSS0VSCg==\n",
+    "MARKERVALUE=PENTACLE_MEMORY_ROOT\n",
+    "# old setting \\\nMARKERPART=rest\n",
+    "PENTACLE_MARKERVALUE=swapped\n",
+])
+def test_unknown_names_in_damaged_env_are_counted_only(tmp_path, data):
+    path = tmp_path / "daemon.env"
+    path.write_text(data)
+    result = invoke(tmp_path, "--file", path)
+    expected = "PENTACLE_MEMORY_ROOT\tset\n" if data.startswith("PENTACLE_MEMORY_ROOT=") else ""
+    assert (result.returncode, result.stderr) == (0, "")
+    assert result.stdout == expected + "1 entry with an unknown name\n"
+
+
+def test_swapped_plist_entries_are_counted_only(tmp_path):
+    path = tmp_path / "daemon.plist"
+    path.write_bytes(plistlib.dumps({"EnvironmentVariables": {
+        "MARKERVALUE": "PENTACLE_MEMORY_ROOT", "WORK_UNKNOWN": "", "HOME": MARK}}))
+    result = invoke(tmp_path, "--file", path)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, "HOME\tset\n2 entries with an unknown name\n", "")
+
+
+def test_unknown_arguments_never_echo(tmp_path):
+    path = tmp_path / "daemon.env"
+    path.write_text("MARKERVALUE=HOME\n")
+    for name in ("MARKERVALUE", "MISTYPEDVALUE", "AGENT_ORCH_MISTYPEDVALUE"):
+        result = invoke(tmp_path, "--file", path, name)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "1 entry with an unknown name\n", "")
