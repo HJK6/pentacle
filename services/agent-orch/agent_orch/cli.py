@@ -101,6 +101,7 @@ from . import model_routing_cli
 from . import start_thread_cli
 
 import _shared
+from _shared.retired_options import accept_retired_option
 from _shared.session_projection import public_session_reply as _public_session_reply
 from _shared.report_payload_v1 import EXAMPLE_SUMMARY, SchemaError, validate as validate_report_payload
 from _shared.asset_schema import (
@@ -6840,14 +6841,14 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     start_parser = subparsers.add_parser("start", help="Deprecated no-op; verbs connect direct to chat_streamd.")
-    start_parser.add_argument("--workspace", help=argparse.SUPPRESS)
-    start_parser.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
-    start_parser.add_argument("--as", dest="as_override", help=argparse.SUPPRESS)
+    accept_retired_option(start_parser, "--workspace", takes_value=True)
+    accept_retired_option(start_parser, "--force")
+    accept_retired_option(start_parser, "--as", takes_value=True)
     start_parser.set_defaults(func=start)
 
     stop_parser = subparsers.add_parser("stop", help="Deprecated no-op; no local wrapper is running.")
-    stop_parser.add_argument("--workspace", help=argparse.SUPPRESS)
-    stop_parser.add_argument("--kill-children", action="store_true", help=argparse.SUPPRESS)
+    accept_retired_option(stop_parser, "--workspace", takes_value=True)
+    accept_retired_option(stop_parser, "--kill-children")
     stop_parser.set_defaults(func=stop)
 
     compact_parser = subparsers.add_parser("compact", help="Request context compaction for this seat now.")
@@ -7253,12 +7254,7 @@ def build_parser() -> argparse.ArgumentParser:
             "the reconcile_command."
         ),
     )
-    send_parser.add_argument(
-        "--inline-inbox",
-        dest="inline_inbox",
-        action="store_true",
-        help="Deprecated no-op; send always carries validated INBOX_V1 inline.",
-    )
+    accept_retired_option(send_parser, "--inline-inbox")
     send_parser.add_argument("--quiet", action="store_true", help="Suppress retry progress lines on stderr.")
     send_parser.add_argument("--timeout", type=float, default=30.0)
     send_parser.add_argument("--qa-spec-id", type=_spec_id_arg)
@@ -8376,7 +8372,7 @@ def build_parser() -> argparse.ArgumentParser:
     reparent_parser.set_defaults(func=reparent)
 
     await_parser = subparsers.add_parser("await")
-    await_parser.add_argument("--read-outbox", action="store_true", help="Deprecated no-op; await uses chat_streamd await_report.")
+    accept_retired_option(await_parser, "--read-outbox")
     await_parser.add_argument("--include-details", action="store_true")
     await_parser.add_argument("--include-extras", action="store_true")
     # default None → resolved in parse_args to a mode-aware default (30s for
@@ -8454,7 +8450,7 @@ def build_parser() -> argparse.ArgumentParser:
     await_spawn_parser.set_defaults(func=await_spawn)
 
     list_parser = subparsers.add_parser("list")
-    list_parser.add_argument("--include-children", action="store_true", help="Deprecated no-op; direct snapshots include subagents.")
+    accept_retired_option(list_parser, "--include-children")
     list_parser.add_argument("--timeout", type=float, default=None)
     list_parser.set_defaults(func=list_sessions)
 
