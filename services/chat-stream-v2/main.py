@@ -898,6 +898,7 @@ async def run(args: argparse.Namespace) -> int:
     # env keys byte-identically; daff reads PENTACLE_ASSISTANT_DAFF_* and stays
     # inert until configured.
     assistant_configs = AssistantCompositeConfig.all_from_env()
+    primary_stream = assistant_configs[primary_assistant_name()].stream_id
 
     def _assistant_router_for(cfg: AssistantCompositeConfig):
         return (
@@ -997,7 +998,9 @@ async def run(args: argparse.Namespace) -> int:
                 "Publish visible prose only with: agent-orch assistant publish "
                 f"--request-id publish:{dispatch_id} --composite-stream-id {route_stream_id} "
                 f"--dispatch-id {dispatch_id} --reply-to-message-id {source_message_id} "
-                "--publish-kind prose --message <text>\n"
+                "--publish-kind prose --message <text>"
+                # Only the primary assistant files by tag, as in its direct dispatch.
+                f"{store.no_reply_final_suffix if route_stream_id == primary_stream else ''}\n"
                 "For a bound lane's terminal report, use the existing agent-orch report --result "
                 "JSON with extras.assistant_composite containing exactly stream_id (the composite), "
                 "lane_id and dispatch_id from this task. Preserve the same report_id on retry. "

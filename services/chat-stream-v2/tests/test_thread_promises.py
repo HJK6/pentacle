@@ -437,8 +437,6 @@ def test_survivor_keeps_a_single_promise_through_merge_and_undo(tmp_path, monkey
         clock = await start(h)
         source = await opened(h, "Duplicate")
         first = await post(h, "plan", owes="Link", owes_due="+1h")
-        with pytest.raises(ValueError, match="thread_promise_pending"):
-            await decision(h, "finish", h.thread, "close")
         plan = await command(h, "merge.preview", source, survivor_id=h.thread)
         await command(h, "merge", source, request_id="merge", reason="Duplicate",
                       survivor_id=h.thread, expected_revision=plan["expected_revision"],

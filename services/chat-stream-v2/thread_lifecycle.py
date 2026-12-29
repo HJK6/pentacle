@@ -1,8 +1,10 @@
 """Decisions attached to the registry's immutable state events."""
 
-from datetime import datetime, timezone
+from contextlib import AsyncExitStack
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import uuid
 
 import thread_tags as tags
 import thread_work
@@ -31,6 +33,11 @@ def initialize(conn):
         survivor_id TEXT REFERENCES v2_threads(thread_id))""")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_lifecycle_survivor
         ON v2_thread_lifecycle_events(survivor_id,sequence)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_finish_decisions (
+        request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, operator_source TEXT,
+        intent_json TEXT NOT NULL, entries INTEGER NOT NULL, refused TEXT)""")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_finish_instruction
+        ON v2_thread_finish_decisions(thread_id,operator_source) WHERE operator_source IS NOT NULL""")
 
 
 def details(conn, sequence):
@@ -208,6 +215,8 @@ def _request_json(action, args):
     names = ("thread_id", "request_id", "expected_revision", "reason", "evidence",
              "due_at", "return_event", "successor_id", "survivor_id",
              "expected_survivor_revision", "ruling_id", "ruling_message_id", "work_tags")
+    if action == "thread.finish":
+        names += ("expected_lead", "operator_source", "final", "members")
     if action == "thread.answer.v2":
         names += ("original_request_id", "dispatch_id", "state")
     fields = {key: args[key] for key in names if key in args}
@@ -421,6 +430,10 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     sequence = _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
     if decision.get("work_tags"):
         thread_work.apply(conn, identity, sequence, decision["work_tags"])
+    goes_on(conn, operation, actor, {identity, survivor} - {None}, questions_path)
+    if operation == "merged":
+        import thread_staffing
+        thread_staffing.merged(conn, identity, survivor)
     if action == thread_work.UNDO and register_detached:
         assigned = any(item["thread_id"] == identity for item in decision.get("work_tags", ()))
         register_detached(conn, identity, assigned)
@@ -518,3 +531,397 @@ def settle_return(conn, item, actor, generation, reason):
         decision.update(action="restore_defer", restored_wake_id=item["wake_id"], missing_reason=True,
                         retains_staffing=_scheduled(conn, item))
         _write(conn, identity, "parked", decision, "daemon", None)
+
+
+# -- the one finish ------------------------------------------------------------
+
+#: How long a finish waits before it looks again. A message in transit has its receipt within this time.
+TRANSIT = timedelta(seconds=30)
+
+
+class Wait(Exception):
+    """The finish has to wait for something that ends by itself or by the operator."""
+
+    def __init__(self, code, retry_at=None):
+        super().__init__(code)
+        self.code, self.retry_at = code, retry_at
+
+
+#: Why a finish waits and who ends that. Without a time it ends only by somebody's word.
+WAITS = {
+    "thread_replacement_pending": "The thread is changing its agent, and the service ends that change by itself.",
+    "thread_review_busy": "A review of a report is being saved, which ends by itself.",
+    "thread_report_pending": "The operator has comments or choices on a report that are not sent yet or still on their "
+                             "way. Only the operator can send or delete them.",
+    "thread_pending_reply": "A message is on its way to the agent. It arrives or fails by itself.",
+    "thread_kept_open": "The thread is marked to stay open. Only the operator's word ends that earlier.",
+    "thread_show_first": "The operator wants to see the result first and has not answered yet.",
+}
+REFUSED = {
+    "thread_revision_conflict": "Something new happened in the thread after the finish was asked for.",
+    "thread_merged": "The thread was combined into another one in the meantime.",
+}
+
+
+ORDERED = ("The operator has already asked to close this thread. That waits, and the service carries it out by itself. "
+           "This finish would have to wait too, so nothing was changed.")
+
+
+def wait_words(code, retry_at=None):
+    """Why a finish waits, who ends that and when the service looks again."""
+    return (f"Not finished yet. {WAITS.get(code, f'Something has to end first ({code}).')} " +
+            (f"The service tries it again by itself after {retry_at}." if retry_at else
+             "The service looks every few minutes and finishes the thread as soon as that has ended."))
+
+
+def refused_words(code):
+    """Why a finish that waited was given back to the desk."""
+    return f"{REFUSED.get(code, f'The service could not repeat the finish ({code}).')} Read the thread and decide again."
+
+
+def lead_command(identity):
+    """How a lead ends its thread and itself, ready to copy. Nobody else may use it."""
+    return (f'agent-orch thread-ledger thread finish {identity} --operator-source MESSAGE_ID '
+            '--final "YOUR LAST ANSWER" --covers KIND STREAM MESSAGE_ID')
+
+
+def lead_words(identity):
+    return ("When the operator tells you to close this thread and yourself, run:\n"
+            f"{lead_command(identity)}\n"
+            "MESSAGE_ID is the message that says so. Repeat --covers for each message your last answer settles. The rest "
+            f"goes to the desk. KIND, STREAM and MESSAGE_ID stand in\n"
+            f"agent-orch thread-ledger timeline --thread {identity} --full --json")
+
+
+#: The one row of a thread that is no instruction: the last word against finishing it. No caller may use this key.
+LATER = "later-word:"
+
+
+def mark_start(conn):
+    """Of the time before this version nobody knows which word came last. It ends here, in every thread.
+
+    An instruction to a lead has to be newer, and with this row the revision is another one."""
+    conn.execute("""INSERT OR IGNORE INTO v2_thread_finish_decisions
+        SELECT ?,'',NULL,json_object('tag',(SELECT coalesce(max(id),0) FROM v2_thread_tags)),?,'thread_revision_conflict'""",
+        (LATER, tags.send_receipt_high_water(conn)))
+
+
+def instruction(conn, request, actor):
+    """The stored instruction that this request repeats, or None for a new one. Only the open task can resume it.
+
+    The request ID names it, and for a lead also the operator's message, with another ID or none. What has ended stays
+    ended, for everybody."""
+    key, source = request.get("request_id"), request.get("operator_source")
+    if isinstance(key, str) and key.startswith(LATER):
+        raise ValueError("thread_request_id_invalid")
+    rows = conn.execute("""SELECT request_id,intent_json,refused FROM v2_thread_finish_decisions
+        WHERE request_id=? OR thread_id=? AND operator_source=?""", (key, request["thread_id"], source)).fetchall()
+    if not rows:
+        return None
+    if len(rows) > 1:
+        raise ValueError("thread_request_conflict")
+    if rows[0]["refused"]:
+        raise ValueError(rows[0]["refused"])
+    stored = json.loads(rows[0]["intent_json"])
+    # A lead has no ID to keep, and its words are compared with the ones that were published.
+    free = ("request_id", "expected_revision", "final") if source else ("expected_revision",)
+    if {name: value for name, value in stored.items() if name not in free} != json.loads(json.dumps(
+            {**{name: value for name, value in request.items() if name not in free}, "actor": actor})):
+        raise ValueError("thread_request_conflict")
+    if not source and stored["expected_revision"] != request.get("expected_revision"):
+        raise ValueError("thread_revision_conflict")
+    del stored["actor"]
+    return stored
+
+
+def unnamed(conn, request):
+    """The ID of a call that sends none: the same words on the same state are one instruction.
+
+    One that a hold withdrew also stays the same for as long as that hold stands."""
+    from thread_review import _kept_open, _record
+
+    said = {name: value for name, value in request.items() if name not in ("request_id", "expected_revision")}
+    if _kept_open(_record(conn, request["thread_id"])):
+        for key, intent in conn.execute("""SELECT request_id,intent_json FROM v2_thread_finish_decisions
+                WHERE thread_id=? AND refused='thread_kept_open' ORDER BY entries DESC""", (request["thread_id"],)):
+            if said.items() <= json.loads(intent).items():
+                return key
+    return "finish-" + hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()[:32]
+
+
+def approval(conn, identity, key):
+    """What the operator approved with this answer, or None. The card and the state may have moved since."""
+    row = conn.execute("""SELECT intent_json,refused FROM v2_thread_finish_decisions
+        WHERE thread_id=? AND json_extract(intent_json,'$.answer.request_id')=?""", (identity, key)).fetchone()
+    if row and row["refused"]:
+        raise ValueError(row["refused"])
+    return row and json.loads(row["intent_json"])
+
+
+def _accept(conn, request, actor):
+    """A new instruction is the only one from here on. The one that waited is over, whether this one waits or finishes."""
+    import thread_staffing
+
+    if (prior := waiting(conn, request["thread_id"])) and prior["request_id"] != request["request_id"]:
+        refuse(conn, prior, "thread_revision_conflict")
+        if actor["role"] != "operator":
+            thread_staffing.ended(conn, prior, "thread_revision_conflict")
+    conn.execute("INSERT INTO v2_thread_finish_decisions VALUES (?,?,?,?,?,NULL)",
+        (request["request_id"], request["thread_id"], request.get("operator_source"),
+         json.dumps({**request, "actor": actor}, sort_keys=True), tags.send_receipt_high_water(conn)))
+
+
+def later_word(conn, identity, questions_path):
+    """A word against finishing. Whatever was asked for before it, seen or not, can no longer close the thread."""
+    from thread_registry import state
+
+    before = state(conn, identity, questions_path)
+    conn.execute("""INSERT INTO v2_thread_finish_decisions VALUES (?,?,NULL,?,?,'thread_revision_conflict')
+        ON CONFLICT(request_id) DO UPDATE SET intent_json=excluded.intent_json,entries=excluded.entries""",
+        (LATER + identity, identity, json.dumps({"token": uuid.uuid4().hex}), tags.send_receipt_high_water(conn)))
+    # The word itself is no news for a review of the thread as it stood.
+    conn.execute("UPDATE v2_thread_reviews SET revision=? WHERE thread_id=? AND revision=?",
+                 (state(conn, identity, questions_path), identity, before))
+
+
+def goes_on(conn, operation, actor, threads, questions_path):
+    """An instruction given before belongs to the thread as it was. Only the operator can put off what they asked for."""
+    if operation in {"reopened", "merged", "merge_undo_open", "merge_undo_finished"} or (
+            operation == "parked" and actor.startswith("operator:")):
+        for identity in threads:
+            later_word(conn, identity, questions_path)
+
+
+def later_words(conn, sources):
+    """The last word against finishing in each of these threads, with the place of the newest message before it."""
+    return [tuple(row) for row in conn.execute("""SELECT request_id,intent_json,entries FROM v2_thread_finish_decisions
+        WHERE request_id IN (SELECT ? || value FROM json_each(?)) ORDER BY request_id""", (LATER, json.dumps(sources)))]
+
+
+def spoken_against(conn, sources):
+    """The place in the order of receipts after which a message can tell to close these threads."""
+    return max((place for *_, place in later_words(conn, [*sources, ""])), default=0)
+
+
+def refuse(conn, intent, code):
+    """Over for good. The first reason stays."""
+    conn.execute("UPDATE v2_thread_finish_decisions SET refused=? WHERE request_id=? AND refused IS NULL",
+                 (code, intent["request_id"]))
+
+
+def waiting(conn, identity):
+    """The finish of this thread that has to wait, as its task stored it, or None."""
+    import thread_staffing
+
+    task = thread_staffing.open_task(conn, identity)
+    return json.loads(task["finish_intent"]) if task and task["finish_intent"] else None
+
+
+def withdraw(conn, identity):
+    """The later word is to keep the thread open, so a finish that still waits is over. Returns whether there was one."""
+    import thread_staffing
+
+    task = thread_staffing.open_task(conn, identity)
+    ending = (thread_staffing.FINISH, thread_staffing.ENDED)
+    if not task or not set(ending) & set(thread_staffing._causes(task)):
+        return False
+    if intent := waiting(conn, identity):
+        refuse(conn, intent, "thread_kept_open")
+    conn.execute("UPDATE v2_thread_review_jobs SET finish_intent=NULL,task_due_at=NULL WHERE thread_id=?", (identity,))
+    thread_staffing._drop(conn, task, *ending)
+    return True
+
+
+def finish(conn, ledger, intent, actor, review, *, words=None):
+    """Finish a thread for the desk, for its lead or for the operator. Everything that still waits becomes the desk's.
+
+    The caller owns the locks and the transaction. `actor` holds role, actor and generation, already verified, and
+    `review` the facts of the review lock. `words(conn, args, new)` judges a lead's new instruction and publishes its
+    last words. A finish that has to wait writes only its task and returns `wait_code`."""
+    from thread_direct import audience
+    from thread_organization import _operator_reference, open_owed
+    from thread_registry import _show, canonical_thread_id, revision, thread_source_ids
+    import thread_archive
+    import thread_duties
+    import thread_home
+    import thread_leads as leads
+    import thread_public_append
+    import thread_replace
+    import thread_rolling
+    import thread_staffing
+
+    identity, stream, action = intent["thread_id"], ledger.composite_stream, "thread.finish"
+    writer, generation = actor["actor"], actor["generation"]
+    args = {key: value for key, value in intent.items() if key not in ("actor", "wait_code", "retry_at")}
+    if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
+        raise ValueError("thread_id_invalid")
+    thread_home.require_ordinary(conn, identity)
+    if audience(conn, identity) is not None:
+        raise ValueError("thread_direct_unauthorized")
+    _text(args.get("request_id"), "thread_request_id_invalid")
+    stored = instruction(conn, args, actor)
+    args = stored or args
+    ordered = waiting(conn, identity)
+    if ordered and (stored or actor["role"] == "operator" or ordered["actor"]["role"] != "operator"
+                    or ordered["expected_revision"] != revision(conn, identity, ledger.questions_path)):
+        ordered = None
+    if words:
+        words(conn, args, stored is None)
+    current = _show(conn, stream, identity, questions_path=ledger.questions_path)
+    current["open_owed_ids"] = open_owed(conn, stream, thread_source_ids(conn, identity))
+    if replay(conn, identity, action, args, writer, generation):
+        return current
+    if canonical_thread_id(conn, identity) != identity:
+        raise ValueError("thread_merged")
+    lead = leads.current_lead(conn, identity)
+    if args.get("expected_revision") != current["revision"] or "expected_lead" in args and args["expected_lead"] != lead:
+        raise ValueError("thread_revision_conflict")
+    if current["state"] == "finished":
+        return current
+    if stored and (waiting(conn, identity) or {}).get("request_id") != args["request_id"]:
+        raise ValueError("thread_revision_conflict")
+    reason = _text(args.get("reason"), "thread_reason_required")
+    thread_public_append.desk_cleanup_sources(conn, ledger, identity)
+    # The desk needs no ruling to finish. One that it names has to be real, or the record would claim it.
+    if (ruling := args.get("ruling_message_id")) is not None and not (isinstance(ruling, str) and _operator_reference(
+            conn, ledger, ruling, writer, thread_id=identity)):
+        raise ValueError("thread_cleanup_unauthorized")
+    if not stored:
+        _accept(conn, args, actor)
+    try:
+        _require_quiet(conn, identity, review, consent=actor["role"] == "operator")
+    except Wait as wait:
+        if ordered:  # The transaction takes everything back. Only a newer word of the operator replaces theirs.
+            raise ValueError("thread_operator_finish_waiting: " + ORDERED) from None
+        intent = {**args, "actor": actor, "wait_code": wait.code, "retry_at": wait.retry_at and tags.timestamp(wait.retry_at)}
+        task = thread_staffing.require_task(conn, identity, thread_staffing.FINISH, intent=intent)
+        return {**current, "task_id": task, "wait_code": wait.code, "retry_at": intent["retry_at"]}
+    decision = {"action": action, "expected_revision": args["expected_revision"], "reason": reason}
+    if evidence := args.get("evidence") or args.get("operator_source"):
+        decision["evidence"] = evidence
+    if ruling:
+        decision["ruling_message_id"] = ruling
+    left = thread_duties.gather(conn, ledger, current, review)
+    if left and not ledger.composite.enabled:
+        raise ValueError(left[0].refusal)  # Without an assistant nobody could take it.
+    # Before the event, which ends the assignment that names the agent.
+    thread_archive.record(conn, args["request_id"], identity, writer, args["expected_revision"], lead)
+    for number, agent in enumerate(thread_replace.abandon(conn, identity)):
+        if agent != lead:
+            thread_archive.record(conn, f"{args['request_id']}:{number}", identity, writer, args["expected_revision"], agent)
+    thread_duties.release_lanes(conn, identity, writer, generation, args["request_id"])
+    sequence = _write(conn, identity, "finished", decision, writer, generation, action=action, args=args)
+    if answer := args.get("answer"):
+        thread_rolling.record_answer(conn, answer)
+    owed = thread_duties.transfer(conn, ledger, identity, left)
+    thread_staffing.finish_task(conn, identity, sequence)
+    return {**_show(conn, stream, identity, questions_path=ledger.questions_path), "duties": owed,
+            "open_owed_ids": current["open_owed_ids"]}
+
+
+def _require_quiet(conn, identity, review, *, consent):
+    """The few things a finish waits for. The operator's own confirmed Delete is stronger than an earlier hold."""
+    from thread_native import chat_input, unfiled_sends
+    from thread_registry import thread_source_ids
+    from thread_review import _kept_open, _record
+    from thread_review_events import job
+    import thread_replace
+
+    soon = datetime.now(timezone.utc) + TRANSIT
+    if change := thread_replace.running(conn, identity):
+        raise Wait(thread_replace.PENDING, min(soon, max(tags.instant(change["deadline"]), datetime.now(timezone.utc))))
+    if review["busy"]:
+        raise Wait("thread_review_busy", soon)
+    if any(item["kind"] in ("submitting", "unsent") for item in review["reports"]):
+        raise Wait("thread_report_pending", soon)
+    sources = thread_source_ids(conn, identity)
+    if conn.execute("""SELECT 1 FROM v2_chat_send_fences WHERE thread_id IN (SELECT value FROM json_each(:ids))
+            UNION ALL SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id IN (SELECT value FROM json_each(:ids))""",
+            {"ids": json.dumps(sources)}).fetchone():
+        raise Wait("thread_pending_reply", soon)
+    # A send without its receipt can still arrive. Later than this it is the desk's to find out.
+    sent = [attempts[0]["created_at"] for thread, _, _, attempts in unfiled_sends(conn) if thread in sources]
+    sent += [at for *_, at in chat_input(conn, sources) if at]
+    if any(tags.instant(at) + TRANSIT > datetime.now(timezone.utc) for at in sent):
+        raise Wait("thread_pending_reply", soon)
+    if consent:
+        return
+    record, row = _record(conn, identity), job(conn, identity)
+    if _kept_open(record):
+        raise Wait("thread_kept_open", record["keep_open_until"] and tags.instant(record["keep_open_until"]))
+    if row and row["show_first"]:
+        raise Wait("thread_show_first")
+
+
+async def close(ledger, intent, auth, *, authorize=None, admit=None, words=None):
+    """The way into `finish` for every caller: the locks, the review facts, one transaction, then the notice.
+
+    `authorize(conn)` returns role, actor and generation. `admit(conn)` runs first in the transaction, `words` in `finish`."""
+    import thread_duties
+    import thread_finish_notice
+    import thread_leads as leads
+    import thread_registry as registry
+
+    identity = intent.get("thread_id")
+    if authorize is None:
+        def authorize(conn):
+            return ledger._authorize(conn, "thread.finish", auth)
+
+    def scope(conn):
+        role, actor, generation = authorize(conn)
+        sources = registry.thread_source_ids(conn, identity)
+        return ({"role": role, "actor": actor, "generation": generation}, leads.current_lead(conn, identity),
+                sources, thread_work.assignments(conn, sources, "report"))
+
+    if not isinstance(identity, str):
+        raise ValueError("thread_id_invalid")
+    sessions = getattr(ledger.server, "sessions", None)
+    assets = getattr(getattr(ledger.server, "notify", None), "report_assets", None)
+    if ledger.filing is not None:
+        await ledger.filing.tick()  # A final that has arrived is credited before anything passes to the desk.
+    bound = await ledger.store.read_feature(scope)
+    finished = []
+
+    def commit(conn):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if admit:
+                admit(conn)
+            if scope(conn) != bound:
+                raise ValueError("thread_revision_conflict")
+            before = _latest_state(conn, identity)
+            result = finish(conn, ledger, intent, bound[0], facts, words=words)
+            if bound[0]["role"] != "operator" and "duties" in result:
+                thread_finish_notice.record(conn, ledger, result, before, bound[0]["actor"], bound[0]["generation"], finished)
+            return result
+
+    async with AsyncExitStack() as stack:
+        if bound[1] and sessions is not None:
+            await stack.enter_async_context(sessions._lifecycle_lock(*sessions.split(bound[1]["stream_id"])))
+        facts = await thread_duties.review_facts(stack, assets, *bound[2:])
+        result = await ledger.write(commit, settle_on_cancel=True)
+    for notice in finished:
+        thread_finish_notice.announce(ledger, notice)
+    return result
+
+
+class _Over(Exception):
+    pass
+
+
+async def repeat(ledger, intent):
+    """Try a finish again that had to wait. `intent` is what its task stored, with the actor verified then.
+
+    A thread that changed since raises `thread_revision_conflict`. That is for the desk to decide again. None means
+    that the finish was withdrawn or replaced by another one after the task was read."""
+    actor = intent["actor"]
+
+    def admit(conn):
+        if waiting(conn, intent["thread_id"]) != intent:
+            raise _Over
+
+    try:
+        return await close(ledger, intent, None, admit=admit,
+                           authorize=lambda conn: (actor["role"], actor["actor"], actor["generation"]))
+    except _Over:
+        return None

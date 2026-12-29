@@ -79,9 +79,9 @@ DEFAULTS = {
     START_REQUIRE: "off",
     PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off", HOME_ROUTE: "off",
-    STATUS_ENFORCEMENT: "off",
+    STATUS_ENFORCEMENT: "on",
     CLOSE_CHECK: "off",
-    CLOSE_NOTICE: "off",
+    CLOSE_NOTICE: "on",
     ROLLING: "off",
     REQUIRED: "on", KINDS: "goal,lane,management,idea,issue,general_question,thread", ENFORCE: "off", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "on",
     LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
@@ -294,7 +294,7 @@ def setting(conn, name):
             return setting_value(name, row[0])
         except ValueError:
             # A damaged choice must never opt the operator in.
-            pass
+            return "off" if DEFAULTS[name] == "on" else DEFAULTS[name]
     return DEFAULTS[name]
 
 
@@ -390,6 +390,11 @@ def remove_check(conn, key):
     removed = conn.execute("DELETE FROM kv WHERE k IN (?,?)", (f"check.{key}.mode", f"check.{key}.interval_s")).rowcount
     check_changed(conn, key, stop=True)
     return bool(removed)
+
+
+def second(column):
+    """A receipt can have its time in whole seconds. Within one second nobody knows what came first."""
+    return f"substr({column},1,19)"
 
 
 def send_receipt_high_water(conn):

@@ -103,7 +103,7 @@ def test_state_and_title_follow_sequence_even_at_same_time(tmp_path, monkeypatch
         await tag(h, "idea", identity)
         subject = {"subject": "operator_message:idea"}
         episodes = await h.ledger.request("tags", subject, OPERATOR)
-        title = "Original"
+        title, finished = "Original", False
         for action, state, new_title in [
             ("rename", "open", "New"), ("park", "parked", None), ("rename", "parked", "Later"),
             ("reopen", "open", None), ("finish", "finished", None), ("rename", "finished", "Final"),
@@ -113,7 +113,13 @@ def test_state_and_title_follow_sequence_even_at_same_time(tmp_path, monkeypatch
             args = {"title": new_title} if new_title else {}
             title = new_title or title
             event = {"rename": "renamed", "park": "parked", "reopen": "reopened", "finish": "finished"}[action]
+            if finished and action in ("reopen", "park"):
+                args = dict(request_id=f"{action}-{len(before)}", reason="Later", due_at="2099-01-01T00:00:00Z",
+                            expected_revision=(await command(h, "show", identity))["revision"])
+            finished = finished or action == "finish"
             result = await command(h, action, identity, **args)
+            # What a finish left behind is no part of the thread itself.
+            result = {key: value for key, value in result.items() if key not in ("agent", "duties", "open_owed_ids")}
             assert (result["thread_id"], result["title"], result["state"]) == (identity, title, state)
             after = await timeline(h, identity)
             assert len(after) == len(before) + 1 and all(r in after for r in before)
@@ -124,11 +130,12 @@ def test_state_and_title_follow_sequence_even_at_same_time(tmp_path, monkeypatch
             assert (listed["thread_id"], listed["title"], listed["state"]) == (identity, title, state)
             other = "parked" if state == "open" else "open"
             assert (await command(h, "list", state=other))["threads"] == []
-            assert await command(h, action, identity, **args) == result
+            again = await command(h, action, identity, **args)
+            assert {key: value for key, value in again.items() if key not in ("agent", "duties", "open_owed_ids")} == result
             assert await timeline(h, identity) == after
             assert (await h.ledger.request("tags", subject, OPERATOR))["episodes"] == episodes["episodes"]
             if state == "finished":
-                with pytest.raises(ValueError, match="^thread_transition_invalid$"):
+                with pytest.raises(ValueError, match="^(thread_transition_invalid|thread_revision_conflict)$"):
                     await command(h, "park", identity)
                 assert await timeline(h, identity) == after
     run(tmp_path, body)

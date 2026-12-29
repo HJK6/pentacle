@@ -34,6 +34,14 @@ def insert(conn, text=BODY, kind="USER", key=None):
             (STREAM, BIRTH, key or text, json.dumps({"kind": kind, "stream_id": STREAM, "text": text}), BIRTH)).lastrowid
 
 
+async def read(store, stream, **args):
+    """The reader's rows. For a moment after its last answer it still counts as busy and has none."""
+    async with asyncio.timeout(10):
+        while (rows := await store.read_session_event_tail_for_proof(stream, wait_s=10, **args)) is None:
+            await asyncio.sleep(0.001)
+    return rows
+
+
 @contextlib.asynccontextmanager
 async def held(call):
     """Keep one store thread inside a callback until the block ends."""
@@ -115,11 +123,11 @@ async def test_reader_and_writer_give_the_same_rows(db):  # noqa: F811
             for more in ({}, {"generation": "gen"}, {"generation": "unknown"}, *({"physical_send": send} for send in sends)):
                 args = {"after_daemon_seq": after, "limit": limit, **more}
                 expected = await db.fetch_session_event_tail_for_proof(STREAM, **args)
-                assert await db.read_session_event_tail_for_proof(STREAM, wait_s=10, **args) == expected, args
+                assert await read(db, STREAM, **args) == expected, args
                 seen += len(expected)
     assert seen > 100
     await db.submit(insert)
-    [row] = await db.read_session_event_tail_for_proof(STREAM, wait_s=10, after_daemon_seq=ids[-1], limit=500)
+    [row] = await read(db, STREAM, after_daemon_seq=ids[-1], limit=500)
     assert row["text"] == BODY, "a read after a commit sees it"
 
 
@@ -145,7 +153,7 @@ async def test_split_messages_read_the_same_after_each_delivery(db, monkeypatch)
         if change:
             await db.submit(lambda conn: (conn.execute(change), conn.commit()) and None)
         expected = await db.fetch_session_event_tail_for_proof(STREAM, **args)
-        assert await db.read_session_event_tail_for_proof(STREAM, wait_s=10, **args) == expected
+        assert await read(db, STREAM, **args) == expected
         answers.append([row["text"] for row in expected])
     assert lookups == [False, True] * 3
     wires = [sum(text.startswith("[from host-b:sender]") for text in texts) for texts in answers]
@@ -179,6 +187,8 @@ async def pinned(store, monkeypatch):
             assert release.wait(20)
             return fn(conn)
         return await original(paused, **options)
+    while store._history.active:  # its last read is still ending
+        await asyncio.sleep(0.001)
     monkeypatch.setattr(store, "read_history", read)
     try:
         yield entered
@@ -268,7 +278,7 @@ async def test_a_poll_never_joins_other_work_on_the_history_reader(db):  # noqa:
         assert len(db._history.queue) == 1
         assert await db.read_session_event_tail_for_proof(STREAM, **args) is None
     assert await page
-    assert await db.read_session_event_tail_for_proof(STREAM, **args) == []
+    assert await read(db, STREAM, after_daemon_seq=watermark, limit=500) == []
 
 
 async def test_a_poll_that_expires_while_the_connection_opens_does_not_run(db, monkeypatch):  # noqa: F811
@@ -413,7 +423,7 @@ async def test_a_real_send_reads_the_same_on_both(tmp_path):
         for physical_send in (send, ("another", *send[1:]), None):
             args = {"after_daemon_seq": 0, "limit": 500, "physical_send": physical_send}
             expected = await store.fetch_session_event_tail_for_proof(target, **args)
-            assert await store.read_session_event_tail_for_proof(target, wait_s=10, **args) == expected
+            assert await read(store, target, **args) == expected
             kinds = [event["kind"] for event in expected]
             assert ("USER" in kinds) == (physical_send != ("another", *send[1:])), (physical_send, kinds)
     finally:

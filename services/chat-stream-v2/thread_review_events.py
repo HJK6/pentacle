@@ -33,6 +33,8 @@ def initialize(conn):
         question_needed TEXT, feedback TEXT, suggestion TEXT, dismissed TEXT,
         question_source TEXT, retry_at TEXT, failures INTEGER NOT NULL DEFAULT 0)""")
     remaining.initialize(conn)
+    import thread_staffing
+    thread_staffing.initialize(conn)
     # Retain only the opaque cause key, independently of outbox payload retention.
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_review_notice_claims (
         notice_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID""")
@@ -591,9 +593,7 @@ def evaluate(conn, ledger, row, now):
                f"Operator feedback only. No permission granted. Choice: {answer['selections']}. "
                f"Note: {answer['custom_text']}")
     if not owner:
-        for item in _pending(conn, ledger, identity, desk[0]):
-            if item not in missed and item not in failed:
-                notice(conn, identity, desk, "unowned", item["source"], "No live lead. Check outstanding input in thread status.")
+        _pending(conn, ledger, identity, desk[0])  # A source that cannot be read is tried again, with or without a lead.
     remaining.reconcile(conn, ledger, identity, desk, owner, now)
     # A subsequent event can supersede the dirty reason before the worker sees
     # it. Reconcile only the two current lead obligations by their stable keys.

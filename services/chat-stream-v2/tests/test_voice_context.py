@@ -315,7 +315,7 @@ def main_dispatch_subject(comms, store):
     run = next(n for n in module.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'run')
     function = next(n for n in run.body if isinstance(n, ast.AsyncFunctionDef)
                     and n.name == '_dispatch_assistant_route')
-    namespace = {'json': json, 'comms': comms, 'store': store,
+    namespace = {'json': json, 'comms': comms, 'store': store, 'primary_stream': CHAT,
                  'voice_answers_dispatch_block': dispatch_block,
                  'voice_context_from_route': voice_context_from_route,
                  'voice_context_dispatch_block': voice_context_dispatch_block}

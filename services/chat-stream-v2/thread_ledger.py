@@ -37,11 +37,11 @@ import thread_registry
 import thread_review
 import thread_review_events
 import thread_rolling
-import thread_finish_notice
 import thread_direct
 import thread_home
 import thread_public_append
 import thread_direct_answers
+import thread_finish_notice
 import thread_assets
 import thread_organization as organization
 import thread_request
@@ -49,6 +49,7 @@ import thread_delivery_resolver as resolver
 import thread_composite
 import thread_record
 import start_threads
+import thread_staffing
 import thread_start
 import thread_chat
 import thread_answer
@@ -81,6 +82,8 @@ WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set",
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 RELABELS = frozenset({"thread.rename", "thread.file"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
+FINISH_FIELDS = ("thread_id", "request_id", "expected_revision", "expected_lead", "reason", "evidence", "ruling_message_id",
+                 "operator_source", "final", "members")
 # authorize_desk_setting checks the ruling and records the bound desk's change.
 DESK_SETTINGS = (tags.STATUS_ENFORCEMENT, tags.CLOSE_CHECK, tags.CLOSE_NOTICE, tags.ROLLING, tags.HOME_DISCUSSIONS)
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
@@ -1242,6 +1245,7 @@ class ThreadLedger:
                 thread_review_events.initialize(conn)
                 # Fresh stores get their started and direct_input_started rows.
                 tags.ensure_filing_started(conn)
+                thread_status_enforcement.start_default(conn)
                 thread_review_events.restore_setting(conn, self)
                 suffix = tags.tag_argument(conn)
                 certified = thread_public_append.receiver_ready(conn)
@@ -1445,8 +1449,79 @@ class ThreadLedger:
             raise ValueError(UNAUTHORIZED)
         return role, actor, generation
 
-    async def request(self, action, args, auth, *, admit=None):
-        """`admit(conn)` runs first in the transaction of a registry write."""
+    async def _finish(self, args, auth):
+        """The desk or the operator finishes a thread, or its lead does when the operator told it to close both."""
+        identity, own = args.get("thread_id"), "operator_source" in args
+        if not isinstance(identity, str):
+            raise ValueError("thread_id_invalid")
+        if own and not all(isinstance(args.get(name), str) and args[name].strip() for name in ("operator_source", "final")):
+            raise ValueError("thread_finish_final_required")
+        members = args.get("members") or []
+        if not isinstance(members, list) or not all(
+                isinstance(item, (list, tuple)) and len(item) == 3 and all(isinstance(part, str) for part in item) for item in members):
+            raise ValueError("thread_finish_members_invalid")
+        intent = {name: args[name] for name in FINISH_FIELDS if name in args}
+        said = []
+
+        def authorize(conn):
+            thread_registry.require_enabled(conn)
+            role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
+            if not own:
+                if role == "seat" and thread_leads.current_lead(conn, identity) == {"stream_id": actor, "generation": generation}:
+                    raise ValueError(f"{UNAUTHORIZED}: {thread_registry.lifecycle.lead_words(identity)}")
+                return self._authorize(conn, "thread.finish", auth)
+            if role == "operator":
+                raise ValueError(UNAUTHORIZED)
+            return "lead", actor, generation
+
+        def words(conn, intent, new):
+            """In the finish, once it is known whether the instruction is new. Only a new one is judged."""
+            _, actor, generation = authorize(conn)
+            writer = {"stream_id": actor, "generation": generation}
+            if new:
+                if thread_leads.current_lead(conn, identity) != writer or not thread_leads.may_act(conn, actor, generation):
+                    raise ValueError(UNAUTHORIZED)
+                if not organization.told_here(conn, self, args["operator_source"], actor, identity):
+                    raise ValueError("thread_cleanup_unauthorized")
+                if thread_registry.revision(conn, identity, self.questions_path) != intent["expected_revision"]:
+                    raise ValueError("thread_revision_conflict")
+            # Before anything can wait: a finish that has to wait keeps the words too, so that the agent can leave.
+            intent["final"], published = thread_answer.last_words(
+                conn, self, identity, writer, f"thread-final:{identity}:{intent['request_id']}", args["final"], members)
+            if published:
+                said.append(published)
+                # The answer itself belongs to the thread. Only what comes after it is a change.
+                intent["expected_revision"] = thread_registry.revision(conn, identity, self.questions_path)
+
+        def revision(conn):
+            """What this very request was given on, or the state now."""
+            prior = conn.execute("""SELECT request_json FROM v2_thread_lifecycle_events WHERE request_id=:key UNION ALL
+                SELECT intent_json FROM v2_thread_finish_decisions WHERE request_id=:key AND thread_id=:thread""",
+                dict(key=intent.get("request_id"), thread=identity)).fetchone()
+            return json.loads(prior[0])["expected_revision"] if prior else thread_registry.revision(conn, identity, self.questions_path)
+
+        await self.store.read_feature(authorize)
+        if intent.get("expected_revision") is None:
+            if self.filing is not None:
+                await self.filing.tick()  # The finish files first, which would change the revision read here.
+            intent["expected_revision"] = await self.store.read_feature(revision)
+        intent["reason"] = intent.get("reason") or "Finished"
+        if intent.get("request_id") is None:
+            intent["request_id"] = await self.store.read_feature(lambda conn: thread_registry.lifecycle.unnamed(conn, intent))
+        try:
+            result = await thread_registry.lifecycle.close(self, intent, auth, authorize=authorize,
+                                                           words=words if own else None)
+        except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
+            raise ValueError("thread_ledger_source_unavailable") from exc
+        for stored in said:
+            await thread_lead_publish.fanout(self.composite, stored)
+        if "wait_code" in result:
+            result["text"] = thread_registry.lifecycle.wait_words(result["wait_code"], result["retry_at"])
+        else:
+            result["agent"] = await thread_archive.settle(self, intent["request_id"].removeprefix(thread_archive.PREFIX))
+        return result
+
+    async def request(self, action, args, auth):
         if action not in ACTIONS:
             raise ValueError("thread_action_invalid")
         if self.store is None:
@@ -1469,6 +1544,9 @@ class ThreadLedger:
             raise ValueError("thread_composite_unavailable")
         if action == thread_archive.ARCHIVE:
             return await thread_archive.request(self, args, auth)
+        if action == "thread.finish" and not await self.store.read_feature(
+                lambda conn: thread_direct.audience(conn, args.get("thread_id")) is not None):
+            return await self._finish(args, auth)  # A private thread has no desk. It keeps its own checks below.
         if action in thread_replace.ACTIONS:
             return await thread_replace.request(self, action, args, auth)
         if action == thread_start.START:
@@ -1654,8 +1732,15 @@ class ThreadLedger:
                     _require_lead(conn, actor, generation, args.get("thread_id"))
                 if (releasing or splitting) and isinstance(identity, str) and current_binding(conn) != (lead, scope):
                     raise ValueError("thread_revision_conflict")
+                if action == "thread.lead.set" and ({"key", "reference"} & args.keys()):
+                    # The desk confirms the agent that is there. Nothing is assigned.
+                    if role != "desk" or not all(isinstance(args.get(name), str) for name in ("stream", "key", "reference")):
+                        raise ValueError(UNAUTHORIZED if role != "desk" else "thread_ready_invalid")
+                    ready = thread_staffing.confirm_ready(conn, identity, args["stream"], args["key"], args["reference"],
+                                                          (actor, generation))
+                    return dict(ready, text=f"{args['stream']} is ready. The task for thread {identity} has ended.")
                 if releasing or splitting:
-                    thread_replace.guard(conn, identity, args.get("survivor_id"), assigning=action == "thread.lead.set")
+                    thread_replace.guard(conn, identity, args.get("survivor_id"), deciding=action == "thread.lead.set")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 if action == "thread.list" and args.get("overview") is True and args.get("include_context") is True:
                     overview = organization.overview(conn, self.composite_stream, args.get("state"), actor,
@@ -1682,8 +1767,6 @@ class ThreadLedger:
                         if role == "operator":
                             thread_record.operator(self, auth)
                         raise ValueError(thread_composite.CONFLICT)
-                finish = (thread_finish_notice.latest(conn, identity)
-                          if action == "thread.finish" and role == "desk" else None)
                 desk_merge = (role == "desk" and action in ("thread.merge", thread_work.UNDO)
                               and "ruling_id" not in args)
                 if action == "thread.merge" and thread_review_events.enabled(conn):
@@ -1707,8 +1790,6 @@ class ThreadLedger:
                     thread_chat.register_lead(conn, dict(result, stream_id=self.composite_stream))
                 if cleanup is not None:
                     result["open_owed_ids"] = cleanup
-                if action == "thread.finish" and role == "desk":
-                    thread_finish_notice.record(conn, self, result, finish, actor, generation, finished)
                 read_promises = False
                 if role == "operator" and action in {"thread.show", "thread.lead.set"}:
                     try:
@@ -1733,6 +1814,8 @@ class ThreadLedger:
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)
                     thread_record.guard_merge(conn, self, identity, args["survivor_id"])
+                if action == "thread.lead.clear" and lead and thread_direct.audience(conn, identity) is None:
+                    thread_staffing.require_task(conn, identity, thread_staffing.LOSS)
                 if action in ("thread.lead.set", "thread.lead.clear") and lead != result.get("lead"):
                     thread_chat.file_replaced(conn, identity)
                 if action == "thread.open" and role == "desk" and previous_open is None:
@@ -2038,8 +2121,6 @@ class ThreadLedger:
                 try:
                     with ExitStack() as external, conn:
                         conn.execute("BEGIN IMMEDIATE")
-                        if admit is not None:
-                            admit(conn)
                         if (action in {"thread.finish", "thread.retire", "thread.merge"}
                                 and thread_review_events.enabled(conn)):
                             if not self.questions_path:

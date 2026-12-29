@@ -10,6 +10,7 @@ from store_assistant_binding import _seat_conn
 from store_routing import thread_route_id
 import thread_composite
 import thread_direct
+import thread_duties
 import thread_leads
 import thread_record
 import thread_registry
@@ -63,6 +64,8 @@ def _decision(conn, ledger, row, scan):
                            (ledger.composite_stream, effective)).fetchone()
     if not current or current["state"] not in {"open", "parked"}:
         return
+    if any(thread_duties.taken(conn, ledger.composite_stream, source, "operator_message", key) for source in {thread, effective}):
+        return  # It passed to the desk at a finish and stays there. No agent may answer it.
     token = thread_route_id(key).removeprefix("thread-route-") + ":"
 
     def escalate(reason, episode):
@@ -160,11 +163,8 @@ async def tick(ledger):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             scan = thread_staffing.Scan(conn, ledger)
-            for base, episode, decision in scan.changes():
-                if decision:
-                    _schedule(conn, decision, ("thread_event", "", str(episode)))
-                else:
-                    work_lane_vacancy.advance(conn, base)
+            for step in scan.changes():
+                step()
             last = conn.execute("""SELECT position,reply_state FROM v2_thread_filing_state
                 WHERE source=? AND subject_stream=? AND subject_id=''""", (CURSOR, ledger.composite_stream)).fetchone()
             start, stop = last or (0, conn.execute(f"SELECT max(event_id) {pending}").fetchone()[0])
@@ -186,6 +186,7 @@ async def tick(ledger):
         return (conn.execute(f"SELECT 1 {pending} LIMIT 1").fetchone()
                 or next(thread_staffing.Scan(conn, ledger).changes(), None))
 
+    await thread_staffing.retry(ledger)
     if await ledger.store.read_feature(has_work):
         await ledger.write(visit)
 
@@ -228,8 +229,7 @@ def check_input(ledger, owner, conn, tell_id, delivery):
     scan = thread_staffing.Scan(conn, ledger)
     if tell_id.startswith(ASSIGNMENT):
         event = conn.execute("SELECT thread_id FROM v2_thread_events WHERE sequence=?", (key,)).fetchone()
-        incident = event and scan.incident(event[0])
-        decision = incident and incident[3]
+        decision = event and scan.notice(event[0])
     else:
         row = conn.execute(f"""SELECT {FIELDS} FROM {TABLE}
             WHERE route_id=? AND stream_id=? AND input_request_id=? AND {thread_record.OUTSTANDING}""",

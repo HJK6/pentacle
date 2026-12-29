@@ -254,7 +254,7 @@ async def send_and_answer(h, client, tid, lead, filing, args):
     for _ in range(2):
         await return_due(h.composite)
         await drain(h)
-    notice, = await notices(h)
+    notice, = [row for row in await notices(h) if row["recipient_stream_id"] != SEAT_A]
     assert notice["recipient_stream_id"] == SEAT_B and h.inputs_at(SEAT_B) == 1
     assert json.loads(notice["metadata"])["root_generation"] == lead["generation"]
     sequence = int(notice["body"].split("thread read ")[1].split()[3])

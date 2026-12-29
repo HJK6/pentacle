@@ -2,6 +2,7 @@
 
 import json
 
+import agent_stop
 from store_assistant_binding import _seat_conn
 from store_host_transfer import authority_state, transferred_seats
 import store_work_lanes
@@ -68,6 +69,25 @@ def retained_lead(conn, thread_id):
     return _binding(row) if row else None
 
 
+def terms(conn, thread_ids):
+    """Each time an agent led one of these threads: the agent, from when, and until when if another decision followed.
+
+    An agent that a replacement started exists for its thread alone. It has no beginning here, and it counts while the
+    change runs or when it never led."""
+    return [tuple(row) for row in conn.execute(f"""SELECT l.lead_stream_id,CASE WHEN EXISTS (
+            SELECT 1 FROM v2_thread_replacements r WHERE r.thread_id=e.thread_id AND r.successor_stream=l.lead_stream_id)
+            THEN '' ELSE e.created_at END,(SELECT b.created_at
+            FROM v2_thread_events b LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+            WHERE b.thread_id=e.thread_id AND b.sequence>e.sequence AND {BINDING_DECISION} ORDER BY b.sequence LIMIT 1)
+        FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
+        WHERE e.operation='lead_set' AND l.lead_stream_id IS NOT NULL AND e.thread_id IN (SELECT value FROM json_each(:ids))
+        UNION ALL SELECT r.successor_stream,'',r.settled_at FROM v2_thread_replacements r
+        WHERE r.thread_id IN (SELECT value FROM json_each(:ids)) AND r.successor_stream IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
+            WHERE e.thread_id=r.thread_id AND e.operation='lead_set' AND l.lead_stream_id=r.successor_stream)""",
+        dict(ids=json.dumps(thread_ids)))]
+
+
 def lead_thread_of(conn, stream_id):
     # A seat is reserved across generation changes until its lead ends.
     found = None
@@ -85,6 +105,20 @@ def _seat_open(seat, generation):
 def seat_active(conn, stream_id, generation):
     return (_seat_open(_seat_conn(conn, stream_id), generation)
             and authority_state(conn, stream_id, generation) is None)
+
+
+def may_act(conn, stream_id, generation):
+    """An agent that is stopped keeps its place until the desk decides, but it reads and answers nothing."""
+    return seat_active(conn, stream_id, generation) and agent_stop.current(conn, stream_id) is None
+
+
+def gone(conn, lead):
+    """Whether nobody can write as this lead any more: there is none, its run has ended or died, or it is stopped.
+
+    One that is closing, moving, out of reach or without allowance may still come back and write."""
+    seat = _seat_conn(conn, lead["stream_id"]) if lead else None
+    return (not lead or not _seat_open(seat, lead["generation"]) or seat["pane_status"] == "pane_dead"
+            or bool(seat.get("presumed_dead_at")) or agent_stop.current(conn, lead["stream_id"]) is not None)
 
 
 def may_take_thread(conn, stream_id, generation):
@@ -130,6 +164,8 @@ def qualified_leads(conn, stream):
         LEFT JOIN v2_session_generations g USING(host,session_name) WHERE s.status='open'""")}
     lanes = {row["accountable_thread_id"]: row for row in store_work_lanes.open_accountable_lanes_conn(conn)}
     moved = transferred_seats(conn)
+    stopped = {row[0] for row in conn.execute(
+        "SELECT stream_id FROM v2_routing_integrity WHERE stop_cause IS NOT NULL AND lifted_at IS NULL")}
     result = {}
     for row in conn.execute(_CURRENT + " AND t.stream_id=?", (stream,)).fetchall():
         try:
@@ -142,7 +178,7 @@ def qualified_leads(conn, stream):
         else:
             accepted = _seat_open(seats.get(sid), generation) and (
                 sid not in moved or authority_state(conn, sid, generation) is None)
-        if accepted:
+        if accepted and sid not in stopped:
             result[row["thread_id"]] = lead
     return result
 
@@ -153,8 +189,8 @@ def lead_may_read(conn, actor, generation, thread_id):
         return False
     expected = {"stream_id": actor, "generation": generation}
     if (lane := store_work_lanes.open_accountable_lane_conn(conn, thread_id)) is not None:
-        return store_work_lanes.lane_executor_conn(conn, lane) == expected
-    return current_lead(conn, thread_id) == expected and seat_active(conn, actor, generation)
+        return store_work_lanes.lane_executor_conn(conn, lane) == expected and may_act(conn, actor, generation)
+    return current_lead(conn, thread_id) == expected and may_act(conn, actor, generation)
 
 
 def handoff_in_flight(conn, stream_id, generation):
