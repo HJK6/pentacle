@@ -3417,6 +3417,13 @@ class Server:
         if not begun:
             for frame in frames:
                 refused_before_input(frame)
+        if (verb == "thread_ledger.thread.list" and frames and frames[0].get("type") == verb + ".ok"
+                and frames[0].get("view") == "open_attention" and self._thread_labels_enabled(websocket)
+                and "assistant.thread_origins.changed" not in self._client_exclude_event_types.get(websocket, ())
+                and self.thread_ledger.composite is self.assistant_composite
+                and callable(getattr(self.assistant_composite, "notify_thread_origins_changed", None))
+                and callable(getattr(self.assistant_composite, "broadcast", None))):
+            frames[0]["thread_list_changes_v1"] = True
         if (websocket in self._client_send_locks and verb == "thread_ledger.assistant.home.history"
                 and frames and frames[0].get("type") == "thread_ledger.assistant.home.history.ok"):
             self._client_home_history.add(websocket)
