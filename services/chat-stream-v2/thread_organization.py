@@ -229,6 +229,17 @@ def filing(conn, identity):
             "color_key": (resolve_hue(hue[0]) if hue else None) or "gray", "mark": identity}
 
 
+def lane_left_empty(conn, stream, identity):
+    """The home lane of a thread that just left the open set, when no open thread remains filed there."""
+    home = filing(conn, identity)["home_lane"]
+    if home is None:
+        return None
+    for row in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD, (stream,)):
+        if row["state"] == "open" and filing(conn, row["thread_id"])["home_lane"] == home:
+            return None
+    return home
+
+
 def require_home_filing_scope(conn, ledger, identity, actor, generation, *, role):
     """Shared authority and source proof for ordinary thread metadata writes."""
     import thread_composite

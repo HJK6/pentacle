@@ -1738,6 +1738,20 @@ class ThreadLedger:
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,
                                                             result["thread_id"], actor, generation)
+                if action == "thread.open" and args.get("home_lane") is not None and previous_open is None:
+                    # One step for a new thread and its home lane, under thread file's own checks.
+                    # A retried open returns the earlier thread and leaves its filing alone.
+                    filed = organization.file_home_lane(conn, self, dict(
+                        thread_id=result["thread_id"], filing_mode="home_lane_v1", expected_filing=0,
+                        home_lane=args["home_lane"]), actor, generation, role=role)
+                    result["filing"] = {key: value for key, value in filed.items() if key != "text"}
+                    result["text"] += "\n" + filed["text"]
+                if action in {"thread.park", "thread.finish"} and result.get("state") in {"parked", "finished"}:
+                    emptied = organization.lane_left_empty(conn, self.composite_stream, identity)
+                    if emptied is not None:
+                        # The Lanes view lists a lane through its open threads, so say when the last one leaves.
+                        result["lane_without_open_thread"] = emptied
+                        result["text"] += f"\nNote: lane {emptied} now has no open thread."
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
                     pending = thread_direct_answers.pending(conn, self.questions_path, lead)
                     if closing:

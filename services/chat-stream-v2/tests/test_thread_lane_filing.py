@@ -579,3 +579,68 @@ def test_cli_filing_and_clear_survive_real_daemon_restart(tmp_path):
         rejected = cli("thread-ledger", "thread", "file", identity, "--expected-filing", str(filed["sequence"]),
                        "--clear", "--json", expected=1)
         assert rejected["error_code"] == "thread_filing_stale"
+
+
+def test_open_files_the_home_lane_in_one_step(tmp_path):
+    async def body(h):
+        await configure(h)
+        await h.store.submit(lanes)
+        desk = auth(h)
+        count = lambda c: c.execute("SELECT count(*) FROM v2_threads").fetchone()[0]
+        before = await h.store.submit(count)
+        for lane in ("wl-missing", "not a lane", 7):
+            with pytest.raises(ValueError, match="thread_filing_invalid"):
+                await command(h, "open", caller=desk, title="Vendor search", home_lane=lane)
+        with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
+            await command(h, "open", title="Vendor search", home_lane=LANE)
+        assert await h.store.submit(count) == before
+
+        made = await command(h, "open", caller=desk, title="Vendor search", request_id="open-1", home_lane=LANE)
+        identity = made["thread_id"]
+        assert made["filing"]["home_lane"] == LANE and made["filing"]["sequence"] > 0
+        assert not made["filing"]["operator_override"]
+        assert made["text"].endswith(f"{identity} filed at sequence {made['filing']['sequence']}: {LANE}")
+        shown = await rpc(h, "thread.show", desk, thread_id=identity, include_context=True)
+        assert shown["filing"] == made["filing"]
+
+        # A retry returns the same thread and never moves it.
+        again = await command(h, "open", caller=desk, title="Vendor search", request_id="open-1", home_lane=SECOND)
+        assert again["thread_id"] == identity and "filing" not in again
+        assert (await rpc(h, "thread.show", desk, thread_id=identity, include_context=True))["filing"] == made["filing"]
+
+        plain = await command(h, "open", caller=desk, title="Supplier quotes")
+        assert "filing" not in plain
+        unfiled = await rpc(h, "thread.show", desk, thread_id=plain["thread_id"], include_context=True)
+        assert unfiled["filing"]["home_lane"] is None and unfiled["filing"]["sequence"] == 0
+    run(tmp_path, body)
+
+
+def test_parking_or_finishing_the_last_open_thread_of_a_lane_says_so(tmp_path):
+    from test_thread_lifecycle import decision
+
+    async def body(h):
+        await configure(h)
+        await h.store.submit(lanes)
+        desk = auth(h)
+        first, second, other, loose = [
+            (await command(h, "open", caller=desk, title=title, **({"home_lane": lane} if lane else {})))["thread_id"]
+            for title, lane in (("Vendor search", LANE), ("Supplier quotes", LANE),
+                                ("Meeting prep", SECOND), ("Loose notes", None))]
+        later = {"due_at": "2099-01-01T00:00:00Z"}
+
+        parked = await decision(h, "park", first, "park-first", **later)
+        assert parked["state"] == "parked" and "lane_without_open_thread" not in parked
+        assert "has no open thread" not in parked["text"]
+
+        finished = await decision(h, "finish", second, "finish-second", evidence="Quotes compared")
+        assert finished["state"] == "finished" and finished["lane_without_open_thread"] == LANE
+        assert finished["text"].endswith(f"Note: lane {LANE} now has no open thread.")
+
+        # A lane with an open thread again is quiet, and the note returns with its last one.
+        assert (await decision(h, "reopen", first, "reopen-first"))["state"] == "open"
+        assert (await decision(h, "park", first, "park-first-again", **later))["lane_without_open_thread"] == LANE
+
+        assert (await decision(h, "park", other, "park-other", **later))["lane_without_open_thread"] == SECOND
+        unfiled = await decision(h, "finish", loose, "finish-loose", evidence="Notes kept")
+        assert unfiled["state"] == "finished" and "lane_without_open_thread" not in unfiled
+    run(tmp_path, body)

@@ -25,6 +25,11 @@ agent-orch thread-ledger thread open --title "Review reminders" --request-id rem
 
 The daemon returns a stable `thread_id` under the ledger parent.
 The optional request ID lets you retry an open after losing its response.
+The front desk may add `--home-lane LANE_ID` to file the new thread under an
+existing lane in the same step, under the home-lane rules of
+[`thread file`](#file-defer-and-consolidate). A refused lane or caller fails
+the whole open, so no unfiled thread is left behind. A retried open returns
+the earlier thread and leaves its filing as it is.
 Use the returned ID in `thread:<thread-id>` when classifying an input,
 publishing a reply or correcting a subject. Keep `idea` on a new idea.
 One message can carry several thread tags alongside goals, lanes,
@@ -42,6 +47,12 @@ agent-orch thread-ledger thread park <thread-id>
 agent-orch thread-ledger thread reopen <thread-id>
 agent-orch thread-ledger thread finish <thread-id>
 ```
+
+The Lanes view lists a lane through its open threads. When `park` or `finish`
+takes the last open thread out of its home lane, the result carries
+`lane_without_open_thread` with that lane ID and its text ends with
+`Note: lane LANE_ID now has no open thread.` The lane and its work are
+unchanged; open or reopen a thread there to list it again.
 
 The operator and the currently bound front desk can read and change threads.
 The advisor can read them. A lead can read its own thread. Any seat can tag

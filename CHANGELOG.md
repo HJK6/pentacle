@@ -19,6 +19,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 - Cursor chats show the plan and turn notices. New sessions show when messages arrived and when work ends. An unanswered message keeps the chat open, including after a service restart.
 - A question can carry its plan. Read it on the card and answer that exact version. A changed plan asks again. This is [off until you turn it on](docs/typed_question_cards.md#plans).
+- `thread open --home-lane` files a new thread under its lane in the same step. Parking or finishing the last open thread of a lane now says that the lane has no open thread left.
 
 ## 2026-12-28
 
