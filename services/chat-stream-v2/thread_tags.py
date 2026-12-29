@@ -78,13 +78,13 @@ DEFAULTS = {
     LANE_OWNERSHIP: "off",
     START_REQUIRE: "off",
     PLANNER: "claude/claude-fable-5-2/high",
-    LEAD_PUBLISH_MODE: "off", HOME_ROUTE: "off",
+    LEAD_PUBLISH_MODE: "reply", HOME_ROUTE: "on",
     STATUS_ENFORCEMENT: "on",
     CLOSE_CHECK: "off",
     CLOSE_NOTICE: "on",
     ROLLING: "off",
-    REQUIRED: "on", KINDS: "goal,lane,management,idea,issue,general_question,thread", ENFORCE: "off", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "on",
-    LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
+    REQUIRED: "on", KINDS: "goal,lane,management,idea,issue,general_question,thread", ENFORCE: "on", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "on",
+    LEAD_MODE: "on", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
     MESSAGE_SUMMARY: "off", MESSAGE_SUMMARY_MIN: "400",
     **{name: "off" if field == "mode" else str(CHECK_KEYS[key]) for name, (key, field) in CHECK_SETTINGS.items()},
@@ -294,7 +294,7 @@ def setting(conn, name):
             return setting_value(name, row[0])
         except ValueError:
             # A damaged choice must never opt the operator in.
-            return "off" if DEFAULTS[name] == "on" else DEFAULTS[name]
+            return "off" if DEFAULTS[name] == "on" or name == LEAD_PUBLISH_MODE else DEFAULTS[name]
     return DEFAULTS[name]
 
 

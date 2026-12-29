@@ -239,16 +239,21 @@ def check_notice(owner, conn, tell_id, delivery):
     if not notice or not thread_leads.seat_active(conn, *recipient):
         stale()
     if notice["kind"] == "thread_delivery":
-        from thread_home_route import copy_of
+        import thread_home_route
         row = conn.execute("SELECT * FROM v2_thread_lead_deliveries WHERE notice_id=?", (tell_id,)).fetchone()
-        copy = None if row else copy_of(conn, tell_id)
+        copy = None if row else thread_home_route.copy_of(conn, tell_id)
         row = row or copy
         if (not row or copy and copy["duty"]
                 or not thread_leads.lead_may_read(conn, *recipient, row["thread_id"])):
             stale()
         stream, key = row["stream_id"], row["message_id"]
-        if (not selects(conn, stream, key, row["thread_id"])
-                or not copy and row["duty"] == "lead" and (not held(conn, stream, key) or _member_finalized_conn(conn, stream, key))):
+        # Only a non-duty information copy may match one of several live ordinary tags.
+        if copy and not thread_home_route.saved(conn, stream, key):
+            if ("thread", row["thread_id"]) not in tags.live_tags(conn, ("operator_message", stream, key)):
+                stale()
+        elif not selects(conn, stream, key, row["thread_id"]):
+            stale()
+        if not copy and row["duty"] == "lead" and (not held(conn, stream, key) or _member_finalized_conn(conn, stream, key)):
             stale()
         return
     kind, _, dispatch = tell_id.partition(":")

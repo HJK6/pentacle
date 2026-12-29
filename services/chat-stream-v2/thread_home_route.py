@@ -180,12 +180,15 @@ def _record(conn, route, answer, reason, outcome, set_by, now):
         (route["stream_id"], route["input_identity"], mode(conn), answer, reason, set_by, outcome, now))
 
 
-def decide(conn, store, stream, message, ids, answer, reason, *, set_by):
+def decide(conn, store, stream, message, ids, answer, reason, *, set_by, opening=False):
     """Record the outcome of a saved mark and admit the duty it selected where the mode allows it."""
     route = _route(conn, stream, message)
     if route is None:
         raise ValueError("assistant_classify_dispatch_state_invalid")
     outcome = _select(conn, store, route, ids, answer, reason) or "lead"
+    # The desk must keep the opening in its pass so it can acknowledge it and link the planner's final.
+    if opening and ids and outcome in ("lead", "several"):
+        outcome = "new_discussion"
     now = tags.timestamp()
     _record(conn, route, answer, reason, outcome, set_by, now)
     if outcome == "lead" and admits(mode(conn), set_by):
@@ -224,7 +227,7 @@ def classify(conn, store, stream, message, spec):
         # A label corrected before this first pass already has a revision.
         _save_about(conn, stream, message, sequence, spec["about_thread_ids"], revision + 1)
         decide(conn, store, stream, message, spec["about_thread_ids"], spec["answer"], spec.get("answer_reason"),
-               set_by="desk")
+               set_by="desk", opening=spec.get("home_decision", {}).get("kind") == "new_discussion")
         return
     ids = spec.get("about_thread_ids", before)
     answer, reason = ((spec["answer"], spec.get("answer_reason")) if "answer" in spec
@@ -326,13 +329,20 @@ def _copy(conn, route, thread_id, lead, now, *, holds, acknowledged=False):
         (notice, stream, message, thread_id, lead["stream_id"], lead["generation"], int(holds), now))
     thread = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?", (stream, thread_id)).fetchone()
     block = summary_request_block(route["body"], message_reference(stream, message), rule(conn, stream)) if holds else ""
-    text = copy_text(route, thread, "lead" if holds else "assistant", block, marked=True)
+    mark = saved(conn, stream, message)
+    who = "lead" if holds else "assistant"
+    if (not holds and mark and mark["outcome"] == "new_discussion" and mark["mode"] == "on"
+            and tags.setting(conn, tags.LEAD_PUBLISH_MODE) != "off"):
+        who = "post"
+    text = copy_text(route, thread, who, block, marked=True)
     if acknowledged:
         text += "\nAn earlier lead already acknowledged this message. Send only the final."
-    text += voice_context_dispatch_block(voice_context_from_route(dict(route)))
+    # Ordinary multi-thread copies have the same text-only scope as a single ordinary copy.
+    if mark:
+        text += voice_context_dispatch_block(voice_context_from_route(dict(route)))
     subscriptions.notify(conn, notice, ("operator_message", stream, message), (lead["stream_id"], lead["generation"]),
                          text, kind="thread_delivery", event=("operator_message", ""), path="thread_lead",
-                         attachments=json.loads(route["attachments_json"] or "[]"))
+                         attachments=json.loads(route["attachments_json"] or "[]") if mark else [])
     return notice
 
 

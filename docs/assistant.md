@@ -4,14 +4,17 @@ Talk to **Zephyr**, the built-in assistant, in one chat. Ask a quick question,
 bring up a new idea or check on work in a [lane](web_work_lanes.md).
 When a decision needs your input, look in [Questions](typed_question_cards.md).
 
-- **Already chatting with your assistant?** [Set up automatic threads](#supplying-assistant-guidelines).
+- **Already chatting with your assistant?** [Check automatic threads](#supplying-assistant-guidelines).
 - **First installation?** Complete [Quick start](../README.md#quick-start) through step 1, then [connect the assistant](#bootstrap-your-own-assistant).
 - **Prefer to choose an agent yourself?** [Start a thread manually](thread-ledger.md#start-one-yourself). You can skip assistant setup.
 
 ## Supplying assistant guidelines
 
-Automatic threads are optional. The owner enables them for a working assistant.
-Your provider, model access, approvals and limits still apply. Leave the
+An assistant checks each message for matching threads by default. The service
+provides subject rules with `pending-replies` even when file guidelines are off.
+Use steps 1 and 4 to supply and verify additional guidelines. The owner can
+check routing and the planner in steps 2 and 3. Provider access, approvals
+and limits still apply. Leave the
 primary assistant’s [strict publication](reference/assistant.md#direct-replies-and-strict-publication) on.
 
 ### 1. Point the daemon at the instructions
@@ -61,14 +64,20 @@ The list includes `thread` and is marked retired. Tag kinds, required tags, appe
 filing and requests are [fixed settings](reference/thread-ledger.md#thread-settings).
 Save your other current settings so you can restore them.
 
-### 3. Enable automatic threads
+### 3. Check automatic threads
 
-Use the same operator shell. Run these three commands in order.
+Fresh installations and updates use `on`, `on`, `reply` and `on` respectively
+when a setting has no saved value. Each saved choice stays in effect, including
+`off`. An invalid value disables that setting. To keep a feature off through
+an update, explicitly save `off` before upgrading. Home routing applies only
+to an enrolled [protected Home](reference/thread-ledger.md#hand-a-home-message-to-its-threads-lead).
+Changing a mode does not resend old messages.
 
 ```sh
-agent-orch thread-ledger setting set thread.first_reply_enforcement on
-agent-orch thread-ledger setting set thread.delivery.lead.mode on
-agent-orch thread-ledger setting set thread.lead.publish.mode reply
+agent-orch thread-ledger setting get thread.first_reply_enforcement
+agent-orch thread-ledger setting get thread.delivery.lead.mode
+agent-orch thread-ledger setting get thread.lead.publish.mode
+agent-orch thread-ledger setting get thread.home.route.mode
 ```
 
 Check which planner the assistant will request.
@@ -105,16 +114,19 @@ Check that the planner speaks and the question leaves the thread count unchanged
 ### Turn it off
 
 Tell the assistant to stop opening threads automatically. Reopen the operator shell
-as in step 2. To return to the default modes, run the following in order.
+as in step 2. Settle any outstanding replies. If Home discussions are
+enforced, disable them before disabling first-reply enforcement. To turn
+off all four modes, run the following commands in order.
 
 ```sh
+agent-orch thread-ledger setting set thread.home.route.mode off
 agent-orch thread-ledger setting set thread.first_reply_enforcement off
 agent-orch thread-ledger setting set thread.lead.publish.mode off
 agent-orch thread-ledger setting set thread.delivery.lead.mode off
 ```
 
-Restore any settings that differed from these defaults, including the previous
-planner choice. Close the shell.
+For a rollback, restore the saved choices from step 2, including the planner.
+Close the shell.
 Set `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0` and restart the daemon to stop
 future deliveries. The switch cannot erase instructions a running agent already received.
 You can still use **New thread** with the [manual prerequisites](thread-ledger.md#start-one-yourself).
