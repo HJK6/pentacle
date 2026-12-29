@@ -147,3 +147,69 @@ test('a missing landing or a loaded parent with the wrong identity removes the q
     assert.deepEqual(rows(state)[1].threadOrigin, { direction: 'from', threadId: a, handover: true });
   }
 });
+
+// The input is filed after its direct echo, before the first answer.
+const ownEcho = { ...user, raw: { assistant_composite: true }, optimistic_id: 'one' };
+function sentInput(echo: PentacleEvent = ownEcho) {
+  const sent = core.sendOptimisticMessage(seed, { streamId: stream, text: user.text, optimisticId: 'one',
+    requestId: 'send-one', createdAt: Date.parse(user.timestamp) });
+  return core.reconcileOptimisticSendWithServerEvent(sent, 'one', echo);
+}
+
+test('filing a directly confirmed input updates the same bubble before any answer and on reopening', () => {
+  const held = sentInput();
+  const page = [{ ...single[0], optimistic_id: 'one' }];
+  const filed = core.replaceThreadOrigins(held, stream, page);
+  const reopened = core.applyFetchedStreamEvents(held, page, { requestedStreamId: stream });
+  for (const state of [filed, core.replaceThreadOrigins(reopened, stream, page),
+    core.replaceThreadOrigins(history(page), stream, page)]) {
+    assert.deepEqual(rows(state).map(item => [item.messageId, item.daemonSeq, item.threadOrigin]),
+      [['one', 10, { direction: 'for', threadIds: [a] }]]);
+  }
+  const replay = core.applyPentacleEvent(filed, ownEcho);
+  assert.deepEqual(rows(replay).map(item => item.threadOrigin), [{ direction: 'for', threadIds: [a] }]);
+  assert.equal(rows(filed)[0].id, rows(held)[0].id);
+  assert.equal(rows(filed)[0].eventKey, stream + ':10');
+  assert.equal(core.replaceThreadOrigins(filed, stream, page), filed);
+  assert.equal(rows(core.replaceThreadOrigins(filed, stream, [ownEcho]))[0].threadOrigin, undefined);
+});
+
+test('an older confirmed input keeps both associations, only confirmed quotes, and loses revoked proof', () => {
+  const replies = [a, b].map((id, i) => tag({ ...answer, message_id: 'reply-' + i, daemon_seq: 11 + i },
+    { direction: 'from', thread_id: id, handover: true, parent }));
+  const held = core.applyFetchedStreamEvents(sentInput(), replies, { requestedStreamId: stream });
+  for (const sent of [[], [a], [a, b]]) {
+    const input = tag(ownEcho, { direction: 'for', thread_ids: [a, b], sent_thread_ids: sent });
+    const updated = core.replaceThreadOrigins(held, stream, [input, ...replies]);
+    const items = rows(updated);
+    assert.deepEqual(items[0].threadOrigin, { direction: 'for', threadIds: [a, b], sentThreadIds: sent });
+    assert.deepEqual(items.slice(1).map(({threadOrigin: o}) => o?.direction === 'from' && o.parent?.daemonSeq),
+      [a, b].map(id => sent.includes(id) ? 10 : undefined));
+    const revoked = core.replaceThreadOrigins(updated, stream, null, { threadId: a });
+    assert.deepEqual(rows(revoked)[0].threadOrigin,
+      { direction: 'for', threadIds: [b], sentThreadIds: sent.filter(id => id === b) });
+    const removed = core.replaceThreadOrigins(updated, stream, null, { sequences: new Set([10]) });
+    assert.equal(rows(removed)[0].threadOrigin, undefined);
+    assert.ok(rows(removed).slice(1).every(({threadOrigin: o}) => o?.direction === 'from' && !o.parent));
+  }
+});
+
+test('neither local rows, fallback receipt carryover nor mismatched input evidence grants a label', () => {
+  const held = sentInput();
+  for (const difference of [{ stream_id: 'other' }, { message_id: 'other' }, { daemon_seq: 20 },
+    { kind: 'ASSIST_TEXT' as const }, { client_origin: true }]) {
+    const other = { ...single[0], ...difference };
+    assert.equal(core.replaceThreadOrigins(held, stream, [other]), held);
+  }
+  const replay = core.applyPentacleEvent(held, { ...ownEcho, optimistic_id: undefined });
+  assert.equal(replay.events[0].receiptDirectMatch, true);
+  for (const event of [replay.events[0], JSON.parse(JSON.stringify(held.events[0])),
+    sentInput({ ...ownEcho, message_id: 'other' }).events[0],
+    sentInput({ ...ownEcho, optimistic_id: undefined }).events[0],
+    sentInput({ ...ownEcho, client_origin: true }).events[0],
+    ...[0, -1, 1.5, NaN, 2 ** 53].map(daemon_seq => sentInput({ ...ownEcho, daemon_seq }).events[0])]) {
+    assert.equal(core.threadOriginSequence(event), undefined);
+    const local = { ...held, events: [event] };
+    assert.equal(core.replaceThreadOrigins(local, stream, single), local);
+  }
+});

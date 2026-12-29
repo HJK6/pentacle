@@ -14,7 +14,35 @@ export type ThreadOrigin =
 // Only the authorized origin reducer sets this key. A raw wire event, restored
 // JSON or optimistic row alone cannot grant a label or quote.
 export const acceptedOrigin = Symbol('acceptedThreadOrigin');
-export type OriginEvent = PentacleEvent & { [acceptedOrigin]?: ThreadOrigin };
+// Receipt flags can survive a text-only replay. Bind the exact server echo
+// separately, without granting a serializable row authority to acquire labels.
+const directInput = Symbol('directInput');
+export type OriginEvent = PentacleEvent & { [acceptedOrigin]?: ThreadOrigin; [directInput]?: Source };
+
+export function directInputProof(echo: PentacleEvent, id: string, prior?: OriginEvent) {
+  if (!id || echo.optimistic_id !== id || echo.message_id !== id || echo.client_origin ||
+      echo.kind !== 'USER' || echo.provider !== 'composite' || echo.raw?.assistant_composite !== true ||
+      !Number.isSafeInteger(echo.daemon_seq) || echo.daemon_seq <= 0 ||
+      (prior && prior.stream_id !== echo.stream_id)) return;
+  // An identical live replay carries no new label evidence. A later accepted
+  // history page can still withdraw the association.
+  const retained = prior?.message_id === id && threadOriginSequence(prior) === echo.daemon_seq
+    ? prior[acceptedOrigin] : undefined;
+  return {
+    [directInput]: { streamId: echo.stream_id, messageId: id, daemonSeq: echo.daemon_seq },
+    ...(retained && { [acceptedOrigin]: retained }),
+  };
+}
+
+export function threadOriginSequence(event: OriginEvent): number | undefined {
+  if (!event.client_origin) {
+    return Number.isSafeInteger(event.daemon_seq) && event.daemon_seq >= 0 ? event.daemon_seq : undefined;
+  }
+  const proof = event[directInput];
+  if (proof && event.kind === 'USER' && proof.streamId === event.stream_id &&
+      proof.messageId === event.message_id && proof.messageId === event.optimistic_id &&
+      proof.daemonSeq === event.correlatedDaemonSeq) return proof.daemonSeq;
+}
 
 const validId = (id: unknown): id is string => typeof id === 'string' && /^thr-[0-9a-f]{32}$/.test(id);
 const object = (value: unknown): value is Record<string, unknown> =>

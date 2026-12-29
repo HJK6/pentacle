@@ -1,4 +1,4 @@
-import { acceptedOrigin, type OriginEvent, type ThreadOrigin } from './threadOrigins';
+import { acceptedOrigin, threadOriginSequence, type OriginEvent, type ThreadOrigin } from './threadOrigins';
 import type {
   AssistantInputActivity,
   ChatAttachment,
@@ -1878,6 +1878,7 @@ function buildSessionTranscriptRows(
     const request = typeof rawRequest === 'string' && rawRequest ? rawRequest : event.request_id;
     const sourceRequest = event.kind === 'USER' && Number.isSafeInteger(authoritativeSeq) && authoritativeSeq > 0
       && typeof request === 'string' && request && (!event.request_id || event.request_id === request) ? request : undefined;
+    const daemonSeq = threadOriginSequence(event);
     const nextItem: PentacleTranscriptItem = {
       id: event.optimistic_id || (Number.isFinite(authoritativeSeq) ? String(authoritativeSeq) : String(event.daemon_seq)),
       timestampLabel,
@@ -1893,7 +1894,7 @@ function buildSessionTranscriptRows(
       displayRule: item.displayRule,
       ...(item.disclosure ? { disclosure: item.disclosure } : {}),
       eventKey: renderEventKey(event.stream_id, authoritativeSeq, event.optimistic_id),
-      ...(Number.isSafeInteger(event.daemon_seq) && event.daemon_seq > 0 ? { daemonSeq: event.daemon_seq } : {}),
+      ...(daemonSeq ? { daemonSeq } : {}),
       ...(sourceRequest ? { threadSourceRequestId: sourceRequest } : {}),
       optimisticId: event.optimistic_id,
       correlatedDaemonSeq: event.correlatedDaemonSeq,
