@@ -275,19 +275,20 @@ def test_missing_file_during_compaction_retries_when_file_returns(tmp_path, monk
     asyncio.run(go())
 
 
-def test_unconfirmed_guidelines_are_not_claimed_or_repeated(tmp_path, monkeypatch):
+@pytest.mark.parametrize("status", ["committed_pending_proof", "pasted_unsubmitted", "proof_unavailable"])
+def test_unconfirmed_guidelines_are_not_claimed_or_repeated(tmp_path, monkeypatch, status):
     files(tmp_path, monkeypatch)
     async def go():
         class PendingStore(Store):
             confirmed = False
             async def get_tell_delivery(self, tell_id):
-                return {'payload_digest': 'digest', 'reply': {'delivery_status': 'delivered' if self.confirmed else 'committed_pending_proof'}}
+                return {'payload_digest': 'digest', 'reply': {'delivery_status': 'delivered' if self.confirmed else status}}
             async def promote_tell_delivery(self, tell_id, digest, reconcile):
                 return await self.get_tell_delivery(tell_id)
         class PendingComms(RecordingComms):
             async def tell(self, msg):
                 self.sent.append(msg)
-                return {'delivery_status': 'committed_pending_proof'}
+                return {'delivery_status': status}
         store, comp, comms = PendingStore(), Composite(), PendingComms()
         service = ag.AssistantGuidelines(store, comp, Rulings(), comms,
             env={'PENTACLE_ASSISTANT_GUIDELINES_ENABLED': 'on'})
@@ -302,7 +303,87 @@ def test_unconfirmed_guidelines_are_not_claimed_or_repeated(tmp_path, monkeypatc
         assert info['identity'] and info['matches_current']
         await service.front_desk(stream='host:desk', generation='g1', previous=60000, current=59000)
         assert len(comms.sent) == 1
-        assert json.loads(store.kv['assistant.guidelines.front_desk'])['pending']
+        record = json.loads(store.kv['assistant.guidelines.front_desk'])
+        assert record['pending'] and record['delivery_status'] == 'delivered'
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("status", ["committed_pending_proof", "pasted_unsubmitted", "proof_unavailable"])
+@pytest.mark.parametrize("trigger", [
+    "compaction", "early_compaction", "changed", "pending", "missing", "unchanged", "seat", "generation",
+])
+def test_unconfirmed_front_desk_refresh(tmp_path, monkeypatch, status, trigger):
+    files(tmp_path, monkeypatch)
+    path = tmp_path / 'agents/assistant_baseline.md'
+    now = 1000
+    monkeypatch.setattr(ag, 'time', SimpleNamespace(time=lambda: now))
+
+    class Unconfirmed(RecordingComms):
+        async def tell(self, msg):
+            await asyncio.sleep(0)  # allow a concurrent check during delivery
+            self.sent.append(msg)
+            return {'delivery_status': status}
+
+    async def go():
+        nonlocal now
+        store, comp, comms = Store(), Composite(), Unconfirmed()
+        service = ag.AssistantGuidelines(store, comp, Rulings(), comms,
+            env={'PENTACLE_ASSISTANT_GUIDELINES_ENABLED': 'on'})
+        compact = dict(previous=200000, current=60000)
+        await service.front_desk()
+        assert len(comms.sent) == 1
+        now += 599
+        if trigger in ('seat', 'generation'):
+            if trigger == 'seat':
+                comp.current['stream_id'] = 'host:other'
+            else:
+                comp.current['generation'] = 'g2'
+            await service.front_desk()
+            assert len(comms.sent) == 2
+            assert comms.sent[-1]['to_stream_id'] == comp.current['stream_id']
+            assert comms.sent[-1]['_guidelines_generation'] == comp.current['generation']
+            return
+        if trigger == 'changed':
+            path.write_text('updated example')
+        if trigger == 'pending':
+            record = await service._read_record('front_desk')
+            await service._write_record('front_desk', {**record, 'pending': True})
+        early = trigger in ('early_compaction', 'missing')
+        await service.front_desk(**(compact if early else {}))
+        assert len(comms.sent) == 1
+        if early:
+            record = await service._read_record('front_desk')
+            assert record['pending'] and record['pending_reason'] == 'compaction'
+        now += 1
+        if trigger == 'missing':
+            original = path.read_text()
+            path.unlink()
+            await service.front_desk()
+            assert len(comms.sent) == 1
+            assert (await service._read_record('front_desk'))['pending']
+            path.write_text(original)
+        args = compact if trigger == 'compaction' else {}
+        results = await asyncio.gather(service.front_desk(**args), service.front_desk())
+        assert not any(results)  # Expiry permits a refresh, never a delivery claim.
+        if trigger == 'unchanged':
+            assert len(comms.sent) == 1
+            assert (await service.inspect('host:desk'))['identity'] is None
+            return
+        assert len(comms.sent) == 2
+        assert comms.sent[0]['tell_id'] != comms.sent[1]['tell_id']
+        if trigger == 'changed':
+            assert 'updated example' in comms.sent[-1]['text']
+        assert not (await service._read_record('front_desk'))['pending']
+        now += 599
+        await service.front_desk(**compact)
+        assert len(comms.sent) == 2
+        now += 1
+        await service.front_desk()
+        assert len(comms.sent) == 3
+        now += 600
+        await service.front_desk()
+        assert len(comms.sent) == 3
+
     asyncio.run(go())
 
 
