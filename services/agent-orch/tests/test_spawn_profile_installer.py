@@ -1870,8 +1870,16 @@ def test_full_cli_recorded_snapshot_survives_process_restart(tmp_path):
     assert not lock.exists() and not root.exists()
 
 
-@pytest.mark.parametrize("prior", ["absent", "reviewed", "legacy", "unrelated", "tampered", "replaced"])
-def test_tmux_guard_activation_and_stamped_rollback(tmp_path, monkeypatch, prior):
+@pytest.fixture
+def guard_runner(tmp_path):
+    def run(argv, **kwargs):
+        assert argv[:2] == ["sh", "-lc"]
+        return subprocess.run(["sh", "-c", argv[2]], env=dict(os.environ, HOME=str(tmp_path)), **kwargs)
+    return run
+
+
+@pytest.mark.parametrize("prior", ["absent", "reviewed", "legacy", "unrelated", "tampered", "replaced", "first-failure"])
+def test_tmux_guard_activation_and_stamped_rollback(tmp_path, monkeypatch, prior, guard_runner):
     # Exercise the real launcher snapshot and restore, without migrating any host site packages.
     monkeypatch.setattr(installer, "_migrate_legacy_residue", lambda *args, **kwargs: None)
     root = tmp_path / ".local/share/pentacle/releases"
@@ -1910,15 +1918,30 @@ def test_tmux_guard_activation_and_stamped_rollback(tmp_path, monkeypatch, prior
         if name == "previous":
             previous = str(release)
             (root / "active").symlink_to(previous)
+    if prior == "first-failure":
+        (root / "active").unlink()
+
+        def fail_switch(argv, **kwargs):
+            if str(root / "active.new") in argv[-1]:
+                assert not path.exists()
+                raise RuntimeError("switch failed")
+            return guard_runner(argv, **kwargs)
+
+        with pytest.raises(RuntimeError, match="switch failed"):
+            installer.activate(target, commit, manifest, None, dry_run=False, runner=fail_switch)
+        with pytest.raises(RuntimeError, match="rollback_previous_missing"):
+            installer.rollback(target, None, stamp=manifest["stamp"], dry_run=False, runner=guard_runner)
+        assert not path.exists() and not (root / "active").exists()
+        return
     if prior == "tampered":
         (release / "app/services/agent-orch/deploy/bin/tmux").write_text("changed after staging")
     if prior in ("unrelated", "tampered"):
         with pytest.raises(subprocess.CalledProcessError):
-            installer.activate(target, commit, manifest, previous, dry_run=False, runner=_localhost_runner)
+            installer.activate(target, commit, manifest, previous, dry_run=False, runner=guard_runner)
         assert os.readlink(root / "active") == previous
         assert (path.read_text() if path.exists() else None) == ("private executable" if prior == "unrelated" else None)
         return
-    installer.activate(target, commit, manifest, previous, dry_run=False, runner=_localhost_runner)
+    installer.activate(target, commit, manifest, previous, dry_run=False, runner=guard_runner)
     assert path.read_bytes() == source.read_bytes() and os.access(path, os.X_OK)
     fake = tmp_path / "fake"
     fake.write_text("#!/bin/sh\nexit 42\n")
@@ -1930,10 +1953,10 @@ def test_tmux_guard_activation_and_stamped_rollback(tmp_path, monkeypatch, prior
         path.unlink()
         path.write_text("other tool")
         with pytest.raises(subprocess.CalledProcessError):
-            installer.rollback(target, previous, stamp=manifest["stamp"], dry_run=False, runner=_localhost_runner)
+            installer.rollback(target, previous, stamp=manifest["stamp"], dry_run=False, runner=guard_runner)
         assert path.read_text() == "other tool"
         return
-    installer.rollback(target, previous, stamp=manifest["stamp"], dry_run=False, runner=_localhost_runner)
+    installer.rollback(target, previous, stamp=manifest["stamp"], dry_run=False, runner=guard_runner)
     assert not path.is_symlink()
     if prior == "legacy":
         assert path.read_bytes() == b"#!/bin/sh\nexit 64\n" and path.stat().st_mode & 0o777 == 0o711
@@ -1941,7 +1964,7 @@ def test_tmux_guard_activation_and_stamped_rollback(tmp_path, monkeypatch, prior
         assert path.read_bytes() == source.read_bytes() if prior == "reviewed" else not path.exists()
 
 
-def test_guard_only_then_cli_ownership_and_rollback(tmp_path):
+def test_guard_only_then_cli_ownership_and_rollback(tmp_path, guard_runner):
     target = installer.Target("local", "localhost", str(tmp_path / ".local/share/pentacle/releases"), True)
     guard = tmp_path / ".local/bin/tmux"
     source = SCRIPT.parent / "bin/tmux"
@@ -1951,7 +1974,7 @@ def test_guard_only_then_cli_ownership_and_rollback(tmp_path):
 
     def run(stamp, **kwargs):
         cmd = installer._tmux_guard_command(target, stamp, **kwargs)
-        installer._remote(target, cmd, dry_run=False, runner=_localhost_runner)
+        installer._remote(target, cmd, dry_run=False, runner=guard_runner)
 
     args = dict(source=str(source), digest=installer._sha256(source))
     with pytest.raises(subprocess.CalledProcessError):
@@ -1961,7 +1984,80 @@ def test_guard_only_then_cli_ownership_and_rollback(tmp_path):
     run("later-cli", **args)
     run("later-cli")
     assert guard.read_bytes() == source.read_bytes()
-    run("guard-alone")
+    with pytest.raises(RuntimeError, match="rollback_previous_missing"):
+        installer.rollback(target, None, stamp="guard-alone", dry_run=False, runner=guard_runner)
+    assert not guard.exists()
     run("guard-alone")
     assert not guard.exists() and cli.read_text() == "original CLI"
     assert not (Path(target.root) / "active").exists()
+
+
+@pytest.mark.parametrize("redirect", ["custom", "symlink"])
+def test_tmux_guard_cannot_escape_user_bin(tmp_path, guard_runner, redirect):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if redirect == "custom":
+        root = outside / "opt/app/releases"
+    else:
+        root = tmp_path / ".local/share/pentacle/releases"
+        (tmp_path / ".local").mkdir()
+        (tmp_path / ".local/bin").symlink_to(outside)
+    target = installer.Target("local", "localhost", str(root), True)
+    source = SCRIPT.parent / "bin/tmux"
+    cmd = installer._tmux_guard_command(target, "custom-guard", source=str(source), digest=installer._sha256(source))
+    if redirect == "custom":
+        installer._remote(target, cmd, dry_run=False, runner=guard_runner)
+        path = tmp_path / ".local/bin/tmux"
+        assert path.read_bytes() == source.read_bytes()
+        undo = installer._tmux_guard_command(target, "custom-guard")
+        installer._remote(target, undo, dry_run=False, runner=guard_runner)
+        assert not path.exists()
+    else:
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            installer._remote(target, cmd, dry_run=False, runner=guard_runner)
+        assert "tmux_guard_destination" in failure.value.stderr
+    assert not list(outside.rglob("tmux"))
+
+
+def test_tmux_guard_fleet_unwind_continues_after_missing_previous(preflight_main, monkeypatch, capsys):
+    invoke, calls, lock, receipt, config, manifest = preflight_main
+    assert invoke("--preflight", str(receipt)) == 0
+    capsys.readouterr()
+    restored = []
+
+    def fail_peer(target, *args, **kwargs):
+        if target.name == "peer":
+            raise RuntimeError("switch failed")
+        return {}
+
+    def restore(target, *args, **kwargs):
+        restored.append(target.name)
+        if target.name == "peer":
+            raise RuntimeError("rollback_previous_missing:peer")
+        return {"active": "old"}
+
+    monkeypatch.setattr(installer, "activate", fail_peer)
+    monkeypatch.setattr(installer, "rollback", restore)
+    assert invoke("--preflight-receipt", str(receipt)) == 1
+    assert restored == ["peer", "here"]
+    result = json.loads(capsys.readouterr().out)
+    assert result["error"] == "switch failed"
+    assert "rollback_previous_missing" in result["hosts"]["peer"]["rollback_error"]
+    assert result["hosts"]["here"]["rollback"] == {"active": "old"}
+
+
+def test_tmux_guard_manual_rollback_continues_after_missing_previous(preflight_main, monkeypatch, capsys):
+    invoke, calls, *_ = preflight_main
+
+    def restore(target, *args, **kwargs):
+        calls.append(target.name)
+        if target.name == "here":
+            raise RuntimeError("rollback_previous_missing:here")
+        return {"active": "old"}
+
+    monkeypatch.setattr(installer, "rollback", restore)
+    assert invoke("--rollback", "rollout-old") == 1
+    assert calls == ["here", "peer"]
+    result = json.loads(capsys.readouterr().out)
+    assert "rollback_previous_missing" in result["hosts"]["here"]["rollback_error"]
+    assert result["hosts"]["peer"]["rollback"] == {"active": "old"}
