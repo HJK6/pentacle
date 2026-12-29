@@ -74,6 +74,24 @@ Put `PENTACLE_*` settings, one `KEY=VALUE` per line, in `~/.config/pentacle/daem
 The unit reads the file if it exists. On macOS, add them to the plist's
 `EnvironmentVariables` instead.
 
+## Check settings without displaying values
+
+From `services/chat-stream-v2/deploy`, run the reader on the daemon host.
+
+```sh
+python3 daemon_settings.py
+python3 daemon_settings.py PENTACLE_MEMORY_ROOT
+python3 daemon_settings.py --file /path/to/daemon.plist
+```
+
+Each row shows a name and `set` for a nonempty value or `not set` for an
+empty or requested but missing setting. The command never prints values.
+It reads the saved LaunchAgent's `EnvironmentVariables` on macOS and
+`~/.config/pentacle/daemon.env` on Linux. Use `--file` for a specific
+`.plist` or `.env` file. Keep each environment assignment on one line.
+A missing file or invalid input gives an error with no partial listing.
+The result describes the file. A running daemon may still have older settings.
+
 ## Check that it is running
 
 ```sh
@@ -90,8 +108,10 @@ Logs:
 | macOS | `~/Library/Logs/pentacle/chat-streamd-v2/daemon.out.log` and `daemon.err.log` |
 | Linux | `journalctl --user -u pentacle-chat-streamd-v2 -f` |
 
-Service state: `launchctl print gui/$(id -u)/com.pentacle.chat-streamd-v2` on macOS,
-`systemctl --user status pentacle-chat-streamd-v2` on Linux.
+For service state, avoid dumping the job environment or recent logs. On macOS,
+`launchctl print gui/$(id -u)/com.pentacle.chat-streamd-v2 >/dev/null 2>&1`
+exits successfully when the job is loaded. On Linux, use
+`systemctl --user is-active pentacle-chat-streamd-v2`.
 
 ## Remove it
 
