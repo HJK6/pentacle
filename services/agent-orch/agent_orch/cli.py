@@ -6847,7 +6847,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.set_defaults(func=start)
 
     stop_parser = subparsers.add_parser("stop", help="Deprecated no-op; no local wrapper is running.")
-    stop_parser.add_argument("--workspace", help=argparse.SUPPRESS)
+    accept_retired_option(stop_parser, "--workspace", takes_value=True)
     stop_parser.add_argument("--kill-children", action="store_true", help=argparse.SUPPRESS)
     stop_parser.set_defaults(func=stop)
 
