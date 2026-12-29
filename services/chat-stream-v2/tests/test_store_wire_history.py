@@ -318,3 +318,65 @@ async def test_wire_history_bootstraps_on_writer_then_follows_archive_rebind(dae
         assert (await publish(daemon, socket))[1] == initial
     assert seen[store.history_read_diag] == [WIRE_PAGE, WIRE_PAGE]
     assert seen[store.call_diag].count(WIRE_PAGE) == 1
+
+
+@pytest.mark.asyncio
+async def test_confirmed_input_pages_reuse_unchanged_rivals(daemon):
+    store = daemon.store
+    await open_history(store)
+    await append(store)
+    # The newest 19 of 20 pages each include confirmed operator messages.
+    own = [i for i in range(160) if i // 8 and i % 8 in (2, 4, 6) and not (i // 8 < 4 and i % 8 == 6)]
+
+    def seed(conn):
+        anchors = {}
+        with conn:
+            conn.executemany("INSERT INTO v2_tell_deliveries VALUES(?,?,1)", (
+                (f"rival-{i}", json.dumps({"delivery": {
+                    "to_stream_id": TARGET if i < 8000 else "fixture:other", "text": f"other {i}"}}))
+                for i in range(11000)))
+            for i in range(160):
+                text = f"message {i}."
+                body = {"stream_id": TARGET, "kind": "USER" if i in own else "ASSISTANT", "text": text}
+                anchors[i] = conn.execute(
+                    "INSERT INTO session_event_tail(stream_id,session_created_at,event_key,event_json,recorded_at) "
+                    "VALUES (?,?,?,?,1)", (TARGET, BIRTH, text, json.dumps(body))).lastrowid
+        return anchors
+
+    anchors = await store.submit(seed)
+    for i in own:
+        wire = f"message {i}."
+        proof = dict(proof_generation=GEN, proof_session_created_at=BIRTH, proof_watermark=anchors[i] - 1,
+                     proof_event_id=anchors[i], proof_watermark_state="reachable", to_stream_id=TARGET,
+                     sender_kind="operator", sender_verified=True, wire_text=wire, wire_length=len(wire),
+                     wire_sha256=hashlib.sha256(wire.encode()).hexdigest(), proof_state="proven")
+        await append(store, key=f"own-{i}", wire_text=wire, display_text=wire,
+                     meta_json=json.dumps({"_input_proof": proof}))
+    await daemon.sessions.refresh()
+    reads = 0
+
+    def count(cursor, row):
+        nonlocal reads
+        if cursor.description[0][0] == "tell_id" and str(row[0]).startswith("rival-"):
+            reads += 1
+        return sqlite3.Row(cursor, row)
+
+    def edit(conn):
+        with conn:
+            conn.execute("UPDATE v2_tell_deliveries SET reply=json_set(reply,'$.edit',created_at), "
+                         "created_at=created_at+1 WHERE tell_id='rival-0'")
+
+    async with connected(daemon) as (socket, welcome, _):
+        await authenticate(daemon, socket, welcome)
+        await store.read_history(lambda conn: setattr(conn, "row_factory", count))
+        confirmed = []
+        async for frame in await dispatch(daemon, socket, limit=160, chunk_limit=8):
+            rows = json.loads(frame.payload)["events"]
+            if rows:
+                confirmed.append(sum(e.get("raw", {}).get("input_provenance", {}).get("kind") == "operator"
+                                     for e in rows))
+                if len(confirmed) < 20:
+                    await store.submit(edit)
+        await store.read_history(lambda conn: setattr(conn, "row_factory", sqlite3.Row))
+    assert len(confirmed) == 20 and sum(confirmed) == 54 and sum(map(bool, confirmed)) == 19
+    assert reads <= 8000 + 19
