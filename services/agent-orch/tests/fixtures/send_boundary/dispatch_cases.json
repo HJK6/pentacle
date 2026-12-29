@@ -3074,8 +3074,8 @@
       "__ROOT__"
     ],
     "handler": "agent_orch.cli.triage_scan_publish",
-    "network_entry": "fetch_snapshot / notification_create_once",
-    "not_applicable": null
+    "network_entry": null,
+    "not_applicable": "local read; publishing is refused"
   },
   {
     "command": "triage apply-answer",

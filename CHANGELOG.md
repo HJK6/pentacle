@@ -17,6 +17,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- Use `agent-orch prompt ask` for questions. `agent-orch notify` now rejects answer buttons because clients cannot display them. Informational notices say that they alert nobody. `agent-orch triage scan-publish` lists pending decisions with `--dry-run` and refuses to publish them.
+
 - Atlas follows agents working on started items even when the lane lead is resting or an assignment has ended. An assigned planner counts as the item owner in Atlas and the fleet check. `pentacle doctor` lists busy agents with unclear assignments. After three minutes the front desk gets one notice per agent run.
 
 - The service sends updates only after sign-in, and stops them when the sign-in ends. A client that reads updates has to send `hello` first. The apps and `agent-orch` already do. A connection that neither signs in nor has a request answered is closed after a minute, but not while its request is being worked on. A satellite that is switched off sends nothing, so it now reconnects every minute.

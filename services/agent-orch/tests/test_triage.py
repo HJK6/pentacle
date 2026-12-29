@@ -204,46 +204,30 @@ def test_scan_publish_dry_run_does_not_create_sidecar(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["published"][0]["spec_id"] == "spec_example__followup"
 
 
-def test_scan_publish_routes_operator_answers(monkeypatch, tmp_path, capsys):
-    _write_item(
+def test_scan_publish_refuses_to_send_notices_with_buttons(monkeypatch, tmp_path, capsys):
+    folder = _write_item(
         tmp_path,
         "example__followup",
         spec_id="spec_example__followup",
         title="Fix followup",
         tags=["triage", "pentacle"],
     )
-    created_payloads = []
 
-    async def fake_create(_config, payload, timeout):
-        created_payloads.append((payload, timeout))
-        return {"type": "notification.create.ok", "notification": {"notification_id": "notif-1"}}
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("nothing may be read or sent")
 
-    monkeypatch.setattr(cli, "load_config", lambda: object())
-    monkeypatch.setattr(cli, "notification_create_once", fake_create)
-    args = cli.build_parser().parse_args(
-        [
-            "triage",
-            "scan-publish",
-            "--memory-root",
-            str(tmp_path),
-            "--answer-to-stream-id",
-            "hostb:codex-triage",
-        ]
-    )
+    monkeypatch.setattr(cli, "load_config", unexpected)
+    monkeypatch.setattr(cli, "notification_create_once", unexpected)
+    args = cli.build_parser().parse_args(["triage", "scan-publish", "--memory-root", str(tmp_path)])
 
-    assert args.func(args) == 0
-    payload, timeout = created_payloads[0]
-    assert timeout == 30.0
-    assert payload["answer_to_stream_id"] == "hostb:codex-triage"
-    assert payload["actions"][0]["value"] == {
-        "consumer": "triage",
-        "spec_id": "spec_example__followup",
-        "action": "keep",
-    }
-    assert json.loads(capsys.readouterr().out)["published"][0]["response"]["type"] == "notification.create.ok"
+    assert args.func(args) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "agent-orch prompt ask" in out.err and "triage apply-answer" in out.err
+    assert not (folder / "triage.json").exists()
 
 
-def test_scan_publish_limit_caps_published_notifications(monkeypatch, tmp_path, capsys):
+def test_scan_publish_limit_caps_the_list(tmp_path, capsys):
     for index in range(3):
         _write_item(
             tmp_path,
@@ -252,31 +236,21 @@ def test_scan_publish_limit_caps_published_notifications(monkeypatch, tmp_path, 
             title=f"Fix followup {index}",
             tags=["triage", "pentacle"],
         )
-    created_payloads = []
-
-    async def fake_create(_config, payload, timeout):
-        created_payloads.append((payload, timeout))
-        return {"type": "notification.create.ok", "notification": {"notification_id": f"notif-{len(created_payloads)}"}}
-
-    monkeypatch.setattr(cli, "load_config", lambda: object())
-    monkeypatch.setattr(cli, "notification_create_once", fake_create)
     args = cli.build_parser().parse_args(
-        [
-            "triage",
-            "scan-publish",
-            "--memory-root",
-            str(tmp_path),
-            "--limit",
-            "2",
-            "--answer-to-stream-id",
-            "hostb:codex-triage",
-        ]
+        ["triage", "scan-publish", "--memory-root", str(tmp_path), "--dry-run", "--limit", "2",
+         "--answer-to-stream-id", "hostb:codex-triage"]
     )
 
     assert args.func(args) == 0
     published = json.loads(capsys.readouterr().out)["published"]
     assert len(published) == 2
-    assert len(created_payloads) == 2
+    payload = published[0]["response"]["notification"]
+    assert payload["answer_to_stream_id"] == "hostb:codex-triage"
+    assert payload["actions"][0]["value"] == {
+        "consumer": "triage",
+        "spec_id": "spec_example__followup_0",
+        "action": "keep",
+    }
 
 
 def test_keep_is_idempotent_and_removes_triage_tag(tmp_path):

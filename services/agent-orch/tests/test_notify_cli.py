@@ -29,18 +29,31 @@ def _args(**overrides):
     return Namespace(**data)
 
 
-def test_notify_parser_accepts_message_and_actionable_question():
-    parser = cli.build_parser()
-
-    message = parser.parse_args(["notify", "--message", "scrape done", "--dedup-key", "scrape:done"])
-    question = parser.parse_args(
-        ["notify", "--ask", "Re-run scrape?", "--button", "Yes", "--button", "No"]
-    )
+def test_notify_parser_accepts_message():
+    message = cli.build_parser().parse_args(["notify", "--message", "scrape done", "--dedup-key", "scrape:done"])
 
     assert message.message == "scrape done"
     assert message.dedup_key == "scrape:done"
-    assert question.ask == "Re-run scrape?"
-    assert question.button == ["Yes", "No"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["--ask", "Re-run scrape?"],
+    ["--ask", "Re-run scrape?", "--button", "Yes", "--button", "No", "--await-answer"],
+    ["--message", "scrape done", "--button", "Yes"],
+    ["--message", "scrape done", "--actions", '[{"kind": "ack"}]'],
+    ["--message", "scrape done", "--await-answer"],
+])
+def test_notify_refuses_a_question_and_points_to_prompt(argv, monkeypatch, capsys):
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("nothing may be read or sent")
+
+    monkeypatch.setattr(cli, "load_config", unexpected)
+    monkeypatch.setattr(cli, "notification_create_once", unexpected)
+
+    assert cli.notify(cli.build_parser().parse_args(["notify", *argv])) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "agent-orch prompt ask" in out.err
 
 
 def test_notify_message_payload_defaults_producer_to_caller():
@@ -61,75 +74,34 @@ def test_notify_message_payload_defaults_producer_to_caller():
     }
 
 
-def test_notify_actionable_question_payload_builds_yes_no_buttons():
+def test_notify_message_payload_accepts_dedup_key():
     payload = cli._notification_create_payload_from_args(
-        _args(
-            message=None,
-            ask="Re-run scrape?",
-            button=["Yes", "No"],
-            await_answer=True,
-        ),
-        caller_stream_id="hostb:claude-a",
-    )
-
-    assert payload["answer_to_stream_id"] == "hostb:claude-a"
-    assert payload["title"] == "Re-run scrape?"
-    assert payload["body"] == "Re-run scrape?"
-    assert payload["actions"] == [
-        {"kind": "yes_no", "action_id": "a0", "label": "Yes", "choice": True},
-        {"kind": "yes_no", "action_id": "a1", "label": "No", "choice": False},
-    ]
-
-
-def test_notify_message_payload_accepts_dedup_key_and_actions_json():
-    actions = [{"kind": "ack", "label": "Mute 7d"}]
-    payload = cli._notification_create_payload_from_args(
-        _args(dedup_key="cadence:validation:path", actions=json.dumps(actions)),
+        _args(dedup_key="cadence:validation:path"),
         caller_stream_id="hosta:codex-a",
     )
 
     assert payload["dedup_key"] == "cadence:validation:path"
-    assert payload["actions"] == [{"kind": "ack", "label": "Mute 7d", "action_id": "a0"}]
 
 
-def test_notify_await_answer_prints_typed_answer(monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("severity,note", [("info", "stored, alerts nobody"), ("warning", None), ("critical", None)])
+def test_notify_sends_the_message_and_says_when_it_alerts_nobody(severity, note, monkeypatch, capsys, tmp_path):
     calls = []
 
     async def fake_create(config, payload, timeout):
-        calls.append(("create", payload, timeout))
-        return {
-            "type": "notification.create.ok",
-            "notification": {"notification_id": "notif-1"},
-        }
-
-    async def fake_await(config, notification_id, timeout):
-        calls.append(("await", notification_id, timeout))
-        return {
-            "type": "notification.await.ok",
-            "answer": {
-                "notification_id": "notif-1",
-                "action_id": "a0",
-                "action_kind": "yes_no",
-                "label": "Yes",
-                "choice": True,
-                "by": "operator",
-                "at": "2026-06-19T00:00:00+00:00",
-            },
-        }
+        calls.append((payload, timeout))
+        return {"type": "notification.create.ok", "notification": {"notification_id": "notif-1"}}
 
     monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "tok", "hostb", tmp_path))
     monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "hostb:codex-a")
     monkeypatch.setattr(cli, "notification_create_once", fake_create)
-    monkeypatch.setattr(cli, "notification_await_once", fake_await)
 
-    assert cli.notify(
-        _args(message=None, ask="Re-run scrape?", button=["Yes", "No"], await_answer=True)
-    ) == 0
-
-    assert calls[0][0] == "create"
-    assert calls[0][1]["answer_to_stream_id"] == "hostb:codex-a"
-    assert calls[1] == ("await", "notif-1", 1.0)
-    assert json.loads(capsys.readouterr().out)["action_id"] == "a0"
+    assert cli.notify(_args(severity=severity)) == 0
+    [(payload, timeout)] = calls
+    assert payload["title"] == "scrape done, 142 leads" and payload["actions"] == [] and timeout == 1.0
+    assert "answer_to_stream_id" not in payload
+    out = json.loads(capsys.readouterr().out)
+    assert out["type"] == "notification.create.ok" and out["notification"]["notification_id"] == "notif-1"
+    assert out.get("note") == note
 
 
 def test_notify_resolve_dedup_key_calls_dedup_rpc(monkeypatch, capsys, tmp_path):
@@ -180,17 +152,16 @@ def test_notify_resolve_dedup_key_targets_agent_questions_by_default(
 
 def test_notify_payload_is_provider_agnostic():
     claude_payload = cli._notification_create_payload_from_args(
-        _args(message=None, ask="Continue?", button=["Yes", "No"], await_answer=True),
+        _args(),
         caller_stream_id="hostb:claude-a",
     )
     codex_payload = cli._notification_create_payload_from_args(
-        _args(message=None, ask="Continue?", button=["Yes", "No"], await_answer=True),
+        _args(),
         caller_stream_id="hostb:codex-a",
     )
 
     for payload in (claude_payload, codex_payload):
         payload.pop("producer")
-        payload.pop("answer_to_stream_id")
         payload.pop("from_stream_id")
     assert claude_payload == codex_payload
 
