@@ -301,3 +301,12 @@ def test_watchdog_waits_for_initial_stream_open(monkeypatch):
     monkeypatch.setattr(listener, '_request_reopen', lambda reason, *events: reopened.append(reason))
     listener._check_callback_stall(listener._stop_event)
     assert reopened == []
+
+
+def test_detector_dependencies_are_pinned_together():
+    from pathlib import Path
+    import re
+
+    requirements = (Path(__file__).parents[1] / "requirements.txt").read_text().splitlines()
+    for package in ("torch", "silero-vad"):
+        assert any(re.fullmatch(rf"{package}==[0-9]+(?:\.[0-9]+)+", line) for line in requirements), package

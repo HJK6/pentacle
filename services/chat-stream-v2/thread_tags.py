@@ -482,6 +482,7 @@ class Entry:
     pointer: dict
     detail: str = ""
     missing: bool = False
+    verified_answer: bool = False
 
     def values(self, written_at):
         return (*self.subject, self.kind, timestamp(instant(self.happened_at)), self.author,
@@ -651,6 +652,9 @@ def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, no
             none_reason
         ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
         (*entry.subject, *target, origin, actor, generation, now, none_reason)).lastrowid
+    if target[0] == "thread" and entry.author == "operator":
+        import thread_discussion
+        thread_discussion.filed(conn, target[1], entry)
     return dict(conn.execute("SELECT * FROM v2_thread_tags WHERE id=?", (tag_id,)).fetchone())
 
 
@@ -779,7 +783,8 @@ def answer_entry(row):
         generation = envelope.get("producer_session_generation")
     return Entry(("answer", "", identity), "answer", row["answered_at"], author, text,
                  {"question_id": identity, "notification_id": question.get("notification_id"),
-                  "asker": question.get("producer_stream_id"), "asker_generation": generation}, detail)
+                  "asker": question.get("producer_stream_id"), "asker_generation": generation}, detail,
+                 verified_answer=answer.get("actor_verified") is True)
 
 
 def ruling_entry(row, audit):

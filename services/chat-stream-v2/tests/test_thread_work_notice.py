@@ -483,7 +483,11 @@ def test_one_desk_alert_survives_resolution_of_the_first_request_and_later_arriv
         await return_due(h.composite)
         await drain(h)
         assert h.inputs_at(SEAT_A) == 1
-        alert, = await notices(h)
+        # The first finish command became stale before delivery. Only the replacement reaches the desk.
+        stale, alert = await notices(h)
+        assert stale["terminal_reason"] == "thread_work_superseded" and not stale["delivered_at"]
+        assert not alert["terminal_at"] and "You owe 2 answers there." in alert["body"]
+        assert "--expected-revision" in alert["body"] and alert["body"] in h.tmux.inputs[0][1]
         assert "needs you." in alert["body"] and h.thread in alert["body"]
         assert " first " not in alert["body"] and BODY not in str(alert)
         await bind(h, SEAT_B)

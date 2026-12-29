@@ -70,7 +70,7 @@ async def local_barrier(store_path, claim, *, timeout=12.0, create=True, expecte
                 if time.monotonic() >= deadline:
                     raise ValueError("thread_public_append_fence_busy") from None
                 await asyncio.sleep(0.05)
-        token = ACTIVE_FDS.set((fd,))
+        token = ACTIVE_FDS.set((*ACTIVE_FDS.get(), fd))
         try:
             yield fd
         finally:

@@ -114,8 +114,8 @@ class TranscribeRouteTest(unittest.TestCase):
         }, clear=False)
         self.env.start()
         mock.patch.object(mic_server, "audio_duration_s", return_value=1.5).start()
-        self.signal_probe = mic_server.audio_has_signal
-        self.signal_mock = mock.patch.object(mic_server, "audio_has_signal", return_value=True).start()
+        self.speech_probe = mic_server.audio_has_speech
+        self.speech_mock = mock.patch.object(mic_server, "audio_has_speech", return_value=True).start()
 
         self.model = FakeWhisperModel()
         mic_server.always_on_listener = SimpleNamespace(whisper_model=self.model, running=True)
@@ -247,12 +247,39 @@ class TranscribeRouteTest(unittest.TestCase):
             out.setsampwidth(2)
             out.setframerate(16000)
             out.writeframes(bytes(16000 * 2))
-        self.signal_mock.side_effect = self.signal_probe
+        self.speech_mock.side_effect = self.speech_probe
         status, body = self.post_audio('/transcribe?prompt_profile=fleet',
                                        data.getvalue(), 'audio/wav')
         self.assertEqual(status, 200)
         self.assertEqual(body['text'], '')
         self.assertEqual(self.model.calls, [])
+
+    def test_room_noise_cannot_send_even_when_whisper_would_accept_it(self):
+        import io
+        import wave
+        import numpy as np
+
+        data = io.BytesIO()
+        samples = np.random.default_rng(55).normal(0, .002, 48000)
+        with wave.open(data, 'wb') as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16000)
+            out.writeframes((samples * 32768).astype('<i2').tobytes())
+
+        self.speech_mock.side_effect = self.speech_probe
+        segment = SimpleNamespace(start=0, end=29.98, text='Unrelated words',
+                                  no_speech_prob=0.0, avg_logprob=-0.54, seek=0)
+        with mock.patch.object(mic_server, 'upload_speech_detected', return_value=False) as vad, \
+                mock.patch.object(self.model, 'transcribe', return_value=(
+                    iter([segment]), SimpleNamespace(language='en'))) as decode:
+            status, body = self.post_audio('/transcribe?prompt_profile=fleet',
+                                           data.getvalue(), 'audio/wav')
+        self.assertEqual(status, 200)
+        self.assertEqual(body['text'], '')
+        self.assertEqual(body['segments'], [])
+        vad.assert_called_once()
+        decode.assert_not_called()
 
     def test_quiet_encoded_signal_is_not_rejected_by_energy_floor(self):
         import io
@@ -267,10 +294,12 @@ class TranscribeRouteTest(unittest.TestCase):
             # -80 dBFS amplitude, 200 ms: proves only the signal floor, not ASR.
             out.writeframes(b''.join(struct.pack('<h', round(3 * math.sin(i / 8)))
                                     for i in range(3200)))
-        self.signal_mock.side_effect = self.signal_probe
+        self.speech_mock.side_effect = self.speech_probe
         self.model.text = 'Yes.'
-        status, body = self.post_audio('/transcribe?prompt_profile=fleet',
-                                       data.getvalue(), 'audio/wav')
+        with mock.patch.object(mic_server, 'upload_speech_detected', return_value=True) as vad:
+            status, body = self.post_audio('/transcribe?prompt_profile=fleet',
+                                           data.getvalue(), 'audio/wav')
+        self.assertAlmostEqual(max(abs(vad.call_args.args[0])), 0.5)
         self.assertEqual(status, 200)
         self.assertEqual(body['text'], 'Yes.')
         self.assertEqual(len(self.model.calls), 1)
@@ -455,3 +484,24 @@ class AudioDurationProbeTest(unittest.TestCase):
                 out.setframerate(8000)
                 out.writeframes(b'\x80' * 8000 * 601)
             self.assertAlmostEqual(mic_server.audio_duration_s(str(path)), 601, places=2)
+
+
+class UploadDetectorTest(unittest.TestCase):
+    def test_real_detector_rejects_background_noise_and_short_clicks(self):
+        # The portable suite omits the model. Run this with mic-server requirements.
+        import importlib.util
+        if importlib.util.find_spec("silero_vad") is None:
+            self.skipTest("requires silero-vad")
+        import numpy as np
+
+        t = np.arange(48000) / 16000
+        room = np.random.default_rng(55).normal(0, .002, t.size)
+        fan = room + .007 * np.sin(2 * np.pi * 120 * t)
+        breath = room * (.12 + 6 * np.sin(np.pi * t / 1.2) ** 6)
+        click = np.zeros(160)
+        click[80] = .5
+        for name, audio in (("room", room), ("fan", fan), ("breath", breath),
+                            ("click", click), ("long tail", np.r_[click, np.zeros(35 * 16000)])):
+            with self.subTest(name=name):
+                pcm = (audio * (.5 / abs(audio).max())).astype('f4')
+                self.assertFalse(mic_server.upload_speech_detected(pcm))

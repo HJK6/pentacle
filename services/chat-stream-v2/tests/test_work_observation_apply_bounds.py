@@ -178,15 +178,18 @@ def test_competing_scans_validate_snapshot_and_reject_reverse_order(tmp_path, mo
     async def body(env):
         lane = (await env.adopt(state="paused", lead=False, owner="operator", members=[A]))["lane"]
         await env.store.reconcile_work_observations(scan(100, fresh()), settle_s=10, sweep=True)
+        from store_work_index import observation_order
+        # Stamp reads in source order, even when the newer snapshot reaches preparation first.
+        scans = {at: dict(scan(at, fresh(checked=i, digest=str(at))), _read_order=observation_order())
+                 for i, at in enumerate((200, 300), 1)}
         entered, release = hold_preparation(monkeypatch, held_at)
         pending = asyncio.create_task(env.store.reconcile_work_observations(
-            scan(held_at, fresh(checked=1 if held_at == 200 else 2, digest=str(held_at))), settle_s=10, sweep=True))
+            scans[held_at], settle_s=10, sweep=True))
         try:
             assert await asyncio.to_thread(entered.wait, 3)
             assert (await env.store.get_work_lane(lane["lane_id"]))["members"][0]["ac_checked"] == 0
             other = 500 - held_at
-            await env.store.reconcile_work_observations(
-                scan(other, fresh(checked=1 if other == 200 else 2, digest=str(other))), settle_s=10, sweep=True)
+            await env.store.reconcile_work_observations(scans[other], settle_s=10, sweep=True)
         finally:
             release.set()
         result = await pending

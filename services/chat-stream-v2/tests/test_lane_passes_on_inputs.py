@@ -471,6 +471,7 @@ def test_periodic_reconcile_and_close_waiter_do_not_wait_on_endless_emit_work():
 
             async def reconcile_work_observations(scan, **kwargs):
                 applies.append(1)
+                return {"changed": 0, "stale_scan": False}
             rig.store.reconcile_work_observations = reconcile_work_observations
             specs = SimpleNamespace(scan_work_observations=lambda: {}, start=lambda: None, stop=lambda: None,
                                     changed_callback=None)

@@ -680,3 +680,43 @@ def test_batched_latest_reports_and_open_episodes(tmp_path, monkeypatch):
         finally:
             reference.stop()
     run(body, path=str(tmp_path / "batch.db"))
+
+
+@pytest.mark.parametrize("updates", [False, True])
+def test_lane_detail_reads_one_index_state_per_snapshot(tmp_path, monkeypatch, updates):
+    """Status and update titles see the same state as membership, refreshed on the next read."""
+    from store_work_index import save_index_conn
+    from work_lane_updates import append
+    from _shared.work_goals import goal_id
+
+    async def body(env):
+        lane, _, _ = await _seed_lanes(env, tmp_path / "memory", target_members=2)
+        def change(conn, title):
+            with conn:
+                state = store_work_index._state_conn(conn)
+                state["goal_observations"]["epic_fixture"]["facts"]["title"] = title
+                state["error"] = title
+                save_index_conn(conn, state)
+                if title == "First":
+                    append(conn, "update", lane, goal_id("epic_fixture"), "milestone", "Updated", "2026-01-01")
+        read = store_work_index._state_conn
+        calls = []
+
+        def counted(conn):
+            calls.append(1)
+            return read(conn)
+
+        for title in ("First", "Second"):
+            await env.store.submit(lambda conn: change(conn, title))
+            calls.clear()
+            with monkeypatch.context() as patch:
+                patch.setattr(store_work_index, "_state_conn", counted)
+                shown = await env.store.get_work_lane(lane, read=True, with_updates=updates, events_tail=True)
+            row = shown["_projection_row"]
+            assert shown["_work_index"]["error"] == title
+            assert row["_goals"]["epic_fixture"]["facts"]["title"] == title
+            if updates:
+                assert row["_updates"]["latest_update"]["goal_title"] == title
+            assert len(calls) == 1
+
+    run(body, path=str(tmp_path / "state.db"))

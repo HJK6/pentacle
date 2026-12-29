@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import launch
 import pytest
@@ -147,7 +148,7 @@ def test_resume_payload_builds_native_resume_launch_without_fresh_session_id() -
     """The accepted RPC field must control the native provider launch identity."""
     controller = SpawnCtl(
         store=None,
-        sessions=None,
+        sessions=SimpleNamespace(local_host=LOCAL.name),
         tmux=object(),
         machine=LOCAL,
         hosts=None,
@@ -821,3 +822,73 @@ def test_open_row_without_death_proof_still_refuses_resume(tmp_path: Path, state
             store.stop()
 
     assert asyncio.run(_go()) == ("resume_session_already_live", "open")
+
+
+@pytest.mark.parametrize("case", ["parent", "operator", "grant_changed", "assignment_changed"])
+def test_top_level_resume_keeps_reviewer_parent_grant(tmp_path, monkeypatch, case):
+    from test_release_accountability import IDS, _bind, _catalog
+    from work_attendance import release_ids
+
+    async def run():
+        machine = _machine(tmp_path)
+        path = _write_transcript(machine)
+        store = Store(":memory:")
+        store.start()
+        try:
+            tmux = ResumeTmux()
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
+            ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine, specs=_catalog(tmp_path, monkeypatch))
+            commands = _install_successful_spawn(ctl, sessions, tmux)
+            name, spec = "v2-original-fable", IDS[0]
+            parent = await store.open_session("localhost", "parent", role="lead", pane_status="pane_alive")
+            auth = {"token_verified": True, "stream_id": "localhost:parent",
+                    "session_generation": parent["session_generation"]}
+            binding = await _bind(ctl, {"role": "qa", "parent_stream_id": auth["stream_id"],
+                                        "spec_id": spec, "_auth_context": auth}, "localhost", name)
+            grant, = binding["spec_binding_provenance"]
+            assert grant["grantor_class"] == "parent"
+            prior = await store.open_session("localhost", name, provider="claude", role="qa",
+                                             parent_stream_id=auth["stream_id"], claude_session_id=RESUME_ID,
+                                             jsonl_path=str(path), **binding)
+            await store.mark_closed("localhost", name, closed_at="2026-09-15T00:00:00Z",
+                                    pane_status="pane_dead", expected_generation=prior["session_generation"])
+            msg = dict(provider="claude", model="claude-fable-5-1", effort="high",
+                       resume_session_id=RESUME_ID, request_id="reviewer-resume", spec_id=spec,
+                       parent_stream_id=None, _auth_context=auth)
+            if case == "operator":
+                msg["_auth_context"] = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
+            if case.endswith("_changed"):
+                record = store.record_spawn_intent
+
+                async def changed(*args, **kwargs):
+                    if case == "grant_changed":
+                        other = {**grant, "granting_principal": "localhost:other"}
+                        fields = {"spec_ids": [spec], "spec_binding_provenance": [other]}
+                    else:
+                        fields = {"assigned_spec_id": ""}
+                    await store.update_session("localhost", name, **fields)
+                    return await record(*args, **kwargs)
+
+                monkeypatch.setattr(store, "record_spawn_intent", changed)
+                with pytest.raises(VerbError) as caught:
+                    await ctl.spawn(msg, "localhost")
+                assert caught.value.code == "spec_source_changed"
+                assert not commands
+                row = await store.fetch_session("localhost", name)
+                assert row["status"] == "closed" and row["session_generation"] == prior["session_generation"]
+                if case == "grant_changed":
+                    assert row["spec_binding_provenance"][0]["granting_principal"] == "localhost:other"
+                else:
+                    assert row["assigned_spec_id"] == ""
+                return
+            await ctl.spawn(msg, "localhost")
+            row = await store.fetch_session("localhost", name)
+            assert len(commands) == 1 and row["session_generation"] != prior["session_generation"]
+            assert row["parent_stream_id"] == auth["stream_id"] and row["role"] == "qa"
+            assert row["assigned_spec_id"] == spec and not release_ids(row)
+            held, = row["spec_binding_provenance"]
+            assert all(held[key] == value for key, value in grant.items())
+        finally:
+            store.stop()
+
+    asyncio.run(run())

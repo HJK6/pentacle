@@ -43,28 +43,43 @@ def audio_duration_s(path):
     return duration
 
 
-def audio_has_signal(path):
-    """Reject digital silence without imposing a loudness floor on speech."""
-    from array import array
-    import math
+def audio_has_speech(path):
+    """Require independent speech evidence before decoding an upload."""
+    import numpy as np
 
     decoded = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "1",
          "-ar", "16000", "-f", "f32le", "-t", "600.01", "pipe:1"],
         capture_output=True, timeout=30, check=True,
     )
-    samples = array("f")
-    samples.frombytes(decoded.stdout)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    if not samples or not all(math.isfinite(sample) for sample in samples):
+    samples = np.frombuffer(decoded.stdout, dtype="<f4")
+    if not samples.size or not np.isfinite(samples).all():
         raise ValueError("invalid decoded audio")
-    # -120 dBFS: only digital silence/roundoff, far below quiet speech.
-    return any(abs(sample) > 1e-6 for sample in samples)
+    peak = np.abs(samples).max()
+    if peak <= 1e-6:  # Digital silence or roundoff.
+        return False
+    # Quiet words can be recognizable to Whisper but inaudible to Silero.
+    # Normalize only the detector input. Whisper still gets the original file.
+    return upload_speech_detected(samples * (0.5 / peak))
+
+
+def upload_speech_detected(samples):
+    import torch
+    from silero_vad import load_silero_vad
+
+    # Silero carries recurrent state. Never borrow the live listener's model
+    # or share it across concurrent requests. Match its manual-stop threshold.
+    detector = load_silero_vad()
+    audio = torch.from_numpy(samples)
+    if audio.numel() < 512:  # Silero requires one complete 32 ms frame.
+        audio = torch.nn.functional.pad(audio, (0, 512 - audio.numel()))
+    with torch.inference_mode():
+        scores = detector.audio_forward(audio, 16000)
+    return bool((scores > 0.45).any())
 
 
 def segment_has_speech(segment):
-    # Uploads have no upstream VAD. Whisper's default silence check can be
+    # Even a take with speech can have silent windows. Whisper's check can be
     # overridden by a confident hallucination (the reported silent upload).
     # Keep its established 0.6 no-speech cutoff without that text-confidence
     # override. Older adapters without acoustic metadata retain their behavior.
@@ -1281,7 +1296,7 @@ class MicHandler(BaseHTTPRequestHandler):
                 if duration_s > 600:
                     self._json({"error": "audio exceeds the ten-minute transcription cap"}, 413)
                     return
-                if audio_has_signal(tmp_path):
+                if audio_has_speech(tmp_path):
                     segments, info = model.transcribe(
                         tmp_path, beam_size=1, language="en", vad_filter=False,
                         initial_prompt=prompt,

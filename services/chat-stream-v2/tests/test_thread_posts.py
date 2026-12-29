@@ -127,6 +127,8 @@ def test_retry_keeps_original_event_and_newer_preview_and_rechecks_authority(tmp
         await refused(status=True)
         first_seat = h.lead
         await command(h, "lead.clear", h.thread)
+        assert h.frames == [{"type": "assistant.thread_origins.changed", "stream_id": ASSISTANT, "refresh_only": True}]
+        h.frames.clear()
         await refused("thread_lead_unverified")
         h.lead = await seat(h, NEXT)
         await command(h, "lead.set", h.thread, stream=NEXT)

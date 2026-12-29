@@ -42,7 +42,7 @@ SERVICES_ROOT = str(Path(__file__).resolve().parents[1])
 if SERVICES_ROOT not in sys.path:  # `_shared` is the fleet-wide module, never a v2 copy
     sys.path.insert(0, SERVICES_ROOT)
 
-from _shared.spawn_objective import resolve_objective
+from _shared.spawn_objective import derived_objective, resolve_objective
 from _shared.wip_cap import check_lead_spawn
 from _shared.specs_service import spec_resolution_view, SpecResolutionUnavailable  # noqa: E402
 
@@ -419,6 +419,11 @@ def _option_on(value: Any, stream_id: str) -> bool:
         return bool(value)
     raise VerbError("no_connectors_unreadable",
                     f"the stored no_connectors value of {stream_id} cannot be read; the start is refused")
+
+
+def _needs_objective(msg: dict[str, Any]) -> bool:
+    obj = msg.get("objective")
+    return obj is None or (isinstance(obj, str) and not obj.strip())
 
 
 def _one_spelling(msg: dict[str, Any]) -> dict[str, Any]:
@@ -1097,7 +1102,7 @@ class SpawnCtl:
         if not self.hosts.known(host):
             raise VerbError("unsupported_host", f"{host} is not a configured peer for v2 {what}")
 
-    async def work_checkpoint_warning(self, msg: dict[str, Any], stream_id: str) -> dict[str, Any] | None:
+    async def work_checkpoint_warning(self, msg: dict[str, Any], stream_id: str, view=None) -> dict[str, Any] | None:
         """A5: report the assignment's display deficiencies; never a refusal."""
         if not new_work_commission(msg, resume=False) or ":" not in stream_id:
             return None
@@ -1106,7 +1111,8 @@ class SpawnCtl:
         if not spec_id:
             return None
         from _shared.work_checkpoint import work_checkpoint
-        return await asyncio.to_thread(work_checkpoint, spec_id, root=getattr(self.specs, "memory_root", None))
+        return await asyncio.to_thread(work_checkpoint, spec_id, root=getattr(self.specs, "memory_root", None),
+                                       view=view if hasattr(view, "checkpoint_index") else None)
 
     def _tmux_for(self, host: str) -> tmux_transport.Tmux:
         """Local tmux, or a peer's ssh-scoped tmux when `hosts` knows it."""
@@ -2231,11 +2237,26 @@ class SpawnCtl:
         key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
         if not key:
             raise VerbError("assistant_handoff_receipt_unavailable", "a receipt replay needs its idempotency key")
+
+        async def verify(payload):
+            try:
+                await self.store.retired_assistant_handoff_receipt(
+                    host, key, owner, lifecycle_authority.logical_payload_hash(payload))
+            except lifecycle_authority.AuthorityError as exc:
+                raise VerbError(exc.code, str(exc)) from exc
+
         try:
-            await self.store.retired_assistant_handoff_receipt(
-                host, key, owner, lifecycle_authority.logical_payload_hash(msg))
-        except lifecycle_authority.AuthorityError as exc:
-            raise VerbError(exc.code, str(exc)) from exc
+            await verify(msg)
+        except VerbError as exc:
+            # Only a matching owner and key reach the payload comparison.
+            # Do not dereference an uploaded prompt before that check.
+            if exc.code != "idempotency_key_conflict" or not _needs_objective(msg):
+                raise
+            try:
+                brief = await self._brief_from_message(msg)
+            except VerbError:
+                raise exc from None
+            await verify({**msg, "objective": derived_objective(brief, msg.get("title"))})
         record = await self.store.spawn_record_for_key(host, key)
         if record is None:
             raise VerbError("assistant_handoff_receipt_unavailable", "no stored outcome for this handoff")
@@ -2290,10 +2311,7 @@ class SpawnCtl:
         # a top-level/handoff spawn derives one, and the brief is read only then.
         supported, parent = msg.get("objective_supported"), msg.get("parent_stream_id")
         obj = msg.get("objective")
-        will_derive = (
-            obj is None or (isinstance(obj, str) and not obj.strip())
-        )
-        brief = await self._brief_from_message(msg) if will_derive else ""
+        brief = await self._brief_from_message(msg) if _needs_objective(msg) else ""
         objective, objective_source, error = resolve_objective(
             obj, objective_supported=supported, parent_stream_id=parent,
             brief=brief, title=msg.get("title"), objective_source=msg.get("objective_source"),
@@ -3336,7 +3354,9 @@ class SpawnCtl:
                     ),
                     prepared_qa=model_routing.admission(
                         msg, {**open_flds, "stream_id": f"{host}:{name}"}, prepared_qa),
-                    grant_reads=getattr(spec_binding, "grant_reads", None),
+                    # Check fresh grant decisions only for the binding actually opened.
+                    # A retained resume checks its source and prior rights via resumed_from.
+                    grant_reads=getattr(execution_binding, "grant_reads", None),
                     resumed_from=((f"{host}:{name}", resume_prior_row.get("session_generation"))
                                   if resume_prior_row is not None else None),
                     small_item_spec_id=small_claim,
@@ -4693,10 +4713,13 @@ class SpawnCtl:
                     **({"cursor_resume": cursor_resume} if cursor_resume else {}),
                     peer_helper=(
                         executors.get(host)
-                        if account_binding is not None and host != self.sessions.local_host
+                        if host != self.sessions.local_host and account_runtime is not None
                         and isinstance(executors := account_runtime.policy.get("executors"), dict) else None
                     ),
                     no_connectors=connectors_off,
+                    handoff=handoff,
+                    memory_root=(getattr(self.specs, "memory_root", None)
+                                 if host == self.sessions.local_host else None),
                 )
                 plan = await asyncio.to_thread(build_plan) if provider == "cursor" else build_plan()
             except ValueError as exc:

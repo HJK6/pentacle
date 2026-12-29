@@ -251,3 +251,11 @@ def test_codex_dotted_cwd_uses_persisted_trust_only(tmp_path: Path) -> None:
         )
         assert plan.command.startswith(f"cd {shlex.quote(cwd or machine.codex_cwd)} && ")
         assert not any(arg.startswith("projects.") for arg in shlex.split(plan.command))
+
+
+def test_thread_lead_knows_how_to_request_a_finish_without_waiting_for_a_build():
+    from thread_status_reminders import LEAD_MESSAGE
+
+    for text in (launch.VISIBLE_SESSION_METADATA_INSTRUCTION, LEAD_MESSAGE):
+        assert "done: true" in text and "outcome" in text and "source" in text
+        assert "thread update" in text

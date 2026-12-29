@@ -15,6 +15,7 @@ from store_work_lanes import OPEN_WORK_STATES, _session_conn, qualified_lead_lan
 import thread_direct_tell_archive as tell_archive
 import thread_peer_ingress as peer
 import thread_tags as tags
+from work_lane_bindings import lead_bindings
 
 OUTBOX = "v2_outbound_notices"
 TELLS = "v2_tell_deliveries"
@@ -152,6 +153,11 @@ def _desk_name(conn):
     return spec["name"] if spec else None
 
 
+def _lead_change(row):
+    incoming, outgoing = lead_bindings(row["operation"], _object(row["payload_json"]))
+    return _object(incoming), _object(outgoing)
+
+
 class LeadHistory:
     """Who led which lane when, read once for all expected recipients.
 
@@ -189,10 +195,7 @@ class LeadHistory:
                 self._read({stream} if self.events else {stream, *self.recipients()})
             changes = self.changes[stream] = []
             for row in self.events[stream]:
-                payload = _object(row["payload_json"])
-                handoff = row["operation"] == "lead_handoff"
-                incoming = _object(payload.get("to" if handoff else "lead"))
-                outgoing = _object(payload.get("from" if handoff else "prior_lead"))
+                incoming, outgoing = _lead_change(row)
                 changes.append((row["lane_id"], _when(row["created_at"]), incoming, outgoing))
         return self.changes[stream]
 
@@ -214,8 +217,7 @@ class LeadHistory:
                                    (lane, stamp)).fetchone()
         if before is None:
             return False
-        payload = _object(before["payload_json"])
-        binding = _object(payload.get("to") if before["operation"] == "lead_handoff" else payload.get("lead"))
+        binding, _ = _lead_change(before)
         if (binding.get("stream_id"), binding.get("generation")) != (stream, generation):
             return False
         state = self.conn.execute("""SELECT next_state FROM v2_work_lane_events WHERE lane_id=?

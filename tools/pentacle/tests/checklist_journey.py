@@ -611,14 +611,15 @@ const {request} = require('playwright');
         self.readme_start()
         self.verify_signed_in_web(self.web_commit)
         healthy = self.doctor(live=True)
-        assert healthy["summary"]["fail"] == 0 and healthy["checks"][-1]["status"] == "ok"
+        live_reply = next(item["status"] for item in healthy["checks"] if item["id"] == "live.reply")
+        assert healthy["summary"]["fail"] == 0 and live_reply == "ok"
         expected = {key: "ok" for key in (
             "prereq.os", "prereq.node", "prereq.python", "prereq.tmux", "prereq.git",
             "source.clean", "source.remote", "source.release", "source.latest", "deps.node", "deps.python", "deps.cli",
             "daemon.reachable", "daemon.commit", "daemon.process", "daemon.service", "web.reachable", "web.commit",
             "config.readable", "config.permissions", "providers.executables")}
         expected.update({"workspace.roots": "skip", "live.reply": "skip", "web.build": "ok",
-                         "web.reachable": "warn", "web.commit": "skip"})
+                         "web.reachable": "warn", "web.commit": "skip", "atlas.names": "skip"})
         cases = []
 
         def check(name, changes=None, env=None):
@@ -785,7 +786,7 @@ const {request} = require('playwright');
         profile.write_bytes(original_profile)
         self.config.write_bytes(original_config); self.token.write_bytes(token); self.provider.write_bytes(provider)
         atomic_json(self.evidence / "install.json", {"status": "passed", "candidate": self.candidate, "faults": len(cases) - 1,
-                    "live_reply": healthy["checks"][-1]["status"]})
+                    "live_reply": live_reply})
 
     def cleanup(self):
         errors = []

@@ -137,7 +137,7 @@ def test_titles_icons_membership_and_version_rules():
         for title in ('STRASSE',):
             with pytest.raises(ValueError, match='work_project_title_conflict'):
                 await op(env, 'create', {'title': title, 'icon': 'key', 'lanes': others}, request='conflict')
-        for title in ('', 'x' * 61, 'bad\x01title'):
+        for title in ('', 'bad\x01title'):
             with pytest.raises(ValueError, match='work_project_title_invalid'):
                 await op(env, 'create', {'title': title, 'icon': 'key'}, request='bad-title')
         for payload in ({}, {'icon': None}, {'icon': ''}, {'icon': 7}, {'icon': 'unknown'}):
@@ -247,8 +247,8 @@ def test_text_that_cannot_be_encoded_fails_and_writes_nothing(monkeypatch):
             await op(env, 'create', {'title': '\ud800', 'icon': 'key'})
         monkeypatch.setattr(store_assistant_binding, '_binding_conn', original)
         assert (await project_read(env, 'list'))['projects'] == []
-        created = await op(env, 'create', {'title': '😀' * 60, 'icon': 'key', 'lanes': await two_lanes(env)}, request='astral')
-        assert created['project']['title'] == '😀' * 60
+        created = await op(env, 'create', {'title': '😀' * 20, 'icon': 'key', 'lanes': await two_lanes(env)}, request='astral')
+        assert created['project']['title'] == '😀' * 20
     run(body)
 
 
@@ -271,6 +271,12 @@ def test_project_command_round_trip_through_daemon(tmp_path):
             port = await server.bind()
             result = await cli_call(port, tmp_path, 'create', '--title', 'Product', '--icon', 'key', '--lane', lanes[0], '--lane', lanes[1], '--request-id', 'create', command='work-project')
             project_id = result['project']['project_id']
+            for kind, identity in [('project', project_id), ('lane', lanes[0])]:
+                refused = await cli_call(port, tmp_path, 'set-text', identity, '--title', 'x' * 21,
+                                         '--expected-version', '1', '--request-id', 'long-' + kind,
+                                         command='work-' + kind, expected_status=1)
+                assert refused['error_code'] == f'work_{kind}_title_too_long'
+                assert f'shorter {kind} name' in refused['error'] and '20' in refused['error']
             listed = await cli_call(port, tmp_path, 'list', '--json', command='work-project')
             assert listed['projects'][0]['project_id'] == project_id
             shown = await cli_call(port, tmp_path, 'show', project_id, '--json', command='work-project')
@@ -584,7 +590,13 @@ def test_stored_projects_and_empty_rows_fit_actual_frame_budgets():
     from server import _encode_frame
     async def body(env):
         for i in range(32):
-            await op(env, 'create', {'title': '😀' * 58 + f'{i:02}', 'icon': 'briefcase', 'lanes': await two_lanes(env, f'budget-{i}')}, request=f'budget-{i}')
+            await op(env, 'create', {'title': f'Budget {i:02}', 'icon': 'briefcase',
+                                     'lanes': await two_lanes(env, f'budget-{i}')}, request=f'budget-{i}')
+        # Stored names from the old limit must still fit in the frame.
+        def legacy(conn):
+            conn.execute("UPDATE v2_work_projects SET title=? || substr(title, -2)", ('😀' * 58,))
+            conn.commit()
+        await env.store.submit(legacy)
         await seed_old_projects(env, [f'Empty {i}' for i in range(48)])
         rows, index = await env.store.work_lane_snapshot()
         for count, limit in ((16, 320 * 1024), (64, 1310720)):
@@ -823,3 +835,28 @@ def test_project_read_timeout_returns_internal_error(tmp_path, monkeypatch, verb
             assert reply['type'] == 'work_projects.' + verb + '.error'
             assert reply['error_code'] == 'internal_error' and 'project' not in reply and 'projects' not in reply
     asyncio.run(body())
+
+
+def test_project_title_limit_on_create():
+    async def body(env):
+        lanes = await two_lanes(env)
+        for size in (21, 61):
+            with pytest.raises(ValueError, match='shorter project name.*20'):
+                await op(env, 'create', {'title': 'a' * size, 'icon': 'key', 'lanes': lanes})
+    run(body)
+
+
+def test_project_title_limit_on_rename_preserves_existing_names():
+    async def body(env):
+        old = 'A project with a long name'
+        pid, = await seed_old_projects(env, [old], await two_lanes(env))
+        for version, payload in enumerate([{'icon': 'cube'}, {'title': old, 'icon': 'key'}], 1):
+            saved = await op(env, 'set_text', payload, request=f'keep-{version}', project=pid, version=version)
+            assert saved['project']['title'] == old
+        with pytest.raises(ValueError, match='shorter project name.*20'):
+            await op(env, 'set_text', {'title': 'a' * 21}, request='bad', project=pid, version=3)
+        result = await op(env, 'set_text', {'title': 'b' * 20}, request='good', project=pid, version=3)
+        assert result['project']['title'] == 'b' * 20
+        with pytest.raises(ValueError, match='shorter project name'):
+            await op(env, 'set_text', {'title': old}, request='restore', project=pid, version=4)
+    run(body)

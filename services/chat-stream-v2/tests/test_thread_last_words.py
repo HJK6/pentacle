@@ -142,20 +142,26 @@ def test_the_refused_agent_reads_the_command_that_closes_both(tmp_path, monkeypa
 
 @pytest.mark.parametrize("held", [True, False])
 def test_an_agent_that_closes_both_after_the_desk_waits_like_the_desk(tmp_path, monkeypatch, held):
-    """The command as the refusal prints it, without a request ID, while another finish of the thread waits."""
+    """A fresh request releases the earlier hold. A finish that still has to wait keeps the lead’s reply."""
     async def scenario(world):
         reasons = [] if held else waits(monkeypatch)
         if held:
             await reviewed(world.h, world.auth(SEAT_A), keep_open=True)
-        await save(world.h, world.h.thread, "close", "Close this and yourself")  # A hold ends what was said before it.
+        await save(world.h, world.h.thread, "close", "Close this and yourself")
         first = await rpc(world.h, "thread.finish", world.auth(SEAT_A), thread_id=world.h.thread, reason="Settled")
         fields = dict(thread_id=world.h.thread, operator_source="close", final="All set.")
+        if held:
+            # Fresh input released the old hold. The desk finished and the former lead cannot publish.
+            assert first["state"] == "finished"
+            with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
+                await rpc(world.h, "thread.finish", world.auth(SEAT_B), **fields)
+            assert await published(world) == []
+            return
         second = await rpc(world.h, "thread.finish", world.auth(SEAT_B), **fields)
         assert first["wait_code"] == second["wait_code"] and await published(world) == ["All set."]
-        if not held:
-            reasons.clear()
-            assert (await rpc(world.h, "thread.finish", world.auth(SEAT_B), **fields))["state"] == "finished"
-            assert await published(world) == ["All set."]
+        reasons.clear()
+        assert (await rpc(world.h, "thread.finish", world.auth(SEAT_B), **fields))["state"] == "finished"
+        assert await published(world) == ["All set."]
     case(tmp_path, monkeypatch, scenario)
 
 

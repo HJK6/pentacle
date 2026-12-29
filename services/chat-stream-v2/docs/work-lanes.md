@@ -220,6 +220,13 @@ full sweeps without a verified publisher revision, the front desk digest shows
 `publisher_revision_unavailable`. Check the publisher lock, unfinished recovery
 and local drafts under the goals and work items. A verified scan clears the alert.
 
+After a full sweep misses a publisher revision, the running inventory requests
+one more check after 15 seconds or half the sweep interval, whichever is shorter.
+A verified intervening scan cancels it. The follow-up scans only if the publisher
+is available and applies the result only if the same clean revision still holds.
+It does not count another missed sweep or reset the regular sweep deadline.
+Automatic completion still checks the publisher again in the lifecycle transaction.
+
 **Cross-store test.** From this service directory, point `PUBLISHER` at an isolated
 checkout of the companion memory publisher with its test fixtures. Run this
 explicit integration suite with the service interpreter and publisher test

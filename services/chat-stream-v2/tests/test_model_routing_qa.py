@@ -377,3 +377,22 @@ def test_external_packet_needs_candidate_evidence_and_a_verified_producer(policy
         finally:
             store.stop()
     asyncio.run(run())
+
+
+def test_planner_send_without_reviewer_phase_uses_plan_producers(policy):
+    async def run():
+        store, sessions, tmux, comms, _, _ = await state()
+        try:
+            await store.update_session("localhost", "lead", role="planner")
+            planner = await assign(store, sessions, comms, "lead", phase="planning")
+            await reviewer_tuple(store, "qa1")
+            frame = send_msg("qa1", routing=intent(planner))
+            result = await comms.send(frame)
+            assert result["delivery"] == "landed"
+            assert all(origin["work_phase"] == "spec" for _, origin in policy["calls"])
+            replay = await comms.send({**frame, "request_id": "fresh-transport"})
+            assert replay["coalesced"] and replay["receipt_id"] == result["receipt_id"]
+            assert len(tmux.pastes) == 1
+        finally:
+            store.stop()
+    asyncio.run(run())

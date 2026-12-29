@@ -11,7 +11,7 @@ import time
 import uuid
 
 from store_specs import effective_assignment, task_owner, _hydrate_spec_row, _row
-from store_work_index import _state_conn, save_index_conn
+from store_work_index import _state_conn, save_index_conn, observed_at
 from _shared.work_observations import timestamp
 
 STATE_KEY = "_lead_dispositions"
@@ -55,6 +55,16 @@ def _owners(conn):
     return owners
 
 
+def observation_covers(available, spec):
+    """A targeted refresh is evidence only for the exact items it covered."""
+    if isinstance(available, frozenset):
+        if spec not in available:
+            from sessions import VerbError
+            raise VerbError("work_observation_changed", "Attendance changed during refresh. Retry the command.")
+        return True
+    return available
+
+
 def _observation(conn, state, spec):
     raw = conn.execute("SELECT record_json FROM v2_work_item_observations WHERE spec_id=?", (spec,)).fetchone()
     record = json.loads(raw[0]) if raw else {}
@@ -65,7 +75,7 @@ def _observation(conn, state, spec):
     return {"known": fresh, "status": member.get("status") if fresh else "unknown",
             "revision": record.get("source_hash") if fresh else None,
             "parked": member.get("parked_declaration") if fresh else None,
-            "observed_at": state.get("snapshot_at") if fresh else None,
+            "observed_at": observed_at(state, spec) if fresh else None,
             "title": member.get("title"), "path": record.get("path"),
             "document_revisions": record.get("document_revisions") or {}}
 
@@ -325,7 +335,7 @@ def _close_obligations(conn, stream, generation, *, pending_only=True, observati
     for spec in sorted(own):
         successor = any(other_spec == spec and sid != stream for other_spec, sid, _ in owners.values())
         observation = _observation(conn, state, spec)
-        if not observation_available:
+        if not observation_covers(observation_available, spec):
             observation = {**observation, "known": False, "status": "unknown", "revision": None}
         if not pending_only or (not successor and not _disposed({}, observation)):
             yield {"spec_id": spec, "stream_id": stream, "session_generation": generation, **observation}

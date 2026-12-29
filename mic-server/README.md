@@ -8,13 +8,17 @@ The default bind is loopback `127.0.0.1:7780`. `MIC_BIND_HOST` is configurable, 
 
 Uploaded audio on `POST /transcribe?prompt_profile=fleet` is decoded with
 `ffmpeg` before recognition. Digital silence (peak at or below -120 dBFS) returns
-empty text without invoking ASR. Other audio keeps only segments whose Whisper
-`no_speech_prob` is at most 0.6, even when decoder text confidence is high.
-Adapters without that metadata preserve their existing segment behavior. This
-addresses silent uploads producing confident phantom text without blacklisting
-words or imposing a minimum utterance duration. The daemon's existing empty-text
-handling prevents an outgoing message. Quiet speech uses the same acoustic
-probability rule as normal speech. Live microphone capture is unchanged.
+empty text immediately. For other uploads, a request-local Silero detector
+checks for speech independently of Whisper. A single frame above 0.45 suffices,
+as on manual microphone stop. Only the detector input is normalized to half
+scale so quiet words can register. The detector never shares state with live
+capture. An upload with no speech returns empty text and no segments without
+calling Whisper. The clients then have no transcript to send.
+
+Whisper receives the original file. A take containing speech can still have
+silent windows, so the existing segment filter checks `no_speech_prob` even
+when decoder text confidence is high. Adapters without that metadata keep
+their existing segment behavior.
 
 The fleet vocabulary prompt reaches only the first 30-second decode window
 (conditioning on previous text is off) and can push that window's
@@ -30,6 +34,8 @@ audio duration, dropped count and seconds, and the prompt-free score; never text
 Focused regression coverage: `PYTHONPATH=mic-server python -m pytest
 mic-server/test/test_transcribe_route.py`. Fixtures exercise encoded silence,
 a very quiet signal, short utterances, the acoustic threshold and mixed segments.
+With the microphone requirements installed, the same command also checks the
+real detector against room noise, a fan, simulated breath, a click and a long tail.
 Actual model replay is also needed to establish recognition quality for a
 particular deployed model; portable fixtures do not establish that quality.
 
@@ -50,6 +56,16 @@ Local host-directed actions require comma-separated single-word host labels in `
 Legacy `local` and `ssh` speech modes require an absolute `MIC_VOICE_SPEAKER_SCRIPT`. `MIC_VOICE_SPEAKER_MODE=local` also requires an executable local file. SSH mode requires `MIC_VOICE_SPEAKER_SSH` and uses remote `python3`; the caller provisions the script/interpreter. Text travels as stdin JSON, with bounded deadlines and a matching completion receipt. No private script or interpreter fallback is shipped. The default resident mode uses the `MIC_KOKORO_*`, clip and output settings documented below.
 
 The standard listener needs caller-provisioned audio and ASR dependencies. MLX AppleASR imports lazily and is optional; portable tests fake hardware/model/process boundaries and do not download models. Platform launcher/recovery files are source tools requiring explicit template/output/plist inputs; publishing them is not installation or signing proof. The recovery helper's restart rules are in [`server/README.md`](../server/README.md) (`mic:start-server`).
+
+Keep the Torch and Silero VAD versions in `requirements.txt` pinned together.
+The listener loads the bundled speech detector with `torch.jit.load`. Some
+newer Torch releases omit that loader. After a clean install, check that the
+detector scores a silent frame without opening a microphone or downloading
+a transcription model.
+
+```sh
+python -c 'import torch, silero_vad; model = silero_vad.load_silero_vad(); print(model(torch.zeros(512), 16000).item())'
+```
 
 Always-on capture detects missing callbacks from its existing idle processing loop after three seconds. It attempts one input-stream reopen per callback stall and rearms when frames resume, including silence. A stopped or replaced capture cannot apply a queued reopen. If the reopen fails after an audio-device topology change, health remains explicitly unhealthy; an authorized off/on transition or service restart refreshes the backend. This does not globally reset audio while a concurrent meeting stream may be open.
 

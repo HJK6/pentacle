@@ -298,9 +298,9 @@ def test_reply_round_advances_without_writes_and_resets(monkeypatch, tmp_path):
         assert len(saved) == 201
         visited = []
         decision = thread_filing._reply_decision
-        def record(conn, row, instant, archive, ledger):
+        def record(conn, row, instant, archive, ledger, windows):
             visited.append(row["subject_id"])
-            return decision(conn, row, instant, archive, ledger)
+            return decision(conn, row, instant, archive, ledger, windows)
         monkeypatch.setattr(thread_filing, "_reply_decision", record)
         filing = thread_filing.ThreadLedgerFiling(h.ledger)
         before_writer = _ledger_ops(h.store.call_diag)

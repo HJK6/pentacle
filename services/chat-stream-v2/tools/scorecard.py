@@ -25,6 +25,7 @@ module_paths.install()
 
 from tools import usage_rollup  # noqa: E402
 from v2_runtime import primary_assistant_name  # noqa: E402
+from work_lane_bindings import lead_bindings  # noqa: E402
 
 
 CORRECTION = re.compile(r'\b(?:i said|i told you|no i meant)\b')
@@ -336,10 +337,9 @@ def lane_changes(live, composite, until):
         if operation == 'set_state' and 'done' not in (row['prior_state'], row['next_state']):
             continue
         payload = object_json(row['payload_json'], 'invalid_lane_audit')
-        if operation in {'adopt', 'set_lead'}:
-            leads[lane] = pointer(payload.get('lead'))
-        elif operation == 'lead_handoff':
-            leads[lane] = pointer(payload.get('to'))
+        if operation in {'adopt', 'set_lead', 'lead_handoff'}:
+            incoming, _ = lead_bindings(operation, payload)
+            leads[lane] = pointer(incoming)
         elif operation == 'lead_lost':
             leads[lane] = None
         seat = None if row['next_state'] == 'done' else leads.get(lane)

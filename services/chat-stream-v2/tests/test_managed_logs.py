@@ -200,6 +200,7 @@ managed_logs.install()
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(message)s")
 for message in sys.argv[3:]:
  name = "ingest" if message.startswith("ingest_pass_summary") else "store"
+ if message.startswith("edit_gate "): name = "edit_gate"
  logging.getLogger("chat_streamd_v2." + name).info(message)
 '''
     env = {**os.environ, **env_for(cfg), 'PYTHONPATH': str(SERVICE)}
@@ -220,6 +221,14 @@ def test_hourly_records_survive_general_rotation_and_restart(tmp_path):
     assert hourly.read_text().splitlines()[:3] == lines
     assert hourly.read_text().splitlines()[-1].endswith('send_latency after-restart')
     cfg.validate((io.StringIO(), io.StringIO()))
+
+
+def test_edit_gate_survives_general_rotation(tmp_path):
+    cfg = config(tmp_path, 100, 1)
+    record = 'edit_gate {"route":"bare","outcome":"would_refuse"}'
+    run_hourly(cfg, [record] + ['chatter ' + 'x' * 50] * 8)
+    assert record.encode() not in retained(cfg, cfg.stderr)
+    assert 'chat_streamd_v2.edit_gate ' + record in (tmp_path / 'hourly.log').read_text()
 
 
 def test_hourly_rotation_obeys_its_own_cap(tmp_path):

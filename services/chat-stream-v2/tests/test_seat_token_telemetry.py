@@ -9,6 +9,7 @@ import logging
 import os
 import stat
 import subprocess
+from types import SimpleNamespace
 import pytest
 
 
@@ -177,7 +178,7 @@ def test_tuple_spawn_stages_token_and_records_issuance(tmp_path: Path) -> None:
         )
         ctl = SpawnCtl(
             store=None,
-            sessions=None,
+            sessions=SimpleNamespace(local_host=machine.name),
             tmux=tmux,
             machine=machine,
             token_telemetry=telemetry,

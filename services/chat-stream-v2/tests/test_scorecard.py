@@ -221,6 +221,24 @@ def test_daily_historical_tenures_day_boundary_and_provider_coverage(ledger):
     assert row['turns'] is None and row['turns_unavailable_reason']
 
 
+def test_thread_handoff_counts_successor_from_the_transition(ledger):
+    conn = ledger.conn
+    old, new = f'{HOST}:old', f'{HOST}:new'
+    life(conn, old)
+    life(conn, new)
+    lane(conn, 'project', 'adopt', START, {'lead': pointer(old)})
+    lane(conn, 'project', 'lead_handoff', MIDNIGHT,
+         {'prior_lead': pointer(old), 'lead': pointer(new), 'thread_assignment_event': 2})
+    event(conn, old, 'before', START)
+    event(conn, old, 'late', MIDNIGHT)
+    event(conn, new, 'first', MIDNIGHT)
+
+    daily = read(ledger)['daily']
+    assert daily['unavailable_reason'] is None
+    assert [(row['day'], row['stream_id'], row['turns']) for row in daily['rows']
+            if row['owner'] == 'project'] == [('2026-12-01', old, 1), ('2026-12-02', new, 1)]
+
+
 def test_desk_recovery_and_unbind_use_audit_and_end_tenure(ledger):
     conn = ledger.conn
     fd, recovered = f'{HOST}:fd', f'{HOST}:replacement'

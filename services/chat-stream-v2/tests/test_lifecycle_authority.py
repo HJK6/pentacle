@@ -787,7 +787,16 @@ class SpawnTmux(IdleTmux):
         return "alive" if name in self.live else "gone"
 
 
-def test_retired_source_replays_only_its_exact_receipt(monkeypatch):
+@pytest.mark.parametrize("fields", [
+    {"objective": "Rotate assistant"},
+    {"prompt": "Rotate assistant"},
+    {"initial_prompt": "Rotate assistant", "objective": "   "},
+    {"title": "Rotate assistant"},
+    {"initial_prompt_blob_sha": "a" * 64},
+    {},
+], ids=["explicit", "inline", "blank", "title", "uploaded", "fallback"])
+def test_retired_source_replays_only_its_exact_receipt(monkeypatch, fields):
+    from unittest.mock import AsyncMock
     monkeypatch.setenv("PENTACLE_ASSISTANT_ROLE", "assistant")
     from spawnctl import SpawnCtl
 
@@ -800,7 +809,12 @@ def test_retired_source_replays_only_its_exact_receipt(monkeypatch):
         await env.mutate(OPERATOR, "designate", target="old", request_id="d1")
         source = await env.seat("old")
         ctl = SpawnCtl(env.store, env.sessions, tmux=tmux)
-        msg = {"objective": "Rotate assistant", "handoff": True, "handoff_from_stream_id": "node-a:old",
+        blobs = AsyncMock()
+        blobs.read_prompt.return_value = "Rotate assistant"
+        ctl.prompt_blobs = blobs
+        tmux.paste = AsyncMock()
+        ctl._confirm_brief_delivery = AsyncMock(return_value=True)
+        msg = {**fields, "handoff": True, "handoff_from_stream_id": "node-a:old",
                "command": "stub", "ready_marker": "READY", "idempotency_key": "hk1", "role": "assistant"}
         first = await ctl.spawn({**msg, "request_id": "q1", "_auth_context": source}, HOST)
         assert first["type"] == "spawn.ok"
@@ -810,6 +824,8 @@ def test_retired_source_replays_only_its_exact_receipt(monkeypatch):
         grant = await env.grant()
         assert grant["stream_id"] == successor and grant["revision"] == 2
         created = tmux.created
+        expected_prompts = int(any(k in fields for k in ("prompt", "initial_prompt", "initial_prompt_blob_sha")))
+        assert created == 1 and tmux.paste.await_count == expected_prompts
         reservations = len(await env.store.reservations(include_expired=True))
         retired = {"retired_handoff_owner": {"stream_id": "node-a:old", "session_generation": source["session_generation"],
                                              "token_hash": "h-old"}}
@@ -819,6 +835,7 @@ def test_retired_source_replays_only_its_exact_receipt(monkeypatch):
         assert len(await env.store.reservations(include_expired=True)) == reservations
         assert (await env.grant()) == grant  # no authority revival for the retired source
         bad = [
+            ({**msg, "prompt": "Rotate assistant\nChanged"}, retired, "idempotency_key_conflict"),
             ({**msg, "objective": "Changed"}, retired, "idempotency_key_conflict"),
             ({**msg, "idempotency_key": "other"}, retired, "assistant_handoff_receipt_unavailable"),
             (msg, {"retired_handoff_owner": {**retired["retired_handoff_owner"], "token_hash": "h-x"}},
@@ -828,8 +845,14 @@ def test_retired_source_replays_only_its_exact_receipt(monkeypatch):
             (msg, {"retired_handoff_owner": {**retired["retired_handoff_owner"], "stream_id": "node-a:worker"}},
              "assistant_handoff_replay_unauthorized"),
         ]
+        blobs.read_prompt.reset_mock()
         for payload, auth, code in bad:
             await _refused(ctl.spawn({**payload, "request_id": "q3", "_auth_context": auth}, HOST), code)
+        blobs.read_prompt.assert_not_awaited()
+        if "initial_prompt_blob_sha" in fields:
+            blobs.read_prompt.side_effect = ValueError("prompt_blob_unknown")
+            await _refused(ctl.spawn({**msg, "_auth_context": retired}, HOST), "idempotency_key_conflict")
+            blobs.read_prompt.side_effect = None
         assert tmux.created == created
         # The receipt replay keeps its plain reply after the successor dies: a
         # retired source is never told to respawn, by error or otherwise.
@@ -840,6 +863,7 @@ def test_retired_source_replays_only_its_exact_receipt(monkeypatch):
         assert after_death["type"] == "spawn.ok" and after_death["stream_id"] == successor
         assert after_death["do_not_respawn"] is True
         assert tmux.created == created
+        assert tmux.paste.await_count == expected_prompts
 
     scenario(check)
 
