@@ -374,7 +374,38 @@ class Scan:
             return "The provider refused the lead's account."
         if account["health"] != "healthy":
             return None
-        return self._allowance(account["provider"], account["pool_id"])
+        problem = self._allowance(account["provider"], account["pool_id"])
+        if not problem or account["provider"] != "codex":
+            return problem
+        pool = self.pools["codex", account["pool_id"]]
+        if not pool["eligibility"]["eligible"]:
+            return problem
+        reading, cap = pool["observation"], pool["cap"]
+        # Only an explicit lift permits credits for the existing lead. Spare selection stays unchanged.
+        if cap and cap["stop_pct"] is None and reading.get("credits_available") is True:
+            return False
+        if self._answered_since(lead, seat, reading["observed_at"]):
+            return False
+        return problem
+
+    def _answered_since(self, lead, seat, observed):
+        """A final from this run after the meter reading disproves loss of its current assignment."""
+        from store import EVENT_ACTIVITY_RANK
+        from thread_turn_boundary import FINAL
+
+        if not lead.get("assignment_sequence") or not seat.get("created_at"):
+            return False
+        return self.conn.execute(f"""SELECT 1 FROM session_event_tail
+            WHERE stream_id=? AND session_created_at=? AND recorded_at>?
+            AND {EVENT_ACTIVITY_RANK} > max(julianday(?, 'unixepoch'),
+                (SELECT julianday(created_at) FROM v2_thread_events WHERE sequence=?))
+            AND {EVENT_ACTIVITY_RANK} <= julianday(?, 'unixepoch')
+            AND CASE WHEN json_valid(event_json) THEN {FINAL}
+                AND json_extract(event_json,'$.raw.transport')='codex-rollout'
+                AND coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0
+                AND trim(json_extract(event_json,'$.text'))<>'' END LIMIT 1""",
+            (lead["stream_id"], seat["created_at"], observed, observed, lead["assignment_sequence"], time())
+        ).fetchone() is not None
 
     def spare(self, lead):
         """Another account of the same provider and host with proven allowance, the freest one first."""

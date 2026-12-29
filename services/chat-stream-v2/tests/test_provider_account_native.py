@@ -604,3 +604,23 @@ def test_unexpected_status_key_names_reach_the_refusal_and_values_never_do(tmp_p
         codex_observation(binding(tmp_path), rpc_factory=native_rpc(scenario))
     assert refused.value.context['unexpected_keys'] == ['accountId', 'workspace']
     assert 'secret' not in json.dumps(refused.value.context)
+
+
+@pytest.mark.parametrize("flag,blocked,expected", [(True, False, True), (False, False, False),
+                                                   ("true", False, False), (True, True, False)])
+def test_codex_observation_reports_available_credits_without_balance(tmp_path, flag, blocked, expected):
+    class RPC:
+        def __init__(self, *args): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def call(self, method, params=None):
+            if method == "account/read":
+                return {"account": {"type": "chatgpt", "planType": "pro"}}
+            return {"accountId": "native-a", "ordinaryUsageAllowed": False,
+                    "rateLimits": {"credits": {"hasCredits": flag, "balance": "42"}, "spendControlReached": blocked,
+                                   "primary": {"usedPercent": 100, "resetsAt": 2000, "windowDurationMins": 300}}}
+
+    result = codex_observation(binding(tmp_path), rpc_factory=RPC, now=lambda: 1000)
+    assert result["ordinary_usage_allowed"] is False
+    assert result["credits_available"] is expected
+    assert "balance" not in json.dumps(result)
