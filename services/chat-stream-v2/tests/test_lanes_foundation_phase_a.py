@@ -66,9 +66,12 @@ def test_case_1_desk_is_neither_owner_nor_successor(assigned):
 
 
 @pytest.mark.parametrize("status,role,known,expected", [
-    ("in_progress", None, True, "q"), ("in_progress", "lead", True, "m"),
-    ("in_progress", "assistant", True, "q"), ("analysis", "planner", True, "m"),
-    ("needs_qa", "lead", True, "q"), ("needs_qa", None, False, "m"),
+    ("in_progress", None, True, "m"), ("in_progress", "lead", True, "m"),
+    ("in_progress", "assistant", True, "m"), ("in_progress", "worker", True, "m"),
+    ("in_progress", None, False, "m"),
+    ("needs_qa", "lead", True, "m"), ("needs_qa", None, True, "m"), ("needs_qa", None, False, "m"),
+    ("analysis", "planner", True, "m"), ("analysis", None, True, "q"), ("analysis", None, False, "m"),
+    ("backlog", "lead", True, "q"), ("blocked", "lead", True, "b"), ("waiting", None, True, "q"),
 ])
 def test_case_2_goal_classes_and_counts(status, role, known, expected):
     epic = "epic_fixture"
@@ -81,6 +84,40 @@ def test_case_2_goal_classes_and_counts(status, role, known, expected):
     projection = project_lane(lane, None, NOW, all_members=True, sessions_by_stream=sessions)
     assert projection["goal_classes"] == expected + "-"
     assert projection["goals"][0]["moving"] == projection["goal_counts"][0] == (expected == "m")
+    # Readers take a missing seat count as unknown and a sent zero as nobody assigned.
+    assert ("seats_total" in projection["members"][0]) is known
+    lane["_attendance_desk"] = False
+    unknown = project_lane(lane, None, NOW, all_members=True, sessions_by_stream=sessions)
+    assert "seats_total" not in unknown["members"][0]
+
+
+@pytest.mark.parametrize("label,status,seat,expected,seats", [
+    ("no assignment", "in_progress", {"role": None, "spec": None, "working": True}, "m", 0),
+    ("working without a role", "in_progress", {"role": None, "working": True}, "w", 1),
+    ("working elsewhere", "in_progress", {"role": "worker", "spec": B, "working": True}, "m", 0),
+    ("idle without a role", "in_progress", {"role": None, "working": False}, "m", 1),
+    ("idle lead", "in_progress", {"role": "lead", "working": False}, "m", 1),
+    ("working lead", "in_progress", {"role": "lead", "working": True}, "w", 1),
+    ("offline lead", "in_progress", {"role": "lead", "offline_since_ts": 1}, "m", 1),
+    ("lead gone", "in_progress", {"role": "lead", "presumed_dead_at": OLD}, "m", 0),
+    ("no assignment, not started", "backlog", {"role": None, "spec": None, "working": True}, "q", 0),
+])
+def test_case_2_goal_follows_the_item_and_not_its_seat(label, status, seat, expected, seats):
+    epic = "epic_fixture"
+    fields = {"online": True, "working": False, **seat}
+    # A blocked neighbour shows that started work wins, whoever is on it.
+    for neighbour in ([], [dict(member("blocked"), spec_id=C, goal_id=goal_id(epic))]):
+        lane = {"lane_id": "wl-fixture", "stream_id": "fixture:assistant", "version": 1, "work_state": "active",
+                "title": "Fixture", "owner_kind": "fd", "_work_index_available": True,
+                "_goals": {epic: {"facts": {"title": "Fixture", "rank": 1}, "quality": "fresh"}},
+                "_members": [dict(member(status), spec_id=A, goal_id=goal_id(epic)), *neighbour]}
+        shown = project_lane(lane, None, NOW, all_members=True, questions_by_spec={},
+                             sessions_by_stream={"fixture:seat": seat_row(**fields)})
+        letter = "b" if neighbour and expected == "q" else expected
+        assert (shown["goal_classes"], shown["goal_road"]) == (letter + "-", letter), label
+        assert shown["goal_counts"] == [letter in "wm", letter == "b", letter == "q", 0], label
+        item = next(row for row in shown["members"] if row["spec_id"] == A)
+        assert item["seats_total"] == seats, label
 
 
 @pytest.mark.asyncio
@@ -464,7 +501,7 @@ def test_remote_breaker_overlay_keeps_ownership_and_projection_in_agreement():
         projection = project_lane(lane, None, NOW, all_members=True, sessions_by_stream={stream: overlay})
         assert A not in attendance.owners
         assert projection["members"][0]["lead_seat"] is None
-        assert projection["goal_counts"][0] == 0
+        assert projection["goal_counts"][0] == 1
     run(body)
 
 
@@ -717,10 +754,9 @@ async def test_case_1_durable_qualification_survives_presence_transitions(
                                         working=observer == "overlay" and live == "pane_alive")
 
 
-async def assert_durable_goal_views(subject, lane, stream, qualified, *, seats=1, moving=None, working=False):
+async def assert_durable_goal_views(subject, lane, stream, qualified, *, seats=1, working=False):
     owners = (await subject.store.submit(attendance_conn)).owners
     assert (stream in owners.get(A, [])) is qualified
-    expected_moving = qualified if moving is None else moving
     server = subject.server
     server.work_lanes = subject.inventory
     auth = {"_auth_context": {"operator_authenticated": True}}
@@ -736,8 +772,8 @@ async def assert_durable_goal_views(subject, lane, stream, qualified, *, seats=1
         item = next(row for row in view["members"] if row["spec_id"] == A)
         assert (item["lead_seat"] or {}).get("stream_id") == (stream if qualified else None)
         assert item["seats_total"] == seats
-        assert view["goal_classes"][0] == ("w" if working else "m" if expected_moving else "q")
-    assert shown["projection"]["goals"][0]["moving"] == expected_moving
+        assert view["goal_classes"][0] == ("w" if working else "m")
+    assert shown["projection"]["goals"][0]["moving"] == 1
 
 
 @pytest.mark.asyncio

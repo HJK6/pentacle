@@ -271,12 +271,9 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
         from work_attendance import item_lead_live
         by_spec = (attributed_seats(lane.get("_attendance_rows", sessions_by_stream), lane.get("_attendance_desk"))
                    if seats_by_spec is None else seats_by_spec)
-        lane["_moving_specs"] = {m["spec_id"] for m in lane.get("_members", []) if
-            (m.get("status") == "analysis" and by_spec.get(m["spec_id"])) or
-            (m.get("status") == "in_progress" and any(item_lead_live(row)
-                for _, row in by_spec.get(m["spec_id"], ())))}
+        lane["_attended_specs"] = {m["spec_id"] for m in lane.get("_members", []) if by_spec.get(m["spec_id"])}
         if "_updates" in lane:
-            for spec in lane["_moving_specs"]:
+            for spec in lane["_attended_specs"]:
                 leads = sorted((pair for pair in by_spec[spec] if item_lead_live(pair[1])),
                                key=lambda pair: (_ROLE_ORDER.get(pair[1].get("role"), 9), pair[0]))
                 if leads:

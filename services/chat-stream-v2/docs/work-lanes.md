@@ -916,7 +916,7 @@ conditions in order.
 | --- | --- |
 | Done (`d`) | At least one counted member, all completed. |
 | Working (`w`) | An unfinished member is working through a seat or external packet, before preview caps. |
-| Moving (`m`) | An `in_progress` member has a qualifying lead, or an `analysis` member has an attending seat. When the session inventory is unavailable, use the stored-stage fallback for `analysis`, `in_progress` or `needs_qa`. |
+| Moving (`m`) | A member is `in_progress` or `needs_qa`, with or without a lead, or an `analysis` member has an attending seat. When the session inventory is unavailable, `analysis` counts without a seat. |
 | Blocked (`b`) | A member is blocked. |
 | Queued (`q`) | Everything else, including goals with no members. |
 

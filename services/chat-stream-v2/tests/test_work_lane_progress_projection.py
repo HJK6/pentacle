@@ -58,8 +58,6 @@ def test_v2_golden_cells_and_deferred_keys():
                              "session_generation": row.get("session_generation", "fixture-generation")}
                     for stream, row in cell.get("sessions", {}).items()}
         for row in cell["frame"]["lanes"]:
-            if not sessions and row["goal_classes"] == "m":
-                row.update(goal_classes="q", goal_counts=[0, 0, 1, 0])
             if row["state_reason"] in {"lead_lost", "lead_lost_unreconciled"}:
                 stored = next(lane for lane in cell["rows"] if lane["lane_id"] == row["lane_id"])
                 reason = stored.get("work_state_reason")
