@@ -3520,6 +3520,7 @@ class _StoreReader:
         self.diag = store_call_diag.StoreCallDiag(
             summary_label="store_read_top", flush_send=False, worker=worker, window_origin=window_origin)
         self.queue = deque()
+        self.foreground = 0  # Length of the FIFO prefix for interactive reads.
         self.thread = None
         self.active = False  # else the running callable's name
 
@@ -3740,6 +3741,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     pass
             # Feature reads not yet started fail now, not behind a stuck in-flight read.
             for reader in self._feature_readers:
+                reader.foreground = 0
                 while reader.queue:
                     fut, loop = reader.queue.popleft()[1:3]
                     with suppress(RuntimeError):
@@ -4313,6 +4315,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return
                     reader.diag.queue_depth_max = max(reader.diag.queue_depth_max, len(reader.queue))
                     fn, fut, loop, queued, name, quiet, caller, deadline, timing, marks = reader.queue.popleft()
+                    if reader.foreground:
+                        reader.foreground -= 1
                     reader.active = name
                     is_closing = self._closing
                 started = time.monotonic()
@@ -4528,7 +4532,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             marks = [] if waits is not None else None
             aggregate = timing if reader in (self._history, self._slow) else None
             queued = time.monotonic()
-            reader.queue.append((fn, fut, loop, queued, name, quiet, caller, deadline, aggregate, marks))
+            item = (fn, fut, loop, queued, name, quiet, caller, deadline, aggregate, marks)
+            # A proof admitted only on an idle reader already owns the next turn.
+            if only_idle or (reader in (self._history, self._feature, self._slow)
+                             and timing is not None and not timing.closed and timing.foreground_reads):
+                reader.queue.insert(reader.foreground, item)
+                reader.foreground += 1
+            else:
+                reader.queue.append(item)
             self._read_ready.notify_all()
         try:
             return await fut

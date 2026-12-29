@@ -3260,6 +3260,8 @@ class Comms:
         timing.phases = dict.fromkeys("hint_post hint_admitted visit first_read prepare writer_enqueue writer_start insert commit event_id line_end size_sample_at sample_bytes".split())
         timing.started = started
         timing.parent = request_timing.get()
+        if timing.parent is not None and not timing.parent.closed:
+            timing.foreground_reads = timing.parent.foreground_reads
         token = request_timing.set(timing)
         result = {}
         refusal = None

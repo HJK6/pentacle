@@ -3391,6 +3391,11 @@ class Server:
             else:
                 if self._rejected_rpc(websocket, verb):
                     return [self._auth_error_frame(verb, request_id, "authentication_required")]
+                if verb in {"send", "thread_ledger.thread.append.v2", "thread_ledger.thread.post",
+                            "thread_ledger.thread.show", "thread_ledger.timeline", "thread_ledger.assistant.home.history"}:
+                    timing = request_timing.get()
+                    if timing is not None:
+                        timing.foreground_reads = self._registered_operator_admission(websocket, auth) is not None
                 if websocket is not None and (handler == self._on_send
                                               or getattr(handler, "takes_operator_admission", False) is True):
                     reply = await handler(
@@ -7209,9 +7214,10 @@ class Server:
 
         websocket = msg.get("_client_websocket")
         connection = self._connection_diagnostics.get(websocket)
+        admission = admit_operator() if admit_operator else None
         origin_auth = None
         if msg.get("include_thread_origins") is True and admit_operator and not recovered_history:
-            origin_auth = dict(auth, current_operator=admit_operator())
+            origin_auth = dict(auth, current_operator=admission)
         request_id = msg.get("request_id")
         limited = False
         origin = isinstance(request_id, str) and request_id.startswith("assistant-origins-")
@@ -7237,6 +7243,7 @@ class Server:
             request_id=request_id,
             complete=not (limited and origin),
             history_limited=limited,
+            foreground=admission is not None and not origin and before_daemon_seq is None,
             limit=effective_limit,
             before_daemon_seq=before_daemon_seq,
             page_size=page_size,
@@ -7277,6 +7284,7 @@ class Server:
         origin_auth: dict[str, Any] | None = None,
         complete: bool = True,
         history_limited: bool = False,
+        foreground: bool = False,
     ) -> Any:
         """Walk a bounded cursor page at a time, yielding wire-ready frames."""
         remaining = limit
@@ -7285,7 +7293,8 @@ class Server:
         sent_chunks = False
         origins_incomplete = False
         request_started = _monotonic()
-        timing = RequestTiming()
+        # Streaming continues after dispatch has closed the original request.
+        timing = RequestTiming(foreground_reads=foreground)
         pages = events = wire_bytes = 0
         frame_s = 0.0
         # Every success frame is labelled with the lifecycle the first page's
