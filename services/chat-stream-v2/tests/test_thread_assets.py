@@ -640,3 +640,25 @@ def test_answer_filing_after_lead_change_preserves_finish_revision(tmp_path, mon
             assert result["state"] == "finished"
 
     _run(tmp_path, body, front_desk=True)
+
+
+def test_unfiled_question_revision_follows_origin_when_lead_moves(tmp_path, monkeypatch):
+    from test_thread_record import show
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h):
+        async with setup(h, tmp_path, monkeypatch) as (identity, notify, _):
+            assert (await notify.prompt(ask(h, identity)))["type"] == "prompt.ask.ok"
+            await command(h, "lead.clear", identity)
+            other = await opened(h, "Another thread")
+            await command(h, "lead.set", other, stream=SENDER)
+            before = (await show(h, identity))["revision"]
+            assert (await notify.prompt(ask(h, other, "q-other")))["type"] == "prompt.ask.ok"
+            assert (await show(h, identity))["revision"] == before
+            await answer(notify)
+            answered = (await show(h, identity))["revision"]
+            assert answered != before
+            await ThreadLedgerFiling(h.ledger).tick()
+            assert (await show(h, identity))["revision"] == answered
+
+    _run(tmp_path, body, front_desk=True)

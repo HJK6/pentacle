@@ -393,6 +393,11 @@ class DeliveryLookup:
         return self.table
 
 
+class _DeliveryRow(dict):
+    """Keep the physical position out of the delivery fields returned to callers."""
+    __slots__ = ("rowid",)
+
+
 class ProjectionDeliveries:
     """Lazy, read-only delivery lookup with a sticky SQL fallback.
 
@@ -489,8 +494,8 @@ class ProjectionDeliveries:
                             raise ValueError("SQLite/Python delivery lookup disagreement")
                     if self._changes and delivery.get("to_stream_id") != target:
                         continue
-                    item = {"tell_id": row["tell_id"], "payload": payload, "delivery": delivery,
-                            "rowid": row["delivery_rowid"]}
+                    item = _DeliveryRow(tell_id=row["tell_id"], payload=payload, delivery=delivery)
+                    item.rowid = row["delivery_rowid"]
                     by_target.setdefault(delivery.get("to_stream_id"), []).append(item)
                     by_input.setdefault((delivery.get("to_stream_id"), delivery.get("text")), []).append(payload)
             except (sqlite3.Error, TypeError, ValueError, AttributeError, RecursionError):
@@ -506,7 +511,7 @@ class ProjectionDeliveries:
                 rows = by_target.setdefault(target, [])
                 touched = {wire for _, wire in by_input}
                 for item in self._by_target.get(target, []):
-                    if item["rowid"] in ids or item["tell_id"] in keys:
+                    if item.rowid in ids or item["tell_id"] in keys:
                         touched.add(item["delivery"].get("text"))
                     else:
                         rows.append(item)
@@ -514,7 +519,7 @@ class ProjectionDeliveries:
                 for wire in touched:
                     by_input.pop((target, wire), None)
                 affected = (item for item in rows if item["delivery"].get("text") in touched)
-                for item in sorted(affected, key=lambda item: item["rowid"]):
+                for item in sorted(affected, key=lambda item: item.rowid):
                     by_input.setdefault((target, item["delivery"].get("text")), []).append(item["payload"])
                 self._changes = ()
             self._by_target, self._by_input = by_target, by_input
