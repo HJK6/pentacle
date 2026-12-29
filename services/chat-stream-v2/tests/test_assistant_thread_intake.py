@@ -118,7 +118,7 @@ def test_continue_thread_needs_its_association(tmp_path, monkeypatch):
     journey_of(tmp_path, monkeypatch, check)
 
 
-@pytest.mark.parametrize("mode", ["reply", "post", "correct_queued", "correct_landed"])
+@pytest.mark.parametrize("mode", ["reply", "post", "correct_queued", "correct_landed", "no_lead"])
 def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
     from test_thread_home_route import home
     monkeypatch.chdir(tmp_path)
@@ -126,6 +126,8 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
     async def journey(h):
         await home(h, monkeypatch)
         assert await h.store.get(tags.HOME_ROUTE) is None
+        if mode == "no_lead":
+            await rpc(h, "thread.lead.clear", thread_id=h.thread)
         if mode == "post":
             await rpc(h, "setting.set", name=tags.LEAD_PUBLISH_MODE, value="post")
         await rpc(h, "setting.set", name=tags.HOME_DISCUSSIONS, value="enforce")
@@ -136,6 +138,14 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
             decision = dict(kind="new_discussion", title="Transcript", quotes=[proposal], attachment_ids=[])
             spec = dict(tags=["thread:" + own, "issue", "idea"], home_decision=decision, **mark(h.thread))
             result = await classify_twice(h, row, spec)
+            if mode == "no_lead":
+                assert await recipients(h, text) == []
+                view = await pending(h, row)
+                handoff, = view["home_handoffs"]
+                assert not handoff.get("acknowledge_threads")
+                assert handoff["answer_here_threads"] == ["Colors"]
+                assert "answer_here_threads" in view["classification_instructions"]
+                return
             if mode != "correct_queued":
                 assert await recipients(h, text, instruction="thread-ledger thread post") == [SEAT_B]
             if mode.startswith("correct_"):
