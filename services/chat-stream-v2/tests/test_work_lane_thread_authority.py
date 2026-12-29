@@ -188,7 +188,11 @@ def test_bound_lane_passes_to_the_desk_even_with_writes_disabled(tmp_path):
         assert (await bind(env, lane, identity))["duplicate"]
         await mode(h, "off")
         assert (await command(h, "finish", identity))["state"] == "finished"
-        assert (await items(h)).keys() == {"lane"}
+        # The owner can finish a manual opening, but the desk must also review its missing opening proof.
+        duties = await items(h)
+        assert duties.keys() == {"lane", "review"}
+        assert duties["review"]["source_id"] == identity + ":review:" + identity
+        assert "opening proof" in duties["review"]["label"]
         assert "accountable_thread_id" not in (await h.store.get_work_lane(lane["lane_id"]))["lane"]
     run(tmp_path, body)
 

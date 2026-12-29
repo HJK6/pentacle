@@ -458,6 +458,8 @@ def _staged(conn, row):
 
 def _expose(conn, ledger, row, actor, generation):
     """Publish the original receipt and the new Chat together, even if filing advanced."""
+    from thread_public_append import record_public_open
+
     proven = _confirmed(conn, row)
     if not proven:
         raise ValueError("home_discussion_delivery_unconfirmed")
@@ -472,6 +474,7 @@ def _expose(conn, ledger, row, actor, generation):
     # The current desk registers the Chat; the planner keeps its original parent.
     bound = thread_chat.bind_ready(conn, ledger, actor, generation, token, session, title=title)
     identity = bound["thread_id"]
+    record_public_open(conn, row["stream_id"], identity, actor, generation)
     entry = tags.direct_message_entry(conn, receipt)
     if not entry or tags.live_tags(conn, entry.subject):
         raise ValueError("home_discussion_opening_conflict")

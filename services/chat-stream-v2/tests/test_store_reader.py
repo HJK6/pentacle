@@ -626,3 +626,16 @@ async def test_stop_after_a_running_feature_read_timed_out(db):
     finally:
         release.set()
     assert not ran
+
+
+async def test_filing_reader_stays_separate_before_and_after_archive_pairing(db):
+    from test_receipt_route_retention import append
+
+    def reading(conn):
+        return threading.current_thread().name, conn.history_reader, conn.execute("PRAGMA query_only").fetchone()[0]
+
+    assert await db.read_filing(reading) == ("store-filing", False, 1)
+    assert await db.read_feature(reading, slow=True) == ("store-feature", False, 1)
+    await append(db)
+    assert await db.read_filing(reading) == ("store-filing", True, 1)
+    assert await db.read_feature(reading, slow=True) == ("store-slow", True, 1)

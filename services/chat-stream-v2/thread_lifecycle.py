@@ -812,7 +812,8 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
         decision["evidence"] = evidence
     if ruling:
         decision["ruling_message_id"] = ruling
-    left = thread_duties.gather(conn, ledger, current, review)
+    left = thread_duties.gather(conn, ledger, current, review,
+                                owner_decision=decision if actor["role"] == "operator" else None)
     if left and not ledger.composite.enabled:
         raise ValueError(left[0].refusal)  # Without an assistant nobody could take it.
     # Before the event, which ends the assignment that names the agent.

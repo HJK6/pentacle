@@ -808,7 +808,7 @@ def add_parser(subparsers: Any) -> None:
     p.add_argument("--resolution")
     p.add_argument("--reason", required=True, help="reason for the state change")
     p.add_argument("--next-action", help="required resume condition when pausing or blocking a lane")
-    p.add_argument("--confirmation-question-id", help=argparse.SUPPRESS)
+    _cli().accept_retired_option(p, "--confirmation-question-id", takes_value=True)
     p.add_argument("--parked", action="store_true", help="park a drained lane or reopen Closed into Parked with a reason, without starting work")
     p.add_argument("--accountable-thread-id", help="explicit owner when reopening an unmapped lane")
     p.set_defaults(func=cmd_set_state)

@@ -186,3 +186,22 @@ def test_a_failed_reply_check_leaves_the_store_free(tmp_path, side):
             return conn.execute("SELECT count(*) FROM main.session_event_tail WHERE event_id=900").fetchone()[0]
         assert await (h.store.submit(write) if side == "writer" else h.store.read_feature(count, slow=True)) == 1
     run(tmp_path, body)
+
+
+def test_shared_final_search_matches_independent_searches_across_archive_and_transcripts(conn):
+    from thread_filing import first_native_final
+
+    for n in (1, 2, 5, 6, 9, 10):
+        add(conn, n, "USER")
+    add(conn, 3, "USER", source_session_identity="other")
+    add(conn, 4, "ASSIST_TEXT", ARCHIVE, **FINAL)
+    add(conn, 7, "ASSIST_TEXT", ARCHIVE, source_session_identity="other", **FINAL)
+    add(conn, 8, "ASSIST_TEXT", **FINAL)
+    archived = "receipt_archive.session_event_tail"
+    windows = {}
+    # Filing order is by request key and can go backwards in event order.
+    for n, expected in [(5, 8), (6, 8), (1, 4), (2, 4), (3, 7), (9, None), (10, None), (5, 8)]:
+        source = event(conn, n)
+        final = first_native_final(conn, source, archived, windows)
+        assert final == first_native_final(conn, source, archived)
+        assert (final and final["event_id"]) == expected

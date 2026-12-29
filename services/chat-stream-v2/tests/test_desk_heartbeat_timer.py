@@ -100,6 +100,8 @@ def test_activity_detects_busy_child_with_padded_process_start(tmp_path, monkeyp
                         lambda *args, **kwargs: f"10 1 {started}    \n11 10 {started}    \n")
 
     assert activity({"jsonl_path": str(transcript), "pane_pid": "10"}) == (modified, True)
+    with pytest.raises(ValueError, match="pane_process_changed"):
+        activity({"jsonl_path": str(transcript), "pane_pid": "10", "pane_started_at": "other"})
 
 
 def test_lost_ping_retains_outcome_and_hourly_fence(tmp_path):

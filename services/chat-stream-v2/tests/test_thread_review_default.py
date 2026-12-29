@@ -51,15 +51,14 @@ async def test_unset_starts_when_ready_once(tmp_path, case):
         with closing(NotificationStore(path)):
             h.ledger.questions_path = path if case != "store-late" else None
             if case == "upgrade":
-                # Existing installation with all dependencies, but no recorded choice.
                 await h.store.put(tags.CLOSE_CHECK, "on")
-                await restart(h)
-            else:
-                await switch(h, tags.CLOSE_CHECK, "on")
-                if case == "store-late":
-                    assert not await audit(h)
-                    h.ledger.questions_path = path
-                    await events.drain(h.ledger)
+            await restart(h)
+            if case == "store-late":
+                assert not await audit(h)
+                h.ledger.questions_path = path
+                await events.drain(h.ledger)
+            if case != "upgrade":
+                assert await h.store.get(tags.CLOSE_CHECK) is None
             assert (await preview(h))["enabled"], "unset rolling review did not start"
             assert await h.store.get(tags.ROLLING) == "on"
             row, = await audit(h)
@@ -155,6 +154,139 @@ async def test_denials_are_atomic_and_other_settings_keep_their_rules(tmp_path):
             with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
                 await change(h, "enforce" if name == tags.HOME_DISCUSSIONS else "on", name)
         assert await audit(h) == before and (await preview(h))["enabled"]
+
+
+async def owner_finish(h, thread, *, wait=False):
+    import thread_lifecycle as lifecycle
+
+    args = dict(request_id="end", expected_revision=(await command(h, "show", thread))["revision"],
+                reason="Done", evidence="Finished")
+    if wait:
+        def fence(conn, sql):
+            with conn:
+                conn.execute(sql, (thread,))
+
+        await h.store.submit(lambda c: fence(c, "INSERT INTO v2_chat_send_fences(request_id,thread_id) VALUES ('moving',?)"))
+        pending = await command(h, "finish", thread, **args)
+        assert pending["wait_code"] == "thread_pending_reply"
+        intent = await h.store.read_feature(lambda c: lifecycle.waiting(c, thread))
+        assert intent["actor"]["role"] == "operator"
+        await h.store.submit(lambda c: fence(c, "DELETE FROM v2_chat_send_fences WHERE thread_id=?"))
+        done = await lifecycle.repeat(h.ledger, intent)
+    else:
+        done = await command(h, "finish", thread, **args)
+    assert done["state"] == "finished"
+    assert (await command(h, "finish", thread, **args))["state"] == "finished"
+    gap = await h.store.read_feature(lambda c: c.execute(
+        "SELECT json_extract(decision_json,'$.review_gap') FROM v2_thread_lifecycle_events WHERE request_id='end'"
+    ).fetchone()[0])
+    assert gap == "opening proof"
+    rows = (await h.composite.owed.request("list", {}, h.desk))["items"]
+    item, = [r for r in rows if r.get("thread_id") == thread]
+    assert done["duties"] == [item["owed_id"]]
+    assert item["work"] == "review:" + thread and "opening" in item["label"]
+    assert item["owed_id"] in item["command"]
+
+
+@pytest.mark.parametrize("case", ["new", "upgrade", "assigned", "cleared", "merged", "retry"])
+async def test_manual_open_can_finish_with_automatic_review(tmp_path, case):
+    from test_thread_registry import OPERATOR
+    from test_thread_review import merge, seat
+
+    async with daemon(tmp_path) as h:
+        h.desk, h.phones = await prepared(h)
+        if case != "new":
+            old = (await command(h, "open", title="Before upgrade", request_id="manual"))["thread_id"]
+        if case in ("assigned", "cleared"):
+            lead = await seat(h, "peer")
+            await command(h, "lead.set", old, caller=h.desk, stream=lead[0])
+            if case == "cleared":
+                await command(h, "lead.clear", old)
+        if case == "merged":
+            await merge(h, OPERATOR, (await command(h, "open", title="Another"))["thread_id"], old)
+        h.ledger.questions_path = str(tmp_path / "questions.db")
+        with closing(NotificationStore(h.ledger.questions_path)):
+            await restart(h)
+        assert await h.store.get(tags.ROLLING) == "on"
+        if case == "new":
+            old = (await command(h, "open", title="By hand"))["thread_id"]
+        await events.drain(h.ledger)
+        await owner_finish(h, old, wait=case == "retry")
+        assert await h.store.get(tags.CLOSE_CHECK) is None
+
+
+@pytest.mark.parametrize("attempted", [False, True])
+@pytest.mark.parametrize("manual", [False, True])
+async def test_rename_cannot_clear_unknown_review_behind_a_full_page(tmp_path, monkeypatch, attempted, manual):
+    import thread_composite
+
+    async with daemon(tmp_path) as h:
+        h.desk, h.phones = await prepared(h)
+        h.ledger.questions_path = str(tmp_path / "questions.db")
+        with closing(NotificationStore(h.ledger.questions_path)):
+            await restart(h)
+        assert await h.store.get(tags.CLOSE_CHECK) is None
+        assert await h.store.get(tags.ROLLING) == "on"
+        earlier = [(await command(h, "open", caller=h.desk, title=f"Earlier {i}"))["thread_id"]
+                   for i in range(events.PAGE)]
+        if manual:
+            old = (await command(h, "open", title="No public origin"))["thread_id"]
+        else:
+            old = (await command(h, "open", caller=h.desk, title="Reviewable"))["thread_id"]
+            original = thread_composite._sources
+
+            def unavailable(conn, ledger, identity, **kwargs):
+                if identity == old:
+                    raise ValueError(thread_composite.UNAUTHORIZED)
+                return original(conn, ledger, identity, **kwargs)
+
+            monkeypatch.setattr(thread_composite, "_sources", unavailable)
+        if attempted:
+            for _ in range(3):
+                await events.drain(h.ledger)
+        failed = await h.store.read_feature(lambda c: dict(events.job(c, old)))
+        assert bool(failed["failures"]) == attempted
+        for i, thread in enumerate(earlier):
+            await command(h, "rename", thread, title=f"Updated {i}")
+        revised = await command(h, "rename", old, title="Same work")
+        assert old in {item["thread_id"] for item in (await command(h, "due", caller=h.desk))["unknown"]}
+        after = await h.store.read_feature(lambda c: dict(events.job(c, old)))
+        assert (after["failures"], after["retry_at"]) == (failed["failures"], failed["retry_at"])
+        with pytest.raises(ValueError, match=thread_composite.UNAUTHORIZED):
+            await command(h, "finish", old, caller=h.desk, expected_revision=revised["revision"])
+        await owner_finish(h, old)
+
+
+async def test_only_missing_proof_can_pass_an_owner_finish(tmp_path, monkeypatch):
+    import thread_duties as duties
+    from test_thread_rolling import FINISH
+
+    async with live(tmp_path, preview=False) as h:
+        def failed(*args):
+            raise ValueError(duties.enforcement.UNAVAILABLE) from OSError("read failed")
+
+        monkeypatch.setattr(duties, "_unsaved", failed)
+        with pytest.raises(ValueError, match=duties.enforcement.UNAVAILABLE):
+            await command(h, "finish", h.thread)
+        assert (await command(h, "show", h.thread))["state"] == "open"
+
+        def missing(*args):
+            raise ValueError(duties.enforcement.UNAVAILABLE)
+
+        monkeypatch.setattr(duties, "_unsaved", missing)
+        with pytest.raises(ValueError, match=duties.enforcement.UNAVAILABLE):
+            await reviewed(h, h.desk, review=FINISH)
+        assert (await command(h, "show", h.thread))["state"] == "open"
+        assert not await h.store.read_feature(lambda c: duties.rows(c, h.ledger.composite_stream, h.thread))
+
+        def no_write(*args):
+            raise OSError("cannot save follow-up")
+
+        monkeypatch.setattr(duties, "take", no_write)
+        with pytest.raises(ValueError, match=duties.enforcement.UNAVAILABLE) as refused:
+            await command(h, "finish", h.thread)
+        assert isinstance(refused.value.__cause__, OSError)
+        assert (await command(h, "show", h.thread))["state"] == "open"
 
 
 async def test_missing_dependency_keeps_review_off(tmp_path):

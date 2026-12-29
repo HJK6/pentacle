@@ -68,7 +68,7 @@ Save your other current settings so you can restore them.
 
 ### 3. Check automatic threads
 
-Fresh installations and updates use `on`, `on`, `reply` and `on` respectively
+Fresh installations and updates use `on`, `on`, `reply` and `off` respectively
 when a setting has no saved value. Each saved choice stays in effect, including
 `off`. An invalid value disables that setting. To keep a feature off through
 an update, explicitly save `off` before upgrading. Home routing applies only

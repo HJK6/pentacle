@@ -120,11 +120,14 @@ def test_legacy_proactive_receipt_on_protected_alias_with_history_off(tmp_path, 
                         owes="Send the link", owes_due=due)
             opened = await desk("assistant.publish", request_id="legacy-note", **note)
             assert opened.get("owed_id"), opened
+            # This receipt predates close checks. A checked finish would add a separate filing duty to the migration.
+            await h.store.put(thread_tags.CLOSE_CHECK, "off")
             current = await peer.rpc("thread_ledger.thread.show", thread_id=alias)
             finished = await peer.rpc("thread_ledger.thread.finish", thread_id=alias,
                                       expected_revision=current["revision"], reason="Earlier exchange complete",
                                       evidence="publication:" + final_key)
             assert finished.get("state") == "finished", finished
+            await h.store.put(thread_tags.CLOSE_CHECK, "on")
             assert (await peer.rpc("send", **common, msg_id="latest", message="Current exchange"))["receipt_id"]
             owner = json.loads((await input_row(h, "latest"))["route_json"])["home_thread_id"]
             assert owner != alias

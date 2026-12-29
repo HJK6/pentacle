@@ -3544,13 +3544,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._feature = _StoreReader("feature", window_origin)
         # Slow feature reads. They need the archive too, but must never hold up an opening chat.
         self._slow = _StoreReader("slow", window_origin)
+        # A filing page can outlast a contextual thread open's entire deadline.
+        self._filing = _StoreReader("filing", window_origin)
         # Lane reads can outlast launch admission. A stalled preflight must
         # also leave greeting reads alone. Like other readers, start on demand.
         self._admission = _StoreReader("admission", window_origin)
-        self._feature_readers = (self._feature, self._slow, self._admission)
+        self._feature_readers = (self._feature, self._slow, self._filing, self._admission)
         self._readers = (self._advisory, self._history, *self._feature_readers)
         self.read_diag, self.history_read_diag = self._advisory.diag, self._history.diag
         self.feature_read_diag, self.slow_read_diag = self._feature.diag, self._slow.diag
+        self.filing_read_diag = self._filing.diag
         self._history_binding = None
         self._proof_reader_failed = False  # logged once
         self._start_error: BaseException | None = None
@@ -4249,7 +4252,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # The writer publishes its database URI and initializes WAL and schema first.
         self._ready.wait()
         conn = None
-        history = reader in (self._history, self._slow)
+        history = reader in (self._history, self._slow, self._filing)
         try:
             while True:
                 with self._read_ready:
@@ -4258,7 +4261,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     if not reader.queue:
                         return
                     reader.diag.queue_depth_max = max(reader.diag.queue_depth_max, len(reader.queue))
-                    fn, fut, loop, queued, name, quiet, caller, deadline, timing = reader.queue.popleft()
+                    fn, fut, loop, queued, name, quiet, caller, deadline, timing, marks = reader.queue.popleft()
                     reader.active = name
                     is_closing = self._closing
                 started = time.monotonic()
@@ -4268,6 +4271,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 elif is_closing:
                     complete, outcome = _set_exception, RuntimeError("store stopped before this read ran")
                 else:
+                    if marks is not None:
+                        marks.append(started)
                     callback = _READER_CALLBACK.set(reader)
                     phases = store_call_diag.history_sample(reader.diag.worker, name, fn)
                     if phases is not None:
@@ -4280,7 +4285,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                 conn.execute("PRAGMA query_only=1")
                                 if history:
                                     from tell_proof import TellDeliveryParseCache
-                                    conn.history_reader = True
                                     conn.delivery_parse_cache = TellDeliveryParseCache()
                                     conn.create_function("history_identity_conflict", 0, _history_identity_conflict)
                             except BaseException:
@@ -4289,8 +4293,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                 raise
                         with conn:
                             conn.lifecycle_front_desk = self.lifecycle_front_desk
-                            if history:
-                                conn.begin_history_read(self._history_binding)
+                            # Filing also runs before the first receipt pairs the archive.
+                            binding = self._history_binding
+                            conn.history_reader = history and binding is not None
+                            if conn.history_reader:
+                                conn.begin_history_read(binding)
                             else:
                                 conn.execute("BEGIN")
                             outcome = fn(conn)
@@ -4302,6 +4309,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         complete = _set_result
                     _READER_CALLBACK.reset(callback)  # so alert tasks from `record` do not inherit it
                     finished = time.monotonic()
+                    if marks is not None:
+                        marks.append(finished)
                     if phases is None:
                         reader.diag.record(name, quiet, loop, queued, started, finished, caller)
                     else:
@@ -4360,6 +4369,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         or bridged to an event loop, raises."""
         reader = self._slow if slow and self._history_binding is not None else self._feature
         return await self._read_feature(reader, fn, deadline_s)
+
+    async def read_filing(self, fn: Callable[[sqlite3.Connection], Any], *, deadline_s: float | None = None) -> Any:
+        """Run a filing probe apart from interactive reads, with history once paired."""
+        return await self._read_feature(self._filing, fn, deadline_s)
 
     async def read_admission(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         """Read the current account pool off the writer, with one second including queue time."""
@@ -4459,10 +4472,27 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                           name=f"store-{reader.diag.worker}", daemon=True)
                 thread.start()
                 reader.thread = thread
-            timing = request_timing.get() if reader in (self._history, self._slow) else None
-            reader.queue.append((fn, fut, loop, time.monotonic(), name, quiet, caller, deadline, timing))
+            timing = request_timing.get()
+            waits = timing.reader_waits if timing is not None and not timing.closed else None
+            marks = [] if waits is not None else None
+            aggregate = timing if reader in (self._history, self._slow) else None
+            queued = time.monotonic()
+            reader.queue.append((fn, fut, loop, queued, name, quiet, caller, deadline, aggregate, marks))
             self._read_ready.notify_all()
-        return await fut
+        try:
+            return await fut
+        finally:
+            # Only the caller records the wait. A queued read may never run,
+            # and an in-flight callback can finish after the request has gone.
+            if marks is not None and not timing.closed:
+                end = time.monotonic()
+                expired = deadline is not None and end >= deadline
+                if expired:
+                    end = deadline
+                begin = min(marks[0], end) if marks else end
+                done = min(marks[1], end) if len(marks) == 2 else end
+                waits.append({"reader": reader.diag.worker, "queue_ms": round(max(0, begin - queued) * 1000, 3),
+                              "execution_ms": round((done - begin) * 1000, 3), "timed_out": expired})
 
     async def submit(self, fn: Callable[[sqlite3.Connection], Any], *, settle_on_cancel: bool = False, send_trace=None) -> Any:
         """Run `fn(conn)` on the store thread; await its result.
@@ -10956,7 +10986,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         wire = delivery_wire(event)
                         if wire != event.get("text"):
                             if deliveries is None:
-                                deliveries = self._history_deliveries(conn, shared)
+                                deliveries = self._history_deliveries(conn, shared).for_proof(stream_id)
                             origin = input_origin(conn, event, event["daemon_seq"], deliveries=deliveries)
                             if origin["kind"] != "peer":
                                 event["text"] = wire

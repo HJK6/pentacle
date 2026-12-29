@@ -17,6 +17,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- The [daemon login installer](services/chat-stream-v2/deploy/daemon/README.md) now supplies one read-only desk health timer on macOS and Linux. A local desk gets passive checks automatically. Saved choices and separately installed timers stay in place.
+
 - Atlas follows agents working on started items even when the lane lead is resting or an assignment has ended. An assigned planner counts as the item owner in Atlas and the fleet check. `pentacle doctor` lists busy agents with unclear assignments. After three minutes the front desk gets one notice per agent run.
 
 - The service sends updates only after sign-in, and stops them when the sign-in ends. A client that reads updates has to send `hello` first. The apps and `agent-orch` already do. A connection that neither signs in nor has a request answered is closed after a minute, but not while its request is being worked on. A satellite that is switched off sends nothing, so it now reconnects every minute.
@@ -28,6 +30,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Tell an agent to close the thread and itself, and one request does both. Its last answer is saved first.
 - An answer counts only for the messages the agent received and answered while it led the thread, also after a change of agent. In doubt a message stays open.
 - **Existing threads.** The new finish rules apply after the update. An earlier request to close a thread no longer counts. Ask again. Without an assistant, a thread with something open still cannot be finished. Two settings are now on unless you saved a choice: an agent is reminded once of a message it left without a saved decision or a mark, in place of the reminder to update its status card, and a thread your assistant closes shows one line in its lane and on your phone. If the close check is already on, the rolling review starts too. A saved `off` stays off. To switch the two off, run `agent-orch thread-ledger setting set thread.close.notice off` and the same for `thread.status.enforcement.enabled`. If the service refuses, first switch off what it names, `thread.review.rolling` or `thread.close.check`.
+- The desk answers [Home messages](docs/reference/thread-ledger.md#hand-a-home-message-to-its-threads-lead) by default. If you saved a routing mode, the service keeps using it.
 - Check the [assistant defaults](docs/assistant.md#service-defaults) after an update. By default, the desk must name a thread or give a reason when it starts an agent. Fleet checks and ordinary error alerts start with a bound desk unless you turned them off.
 - Atlas shows a goal as moving as soon as one of its items has started, also before the goal has a lead.
 - New Claude and Codex chats put their work item in progress and assign it to themselves before they build. An item that the agent of an open thread is working on is no longer reported as unattended.

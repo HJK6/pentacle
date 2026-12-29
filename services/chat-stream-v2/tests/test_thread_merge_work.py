@@ -7,11 +7,17 @@ from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run
 from test_outbound_notices import _DelayedUserProof
 from test_thread_record import APPEND, PENDING, STATUS, opened, rpc, show
 from test_thread_wake import decide
-from test_thread_work_notice import BODY, bind, drain, notices, setup
+from test_thread_work_notice import BODY, bind, drain, notices, setup as open_request
 from thread_reply_duty import return_due
 from thread_items import items
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+
+
+async def setup(h, lead):
+    # Exercise reassignment of unfinished work on installations that allow such merges.
+    await h.store.put("thread.close.check", "off")
+    await open_request(h, lead=lead)
 
 
 async def combine(h, target, key, action="merge"):

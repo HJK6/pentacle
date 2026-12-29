@@ -90,6 +90,7 @@ from usage_publisher import UsageStatePublisher
 from voice_answers import dispatch_block as voice_answers_dispatch_block
 from send_metadata import voice_context_from_route, voice_context_dispatch_block
 from window_schedule import WindowSchedule
+from _shared.retired_options import accept_retired_option
 import message_summaries
 import restart_notice
 
@@ -336,13 +337,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     for task in (
         "mirror", "ingest", "hosts", "reconciler", "retention",
         "nudges", "notification-expiry",
-        "remote-presence", "event-push-ingest", "routing-integrity",
+        "remote-presence", "event-push-ingest",
         "outbound-notices",
         "awaiter-resolution",
         "window-schedule",
         "usage-state-publisher",
     ):
         p.add_argument(f"--disable-{task}", action="store_true")
+    # Routing integrity has always been wired unconditionally. Keep old launch files valid.
+    accept_retired_option(p, "--disable-routing-integrity")
     return p.parse_args(argv)
 
 
@@ -830,7 +833,7 @@ async def run(args: argparse.Namespace) -> int:
     alerts = Alerts(store)
     store.call_diag.on_slow_call = store.read_diag.on_slow_call = store.history_read_diag.on_slow_call = (
         slow_call_reaction(alerts.error))
-    store.slow_read_diag.on_slow_call = store.history_read_diag.on_slow_call
+    store.slow_read_diag.on_slow_call = store.filing_read_diag.on_slow_call = store.history_read_diag.on_slow_call
     watchdog = LoopWatchdog.from_env(store, loop_stall_reaction(alerts))
     # Peers come from `machines.json` (lifted v1 config: PENTACLE_MACHINES_JSON /
     # PENTACLE_MACHINES_FILE / ~/.config/pentacle-stream/machines.json). Every

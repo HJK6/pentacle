@@ -358,13 +358,25 @@ class ProjectionDeliveries:
     The attached tail reuse belongs to the current projection call only.
     """
 
-    def __init__(self):
+    def __init__(self, *, target=None):
+        self._target = target
         self._by_target = None
         self._by_input = None
         self._legacy = False
         self.reuse = ProjectionReuse()
 
+    def for_proof(self, target):
+        # Keep a warm full lookup. On a miss, build only this recipient's
+        # candidates and rivals. Never publish a partial table to history.
+        if self._by_target is not None or self._legacy:
+            return self
+        page = ProjectionDeliveries(target=target)
+        page.reuse, self.reuse = self.reuse, None
+        return page
+
     def rows_for(self, conn, target, text):
+        if self._target is not None and self._target != target:
+            return None
         if not _lookup_string(target) or not _lookup_string(text):
             self._legacy = True
         if self._legacy:
@@ -374,7 +386,7 @@ class ProjectionDeliveries:
         # Only this page owns the timer. Include failures that select legacy SQL.
         with getattr(self.reuse, "rebuild_timer", nullcontext)():
             by_target, by_input = {}, {}
-            cache = getattr(conn, "delivery_parse_cache", None)
+            cache = getattr(conn, "delivery_parse_cache", None) if self._target is None else None
             live_tell_ids = [] if cache is not None else None
             cursor = None
             try:
@@ -382,9 +394,14 @@ class ProjectionDeliveries:
                     # A new connection usually finds these pages cold. Load them in one statement:
                     # stepping cold rows hands the interpreter to any busy thread once per row.
                     conn.execute("SELECT sum(length(reply)) FROM v2_tell_deliveries").fetchone()
-                cursor = conn.execute(
-                    "SELECT tell_id,reply,json_extract(reply,'$.delivery.to_stream_id') AS sql_target,"
-                    "json_extract(reply,'$.delivery.text') AS sql_text FROM v2_tell_deliveries")
+                query = ("SELECT tell_id,reply,json_extract(reply,'$.delivery.to_stream_id') AS sql_target,"
+                         "json_extract(reply,'$.delivery.text') AS sql_text FROM v2_tell_deliveries")
+                if self._target is not None and _all_tells_indexed(conn):
+                    # Like _rival_rows, include rows SQLite cannot attribute.
+                    keyed = f"{query} WHERE {DELIVERY_PROOF_VALID} AND {DELIVERY_PROOF_TARGET}"
+                    cursor = conn.execute(f"{keyed}=? UNION ALL {keyed} IS NULL", (target,))
+                else:
+                    cursor = conn.execute(query)
                 for row in cursor:
                     if not isinstance(row["reply"], str):
                         raise ValueError("non-text JSON")
@@ -421,11 +438,10 @@ class ProjectionDeliveries:
             self._by_target, self._by_input = by_target, by_input
         return self._by_target.get(target, [])
 
-    @staticmethod
-    def text_digest(conn, row):
+    def text_digest(self, conn, row):
         if "text_digest" not in row:
             text = row["delivery"].get("text")
-            cache = getattr(conn, "delivery_parse_cache", None)
+            cache = getattr(conn, "delivery_parse_cache", None) if self._target is None else None
             row["text_digest"] = (cache.text_digest(row["tell_id"], text)
                                   if cache is not None else provider_text_digest(text))
         return row["text_digest"]

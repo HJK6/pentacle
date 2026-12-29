@@ -216,6 +216,7 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
         monkeypatch.setenv("PENTACLE_REPORT_SCHEMA_2", "1")
 
     async def journey(h):
+        await h.store.put("thread.close.check", "off")  # Recreate a legacy merge with unsaved work.
         h.composite.thread_ledger, _ = await prepare(h)
         await h.store.put(thread_tags.ENFORCE, "off")  # Pre-classification publication history.
         await enable(h)

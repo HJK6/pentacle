@@ -437,3 +437,52 @@ async def test_a_store_without_a_reader_answers_none():
         assert await store.read_session_event_tail_for_proof(STREAM, wait_s=1, after_daemon_seq=0, limit=5) is None
     finally:
         store.stop()
+
+
+async def test_split_proof_reads_only_the_recipient_deliveries(db):  # noqa: F811
+    from test_read_projection_deliveries import measure
+    await seed(db)
+
+    def split(conn):
+        with conn:
+            conn.execute("""UPDATE session_event_tail SET event_json=json_set(event_json,'$.text','payload only')
+                WHERE stream_id=? AND json_extract(event_json,'$.kind')='TELL'""", (STREAM,))
+            return conn.execute("""SELECT count(*) FROM v2_tell_deliveries
+                WHERE json_extract(reply,'$.delivery.to_stream_id')=?""", (STREAM,)).fetchone()[0]
+    count = await db.submit(split)
+    args = dict(after_daemon_seq=0, limit=500)
+    proof, _, rows = await measure(db, lambda: db.fetch_session_event_tail_for_proof(STREAM, **args))
+    assert 0 < rows <= count
+    assert await read(db, STREAM, **args) == proof
+
+
+@pytest.mark.parametrize("extra", ["rival", "unattributed", "invalid"])
+async def test_proof_snapshot_matches_full_lookup_with_uncertain_ownership(db, monkeypatch, extra):  # noqa: F811
+    from tell_proof import ProjectionDeliveries
+
+    await seed(db)
+
+    def change(conn):
+        with conn:
+            conn.execute("""UPDATE session_event_tail SET event_json=json_set(event_json,'$.text','payload only')
+                WHERE event_key='pad-3'""")
+            row = conn.execute("SELECT reply FROM v2_tell_deliveries WHERE tell_id='pad-3'").fetchone()
+            payload = json.loads(row[0])
+            payload["delivery"]["tell_id"] = "rival"
+            value = {"rival": json.dumps(payload), "unattributed": '{"delivery":1}', "invalid": "{"}[extra]
+            conn.execute("INSERT INTO v2_tell_deliveries VALUES('rival',?,1)", (value,))
+    await db.submit(change)
+
+    async def outcome():
+        try:
+            return await db.fetch_session_event_tail_for_proof(STREAM, after_daemon_seq=0, limit=500)
+        except sqlite3.OperationalError as exc:
+            return str(exc)
+
+    actual = await outcome()
+    monkeypatch.setattr(ProjectionDeliveries, "for_proof", lambda self, target: self)
+    assert actual == await outcome()
+    if extra == "invalid":
+        assert actual == "malformed JSON"
+    elif extra == "rival":
+        assert any("[tell:pad-3]" in event["text"] for event in actual)

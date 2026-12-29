@@ -20,7 +20,7 @@ from test_thread_registry import command, opened
 from test_thread_review import reviewed
 from test_thread_task import SEAT_A, case, close_both, published, waits
 from test_thread_work_notice import bind
-from thread_items import commands
+from thread_items import commands, items
 import thread_lifecycle as lifecycle
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -49,14 +49,15 @@ def test_only_the_named_message_is_answered_however_long_the_finish_waits(tmp_pa
                 result = await close(c, members=named)
                 assert result.get("wait_code") == ("thread_review_busy" if busy else None)
                 answered = await c.links()
-                assert set(answered) == {"close"} and await duties(c.h) == ["message"]
+                expected = ["message"] if busy else ["file", "message"]
+                assert set(answered) == {"close"} and await duties(c.h) == expected
                 assert await CloseWaiting(c.h.store).ask(c.sid, c.chat["generation"]) is None
                 # The agent ends its turn with some words. They answer nothing.
                 await native_event(c.h, c.sid, "Done.", "assistant", "end")
                 for _ in range(2):
                     await c.filing.tick()
                     await c.restart()
-                assert await c.links() == answered and await duties(c.h) == ["message"]
+                assert await c.links() == answered and await duties(c.h) == expected
                 if busy:
                     # The same command means the finish that waits. Other words or messages are another request.
                     assert (await close(c, members=named))["task_id"] == result["task_id"]
@@ -70,7 +71,7 @@ def test_only_the_named_message_is_answered_however_long_the_finish_waits(tmp_pa
                 intent = await c.h.store.read_feature(lambda conn: lifecycle.waiting(conn, c.tid))
                 assert (await lifecycle.repeat(c.ledger, intent))["state"] == "finished"
             assert (await command(c.h, "show", c.tid, caller=c.desk))["state"] == "finished"
-            assert await c.links() == answered and await duties(c.h) == ["message"]
+            assert await c.links() == answered and await duties(c.h) == ["file", "message"]
             with pytest.raises(ValueError, match="thread_request_conflict"):
                 await close(c, members=named, final="Something else")
     journey(tmp_path, monkeypatch, body)
@@ -99,7 +100,10 @@ def test_the_last_words_stand_in_the_thread_on_every_device(tmp_path, monkeypatc
                 "SELECT input_identity,answered_by_event_id FROM v2_assistant_composite_routes")})
         before = await answers()
         assert {key for key, event in before.items() if event} == set(named) and len(set(before.values()) - {None}) == bool(named)
-        assert await duties(h) == ["request"] * (2 - len(named))
+        # Only the answered words need filing. Remaining requests still need replies.
+        assert await duties(h) == (["file"] if named else []) + ["request"] * (2 - len(named))
+        if named:
+            assert set(json.loads((await items(h))["file"]["source_ids"])) == set(named)
         _, filing = await restart(h, h.ledger)
         await filing.tick()
         assert await answers() == before
@@ -136,7 +140,7 @@ def test_the_refused_agent_reads_the_command_that_closes_both(tmp_path, monkeypa
         page = await c.ledger.request("timeline", dict(thread=c.tid, full=True), lead(c))
         said, = [entry for entry in page["entries"] if entry["subject_id"] == "close"]
         done = await close(c, members=[[said[field] for field in ("subject_kind", "subject_stream", "subject_id")]])
-        assert done["state"] == "finished" and await duties(c.h) == []
+        assert done["state"] == "finished" and await duties(c.h) == ["file"]
     journey(tmp_path, monkeypatch, body)
 
 
@@ -246,6 +250,6 @@ def test_last_words_leave_the_desk_what_it_already_has(tmp_path, monkeypatch, na
                       members=[["operator_message", "thread:" + c.tid, "close"]] + [["direct_message", c.sid, "old"]] * named)
         await c.filing.tick()
         await c.h.composite.owed.tick()
-        assert "old" not in await c.links() and await duties(c.h) == ["message"]
+        assert "old" not in await c.links() and await duties(c.h) == ["file", "message"]
         assert (await reply(c, "old"))["state"] == "answered"
     journey(tmp_path, monkeypatch, body)

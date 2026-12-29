@@ -226,6 +226,17 @@ async def test_only_a_checked_thread_leaves_something_to_save(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_pausing_counting_also_pauses_an_unsaved_close_default(tmp_path):
+    async with daemon(tmp_path) as h:
+        await ready(h)
+        await input_source(h, "ask", "Unfiled")
+        await answered(h)
+        await switch(h, tags.STATUS_ENFORCEMENT, "off")
+        assert (await command(h, "finish", h.thread))["state"] == "finished" and not await items(h)
+        assert await h.store.get(tags.CLOSE_CHECK) is None
+
+
+@pytest.mark.asyncio
 async def test_with_counting_off_nothing_is_left_to_save(tmp_path):
     async with daemon(tmp_path) as h:
         await checked(h)
@@ -307,8 +318,9 @@ async def merge(h, desk, source, survivor, key="join"):
 @pytest.mark.asyncio
 async def test_merge_waits_for_both_sides_and_keeps_every_origin(tmp_path):
     async with daemon(tmp_path) as h:
-        desk = await checked(h)
-        await switch(h, tags.CLOSE_CHECK, "on")
+        desk = await ready(h)
+        await answered(h)
+        assert await h.store.get(tags.CLOSE_CHECK) is None
         origin, first_lead = h.thread, h.source
         await filed_lane(h, desk)
         one = await input_source(h, "one", "First thread")
@@ -322,6 +334,8 @@ async def test_merge_waits_for_both_sides_and_keeps_every_origin(tmp_path):
         await answered(h)
         with pytest.raises(ValueError, match=UNSETTLED + f": {survivor} messages not saved two"):
             await merge(h, desk, origin, survivor)
+        with pytest.raises(ValueError, match=UNSETTLED + f": {survivor} messages not saved two"):
+            await merge(h, desk, survivor, origin, key="reverse")
         b_point, = numbers(await update(h, "two", [{"kind": "objective", "text": "Goal", "source": two},
                                                    {"kind": "decision", "choice": "B", "source": two, "home": spec()}]))
         assert a_point == b_point == 2
@@ -368,9 +382,24 @@ async def test_merge_waits_for_both_sides_and_keeps_every_origin(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [None, "off", "damaged"])
+async def test_unsaved_input_at_finish_respects_the_installation_default(tmp_path, stored):
+    async with daemon(tmp_path) as h:
+        await ready(h)
+        if stored is not None:
+            await h.store.put(tags.CLOSE_CHECK, stored)
+        await input_source(h, "ask", "A new request")
+        await answered(h)
+        assert (await command(h, "finish", h.thread))["state"] == "finished"
+        assert set(await items(h)) == ({"file"} if stored is None else set())
+        assert await h.store.get(tags.CLOSE_CHECK) == stored
+
+
+@pytest.mark.asyncio
 async def test_merge_with_the_check_off_is_unchanged(tmp_path):
     async with daemon(tmp_path) as h:
         desk = await ready(h)
+        await switch(h, tags.CLOSE_CHECK, "off")
         await input_source(h, "ask", "Not saved")
         await answered(h)
         other = (await command(h, "open", caller=desk, title="Other"))["thread_id"]
@@ -630,7 +659,7 @@ async def test_a_current_message_without_its_record_is_unknown(tmp_path, case):
             assert (await command(h, "finish", h.thread))["state"] == "finished"
             return
         with pytest.raises(ValueError, match="thread_ledger_source_unavailable"):
-            await command(h, "finish", h.thread)
+            await command(h, "finish", h.thread, caller=desk)
         with pytest.raises(ValueError, match="thread_ledger_source_unavailable"):
             await merge(h, OPERATOR if rolling else desk, h.thread, other)
         if case in {"rebuilt", "rolling-rebuilt"}:
@@ -638,11 +667,11 @@ async def test_a_current_message_without_its_record_is_unknown(tmp_path, case):
                 await merge(h, OPERATOR if rolling else desk, other, h.thread, key="reverse")
         assert h.thread in {item["thread_id"] for item in (await command(h, "due", caller=desk))["unknown"]}
         assert (await command(h, "show", h.thread))["state"] == "open"
-        # The switch stays the way out.
+        # A saved pause still lets the desk finish.
         if rolling:
             await switch(h, tags.ROLLING, "off")
         await switch(h, tags.CLOSE_CHECK, "off")
-        assert (await command(h, "finish", h.thread))["state"] == "finished"
+        assert (await command(h, "finish", h.thread, caller=desk))["state"] == "finished"
 
 
 @pytest.mark.asyncio

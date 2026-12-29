@@ -170,8 +170,10 @@ def test_cutoff_and_bounded_audit_positions(tmp_path, memory, monkeypatch):
         assert [row["pointer"]["commit"] for row in await timeline(h.ledger, goal=GOAL)] == [same_second]
         assert (await filing.tick())[SOURCE] == 1
         assert await h.store.read_feature(cursor) == [(201, last)]
-        probes, _, _ = h.store.feature_read_diag.ops.get("ThreadLedgerFiling._spec_change_decision", (0, 0, 0))
-        assert probes == 2, "memory filing probes should count under the thread ledger feature"
+        # Each page probes the dedicated filing reader without delaying interactive feature reads.
+        probe = "ThreadLedgerFiling._spec_change_decision"
+        assert h.store.filing_read_diag.ops[probe][0] == 2
+        assert probe not in h.store.feature_read_diag.ops
         assert (await h.ledger.request("audit", {}, OPERATOR))["commits_not_yet_read"] == 0
         assert {row["pointer"]["commit"] for row in await timeline(h.ledger, goal=GOAL)} == {same_second, last}
 

@@ -464,6 +464,7 @@ def test_a_repeat_of_the_desk_is_known_by_its_id(tmp_path, monkeypatch, named):
 
 
 async def merge(h, survivor):
+    await h.store.put("thread.close.check", "off")  # Keep the prior instruction unsaved across the merge.
     one, two = [await command(h, "show", key) for key in (h.thread, survivor)]
     await rpc(h, "thread.merge", OPERATOR, thread_id=h.thread, request_id="merge", survivor_id=survivor, reason="Same",
               expected_revision=one["revision"], expected_survivor_revision=two["revision"])

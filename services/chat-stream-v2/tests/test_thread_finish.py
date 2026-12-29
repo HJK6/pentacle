@@ -313,7 +313,7 @@ def test_a_lane_goes_on_with_its_executor_and_the_desk(tmp_path, then):
     async def body(h):
         env = Env(h.store, h.composite, h.generation)
         await configure(h)
-        identity = await opened(h, "Release work")
+        identity = (await command(h, "open", title="Release work", caller=desk_auth(h)))["thread_id"]
         await lane_mode(h, "on")
         lane = (await env.adopt("stream:release", state="paused", lead=False, accountable_thread_id=identity))["lane"]
         result = await finish(h, identity, desk_auth(h))
@@ -346,8 +346,12 @@ def test_the_desk_settles_a_promise_of_a_finished_thread(tmp_path, monkeypatch):
     async def body(h):
         await start(h)
         kept = await post(h, "plan", owes="Send link", owes_due="+1h")
-        await finish(h, h.thread, desk_auth(h))
-        row, = (await h.composite.owed.request("list", {}, desk_auth(h)))["items"]
+        with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
+            await finish(h, h.thread, desk_auth(h))
+        await finish(h, h.thread, OPERATOR)
+        rows = (await h.composite.owed.request("list", {}, desk_auth(h)))["items"]
+        row, = [r for r in rows if r["owed_id"] == kept["owed_id"]]
+        assert len(rows) == 2 and "review" in await items(h)
         assert row["owed_id"] == kept["owed_id"] and row["due_at"] == kept["next_check_in"]
         shown = await h.composite.owed.request("show", {"owed_id": kept["owed_id"]}, desk_auth(h))
         assert shown["source_text"]
@@ -389,20 +393,21 @@ def test_a_held_message_keeps_its_hold(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_the_desk_answers_an_idea_whose_planner_never_did(tmp_path, monkeypatch):
+@pytest.mark.parametrize("by_desk", [True, False], ids=[pytest.HIDDEN_PARAM, "operator"])
+def test_the_desk_answers_an_idea_whose_planner_never_did(tmp_path, monkeypatch, by_desk):
     async def check(h, desk, dispatch, classify, publish):
         planner(h, tmp_path, monkeypatch)
         open_one = await seeded_start(h, dispatch, classify, publish)
         identity = (await open_one("one"))["thread_id"]
         refusal = await publish(message="My own answer")
         assert refusal["error_code"] == "home_discussion_answer_required"
-        result = await finish(h, identity, dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A]))
-        assert result["state"] == "finished" and set(await items(h)) == {"home"}
+        result = await finish(h, identity, seat(h, SEAT_A) if by_desk else OPERATOR)
+        assert result["state"] == "finished" and set(await items(h)) == {"home", "file"}
         look, = commands((await shown(h, seat(h, SEAT_A)))["home"]["command"])
         assert (look.dispatch_id, look.composite_stream_id) == (dispatch, h.composite.config.stream_id)
         assert (await publish(message="My own answer"))["event_id"]
         await h.composite.owed.tick()
-        assert not await items(h)
+        assert set(await items(h)) == {"file"}
 
     home(tmp_path, monkeypatch, check)
 
@@ -413,7 +418,7 @@ def test_a_message_on_its_way_is_waited_for_and_then_the_desk_has_it(tmp_path, m
 
     async def journey(h):
         await prepare(h)
-        identity = await opened(h, "Send")
+        identity = (await command(h, "open", title="Send", caller=seat(h, SEAT_A)))["thread_id"]
         await command(h, "lead.set", identity, stream=SEAT_B)
         found = [(identity, SEAT_B, "lost", [{"created_at": tags.timestamp()}])]
         monkeypatch.setattr("thread_native.unfiled_sends", lambda conn: iter(found))
@@ -560,3 +565,52 @@ def test_the_desk_settles_the_comments_and_then_waits_for_the_verdict(tmp_path, 
             assert look.asset_command == "get" and look.session == SENDER
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("opening", ["new", "existing", "mismatched"])
+def test_desk_discussion_uses_its_original_input_and_can_finish(tmp_path, monkeypatch, opening):
+    import thread_public_append
+
+    async def check(h, desk, dispatch, classify, publish):
+        planner(h, tmp_path, monkeypatch)
+        open_one = await seeded_start(h, dispatch, classify, publish)
+        with monkeypatch.context() as old:
+            if opening != "new":
+                # A previous release opened the Chat without writing its origin.
+                old.setattr(thread_public_append, "record_public_open", lambda *args: None)
+            opened = await open_one("one")
+        identity = opened["thread_id"]
+        binding = opened["chat"]
+        lead = auth((binding["stream_id"], binding["generation"]))
+        if opening == "mismatched":
+            def mismatch(conn):
+                with conn:
+                    conn.execute("UPDATE v2_home_discussions SET target_generation='other' WHERE thread_id=?", (identity,))
+            await h.store.submit(mismatch)
+        if opening != "new":
+            await h.ledger.initialize()
+            await h.ledger.initialize()
+        key = await h.store.read_feature(lambda c: c.execute(
+            "SELECT send_key FROM v2_home_discussions WHERE thread_id=?", (identity,)).fetchone()[0])
+        source = dict(subject_kind="direct_message", subject_stream=binding["stream_id"], subject_id=key)
+
+        async def save(caller, reference=source):
+            return await command(h, "update", identity, caller=caller, key="initial",
+                                 changes=[dict(kind="objective", text="Decide the colors", source=reference)])
+
+        for other in (seat(h, SEAT_A), seat(h, SEAT_B), {**lead, "session_generation": "stale"}):
+            with pytest.raises(ValueError, match="unauthorized"):
+                await save(other)
+        if opening == "mismatched":
+            with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
+                await save(lead)
+            return
+        with pytest.raises(ValueError, match="thread_status_source_unavailable"):
+            await save(lead, {**source, "subject_id": "home-input-other"})
+        assert (await save(lead))["changed"] == 1
+        state = await command(h, "status", identity, caller=lead)
+        assert state["current"]["objective"]["source"]["subject_id"] == key
+        result = await command(h, "finish", identity, caller=seat(h, SEAT_A), reason="Discussion complete")
+        assert result["state"] == "finished" and set(await items(h)) == {"home"}
+
+    home(tmp_path, monkeypatch, check, status=True)

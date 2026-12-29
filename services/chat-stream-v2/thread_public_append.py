@@ -105,6 +105,25 @@ def initialize(conn):
         BEFORE UPDATE ON v2_thread_public_origins BEGIN SELECT RAISE(ABORT,'immutable thread origin'); END""")
     conn.execute("""CREATE TRIGGER IF NOT EXISTS v2_thread_public_origins_no_delete
         BEFORE DELETE ON v2_thread_public_origins BEGIN SELECT RAISE(ABORT,'immutable thread origin'); END""")
+    # Older main-chat discussions bypassed thread.open's desk receipt. Recover
+    # only the exact opening and initial assignment committed with delivery.
+    conn.execute("""INSERT INTO v2_thread_public_origins
+        SELECT d.thread_id,d.stream_id,o.actor,o.actor_generation,o.sequence
+        FROM v2_home_discussions d JOIN v2_threads t USING(thread_id,stream_id)
+        JOIN v2_thread_events o ON o.thread_id=t.thread_id AND o.operation='opened'
+        JOIN v2_thread_events a ON a.thread_id=t.thread_id AND a.sequence=o.sequence+1
+        JOIN v2_thread_lead_events l ON l.sequence=a.sequence
+        JOIN v2_thread_chats c ON c.thread_id=t.thread_id AND c.spawn_key='desk-chat-'||t.thread_id
+        WHERE d.receipt_id IS NOT NULL AND d.assignment_sequence=a.sequence AND a.operation='lead_set'
+          AND d.desk=o.actor AND d.generation=o.actor_generation
+          AND a.actor=o.actor AND a.actor_generation=o.actor_generation
+          AND l.lead_stream_id=d.target AND l.lead_generation=d.target_generation
+          AND c.stream_id=d.target AND c.generation=d.target_generation
+          AND NOT EXISTS (SELECT 1 FROM v2_thread_public_origins WHERE thread_id=t.thread_id)
+          AND NOT EXISTS (SELECT 1 FROM v2_thread_direct_starts WHERE thread_id=t.thread_id)
+          AND NOT EXISTS (SELECT 1 FROM v2_assistant_home_threads WHERE thread_id=t.thread_id)
+          AND NOT EXISTS (SELECT 1 FROM v2_thread_events WHERE thread_id=t.thread_id
+                          AND operation IN ('finished','merged'))""")
     _create_receiver_tables(conn)
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(v2_thread_public_appends)")}
     for column, kind in (("reply_event_id", "INTEGER"), ("reply_stream_id", "TEXT"),
