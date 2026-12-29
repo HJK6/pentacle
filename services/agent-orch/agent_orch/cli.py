@@ -101,6 +101,7 @@ from . import model_routing_cli
 from . import start_thread_cli
 
 import _shared
+from _shared.retired_options import accept_retired_option
 from _shared.session_projection import public_session_reply as _public_session_reply
 from _shared.report_payload_v1 import EXAMPLE_SUMMARY, SchemaError, validate as validate_report_payload
 from _shared.asset_schema import (
