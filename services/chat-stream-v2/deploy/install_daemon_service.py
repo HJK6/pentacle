@@ -278,7 +278,7 @@ def install(params: Params, runner: Runner = _run, *, replace: bool = False) -> 
             continue
         if path.exists():
             shutil.copy2(path, store / path.name)
-            manifest[str(path)] = path.name
+            manifest[str(path)] = pending[str(path)] = path.name
         else:
             # Record the daemon's absence even when a standalone timer excludes the observer.
             manifest[str(path)] = pending[str(path)] = "absent"
