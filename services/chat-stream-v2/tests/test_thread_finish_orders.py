@@ -297,7 +297,7 @@ class World:
                                          effective_membership_ids_conn(self.conn), self.l)
         self.unfiled = ()
 
-    def change(self, kind, key, source=None, survivor=None):
+    def change(self, kind, key, source=None, survivor=None, *, guard=None):
         source = source or self.t
         args = dict(thread_id=source, request_id=key, expected_revision=registry.revision(self.conn, source), reason="Test")
         if survivor:
@@ -305,7 +305,8 @@ class World:
         elif kind == "lead.set":
             args = dict(thread_id=self.t, stream=SENDER if self.lead() and self.lead()["stream_id"] == SEAT_B else SEAT_B)
         with self.conn.point("registry"):
-            result = registry.request(self.conn, self.stream, "thread." + kind, args, "operator:fixture", None)
+            result = registry.request(self.conn, self.stream, "thread." + kind, args, "operator:fixture", None,
+                                      guard=guard)
             if kind == "lead.set":
                 chats.register_lead(self.conn, dict(result, stream_id=self.stream))
         return result
@@ -768,11 +769,22 @@ async def step(w, m, e, key):
             staffing.confirm_ready(w.conn, w.t, m.lead, ready, "proof-" + m.lead, w.desk)
         m.loss, m.lost = False, ()  # The desk has read the task and goes on.
     elif e == "M" and m.state == "closed" and m.main:
-        # Known fault: filing a main chat message still counts as a commitment and blocks the operator's merge.
-        m.blocked = "thread_commitment_pending"
-        with pytest.raises(ValueError, match="^thread_commitment_pending$") as refused:
-            w.change("merge", key, w.t, w.other)
+        # These orders still owe a separate answer to the preview. Check that the
+        # ledger guard lists exactly the unanswered inputs and preserves the filing.
+        filing = duties.open_item(w.conn, w.stream, w.t, "file:" + w.t)
+        assert filing and m.main <= set(duties.ids(filing))
+        assert "preview" in m.owed
+
+        def guard(conn, thread, filings=None):
+            review.guard_close(conn, w.l, thread, "operator:fixture", filings=filings)
+
+        with pytest.raises(ValueError, match="^thread_close_unsettled: ") as refused:
+            w.change("merge", key, w.t, w.other, guard=guard)
         result = str(refused.value)
+        prefix = f"{review.UNSETTLED}: {w.t} messages not saved "
+        assert result.startswith(prefix) and set(result[len(prefix):].split(", ")) == set(m.owed)
+        assert dict(duties.open_item(w.conn, w.stream, w.t, "file:" + w.t)) == dict(filing)
+        m.blocked = result
     elif e in ("M", "I", "i"):
         w.change("merge", key, *{"M": (w.t, w.other), "I": (w.done, w.t), "i": (w.other, w.t)}[e])
         m.version += 1

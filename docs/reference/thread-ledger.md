@@ -2196,9 +2196,21 @@ or a trial list of comma-separated thread IDs. An invalid value disables the
 check. For a checked thread
 the daemon refuses a merge with `thread_close_unsettled` while a point of
 either side has no statement, a counted message is pending, the thread is not
-placed or it is kept open, because the merged thread's statements are frozen
-from then on. The message names what is missing. A finish transfers
-unsaved messages and unfiled points to the desk. A missing delivery record
+placed or it is kept open. The message names what is missing. A finish
+transfers unsaved messages and unfiled points to the desk.
+
+The operator can merge a finished thread while the desk files that exact
+work. The filing stays on the original thread with the same ID and due time.
+Promises, unanswered messages, review holds and other outstanding work
+still block the merge. The desk uses the commands in its existing list
+on the original thread. It can save the outstanding messages and file
+their points there. Each new point needs a home in the same update.
+Existing objectives and checks stay unchanged. A retry with the same
+writer, generation, key and changes returns the receipt even after the
+filing closes. Undo restores the original thread with its saved facts and
+any remaining filing. It does not reopen a completed filing.
+
+A missing delivery record
 for a current counted message stops a merge with `thread_ledger_source_unavailable`. A retired or untagged
 message is not current. An operator tell counts only while its delivery row
 exists, and retention deletes delivered rows beyond the newest 1000. With

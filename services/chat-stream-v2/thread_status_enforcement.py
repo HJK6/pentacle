@@ -188,7 +188,7 @@ def require_desk(conn, ledger, inputs, actor, generation):
             raise ValueError("assistant_classify_provenance_unverified")
 
 
-def scoped(conn, ledger, identity, states):
+def scoped(conn, ledger, identity, states, *, filing=False):
     if not enabled(conn):
         return False
     registry.require_enabled(conn)
@@ -196,7 +196,11 @@ def scoped(conn, ledger, identity, states):
     if thread_direct.audience(conn, identity) is not None:
         return False
     current = registry._show(conn, ledger.composite_stream, identity)
-    # A survivor counts its own inputs. The threads merged into it were settled first.
+    # The survivor never counts the original's inputs. The desk can still file them on the original.
+    if current["merged_into"] and filing:
+        import thread_duties
+        return (thread_duties.filing(conn, ledger.composite_stream, identity) is not None
+                and identity in thread_composite._sources(conn, ledger, identity))
     if (current["state"] not in states or current["canonical_thread_id"] != identity
             or current["merged_into"] is not None):
         return False
@@ -342,7 +346,8 @@ def _eligible(conn, ledger, thread_id, actor, row, start, *, strict=False):
         from thread_milestones import _question_page, _review
         question = _question_page(ledger, [row]).get(row["subject_id"])
         try:
-            result = _review(conn, ledger, row, question, thread_id)
+            # The approval belongs to its original tag, but review ownership follows the merge.
+            result = _review(conn, ledger, row, question, registry.canonical_thread_id(conn, thread_id))
             if result and result["kind"] == "design_result" and result["outcome"] == "approved":
                 return source
         except SOURCE_ERRORS as exc:
@@ -437,10 +442,14 @@ def record_lead(conn, ledger, identity, actor, generation, marks, accepted, hist
 
 
 def pending(conn, ledger, identity, actor, history, *, subjects=None, unclaimed=False, available=None,
-            states=("open",), limit=10, strict=False):
+            states=("open",), limit=10, strict=False, filing=False):
     from thread_status import SOURCE_FIELDS, _rows
 
-    if not (scoped(conn, ledger, identity, states) if strict else ordinary_scope(conn, ledger, identity, states=states)):
+    if strict or filing:
+        active = scoped(conn, ledger, identity, states, filing=filing)
+    else:
+        active = ordinary_scope(conn, ledger, identity, states=states)
+    if not active:
         return []
     start = activation(conn)
     if start is None:
