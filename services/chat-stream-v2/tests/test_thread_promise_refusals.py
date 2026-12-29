@@ -45,6 +45,7 @@ def test_home_rpc_refuses_combined_answer(tmp_path, monkeypatch, state):
         h.composite.thread_ledger, _ = await prepare(h)
         await enable(h)
         await cutoff(h)
+        await h.store.put("thread.home.route.mode", "on")
 
         async def deliver(_):
             return {"delivery": "landed"}
@@ -69,8 +70,7 @@ def test_home_rpc_refuses_combined_answer(tmp_path, monkeypatch, state):
                 assert "Private reply body" not in str(denied)
                 assert denied["recipient_stream_id"] == SEAT_A
                 lookup = await desk("assistant.pending-replies", dispatch_id=dispatch)
-                mark = {"tags": [lookup["required_thread_tags"][key]],
-                        "about_thread_ids": [], "answer": "leads"}
+                mark = {"tags": [lookup["required_thread_tags"][key]], "places": []}
                 classified = await desk("assistant.classify", dispatch_id=dispatch, request_id="classify:" + dispatch,
                                         inputs={key: mark})
                 assert classified.get("status") == "committed", classified

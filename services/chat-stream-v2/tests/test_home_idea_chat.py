@@ -282,6 +282,7 @@ def test_desk_discussions_with_approval_answer(tmp_path, monkeypatch, case):
 
 
 @pytest.mark.parametrize("mode", ["observe", "on"])
+@pytest.mark.usefixtures("legacy_home_decisions")
 def test_desk_off_retires_a_marked_home_decision(tmp_path, monkeypatch, mode):
     from test_thread_home_route import mark, saved, switch
 

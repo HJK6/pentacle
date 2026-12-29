@@ -95,10 +95,29 @@ def test_revocation_stops_queued_and_new_person_updates(tmp_path, monkeypatch):
     paired(tmp_path, monkeypatch, check)
 
 
+@pytest.mark.usefixtures("legacy_home_decisions")
 def test_retirement_during_live_home_projection(tmp_path, monkeypatch):
+    # desk_line seeds the earlier protocol for a stored desk publication.
+    _retirement_during_projection(tmp_path, monkeypatch, current=False)
+
+
+def test_retirement_during_linked_home_projection(tmp_path, monkeypatch):
+    _retirement_during_projection(tmp_path, monkeypatch, current=True)
+
+
+def _retirement_during_projection(tmp_path, monkeypatch, *, current):
     async def check(h, first, second, unnamed):
         async with operator(h, second) as sender:
-            key = await desk_line(h, sender, "original", h.thread)
+            if current:
+                from test_home_result import deliver, first as lead_reply
+                await deliver(h, sender, monkeypatch, ongoing=False)
+                await lead_reply(h)
+                answer, = [item for item in await history(sender, include_thread_origins=True)
+                           if item.get("reply_to_message_id") == "build"]
+                assert answer["raw"]["thread_origin"]["handover"] is True
+                key = answer["message_id"]
+            else:
+                key = await desk_line(h, sender, "original", h.thread)
             event, = [item for item in await history(sender) if item.get("message_id") == key]
             assert event["raw"]["home_people"] == ["Brook"]
 
@@ -138,6 +157,14 @@ def test_retirement_during_live_home_projection(tmp_path, monkeypatch):
             delivered, = replies(live)
             assert delivered["raw"]["home_people"] == ["Brook"]
             assert replies(retired) == [], "retired login received projected Home reply"
+            if current:
+                refreshed, = [item for item in await history(live, include_thread_origins=True)
+                              if item.get("message_id") == key]
+                assert refreshed["raw"]["thread_origin"] == answer["raw"]["thread_origin"]
+                async with _connection(h.server) as retry:
+                    frames = await retry.hello(envelope=second, subscribe={"snapshot": True},
+                                               capabilities={"assistant_composite_v1": True})
+                    assert frames[-1]["type"] == "hello.error" and key not in json.dumps(frames)
 
     paired(tmp_path, monkeypatch, check)
 

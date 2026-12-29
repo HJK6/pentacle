@@ -2537,6 +2537,8 @@ class SpawnCtl:
             # Admission only records the grants; the fired spawn settles them again on the writer.
             binding["spec_binding_provenance"] = await self.store.read_feature(
                 lambda conn: settle_spawn_grants_conn(conn, binding["spec_binding_provenance"], binding.grant_reads))
+        if self.start_threads is not None and self.start_threads._commission(msg):
+            await self.store.read_feature(lambda conn: self.start_threads.check_claim(conn, msg, binding), slow=True)
         await self._lane_admission(msg, binding, msg.get("role"), scheduling=True)
         if host != local_host:
             await self.hosts.ensure_reachable(host, "schedule.insert")
@@ -3129,7 +3131,7 @@ class SpawnCtl:
             commissioner_options["execution_spec"] = assigned
         if self.commissioner_claim is not None:
             commissioner_options["commissioner_check"] = self.commissioner_claim(
-                msg, restore_generation=restore_generation,
+                {**msg, "_commission_binding": spec_binding}, restore_generation=restore_generation,
                 target_role=visibility_fields.get("role"),
             )
         if raw_resume_session_id is None and given_name and not connectors_off:

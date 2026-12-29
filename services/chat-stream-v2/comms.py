@@ -2367,8 +2367,12 @@ class Comms:
             log.info("subsystem=voice bug_ref=voice_everywhere_context stage=send_prepared visits=%d truncated=%s",
                      len(context["visits"]), context.get("truncated", False))
         wire_body = body + voice_context_dispatch_block(context)
-        if auth.get("service_authenticated") and auth.get("home_opening"):
-            meta["_home_opening"] = auth["home_opening"][1]
+        if auth.get("service_authenticated") and (auth.get("home_opening") or auth.get("home_forward")):
+            field = "home_opening" if auth.get("home_opening") else "home_forward"
+            meta["_" + field] = auth[field][1]
+            if hint := auth.get("home_context"):
+                meta["_home_context"] = hint
+                wire_body += hint
             display_text = body
         _, actor, trusted = self._send_provenance(msg)
         if trusted and str(actor).startswith("operator:") and not msg.get("_assistant_composite_backend_dispatch"):
@@ -2481,9 +2485,10 @@ class Comms:
             return plan
         paths = await self.stage_attachments(str(plan.route["final_target"]), plan.attachments)
         wire_text = build_attachment_inject_text(
-            paths, plan.display_text, exact="_home_opening" in plan.meta,
+            paths, plan.display_text, exact="_home_opening" in plan.meta or "_home_forward" in plan.meta,
             documents=operator_documents.has_documents(plan.attachments))
         wire_text += voice_context_dispatch_block(plan.meta.get("voice", {}).get("context_v1"))
+        wire_text += plan.meta.get("_home_context", "")
         wire_text += plan.meta.get("_summary_request", {}).get("block", "")
         send_anchor = str(plan.message.get("request_id") or plan.message.get("msg_id") or "send")
         wire_text = self._peer_delivery_wire(plan.message, "send", send_anchor, wire_text)
@@ -2643,7 +2648,8 @@ class Comms:
                 await plan.receiver.arm()
             if chat := plan.meta.get("_registered_chat"):
                 self.store.registered_chat.check_operator(self, plan.message["_auth_context"], chat)
-            if opening := (plan.message.get("_auth_context") or {}).get("home_opening"):
+            auth = plan.message.get("_auth_context") or {}
+            if opening := auth.get("home_opening") or auth.get("home_forward"):
                 # The Home opening rechecks its claim, generation and first position at the pane.
                 try:
                     await self.store.read_history(lambda c: opening[0](c, target, plan.message["request_id"]))
@@ -3260,6 +3266,8 @@ class Comms:
         timing.phases = dict.fromkeys("hint_post hint_admitted visit first_read prepare writer_enqueue writer_start insert commit event_id line_end size_sample_at sample_bytes".split())
         timing.started = started
         timing.parent = request_timing.get()
+        if timing.parent is not None and not timing.parent.closed:
+            timing.foreground_reads = timing.parent.foreground_reads
         token = request_timing.set(timing)
         result = {}
         refusal = None
@@ -3316,6 +3324,10 @@ class Comms:
         # generation receipts.  It is never ordinary user QA/progress work.
         # The private marker is introduced only by send_assistant_backend;
         # Server strips it from all ordinary wire sends.
+        desk = getattr(getattr(self.sessions, "assistant", None), "front_desk", None)
+        origin = desk.send_guard(msg) if desk is not None else None
+        if origin:
+            await self.store.read_feature(lambda conn: origin(conn, target, request_id), slow=True)
         commission = None
         receipt_id = f"receipt-{uuid.uuid4()}"
         if not bool(msg.get("_assistant_composite_backend_dispatch")):
@@ -3390,7 +3402,9 @@ class Comms:
             actor_trusted=actor_trusted,
             meta_json=json.dumps(plan.meta, separators=(",", ":"), sort_keys=True),
             thread_public_claim=public_claim,
+            **({"home_guard": origin} if origin else {}),
             **({"home_guard": msg["_auth_context"]["home_opening"][0]} if "_home_opening" in plan.meta else {}),
+            **({"home_guard": msg["_auth_context"]["home_forward"][0]} if "_home_forward" in plan.meta else {}),
         )
         except ValueError as exc:
             if not str(exc).startswith("thread_chat_"): raise

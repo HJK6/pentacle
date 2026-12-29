@@ -15,7 +15,7 @@ from test_thread_home_route import (
 )
 from test_thread_replies import setting
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock", "legacy_home_decisions")
 REFERENCE = "one@" + COMPOSITE_CHAT
 
 

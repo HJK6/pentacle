@@ -139,6 +139,10 @@ def test_publish_parser_supports_repeated_tag(tail):
      "thread.lead.set", {"thread_id": "key", "stream": "fixture:seat", "key": "ready-1", "reference": "tell-1"}),
     (["thread", "answer", "key", "a", "--stream", "fixture:seat", "--message", "Done"], "thread.answer.v2",
      {"thread_id": "key", "original_request_id": "a", "stream": "fixture:seat", "message": "Done", "state": "final"}),
+    (["thread", "take-back", "key", "--thread-id", "thread", "--reason", "wrong_mark"],
+     "thread.take-back", {"thread_id": "thread", "message_id": "key", "reason": "wrong_mark"}),
+    (["thread", "post", "mine", "--key", "k", "--result-for", "home-input-1", "--message", "Ready"],
+     "thread.post", {"thread_id": "mine", "key": "k", "result_for": "home-input-1", "message": "Ready"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
@@ -354,3 +358,11 @@ def test_desk_cleanup_cli_carries_operator_ruling(monkeypatch, capsys, action):
     assert args.func(args) == 0
     assert seen == [expected]
     assert capsys.readouterr().out == "ledger output\n"
+
+
+def test_post_help_names_the_thread(capsys):
+    with pytest.raises(SystemExit) as done:
+        cli.build_parser().parse_args(["thread-ledger", "thread", "--help"])
+    assert done.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Post to this thread as its lead" in help_text

@@ -91,7 +91,8 @@ def _proved_input(conn, stream, message, sequence, *, home=False):
             or receipt["actor_stream_id"] != actor or receipt["optimistic_id"] != message):
         return None
     if home:
-        if thread_home._input_source(conn, stream, message) != home_id:
+        proof = thread_home._input_proof(conn, stream, message, history=True)
+        if not proof or proof["thread_id"] != home_id:
             return None
         # The original admission episode is created alongside the accepted USER.
         # A later tag or a forged route value cannot make an ordinary input Home.
@@ -124,8 +125,16 @@ def _input_origin(conn, stream, message, sequence):
             return None, None
         destinations = linked_ids(conn, stream, message, sequence)
         visible = [identity for identity in destinations if _accessible(conn, stream, identity)]
-        if len(destinations) == 1 and visible:
-            return {"direction": "for", "thread_ids": visible, "thread_id": visible[0]}, event
+        import home_handover
+        handover = home_handover.read(conn, stream, message)
+        if visible:
+            origin = {"direction": "for", "thread_ids": visible}
+            if len(destinations) == 1:
+                origin["thread_id"] = visible[0]
+            if handover:
+                origin["sent_thread_ids"] = [p["thread_id"] for p in handover["parts"]
+                                             if p.get("receipt_id") and p["thread_id"] in visible]
+            return origin, event
     return ({"direction": "for", "thread_ids": visible} if visible else None), event
 
 
@@ -232,13 +241,14 @@ def _parent(conn, stream, identity, payload, event):
         return None
     sequence = sources[0][0]
     origin, input_event = _input_origin(conn, stream, parent, sequence)
-    if not origin or origin.get("thread_id") != identity or not isinstance(input_event.get("text"), str):
+    if (not origin or identity != origin.get("thread_id") and identity not in origin.get("sent_thread_ids", [])
+            or not isinstance(input_event.get("text"), str)):
         return None
     preview = " ".join(input_event["text"].split())
-    if not preview:
+    if not preview and not origin.get("sent_thread_ids"):
         return None
     return {"stream_id": stream, "message_id": parent, "daemon_seq": sequence,
-            "preview": preview if len(preview) <= 160 else preview[:159] + "…"}
+            **({"preview": preview if len(preview) <= 160 else preview[:159] + "…"} if preview else {})}
 
 
 
@@ -275,6 +285,25 @@ def _publication(conn, stream, message, sequence, *, occurrence=None):
     identity, writer = payload.get("thread_id"), payload.get("published_by")
     raw = event["raw"]
     if _home_publication(conn, stream, message, sequence, proof):
+        if row["publication_key"].startswith(("home-answer-", "home-result-")):
+            result = row["publication_key"].startswith("home-result-")
+            prefix = "home-result-" if result else "home-answer-"
+            import home_handover
+            parent = payload.get("reply_to_message_id")
+            saved = parent and home_handover.read(conn, stream, parent)
+            part = saved and next((p for p in saved["parts"]
+                                  if (p.get("result", {}) if result else p).get("event_id") == sequence
+                                  and p["state"] == "answered" and p.get("receipt_id")), None)
+            if (not part or not writer or writer != {k: part["binding"][k] for k in ("stream_id", "generation")}
+                    or row["publication_key"] != prefix + part["request_id"]):
+                return None
+            identity = part["thread_id"]
+            if not _accessible(conn, stream, identity):
+                return None
+            parent = _parent(conn, stream, identity, payload, event)
+            if not parent:
+                return None
+            return {"direction": "from", "thread_id": identity, "parent": parent, "handover": True}
         ids = linked_ids(conn, stream, message, sequence)
         identity = ids[0] if len(ids) == 1 else _inherited_thread(conn, stream, message, sequence, payload)
         if not identity or not _accessible(conn, stream, identity):

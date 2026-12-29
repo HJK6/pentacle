@@ -39,6 +39,7 @@ import thread_review_events
 import thread_rolling
 import thread_direct
 import thread_home
+import home_setup
 import thread_public_append
 import thread_direct_answers
 import thread_finish_notice
@@ -949,6 +950,7 @@ class ThreadLedger:
         self.available = False
         self.duty_holders = {}
         self.summary_frontier = None
+        self.home_setup_pending = False
         self.thread_home = False
         self.protected_home = False
         self.shared_home_history = False
@@ -1254,6 +1256,8 @@ class ThreadLedger:
                 thread_review_events.restore_setting(conn, self)
                 suffix = tags.tag_argument(conn)
                 certified = thread_public_append.receiver_ready(conn)
+                initial = home_setup.reserve(conn, self)
+            self.home_setup_pending = initial
             self.store.no_reply_final_suffix = suffix
             self.store.summary_rule = message_summaries.rule(conn, self.composite_stream)
             self.thread_home = tags.setting(conn, tags.LEGACY_CUTOFF) == "on"
@@ -1353,7 +1357,27 @@ class ThreadLedger:
             handlers["thread_ledger." + action] = self._handle_operator_record
         handlers["thread_ledger." + thread_labels.READ] = self._handle_labels
         handlers["thread_ledger.timeline"] = self._handle_milestone_timeline
+        handlers[home_setup.VERB] = self._handle_home_enroll
         return handlers
+
+    async def enroll_fresh_home(self, auth):
+        return await home_setup.enroll(self, auth, automatic=True)
+
+    async def _handle_home_enroll(self, msg, *, admit_operator=None):
+        if not await self.wait_ready():
+            raise VerbError("thread_ledger_unavailable", "Thread storage is unavailable.")
+        auth = dict(msg.get("_auth_context") or {}, current_operator=admit_operator() if admit_operator else None)
+        try:
+            status = await home_setup.enroll(self, auth, expected=msg.get("expected_binding"))
+        except ValueError as exc:
+            raise VerbError(str(exc), str(exc)) from None
+        if status == "enabled":
+            # Capabilities are projected at delivery and do not affect the
+            # inventory emitter's raw row signature. Refresh existing app sockets.
+            await self.server.broadcast({"type": "session.inventory", "sessions": self.server.sessions.list_open()})
+        return {"type": home_setup.VERB + ".ok", "status": status}
+
+    _handle_home_enroll.takes_operator_admission = True
 
     async def _handle_milestone_timeline(self, msg, *, admit_operator=None):
         # Supplementary facts use the original socket without changing the
@@ -1398,11 +1422,12 @@ class ThreadLedger:
             await self._notify_origins()
         return {"type": msg["type"] + ".ok", **result}
 
-    async def _notify_origins(self, rows=None, *, thread_id=None):
+    async def _notify_origins(self, rows=None, *, thread_id=None, list_only=False):
         """Empty scope preserves display. Unknown scope still fails closed."""
         notify = getattr(self.composite, "notify_thread_origins_changed", None)
         if notify is not None:
-            await notify(refresh_only=rows == [], affected_seqs=rows, affected_thread_id=thread_id)
+            await notify(refresh_only=rows == [], affected_seqs=rows, affected_thread_id=thread_id,
+                         **({"list_only": True} if list_only else {}))
 
     def advertise_reply(self, conn, item, auth, protocol):
         """Where an operator's reply to this thread can go now. Every send checks it again."""
@@ -1532,6 +1557,15 @@ class ThreadLedger:
             raise ValueError("internal_error: thread ledger store unavailable")
         if not await self.wait_ready():
             raise ValueError("thread_ledger_unavailable")
+        if args.get("thread_id") == "mine" and action in ("thread.show", "thread.post"):
+            # The initial Chat paste can precede registration. Resolve only
+            # the caller's own current assignment, then authorize as usual.
+            writer = thread_lead_publish.writer(auth)
+            def mine(conn):
+                identity = thread_leads.lead_thread_of(conn, writer["stream_id"])
+                _require_lead(conn, writer["stream_id"], writer["generation"], identity)
+                return identity
+            args = dict(args, thread_id=await self.store.read_feature(mine))
         if action == thread_rolling.ANSWER or (action == thread_review.PLACE and (
                 "review" in args or "show_first_message_id" in args)):
             return await thread_rolling.request(self, action, args, auth)
@@ -1606,6 +1640,7 @@ class ThreadLedger:
 
         import thread_promises
         promise_intent = (action in {thread_answer.ANSWER, "thread.reply", "thread.post"}
+                          and not (action == "thread.post" and thread_lead_publish.result_request(args))
                           and thread_promises.enabled() and thread_promises.requested(args))
         design = (await thread_lead_publish.prepare_design(self, args, auth)
                   if action == "thread.post" and "dashboard_link" in args
@@ -1804,6 +1839,13 @@ class ThreadLedger:
                     else:
                         read_promises = True
                 if action in {"thread.show", "thread.lead.set"} and thread_direct.audience(conn, identity) is None:
+                    if action == "thread.show" and role == "seat" and not retained:
+                        import home_results
+                        assignment = thread_leads.current_assignment(conn, identity)
+                        entries = home_results.show(conn, self.composite_stream, identity, assignment)
+                        if entries:
+                            result["home_results"] = entries
+                            result["text"] += "".join("\n" + entry["command"] for entry in entries)
                     # A scheduled deferral hides the lead in the ordinary show result.
                     assigned = (thread_leads.retained_lead(conn, identity)
                                 if action == "thread.lead.set" and role == "desk" else None)
@@ -2199,7 +2241,8 @@ class ThreadLedger:
             elif merged:
                 await self._notify_origins(thread_id=merged)
             elif list_changed or action in {"thread.merge", thread_work.UNDO}:
-                await self._notify_origins([])
+                # The state and lead of an existing thread can change a row's reply affordance.
+                await self._notify_origins([], list_only=action == "thread.open")
             if action == "thread.reply" and args.get("next_final") is True:
                 return result
             if action in thread_home_route.CHANGES or action == "setting.set" and result["name"] == tags.HOME_ROUTE:
@@ -2208,12 +2251,17 @@ class ThreadLedger:
                 return result
             if action in {"thread.post", "thread.reply"}:
                 if result["stream_id"] == self.composite_stream:
-                    await thread_lead_publish.fanout(self.composite, result)
-                elif (design is not None and not result["duplicate"]
+                    # A retry of a historical standalone post must not echo it again.
+                    if action == "thread.reply" or not result["duplicate"] or thread_promises.requested(args):
+                        await thread_lead_publish.fanout(self.composite, result)
+                elif (action == "thread.post" and not result["duplicate"]
                       and not result["stream_id"].startswith("thread:")):
                     # The registered Chat uses ordinary live and replay events.
                     event, = await self.store.project_session_events([result["event"]])
                     await self.server.broadcast({"type": "chat.event", "event": event})
+                if linked := result.get("home_result"):
+                    await thread_lead_publish.fanout(self.composite, linked)
+                    await self._notify_origins([linked["event_id"]])
                 return thread_lead_publish.receipt(result)
             if action == "setting.set":
                 await thread_home_route.show_direct_replies(self)

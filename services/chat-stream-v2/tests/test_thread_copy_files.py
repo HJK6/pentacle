@@ -12,7 +12,7 @@ from test_send_semantics import FakeBlobStore, FakeHosts, FakeTmux, REMOTE
 from test_thread_leads import close
 from test_thread_home_route import Fenced, cases, classify, journey_of, mark, query, rpc, say, tick, wakes
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock", "legacy_home_decisions")
 
 
 async def document(h, client, monkeypatch):

@@ -45,6 +45,7 @@ class RequestTiming:
     resume_s: float = 0.0
     events_appended: int = 0
     reader_waits: list[dict] | None = None
+    foreground_reads: bool = False
 
     def add(self, queued: float, started: float, finished: float) -> None:
         if not self.closed:

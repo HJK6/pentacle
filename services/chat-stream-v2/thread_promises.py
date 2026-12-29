@@ -115,6 +115,8 @@ def destination(conn, ledger, identity, key):
 
 
 def guard_close(conn, stream, thread):
+    import home_results
+    home_results.guard_close(conn, stream, thread)
     if conn.execute("""SELECT 1 FROM v2_promise_threads p JOIN v2_assistant_owed o USING(owed_id)
         WHERE p.thread_id=? AND o.stream_id=? AND o.state='open' LIMIT 1""", (thread, stream)).fetchone():
         raise ValueError("thread_promise_pending")

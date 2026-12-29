@@ -236,8 +236,8 @@ def mandate_origin(conn, stream, generation, actor, operation, request, identity
     return MANDATE_ORIGIN
 
 
-def _input_proof(conn, stream, input_id):
-    return conn.execute(f"""SELECT json_extract(r.route_json,'$.home_thread_id') AS thread_id,s.receipt_id
+def _input_proof(conn, stream, input_id, *, history=False):
+    sql = f"""SELECT json_extract(r.route_json,'$.home_thread_id') AS thread_id,s.receipt_id
         FROM {tags.ROUTE_TABLE} r JOIN {tags.RECEIPT_TABLE} s
           ON s.to_stream_id=r.stream_id AND s.request_id=r.input_request_id
         WHERE r.stream_id=? AND r.input_identity=? AND r.operator_origin IN (?,?)
@@ -246,7 +246,12 @@ def _input_proof(conn, stream, input_id):
           AND NOT coalesce(json_extract(r.route_json,'$.desk_dispatch'),0)
           AND s.optimistic_id=r.input_identity AND s.actor_stream_id=r.actor_stream_id
           AND s.actor_trusted=1 AND s.state='landed' AND s.submission_confirmed=1
-        """, (stream, input_id, OPERATOR_ORIGIN, MANDATE_ORIGIN)).fetchone()
+        """
+    args = (stream, input_id, OPERATOR_ORIGIN, MANDATE_ORIGIN)
+    if history:
+        rows = tags.history_query(conn, sql, args, receipt_stream=stream).fetchall()
+        return rows[0] if len(rows) == 1 else None
+    return conn.execute(sql, args).fetchone()
 
 
 def _input_source(conn, stream, input_id):

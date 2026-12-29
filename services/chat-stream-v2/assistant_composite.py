@@ -2503,6 +2503,7 @@ class AssistantComposite:
 
     async def notify_thread_origins_changed(
         self, *, refresh_only=False, affected_seqs=None, publication_seq=None, affected_thread_id=None,
+        list_only=False,
     ):
         """Keep existing labels only when the write preserves the previous links and rights."""
         if self.config.name != primary_assistant_name() or self.broadcast is None:
@@ -2513,6 +2514,8 @@ class AssistantComposite:
                 notice["refresh_only"] = True
                 if publication_seq is not None:
                     notice["publication_seq"] = publication_seq
+                elif list_only:
+                    notice["list_only"] = True
             elif affected_thread_id:
                 notice["affected_thread_id"] = affected_thread_id
             elif affected_seqs:
@@ -2539,6 +2542,10 @@ class AssistantComposite:
             raise ValueError("assistant_classify_not_primary")
         actor = str(actor_stream_id)
         return dispatch_id, actor, await self._authenticated_generation(msg, actor)
+
+    def send_guard(self, msg):
+        from start_threads import desk_send_guard
+        return desk_send_guard(self, msg)
 
     async def classify(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
         about = msg.get("correct_about") is True
@@ -2575,10 +2582,25 @@ class AssistantComposite:
                 corrections=inputs, expected_revision=msg.get("expected_revision"),
                 actor_stream_id=actor, actor_generation=actor_generation)
         else:
-            result = await self.thread_ledger.record_assistant_classification(
-                stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,
-                inputs=inputs, actor_stream_id=actor, actor_generation=actor_generation,
-                defer_tag_filing=not ready, desk_binding=self.owed.binding)
+            try:
+                result = await self.thread_ledger.record_assistant_classification(
+                    stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,
+                    inputs=inputs, actor_stream_id=actor, actor_generation=actor_generation,
+                    defer_tag_filing=not ready, desk_binding=self.owed.binding)
+            except ValueError as exc:
+                import home_handover
+                code = str(exc).split(":", 1)[0]
+                if not ready or code not in home_handover.RETRY_ERRORS:
+                    raise
+                # The failed transaction has rolled back. Recheck dispatch ownership and
+                # current eligibility before offering any pending IDs or candidate titles.
+                view = await self.store.assistant_pending_replies(
+                    stream_id=self.config.stream_id, dispatch_id=dispatch_id,
+                    actor_stream_id=actor, actor_generation=actor_generation, retry=(request_id, inputs))
+                if "classification_template" not in view:
+                    raise
+                message, fields = home_handover.correction(code, view)
+                raise VerbError(code, message, **fields) from exc
         if result.get("status") == "committed" and result.get("delegated"):
             await self.publish_duties([item["message_id"] for item in result["delegated"]])
         from store_routing import pending_replies_command

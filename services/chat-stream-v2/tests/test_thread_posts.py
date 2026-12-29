@@ -1,4 +1,4 @@
-"""Lead posts share a chat and a publication key space with the front desk."""
+"""Thread-local lead posts share a publication key space with the front desk."""
 
 import json
 from unittest.mock import AsyncMock
@@ -12,6 +12,7 @@ from test_thread_leads import NEXT, OTHER, close, seat
 from test_thread_post_wire import mode, snapshot
 from test_thread_publish_tags import run
 from test_thread_registry import command, configure, opened, timeline
+from test_thread_standalone_post import legacy_post
 
 
 async def prepare(h):
@@ -37,8 +38,8 @@ def test_strict_publication_ignores_both_lead_kinds_even_after_rollback(tmp_path
         await prepare(h)
         await h.route("source")
         assert (await h.store.strict_publication_state(ASSISTANT))["enabled"]
-        await post(h, "one")
-        await post(h, "two", status=True)
+        await legacy_post(h, h.thread, h.lead, "one", "A milestone")
+        await legacy_post(h, h.thread, h.lead, "two", "A milestone", status=True)
         assert [r["publish_kind"] for r in await h.publications("")] == ["prose", "status"]
         assert [e["text"] for e in await h.answers()] == ["A milestone"] * 2
         await mode(h, setting)
@@ -103,7 +104,10 @@ def test_retry_keeps_original_event_and_newer_preview_and_rechecks_authority(tmp
         h.composite.broadcast = h.broadcast
         h.composite.reply_push = AsyncMock()
         first = await post(h)
-        original, = [f["event"] for f in h.frames if f["type"] == "chat.event"]
+        assert not [f for f in h.frames if f["type"] == "chat.event"]
+        original = await h.store.submit(lambda c: json.loads(c.execute(
+            "SELECT event_json FROM session_event_tail WHERE event_id=?", (first["event_id"],)).fetchone()[0]))
+        assert original["stream_id"] == "thread:" + h.thread
         assert original["raw"]["thread"]["title"] == "Original"
         await command(h, "rename", h.thread, title="New title")
         await proactive(h, "new", "A later note")
@@ -111,7 +115,7 @@ def test_retry_keeps_original_event_and_newer_preview_and_rechecks_authority(tmp
         before = await h.store.submit(snapshot)
         h.frames.clear()
         assert await post(h) == first | {"duplicate": True}
-        assert [f["event"] for f in h.frames if f["type"] == "chat.event"] == [original]
+        assert not [f for f in h.frames if f["type"] == "chat.event"]
         assert sessions.get(ASSISTANT)["last_text"] == "A later note"
         assert await h.store.submit(snapshot) == before
         h.frames.clear()

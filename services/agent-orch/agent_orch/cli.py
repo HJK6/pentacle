@@ -1978,6 +1978,7 @@ def send(args: argparse.Namespace) -> int:
         "msg_id": args.msg_id,
         "retry": bool(args.retry),
         "inbox": inbox_payload,
+        **{name: getattr(args, name) for name in ("home_message_id", "thread_id") if getattr(args, name, None)},
     }
     if routing is not None:
         request["routing"] = routing
@@ -7182,6 +7183,8 @@ def build_parser() -> argparse.ArgumentParser:
     accept_retired_option(send_parser, "--inline-inbox")
     send_parser.add_argument("--quiet", action="store_true", help="Suppress retry progress lines on stderr.")
     send_parser.add_argument("--timeout", type=float, default=30.0)
+    send_parser.add_argument("--home-message-id", help="Original Home input for a linked commission")
+    send_parser.add_argument("--thread-id", help="Open discussion that received that Home input")
     send_parser.add_argument("--qa-spec-id", type=_spec_id_arg)
     send_parser.add_argument("--qa-surface", help="Stable QA acceptance surface slug")
     send_parser.add_argument("--qa-cycle", type=int, help="Current diagnosis epoch; same-scope repair stays in this cycle, and only spec-issue diagnose advances it")
@@ -7399,9 +7402,16 @@ def build_parser() -> argparse.ArgumentParser:
     classify_parser.add_argument("--dispatch-id", help="Required except for --correct-about")
     classify_parser.add_argument(
         "--inputs-json",
-        help='JSON map input_id -> {"tags": ["goal:<id>"|"lane:<id>"|"thread:<id>"|"management"|"idea"|"issue"|"general_question"|"none"], '
-             '"none_reason": "...", "about_thread_ids": ["thr-..."], "answer": "leads" or "desk", "answer_reason": "operations", "cross_lane_ruling" or "lead_unreachable", "home_decision": {"kind": "new_discussion|continue|direct_action|no_action"}}; '
-             'with --correct-about use only about_thread_ids and the answer; omit or pass - to read stdin')
+        help='Read a JSON map keyed by input ID from this argument or stdin. '
+             'Keep the required Home tag and any subject tags. '
+             'If classification_template includes places for this input, fill it in. '
+             'Otherwise omit places and inline and keep only the tags. '
+             'When the template asks for places, use [] for a quick answer. '
+             'Add "inline":"completed" only for a finished one-step task. '
+             'For ideas, investigations and ongoing work give one or two open thread IDs in places. '
+             'One entry can be {"new":"Title"}. '
+             'Outside Home use the requested tags and give none_reason with none. '
+             'With --correct-about use only about_thread_ids and the answer.')
     correction_modes = classify_parser.add_mutually_exclusive_group()
     correction_modes.add_argument(
         "--correct", action="store_true",

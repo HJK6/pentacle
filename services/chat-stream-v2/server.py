@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import socket
+import sqlite3
 import ssl
 import time
 import uuid
@@ -3391,6 +3392,11 @@ class Server:
             else:
                 if self._rejected_rpc(websocket, verb):
                     return [self._auth_error_frame(verb, request_id, "authentication_required")]
+                if verb in {"send", "thread_ledger.thread.append.v2", "thread_ledger.thread.post",
+                            "thread_ledger.thread.show", "thread_ledger.timeline", "thread_ledger.assistant.home.history"}:
+                    timing = request_timing.get()
+                    if timing is not None:
+                        timing.foreground_reads = self._registered_operator_trust(websocket, auth) is not None
                 if websocket is not None and (handler == self._on_send
                                               or getattr(handler, "takes_operator_admission", False) is True):
                     reply = await handler(
@@ -4551,17 +4557,22 @@ class Server:
             and trust.client_kind in operator_auth.CLIENT_KINDS
         )
 
-    def _registered_operator_admission(self, websocket, auth):
-        """Mint an in-process capability whose socket must still be trusted at INSERT."""
+    def _registered_operator_trust(self, websocket, auth):
+        """Check the current binding for scheduling without minting send authority."""
         trust = self._connection_trust.get(websocket)
         if (websocket not in self._client_send_locks or not self._operator_authenticated(websocket)
                 or trust is None or not trust.credential_id
                 or auth.get("token_verified") or auth.get("service_attempted")
                 or auth.get("local_admin_verified")):
             return None
-        principal = f"operator:{trust.credential_id}"
-        if auth.get("operator_principal") != principal:
+        return trust if auth.get("operator_principal") == f"operator:{trust.credential_id}" else None
+
+    def _registered_operator_admission(self, websocket, auth):
+        """Mint an in-process capability whose socket must still be trusted at INSERT."""
+        trust = self._registered_operator_trust(websocket, auth)
+        if trust is None:
             return None
+        principal = f"operator:{trust.credential_id}"
 
         def current_principal():
             if (websocket in self._client_send_locks and self._operator_authenticated(websocket)
@@ -4848,6 +4859,16 @@ class Server:
             # also never enters the operator consent registration below.
             if websocket in self._client_scoped_connections:
                 return self._scoped_hello_frames(events_mode)
+            ledger = getattr(self, "thread_ledger", None)
+            # Both interactive apps negotiate the assistant and work lanes.
+            # A bootstrap readback, RPC client or snapshot refresh must never enroll.
+            if (not refresh and snapshot_requested and getattr(ledger, "home_setup_pending", False)
+                    and ledger.available and isinstance(caps, dict) and caps.get("assistant_composite_v1") is True
+                    and caps.get("work_lanes_v1") is True and (proof := self._home_admission(msg))):
+                try:
+                    await ledger.enroll_fresh_home(dict(auth, current_operator=proof))
+                except (ValueError, sqlite3.Error, OSError):
+                    log.warning("subsystem=assistant_home fresh_enrollment=unavailable")
             if self.store and self._operator_authenticated(websocket) and self._connection_trust[websocket].client_kind == 'pentacle-mobile':
                 try:
                     # A protected handoff can hold authority_lock throughout
@@ -7209,9 +7230,10 @@ class Server:
 
         websocket = msg.get("_client_websocket")
         connection = self._connection_diagnostics.get(websocket)
+        admission = admit_operator() if admit_operator else None
         origin_auth = None
         if msg.get("include_thread_origins") is True and admit_operator and not recovered_history:
-            origin_auth = dict(auth, current_operator=admit_operator())
+            origin_auth = dict(auth, current_operator=admission)
         request_id = msg.get("request_id")
         limited = False
         origin = isinstance(request_id, str) and request_id.startswith("assistant-origins-")
@@ -7237,6 +7259,7 @@ class Server:
             request_id=request_id,
             complete=not (limited and origin),
             history_limited=limited,
+            foreground=admission is not None and not origin and before_daemon_seq is None,
             limit=effective_limit,
             before_daemon_seq=before_daemon_seq,
             page_size=page_size,
@@ -7277,6 +7300,7 @@ class Server:
         origin_auth: dict[str, Any] | None = None,
         complete: bool = True,
         history_limited: bool = False,
+        foreground: bool = False,
     ) -> Any:
         """Walk a bounded cursor page at a time, yielding wire-ready frames."""
         remaining = limit
@@ -7285,7 +7309,8 @@ class Server:
         sent_chunks = False
         origins_incomplete = False
         request_started = _monotonic()
-        timing = RequestTiming()
+        # Streaming continues after dispatch has closed the original request.
+        timing = RequestTiming(foreground_reads=foreground)
         pages = events = wire_bytes = 0
         frame_s = 0.0
         # Every success frame is labelled with the lifecycle the first page's

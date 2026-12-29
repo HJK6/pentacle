@@ -24,7 +24,7 @@ from thread_filing import ThreadLedgerFiling
 from thread_items import items
 from thread_status import SOURCE_FIELDS
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock", "legacy_home_decisions")
 
 
 async def enforce(h):
@@ -189,7 +189,10 @@ async def baseline(h, other):
     peer = await new_lead(h, other)
     for identity, caller in ((h.thread, h.lead), (other, peer)):
         post = await command(h, "post", identity, caller=caller, key="baseline", message="Choose a color")
-        source = subject("publication", COMPOSITE_CHAT, post["publication_key"])
+        stream = await h.store.submit(lambda c: c.execute(
+            "SELECT stream_id FROM v2_assistant_composite_publications WHERE publication_key=?",
+            (post["publication_key"],)).fetchone()[0])
+        source = subject("publication", stream, post["publication_key"])
         await command(h, "update", identity, caller=caller, key="objective",
                       changes=[{"kind": "objective", "text": "Choose a color", "source": source}])
     return peer

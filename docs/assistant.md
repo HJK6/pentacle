@@ -68,12 +68,21 @@ Save your other current settings so you can restore them.
 
 ### 3. Check automatic threads
 
-Fresh installations and updates use `on`, `on`, `reply` and `off` respectively
-when a setting has no saved value. Each saved choice stays in effect, including
-`off`. An invalid value disables that setting. To keep a feature off through
-an update, explicitly save `off` before upgrading. Home routing applies only
-to an enrolled [protected Home](reference/thread-ledger.md#hand-a-home-message-to-its-threads-lead).
-Changing a mode does not resend old messages.
+The four settings below default to `on`, `on`, `reply` and `off`, in order.
+A saved choice takes precedence. An invalid value disables that setting.
+
+Automatic hand-over from Home to a thread is not ready yet. It stays off
+by default. On a new installation, connecting the first app leaves Home
+unprotected. Upgrading from 3.0.0 keeps your existing Home protection.
+Even a protected Home keeps routing off unless you saved another choice.
+The service leaves saved `on` and `off` values intact.
+
+With routing off, the assistant can answer in the main chat. You can
+[start a thread yourself](thread-ledger.md#start-one-yourself).
+The `enroll_home` command refuses enrollment while routing is off and
+leaves both Home protection and the thread writer unchanged.
+
+Check the current settings in the operator shell.
 
 ```sh
 agent-orch thread-ledger setting get thread.first_reply_enforcement
@@ -82,9 +91,11 @@ agent-orch thread-ledger setting get thread.lead.publish.mode
 agent-orch thread-ledger setting get thread.home.route.mode
 ```
 
-Without a saved [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner),
-the service looks for a local Claude launcher first, then Codex with Astra.
-Check the selected profile and make sure that provider is signed in.
+Check the [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner)
+for new threads. The general default prefers Claude when both supported
+launchers are available. For an existing installation with hand-over on,
+an automatic opening from Home prefers the primary assistant’s provider
+unless a planner choice is saved. Check that the provider is signed in.
 
 ```sh
 agent-orch thread-ledger setting get thread.new_idea.planner
@@ -112,8 +123,8 @@ own matching version. See [delivery timing and file overrides](reference/assista
 if the record is missing or stale. After an update, run
 `bin/pentacle update --verify-rules` to compare delivery with the installed version.
 
-Close the operator shell. [Try a new idea and a quick question](thread-ledger.md#let-the-assistant-start-one).
-Check that the planner speaks and the question leaves the thread count unchanged.
+Close the operator shell. Ask a quick question and check the answer in
+the main chat. Use **New thread** to start a separate discussion.
 
 ### Turn it off
 

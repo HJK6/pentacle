@@ -1,4 +1,4 @@
-"""Private Home decisions. No launch or delivery on the reply path."""
+"""Open a planner from a proven Home message, with one durable claim before launch."""
 import asyncio
 import hashlib
 import json
@@ -137,20 +137,21 @@ def _selection(body, images, voice, decision):
     return text, [available[k] for k in keys], voice
 
 
-def source(conn, stream, key, decision):
+def source(conn, stream, key, decision=None, *, history=False):
     """Reconstruct only from the original trusted, landed operator receipt."""
-    proof = thread_home._input_proof(conn, stream, key)
+    proof = thread_home._input_proof(conn, stream, key, history=history)
     if not proof or not thread_home.input_owner(conn, stream, key, proof["thread_id"]):
         raise ValueError("home_decision_source_unverified")
-    row = conn.execute(f"""SELECT r.*, s.display_text, s.attachments_json AS landed_images
+    sql = f"""SELECT r.*, s.display_text, s.attachments_json AS landed_images, s.meta_json AS landed_meta
         FROM {tags.ROUTE_TABLE} r JOIN {tags.RECEIPT_TABLE} s
         ON s.to_stream_id=r.stream_id AND s.request_id=r.input_request_id
-        WHERE r.stream_id=? AND r.input_identity=? AND s.receipt_id=?""",
-                       (stream, key, proof["receipt_id"])).fetchone()
+        WHERE r.stream_id=? AND r.input_identity=? AND s.receipt_id=?"""
+    args = (stream, key, proof["receipt_id"])
+    row = (tags.history_query(conn, sql, args, receipt_stream=stream) if history else conn.execute(sql, args)).fetchone()
     if not row or row["display_text"] != row["body"] or row["landed_images"] != row["attachments_json"]:
         raise ValueError("home_decision_source_unverified")
     try:
-        media = thread_record.media(conn, row, operator_view=True)
+        media = thread_record.media(conn, row, operator_view=True, receipt_meta=row["landed_meta"])
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("home_decision_source_unverified") from exc
     voice = media.get("voice")
@@ -160,7 +161,8 @@ def source(conn, stream, key, decision):
             raise ValueError("home_decision_source_unverified")
     digest = hashlib.sha256(json.dumps([row["actor_stream_id"], row["body"], media], sort_keys=True).encode()).hexdigest()
     pin = {"receipt_id": proof["receipt_id"], "digest": digest}
-    return pin, row["actor_stream_id"], _selection(row["body"], media.get("attachments", []), voice, decision)
+    whole = row["body"], media.get("attachments", []), voice
+    return pin, row["actor_stream_id"], whole if decision is None else _selection(*whole, decision)
 
 
 def _reference(conn, stream, key, reference):
@@ -201,7 +203,7 @@ def validate(conn, stream, key, entry, spec, previous):
         raise ValueError("home_decision_selection_required")
     if kind == "new_discussion":
         retired = _opening(conn, stream, key)
-        if retired and retired["stopped"]:
+        if retired and (retired["stopped"] or retired["mode"] == "auto"):
             # A retired Start stays retired, so a fresh one could never get its duty. A tag-only edit keeps it.
             raise ValueError("home_discussion_retired")
         if "idea" not in entry["tags"] or decision.keys() - {
@@ -313,38 +315,60 @@ def _confirmed(conn, row):
     return None
 
 
-def _selection_for_launch(conn, server, stream, key, dispatch, actor, generation, revision=None, *, owner=True):
-    from store_routing import _classification_owner_conn, _member_finalized_conn
-    if _desk(conn) != dict(stream_id=actor, session_generation=generation):
-        raise ValueError("home_discussion_unauthorized")
-    if owner:
-        _classification_owner_conn(conn, stream, dispatch, actor, generation)
-    row = pending(conn, stream, key)
-    if not enabled(conn) or not row or _member_finalized_conn(conn, stream, key):
-        raise ValueError("home_discussion_not_pending")
-    if revision is not None and row["revision"] != revision:
-        raise ValueError("assistant_classify_revision_conflict: refresh pending-replies")
-    entry = json.loads(row["classification_json"])[key]
-    if entry.get("home_decision", {}).get("kind") != "new_discussion":
-        raise ValueError("home_discussion_start_required")
-    if key not in json.loads(row["first_response_json"]):
-        raise ValueError("home_discussion_ack_required: acknowledge the discussion first")
-    pin, principal, selected = source(conn, stream, key, entry["home_decision"])
-    if pin != entry["source"]:
-        raise ValueError("home_decision_source_changed")
+def require_principal(server, principal):
+    """Recheck the unscoped author before admitting or exposing an operator message."""
+    if not isinstance(principal, str) or not principal.startswith("operator:"):
+        raise ValueError("home_discussion_grant_missing")
     try:
         record = server.operator_credential_registry.load().credentials[principal.removeprefix("operator:")]
         if record.get("revoked_at") or record.get("scope"):
             raise ValueError("home_discussion_grant_revoked")
     except (AttributeError, KeyError, OSError) as exc:
         raise ValueError("home_discussion_grant_missing") from exc
-    choice = {"home_decision": entry["home_decision"], "source": pin, "planner": tags.setting(conn, tags.PLANNER)}
+
+
+def _selection_for_launch(conn, server, stream, key, dispatch, actor, generation, revision=None, *, owner=True):
+    from store_routing import _classification_owner_conn, _member_finalized_conn
+    if _desk(conn) != dict(stream_id=actor, session_generation=generation):
+        raise ValueError("home_discussion_unauthorized")
+    if owner:
+        _classification_owner_conn(conn, stream, dispatch, actor, generation)
     saved = _opening(conn, stream, key)
-    if not saved or saved["stopped"] or saved["completed_at"]:
+    if (not saved or saved["dispatch_id"] != dispatch or saved["stopped"] or saved["completed_at"]
+            or _member_finalized_conn(conn, stream, key)):
         raise ValueError("home_discussion_not_pending")
-    if revision is None:
-        if json.loads(saved["selection_json"]) != choice:
-            raise ValueError("home_discussion_authority_changed")
+    automatic = saved["mode"] == "auto"
+    if automatic:
+        import home_handover
+        if not home_handover.active(conn, stream, key):
+            raise ValueError("home_discussion_not_pending")
+        entry = json.loads(saved["selection_json"])
+        pin, principal, selected = source(conn, stream, key)
+    else:
+        row = pending(conn, stream, key)
+        if not enabled(conn) or not row:
+            raise ValueError("home_discussion_not_pending")
+        if revision is not None and row["revision"] != revision:
+            raise ValueError("assistant_classify_revision_conflict: refresh pending-replies")
+        entry = json.loads(row["classification_json"])[key]
+        if entry.get("home_decision", {}).get("kind") != "new_discussion":
+            raise ValueError("home_discussion_start_required")
+        if key not in json.loads(row["first_response_json"]):
+            raise ValueError("home_discussion_ack_required: acknowledge the discussion first")
+        pin, principal, selected = source(conn, stream, key, entry["home_decision"])
+    if pin != entry["source"]:
+        raise ValueError("home_decision_source_changed")
+    require_principal(server, principal)
+    # Only automatic Home openings prefer the verified primary's launcher.
+    # A saved route wins. The claimed choice below must still match at launch.
+    primary = _seat_conn(conn, actor) if automatic else None
+    preferred = primary.get("provider") if primary and primary["session_generation"] == generation else None
+    choice = {"home_decision": entry["home_decision"], "source": pin,
+              "planner": tags.setting(conn, tags.PLANNER, planner_provider=preferred)}
+    if automatic:
+        choice["context"] = home_handover.context(conn, stream, key)
+    if revision is None and saved["claimed_at"] and json.loads(saved["selection_json"]) != choice:
+        raise ValueError("home_discussion_authority_changed")
     return choice, principal, selected
 
 
@@ -352,16 +376,42 @@ def check_launch(conn, server, msg):
     """Recheck the private service instruction at physical spawn admission."""
     auth = msg["_auth_context"]
     row = _opening(conn, auth["home_stream"], auth["home_input"])
-    if (not row or row["target"] or msg.get("visibility") != "hidden"
+    if (not row or not row["claimed_at"] or row["target"] or msg.get("visibility") != "hidden"
             or row["desk"] != msg.get("parent_stream_id") or msg.get("role") != "planner"
             or msg.get("idempotency_key") != row["send_key"].replace("home-input-", "home-chat-")):
         raise ValueError("home_discussion_authority_changed")
+    if row["mode"] == "auto":
+        import home_handover
+        home_handover.require_delivery_window(conn, row["stream_id"], row["input_id"])
     choice, _, _ = _selection_for_launch(conn, server, row["stream_id"], row["input_id"],
                                        auth["home_dispatch"], row["desk"], row["generation"])
     route = "/".join(str(msg[k]) for k in ("provider", "model", "effort", "account") if msg.get(k))
     if choice["planner"] != route:
         raise ValueError("home_discussion_planner_unavailable")
     return True
+
+
+def _send_key(stream, key):
+    return "home-input-" + hashlib.sha256(json.dumps([stream, key]).encode()).hexdigest()
+
+
+def prepare_auto(conn, stream, key, title):
+    """Pin the whole operator message in the same transaction as its places."""
+    title = thread_registry._title(_line(title))
+    pin, _, _ = source(conn, stream, key)
+    entry = {"home_decision": {"title": title}, "source": pin}
+    send_key = _send_key(stream, key)
+    conn.execute(f"""INSERT INTO v2_home_discussions(stream_id,input_id,dispatch_id,send_key,mode,selection_json)
+        SELECT stream_id,input_identity,dispatch_id,?,'auto',? FROM {tags.ROUTE_TABLE}
+        WHERE stream_id=? AND input_identity=? ON CONFLICT(stream_id,input_id) DO NOTHING""",
+                 (send_key, json.dumps(entry), stream, key))
+    saved = _opening(conn, stream, key)
+    if not saved or saved["mode"] != "auto" or saved["send_key"] != send_key:
+        raise ValueError("home_discussion_authority_changed")
+    prior = json.loads(saved["selection_json"])
+    if any(prior.get(k) != v for k, v in entry.items()):
+        raise ValueError("home_discussion_authority_changed")
+    return send_key
 
 
 def sync(conn, stream, entries):
@@ -372,15 +422,14 @@ def sync(conn, stream, entries):
             continue
         if decision["kind"] != "new_discussion":
             if conn.execute("""DELETE FROM v2_home_discussions WHERE stream_id=? AND input_id=?
-                    AND claimed_at IS NULL AND stopped IS NULL""", (stream, key)).rowcount:
+                    AND mode<>'auto' AND claimed_at IS NULL AND stopped IS NULL""", (stream, key)).rowcount:
                 import thread_home_route
                 thread_home_route.withdraw_issue_posts(conn, stream, key)
             continue
-        token = hashlib.sha256(json.dumps([stream, key]).encode()).hexdigest()
         conn.execute(f"""INSERT INTO v2_home_discussions(stream_id,input_id,dispatch_id,send_key,mode)
             SELECT stream_id,input_identity,dispatch_id,?,? FROM {tags.ROUTE_TABLE}
             WHERE stream_id=? AND input_identity=? ON CONFLICT(stream_id,input_id) DO NOTHING""",
-                     ("home-input-" + token, tags.setting(conn, tags.HOME_DISCUSSIONS), stream, key))
+                     (_send_key(stream, key), tags.setting(conn, tags.HOME_DISCUSSIONS), stream, key))
 
 
 def _answer(conn, row):
@@ -423,7 +472,7 @@ def check_final(conn, stream, members, payload):
         return
     for key in members:
         row = _opening(conn, stream, key)
-        if not row or row["stopped"] or _launch_lost(row):
+        if not row or row["mode"] == "auto" or row["stopped"] or _launch_lost(row):
             continue  # Without a planner to wait for, the desk opens a chat by hand and answers itself.
         if row["completed_at"]:
             # Its one credited final answered it. Same-key replay returns before this guard.
@@ -444,7 +493,7 @@ def check_final(conn, stream, members, payload):
 
 def switched_off(conn, stream):
     conn.execute("""UPDATE v2_home_discussions SET stopped='disabled'
-        WHERE stream_id=? AND stopped IS NULL AND completed_at IS NULL""", (stream,))
+        WHERE stream_id=? AND mode<>'auto' AND stopped IS NULL AND completed_at IS NULL""", (stream,))
 
 
 def _staged(conn, row):
@@ -523,7 +572,6 @@ def _failure(step, exc):
 
 async def open_chat(composite, msg, dispatch, actor, generation):
     """A committed claim can lead to one physical launch, even after a lost reply or a repeat."""
-    from _shared.spawn_profiles import CATALOG_VERSION
     ledger, stream = composite.thread_ledger, composite.config.stream_id
     revision = msg.get("expected_revision")
     fields = {"type", "request_id", "dispatch_id", "composite_stream_id", "expected_revision",
@@ -532,35 +580,64 @@ async def open_chat(composite, msg, dispatch, actor, generation):
             or any(not k.startswith("_") and k not in fields for k in msg)
             or ("withdraw" in msg) != ("reason" in msg)):
         raise ValueError("home_discussion_request_invalid")
+    return await _open(ledger, stream, msg, dispatch, actor, generation, revision)
+
+
+async def open_auto(ledger, stream, key):
+    """Drain one previously admitted place. A missing receipt is never a reason to paste again."""
+    return await _open(ledger, stream, {}, auto_key=key)
+
+
+async def _open(ledger, stream, msg, dispatch=None, actor=None, generation=None, revision=None, *, auto_key=None):
+    from _shared.spawn_profiles import CATALOG_VERSION
     if not await ledger.wait_ready():
         raise ValueError("thread_ledger_unavailable")
     server = ledger.server
 
     def claim(conn):
-        if _desk(conn) != dict(stream_id=actor, session_generation=generation):
-            raise ValueError("home_discussion_unauthorized")
-        row = conn.execute("SELECT * FROM v2_home_discussions WHERE stream_id=? AND dispatch_id=?",
-                           (stream, dispatch)).fetchone()
+        nonlocal dispatch, actor, generation
+        desk = _desk(conn)
+        if auto_key is not None:
+            row = _opening(conn, stream, auto_key)
+            if not row or row["mode"] != "auto":
+                raise ValueError("home_discussion_not_pending")
+            if not desk:
+                raise ValueError("home_discussion_unauthorized")
+            dispatch, actor, generation = row["dispatch_id"], desk["stream_id"], desk["session_generation"]
+        else:
+            if desk != dict(stream_id=actor, session_generation=generation):
+                raise ValueError("home_discussion_unauthorized")
+            row = conn.execute("SELECT * FROM v2_home_discussions WHERE stream_id=? AND dispatch_id=? AND mode<>'auto'",
+                               (stream, dispatch)).fetchone()
         if not row:
             raise ValueError("home_discussion_not_pending")
         key = row["input_id"]
         if "withdraw" in msg:
             return _withdraw(conn, row, revision, msg)
-        if row["claimed_at"] and not _launch_ended(row):
+        if row["claimed_at"] and (auto_key is not None or not _launch_ended(row)):
             if row["stopped"] and not row["receipt_id"]:
+                if auto_key is not None:
+                    raise ValueError("home_discussion_not_pending")
                 # Evidence only. A stopped claim never resumes its effects.
                 return {"type": "assistant.open-discussion.ok", "stopped": row["stopped"], "failure": row["failure"]}
-            if row["receipt_id"] or row["stopped"] or not _confirmed(conn, row):
+            if row["receipt_id"]:
                 return _result(row)
+            if not _confirmed(conn, row):
+                return None if auto_key is not None else _result(row)
             # Only finish registration of an already proven native turn.
             # A readback must never spawn or inject a second time.
             return _binding(row)
+        if auto_key is not None:
+            import home_handover
+            home_handover.require_delivery_window(conn, stream, key)
         selection = _selection_for_launch(conn, server, stream, key, dispatch, actor, generation, revision)
         conn.execute("""UPDATE v2_home_discussions SET desk=?,generation=?,claimed_at=?,selection_json=?,failure=NULL
             WHERE send_key=?""", (actor, generation, tags.timestamp(), json.dumps(selection[0]), row["send_key"]))
         return key, row["send_key"], selection
 
     reserved = await _write(ledger, claim)
+    if reserved is None:
+        return None
     if isinstance(reserved, dict):
         if "generation" not in reserved:
             return reserved
@@ -597,6 +674,9 @@ async def open_chat(composite, msg, dispatch, actor, generation):
         _staged(conn, _opening(conn, stream, key))
 
     def guard(conn, target, request, *, claim=False):
+        if auto_key is not None:
+            import home_handover
+            home_handover.require_delivery_window(conn, stream, key)
         opening = current(conn)
         _staged(conn, opening)
         if target != opening["target"] or request != send_key or not _first(conn, opening, claim=claim):
@@ -624,7 +704,7 @@ async def open_chat(composite, msg, dispatch, actor, generation):
         sent = await server.comms.send(dict(to_stream_id=session["stream_id"], request_id=send_key, optimistic_id=key,
             text=body, attachments=attachments, meta={"voice": voice} if voice else {},
             _auth_context=dict(service_authenticated=True, operator_principal=principal,
-                               home_opening=(guard, send_key))))
+                               home_opening=(guard, send_key), home_context=choice.get("context", ""))))
         reason = str(sent.get("reason") or "")
         if sent.get("delivery") == "not_landed" and reason.startswith("home_discussion_"):
             # The pane guard refused before paste-buffer. Nothing reached the planner.
@@ -638,6 +718,8 @@ async def open_chat(composite, msg, dispatch, actor, generation):
             conn.execute("""UPDATE v2_home_discussions SET failure=? WHERE send_key=? AND receipt_id IS NULL""",
                          (failure, send_key))
         await _write(ledger, failed)
+        if auto_key is not None and isinstance(exc, ValueError) and str(exc) == "home_discussion_delivery_unconfirmed":
+            return None
         raise
 
 
@@ -687,7 +769,7 @@ def lookup(conn, stream, actor, generation, dispatch):
         return {}
     result = []
     for row in conn.execute("""SELECT * FROM v2_home_discussions WHERE stream_id=? AND dispatch_id=?
-            AND stopped IS NULL AND completed_at IS NULL""", (stream, dispatch)):
+            AND mode<>'auto' AND stopped IS NULL AND completed_at IS NULL""", (stream, dispatch)):
         saved = pending(conn, stream, row["input_id"])
         if not saved:
             continue

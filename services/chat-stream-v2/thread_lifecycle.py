@@ -798,6 +798,8 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
         return current
     if stored and (waiting(conn, identity) or {}).get("request_id") != args["request_id"]:
         raise ValueError("thread_revision_conflict")
+    import home_results
+    home_results.guard_close(conn, stream, identity)
     reason = _text(args.get("reason"), "thread_reason_required")
     thread_public_append.desk_cleanup_sources(conn, ledger, identity)
     # The desk needs no ruling to finish. One that it names has to be real, or the record would claim it.

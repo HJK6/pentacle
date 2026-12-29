@@ -17,7 +17,7 @@ FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "be
           "since", "until", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
           "manifest", "mode", "journal_id", "cursor",
           "reply_set", "reply_subset", "next_final", "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
-          "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
+          "original_request_id", "result_for", "assignment_sequence", "dispatch_id", "stay_active_reason",
           "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags", "ruling_message_id", "due_at",
           "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions", "spec", "source", "after",
           "filing_position", "places", "review", "show_first_message_id", "preview", "expected_review",
@@ -244,11 +244,13 @@ def register(subparsers, handler):
         command.add_argument("--reply-set", help="Frozen digest from thread pending-replies")
     taking = verb(threads, "take-back", "Take an unanswered message back from its lead as the desk", "thread.take-back")
     taking.add_argument("message_id")
+    taking.add_argument("--thread-id", help="Take back only this thread's outstanding result")
     taking.add_argument("--reason", required=True, choices=("wrong_mark", "lead_unreachable", "cross_lane_ruling"))
-    post = verb(threads, "post", "Post to the assistant chat as this thread's lead", "thread.post")
+    post = verb(threads, "post", "Post to this thread as its lead", "thread.post")
     post.add_argument("thread_id")
     post.add_argument("--key", required=True, help="Retry key for this thread, 1 to 120 characters without whitespace")
     post.add_argument("--message", required=True, help="Text to post")
+    post.add_argument("--result-for", help="Link this completion to the exact delivered Home request")
     post.add_argument("--status", action="store_true", default=None, help="Post a status line")
     from .file_delivery import promise_options
     promise_options(post)

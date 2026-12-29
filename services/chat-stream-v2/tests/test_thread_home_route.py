@@ -18,10 +18,11 @@ from test_assistant_thread_origins import direction, history
 from test_thread_cutover import cutoff
 from test_thread_direct import OPERATOR, prepare
 from test_thread_record import enable, opened, rpc
+from test_thread_standalone_post import legacy_post
 from test_thread_start import clients
 from thread_reply_duty import return_due
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock", "legacy_home_decisions")
 STRICT = "assistant.strict_publication.enabled"
 
 
@@ -159,7 +160,7 @@ def test_home_message_reaches_its_lead_who_answers_in_the_chat(tmp_path, monkeyp
 # --- mode matrix and selection ----------------------------------------------
 
 async def lead_post(h, key="note"):
-    done = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=key, message="Navy is ready.")
+    done = await legacy_post(h, h.thread, h.lead, key, "Navy is ready.")
     return "publication:" + done["publication_key"]
 
 

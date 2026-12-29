@@ -1091,7 +1091,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     from thread_status_enforcement import enabled
     fields = {"tags", "none_reason"}
     if not correction:
-        fields.update(("about_thread_ids", "answer", "answer_reason"))
+        fields.update(("about_thread_ids", "answer", "answer_reason", "places", "inline", "ongoing"))
     if replay or enabled(conn):
         fields.add("status_by_thread")
     discussions = not replay and home_discussion.enabled(conn)
@@ -1104,6 +1104,14 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     classification: dict[str, dict] = {}
     required = {} if replay else _home_thread_tags(conn, stream, inputs)
     for input_id, spec in sorted(inputs.items()):
+        native = (not correction and input_id in required and not unavailable
+                  and thread_home_route.native_mode(conn))
+        if native and isinstance(spec, dict):
+            if thread_reply_duty.returned(conn, stream, input_id):
+                if set(spec) - {"tags"}:
+                    raise ValueError("home_places_conflict")
+            elif "places" not in spec:
+                raise ValueError("home_places_required")
         if (not isinstance(spec, dict) or set(spec) - fields
                 or not isinstance(spec.get("tags"), list) or not spec["tags"]):
             raise ValueError("assistant_classify_tags_invalid")
@@ -1150,17 +1158,43 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
                                       or not ordinary_scope(conn, ledger, thread) for thread in hints)):
                 raise ValueError("assistant_classify_tags_invalid")
             entry["status_by_thread"] = hints
+        prior = (previous or {}).get(input_id)
+        if correction and prior and "places" in prior:
+            # Tag edits keep the admitted decision. A new discussion cannot
+            # be created by a correction or inferred from an about-link.
+            entry.update({k: prior[k] for k in ("places", "ongoing", "inline") if k in prior})
+        elif "places" in spec:
+            import home_handover
+            if (set(spec) - {"tags", "places", "inline", "ongoing"} or not replay and
+                    not native):
+                raise ValueError("home_places_invalid")
+            entry["places"] = home_handover.places(spec["places"])
+            if "ongoing" in spec:
+                if not entry["places"] or spec["ongoing"] is not True:
+                    raise ValueError("home_places_invalid")
+                entry["ongoing"] = True
+            if "inline" in spec:
+                if entry["places"] or spec["inline"] != "completed":
+                    raise ValueError("home_places_invalid")
+                entry["inline"] = "completed"
+        if "places" in entry:
+            if not entry["places"] and ("idea" in entry["tags"] or
+                    "issue" in entry["tags"] and "inline" not in entry):
+                raise ValueError("home_work_requires_thread")
+            classification[input_id] = entry
+            continue
+        if "inline" in spec or "ongoing" in spec:
+            raise ValueError("home_places_invalid")
         if "about_thread_ids" in spec:
             entry["about_thread_ids"] = about_ids(spec["about_thread_ids"])
         if "answer" in spec or "answer_reason" in spec:
             entry.update(thread_home_route.answer_fields(spec))
         if input_id in required and not correction:
             thread_home_route.require_mark(conn, stream, input_id, spec, unavailable=unavailable)
-        prior = (previous or {}).get(input_id)
         if replay:
             if "home_decision" in spec:
                 entry["home_decision"] = spec["home_decision"]
-        elif input_id in required and (discussions or prior):
+        elif input_id in required and not native and (discussions or prior):
             # Off still keeps a saved decision and its idea tag on a tag-only edit.
             home_discussion.validate(conn, stream, input_id, entry, spec, prior if previous is not None else None)
         elif "home_decision" in spec:
@@ -1311,8 +1345,10 @@ def sync_pending_correction_conn(conn, subject, proposed, none_reason):
     decision = {"tags": [thread_tags.tag_text(target) for target in proposed]}
     if none_reason is not None:
         decision["none_reason"] = none_reason
-    validated = _validate_classification_inputs(conn, {identity: decision}, stream=stream_id, correction=True)
-    previous = json.loads(row["classification_json"])[identity].get("status_by_thread")
+    saved = json.loads(row["classification_json"])
+    validated = _validate_classification_inputs(conn, {identity: decision}, stream=stream_id, correction=True,
+                                                previous=saved)
+    previous = saved[identity].get("status_by_thread")
     if previous:
         hints = {thread: label for thread, label in previous.items() if ("thread", thread) in proposed}
         if hints:
@@ -3332,7 +3368,7 @@ class _RoutingStoreMixin:
 
     async def assistant_pending_replies(
         self, *, stream_id: str, dispatch_id: str, actor_stream_id: str, actor_generation: str,
-        defer_tag_filing=False,
+        defer_tag_filing=False, retry=None,
     ) -> dict[str, Any]:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             owner_stream_id, owner_generation = _classification_owner_conn(
@@ -3360,6 +3396,11 @@ class _RoutingStoreMixin:
             if not defer_tag_filing:
                 import thread_home_route
                 base.update(thread_home_route.pending_view(conn, stream_id, sorted(required.keys() - classified)))
+            if not defer_tag_filing:
+                import home_handover
+                parts = home_handover.pending(conn, stream_id, dispatch_id)
+                if parts:
+                    base["home_parts"] = parts
             if required:
                 base["required_thread_tags"] = required
                 import home_discussion
@@ -3371,6 +3412,25 @@ class _RoutingStoreMixin:
                     if thread_reply_duty.returned(conn, stream_id, pending_ids[0]):
                         key += ":returned"
                     base["classification_instructions"] = CLASSIFICATION_INSTRUCTIONS
+                    if required and not defer_tag_filing and thread_home_route.native_mode(conn):
+                        routes = {key: thread_home_route._route(conn, stream_id, key) for key in required}
+                        fixed = {key: [dest] for key, row in routes.items()
+                                 if (dest := json.loads(row["route_json"]).get("home_reply_thread_id"))}
+                        if fixed:
+                            base["fixed_places"] = fixed
+                        returned = sorted(key for key in required if thread_reply_duty.returned(conn, stream_id, key))
+                        if returned:
+                            base["returned_inputs"] = returned
+                        principals = {row["actor_stream_id"] for row in routes.values()}
+                        base["candidates"] = home_handover.candidates(conn, stream_id, principals)
+                        attempted = {}
+                        if retry is not None:
+                            key, attempted = retry
+                        base["classification_template"] = home_handover.template(
+                            conn, stream_id, pending_ids, base, attempted)
+                        base["classification_instructions"] = home_handover.INSTRUCTIONS
+                        base.pop("home_decisions_required", None)
+                        base.pop("marks_required", None)
                     base["classify_command"] = shlex.join([
                         "agent-orch", "assistant", "classify", "--composite-stream-id", stream_id,
                         "--dispatch-id", dispatch_id, "--request-id", key, "--inputs-json", "-"])
@@ -3548,14 +3608,18 @@ class _RoutingStoreMixin:
         def _locked_op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                prior = conn.execute("SELECT canonical_payload_json FROM v2_assistant_composite_publications "
+                                     "WHERE publication_key=?", (publication_key,)).fetchone()
+                opening = not prior and (owed_flags or {}).get("owes") not in (None, "none")
+                if opening:
+                    import home_handover
+                    home_handover.require_sources(conn, stream_id, [reply_to_message_id])
                 thread_reply_duty.check_publish(conn, stream_id, dispatch_id,
                                                reply_to_message_ids or canonical_payload.get("reply_subset"))
                 if "about_thread_id" in canonical_payload:
                     require_about_desk(conn, publication_ledger, actor_stream_id, actor_generation)
                 strict = self._strict_publication_state_conn(conn, stream_id)["enabled"]
                 saved_payload, saved_event = canonical_payload, event
-                prior = conn.execute("SELECT canonical_payload_json FROM v2_assistant_composite_publications "
-                                     "WHERE publication_key=?", (publication_key,)).fetchone()
                 # Reuse saved membership on an authenticated retry, including after corrections.
                 effective_reply_ids = reply_to_message_ids
                 derived_tags = None
@@ -3589,6 +3653,15 @@ class _RoutingStoreMixin:
                 if proactive_binding_name is not None and strip_fields:
                     from strict_publication import NOTE_FIELDS
                     saved_payload = {k: v for k, v in canonical_payload.items() if k not in NOTE_FIELDS}
+                    # Strict-off notes expose no reference. Retain just the
+                    # cited message in the private receipt for later work.
+                    # Retries keep the first receipt, including older omissions.
+                    ref = (prior_payload.get("_home_work_source") if prior_payload is not None
+                           else canonical_payload.get("ref"))
+                    if (isinstance(ref, str) and ref.startswith("message:") and
+                            (prior_payload is not None or public_home and
+                             thread_tags.setting(conn, thread_tags.HOME_ROUTE) == "on")):
+                        saved_payload["_home_work_source"] = ref
                     saved_event = {k: v for k, v in event.items() if k not in NOTE_FIELDS}
                     saved_event["raw"] = {k: v for k, v in event["raw"].items() if k not in NOTE_FIELDS}
                 target = None
@@ -3615,6 +3688,8 @@ class _RoutingStoreMixin:
                     guard(conn, stream_id, publication_key, actor_stream_id, actor_generation,
                           saved_payload, publication_tags)
                 promise_action = None
+                if opening and effective_reply_ids:
+                    home_handover.require_sources(conn, stream_id, effective_reply_ids)
                 if public_home:
                     import thread_promises
                     if thread_promises.enabled() and thread_promises.requested(owed_flags or {}):
@@ -3640,6 +3715,10 @@ class _RoutingStoreMixin:
                     strict_publication=strict,
                     reply_to_message_ids=effective_reply_ids,
                 )
+                if opening and canonical_payload.get("ref"):
+                    # Normal publication validation runs first. A rejected
+                    # work source rolls the note back in this transaction.
+                    home_handover.require_sources(conn, stream_id, [], ref=canonical_payload["ref"])
                 if home_owner and not stored["duplicate"]:
                     thread_home.record_publication(conn, stream_id, publication_key, target)
                 if "about_thread_id" in canonical_payload and not stored["duplicate"]:
@@ -3824,6 +3903,8 @@ class _RoutingStoreMixin:
                              "authority_context=" + json.dumps(context, ensure_ascii=False, sort_keys=True),
                         metadata={"authority_generation": authority_generation, "authority_context": context})
                 elif operation == "lane.admit":
+                    import home_handover
+                    home_handover.require_sources(conn, stream_id, [payload.get("request_message_id")])
                     mode = str(payload.get("mode") or payload.get("admission") or "")
                     request_message_id = str(payload.get("request_message_id") or "").strip()
                     if mode not in {"new", "fold"} or not request_message_id:

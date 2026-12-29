@@ -1,4 +1,4 @@
-import { acceptedOrigin, decodeThreadOrigin, type OriginEvent, type ThreadOrigin } from './threadOrigins';
+import { acceptedOrigin, decodeThreadOrigin, directInputProof, threadOriginSequence, type OriginEvent, type ThreadOrigin } from './threadOrigins';
 import { decodeChildAgents } from "./daemonUpdates";
 import { dedupeRecentEventsByStream, mergeProgressiveUpdate } from './pentacleEventUtils';
 import {
@@ -1569,6 +1569,7 @@ function reconciledOptimisticEvent(
     client_origin: true,
     optimistic_id: optimisticId,
     receiptDirectMatch: directMatch || priorDirect,
+    ...directInputProof(serverEvent, optimisticId, priorEvent),
     pending: false,
     ...(queuedAt !== undefined ? { queued_at: queuedAt } : {}),
   });
@@ -2821,36 +2822,38 @@ export function replaceThreadOrigins(
   const loaded = new Map<number, OriginEvent>();
   const names = new Map<string, {title:string; colorKey?:string}>();
   for (const event of state.events as readonly OriginEvent[]) {
-    if (event.stream_id !== streamId || event.client_origin) continue;
-    loaded.set(event.daemon_seq, event);
-    const row = fresh.get(event.daemon_seq);
+    const seq = threadOriginSequence(event);
+    if (event.stream_id !== streamId || seq === undefined) continue;
+    loaded.set(seq, event);
+    const row = fresh.get(seq);
     if (!page) {
       const prior = event[acceptedOrigin];
       const id = withdrawal?.threadId;
-      if (!withdrawal || withdrawal.sequences?.has(event.daemon_seq) ||
+      if (!withdrawal || withdrawal.sequences?.has(seq) ||
           (prior?.direction === 'from' && prior.threadId === id)) {
-        next.set(event.daemon_seq, undefined);
+        next.set(seq, undefined);
       } else if (id && prior?.direction === 'for' && prior.threadIds.includes(id)) {
         const threadIds = prior.threadIds.filter(key => key !== id);
         const sentThreadIds = prior.sentThreadIds?.filter(key => key !== id);
-        next.set(event.daemon_seq, threadIds.length ? { direction: 'for', threadIds,
+        next.set(seq, threadIds.length ? { direction: 'for', threadIds,
           ...(sentThreadIds && { sentThreadIds }) } : undefined);
       }
     } else if (row && row.message_id === event.message_id && row.kind === event.kind) {
       const origin = decodeThreadOrigin(row);
-      next.set(event.daemon_seq, origin);
+      next.set(seq, origin);
       if (origin?.direction === 'from' && origin.title)
         names.set(origin.threadId, {title:origin.title, colorKey:origin.colorKey});
     }
   }
   let changed = false;
   const events = state.events.map((event: OriginEvent) => {
-    if (event.stream_id !== streamId || event.client_origin) return event;
+    const seq = threadOriginSequence(event);
+    if (event.stream_id !== streamId || seq === undefined) return event;
     const prior = event[acceptedOrigin];
-    let origin = next.has(event.daemon_seq) ? next.get(event.daemon_seq) : prior;
+    let origin = next.has(seq) ? next.get(seq) : prior;
     // A rename applies to every named post with the same proven destination,
     // including posts outside this window. Never copy a route or a quote.
-    if (origin?.direction === 'from' && origin.title && !next.has(event.daemon_seq)) {
+    if (origin?.direction === 'from' && origin.title && !next.has(seq)) {
       const name = names.get(origin.threadId);
       if (name && (origin.title !== name.title || origin.colorKey !== name.colorKey)) {
         const { colorKey: _oldColor, ...post } = origin;
@@ -2860,9 +2863,10 @@ export function replaceThreadOrigins(
     // A parent outside the loaded window is proven by the authorized page.
     // A loaded parent, including one corrected on another page, must agree.
     if (origin?.direction === 'from' && origin.parent) {
-      const parent = loaded.get(origin.parent.daemonSeq);
-      const link = parent && (next.has(parent.daemon_seq) ? next.get(parent.daemon_seq) : parent[acceptedOrigin]);
-      if ((!page && withdrawal?.sequences?.has(origin.parent.daemonSeq)) ||
+      const parentSeq = origin.parent.daemonSeq;
+      const parent = loaded.get(parentSeq);
+      const link = parent && (next.has(parentSeq) ? next.get(parentSeq) : parent[acceptedOrigin]);
+      if ((!page && withdrawal?.sequences?.has(parentSeq)) ||
           (parent && (parent.kind !== 'USER' || parent.message_id !== origin.parent.messageId ||
             link?.direction !== 'for' || (origin.handover
               ? !link.sentThreadIds?.includes(origin.threadId)
@@ -3083,7 +3087,8 @@ function keepUnchangedRows(
   }
   return incoming.map((event) => {
     const held = heldRows.get(event.stream_id)?.get(liveEventDedupeKey(event));
-    return held && (sameContent(withoutTakenOrigin(event, held), held) || isPreviewOf(event, held)) ? held : event;
+    return held && threadOriginSequence(event) === threadOriginSequence(held) &&
+      (sameContent(withoutTakenOrigin(event, held), held) || isPreviewOf(event, held)) ? held : event;
   });
 }
 

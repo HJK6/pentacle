@@ -762,7 +762,11 @@ def check_operator(comms, auth, chat):
         if not delivery or not delivery._current():
             raise ValueError("thread_chat_stale")
         ledger = delivery.ledger
-        if auth.get("outbound_finisher"):
+        if auth.get("service_authenticated") and auth.get("home_forward"):
+            from home_discussion import require_principal
+            actor = auth["operator_principal"]
+            require_principal(ledger.server, actor)
+        elif auth.get("outbound_finisher"):
             # A server-owned voice mandate has no live client connection.
             actor = thread_direct.operator(auth)
             credential = auth.get("credential_id")

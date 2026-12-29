@@ -304,7 +304,7 @@ async def submission(ledger, args, auth):
     return dict(body=body, attachments=attachments, meta=meta)
 
 
-def media(conn, saved, *, operator_view=False):
+def media(conn, saved, *, operator_view=False, receipt_meta=None):
     """Called only after current audience and source checks on a full read."""
     result = {}
     images = json.loads(saved["attachments_json"])
@@ -315,9 +315,11 @@ def media(conn, saved, *, operator_view=False):
                       for item, name in zip(images, staged_names(images))]
         result["attachments"] = images
     else:
-        receipt = conn.execute(f"""SELECT meta_json FROM {tags.RECEIPT_TABLE}
-            WHERE to_stream_id=? AND request_id=?""", (saved["stream_id"], saved["input_request_id"])).fetchone()
-        voice = receipt and json.loads(receipt[0]).get("voice")
+        if receipt_meta is None:
+            receipt = conn.execute(f"""SELECT meta_json FROM {tags.RECEIPT_TABLE}
+                WHERE to_stream_id=? AND request_id=?""", (saved["stream_id"], saved["input_request_id"])).fetchone()
+            receipt_meta = receipt and receipt[0]
+        voice = receipt_meta and json.loads(receipt_meta).get("voice")
         if voice:
             result["voice"] = {"duration_s": voice["duration_s"]}
     return result

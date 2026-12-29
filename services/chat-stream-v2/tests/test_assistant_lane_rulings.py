@@ -2706,6 +2706,13 @@ async def _exercise_standby_spawn(
             assert tmux.created == count
         assert await accounts.run(lambda ledger: ledger.readback(now=NOW)) == pool_controls
         assert not any(tmux.panes.values())
+        with pytest.raises(VerbError) as refused:
+            await server._on_send({"stream_id": first["stream_id"], "message": "Investigate the issue",
+                                   "request_id": "first-desk-input", "msg_id": 481,
+                                   "_auth_context": {"stream_id": fd[0], "session_generation": fd[1],
+                                                     "token_verified": True}})
+        assert refused.value.code in ("home_work_requires_thread", "work_assignment_required")
+        assert not any(tmux.panes.values())
         message = "Hello from the operator"
         reply = await server._on_send({"stream_id": first["stream_id"], "message": message,
                                        "request_id": "first-operator-input", "_auth_context": OPERATOR})
@@ -2725,6 +2732,8 @@ async def test_admission_exemption_survives_held_retry_and_release(admission_env
     from store import UNASSIGNED, effective_assignment
     from store_work_lanes import _assigned_seats_conn
     e = admission_env
+    # The earlier assignment exemption remains available with Home routing explicitly off.
+    await e.store.put("thread.home.route.mode", "off")
     server, _, tmux, caller, advisor, home, target = await admission_rig(e)
     msg = agent(caller, key="exempt", name="exempt", role="planner" if exemption == "planner" else "worker")
     if exemption == "promptless":
@@ -2818,6 +2827,8 @@ async def test_admission_release_blocked_exemption_retry_is_frozen(admission_env
     from test_work_lane_assignment import agent, HOST
     from store import UNASSIGNED
     e = admission_env
+    # The earlier assignment exemption remains available with Home routing explicitly off.
+    await e.store.put("thread.home.route.mode", "off")
     server, ctl, tmux, caller, advisor, _, target = await admission_rig(e)
     msg = agent(caller, key="blocked-planner", name="blocked-planner", role="planner")
     original = ctl._resolve_launch
@@ -2843,6 +2854,8 @@ async def test_admission_release_blocked_exemption_retry_is_frozen(admission_env
 async def test_admission_legacy_held_request_without_exemption_key_is_unchanged(admission_env):
     from test_work_lane_assignment import agent, HOST
     e = admission_env
+    # The earlier assignment exemption remains available with Home routing explicitly off.
+    await e.store.put("thread.home.route.mode", "off")
     server, _, _, caller, advisor, home, _ = await admission_rig(e)
     msg = agent(caller, key="legacy-planner", name="legacy-planner", role="planner")
     try:
