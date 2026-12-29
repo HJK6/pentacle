@@ -118,7 +118,7 @@ def test_continue_thread_needs_its_association(tmp_path, monkeypatch):
     journey_of(tmp_path, monkeypatch, check)
 
 
-@pytest.mark.parametrize("mode", ["reply", "post", "correct_queued", "correct_landed", "no_lead"])
+@pytest.mark.parametrize("mode", ["reply", "post", "correct_queued", "correct_landed", "no_lead", "posted_cleared"])
 def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
     from test_thread_home_route import home
     monkeypatch.chdir(tmp_path)
@@ -163,8 +163,16 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
                         await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Stale.")
                 await desk_answer(h, row)
                 return
+            handoff, = (await pending(h, row))["home_handoffs"]
+            assert handoff["acknowledge_threads"] == ["Colors"]
             posted = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Checking sound.")
             assert posted["publication_key"]
+            if mode == "posted_cleared":
+                await rpc(h, "thread.lead.clear", thread_id=h.thread)
+                handoff, = (await pending(h, row))["home_handoffs"]
+                assert not handoff.get("acknowledge_threads")
+                assert not handoff.get("answer_here_threads")
+                return
             replay = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Checking sound.")
             assert replay["publication_key"] == posted["publication_key"]
             assert not result.get("delegated")
@@ -172,7 +180,7 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
             assert sorted(tag["target_kind"] for tag in stored) == ["idea", "issue", "thread"]
             handoff, = (await pending(h, row))["home_handoffs"]
             assert handoff["missing"] == "acknowledgment"
-            assert handoff["acknowledge_threads"] == ["Colors"]
+            assert not handoff.get("acknowledge_threads") and not handoff.get("answer_here_threads")
             h.planner_provider = "claude"
             pane = planner(h, tmp_path, monkeypatch)
             async with seat(h, SEAT_A) as desk:
