@@ -482,8 +482,10 @@ def test_registered_native_chat_uses_distinct_receipts_and_proven_current_final(
                         assert reply["changed"] == 0
                     await native_event(h, sid, "Final response", "assistant", "final-" + key)
                     await finish_turn(h)
-                    assert len(await notice_rows(h)) == int(not marked)
-                row, = await notice_rows(h)
+                    assert len(await notice_rows(h)) == (1 if marked else 2)
+                initial, row = await notice_rows(h)
+                assert json.loads(initial["metadata"])["items"] == []
+                assert "no saved objective" in initial["body"] and "no saved objective" not in row["body"]
                 item, = json.loads(row["metadata"])["items"]
                 assert item["source"]["subject_id"] == "second"
                 assert item["source"]["subject_stream"] == sid
@@ -533,12 +535,14 @@ async def test_late_filing_waits_and_claim_survives_lead_replacement(tmp_path):
         await input_source(h, "late-filing")
         await provider_event(h, "ASSIST_TEXT", "first genuine final")
         await finish_turn(h)
-        assert await notice_rows(h) == []
+        initial, = await notice_rows(h)
+        assert not json.loads(initial["metadata"])["items"] and "no saved objective" in initial["body"]
         h.server.sessions.apply_live(h.source[0], working=True)
         await provider_event(h, "USER", "next actual input")
         await provider_event(h, "ASSIST_TEXT", "next actual final")
         await finish_turn(h)
-        row, = await notice_rows(h)
+        first, row = await notice_rows(h)
+        assert first == initial and "no saved objective" not in row["body"]
         assert [item["source"]["subject_id"] for item in json.loads(row["metadata"])["items"]] == ["late-filing"]
         old = h.source
         h.source = await seat(h, "replacement")
@@ -549,12 +553,12 @@ async def test_late_filing_waits_and_claim_survives_lead_replacement(tmp_path):
         queue = OutboundNoticeQueue(h.store, h.server.comms)
         queue.thread_ledger = h.ledger
         assert not await queue.deliver_now(row["notice_id"])
-        assert (await notice_rows(h))[0]["terminal_reason"] == "thread_status_reminder_stale"
+        assert (await notice_rows(h))[1]["terminal_reason"] == "thread_status_reminder_stale"
         h.server.sessions.apply_live(h.source[0], working=True)
         await provider_event(h, "USER", "successor turn")
         await provider_event(h, "ASSIST_TEXT", "successor final")
         await finish_turn(h)
-        assert len(await notice_rows(h)) == 1
+        assert len(await notice_rows(h)) == 2
         assert [(item["source"]["subject_id"]) for item in
                 (await command(h, "status", h.thread, caller=auth(h.source)))["pending"]] == ["late-filing"]
 

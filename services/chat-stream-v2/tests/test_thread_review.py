@@ -91,8 +91,8 @@ async def test_placed_follows_the_filing_position_and_needs_every_named_home(tmp
     async with daemon(tmp_path) as h:
         desk = await ready(h)
         source = await input_source(h, "ask", "Two things")
-        # Nothing filed means nothing to place.
-        assert (await read(h, caller=auth(h.source)))["placed"] is True
+        # No point is filed and this lead still needs a home for the thread.
+        assert (await read(h, caller=auth(h.source)))["unplaced"] == ["home"]
         first, second = numbers(await update(h, "ask", [
             {"kind": "decision", "choice": "One", "source": source, "home": spec()},
             {"kind": "idea", "text": "Two", "source": source, "home": {"kind": "goal", "id": GOAL}}]))
@@ -704,7 +704,7 @@ async def test_no_home_of_a_point_that_cannot_be_seen_is_named(tmp_path):
         assert (await command(h, "status", h.thread, caller=desk))["unplaced"] == [f"spec:{SPEC}"]
         await untag(h, "ask")
         status = await command(h, "status", h.thread, caller=desk)
-        assert status["unplaced"] == [] and status["placed"] is True
+        assert status["unplaced"] == ["home"] and status["placed"] is False
 
 
 @pytest.mark.asyncio

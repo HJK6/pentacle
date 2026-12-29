@@ -62,10 +62,43 @@ def _unplaced(record, seen):
     return missing if missing or max(point["statement"] for point in filed) > last else None
 
 
-def status(conn, ledger, identity, role, seen):
+def missing_basics(conn, identity, history, record, seen=()):
+    """Thread placement is independent of the list of individual points to review."""
+    from store_work_lanes import open_accountable_lane_conn
+    from thread_leads import current_lead
+    from thread_organization import filing
+
+    if not current_lead(conn, identity):
+        return []
+    missing = [] if any(fact["kind"] == "objective" for fact in history) else ["objective"]
+    if not (filing(conn, identity)["home_lane"] or open_accountable_lane_conn(conn, identity)
+            or any("replaced_by" not in point and (point["home"] or {}).get("kind") in {"spec", "lane"}
+                   for point in seen)
+            or record and any(place["kind"] == "spec" for place in json.loads(record["places_json"]))):
+        missing.append("home")
+    return missing
+
+
+def answered(conn, identity):
+    from thread_leads import current_lead
+    from thread_status_reminders import CURSOR
+
+    lead = current_lead(conn, identity)
+    return lead and conn.execute("""SELECT 1 FROM v2_thread_filing_state
+        WHERE source=? AND subject_stream=? AND subject_id=? AND position>0""",
+        (CURSOR, lead["stream_id"], lead["generation"])).fetchone() is not None
+
+
+def placement(conn, identity, seen, history, record):
+    missing = missing_basics(conn, identity, history, record, seen)
+    unplaced = _unplaced(record, seen)
+    return missing + (unplaced or []) if missing else unplaced
+
+
+def status(conn, ledger, identity, role, seen, history):
     """`seen` holds the points this reader may see, so no other home is named."""
     record = _record(conn, identity)
-    unplaced = _unplaced(record, seen)
+    unplaced = placement(conn, identity, seen, history, record)
     result = {"placed": unplaced is None, "unplaced": unplaced or []}
     if role == "desk":
         result["revision"] = registry.revision(conn, identity, ledger.questions_path)
@@ -147,8 +180,9 @@ def place(conn, ledger, args, role, actor, generation, *, check_only=False):
     elif prior and prior["keep_open"] and not keep_open:
         import thread_discussion
         thread_discussion.released(conn, identity)
-    seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0], strict=True)
-    result = {"thread_id": identity, **status(conn, ledger, identity, role, seen)}
+    history = _history(conn, identity)[0]
+    seen = points.visible(conn, ledger, identity, actor, history, strict=True)
+    result = {"thread_id": identity, **status(conn, ledger, identity, role, seen, history)}
     result["text"] = f"{identity} " + ("placed" if result["placed"] else "not placed: " + ", ".join(result["unplaced"]))
     if withdrawn:
         result["finish_withdrawn"] = True
@@ -373,6 +407,9 @@ def _due(conn, ledger, actor, now):
             known = False
         if not kept and record and record["next_check"] and tags.instant(record["next_check"]) <= now:
             item["reason"] = "next_check"
+        if (not item["reason"] and enforcement.enabled(conn) and answered(conn, identity)
+                and missing_basics(conn, identity, _history(conn, identity)[0], record)):
+            item["reason"] = "unplaced"
         if item["reason"]:
             threads.append(item)
         elif not known:

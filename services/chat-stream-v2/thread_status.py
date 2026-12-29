@@ -855,7 +855,7 @@ def read(conn, ledger, args, role, actor, generation, auth):
         seen = points.visible(conn, ledger, identity, actor, records)
         result["open_points"] = points.open_points(seen)
         result["filing_position"] = points.filing_position(conn, identity, records)
-        result.update(review.status(conn, ledger, identity, role, seen))
+        result.update(review.status(conn, ledger, identity, role, seen, records))
 
     def frame_size():
         envelope = {"type": "thread_ledger.thread.status.ok", **result}
@@ -920,8 +920,9 @@ def confirm(conn, ledger, identity, role, actor, generation, auth, result):
         fresh = _unsaved(conn, ledger, identity, role, actor, _history(conn, identity)[0])
         result["pending"] = [item for item in result["pending"] if item in fresh]
     if result.get("open_points") or result.get("unplaced"):
-        seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0])
+        history = _history(conn, identity)[0]
+        seen = points.visible(conn, ledger, identity, actor, history)
         for field, fresh in (("open_points", points.open_points(seen)),
-                             ("unplaced", review.status(conn, ledger, identity, role, seen)["unplaced"])):
+                             ("unplaced", review.status(conn, ledger, identity, role, seen, history)["unplaced"])):
             result[field] = [item for item in result[field] if item in fresh]
     authorize_read(conn, ledger, identity, role, actor, generation, auth)

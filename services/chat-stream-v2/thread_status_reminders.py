@@ -11,6 +11,7 @@ import thread_discussion
 import thread_leads
 import thread_registry
 import thread_remaining as remaining
+import thread_review as review
 import thread_status as status
 import thread_status_enforcement as coverage
 import thread_tags as tags
@@ -87,12 +88,15 @@ def _turn(conn, stream, birth):
         return None
     final = rows.pop(0)
     started = rows.pop(0) if rows and _control_turn(rows[0], "task_started") else None
-    if not rows or _kind(rows[0]) not in {"USER", "TELL"}:
+    # A newly spawned lead can finish its opening instructions without a USER event.
+    if rows and _kind(rows[0]) not in {"USER", "TELL"}:
         return None
-    source = rows.pop(0)
+    source = rows.pop(0) if rows else None
+    if source is None and not (json.loads(final["event_json"]).get("text") or "").strip():
+        return None
     if started is None and rows and _control_turn(rows[0], "task_started"):
         started = rows.pop(0)
-    transcript = _transcript(source)
+    transcript = _transcript(source if source is not None else final)
     if (not isinstance(transcript, str) or not transcript or _transcript(final) != transcript
             or started is not None and _transcript(started) != transcript
             or completed is not None and (started is None or _transcript(completed) != transcript
@@ -102,7 +106,7 @@ def _turn(conn, stream, birth):
     previous = rows[0] if rows else None
     if (previous is not None and (not _is_final(previous) or _transcript(previous) != transcript)
             or previous_completion is not None and (previous is None or _transcript(previous_completion) != transcript)
-            or tags.instant(final["event_ts"]) < tags.instant(source["event_ts"])):
+            or source is not None and tags.instant(final["event_ts"]) < tags.instant(source["event_ts"])):
         return None
     return source, final, previous
 
@@ -115,9 +119,6 @@ def _lead(conn, ledger, stream, generation):
             or seat.get("offline_since_ts")):
         return None
     identity = thread_leads.lead_thread_of(conn, stream)
-    from thread_review_events import enabled, home_pending
-    if enabled(conn) and home_pending(conn, identity):
-        return None
     return identity, seat
 
 
@@ -245,7 +246,9 @@ def _available(conn, ledger, identity, stream, generation, source, final, previo
     if not genuine and not copy_id:
         genuine = _verified_tell_input(conn, source, stream, generation)
     if not genuine:
-        return None
+        # A launch instruction is sufficient for an objective reminder only.
+        # Never turn an internal notice into a new request for coverage.
+        return None if copy_id or history else []
 
     def available(row):
         subject = tuple(row[field] for field in status.SOURCE_FIELDS)
@@ -263,8 +266,9 @@ def _available(conn, ledger, identity, stream, generation, source, final, previo
             return not copy or copied_at is not None and copied_at < event_id
         return _direct_event(conn, row, stream, generation) == event_id and _filed_by(conn, identity, row, final_at)
 
-    return coverage.pending(conn, ledger, identity, stream, history, available=available, unclaimed=True,
-                            limit=None if rolling else 10, strict=rolling)
+    items = coverage.pending(conn, ledger, identity, stream, history, available=available, unclaimed=True,
+                             limit=None if rolling else 10, strict=rolling)
+    return None if quiet_return and not items else items
 
 
 def _save_position(conn, identity):
@@ -359,8 +363,11 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
     rolling = enabled(conn)
     fresh = {}
     extend = None
+    objective = (not boundary.get("quiet") and not any(fact["kind"] == "objective" for fact in history)
+                 and not conn.execute("""SELECT 1 FROM v2_thread_remaining_claims
+                     WHERE thread_id=? AND change_key='objective'""", (identity,)).fetchone())
     if rolling:
-        if remaining.paused(conn, ledger, identity) or remaining.working(ledger, stream):
+        if remaining.paused(conn, ledger, identity, placement=objective) or remaining.working(ledger, stream):
             return
         history = status._history(conn, identity)[0]
         gaps = remaining.gaps(conn, ledger, identity, stream, history)
@@ -381,7 +388,7 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
                 extend = old
                 del claimed[group]
         fresh = {key: source for key, source in gaps.items() if key not in claimed}
-    if not items and not fresh:
+    if not items and not fresh and not objective:
         return
     from outbound_notices import ensure_notice_marker
     from store_routing import _insert_outbound_notice_conn, _outbound_notice_digest
@@ -439,7 +446,11 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
                  f"{item['source']['subject_id']}: {item['missing_action']}" for item in items]
         message = (f"Thread {identity}: finish the missing status coverage.\n"
                    f"agent-orch thread-ledger thread status {identity} --json\n" + "\n".join(lines))
-    if not any(fact["kind"] == "objective" for fact in history):
+    if objective:
+        conn.execute("INSERT INTO v2_thread_remaining_claims(thread_id,change_key,notice_id) VALUES (?,?,?)",
+                     (identity, "objective", notice_id))
+    if objective or existing and previous.get("objective"):
+        metadata["objective"] = True
         message += ("\nThis thread has no saved objective yet. Save it and any open checks with\n"
                     f"agent-orch thread-ledger thread update {identity} --key initial --json < changes.json")
     body = ensure_notice_marker(notice_id, message)
@@ -518,7 +529,7 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end, *
             source, final, previous = turn
             start = coverage.activation(conn)
             if (not observed_start <= tags.instant(final["event_ts"]).timestamp() <= observed_end
-                    or tags.instant(source["event_ts"]) <= tags.instant(start["saved_at"])):
+                    or tags.instant((source or final)["event_ts"]) <= tags.instant(start["saved_at"])):
                 return
             old = conn.execute("""SELECT position FROM v2_thread_filing_state WHERE source=?
                 AND subject_stream=? AND subject_id=?""", (CURSOR, stream, generation)).fetchone()
@@ -528,7 +539,7 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end, *
                 VALUES (?,?,?,?) ON CONFLICT(source,subject_stream,subject_id) DO UPDATE SET position=excluded.position""",
                 (CURSOR, stream, generation, final["event_id"]))
             history, _ = status._history(conn, identity)
-            if rolling:
+            if source is not None:
                 raw = json.loads(source["event_json"]).get("raw") or {}
                 if conn.execute("""SELECT 1 FROM v2_outbound_notices n LEFT JOIN v2_tell_deliveries t USING(tell_id)
                         WHERE n.recipient_stream_id=? AND n.kind IN
@@ -537,16 +548,18 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end, *
                             json_extract(t.reply,'$.delivery.proof_event_id') END=?)""",
                         (stream, raw.get("tell_id"), source["event_id"])).fetchone():
                     return
-            _mark_missed(conn, ledger, identity, stream, generation, seat["created_at"], source, history)
-            items = _available(conn, ledger, identity, stream, generation, source, final, previous, history)
-            if items is None or not (items or rolling):
-                return
+                _mark_missed(conn, ledger, identity, stream, generation, seat["created_at"], source, history)
+                items = _available(conn, ledger, identity, stream, generation, source, final, previous, history)
+            else:
+                items = []
             if not _native_final_current(conn, identity, stream, generation, final):
                 return
-            if rolling and items:
-                changed(conn, identity, "final")
+            if rolling and (items or not old and review.missing_basics(conn, identity, history, review._record(conn, identity))):
+                changed(conn, identity, "final" if items else "unplaced")
+            if items is None:
+                return
             return _claim(conn, ledger, identity, stream, generation, items,
-                          {"input_event": source["event_id"], "final_event": final["event_id"]},
+                          {"input_event": source and source["event_id"], "final_event": final["event_id"]},
                           history=history, final_at=tags.instant(final["event_ts"]).timestamp())
     try:
         if not await ledger.store.read_feature(coverage.enabled):
@@ -652,7 +665,7 @@ def notice_current(conn, ledger, notice, stream, generation):
     if ("remaining" in meta) != rolling:
         return False
     if rolling:
-        if remaining.paused(conn, ledger, identity) or remaining.working(ledger, stream):
+        if remaining.paused(conn, ledger, identity, placement=meta.get("objective")) or remaining.working(ledger, stream):
             return False
         current = remaining.gaps(conn, ledger, identity, stream, history)
         if any(k.startswith("exchange:") for k in meta["remaining"]):
@@ -664,7 +677,11 @@ def notice_current(conn, ledger, notice, stream, generation):
         if any(current.get(key) != source or assigned.get(key) != notice["notice_id"]
                for key, source in meta["remaining"].items()):
             return False
-    return bool(subjects or meta.get("remaining")) and subjects.issubset(claims) and items == meta["items"]
+    if meta.get("objective") and (any(fact["kind"] == "objective" for fact in history)
+            or remaining.claims(conn, identity).get("objective") != notice["notice_id"]):
+        return False
+    return (bool(subjects or meta.get("remaining") or meta.get("objective"))
+            and subjects.issubset(claims) and items == meta["items"])
 
 
 def retire_unsent(conn):

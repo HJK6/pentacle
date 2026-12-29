@@ -2174,12 +2174,16 @@ filing position has moved since the read. Each call replaces the record,
 except the keep-open flag. Set that on the operator's word with `--keep-open`
 or `--keep-open-until UTC_TIME`, and clear it with `--clear-keep-open`.
 
-A thread is placed when no filing statement is newer than the desk's last call
-and that call gives a place to every spec and goal the current statements
-name. Only points with a visible message take part. A thread without
-statements is placed. Rules, contacts, lanes and drops
-need no place, only a call after them. Messages and lifecycle events do not
-undo it. A new desk keeps the record. `review` shows the desk's own places as
+An open thread with a lead needs a saved objective and a home. A lane
+filing, an accountable lane, a current point filed to a lane or work item,
+or a work item in the desk's review supplies the home. The status lists a
+missing `objective` or `home` even at filing position `0.0`.
+
+For the points themselves, no filing statement can be newer than the desk's
+last call and that call must give a place to each spec and goal they name.
+Only points with a visible message take part. Rules, contacts, lanes and
+drops need no place, only a call after them. Messages and lifecycle events
+do not undo that call. A new desk keeps the record. `review` shows the desk's own places as
 it saved them, also when a point behind one can no longer be seen.
 
 The setting `thread.close.check` defaults to `on` while counting is on.
@@ -2418,6 +2422,12 @@ ten newest visible source references with `classification` (null when
 missing) and `missing_action` (`classify`, `save_decision` or
 `save_objective`). Resolved references disappear. Operator reads and later
 history pages omit this field.
+
+After the lead's first finished answer, a missing objective earns one
+reminder for the thread. This works for a desk opening without a message
+inside the chat and while the desk owes a copy of the first answer in the
+main chat. That handoff still requires the exact answer. The desk can see
+the missing placement in `thread due`. A blank chat triggers no reminder.
 
 A verified finished provider turn checks the already available sources.
 An assigned or lead-delegated input requires its own committed final reply.
