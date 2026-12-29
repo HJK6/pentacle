@@ -60,10 +60,10 @@ Afterwards the owner can choose any of the following.
    in the selected release. The `bin/install-web` command builds the exact
    `releases/web.commit` in `../pentacle-web`. Prepare the private descriptor
    and profile from that Web checkout. Use the existing daemon credential
-   and a separate Web login. For local use the owner starts Web once in a
-   local foreground terminal, signs in, verifies the served commit at
-   `/api/health` and pairs from Threads in that same terminal. An agent,
-   SSH or tmux cannot confirm pairing. For Tailscale identity follow the
+   and a separate Web login. For local use, start Web and have
+   the owner sign in. Verify the served commit at `/api/health` and
+   check that **Threads** offers **New thread** without a pairing command.
+   For Tailscale identity follow the
    [Web instructions](https://github.com/HJK6/pentacle-web) instead.
    For multiple hosts,
    populate hostNames/hostColors and exact chatStream.hostMap aliases; verify
@@ -82,8 +82,11 @@ Afterwards the owner can choose any of the following.
    Read [network access](docs/REMOTE_AUTH.md) before changing the listener.
 6. **Verify real use.** Confirm the daemon stays running. On Web, select
    **Threads → New thread**, choose a provider and model, then select
-   **Start thread**. Send a short message and wait for a reply. Reload the
-   page and reopen the thread to check its history. On each other requested
+   **Start thread**. Send a goal with a clear check and wait for a reply.
+   Open **Status** and confirm the objective and open check appear. If they
+   are missing, ask the thread lead to [save them with
+   `agent-orch thread-ledger thread update`](docs/thread-ledger.md#save-the-objective-and-checks).
+   Reload the page and reopen the thread to check its history. On each other requested
    client, start a session on `local` and confirm a reply in that client.
    Do not repeat the repository's full test suites just to install the app.
    The final `bin/pentacle doctor --live` check creates and closes a short

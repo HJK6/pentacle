@@ -15,7 +15,7 @@ a custom assistant name. New assistants default to Zephyr.
 | Install Pentacle | [Quick start](#quick-start) takes you from a checkout to your first reply. |
 | Start a conversation about an idea | [Threads](docs/thread-ledger.md) explains how an assistant can open one for you and how to use **New thread** yourself. |
 | Set up my assistant | [Connect your assistant](docs/assistant.md) or [turn on automatic threads](docs/assistant.md#supplying-assistant-guidelines) for an existing one. |
-| See what is running or blocked | Open **Atlas** and [follow a lane](docs/web_work_lanes.md) from a goal to a work item. |
+| Check progress | Open **Atlas** and [follow a lane](docs/web_work_lanes.md) to see a task’s stage, estimated hours left and checklist. |
 | Connect my phone | Follow [Pentacle Mobile setup](https://github.com/HJK6/pentacle-mobile#getting-started). |
 | Update an installation | [Upgrade](UPGRADE.md) covers preparation, checks and rollback. See the [release notes](https://github.com/HJK6/pentacle/releases) for changes. |
 | Get help | [Setup help](#setup-help) covers common problems and how to report one. |
@@ -130,8 +130,8 @@ python services/chat-stream-v2/main.py --host 127.0.0.1 --port 7791 \
 ```
 
 **4. Start Web** from the daemon checkout in a second local terminal.
-Run it in the foreground, outside tmux or SSH, so you can pair this browser. If you previously exported `PENTACLE_CONFIG` or
-`PENTACLE_DESKTOP_CONFIG`, use a fresh shell without either variable.
+If you previously exported `PENTACLE_CONFIG` or `PENTACLE_DESKTOP_CONFIG`,
+use a fresh shell without either variable.
 
 ```sh
 cd ../pentacle-web &&
@@ -143,16 +143,17 @@ Open `http://127.0.0.1:7795` and sign in with your **Web login**.
 In that browser open `/api/health`. Check that `build_commit` matches
 `releases/web.commit` in the daemon checkout. Return to the app.
 
-Select **Threads**. Type the full
-`pair` command shown by your own browser into the terminal running Web
-within two minutes. When the terminal confirms pairing, reopen **Threads**
-and select **New thread**. Reuse the same browser profile
-after restarting. The [Web guide](https://github.com/HJK6/pentacle-web)
-covers local setup and access from other devices.
+Choose **Threads**, then **New thread**. With this setup every browser
+signed in to local Web has Threads. Each browser profile keeps its own
+drafts. No pairing command is needed. To use
+[Threads on another device](https://github.com/HJK6/pentacle-web#threads-on-another-device),
+follow the Web guide.
 
 Choose your signed-in provider and model, then select
 **Start thread**. Send a short message and wait for the reply. Reload the page
 and reopen the thread to check that the conversation is still there.
+When you’re done, [finish the discussion](docs/thread-ledger.md#finish-a-discussion)
+without losing its history.
 
 Keep the daemon running while any client is open.
 For remote access, follow the Tailscale identity instructions in the
@@ -176,7 +177,7 @@ Doctor has not checked a provider reply.
 
 | What you see | Next step |
 | --- | --- |
-| Threads unavailable | Check `bin/pentacle version`. For releases with [local pairing](#quick-start), open Web in a foreground terminal on the host and pair in your browser. |
+| Threads unavailable | Check the served version against `releases/web.commit` and the operator connection in your [Web setup](https://github.com/HJK6/pentacle-web#local-threads). |
 | No local provider or no reply | Check `providers.executables`. Sign in to your CLI, check Claude folder trust if applicable and restart your daemon with the CLI on your PATH. |
 | Port in use or `daemon.reachable` fails | Check for an existing daemon first. If you change its port, match it in the private config and restart Web. |
 | Web works but `web.reachable` warns about sign-in | In the signed-in browser compare `/api/health` → `build_commit` with `releases/web.commit`. |

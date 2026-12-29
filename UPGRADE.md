@@ -19,13 +19,42 @@ checklist starts the old Web host.
 - Save drafts and record your browser address, profile path, login method,
   catalog and Design paths. Keep the original configuration, credentials,
   binding files and launch command for rollback.
-- For a normal install, reserve an unused `../pentacle-web` path. Step 7
-  installs the matching Web app there with `bin/install-web`. A Tailscale
+- For a normal **3.0.0** install, keep the existing `../pentacle-web` checkout
+  and save any local changes before updating. Step 7 needs a clean checkout.
+  When moving from bundled Web in **2.0.0**, leave that path unused.
+  Step 7 installs the matching Web version in either case. A Tailscale
   login alone does not require a saved Threads scope.
 - **Managed Web or an existing Tailscale Threads binding** (a saved
   `thread-storage-scope.v1.json` beside the profile) needs the
   [managed procedure](#managed-web) below. Do not run the sibling
   checkout steps or stop the job first.
+
+## From 3.0.0 to 3.1.0
+
+Use the [checklist below](#upgrade-a-local-checkout) to update the daemon
+and Web together. Keep the same browser profile. After step 9, check these
+changes before resuming work.
+
+- **Threads.** Check any discussion that was waiting to close. If you still
+  want to finish it, ask again or confirm **Delete** on the current thread.
+  A request from before this update can’t close it. See [what stays open](docs/thread-ledger.md#finish-a-discussion).
+- **Thread settings.** Saved choices, including `off`, are preserved.
+  Otherwise `thread.status.enforcement.enabled` and `thread.close.notice`
+  default to `on`. The first reminds agents about messages they haven’t
+  accounted for. The second lets the assistant report a closure in the
+  thread’s lane and notify registered phones when it gives a reason.
+  Reconnect each phone once after the upgrade to receive these notices.
+  If you enabled `thread.close.check`, see [when rolling review starts](docs/reference/thread-ledger.md#rolling-review-cutover).
+- **Atlas.** Open a work item and compare its stage, remaining hours and
+  checks with the [work item guide](docs/web_work_lanes.md#read-a-work-item-in-atlas).
+  An older daemon can show a goal as unstarted even while an item is in
+  progress. Check details may be incomplete or unavailable.
+- **Private process workspace.** Step 7 updates role instructions. If you
+  copied the process tools separately, compare your copy with the new
+  `process/` directory and update those tools too. Preserve your work files.
+  An open check on an item completed before 2026-12-31 raises a warning.
+  From 2026-12-31, the completion command requires all checks to be
+  resolved by default. See [how to complete work or turn the rule off](docs/web_work_lanes.md#start-and-complete-work).
 
 ## Upgrade a local checkout
 
@@ -160,9 +189,16 @@ open SQLite stores; backup verifies copies only after both processes stop.
    and their linked procedure. The upgrade keeps your private files and
    delivery preference. Private instructions load after shared text.
 
-8. Start the daemon with the plan’s `start-upgraded-daemon.sh`. On the first
-   move, use the [Quick start](README.md#quick-start) example to create
-   the Web descriptor and data-only profile. Preserve the daemon
+8. Start the daemon with the plan’s `start-upgraded-daemon.sh`.
+
+   **From 3.0.0**, reuse your Web descriptor and private profile. Keep
+   the same profile path, daemon credential, endpoint, Web address and
+   browser profile for your drafts. If you paired a local browser, keep
+   `thread-local-browser.v1.json` beside the profile. Skip to **Validate
+   and start Web** below.
+
+   **From bundled Web**, use the [Quick start](README.md#quick-start)
+   example to create the Web descriptor and data-only profile. Preserve the daemon
    credential, host name, addresses, ports, `dashboards.catalogRoot`,
    `dashboards.designLibraryRoot` and any `catalogSpecId`. Use empty
    directories only if no catalog or Design library existed.
@@ -176,15 +212,14 @@ open SQLite stores; backup verifies copies only after both processes stop.
      and omit `token_file`. No saved scope is required.
    - **Already paired locally:** set the descriptor’s `profile` to the
      **exact original path**, usually `$HOME/.config/pentacle/pentacle.config.js`
-     expanded to an absolute path. A different filename breaks pairing.
+     expanded to an absolute path. This keeps the old draft binding.
      With Web stopped, move the original file to an unused private backup
      name and put the data-only profile at the original path (mode 0600).
-     Keep the same browser profile and address. If asked to pair again,
-     stop and check the path, directory and credential. Leave the binding intact.
+     Keep the same browser profile, address and local binding for drafts.
    - **No prior binding:** use the new `profile.js` from Quick start and
      leave the old file untouched.
 
-   Validate and start Web from its own checkout as in Quick start step 4.
+   **Validate and start Web** from its own checkout as in Quick start step 4.
    Keep the original `start-web.sh` for rollback. For a nondefault
    descriptor, set `PENTACLE_WEB_DESCRIPTOR` for step 9.
 
@@ -192,10 +227,10 @@ open SQLite stores; backup verifies copies only after both processes stop.
    with the new `releases/web.commit` and reopen an earlier conversation.
    Confirm a new reply. Doctor must exit 0 with `live.reply` passing.
 
-   Threads are included and on by default. Upgrades keep saved settings.
-   For a first local pairing, follow [Quick start step 4](README.md#quick-start)
-   in a local terminal outside tmux or SSH. If a paired browser asks
-   to pair again, stop and check the binding as described in step 8.
+   Open **Threads** with the owner’s login. Local Web needs no pairing
+   command. Check your drafts in the original browser. Other browsers
+   keep their own drafts. For [access from another device](https://github.com/HJK6/pentacle-web#threads-on-another-device),
+   check the Tailscale operator login. Upgrades keep saved thread settings.
    If **New thread** is missing, check the [thread settings](docs/thread-ledger.md#thread-settings).
    Keep existing kinds when adding `thread` to a saved list.
 
@@ -220,6 +255,13 @@ open SQLite stores; backup verifies copies only after both processes stop.
    shell only. For pending delivery, repeat `bin/pentacle update --verify-rules` in that shell
    after the next eligible context reading. New planners use the updated
    text at launch.
+
+**Going back to 3.0.0.** Before stopping the updated service, ask your
+assistant to settle the [work it took over from closed threads](docs/reference/thread-ledger.md#finish-a-thread)
+and any waiting close requests. The older service ignores those records.
+Save new drafts before rolling back.
+To recover previously paired drafts on the older Web, keep the original
+pairing file and browser key.
 
 **Going back.** Stop Web, then the daemon. The return block restores
 the previous shared files before changing versions. It leaves private
