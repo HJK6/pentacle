@@ -3368,7 +3368,7 @@ class _RoutingStoreMixin:
 
     async def assistant_pending_replies(
         self, *, stream_id: str, dispatch_id: str, actor_stream_id: str, actor_generation: str,
-        defer_tag_filing=False,
+        defer_tag_filing=False, retry=None,
     ) -> dict[str, Any]:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             owner_stream_id, owner_generation = _classification_owner_conn(
@@ -3423,6 +3423,11 @@ class _RoutingStoreMixin:
                             base["returned_inputs"] = returned
                         principals = {row["actor_stream_id"] for row in routes.values()}
                         base["candidates"] = home_handover.candidates(conn, stream_id, principals)
+                        attempted = {}
+                        if retry is not None:
+                            key, attempted = retry
+                        base["classification_template"] = home_handover.template(
+                            conn, stream_id, pending_ids, base, attempted)
                         base["classification_instructions"] = home_handover.INSTRUCTIONS
                         base.pop("home_decisions_required", None)
                         base.pop("marks_required", None)

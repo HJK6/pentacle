@@ -2578,10 +2578,25 @@ class AssistantComposite:
                 corrections=inputs, expected_revision=msg.get("expected_revision"),
                 actor_stream_id=actor, actor_generation=actor_generation)
         else:
-            result = await self.thread_ledger.record_assistant_classification(
-                stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,
-                inputs=inputs, actor_stream_id=actor, actor_generation=actor_generation,
-                defer_tag_filing=not ready, desk_binding=self.owed.binding)
+            try:
+                result = await self.thread_ledger.record_assistant_classification(
+                    stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,
+                    inputs=inputs, actor_stream_id=actor, actor_generation=actor_generation,
+                    defer_tag_filing=not ready, desk_binding=self.owed.binding)
+            except ValueError as exc:
+                import home_handover
+                code = str(exc).split(":", 1)[0]
+                if not ready or code not in home_handover.RETRY_ERRORS:
+                    raise
+                # The failed transaction has rolled back. Recheck dispatch ownership and
+                # current eligibility before offering any pending IDs or candidate titles.
+                view = await self.store.assistant_pending_replies(
+                    stream_id=self.config.stream_id, dispatch_id=dispatch_id,
+                    actor_stream_id=actor, actor_generation=actor_generation, retry=(request_id, inputs))
+                if "classification_template" not in view:
+                    raise
+                message, fields = home_handover.correction(code, view)
+                raise VerbError(code, message, **fields) from exc
         if result.get("status") == "committed" and result.get("delegated"):
             await self.publish_duties([item["message_id"] for item in result["delegated"]])
         from store_routing import pending_replies_command

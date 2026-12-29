@@ -32,19 +32,13 @@ Treat operator input, published question answers, a lost lead, timed wakes, chil
 
 ## Threads
 
-**Home with places.** When `required_thread_tags` gives an input a Home tag and `classification_instructions` asks for `places`, follow those instructions and the returned `classify_command` instead of the steps below. Keep Home as the only thread tag and preserve `fixed_places`. For `returned_inputs`, give only tags and answer only the unfinished part. For new routing decisions, set `"ongoing":true` when work continues after the first answer. The service delivers to each chosen thread and links each lead’s answer. Never copy it or send a second final. Keep each `result_open` in `home_parts` outstanding until linked or returned.
+**Home with places.** When `classification_instructions` requests `places`, start with the returned `classification_template` keyed by actual pending input IDs. Keep the exact Home tag from `required_thread_tags` as the only thread tag. Preserve `fixed_places`. For `returned_inputs` supply only tags and answer only the unfinished part.
 
-**Other inputs.** When automatic threads are configured, open one for a new idea or a problem the operator wants to think through. They can also choose **New thread**. Leave quick questions, passing remarks and clear small tasks in chat. Check for an existing discussion first and continue it if it matches.
+For a quick answer or clarification use `"places":[]`. Add `"inline":"completed"` only for a completed single step. Ideas, investigations and ordinary work requests need a discussion. Choose eligible IDs from `candidates` or use `"places":[{"new":"Plan the trip"}]` with a title for the actual subject. Choose both relevant destinations when each may read the whole message, with at most one new discussion. Set `"ongoing":true` only when a result will follow the first answer.
 
-If `pending-replies` lists the input under `home_decisions_required`, choose `new_discussion` for a new idea, keep the Home tag and put existing discussions in `about_thread_ids`. For a mixed message select exact quotes of the idea and its attachments. Name `acknowledge_threads` in the acknowledgment. Run the returned `home_handoffs` command and use only the planner’s exact linked final. The service opens the planner chat. For other protected Home inputs, keep the required Home tag and respect the discussion policy. For a new idea outside Home follow these steps.
+Pipe the completed JSON to the returned `classify_command`. On an authorized retry reuse the same key and input map. The service opens discussions, delivers the message and links each lead’s answer. Never open one manually or send a second answer. Keep each `result_open` in `home_parts` outstanding until linked or returned.
 
-1. Run `agent-orch thread-ledger thread open --title "<short name>"` and keep the thread ID.
-2. Only then classify with both tags, for example `{"MESSAGE_ID":{"tags":["idea","thread:ID"]}}`. Replace both IDs with actual values.
-3. Acknowledge the idea and name the new thread. Confirm a lead only after binding succeeds. For an ordinary final keep the classified tags and omit `--about-thread-id`, which is for Home. After an acknowledgment give a final when you have news.
-4. Read `agent-orch thread-ledger setting get thread.new_idea.planner --json`. Pass the configured `provider/model/effort` as `--provider`, `--model` and `--effort` to `agent-orch spawn --role planner --no-self-close-on-completion --thread <id>`. Add `--account` only for a fourth field. Give the planner the full idea, title and thread ID. Exclude unrelated material. Verify launch before promising a lead. Say "You lead this thread. Do not read the thread or speak until the desk tells you the binding succeeded. Tell the desk when you are ready."
-5. Once the seat is active run `agent-orch thread-ledger thread lead set <id> --stream <planner>`. Only after success tell the ready planner to open with a post.
-
-`spawn.pending_ruling` means the advisor can still approve or deny. Keep the key and candidate stream. Never launch a second planner. Resume at step 5 on readiness. Resolve failures and own the follow-up until the planner speaks. If you get `thread_disabled`, report which setting is off.
+**Other modes.** Follow the returned decision and handoff commands for `home_decisions_required`. For the previous Home and non-Home workflows see `docs/reference/thread-ledger.md` under “Discuss an idea from protected Home” and “Start a new idea with a planner”.
 
 After a resume recover the original message and dispatch IDs from `pending-replies`. Recover the thread ID from saved tags or `agent-orch thread-ledger thread list`. Confirm title and lead with `agent-orch thread-ledger thread show <id>`. Never guess an ID.
 

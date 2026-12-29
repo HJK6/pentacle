@@ -100,7 +100,10 @@ def test_home_destination_requires_open_discussion(tmp_path, monkeypatch):
                             ([h.thread, h.thread], "home_places_invalid"),
                             ([], "home_work_requires_thread")]:
             await classify(h, row, own, {"places": choice, "tags": ["thread:" + own, "idea"]}, error=why)
-        await classify(h, row, own, {"places": [h.thread], "tags": ["thread:" + own, "idea"]})
+        choice = {"places": [h.thread], "tags": ["thread:" + own, "idea"]}
+        await classify(h, row, own, choice, error="home_discussion_lead_required")
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+        await classify(h, row, own, choice)
     journey_of(tmp_path, monkeypatch, body)
 
 

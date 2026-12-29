@@ -27,7 +27,9 @@ def test_unavailable_fixed_place_returns_only_that_input(tmp_path, monkeypatch, 
         await rpc(h, action, thread_id=h.thread)
         row, own = await say(h, client, "follow", text="When?", reply_to_message_id=answer["message_id"])
         other, _ = await say(h, client, "other", text="Good morning")
-        assert (await pending(h, row))["fixed_places"] == {"follow": [h.thread]}
+        view = await pending(h, row)
+        assert view["fixed_places"] == {"follow": [h.thread]}
+        assert view["classification_template"]["follow"] == {"tags": ["thread:" + own], "places": [h.thread]}
         unrelated = {"tags": ["thread:" + own], "places": []}
         for places in ([], [{"new": "Redirect"}]):
             await classify(h, row, own, {"places": places}, other=unrelated, error="home_places_conflict")
@@ -38,6 +40,7 @@ def test_unavailable_fixed_place_returns_only_that_input(tmp_path, monkeypatch, 
         await desk_answer(h, other)
         view = await pending(h, row)
         assert view["returned_inputs"] == ["follow"]
+        assert view["classification_template"] == {"follow": {"tags": ["thread:" + own]}}
         part, = view["home_parts"]
         assert part["thread_id"] == h.thread and part["state"] == "returned" and part["reason"] == "lead_unavailable"
         links, = await query(h, "SELECT thread_ids_json FROM v2_assistant_thread_links WHERE message_id='follow'")
@@ -101,8 +104,11 @@ def test_inline_correction_cannot_invent_placement(tmp_path, monkeypatch, method
 @pytest.mark.parametrize("method", ["ledger", "classify"])
 def test_only_the_returned_input_can_be_corrected_without_a_new_place(tmp_path, monkeypatch, method):
     async def body(h, client):
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
         row, own = await say(h, client, "back")
         await classify(h, row, own, {"places": [h.thread]})
+        # Loss after admission still returns this exact input to the desk.
+        await rpc(h, "thread.lead.clear", h.desk, thread_id=h.thread)
         await pump(h)
         assert (await pending(h, row))["returned_inputs"] == ["back"]
         await classify(h, row, own, {}, request="returned")

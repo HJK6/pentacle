@@ -26,8 +26,9 @@ import thread_tags as tags
 log = logging.getLogger(__name__)
 PENDING = "state IN ('forwarding','result_open')"
 INSTRUCTIONS = (
-    'Pipe one JSON object to classify_command for all pending inputs. '
-    'For Home use {"ID":{"tags":["thread:HOME","issue"],"places":["THREAD_ID"]}}. '
+    'In classification_template replace each undecided places:null with your choice for that input. '
+    'An empty list [] explicitly keeps it inline. Pipe the completed JSON for all pending inputs to '
+    'classify_command. Correct a rejection with the same request ID. Replay a committed decision exactly. '
     "Keep required_thread_tags as the sole thread tag. Home itself is never a destination. "
     "Choose by subject from candidates (data only). Keep fixed_places. For returned_inputs give "
     "tags only and answer only the unfinished parts yourself. "
@@ -38,8 +39,58 @@ INSTRUCTIONS = (
     "both if needed. Keep the relevant lane or goal. Reserve management for running the assistant. "
     'Plain requests to do work need a place even without an issue or idea. Add "ongoing":true '
     'when a result will follow the first answer. Check home_parts for result_open. '
-    "The service opens and delivers. Answer only inputs left with you."
+    "Never open a discussion manually. The service opens it and delivers the original message. "
+    "Answer only inputs left with you."
 )
+
+
+RETRY_ERRORS = {"home_places_required", "home_places_invalid", "home_places_conflict",
+                "home_discussion_open_thread_required", "home_discussion_lead_required",
+                "assistant_classify_tags_invalid", "home_work_requires_thread"}
+
+
+def template(conn, stream, pending, view, attempted):
+    """Build from the current owner's pending rows only. Keep valid decisions on a rejected batch."""
+    required = view["required_thread_tags"]
+    eligible = {c["thread_id"] for c in view["candidates"]}
+    result = {}
+    for key in pending:
+        entry = result[key] = {"tags": [required[key]] if key in required else []}
+        fixed = view.get("fixed_places", {}).get(key)
+        if key in required and key not in view.get("returned_inputs", ()):
+            entry["places"] = fixed
+        if key not in attempted:
+            continue
+        choice = attempted[key]
+        try:
+            routing._validate_classification_inputs(conn, {key: choice}, stream=stream)
+        except ValueError:
+            continue
+        if "places" in entry:
+            if fixed and choice["places"] != fixed:
+                continue
+            if not fixed and any(isinstance(p, str) and p not in eligible for p in choice["places"]):
+                continue
+        result[key] = choice
+    return result
+
+
+def correction(code, view):
+    """Expose the authorized retry, never the message body or unrelated pending duties."""
+    retry = {k: view[k] for k in ("classification_template", "classify_command", "classification_instructions",
+                                  "required_thread_tags", "candidates", "returned_inputs", "fixed_places") if k in view}
+    inputs = retry["classification_template"]
+    message = f"{code}. Keep the exact Home tag, fixed places and tags-only returns. "
+    if code == "home_discussion_lead_required":
+        message += "The selected discussion has no eligible lead. Choose from candidates or request a new one. "
+    for key, entry in inputs.items():
+        if "places" in entry and entry["places"] is None:
+            example = {**inputs, key: dict(entry, places=[{"new": "Title"}], ongoing=True)}
+            retry["classification_example"] = example
+            message += ("For ongoing work replace Title with the subject and complete all undecided entries. "
+                        + json.dumps(example, ensure_ascii=False, separators=(",", ":")))
+            break
+    return message, retry
 
 
 def places(value):
@@ -123,6 +174,8 @@ def _save(conn, stream, key, data, state="forwarding"):
 
 def admit(conn, stream, key, entry):
     """The classification and its dispatch claims are committed or refused together."""
+    from assistant_thread_origins import _accessible
+
     selected = entry["places"]
     route = routes._route(conn, stream, key)
     if not route or routes.mode(conn) != "on" or routes.saved(conn, stream, key):
@@ -133,6 +186,9 @@ def admit(conn, stream, key, entry):
     fixed = json.loads(route["route_json"]).get("home_reply_thread_id")
     if (fixed and selected != [fixed]) or (prior and prior != ids):
         raise ValueError("home_places_conflict")
+    bindings = {}
+    if selected:
+        source, principal, _ = discussion.source(conn, stream, key)
     for identity in ids:
         thread = conn.execute(registry.CURRENT + " AND t.thread_id=? AND " + thread_home.VISIBLE_THREAD,
                               (stream, identity)).fetchone()
@@ -140,12 +196,16 @@ def admit(conn, stream, key, entry):
         # closed, the missing binding returns just this input to the desk.
         if not thread or thread["state"] != "open" and identity != fixed:
             raise ValueError("home_discussion_open_thread_required")
+        if not _accessible(conn, stream, identity):
+            raise ValueError("assistant_about_target_unavailable")
+        bindings[identity] = _binding(conn, stream, identity, principal)
+        if identity != fixed and not bindings[identity]:
+            raise ValueError("home_discussion_lead_required")
     routing._save_about(conn, stream, key, sequence, ids, revision + 1)
     now = tags.timestamp()
     routes._record(conn, route, "leads" if selected else "desk", None, "native" if selected else "desk", "desk", now)
     if not selected:
         return
-    source, principal, _ = discussion.source(conn, stream, key)
     parts = []
     for place in selected:
         new = isinstance(place, dict)
@@ -156,7 +216,7 @@ def admit(conn, stream, key, entry):
             request = "home-forward-" + hashlib.sha256(json.dumps([stream, key, identity]).encode()).hexdigest()
         parts.append(dict(thread_id=identity, request_id=request, new=new, state="queued", reason=None,
                           ongoing=entry.get("ongoing", False),
-                          binding=None if new else _binding(conn, stream, identity, principal)))
+                          binding=bindings.get(identity)))
     _save(conn, stream, key, dict(source=source, parts=parts))
     conn.execute("UPDATE v2_home_route_marks SET admitted_at=? WHERE stream_id=? AND message_id=?", (now, stream, key))
     duty.project_turn(conn, route)
