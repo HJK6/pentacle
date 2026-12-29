@@ -14,7 +14,8 @@ UNAVAILABLE = "home_result_unavailable"
 
 
 def available(part):
-    return part["state"] == "answered" and not part.get("result") and not part.get("result_return")
+    return (part["state"] == "answered" and not part.get("result") and not part.get("result_return")
+            and (not part.get("service_result") or part.get("ongoing")))
 
 
 def pending(part):

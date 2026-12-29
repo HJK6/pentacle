@@ -55,6 +55,9 @@ def test_result_after_restart(tmp_path, monkeypatch, promises, ongoing):
         args = result(request)
         with pytest.raises(ValueError, match="home_result_unavailable"):
             await h.ledger.request("thread.post", args, h.lead)
+        # Upgrade an already landed old handover before its first answer.
+        import home_handover
+        monkeypatch.setattr(home_handover, "NEW_PART", {"service_result": True})
         await first(h)
         h.composite.thread_ledger, _ = await restart(h, h.ledger)
         shown = await rpc(h, "thread.show", h.lead, thread_id="mine")

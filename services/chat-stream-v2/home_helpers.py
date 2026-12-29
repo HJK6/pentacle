@@ -75,6 +75,11 @@ def _own(conn, link, binding):
     if not conn.execute("""SELECT 1 FROM v2_spawn_outcomes WHERE host=? AND session_name=?
             AND request_id=? AND state='delivered'""", (*child.split(":", 1), link["launch"])).fetchone():
         return False
+    # A second commission may still be queued and absent from the transcript.
+    if tags.history_query(conn, f"""SELECT 1 FROM {tags.RECEIPT_TABLE}
+            WHERE to_stream_id=? AND created_at>=? AND state IN ('accepted','landed') LIMIT 1""",
+            (child, seat["created_at"]), receipt_stream=child).fetchone():
+        return False
     events = list(boundary.events(conn, child, seat["created_at"], boundary.INPUT, 2))
     if len(events) != 1:
         return False

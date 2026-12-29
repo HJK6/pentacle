@@ -140,7 +140,10 @@ def _finish(conn, ledger, key, data, part, source, final):
 
 def advance(conn, ledger, key, data, part, now):
     state, binding = part["follow"], part["binding"]
-    previous = _event(conn, state["previous"])
+    try:
+        previous = _event(conn, state["previous"])
+    except ValueError:
+        return home_results.give_back(conn, ledger, key, part, "unverified")
     notice = state.get("notice")
     if notice and "reserved" in state:
         anchor = _tell_event(conn, notice, binding["stream_id"], binding["generation"])
@@ -154,8 +157,13 @@ def advance(conn, ledger, key, data, part, now):
                 if source["event_id"] != anchor:
                     return home_results.give_back(conn, ledger, key, part, "unverified")
                 return _finish(conn, ledger, key, data, part, source, final)
-            if now >= state["deadline"]:
+            if now >= state["deadline"] or final:
                 return home_results.give_back(conn, ledger, key, part, "timeout")
+            # Do not wait a day for an interrupted or already shared turn.
+            interval = boundary.input_window(conn, binding["stream_id"], previous["session_created_at"])
+            if (not interval or not interval[1] or _anchor(interval[1]) != state["previous"]
+                    or [row["event_id"] for row in interval[0]] != [anchor]):
+                return home_results.give_back(conn, ledger, key, part, "unverified")
             return
     if now >= _cutoff(state):
         return home_results.give_back(conn, ledger, key, part, "timeout")

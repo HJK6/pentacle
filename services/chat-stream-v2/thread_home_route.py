@@ -120,7 +120,7 @@ def exclude_open(conn):
         return ""
     return f""" AND NOT EXISTS (SELECT 1 {OPEN} AND m.stream_id=r.stream_id AND m.message_id=r.input_identity)
         AND NOT EXISTS (SELECT 1 FROM v2_home_route_marks m WHERE m.stream_id=r.stream_id
-            AND m.message_id=r.input_identity AND m.state IN ('forwarding','result_open')) """
+            AND m.message_id=r.input_identity AND {duty.HOME_HELD}) """
 
 
 def ids_of(conn, stream, message):

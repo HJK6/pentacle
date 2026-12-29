@@ -28,6 +28,9 @@ async def begin(h, client, monkeypatch, *, ongoing=True):
     await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
     install_transcript(h, monkeypatch)
     row, own = await say(h, client, "build", text="Check the calendar")
+    instructions = (await pending(h, row))["classification_instructions"]
+    assert "The service follows up." in instructions
+    assert all(word not in instructions for word in ("home_parts", "poll", "--result-for", "agent-orch wake"))
     await classify(h, row, own, {"places": [h.thread], **({"ongoing": True} if ongoing else {})})
     await pump(h)
     part, = (await pending(h, row))["home_parts"]
@@ -361,4 +364,80 @@ def test_after_reservation_before_paste(tmp_path, monkeypatch, race):
         await pump(h, expire=True)
         assert len(await replies(client)) == 1 + int(race == "busy")
         assert len(await notices(h)) == int(race != "busy")
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("outcome", ["silent", "linked", "taken", "mixed", "interrupted"])
+def test_hold_lasts_exactly_until_settlement(tmp_path, monkeypatch, outcome):
+    import thread_reply_duty as duty
+    from test_codex_setup_opening import normalize
+    from test_thread_home_route import COMPOSITE_CHAT
+
+    async def body(h, client):
+        row, request = await begin(h, client, monkeypatch)
+
+        def held(conn):
+            return bool(duty.held(conn, COMPOSITE_CHAT, "build"))
+
+        assert await h.store.read_feature(held)
+        await first(h)
+        worker = queue(h, monkeypatch)
+        await worker.drain_once(force=True)
+        if outcome in ("mixed", "interrupted"):
+            if outcome == "mixed":
+                await native_event(h, SEAT_B, "Separate task", "user", "side")
+            else:
+                event = normalize({"type": "event_msg", "timestamp": handover.tags.timestamp(),
+                                   "payload": {"type": "turn_aborted", "turn_id": "stopped"}}, SEAT_B)
+                await h.store.append_session_event(SEAT_B, event, identity="stopped", limit=100)
+            await pump(h)
+            assert len(await notices(h)) == 1
+        else:
+            assert await h.store.read_feature(held)
+            with pytest.raises(ValueError, match="thread_lead_holds_reply"):
+                await h.store.read_feature(lambda c: duty.check_publish(c, COMPOSITE_CHAT, row["dispatch_id"], None))
+            with pytest.raises(ValueError, match="home_result_pending"):
+                await h.ledger.request("thread.finish", dict(thread_id=h.thread), h.desk)
+            if outcome == "taken":
+                await rpc(h, "thread.take-back", h.desk, message_id="build", thread_id=h.thread, reason="lead_unreachable")
+            else:
+                text = "That was the complete result." if outcome == "silent" else "Done"
+                await native_event(h, SEAT_B, text, "assistant", "end")
+                await pump(h)
+        assert not await h.store.read_feature(held)
+        await manual_refused(h, request)
+        await rpc(h, "thread.finish", h.desk, thread_id=h.thread)
+        await pump(h)
+        assert len(await replies(client)) == 1 + int(outcome == "linked")
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_new_single_answer_is_already_settled(tmp_path, monkeypatch):
+    async def body(h, client):
+        await begin(h, client, monkeypatch, ongoing=False)
+        await first(h)
+        with pytest.raises(ValueError, match="home_result_unavailable"):
+            await h.ledger.request("thread.take-back", dict(message_id="build", thread_id=h.thread,
+                                                            reason="lead_unreachable"), h.desk)
+        assert not await checks(h)
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_missing_control_proof_does_not_stall_result(tmp_path, monkeypatch):
+    from thread_tags import bound_event
+
+    async def body(h, client):
+        await begin(h, client, monkeypatch)
+        await first(h)
+        await queue(h, monkeypatch).drain_once(force=True)
+        await native_event(h, SEAT_B, "Next update in 5 minutes.", "assistant", "wait")
+        await pump(h)
+        _, (part,) = await mark(h, "build")
+        pin = part["follow"]["previous"][0]
+        monkeypatch.setattr(handover.tags, "bound_event",
+                            lambda c, i: None if i == pin else bound_event(c, i))
+        await pump(h, expire=True)
+        assert len(await notices(h)) == 1
+        assert len(await replies(client)) == 1
+        assert len(await checks(h)) == 1
     journey_of(tmp_path, monkeypatch, body)

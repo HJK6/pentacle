@@ -84,7 +84,7 @@ def test_helper_between_delay_and_result(tmp_path, monkeypatch):
     journey_of(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("cause", ["other_input", "second_assignment", "not_spawn", "missing_link",
+@pytest.mark.parametrize("cause", ["other_input", "second_assignment", "queued", "not_spawn", "missing_link",
                                     "new_generation", "mixed", "inside_check", "late_launch"])
 def test_report_does_not_confer_continuation_rights(tmp_path, monkeypatch, cause):
     import home_handover
@@ -104,6 +104,11 @@ def test_report_does_not_confer_continuation_rights(tmp_path, monkeypatch, cause
             child, generation = await launch(h, tmp_path, monkeypatch)
         if cause == "second_assignment":
             await native_event(h, child, "Work on an unrelated assignment", "user", "incoming-work")
+        if cause == "queued":
+            await h.store.append_send_receipt(to_stream_id=child, request_id="another", receipt_id="later",
+                state="landed", wire_text="New assignment", display_text="New assignment", attachments=[],
+                delivery="landed", submission_confirmed=True, reason="provider_queued",
+                actor_stream_id=SEAT_B, actor_trusted=True)
         await report(h, child, generation, 55 if cause == "not_spawn" else 0)
         await worker.drain_once(force=True)
         assert h.inputs_at(SEAT_B) == 3
