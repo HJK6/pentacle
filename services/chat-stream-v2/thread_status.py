@@ -268,6 +268,15 @@ def _resolve_visible_row(conn, ledger, row, *, strict=False):
                     entry = peer.filed_operator_tell(row)
             else:
                 entry = tags.resolve(conn, kind, key, stream, question_db=question_db, memory_root=ledger.memory_root)
+                if kind == "direct_message" and key.startswith("home-input-"):
+                    # The opening files the confirmed receipt, which can follow
+                    # another landed row for the same send. Match its exact row.
+                    from thread_native import _home_opening
+                    for receipt in tags.receipt_rows(conn, key, stream):
+                        if (receipt["receipt_rowid"] == row["pointer"].get("receipt_rowid")
+                                and receipt["submission_confirmed"] and _home_opening(conn, stream, receipt)):
+                            entry = tags.direct_message_entry(conn, receipt)
+                            break
                 if entry is None and kind == "direct_message" and "receipt_rowid" in row["pointer"]:
                     from thread_native import late_claim_entry
                     entry = late_claim_entry(conn, tags.receipt_rows(conn, key, stream).fetchall())
