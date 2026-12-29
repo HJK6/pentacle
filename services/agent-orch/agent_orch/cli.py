@@ -2945,44 +2945,10 @@ def spec_issue(args: argparse.Namespace) -> int:
     return 2
 
 
-def _notify_button_actions(labels: list[str]) -> list[dict[str, object]]:
-    actions: list[dict[str, object]] = []
-    for index, label in enumerate(labels):
-        text = str(label).strip()
-        if not text:
-            raise ValueError("--button labels must be non-empty")
-        lowered = text.lower()
-        if lowered in {"yes", "y", "true", "approve", "approved", "ok"}:
-            choice = True
-        elif lowered in {"no", "n", "false", "deny", "denied", "cancel"}:
-            choice = False
-        else:
-            choice = index == 0
-        actions.append(
-            {
-                "kind": "yes_no",
-                "action_id": f"a{index}",
-                "label": text,
-                "choice": choice,
-            }
-        )
-    return actions
-
-
-def _notify_actions_from_args(args: argparse.Namespace) -> list[dict[str, object]]:
-    if getattr(args, "actions", None):
-        try:
-            decoded = json.loads(args.actions)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"--actions must be JSON: {exc}") from exc
-        if not isinstance(decoded, list) or not all(isinstance(item, dict) for item in decoded):
-            raise ValueError("--actions must be a JSON list of action objects")
-        actions = [dict(item) for item in decoded]
-    else:
-        actions = _notify_button_actions(list(getattr(args, "button", None) or []))
-    for index, action in enumerate(actions):
-        action.setdefault("action_id", f"a{index}")
-    return actions
+NOTIFY_ANSWER_REFUSAL = (
+    "no client shows a notice with buttons, so it would never be answered; ask with: "
+    "agent-orch prompt ask --title TEXT --body TEXT --option LABEL --option LABEL [--await-answer]"
+)
 
 
 def _notification_create_payload_from_args(
@@ -3009,32 +2975,23 @@ def _notification_create_payload_from_args(
         or getattr(args, "message", None) is None
     ):
         raise ValueError("WMI backup notify requires --message, --title, --destination and --dedup-key")
-    if getattr(args, "message", None) is not None:
-        message = str(args.message)
-        payload["title"] = str(getattr(args, "title", None) or message)
-        if getattr(args, "title", None):
-            payload["body"] = message
-    else:
-        ask = str(getattr(args, "ask", "") or "")
-        payload["title"] = str(getattr(args, "title", None) or ask)
-        payload["body"] = ask
-        payload["actions"] = _notify_actions_from_args(args)
+    message = str(args.message)
+    payload["title"] = str(getattr(args, "title", None) or message)
+    if getattr(args, "title", None):
+        payload["body"] = message
     if ttl is not None:
         payload["ttl_seconds"] = int(ttl)
     dedup_key = getattr(args, "dedup_key", None)
     if dedup_key:
         payload["dedup_key"] = str(dedup_key)
-    if getattr(args, "message", None) is not None and getattr(args, "actions", None):
-        payload["actions"] = _notify_actions_from_args(args)
-    if getattr(args, "await_answer", False):
-        if not caller_stream_id:
-            raise ValueError("--await-answer requires a discoverable caller stream; pass --from")
-        payload["answer_to_stream_id"] = caller_stream_id
     return payload
 
 
 def notify(args: argparse.Namespace) -> int:
     try:
+        if args.ask is not None or args.button or args.actions is not None or args.await_answer:
+            raise ValueError(NOTIFY_ANSWER_REFUSAL)
+        if args.resolve_dedup_key == "": raise ValueError("--resolve-dedup-key cannot be empty")
         config = load_config()
         caller_stream_id = getattr(args, "from_stream_id", None) or discover_leader_stream_id_short(config)
         if getattr(args, "resolve_dedup_key", None):
@@ -3069,21 +3026,10 @@ def notify(args: argparse.Namespace) -> int:
         ):
             _print_response(create_response)
             return 1
-        if not getattr(args, "await_answer", False):
-            _print_response(create_response)
-            return 0
-        notification = create_response["notification"]
-        notification_id = str(notification.get("notification_id") or "")
-        answer_response = asyncio.run(
-            notification_await_once(config, notification_id, timeout=timeout)
-        )
-        if answer_response.get("type") == "notification.await.ok" and isinstance(
-            answer_response.get("answer"), dict
-        ):
-            print(json.dumps(answer_response["answer"], separators=(",", ":")))
-            return 0
-        _print_response(answer_response)
-        return 1
+        if payload["severity"] == "info":
+            create_response = {**create_response, "note": "stored, alerts nobody"}
+        _print_response(create_response)
+        return 0
     except ValueError as exc:
         print(f"agent-orch notify: validation failed: {exc}", file=sys.stderr)
         return 2
@@ -3829,33 +3775,24 @@ def prompt_list(args: argparse.Namespace) -> int:
 
 
 def triage_scan_publish(args: argparse.Namespace) -> int:
-    memory_root = Path(args.memory_root).expanduser()
-    items = triage.discover_items(memory_root)
-    published: list[dict[str, object]] = []
-    config = None if getattr(args, "dry_run", False) else load_config()
-    answer_to_stream_id = getattr(args, "answer_to_stream_id", None)
     if not getattr(args, "dry_run", False):
-        answer_to_stream_id = answer_to_stream_id or discover_leader_stream_id_short(config)
-        if not answer_to_stream_id:
-            raise ValueError("triage scan-publish requires a discoverable answer route; pass --answer-to-stream-id")
+        print(
+            "agent-orch triage scan-publish: no client shows a notice with buttons, so nothing is published; "
+            "list the items with --dry-run, ask with agent-orch prompt ask --spec-id ID, "
+            "decide with agent-orch triage apply-answer --spec-id ID --action ACTION",
+            file=sys.stderr,
+        )
+        return 2
+    published: list[dict[str, object]] = []
     limit = int(getattr(args, "limit", 20) or 20)
-    for item in items:
+    for item in triage.discover_items(Path(args.memory_root).expanduser()):
         if len(published) >= limit:
             break
-        state = triage.ensure_state(item, write=not getattr(args, "dry_run", False))
+        state = triage.ensure_state(item, write=False)
         if not triage.item_is_publishable(item, state):
             continue
-        payload = triage.notification_payload(item, state, answer_to_stream_id=answer_to_stream_id)
-        if getattr(args, "dry_run", False):
-            response = {"type": "dry_run", "notification": payload}
-        else:
-            response = asyncio.run(
-                notification_create_once(config, payload, timeout=float(getattr(args, "timeout", 30.0)))
-            )
-            if response.get("type") == "notification.create.ok":
-                state["last_notified_at"] = triage.utc_now()
-                triage.write_json(item.triage_path, state)
-        published.append({"spec_id": item.spec_id, "state": state, "response": response})
+        payload = triage.notification_payload(item, state, answer_to_stream_id=getattr(args, "answer_to_stream_id", None))
+        published.append({"spec_id": item.spec_id, "state": state, "response": {"type": "dry_run", "notification": payload}})
     print(json.dumps({"published": published}, separators=(",", ":")))
     return 0
 
@@ -7836,7 +7773,8 @@ def build_parser() -> argparse.ArgumentParser:
     notify_parser = subparsers.add_parser("notify")
     notify_mode = notify_parser.add_mutually_exclusive_group(required=True)
     notify_mode.add_argument("--message")
-    notify_mode.add_argument("--ask")
+    # Refused with a pointer to `prompt ask`; see NOTIFY_ANSWER_REFUSAL.
+    notify_mode.add_argument("--ask", help=argparse.SUPPRESS)
     notify_mode.add_argument("--resolve-dedup-key", dest="resolve_dedup_key")
     notify_parser.add_argument("--title")
     notify_parser.add_argument("--producer")
@@ -7846,9 +7784,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     notify_parser.add_argument("--ttl", type=int)
     notify_parser.add_argument("--dedup-key")
-    notify_parser.add_argument("--button", action="append", default=[])
-    notify_parser.add_argument("--actions")
-    notify_parser.add_argument("--await-answer", action="store_true", dest="await_answer")
+    notify_parser.add_argument("--button", action="append", default=[], help=argparse.SUPPRESS)
+    notify_parser.add_argument("--actions", help=argparse.SUPPRESS)
+    notify_parser.add_argument("--await-answer", action="store_true", dest="await_answer", help=argparse.SUPPRESS)
     notify_parser.add_argument("--timeout", type=float, default=30.0)
     notify_parser.add_argument("--from", dest="from_stream_id")
     notify_parser.set_defaults(func=notify)
@@ -8079,7 +8017,7 @@ def build_parser() -> argparse.ArgumentParser:
     triage_scan_parser.add_argument("--limit", type=int, default=20)
     triage_scan_parser.add_argument("--dry-run", action="store_true")
     triage_scan_parser.add_argument("--answer-to-stream-id")
-    triage_scan_parser.add_argument("--timeout", type=float, default=30.0)
+    triage_scan_parser.add_argument("--timeout", type=float, default=30.0, help=argparse.SUPPRESS)
     triage_scan_parser.set_defaults(func=triage_scan_publish)
 
     triage_apply_parser = triage_sub.add_parser("apply-answer")
