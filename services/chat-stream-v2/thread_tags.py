@@ -80,7 +80,7 @@ DEFAULTS = {
     PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off", HOME_ROUTE: "off",
     STATUS_ENFORCEMENT: "on",
-    CLOSE_CHECK: "off",
+    CLOSE_CHECK: "on",
     CLOSE_NOTICE: "on",
     ROLLING: "off",
     REQUIRED: "on", KINDS: "goal,lane,management,idea,issue,general_question,thread", ENFORCE: "off", FILING: "on", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "on",
@@ -348,8 +348,9 @@ def set_setting(conn, name, value, *, host=None):
         raise ValueError("thread_review_prerequisites")
     if name in ROLLING_REQUIRES and value != "on" and setting(conn, ROLLING) == "on":
         raise ValueError("thread_review_disable_first")
-    if name == STATUS_ENFORCEMENT and value == "off" and setting(conn, CLOSE_CHECK) != "off":
-        # The close check reads the counted messages.
+    if (name == STATUS_ENFORCEMENT and value == "off" and setting(conn, CLOSE_CHECK) != "off"
+            and conn.execute("SELECT 1 FROM kv WHERE k=?", (CLOSE_CHECK,)).fetchone()):
+        # Only a saved check or trial needs a separate stop. The default follows counting.
         raise ValueError("thread_close_check_disable_first")
     if name == LANE_OWNERSHIP and value == "on":
         from store_work_lanes import require_accountable_lane_census

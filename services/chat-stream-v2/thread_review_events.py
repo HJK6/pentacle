@@ -58,6 +58,11 @@ def initialize(conn):
         retry_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(thread_id,stream,generation,event_id,subject))""")
     # Keep native sends and activity on the same side of the crash boundary.
     # Nothing here calls another DB or sends a notice on the admission path.
+    # Upgrade the registry trigger once. A rename changes the displayed version,
+    # but supplies no new evidence for a failed review.
+    if conn.execute("""SELECT 1 FROM sqlite_master WHERE type='trigger'
+            AND name='v2_rolling_registry' AND sql NOT LIKE '%renamed%'""").fetchone():
+        conn.execute("DROP TRIGGER v2_rolling_registry")
     for reason, table, operation, select in (
         ("registry", "v2_thread_events", "INSERT", "SELECT NEW.thread_id"),
         ("opening", "v2_home_discussions", "INSERT", "SELECT NEW.thread_id"),
@@ -110,12 +115,16 @@ def initialize(conn):
             WHERE t.target_kind='lane' AND t.target_id=NEW.lane_id AND t.subject_kind='thread_event'
               AND t.retired_at IS NULL AND NEW.work_state IS NOT OLD.work_state"""),
     ):
+        retry = "retry_at=NULL,failures=0"
+        if reason == "registry":
+            retry = ("retry_at=CASE WHEN NEW.operation='renamed' THEN retry_at ELSE NULL END,"
+                     "failures=CASE WHEN NEW.operation='renamed' THEN failures ELSE 0 END")
         conn.execute(f"""CREATE TRIGGER IF NOT EXISTS v2_rolling_{reason} AFTER {operation} ON {table}
             WHEN (SELECT v FROM kv WHERE k='{tags.ROLLING}')='on'
             BEGIN
               INSERT INTO v2_thread_review_jobs(thread_id,reason)
               SELECT thread_id,'{reason}' FROM v2_threads WHERE thread_id IN ({select})
-              ON CONFLICT(thread_id) DO UPDATE SET version=version+1,reason=excluded.reason,dirty=1,retry_at=NULL,failures=0;
+              ON CONFLICT(thread_id) DO UPDATE SET version=version+1,reason=excluded.reason,dirty=1,{retry};
             END""")
 
 
@@ -196,9 +205,11 @@ def _sources_ready(conn, ledger):
 
 
 def _default_ready(conn, ledger):
+    from thread_delivery_resolver import desk_binding
+
     return (coverage.rolling_unset(conn) and ledger.composite_stream
             and all(tags.setting(conn, key) == "on" for key in tags.ROLLING_REQUIRES)
-            and _sources_ready(conn, ledger))
+            and desk_binding(conn, ledger.composite) is not None and _sources_ready(conn, ledger))
 
 
 def start_default(conn, ledger):

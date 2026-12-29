@@ -460,7 +460,7 @@ async def test_failed_read_backs_off_without_starving_next_thread(tmp_path, monk
         due = await command(h, "due", caller=h.desk)
         assert unproved in {item["thread_id"] for item in due["unknown"]}
         with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
-            await command(h, "finish", unproved)
+            await command(h, "finish", unproved, caller=h.desk)
         assert (await command(h, "show", unproved, caller=h.desk))["state"] == "open"
         # Move that job into its 60-second backoff before the independent
         # 30-second retry below. No hidden job or skipped queue entry.

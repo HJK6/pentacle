@@ -11,6 +11,7 @@ from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run
 from test_question_contract_d3 import _ask
 from test_report_cards_real_assets import _body
 from test_thread_direct import close_lead, install_transcript, prepare
+from test_thread_record import opened as desk_opened
 from test_thread_registry import OPERATOR, command, opened
 from test_thread_post_wire import grant
 import thread_tags as tags
@@ -31,7 +32,8 @@ async def setup(h, tmp_path, monkeypatch, *, enabled=True):
     if enabled:
         await enable(h, "on")
     async with services(h, tmp_path) as (notify, assets):
-        identity = await opened(h, "Publication")
+        # Review needs a proven public opening for the thread that owns the card.
+        identity = await desk_opened(h, "Publication")
         await command(h, "lead.set", identity, stream=SENDER)
         yield identity, notify, assets
 

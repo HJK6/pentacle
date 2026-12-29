@@ -42,6 +42,8 @@ async def pair(h, tmp_path, monkeypatch):
     """A with agent one and B with agent two, under fixed IDs."""
     ids = iter("abcdef0123456789")
     monkeypatch.setattr(thread_registry, "uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=next(ids) * 32)))
+    # This journey deliberately merges unfinished work and then splits it again.
+    await h.store.put(tags.CLOSE_CHECK, "off")
     await prepare(h)
     install_transcript(h, monkeypatch)
     h.composite.thread_ledger = h.ledger

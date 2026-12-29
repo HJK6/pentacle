@@ -313,7 +313,7 @@ def test_a_lane_goes_on_with_its_executor_and_the_desk(tmp_path, then):
     async def body(h):
         env = Env(h.store, h.composite, h.generation)
         await configure(h)
-        identity = await opened(h, "Release work")
+        identity = (await command(h, "open", title="Release work", caller=desk_auth(h)))["thread_id"]
         await lane_mode(h, "on")
         lane = (await env.adopt("stream:release", state="paused", lead=False, accountable_thread_id=identity))["lane"]
         result = await finish(h, identity, desk_auth(h))
@@ -346,8 +346,12 @@ def test_the_desk_settles_a_promise_of_a_finished_thread(tmp_path, monkeypatch):
     async def body(h):
         await start(h)
         kept = await post(h, "plan", owes="Send link", owes_due="+1h")
-        await finish(h, h.thread, desk_auth(h))
-        row, = (await h.composite.owed.request("list", {}, desk_auth(h)))["items"]
+        with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
+            await finish(h, h.thread, desk_auth(h))
+        await finish(h, h.thread, OPERATOR)
+        rows = (await h.composite.owed.request("list", {}, desk_auth(h)))["items"]
+        row, = [r for r in rows if r["owed_id"] == kept["owed_id"]]
+        assert len(rows) == 2 and "review" in await items(h)
         assert row["owed_id"] == kept["owed_id"] and row["due_at"] == kept["next_check_in"]
         shown = await h.composite.owed.request("show", {"owed_id": kept["owed_id"]}, desk_auth(h))
         assert shown["source_text"]
@@ -396,12 +400,18 @@ def test_the_desk_answers_an_idea_whose_planner_never_did(tmp_path, monkeypatch)
         identity = (await open_one("one"))["thread_id"]
         refusal = await publish(message="My own answer")
         assert refusal["error_code"] == "home_discussion_answer_required"
-        result = await finish(h, identity, dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A]))
-        assert result["state"] == "finished" and set(await items(h)) == {"home"}
+        with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
+            await finish(h, identity, seat(h, SEAT_A))
+        result = await finish(h, identity, OPERATOR)
+        assert result["state"] == "finished" and set(await items(h)) == {"home", "review"}
         look, = commands((await shown(h, seat(h, SEAT_A)))["home"]["command"])
         assert (look.dispatch_id, look.composite_stream_id) == (dispatch, h.composite.config.stream_id)
         assert (await publish(message="My own answer"))["event_id"]
         await h.composite.owed.tick()
+        assert set(await items(h)) == {"review"}
+        check, = commands((await shown(h, seat(h, SEAT_A)))["review"]["command"])
+        await h.composite.owed.request("close", dict(owed_id=check.owed_id, void=check.void,
+                                                     reason="Checked the original idea and the desk reply"), seat(h, SEAT_A))
         assert not await items(h)
 
     home(tmp_path, monkeypatch, check)
@@ -413,7 +423,7 @@ def test_a_message_on_its_way_is_waited_for_and_then_the_desk_has_it(tmp_path, m
 
     async def journey(h):
         await prepare(h)
-        identity = await opened(h, "Send")
+        identity = (await command(h, "open", title="Send", caller=seat(h, SEAT_A)))["thread_id"]
         await command(h, "lead.set", identity, stream=SEAT_B)
         found = [(identity, SEAT_B, "lost", [{"created_at": tags.timestamp()}])]
         monkeypatch.setattr("thread_native.unfiled_sends", lambda conn: iter(found))
