@@ -120,7 +120,8 @@ def test_protected_assistant_home(tmp_path, monkeypatch, mobile_first, enforce):
                     refused = await desk("assistant.classify", **decision, inputs={key: {"tags": ["idea"]}})
                     assert refused.get("error_code") == "assistant_classify_tags_invalid", refused
                     receipt = await desk("assistant.classify", **decision,
-                                         inputs={key: {"tags": ["thread:" + identity, "idea"]}})
+                                         inputs={key: {"tags": ["thread:" + identity, "idea"],
+                                                       "about_thread_ids": [], "answer": "leads"}})
                     assert receipt.get("status") == "committed", receipt
                 ack = dict(answer, request_id=answer["request_id"] + ":ack", publish_kind="status",
                            response_state="acknowledged", message="Checking")
@@ -216,6 +217,7 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
 
     async def journey(h):
         h.composite.thread_ledger, _ = await prepare(h)
+        await h.store.put(thread_tags.ENFORCE, "off")  # Pre-classification publication history.
         await enable(h)
         await cutoff(h)
         ordinary = await opened(h, "Ordinary work")
@@ -639,6 +641,7 @@ def test_old_home_link_keeps_its_assistant_anchor_and_distinct_history_cursor(tm
 
     async def journey(h):
         h.composite.thread_ledger, _ = await prepare(h)
+        await h.store.put(thread_tags.ENFORCE, "off")  # Pre-classification publication history.
         await enable(h)
         await cutoff(h)
         h.composite.dispatch = _landed

@@ -100,6 +100,7 @@ def test_peer_and_notice_turn_text_is_not_mirrored(sender_kind, wire):
 
 def test_turn_end_notifies_once_and_copied_ack_is_accepted():
     async def body(h):
+        await h.store.put("thread.first_reply_enforcement", "off")  # Direct publication contract.
         route = await h.route("unanswered")
         await h.dispatch_user(route, "unanswered-user")
         await h.ingest("ASSIST_TEXT", "done", "unanswered-final", final=True)
@@ -455,6 +456,7 @@ def test_batch_cannot_answer_a_desk_dispatch(monkeypatch):
     credential = '6a54b9a1-406f-4d5f-8ffb-818b703e6a56'
     monkeypatch.setattr(desk_stamp, 'load', lambda: {credential: 'test-desk'})
     async def body(h):
+        await h.store.put("thread.first_reply_enforcement", "off")  # Direct publication contract.
         await h.composite.accept_input({'message': 'desk relay', 'msg_id': 'batch-desk'},
                                        operator_principal='operator:' + credential)
         for _ in range(200):

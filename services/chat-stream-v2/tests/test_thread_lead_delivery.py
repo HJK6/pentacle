@@ -101,6 +101,9 @@ def test_only_the_first_set_counts(tmp_path, initial, method):
         before = await records(h), await copies(h)
         if initial == "a":
             assert [r["recipient_stream_id"] for r in before[1]] == [OTHER]
+        elif initial in {'ab', 'ba'}:
+            assert not before[0]
+            assert sorted(row['recipient_stream_id'] for row in before[1]) == sorted([OTHER, NEXT])
         else:
             assert before == ([], [])
         if method == "correct":

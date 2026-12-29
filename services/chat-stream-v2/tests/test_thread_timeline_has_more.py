@@ -105,6 +105,7 @@ def test_earlier_home_history_has_more(tmp_path, monkeypatch):
         h.composite.thread_ledger, _ = await prepare(h)
         await enable(h)
         await cutoff(h)
+        await h.store.put(thread_tags.ENFORCE, "off")  # Exchange from before classification.
         h.composite.dispatch = _landed
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
         async with clients(h, tmp_path) as devices, operator(h, devices[0][1]) as peer:

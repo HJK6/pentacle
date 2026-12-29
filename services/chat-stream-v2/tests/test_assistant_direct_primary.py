@@ -45,6 +45,7 @@ def test_mobile_shape_admission_receipts_and_exact_root_publication():
         store = Store(":memory:")
         store.start()
         try:
+            await store.put("thread.first_reply_enforcement", "off")  # Direct publish command.
             root = await store.open_session("fixture-root", "visible", provider="codex")
             generation = root["session_generation"]
             sent = []

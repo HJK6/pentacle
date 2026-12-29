@@ -115,6 +115,7 @@ def test_combined_acknowledgment_batches_and_leaves_finals_free(tmp_path):
     """One visible acknowledgment leaves every final key available."""
     with daemon(tmp_path) as (state, cli):
         enable_strict_tags(cli)
+        cli("thread-ledger", "setting", "set", "thread.first_reply_enforcement", "off", "--json")
         d1 = land(state, tmp_path, "I1")
         d2 = land(state, tmp_path, "I2")
 

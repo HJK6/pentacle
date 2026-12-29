@@ -373,6 +373,7 @@ def test_explicit_home_associations_and_correction(tmp_path, monkeypatch):
         await cutoff(h)
         await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
         await rpc(h, "setting.set", name="thread.first_reply_enforcement", value="on")
+        await rpc(h, "setting.set", name=thread_tags.HOME_ROUTE, value="off")  # Label-only history.
         first = await opened(h, "First")
         second = await opened(h, "Second")
 
@@ -508,6 +509,7 @@ def test_home_association_cli_migration_rotation_and_exact_retry(tmp_path, monke
         await cutoff(h)
         await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
         await rpc(h, "setting.set", name="thread.first_reply_enforcement", value="on")
+        await rpc(h, "setting.set", name=thread_tags.HOME_ROUTE, value="off")  # Label-only history.
         first = await opened(h, "First")
         second = await opened(h, "Second")
         third = await opened(h, "Private")
@@ -694,6 +696,7 @@ def test_home_multi_parent_keeps_independent_answer_label(tmp_path, monkeypatch)
         await cutoff(h)
         await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
         await rpc(h, "setting.set", name="thread.first_reply_enforcement", value="on")
+        await rpc(h, "setting.set", name=thread_tags.HOME_ROUTE, value="off")  # Label-only history.
         first = await opened(h, "First")
         second = await opened(h, "Second")
 
@@ -821,6 +824,7 @@ def test_home_origin_revocation_at_encoded_frame_delivery(tmp_path, monkeypatch,
         await cutoff(h)
         await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
         await rpc(h, "setting.set", name="thread.first_reply_enforcement", value="on")
+        await rpc(h, "setting.set", name=thread_tags.HOME_ROUTE, value="off")  # Label-only history.
         dest = await opened(h, "Destination")
 
         async def deliver(route):
