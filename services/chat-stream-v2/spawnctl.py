@@ -3336,7 +3336,9 @@ class SpawnCtl:
                     ),
                     prepared_qa=model_routing.admission(
                         msg, {**open_flds, "stream_id": f"{host}:{name}"}, prepared_qa),
-                    grant_reads=getattr(spec_binding, "grant_reads", None),
+                    # Check fresh grant decisions only for the binding actually opened.
+                    # A retained resume checks its source and prior rights via resumed_from.
+                    grant_reads=getattr(execution_binding, "grant_reads", None),
                     resumed_from=((f"{host}:{name}", resume_prior_row.get("session_generation"))
                                   if resume_prior_row is not None else None),
                     small_item_spec_id=small_claim,
