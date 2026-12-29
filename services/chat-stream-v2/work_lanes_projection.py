@@ -17,7 +17,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, NamedTuple
 
 import work_lane_updates
 from work_lane_progress import lane_state, lane_progress, seat_live, seat_working, working_spec_ids, member_status_behind
@@ -530,6 +530,17 @@ def frame_signature(frame: dict[str, Any]) -> str:
     return json.dumps(body, sort_keys=True, default=str)
 
 
+class _ItemMemo(NamedTuple):
+    store: Any
+    worker: Any
+    specs: Any
+    epoch: int
+    order: int
+    started: float
+    declarations: dict
+    guard: tuple
+
+
 class WorkLanesInventory:
     """Signature-deduped ``work_lanes.inventory`` emitter (sibling of ``InventoryEmitter``)."""
 
@@ -581,6 +592,7 @@ class WorkLanesInventory:
         self._running = specs is None
         self._epoch = 0
         self._index_lock = asyncio.Lock()
+        self._item_memo = None
         self._watcher_start: asyncio.Task[None] | None = None
         path = getattr(store, "path", None)
         root = getattr(specs, "memory_root", None)
@@ -589,6 +601,42 @@ class WorkLanesInventory:
             store.lane_publisher_root = publisher_root(root)
         self.worked = WorkedCache(Path(path).parent if path and path != ":memory:" else None,
                                   Path(root) / "work" if root else None, changed=self.request_emit)
+
+    async def observe_items(self, ids, *, view=None):
+        """Return only the identities checked, or True after a complete refresh."""
+        from store_work_index import observation_order
+        ids = frozenset(ids)
+        if not ids:
+            return ids
+        store, specs, epoch = self.store, self.specs, self._epoch
+        worker = getattr(store, "_thread", None)
+
+        def current():
+            return (self.store is store and self.specs is specs and epoch == self._epoch
+                    and getattr(store, "_thread", None) is worker)
+
+        for _ in range(2):
+            if not current():
+                raise RuntimeError("work_index_changed")
+            saved = self._item_memo
+            if (saved is None or saved.store is not store or saved.worker is not worker
+                    or saved.specs is not specs or saved.epoch != epoch or saved.order != store._full_read
+                    or time.monotonic() - saved.started >= 600):
+                break
+            order = observation_order()
+            scan = await asyncio.to_thread(specs.scan_work_items, ids, (saved.declarations, saved.guard), view)
+            if scan is None:
+                break
+            outcome = await store.observe_work_items(scan, order=order, full_read=saved.order,
+                                                     settle_s=self.settle_s, current=current)
+            if outcome == "applied" and current():
+                return ids
+            if outcome != "retry":
+                break
+        if not current():
+            raise RuntimeError("work_index_changed")
+        await self.observe_for_close()
+        return True
 
     async def refresh_for_close(self):
         """Wait through the reconcile pass this call requests, not later emit work."""
@@ -734,7 +782,16 @@ class WorkLanesInventory:
                 from lane_publication import scan_revision
                 root = getattr(store, "lane_publisher_root", None)
                 revision = await asyncio.to_thread(scan_revision, root) if root else None
+                from store_work_index import observation_order
+                order = observation_order()
+                guard = getattr(specs, "observation_guard", None)
+                before = await asyncio.to_thread(guard) if guard else None
                 scan = await asyncio.to_thread(specs.scan_work_observations)
+                memo = None
+                if before and scan.get("available") and before == await asyncio.to_thread(guard):
+                    declarations = await asyncio.to_thread(specs.observation_declarations)
+                    memo = _ItemMemo(store, worker, specs, epoch, order, started, declarations, before)
+                scan = dict(scan, _read_order=order)
                 if root and revision and revision == await asyncio.to_thread(scan_revision, root):
                     scan["publisher_revision"] = revision
                 log.info("work index phase=worktree_sweep duration_s=%.6f", time.monotonic() - started)
@@ -744,7 +801,14 @@ class WorkLanesInventory:
                         or worker is not getattr(store, "_thread", None)):
                     return
                 started = time.monotonic()
-                await store.reconcile_work_observations(scan, settle_s=self.settle_s, sweep=sweep)
+                result = await store.reconcile_work_observations(scan, settle_s=self.settle_s, sweep=sweep)
+                if result and result.get("skipped"):
+                    self._index_dirty = True
+                if (result and not result.get("stale_scan") and epoch == self._epoch
+                        and store is self.store and specs is self.specs and worker is getattr(store, "_thread", None)):
+                    self._item_memo = memo
+                    if guard:
+                        specs._observed_declarations = memo.declarations if memo else {}
                 log.info("work index phase=work_observation_apply duration_s=%.6f", time.monotonic() - started)
             except BaseException:
                 self._index_dirty = True
@@ -792,6 +856,7 @@ class WorkLanesInventory:
         self._running = False
         await self.worked.stop()
         self._epoch += 1
+        self._item_memo = None
         tasks = [task for task in (self._periodic, self._task) if task is not None]
         for task in tasks:
             task.cancel()
