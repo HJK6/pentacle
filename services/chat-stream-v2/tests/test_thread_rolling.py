@@ -94,7 +94,7 @@ async def test_review_refresh_keeps_home_labels(tmp_path, monkeypatch):
         await reviewed(h, h.desk, review={"kind": "open", "reason": "Waiting for a reply."})
         await events.drain(h.ledger)
         refresh = dict(type="assistant.thread_origins.changed", stream_id=h.ledger.composite_stream, refresh_only=True)
-        assert origin_notices(h) == [refresh, refresh]
+        assert origin_notices(h) == [refresh, dict(refresh, list_only=True)]
 
 
 @pytest.mark.asyncio
