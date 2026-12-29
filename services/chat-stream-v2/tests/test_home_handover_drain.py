@@ -292,3 +292,66 @@ def test_fanout_failure_does_not_reopen_committed_answer(tmp_path, monkeypatch):
         assert [part["event_id"] for part in parts] == attempted
         assert not await notices(h)
     journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("sibling", [False, True])
+def test_proven_opening_loses_planner_before_registration(tmp_path, monkeypatch, sibling):
+    from test_home_idea_chat import CODEX, planner
+
+    async def body(h, client):
+        h.planner_provider = "codex"
+        await rpc(h, "setting.set", name=handover.tags.PLANNER, value=CODEX)
+        pane = planner(h, tmp_path, monkeypatch)
+        places = [{"new": "Travel"}]
+        if sibling:
+            await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+            places.append(h.thread)
+        row, own = await say(h, client, "opening")
+        await classify(h, row, own, {"places": places})
+
+        def interrupt(*args):
+            raise RuntimeError("registration unavailable")
+
+        with monkeypatch.context() as scope:
+            scope.setattr(handover.discussion, "_expose", interrupt)
+            await pump(h)
+        item, = await query(h, "SELECT * FROM v2_home_discussions WHERE input_id='opening'")
+        assert item["claimed_at"] and not item["receipt_id"] and not item["thread_id"]
+        target = item["target"]
+        assert h.inputs_at(target) == pane.created == 1
+        host, name = target.split(":", 1)
+        await h.store.update_session(host, name, status="closed", closed_at=handover.tags.timestamp(),
+                                     pane_status="pane_dead")
+        before, parts = await mark(h, "opening")
+        due = handover.deadline(before)
+        await handover.drain(h.ledger, now=due - 1)
+        assert not await notices(h)
+        assert (await mark(h, "opening"))[1] == parts
+        with monkeypatch.context() as scope:
+            seat = handover.discussion._seat_conn
+            scope.setattr(handover.discussion, "_seat_conn",
+                          lambda c, name: None if name == target else seat(c, name))
+            await handover.drain(h.ledger, now=due)
+            assert (await mark(h, "opening"))[1] == parts
+            assert not await notices(h)
+        await handover.drain(h.ledger, now=due)
+        saved, after = await mark(h, "opening")
+        assert (after[0]["state"], after[0]["reason"]) == ("returned", "lead_unreachable")
+        if sibling:
+            assert saved["state"] == "forwarding" and after[1] == parts[1]
+            assert after[1]["state"] == "landed" and not await notices(h)
+            await native_event(h, SEAT_B, "Yes", "assistant", "first")
+            await ThreadLedgerFiling(h.ledger).tick()
+        for offset in (1, 2):
+            await handover.drain(h.ledger, now=due + offset)
+        saved, final = await mark(h, "opening")
+        assert saved["state"] == "returned" and final[0] == after[0]
+        if sibling:
+            assert final[1]["state"] == "answered" and h.inputs_at(SEAT_B) == 1
+        assert pane.created == h.inputs_at(target) == 1
+        notice, = await notices(h)
+        assert "lead_unreachable" in notice["body"]
+        warning, = await warnings(h)
+        command = "agent-orch thread-ledger thread take-back opening --reason lead_unreachable"
+        assert (command in warning["body"].splitlines()) == (not sibling)
+    journey_of(tmp_path, monkeypatch, body)

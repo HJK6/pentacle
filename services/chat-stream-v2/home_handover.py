@@ -6,6 +6,7 @@ native answer memberships. No turn, elapsed time or text match proves an answer.
 import hashlib
 import json
 import logging
+import shlex
 import time
 
 from retention import RetentionError
@@ -473,6 +474,9 @@ def _defer(conn, ledger, key, now):
     notice = "home-handover-deferred:" + route["dispatch_id"]
     body = (f"Thread handover pending for dispatch {route['dispatch_id']}. "
             "The service will check again. Do not resend or answer on the lead's behalf.")
+    if (len(parts) == 1 and parts[0]["new"] and parts[0]["state"] == "sending"
+            and active(conn, stream, key) and "\n" not in key and "\r" not in key):
+        body += f"\nagent-orch thread-ledger thread take-back {shlex.quote(key)} --reason lead_unreachable"
     routing._insert_outbound_notice_conn(
         conn, notice_id=notice, kind="assistant_filing_deferred", dedupe_key=notice,
         recipient_stream_id=desk["stream_id"], tell_id=notice, body=ensure_notice_marker(notice, body),
@@ -529,6 +533,12 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
         elif (part["new"] and (delivery_expired or failed == part["request_id"])
               and (opening := discussion._opening(conn, stream, key)) and opening["claimed_at"]
               and discussion._confirmed(conn, opening)):
+            seat = discussion._seat_conn(conn, opening["target"])
+            if (delivery_expired and seat and seat["session_generation"] == opening["target_generation"]
+                    and seat["created_at"] == opening["birth"] and seat["status"] == "closed"
+                    and seat["closed_at"] and not opening["receipt_id"]):
+                _stop(conn, stream, key, part, "lead_unreachable")
+                continue
             if failed == part["request_id"]:
                 # Registration failed after proven input. Defer to a later pass.
                 raise RuntimeError("home_discussion_registration_pending")
