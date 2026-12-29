@@ -1490,11 +1490,32 @@ class WindowSchedule:
             }
         else:
             try:
-                if saved_routing is not None:
-                    await self.store.read_feature(lambda conn: routing_schedule.schedule_dispatch(
-                        conn, spawn_msg, schedule["target_host"], recheck=True))
-                gate = getattr(self.spawnctl, "thread_gate", None) if spawn_msg.get("handoff") else None
-                response = (gate and await gate.planned(spawn_msg)) or await self.spawnctl.spawn(spawn_msg, self.local_host)
+                # Keep the dispatch claim and key. Only a local check that explicitly
+                # made no commitment can get a second attempt in this firing pass.
+                for attempt in range(2):
+                    if saved_routing is not None:
+                        await self.store.read_feature(lambda conn: routing_schedule.schedule_dispatch(
+                            conn, spawn_msg, schedule["target_host"], recheck=True))
+                    gate = getattr(self.spawnctl, "thread_gate", None) if spawn_msg.get("handoff") else None
+                    if gate and (response := await gate.planned(spawn_msg)):
+                        break
+                    try:
+                        response = await self.spawnctl.spawn(spawn_msg, self.local_host)
+                        break
+                    except VerbError as busy:
+                        if (attempt or schedule.get("owner_service_actor") == RECURRING_OWNER
+                                or busy.code != "account_pool_busy" or busy.extra.get("retryable") is not True
+                                or busy.extra.get("action_committed") is not False):
+                            raise
+                        if await self.store.read_feature(lambda c: schedule_holds(c, schedule, held_specs(c))):
+                            raise
+                        if schedule.get("account") is not None:
+                            if _decode(schedule.get("account_owner_json"), {}).get("kind") == "front_desk":
+                                owner_current = await self.store.submit(self._front_desk_owner_current_tx)
+                            else:
+                                owner_current = await self._account_owner_current(schedule)
+                            if not owner_current:
+                                raise VerbError("stale_owner_generation") from None
             except VerbError as exc:
                 response = {"type": "spawn.error", "error_code": exc.code, **getattr(exc, "extra", {})}
                 if spawn_msg.get("provider") == "cursor" and exc.code in REFUSALS:

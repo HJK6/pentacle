@@ -265,8 +265,9 @@ def _state_conn(conn) -> dict:
 
 
 
-def index_status_conn(conn) -> dict:
-    state = _state_conn(conn)
+def index_status_conn(conn, *, state=None) -> dict:
+    if state is None:
+        state = _state_conn(conn)
     result = {key: state.get(key) for key in INDEX_FIELDS}
     if result.get("error") is None:
         if any(record.get("quality") != "fresh" for record in state.get("goal_observations", {}).values()):
