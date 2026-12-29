@@ -204,28 +204,28 @@ def lane_work_status(goals: dict, members: list[dict], index_available: bool) ->
     return 'finished'
 
 
-def _moving(member, moving_ids):
-    if moving_ids is None:
-        return _status(member) in MOVING
-    return member['spec_id'] in moving_ids
+def _moving(member, attended_ids):
+    """Started work is moving with or without a lead; analysis needs a seat when seats are known."""
+    status = _status(member)
+    return status in MOVING and (status != 'analysis' or attended_ids is None or member['spec_id'] in attended_ids)
 
 
-def goal_class(members: list[dict], working_ids: set[str], moving_ids=None) -> str:
+def goal_class(members: list[dict], working_ids: set[str], attended_ids=None) -> str:
     """One of done/working/moving/blocked/queued as d/w/m/b/q, in that order."""
     counted = [member for member in members if _status(member) != 'deprecated']
     if counted and all(_status(member) == 'completed' for member in counted):
         return 'd'
     if any(_status(member) != 'completed' and member['spec_id'] in working_ids for member in counted):
         return 'w'
-    if any(_moving(member, moving_ids) for member in counted):
+    if any(_moving(member, attended_ids) for member in counted):
         return 'm'
     return 'b' if any(_status(member) == 'blocked' for member in counted) else 'q'
 
 
-def goal_view_class(members: list[dict], working_ids: set[str], moving_ids=None, waits=None) -> str:
+def goal_view_class(members: list[dict], working_ids: set[str], attended_ids=None, waits=None) -> str:
     """goal_class for updated readers: a valid wait is never a blocker, and an all-waiting goal is 'x'."""
     waits = waits or {}
-    letter = goal_class(members, working_ids, moving_ids)
+    letter = goal_class(members, working_ids, attended_ids)
     if letter not in 'bq':
         return letter
     unfinished = [member for member in members if _status(member) not in ('completed', 'deprecated')]
@@ -246,7 +246,7 @@ def _instant(stamp):
     return datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
 
 
-def goal_detail(members: list[dict], working: bool, moving_ids=None, waits=None) -> dict:
+def goal_detail(members: list[dict], working: bool, attended_ids=None, waits=None) -> dict:
     """Detail-only goal facts over the goal's full membership."""
     counted = [member for member in members if _status(member) != 'deprecated']
     # The same open, non-exempt population aggregate_members uses for the lane.
@@ -255,7 +255,7 @@ def goal_detail(members: list[dict], working: bool, moving_ids=None, waits=None)
     known = population and all(member.get('estimate') is not None
                                and member.get('observation', {}).get('quality') == 'fresh' for member in population)
     stamps = [member['_progress_at'] for member in members if member.get('_progress_at')]
-    return {'moving': sum(_moving(member, moving_ids) for member in counted),
+    return {'moving': sum(_moving(member, attended_ids) for member in counted),
             'blocked': sum(_status(member) == 'blocked' for member in counted), 'working': working,
             **({'waiting': sum(member['spec_id'] in waits for member in counted)} if waits else {}),
             'left_h': min(round(sum(member['estimate']['median'] for member in population), 1), 99999.9) if known else None,
@@ -282,7 +282,7 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
     parked_goals = set()
     members = lane.get('_members') or []
     working_ids = lane.get('_working_specs') or set()
-    moving_ids = lane.get('_moving_specs')
+    attended_ids = lane.get('_attended_specs')
     waits = lane.get('_waits') or {}
     for identity, record in sorted((lane.get('_goals') or {}).items()):
         facts = record['facts']
@@ -291,12 +291,12 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
             raise ValueError('work_goal_id_collision')
         seen.add(wire_id)
         owned = [member for member in members if member.get('goal_id') == wire_id]
-        classes[wire_id] = goal_class(owned, working_ids, moving_ids)
-        views[wire_id] = goal_view_class(owned, working_ids, moving_ids, waits)
+        classes[wire_id] = goal_class(owned, working_ids, attended_ids)
+        views[wire_id] = goal_view_class(owned, working_ids, attended_ids, waits)
         waits_by_goal[wire_id] = goal_wait(owned, waits)
         if 'parked_at' in facts:
             parked_goals.add(wire_id)
-        detail = (goal_detail(owned, classes[wire_id] == 'w', moving_ids, waits)
+        detail = (goal_detail(owned, classes[wire_id] == 'w', attended_ids, waits)
                   if all_goals or '_updates' in lane else {})
         if '_updates' in lane:
             if not all_goals:
@@ -353,15 +353,15 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
     if waits:
         result['goal_view_road'] = ''.join(views[goal['goal_id']] for goal in sorted(goals, key=view_order))
     legacy = [member for member in members if not member.get('goal_id') and _status(member) != 'deprecated']
-    default = goal_class(legacy, working_ids, moving_ids) if legacy else None
-    default_view = goal_view_class(legacy, working_ids, moving_ids, waits) if legacy else None
+    default = goal_class(legacy, working_ids, attended_ids) if legacy else None
+    default_view = goal_view_class(legacy, working_ids, attended_ids, waits) if legacy else None
     if legacy:
         # Detail facts read every unplaced member; goal_detail leaves deprecated ones out of its counts.
         unplaced = [member for member in members if not member.get('goal_id')]
         default_wait = goal_wait(legacy, waits)
         result['default_goal'] = {**goal_progress(legacy, certain=lane.get('_work_index_available', False)),
                                   **({'wait': default_wait} if default_wait else {}),
-                                  **(goal_detail(unplaced, default == 'w', moving_ids, waits) if all_goals else {})}
+                                  **(goal_detail(unplaced, default == 'w', attended_ids, waits) if all_goals else {})}
     letters = [classes[goal['goal_id']] for goal in goals] + ([default] if default else [])
     # Working goals count as moving.
     result['goal_classes'] = ''.join(classes[goal['goal_id']] for goal in selected) + (default or '-')

@@ -41,6 +41,7 @@ from memory_frontmatter import (
     validate_frontmatter,
 )
 from strict_memory_loader import StrictLoaderError
+from acceptance import explain, judge, parse_acceptance, visible_lines
 
 
 SCHEMA_PATH = ROOT / "schema" / "document.schema.json"
@@ -84,32 +85,11 @@ RETRO_LINT_WARN_START = date(2026, 7, 18)
 RETRO_LINT_ERROR_START = date(2026, 7, 25)
 # Markdown allows up to 3 leading spaces before an ATX heading.
 _RETRO_HEADER_RE = re.compile(r"^ {0,3}##\s+Retro\b")
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
 def _has_retro_header(text: str) -> bool:
-    """True iff the doc has a real ## Retro heading outside fenced code blocks.
-
-    CommonMark closure rules: a fence closes only on the same character with
-    at least the opener's run length and nothing but that run on the line.
-    """
-    fence_char = None
-    fence_len = 0
-    for line in text.splitlines():
-        if fence_char is None:
-            m = _FENCE_OPEN_RE.match(line)
-            # CommonMark: a backtick opener's info string may not contain a
-            # backtick; such a line is ordinary text, not a fence opener.
-            if m and not (m.group(1)[0] == "`" and "`" in line[m.end():]):
-                fence_char = m.group(1)[0]
-                fence_len = len(m.group(1))
-                continue
-            if _RETRO_HEADER_RE.match(line):
-                return True
-        elif re.match(rf"^ {{0,3}}{fence_char}{{{fence_len},}}\s*$", line):
-            fence_char = None
-            fence_len = 0
-    return False
+    """True iff the doc has a real ## Retro heading outside fenced code blocks."""
+    return any(_RETRO_HEADER_RE.match(line) for line in visible_lines(text))
 
 
 def _check_nexus_domains(docs: dict) -> list[str]:
@@ -304,6 +284,33 @@ def _check_retro_lint(docs: dict, root: Path = ROOT) -> tuple[list, list]:
     return errors, warnings
 
 
+def _check_acceptance_lint(docs: dict, root: Path = ROOT, listed: bool = False) -> tuple[list, list]:
+    """A completed spec has every acceptance check resolved (see acceptance.py).
+
+    Where the rule does not hold, for older records or while it is off, one
+    warning gives their number; `listed` names them.
+    """
+    errors, old = [], []
+    for doc_id, doc in docs.items():
+        parts = doc["path"].split("/")
+        if len(parts) < 4 or parts[:2] != ["work", "completed"] or parts[-1] != "spec.md":
+            continue
+        try:
+            text = (root / doc["path"]).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        found, earlier = judge(text, doc["metadata"].get("completed_at"))
+        if found:
+            errors.append(explain(doc_id, found))
+        if earlier:
+            old.append(explain(doc_id, earlier))
+    warnings = []
+    if old:
+        warnings.append(f"{len(old)} completed item(s) outside the rule have unresolved acceptance checks; "
+                        "they stay as they are. List them with --list-unresolved.")
+    return errors, warnings + (old if listed else [])
+
+
 def _check_live_work_folder_shape(
     root: Path = ROOT,
     live_statuses: set | None = None,
@@ -397,13 +404,14 @@ def _check_live_work_item_name_uniqueness(root: Path = ROOT, live_statuses: set 
 
 
 def _acceptance_counts(path: Path) -> tuple[int, int]:
+    """Resolved and unresolved checks."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return 0, 0
-    checked = len(re.findall(r"(?m)^\s*-\s*\[[xX]\]\s+", text))
-    unchecked = len(re.findall(r"(?m)^\s*-\s*\[\s\]\s+", text))
-    return checked, unchecked
+    counts = parse_acceptance(text)["counts"] or {"passed": 0, "waived": 0, "total": 0}
+    resolved = counts["passed"] + counts["waived"]
+    return resolved, counts["total"] - resolved
 
 
 def _parse_frontmatter_date(value) -> date | None:
@@ -434,7 +442,7 @@ def _check_stale_in_progress_lint(docs: dict, root: Path = ROOT, stale_days: int
                 hints.append(f"updated_at stale by {age}d")
         checked, unchecked = _acceptance_counts(root / rel_path)
         if unchecked > 0 and checked == 0:
-            hints.append(f"all AC unchecked ({unchecked})")
+            hints.append(f"no acceptance check resolved ({unchecked})")
         if hints:
             warnings.append(f"{doc_id}: stale in_progress lint: {', '.join(hints)}; likely disposition needed")
     return warnings
@@ -605,6 +613,10 @@ def main(argv=None) -> int:
         "--source-only", action="store_true",
         help="Validate source documents without requiring regenerated catalogs",
     )
+    parser.add_argument(
+        "--list-unresolved", action="store_true",
+        help="Name the completed items outside the rule whose acceptance checks are not resolved",
+    )
     args = parser.parse_args(argv)
 
     # Load and validate the schema itself first
@@ -691,6 +703,9 @@ def main(argv=None) -> int:
     retro_errors, retro_warnings = _check_retro_lint(docs)
     errors.extend(retro_errors)
     warnings.extend(retro_warnings)
+    check_errors, check_warnings = _check_acceptance_lint(docs, listed=args.list_unresolved)
+    errors.extend(check_errors)
+    warnings.extend(check_warnings)
     shape_errors, shape_warnings = _check_live_work_folder_shape(ROOT, live_statuses)
     errors.extend(shape_errors)
     warnings.extend(shape_warnings)

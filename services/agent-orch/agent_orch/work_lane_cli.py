@@ -149,7 +149,7 @@ def _print_members(members):
         for field in FIELDS:
             if member.get(field.wire_key):
                 print(f"      {field.label}: {member[field.wire_key]}")
-        for key in ("worked", "lead_seat", "criteria", "transitions", "checkpoint_state", "checkpoint_deficiencies",
+        for key in ("worked", "lead_seat", "checks", "criteria", "transitions", "checkpoint_state", "checkpoint_deficiencies",
                     "checkpoint_changed_at", "checkpoint_first_observed_at", "goal_text",
                     "progress_at", "summary_line", "estimate_first", "unblocks", "recent"):
             if key in member:
