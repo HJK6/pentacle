@@ -576,8 +576,8 @@ def evaluate(conn, ledger, row, now):
         # A finished planner turn needs placement while the main-chat copy
         # is pending. It grants no other review, staffing or close authority.
         reason = None
-        if visible(conn, ledger, identity, placement=True) and review.missing_basics(
-                conn, identity, status._history(conn, identity)[0], review._record(conn, identity)):
+        if visible(conn, ledger, identity, placement=True) and review.reader_missing(
+                conn, ledger, identity, binding(conn, ledger)[0], status._history(conn, identity)[0]):
             reason = "unplaced"
         conn.execute("""UPDATE v2_thread_review_jobs SET dirty=0,reason=?,deadline=NULL,quiet_due=NULL,recap_due=NULL,
             waiting_for_idle=0,suggestion=NULL

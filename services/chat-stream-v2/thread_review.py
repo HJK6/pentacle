@@ -62,7 +62,7 @@ def _unplaced(record, seen):
     return missing if missing or max(point["statement"] for point in filed) > last else None
 
 
-def missing_basics(conn, identity, history, record, seen=()):
+def missing_basics(conn, identity, history, record, seen):
     """Thread placement is independent of the list of individual points to review."""
     from store_work_lanes import open_accountable_lane_conn
     from thread_leads import current_lead
@@ -77,6 +77,11 @@ def missing_basics(conn, identity, history, record, seen=()):
             or record and any(place["kind"] == "spec" for place in json.loads(record["places_json"]))):
         missing.append("home")
     return missing
+
+
+def reader_missing(conn, ledger, identity, actor, history):
+    seen = points.visible(conn, ledger, identity, actor, history, strict=True)
+    return missing_basics(conn, identity, history, _record(conn, identity), seen)
 
 
 def answered(conn, identity):
@@ -403,13 +408,13 @@ def _due(conn, ledger, actor, now):
             if known and not kept:
                 item["operator_last_at"], known, item["reason"] = _left(
                     conn, ledger, identity, actor, record, started, now)
+            if (not item["reason"] and enforcement.enabled(conn) and answered(conn, identity)
+                    and reader_missing(conn, ledger, identity, actor, _history(conn, identity)[0])):
+                item["reason"] = "unplaced"
         except enforcement.SOURCE_ERRORS:
             known = False
         if not kept and record and record["next_check"] and tags.instant(record["next_check"]) <= now:
             item["reason"] = "next_check"
-        if (not item["reason"] and enforcement.enabled(conn) and answered(conn, identity)
-                and missing_basics(conn, identity, _history(conn, identity)[0], record)):
-            item["reason"] = "unplaced"
         if item["reason"]:
             threads.append(item)
         elif not known:

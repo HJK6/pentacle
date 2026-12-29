@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager, closing
 import pytest
 
 from _shared.notifications_store import NotificationStore
+from outbound_notices import OutboundNoticeQueue
 import thread_review_events as events
 import thread_status_reminders as reminders
 import thread_tags as tags
@@ -52,6 +53,29 @@ async def test_desk_opening_without_operator_input(tmp_path, input_kind):
         assert "no saved objective" in notice["body"]
         assert await h.store.submit(lambda c: reminders.notice_current(c, h.ledger, notice, *h.source))
         await turn(h, "Another handoff", "TELL")
+        refreshed, = await notice_rows(h)
+        assert refreshed["notice_id"] == notice["notice_id"]
+        assert await h.store.read_feature(
+            lambda c: reminders.notice_current(c, h.ledger, refreshed, *h.source), slow=True)
+        received = []
+
+        class Transport:
+            async def tell(self, message):
+                delivery = dict(to_stream_id=message["to_stream_id"],
+                                notification_answer_generation=message["_notification_answer_generation"])
+                await h.ledger.write(lambda c: message["_thread_work_check"](
+                    c, message["_outbound_notice_id"], delivery))
+                received.append(message["_outbound_notice_id"])
+                return {"delivery_status": "delivered"}
+
+        queue = OutboundNoticeQueue(h.store, Transport())
+        queue.thread_ledger = h.ledger
+        assert await queue.deliver_now(notice["notice_id"])
+        sent, = await notice_rows(h)
+        await turn(h, "After delivery", "TELL")
+        assert await notice_rows(h) == [sent]
+        assert not await queue.deliver_now(notice["notice_id"])
+        assert received == [notice["notice_id"]]
         await reviewed(h, desk)
         due = await command(h, "due", caller=desk)
         assert any(item["thread_id"] == h.thread and item["obligations"]["placement_required"]
@@ -116,3 +140,39 @@ def test_first_answer_during_main_chat_handoff(tmp_path, monkeypatch):
             assert (await publish(message="Wrong answer"))["error_code"] == "home_discussion_answer_required"
 
     home(tmp_path, monkeypatch, journey, status=True)
+
+
+@pytest.mark.asyncio
+async def test_due_uses_only_visible_lane_point_as_home(tmp_path):
+    from test_thread_points import ready, untag
+    from test_thread_review import LANE
+
+    async with daemon(tmp_path) as h:
+        desk = await ready(h)
+        source = await input_source(h, "moved")
+        await update(h, "place", [dict(kind="decision", choice="Blue", source=source,
+                                        home=dict(kind="lane", id=LANE))])
+        await reviewed(h, desk)
+        await turn(h, "Desk handoff", "TELL")
+        assert (await read(h, caller=desk))["placed"]
+        due = await command(h, "due", caller=desk)
+        assert h.thread not in {item["thread_id"] for item in due["threads"]}
+        await untag(h, "moved")
+        assert (await read(h, caller=desk))["unplaced"] == ["home"]
+        due = await command(h, "due", caller=desk)
+        assert h.thread in {item["thread_id"] for item in due["threads"] if item["reason"] == "unplaced"}
+
+
+@pytest.mark.asyncio
+async def test_attempted_objective_is_never_refreshed(tmp_path):
+    async with opening(tmp_path) as (h, desk):
+        await turn(h, "First", "TELL")
+        notice, = await notice_rows(h)
+
+        def attempted(conn):
+            with conn:
+                conn.execute("UPDATE v2_outbound_notices SET attempts=1 WHERE notice_id=?", (notice["notice_id"],))
+
+        await h.store.submit(attempted)
+        await turn(h, "Second", "TELL")
+        assert await notice_rows(h) == [{**notice, "attempts": 1}]

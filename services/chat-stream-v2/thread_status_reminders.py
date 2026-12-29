@@ -362,10 +362,22 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
     from thread_review_events import enabled
     rolling = enabled(conn)
     fresh = {}
-    extend = None
-    objective = (not boundary.get("quiet") and not any(fact["kind"] == "objective" for fact in history)
-                 and not conn.execute("""SELECT 1 FROM v2_thread_remaining_claims
-                     WHERE thread_id=? AND change_key='objective'""", (identity,)).fetchone())
+    claimed = remaining.claims(conn, identity)
+
+    def untouched(key):
+        if key not in claimed:
+            return None
+        row = conn.execute("""SELECT n.* FROM v2_outbound_notices n
+            WHERE n.notice_id=? AND n.recipient_stream_id=? AND n.attempts=0
+            AND n.delivered_at IS NULL AND n.lease_owner IS NULL AND n.terminal_at IS NULL
+            AND NOT EXISTS(SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=n.tell_id)""",
+            (claimed[key], stream)).fetchone()
+        if row and json.loads(row["metadata"])["root_generation"] == generation:
+            return row
+
+    missing = not boundary.get("quiet") and not any(fact["kind"] == "objective" for fact in history)
+    extend = untouched("objective") if missing else None
+    objective = missing and ("objective" not in claimed or extend is not None)
     if rolling:
         if remaining.paused(conn, ledger, identity, placement=objective) or remaining.working(ledger, stream):
             return
@@ -373,22 +385,12 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
         gaps = remaining.gaps(conn, ledger, identity, stream, history)
         if not boundary.get("quiet") and not gaps:
             gaps = thread_discussion.uncovered(conn, ledger, identity, stream, history)
-        claimed = remaining.claims(conn, identity)
+        # A later turn can renew proofs only until the first delivery attempt.
         for group in gaps.keys() & claimed.keys():
-            if not group.startswith("exchange:"):
-                continue
-            # A newer turn can supersede an unattempted notice before dispatch.
-            # Keep the one claim and refresh its proofs in the same transaction.
-            old = conn.execute("""SELECT n.* FROM v2_outbound_notices n
-                WHERE n.notice_id=? AND n.recipient_stream_id=? AND n.attempts=0
-                AND n.delivered_at IS NULL AND n.lease_owner IS NULL AND n.terminal_at IS NULL
-                AND NOT EXISTS(SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=n.tell_id)""",
-                (claimed[group], stream)).fetchone()
-            if old and json.loads(old["metadata"])["root_generation"] == generation:
-                extend = old
-                del claimed[group]
+            if group.startswith("exchange:") and not extend:
+                extend = untouched(group)
         fresh = {key: source for key, source in gaps.items() if key not in claimed}
-    if not items and not fresh and not objective:
+    if not items and not fresh and not objective and extend is None:
         return
     from outbound_notices import ensure_notice_marker
     from store_routing import _insert_outbound_notice_conn, _outbound_notice_digest
@@ -414,7 +416,8 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
     if existing:
         # An explicit final can occur during the same native turn as another
         # final. Combine only while no recipient input can have started.
-        if (existing["attempts"] or existing["lease_owner"] or existing["delivered_at"] or existing["terminal_at"]):
+        if (existing["attempts"] or existing["lease_owner"] or existing["delivered_at"] or existing["terminal_at"]
+                or conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (existing["tell_id"],)).fetchone()):
             return
         notice_id = existing["notice_id"]
         previous = json.loads(existing["metadata"])
@@ -446,10 +449,10 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
                  f"{item['source']['subject_id']}: {item['missing_action']}" for item in items]
         message = (f"Thread {identity}: finish the missing status coverage.\n"
                    f"agent-orch thread-ledger thread status {identity} --json\n" + "\n".join(lines))
-    if objective:
+    if objective and "objective" not in claimed:
         conn.execute("INSERT INTO v2_thread_remaining_claims(thread_id,change_key,notice_id) VALUES (?,?,?)",
                      (identity, "objective", notice_id))
-    if objective or existing and previous.get("objective"):
+    if objective and claimed.get("objective", notice_id) == notice_id:
         metadata["objective"] = True
         message += ("\nThis thread has no saved objective yet. Save it and any open checks with\n"
                     f"agent-orch thread-ledger thread update {identity} --key initial --json < changes.json")
@@ -554,7 +557,7 @@ async def turn_ended(ledger, stream, generation, observed_start, observed_end, *
                 items = []
             if not _native_final_current(conn, identity, stream, generation, final):
                 return
-            if rolling and (items or not old and review.missing_basics(conn, identity, history, review._record(conn, identity))):
+            if rolling and (items or not old and review.reader_missing(conn, ledger, identity, stream, history)):
                 changed(conn, identity, "final" if items else "unplaced")
             if items is None:
                 return
