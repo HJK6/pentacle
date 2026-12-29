@@ -1,7 +1,7 @@
 # Thread commands and protocol
 
 To start a conversation, follow [Threads](../thread-ledger.md).
-To enable automatic discussions, see [assistant setup](../assistant.md#supplying-assistant-guidelines).
+To check automatic thread routing, see [assistant setup](../assistant.md#supplying-assistant-guidelines).
 
 | Task | Reference |
 | --- | --- |
@@ -1287,7 +1287,6 @@ leads and independent spawn commands alone.
 ```sh
 agent-orch spawn --thread <thread-id> ...
 agent-orch spawn --no-thread "<reason>" ...
-agent-orch thread-ledger setting set thread.start.require.mode on
 agent-orch thread-ledger audit --since <timestamp>
 ```
 
@@ -1933,7 +1932,7 @@ the pass and cannot be reclaimed with `assistant classify --correct`.
 
 Use repeatable `--tag` with `assistant publish`, `send-file`, `send-image`,
 `send-design-link` and `send-dashboard-link`. Use `goal:<epic-id>` for a goal's work or `lane:<lane-id>`
-for work about a lane. A lane can stand alone. When enabled, `management`
+for work about a lane. A lane can stand alone. `management`
 means assistant or fleet operations, `idea` means a new idea without a lane,
 and `issue` means an operator-reported problem with a product or delivered
 work. These three tags take no ID and can join other tags. Follow-up messages
@@ -1943,7 +1942,7 @@ The current lead and desk can use [send-design-link --thread](../../services/age
 to post a verified Design preview directly in an open thread. The daemon files
 the publication to that exact thread.
 
-When enabled, `general_question` stands alone for a knowledge question
+`general_question` stands alone for a knowledge question
 unrelated to existing work. It takes no ID. A question about work keeps
 that work's tags.
 

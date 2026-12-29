@@ -300,4 +300,4 @@ daemon for a group above 16 inputs across restart, an acknowledgment recovered
 once with links, partial finals, a concurrent arrival, a ledger outage and one
 synthetic result delivered to the bound desk.
 
-This source change does not enable the switch, create or change a live reminder or setting, publish guidelines, migrate live records or authorize deployment. The new tables are created empty on start. Rollback leaves the additive table unread and preserves all existing row shapes; disabling the switch removes its sole new mandatory-field refusal.
+The optional [work links](#legacy-work-links) setting controls the extra fields for classified promises. Turning it off leaves existing rows intact. The updated CLI’s [follow-up requirement](#legacy-due-delivery-and-switch) is separate.
