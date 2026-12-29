@@ -285,14 +285,17 @@ def _publication(conn, stream, message, sequence, *, occurrence=None):
     identity, writer = payload.get("thread_id"), payload.get("published_by")
     raw = event["raw"]
     if _home_publication(conn, stream, message, sequence, proof):
-        if row["publication_key"].startswith("home-answer-"):
+        if row["publication_key"].startswith(("home-answer-", "home-result-")):
+            result = row["publication_key"].startswith("home-result-")
+            prefix = "home-result-" if result else "home-answer-"
             import home_handover
             parent = payload.get("reply_to_message_id")
             saved = parent and home_handover.read(conn, stream, parent)
-            part = saved and next((p for p in saved["parts"] if p.get("event_id") == sequence
+            part = saved and next((p for p in saved["parts"]
+                                  if (p.get("result", {}) if result else p).get("event_id") == sequence
                                   and p["state"] == "answered" and p.get("receipt_id")), None)
             if (not part or not writer or writer != {k: part["binding"][k] for k in ("stream_id", "generation")}
-                    or row["publication_key"] != "home-answer-" + part["request_id"]):
+                    or row["publication_key"] != prefix + part["request_id"]):
                 return None
             identity = part["thread_id"]
             if not _accessible(conn, stream, identity):

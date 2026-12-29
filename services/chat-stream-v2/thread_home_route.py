@@ -627,6 +627,12 @@ def take_back(conn, ledger, args, actor, generation):
         raise ValueError("thread_take_back_invalid")
     require_about_desk(conn, ledger, actor, generation)
     import home_handover
+    if "thread_id" in args:
+        import home_results
+        identity = args["thread_id"]
+        home_results.take_back(conn, ledger, message, identity, reason)
+        return {"message_id": message, "thread_id": identity, "state": "returned", "reason": reason,
+                "text": f"The result for {message} in thread {identity} is yours again ({reason})."}
     if not home_handover.withdraw(conn, ledger, message, reason):
         give_back(conn, ledger, ledger.composite_stream, message, reason)
     return {"message_id": message, "state": "returned", "reason": reason, "text": f"{message} is yours again ({reason})."}

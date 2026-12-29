@@ -1091,7 +1091,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     from thread_status_enforcement import enabled
     fields = {"tags", "none_reason"}
     if not correction:
-        fields.update(("about_thread_ids", "answer", "answer_reason", "places", "inline"))
+        fields.update(("about_thread_ids", "answer", "answer_reason", "places", "inline", "ongoing"))
     if replay or enabled(conn):
         fields.add("status_by_thread")
     discussions = not replay and home_discussion.enabled(conn)
@@ -1160,10 +1160,14 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             entry["status_by_thread"] = hints
         if "places" in spec:
             import home_handover
-            if (set(spec) - {"tags", "places", "inline"} or not replay and
+            if (set(spec) - {"tags", "places", "inline", "ongoing"} or not replay and
                     not native):
                 raise ValueError("home_places_invalid")
             entry["places"] = home_handover.places(spec["places"])
+            if "ongoing" in spec:
+                if not entry["places"] or spec["ongoing"] is not True:
+                    raise ValueError("home_places_invalid")
+                entry["ongoing"] = True
             if "inline" in spec:
                 if entry["places"] or spec["inline"] != "completed":
                     raise ValueError("home_places_invalid")
@@ -1173,7 +1177,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
                 raise ValueError("home_work_requires_thread")
             classification[input_id] = entry
             continue
-        if "inline" in spec:
+        if "inline" in spec or "ongoing" in spec:
             raise ValueError("home_places_invalid")
         if "about_thread_ids" in spec:
             entry["about_thread_ids"] = about_ids(spec["about_thread_ids"])

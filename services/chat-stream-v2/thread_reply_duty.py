@@ -281,13 +281,20 @@ def check_notice(owner, conn, tell_id, delivery):
             stale()
         return
     kind, _, dispatch = tell_id.partition(":")
+    dispatch, _, result = dispatch.partition(":result:")
     route = conn.execute("""SELECT * FROM v2_assistant_composite_routes
         WHERE dispatch_id=? AND routing_state='resolved'""", (dispatch,)).fetchone()
     if (not route or kind != notice["kind"]
             or successor(conn, route["route_target"], route["route_target_generation"]) != recipient):
         stale()
     stream, key = route["stream_id"], route["input_identity"]
-    if kind == RETURN_KIND:
+    if kind == RETURN_KIND and result:
+        import home_handover
+        data = home_handover.read(conn, stream, key)
+        if not data or not any(p["request_id"] == result and p.get("result_return") and p.get("notified")
+                               for p in data["parts"]):
+            stale()
+    elif kind == RETURN_KIND:
         if not returned(conn, stream, key) or _member_finalized_conn(conn, stream, key):
             stale()
     elif (kind != "dispatch_no_reply" or held(conn, stream, key) or returned(conn, stream, key)
@@ -301,7 +308,7 @@ def check_notice(owner, conn, tell_id, delivery):
         stale()
 
 
-def _notify(conn, route, thread, reason, acknowledged, note=None, *, unfinished=None):
+def _notify(conn, route, thread, reason, acknowledged, note=None, *, unfinished=None, result=None):
     from outbound_notices import ensure_notice_marker
     from store_host_transfer import successor
     from store_routing import (_insert_outbound_notice_conn, _requires_classification_conn,
@@ -311,7 +318,11 @@ def _notify(conn, route, thread, reason, acknowledged, note=None, *, unfinished=
     stream, dispatch = route["stream_id"], route["dispatch_id"]
     recipient, generation = successor(conn, route["route_target"], route["route_target_generation"])
     notice = RETURN_KIND + ":" + dispatch
-    if unfinished:
+    if result:
+        notice += ":result:" + result
+        lines = [f"The result for message {route['input_identity']} returned to you ({reason}).",
+                 f"Thread {thread['thread_id']}, request {result}. The first answer stands."]
+    elif unfinished:
         lines = [f"Message {route['input_identity']} has unfinished parts. Answer only these parts.",
                  unfinished]
     else:
@@ -319,14 +330,15 @@ def _notify(conn, route, thread, reason, acknowledged, note=None, *, unfinished=
                  f"Message {route['input_identity']} returned to you ({reason}). Lead acknowledged: "
                  + ("yes" if acknowledged else "no"), *([f"The lead's reason: {note}"] if note else []),
                  "A final answer is still due, even after acknowledgment."]
-    if not acknowledged and _requires_classification_conn(conn, route):
-        lines.append(pending_replies_command(stream, dispatch))
-    else:
-        ack, final = direct_reply_commands(route)
-        suffix = tag_argument(conn)
-        if not acknowledged:
-            lines.append(ack + suffix)
-        lines.append(final + suffix)
+    if not result:
+        if not acknowledged and _requires_classification_conn(conn, route):
+            lines.append(pending_replies_command(stream, dispatch))
+        else:
+            ack, final = direct_reply_commands(route)
+            suffix = tag_argument(conn)
+            if not acknowledged:
+                lines.append(ack + suffix)
+            lines.append(final + suffix)
     _insert_outbound_notice_conn(conn, notice_id=notice, kind=RETURN_KIND, dedupe_key=notice,
                                  recipient_stream_id=recipient, tell_id=notice,
                                  body=ensure_notice_marker(notice, "\n".join(lines)),

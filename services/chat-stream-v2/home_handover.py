@@ -10,8 +10,9 @@ import time
 
 from retention import RetentionError
 
-from message_envelopes import HOME_HINT
+from message_envelopes import HOME_HINT, HOME_RESULT_HINT
 import home_discussion as discussion
+import home_results
 import store_routing as routing
 import thread_chat
 import thread_home
@@ -23,7 +24,7 @@ import thread_reply_duty as duty
 import thread_tags as tags
 
 log = logging.getLogger(__name__)
-PENDING = "state='forwarding'"
+PENDING = "state IN ('forwarding','result_open')"
 INSTRUCTIONS = (
     'Pipe one JSON object to classify_command for all pending inputs. '
     'For Home use {"ID":{"tags":["thread:HOME","issue"],"places":["THREAD_ID"]}}. '
@@ -35,6 +36,8 @@ INSTRUCTIONS = (
     "work need a discussion. Use [] for a quick answer or to clarify ambiguity. Only for a completed "
     'one-step task use [] and inline:"completed". Add issue for defects, idea for suggestions, '
     "both if needed. Keep the relevant lane or goal. Reserve management for running the assistant. "
+    'Plain requests to do work need a place even without an issue or idea. Add "ongoing":true '
+    'when a result will follow the first answer. Check home_parts for result_open. '
     "The service opens and delivers. Answer only inputs left with you."
 )
 
@@ -93,11 +96,27 @@ def active(conn, stream, key):
                 and not routing._member_finalized_conn(conn, stream, key))
 
 
-def context(conn, stream, key):
-    return HOME_HINT if len(read(conn, stream, key)["parts"]) == 2 else ""
+def command(request):
+    return (f'agent-orch thread-ledger thread post mine --key result-{request} '
+            f'--result-for {request} --message "$RESULT"')
+
+
+def context(conn, stream, key, request=None):
+    parts = read(conn, stream, key)["parts"]
+    hint = HOME_HINT if len(parts) == 2 else ""
+    part = next(p for p in parts if (p["request_id"] == request if request else p["new"]))
+    if part.get("ongoing"):
+        hint += HOME_RESULT_HINT + command(part["request_id"]) + ". Recover with agent-orch thread-ledger thread show mine.]"
+    return hint
 
 
 def _save(conn, stream, key, data, state="forwarding"):
+    if state != "forwarding":
+        if any(home_results.pending(p) or p.get("ongoing") and p.get("result_return") and not p.get("notified")
+               for p in data["parts"]):
+            state = "result_open"
+        else:
+            state = "returned" if any(p["state"] == "returned" for p in data["parts"]) else "answered"
     conn.execute("""UPDATE v2_home_route_marks SET handover_json=?,state=?,state_revision=state_revision+1
         WHERE stream_id=? AND message_id=?""", (json.dumps(data), state, stream, key))
 
@@ -134,6 +153,7 @@ def admit(conn, stream, key, entry):
         else:
             request = "home-forward-" + hashlib.sha256(json.dumps([stream, key, identity]).encode()).hexdigest()
         parts.append(dict(thread_id=identity, request_id=request, new=new, state="queued", reason=None,
+                          ongoing=entry.get("ongoing", False),
                           binding=None if new else _binding(conn, stream, identity, principal)))
     _save(conn, stream, key, dict(source=source, parts=parts))
     conn.execute("UPDATE v2_home_route_marks SET admitted_at=? WHERE stream_id=? AND message_id=?", (now, stream, key))
@@ -142,7 +162,7 @@ def admit(conn, stream, key, entry):
 
 def _public(conn, stream, key, parts):
     labels = sorted(tags.tag_text(t) for t in tags.live_tags(conn, ("operator_message", stream, key)))
-    return [dict(message_id=key, tags=labels, **{k: p[k] for k in ("thread_id", "request_id", "state", "reason")})
+    return [dict(message_id=key, tags=labels, **home_results.public(p))
             for p in parts]
 
 
@@ -179,7 +199,7 @@ async def _send(ledger, stream, key, part):
         lambda c: _validate(c, server, stream, key, part))
     if files:
         await server._validate_assistant_input_attachments(files)
-    hint = await ledger.store.read_feature(lambda c: context(c, stream, key))
+    hint = await ledger.store.read_feature(lambda c: context(c, stream, key, request_id))
     await server.comms.send(dict(to_stream_id=target, request_id=request_id, optimistic_id=key,
         expected_session_generation=part["binding"]["generation"], _registered_chat=part["binding"],
         text=body, attachments=files, meta={"voice": voice} if voice else {},
@@ -222,12 +242,20 @@ def _stop(conn, stream, key, part, reason):
 def withdraw(conn, ledger, key, reason):
     stream = ledger.composite_stream
     mark = routes.saved(conn, stream, key)
-    if not mark or mark["state"] != "forwarding":
+    if not mark or not mark["handover_json"]:
         return False
     data = json.loads(mark["handover_json"])
+    changed = False
     for part in data["parts"]:
-        if part["state"] != "answered":
+        if home_results.available(part):
+            home_results.give_back(conn, ledger, key, part, reason)
+            changed = True
+        elif mark["state"] == "forwarding" and part["state"] != "answered":
             _stop(conn, stream, key, part, reason)
+    if mark["state"] != "forwarding":
+        if changed:
+            _save(conn, stream, key, data, mark["state"])
+        return changed
     if not _return(conn, ledger, key, data):
         _save(conn, stream, key, data)
     return True
@@ -260,7 +288,7 @@ def _answer(conn, part, source, receipt):
     return event["text"]
 
 
-def _publish(conn, ledger, key, data, part, text):
+def _publish(conn, ledger, key, data, part, text, *, post=None):
     stream = ledger.composite_stream
     route = routes._route(conn, stream, key)
     home = thread_home._input_source(conn, stream, key)
@@ -269,12 +297,19 @@ def _publish(conn, ledger, key, data, part, text):
     thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, home)).fetchone()
     writer = {k: part["binding"][k] for k in ("stream_id", "generation")}
     last = all(p is part or p["state"] == "answered" for p in data["parts"])
+    # A linked post has a parent but no dispatch credit. The original
+    # answer remains the only final for this input.
+    link = (dict(key="home-result-" + part["request_id"]) if post is not None else
+            dict(key="home-answer-" + part["request_id"], dispatch_id=route["dispatch_id"],
+                 state="final" if last else "part", members=[route]))
     stored = publish.record(conn, stream=stream, thread=thread, writer=writer,
-        key="home-answer-" + part["request_id"], message=text, dispatch_id=route["dispatch_id"],
-        message_id=key, state="final" if last else "part", members=[route])
+                            message=text, message_id=key, **link)
     thread_home.record_publication(conn, stream, stored["publication_key"], home)
     tags.add_tags(conn, tags.publication_entry(conn, stored, event=stored["event"]), [("thread", home)],
                   origin="publish", actor=writer["stream_id"], generation=writer["generation"])
+    if post is not None:
+        part["result"] = dict(post=post, event_id=stored["event_id"])
+        return stored
     part.update(state="answered", event_id=stored["event_id"])
     if part["new"]:
         conn.execute("""UPDATE v2_home_discussions SET completed_at=? WHERE send_key=? AND mode='auto'""",
@@ -327,10 +362,15 @@ def _landed(conn, ledger, key, data, part):
 def _advance(conn, ledger, key, now, failed=None):
     stream = ledger.composite_stream
     row = routes.saved(conn, stream, key)
-    if not row or row["state"] != "forwarding":
+    if not row or row["state"] not in ("forwarding", "result_open"):
         return [], [], []
     data = json.loads(row["handover_json"])
     before = json.dumps(data)
+    home_results.check(conn, ledger, key, data)
+    if row["state"] == "result_open":
+        if before != json.dumps(data):
+            _save(conn, stream, key, data, row["state"])
+        return [], [], []
     landed = sum(bool(p.get("receipt_id")) for p in data["parts"])
     sends, results = [], []
     delivery_expired = now >= tags.instant(row["decided_at"]).timestamp() + routes.WAIT_S

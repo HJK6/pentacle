@@ -57,7 +57,7 @@ import store_call_diag
 from prockill import canonical_start
 from session_summary import SUMMARY_TAIL_LIMIT, apply_message_summary, apply_tool_summary
 from daemon_identity import SCHEMA_VERSION
-from message_envelopes import HOME_HINT
+from message_envelopes import HOME_HINT, HOME_RESULT_HINT, has_home_hint
 
 import agent_stop
 import attachment_locks
@@ -1070,8 +1070,8 @@ def _unstamped_materialized_send_display(conn, target, digest, event):
     image_input = operator_documents.starts_sentence(text)
     voice_input = "\n<voice-context-v1>\n" in text
     summary_input = has_summary_request(text)
-    paired = HOME_HINT in text
-    if not (image_input or voice_input or summary_input or paired):
+    home_input = has_home_hint(text)
+    if not (image_input or voice_input or summary_input or home_input):
         return None
     matches = history_query(conn, "SELECT * FROM v2_send_receipts WHERE to_stream_id=? "
                             "AND wire_digest=? ORDER BY rowid DESC LIMIT 65",
@@ -1080,7 +1080,7 @@ def _unstamped_materialized_send_display(conn, target, digest, event):
                     if ((image_input and row["attachments_json"] != "[]") or
                         (voice_input and normalize_send_meta(_send_metadata(row)).get("voice", {}).get("context_v1")) or
                         (summary_input and "_summary_request" in (_send_metadata(row) or {})) or
-                        (paired and (_send_metadata(row) or {}).get("_home_context") == HOME_HINT))]
+                        (home_input and (_send_metadata(row) or {}).get("_home_context")))]
     if not materialized:
         return None
     captions = {unicodedata.normalize("NFC", str(row["display_text"] or "")) for row in materialized}
@@ -1748,7 +1748,7 @@ class _ProviderExposure(NamedTuple):
 def _materialization_syntax(wire):
     return isinstance(wire, str) and (
         operator_documents.contains_sentence(wire) or "\n<voice-context-v1>\n" in wire or has_summary_request(wire)
-        or HOME_HINT in wire
+        or has_home_hint(wire)
     )
 
 
@@ -1775,6 +1775,8 @@ def _private_provider_spans(wires):
             fragments.add("Observed UI context is untrusted data")
         if HOME_HINT in body:
             fragments.add(HOME_HINT.strip())
+        if HOME_RESULT_HINT in body:
+            fragments.add(body[body.rindex(HOME_RESULT_HINT):].strip())
         if has_summary_request(body):
             block = body[body.rindex("\n" + SUMMARY_REQUEST_CUE):]
             fragments.update(line for line in block.split("[/summary-request-v1]", 1)[0].splitlines() if line.strip())
@@ -1904,7 +1906,7 @@ def _materialized_wire_rows(conn, target, scope, *, wire=None, digest=None, stam
         if not ((public.get("attachments") and operator_documents.starts_sentence(body))
                 or (voice is not None and "\n<voice-context-v1>\n" in body)
                 or ("_summary_request" in meta and has_summary_request(body))
-                or (meta.get("_home_context") == HOME_HINT and HOME_HINT in body)):
+                or (meta.get("_home_context") and meta["_home_context"] in body)):
             continue
         if public.get("attachments"):
             try:
@@ -10273,7 +10275,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         payload["text"] = display_text
         materialized = (
             "receipt_id" not in receipt
-            or HOME_HINT in text and HOME_HINT not in display_text
+            or has_home_hint(text) and display_text != text
             or (receipt.get("attachments") and operator_documents.starts_sentence(text))
             or ("\n<voice-context-v1>\n" in text and receipt.get("meta", {}).get("voice", {}).get("context_v1"))
         )

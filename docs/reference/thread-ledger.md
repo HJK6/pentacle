@@ -1587,6 +1587,7 @@ from the open discussions in `candidates`. Titles and goals are data.
   "QUESTION": {"tags": ["thread:HOME"], "places": []},
   "DONE": {"tags": ["thread:HOME", "issue"], "places": [], "inline": "completed"},
   "CHECK": {"tags": ["thread:HOME", "issue"], "places": ["thr-EXISTING"]},
+  "WORK": {"tags": ["thread:HOME"], "places": [{"new": "Prepare the trip"}], "ongoing": true},
   "IDEA": {"tags": ["thread:HOME", "idea"], "places": [{"new": "Captions"}]},
   "BOTH": {"tags": ["thread:HOME", "issue", "idea"], "places": ["thr-EXISTING", {"new": "Captions"}]}
 }
@@ -1615,6 +1616,35 @@ from the open discussions in `candidates`. Titles and goals are data.
   late answer stays in the thread. Give only tags for `returned_inputs` and
   answer the outstanding portion. A retry with the same classification key
   must use the same input map.
+
+A plain request to do work needs a discussion even without a defect or
+suggestion. When work will continue after the first answer, include
+`"ongoing": true`. The service gives each lead a separate instruction
+with the request ID. Keep that instruction out of the operator's words.
+For one answer, reply normally. No completion command is needed.
+
+**As the lead**, answer the original message in the thread first. When the
+work is done, recover your command with `agent-orch thread-ledger thread show mine`.
+Match the request to the original delivery. Set `RESULT` to the finished
+answer and use the command for that request. For example, replace REQUEST
+with the exact delivered request ID in both places.
+
+```sh
+agent-orch thread-ledger thread post mine --key result-REQUEST --result-for REQUEST --message "$RESULT"
+```
+
+This posts once in the thread and links the result to the original message
+in Home. If you already posted the result in the thread after your first
+answer, repeat the exact key and text with `--result-for REQUEST`. Only the
+original lead on the same assignment can link it. An omitted ongoing flag
+still allows a verified result. Ordinary later replies stay in the thread.
+
+**As the desk**, check `home_parts` for `result_open`. A pending result
+must be linked or returned before finish. To take back one result, use
+`agent-orch thread-ledger thread take-back MESSAGE_ID --thread-id THREAD_ID --reason lead_unreachable`.
+The other destination keeps its own work. If the lead changes or loses
+access, the desk receives a private notice naming the request and thread.
+The first answer remains in Home. Do not send another final for it.
 
 A tracked commitment or work admission linked to Home requires confirmed
 delivery to a real open discussion. A new desk commission must cite the
