@@ -320,10 +320,10 @@ async def _connection(server, *, tls=False, **kwargs):
         raw = await asyncio.wait_for(ws.recv(), 5)
         welcome = json.loads(raw)
         assert welcome["type"] == "welcome"
-        peer = next(p for p in server._clients if p.remote_address[1] == ws.local_address[1])
+        peer = next(p for p in server._client_send_locks if p.remote_address[1] == ws.local_address[1])
         wire = _Wire(ws, peer, welcome, [raw])
         yield wire
-    await _until(lambda: peer not in server._clients)
+    await _until(lambda: peer not in server._client_send_locks)
     await asyncio.sleep(0)
 
 

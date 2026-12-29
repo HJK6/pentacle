@@ -220,6 +220,7 @@ async def _connection(*, maxsize=server.CLIENT_SEND_QUEUE_MAX, daemon=None):
     try:
         await _until(lambda: len(peer.sent) == 1 or handler.done())
         assert json.loads(peer.sent[0])["type"] == "welcome"
+        daemon._clients.add(peer)  # as after an accepted hello
         yield daemon, peer, queue, handler
     finally:
         if not handler.done():

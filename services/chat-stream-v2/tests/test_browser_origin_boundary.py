@@ -57,7 +57,7 @@ def test_actual_socket_read_hello_and_fanout_boundary(origin):
                 else:
                     assert response == {"type": "hello.error", "error_code": "authentication_required"}
                 frame = {"type": "origin.fixture", "marker": "not-for-anonymous-browsers"}
-                peer = next(iter(server._clients))
+                peer = next(iter(server._client_send_locks))
                 assert (server._frame_for_client(peer, frame["type"], frame) is not None) is (origin is None)
                 await server.broadcast(frame)
                 if origin is None:

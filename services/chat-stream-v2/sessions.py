@@ -900,6 +900,11 @@ class Sessions:
                 self._agent_transitions = {}
             return project(rows, self._agent_transitions)
 
+    def has_open(self, stream_id: str | None) -> bool:
+        """Whether the inventory lists this session, without building its row."""
+        with self._inventory_context():
+            return stream_id in self._inv
+
     def get(self, stream_id: str) -> dict[str, Any] | None:
         with self._inventory_context():
             row = self._inv.get(stream_id)

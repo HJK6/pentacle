@@ -376,7 +376,8 @@ def test_nohello_seat_token_request_cached_success_and_background_expiry(daemon,
         assert accepted["snapshot_requested"] is accepted["work_lanes_v1"] is None
         failures = records(caplog, "auth_fail")
         assert failures and failures[0]["reason"] == "expired"
-        assert failures[0]["auth_stage"] == "revalidation"
+        # Without a hello no update goes out, so the next request is the first to notice.
+        assert failures[0]["auth_stage"] == "request"
         assert failures[0]["stream_id"] == owner
         assert len([failure for failure in failures if failure["reason"] == "expired"]) == 1
         assert one(caplog, "close")["auth_state"] == "failed"
@@ -682,6 +683,7 @@ def test_writer_failure_unregister_is_not_close_and_snapshot_survives(daemon, ca
             socket.send_entered.clear()
             socket.send_gate = asyncio.Event()
             socket.send_error = RuntimeError("synthetic writer failure")
+            daemon._clients.add(socket)  # as after an accepted hello
             assert daemon._enqueue(socket, "chat.event", '{"type":"chat.event"}')
             await asyncio.wait_for(socket.send_entered.wait(), 5)
             assert daemon._enqueue(socket, "pong", '{"type":"pong"}')
@@ -757,6 +759,7 @@ def test_all_direct_send_loops_encoded_chunks_and_writer_have_exact_utf8_account
             assert await daemon._send_direct(socket, interleaved(), interleave_history=True)
             assert closed == ["contiguous", "interleaved"]
             broadcast = '{"type":"chat.event","text":"雪🌿"}'
+            daemon._clients.add(socket)  # as after an accepted hello
             assert daemon._enqueue(socket, "chat.event", broadcast)
             await socket.receive(kind="chat.event")
             # receive may select an earlier direct frame: wait for the actual
@@ -826,6 +829,7 @@ def test_cancelled_sends_record_timing_but_never_success(daemon, caplog, clock, 
             if mode == "direct":
                 sender = asyncio.create_task(daemon._send_direct(socket, [{"type": "pong"}]))
             else:
+                daemon._clients.add(socket)  # as after an accepted hello
                 assert daemon._enqueue(socket, "pong", '{"type":"pong"}')
                 sender = daemon._client_writer_tasks[socket]
             await asyncio.wait_for(socket.send_entered.wait(), 5)
@@ -971,6 +975,7 @@ def test_cancelled_send_lock_wait_is_measured_without_send_call(daemon, caplog, 
             if mode == "direct":
                 sender = asyncio.create_task(daemon._send_direct(socket, [{"type": "pong"}]))
             else:
+                daemon._clients.add(socket)  # as after an accepted hello
                 assert daemon._enqueue(socket, "pong", '{"type":"pong"}')
                 sender = daemon._client_writer_tasks[socket]
             async with asyncio.timeout(5):
@@ -1211,6 +1216,8 @@ def test_inherited_child_auth_context_cannot_hide_background_revalidation(daemon
         daemon.handlers["list_sessions"] = spawn_background
         try:
             async with connected(daemon, ScriptedSocket("198.51.100.20")) as (socket, _, _):
+                await socket.rpc({"type": "hello", "client": "agent-orch", "stream_token": token, "from_stream_id": owner,
+                                  "subscribe": {"mode": "rpc", "snapshot": False}}, kind="ready")
                 socket.feed({"type": "list_sessions", "request_id": "background-owner",
                              "stream_token": token, "from_stream_id": owner})
                 await asyncio.wait_for(entered.wait(), 5)

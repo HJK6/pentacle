@@ -8,7 +8,7 @@ import pytest
 
 import assistant_thread_origins as origins
 import server
-from test_advisor_rule_forward import operator, input_row
+from test_advisor_rule_forward import closed_as_revoked, operator, input_row
 from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, _run
 from test_assistant_home_protection import seat
 from test_thread_direct import prepare
@@ -913,11 +913,7 @@ def test_live_origin_invalidation_rechecks_registration_at_send(tmp_path, monkey
                     h.server.operator_credential_registry.revoke(credential)
                 await h.server.broadcast({"type": "chat.event", "event": {
                     "stream_id": COMPOSITE_CHAT, "message_id": "sentinel", "kind": "ASSIST_TEXT", "text": "Ordinary event"}})
-                async with asyncio.timeout(3):
-                    while True:
-                        frame = await client.recv()
-                        assert frame.get("type") != "assistant.thread_origins.changed"
-                        if frame.get("type") == "chat.event" and frame["event"].get("message_id") == "sentinel":
-                            break
+                # Neither the waiting update nor a later one reaches it.
+                assert await closed_as_revoked(client) == []
 
     _run(tmp_path, journey, front_desk=True)

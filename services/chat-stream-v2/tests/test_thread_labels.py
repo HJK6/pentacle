@@ -9,7 +9,7 @@ import pytest
 import assistant_thread_origins as origins
 import thread_labels as labels
 import thread_tags as tags
-from test_advisor_rule_forward import input_row, operator
+from test_advisor_rule_forward import closed_as_revoked, input_row, operator
 from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, _run
 from test_assistant_home_protection import seat
 from test_assistant_thread_origins import direction, history
@@ -46,13 +46,13 @@ class Scene:
         await self.settled()
         return result, [frames(client, start) for client, start in zip(sockets, starts)]
 
-    async def settled(self):
+    async def settled(self, *clients):
         """Each connection has received everything that was sent to it before."""
         self.sentinels += 1
         mark = f"sentinel-{self.sentinels}"
         await self.h.server.broadcast({"type": "chat.event", "event": {
             "stream_id": COMPOSITE_CHAT, "message_id": mark, "kind": "ASSIST_TEXT", "text": "Ordinary event"}})
-        for client in (self.reader, self.other, self.scoped):
+        for client in clients or (self.reader, self.other, self.scoped):
             while (await client.recv()).get("event", {}).get("message_id") != mark:
                 pass
 
@@ -249,13 +249,15 @@ def test_live_publication_uses_the_same_proof_as_history_per_reader(tmp_path, mo
             assert last["event"]["text"] == "Different text"
             assert "thread_origins_v1" not in last and "thread_origin" not in last["event"]["raw"]
 
-        # A credential withdrawn while queued cannot share the other viewer's proof.
+        # A credential withdrawn while queued gets nothing more, and cannot share the other viewer's proof.
+        before = len(delivered(s.reader))
         ws = next(w for w, trust in s.h.server._connection_trust.items() if trust.credential_id == s.credential)
         async with s.h.server._client_send_locks[ws]:
             await s.h.server.broadcast({"type": "chat.event", "event": contaminated})
             s.h.server.operator_credential_registry.revoke(s.credential)
-        await s.settled()
-        assert "thread_origin" not in delivered(s.reader)[-1]["event"]["raw"]
+        await s.settled(s.other, s.scoped)
+        await closed_as_revoked(s.reader)
+        assert len(delivered(s.reader)) == before
         assert delivered(s.other)[-1]["event"]["raw"]["thread_origin"] == expected
         assert "thread_origin" not in delivered(s.scoped)[-1]["event"]["raw"]
     journey(tmp_path, monkeypatch, body)
