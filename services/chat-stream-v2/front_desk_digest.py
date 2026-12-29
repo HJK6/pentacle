@@ -85,10 +85,21 @@ class FrontDeskDigest:
         self.served_revision = None
         # (target, sender stream, sender generation) -> (lane, monotonic expiry).
         self.lead_tells = {}
-        configured = os.environ.get(MODE_ENV, 'off').strip().lower()
-        self.mode = configured if configured in {'off', 'observe', 'on'} else 'off'
-        if configured != self.mode:
+        configured = os.environ.get(MODE_ENV)
+        self._mode = configured.strip().lower() if configured is not None else None
+        if self._mode not in {None, 'off', 'observe', 'on'}:
             log.warning('subsystem=front_desk_digest action=invalid_mode effective=off')
+            self._mode = 'off'
+
+    @property
+    def mode(self):
+        if self._mode is not None:
+            return self._mode
+        return 'on' if self.enabled() and self.binding() else 'off'
+
+    @mode.setter
+    def mode(self, value):
+        self._mode = value
 
     def binding(self):
         cfg = self.config()

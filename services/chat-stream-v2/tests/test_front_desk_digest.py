@@ -831,7 +831,12 @@ def _notification_answer_with_held_items(tmp_path, monkeypatch, mode):
     asyncio.run(run())
 
 
-def test_due_digest_uses_one_normal_outbound_submission_and_never_repeats(tmp_path,monkeypatch):
+@pytest.mark.parametrize("mode", ["off", None])
+def test_due_digest_uses_one_normal_outbound_submission_and_never_repeats(tmp_path,monkeypatch,mode):
+    if mode is None:
+        monkeypatch.delenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", raising=False)
+    else:
+        monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", mode)
     from notification_answer_fixture import fixture
     from message_envelopes import match_message_envelope
     from watch_wake import WatchWake
@@ -850,7 +855,12 @@ def test_due_digest_uses_one_normal_outbound_submission_and_never_repeats(tmp_pa
             await comms.tell({'stream_id':target,'message':'receipt: work','tell_id':'held-start'})
             await comms.tell({'stream_id':target,'message':'receipt: done','tell_id':'held-end'})
             assert await queue.drain_once(force=True)==0 and provider.pastes==[]
-            monkeypatch.setenv('PENTACLE_FRONT_DESK_DIGEST_S','0')
+            if mode == "off":
+                monkeypatch.setenv('PENTACLE_FRONT_DESK_DIGEST_S','0')
+            else:
+                # A reserved wake keeps the absolute deadline saved at first receipt.
+                digest = composite.front_desk_digest
+                await digest.tick(now=next(iter(digest.offers.values()))["deadline"])
             assert await queue.drain_once(force=True)==1
             assert len(provider.pastes)==1
             envelope=match_message_envelope(provider.pastes[0])
@@ -1478,3 +1488,38 @@ def test_real_tell_from_operator_chat_reaches_front_desk_unheld(tmp_path, active
         assert reply['type']=='tell.ok'
         assert (h.inputs_at(SEAT_A), len(await h.holds())) == ((1, 0) if active else (0, 1))
     _run(tmp_path,check,digest=True)
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["fresh", "upgrade"])
+def test_default_next_wake_offers_pending_once(tmp_path, monkeypatch, upgrade):
+    async def run():
+        key = "PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE"
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv("PENTACLE_FRONT_DESK_DIGEST_ENABLED", raising=False)
+        store = Store(str(tmp_path / "store.db"))
+        store.start()
+        try:
+            if upgrade:
+                monkeypatch.setenv(key, "off")
+            desk = _desk(store, "h:desk", "g").front_desk_digest
+            await desk.ingress(target_stream_id="h:desk", body="receipt: retained",
+                               msg={"tell_id": "retained"}, verb="tell")
+            if upgrade:
+                await desk.tick()
+                assert not desk.offers
+                store.stop()
+                store.start()
+                monkeypatch.delenv(key)
+                desk = _desk(store, "h:desk", "g").front_desk_digest
+            await desk.tick()
+            offer, = desk.offers.values()
+            assert "receipt: retained" in offer["body"]
+            await desk.tick()
+            assert list(desk.offers.values()) == [offer]
+            await desk.tick(now=offer["deadline"])
+            assert not desk.offers
+            assert len(await store.list_outbound_notice_ids(force=True)) == 1
+        finally:
+            store.stop()
+
+    asyncio.run(run())

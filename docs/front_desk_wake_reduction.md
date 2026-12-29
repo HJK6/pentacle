@@ -30,7 +30,9 @@ sent. The queue's normal
 five-second sweep bounds scheduling precision; its existing transport and proof
 recovery govern the resulting notice. Held inputs survive daemon restarts.
 
-`PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE` defaults to `off`. In `off`, held
+`PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE` defaults to `on` while the
+desk is bound and the digest is enabled. This also applies to pending
+items after an upgrade. With an explicit `off`, held
 items use their timed digest. In `observe`, the daemon keeps timed delivery and
 records which pending items could have accompanied an immediate input. In
 `on`, eligible plain held items can accompany an authenticated immediate input
