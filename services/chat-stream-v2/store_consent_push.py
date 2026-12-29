@@ -52,7 +52,13 @@ def register(conn, verb, msg, auth, credentials):
         raise c.ConsentError('consent_push_environment_invalid')
     owner = conn.execute('SELECT credential_id FROM v2_consent_push_registrations WHERE token=?', (token,)).fetchone()
     if owner and owner[0] != cid:
-        raise c.ConsentError('consent_push_token_bound')
+        # The locked registry snapshot includes revoked credentials. A failed
+        # registry read aborts the operation before registration can run.
+        prior = credentials.get(owner[0])
+        if prior is not None and not prior.get('revoked_at'):
+            raise c.ConsentError('consent_push_token_bound')
+        conn.execute('DELETE FROM v2_consent_push_registrations WHERE credential_id=? AND token=?',
+                     (owner[0], token))
     conn.execute('INSERT INTO v2_consent_push_registrations VALUES (?,?,?,?,?,?) ON CONFLICT(credential_id) '
         'DO UPDATE SET token=excluded.token,project_id=excluded.project_id,environment=excluded.environment,host_id=excluded.host_id,updated_at=excluded.updated_at',
         (cid, token, project, environment, msg['_daemon_host'], time.time()))
