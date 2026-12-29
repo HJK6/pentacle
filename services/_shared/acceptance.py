@@ -16,18 +16,22 @@ VERSION = 1
 # Work completed from this day on must have every check resolved (see `applies`).
 RULE_START = date(2026, 12, 31)
 
-# A fence may sit inside a list or start on its marker.
-_FENCE = re.compile(r"^(\s*(?:(?:[-*+]|\d{1,9}[.)])\s+)*)(`{3,}|~{3,})(.*)$")
+# What may stand before a fence or a box: blanks, quote signs, list signs and numbers, in any mix.
+_LEAD = r"^((?:[\s>]|(?:[-*+]|\d{1,9}[.)])(?=[\s>\[]))*)"
+_FENCE = re.compile(_LEAD + r"(`{3,}|~{3,})(.*)$")
 _HEADING = re.compile(r"^#{1,2}[ \t]")
 _SECTION = re.compile(r"^##[ \t]+Acceptance Criteria[ \t]*$", re.I)
 _ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s")
-# Whatever one word stands in the brackets, the row is a check: an unknown mark stays open
-# instead of disappearing. Links, footnotes and numbered notes are none.
-_BOX = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[(?!\^|\s*\d+\s*\])(\s*[^\]\s]*\s*)\](?![(\[:])[ \t]*(.*)$")
+# A box makes the line a check. After a list sign any one word in it does, so an unknown mark
+# stays open instead of disappearing. Links, footnotes and numbered notes are none.
+_BOX = re.compile(_LEAD + r"\[(?!\^|\s*\d+\s*\])(\s*[^\]\s]*\s*)\](?![(\[:])[ \t]*(.*)$")
+# An empty box anywhere else in the text cannot be placed, so its row is open.
+_LOOSE = re.compile(r"\[\s+\]")
+_CODE = re.compile(r"(`+).*?\1", re.S)
 _EXAMPLE = re.compile(r"(`+).*?\1|(?<!\w)([\"']).*?\2(?!\w)", re.S)
 _TRACKED = re.compile(r"\btracked:\s*spec_[A-Za-z0-9_-]+\s*\((?:external_event|operator_action|new_scope)\)[\s.*_]*\Z")
 _TEMPLATE = re.compile(r"(?:\*\*[^*]+\*\*\s*[—–:-]*\s*)?<[^<>]+>[\s.]*")
-_EMPTY_REASONS = {"reason", "why", "why it does not apply", "tbd", "todo", "example"}
+_EMPTY_REASONS = {"", "reason", "your reason", "a real reason", "why", "why it does not apply", "tbd", "todo", "example"}
 FIX = ("Check it once it is verified, or end the row with (waived: <reason>) and your reason in it. "
        "An example belongs in a closed code fence.")
 
@@ -48,22 +52,25 @@ def applies(completed_at=None) -> bool:
 def visible_lines(text: str) -> list[str]:
     """Every line, blank where it belongs to a code fence. A fence that never closes hides nothing.
 
-    A fence is in doubt when a line stands further left than it, or a heading or another
-    fence mark stands in it. From there to the next section every check stays visible:
+    A fence is in doubt when a line stands further left than it or outside its quote, or a
+    heading or another fence mark stands in it. From there to the next section every check stays visible:
     a wrong refusal costs one edit, a hidden check would pass unseen.
     """
     lines, shown, close, clear = text.expandtabs(4).splitlines(), [], -1, True
     for at, line in enumerate(lines):
         opened = _FENCE.match(line)
         if at <= close:
-            line = line if not clear and _BOX.match(line) else ""
+            line = "" if clear or _FENCE.match(line) or line.lstrip().startswith("#") else line
         elif opened and not (opened[2][0] == "`" and "`" in opened[3]):  # That is code within one line.
-            column, line = len(opened[1]), ""
+            column, depth, line = len(opened[1]), opened[1].count(">"), ""
             for end in range(at + 1, len(lines)):
                 mark = _FENCE.match(lines[end])
                 same = mark and mark[2].startswith(opened[2])
-                closes = same and not (mark[1] + mark[3]).strip() and len(mark[1]) < column + 4
-                if lines[end][:column].strip() or not closes and (same or _HEADING.match(lines[end])):
+                lead = re.match(r"\s*(?:>\s*){0,%d}" % depth, lines[end])[0]
+                closes = (same and mark[1] == lead and lead.count(">") == depth and len(lead) < column + 4
+                          and not mark[3].strip())
+                if (lead != lines[end] and len(lead) < column or lead.count(">") < depth
+                        or not closes and (same or _HEADING.match(lines[end]))):
                     clear = False
                 if closes:
                     close = end
@@ -87,11 +94,16 @@ def _waiver(text: str) -> tuple[int, int] | None:
                 break
         if depth or index != end - 1 and not (label and label.end() == start):
             continue
-        reason = " ".join(text[match.end():index].strip(" \t\n.*_").split())
-        if (re.search(r"\w", reason) and not re.fullmatch(r"<[^<>]*>", reason)
-                and reason.lower() not in _EMPTY_REASONS):
+        reason = re.sub(r"<[^<>]*>", " ", text[match.end():index])  # A placeholder says nothing.
+        if " ".join(re.sub(r"^[\W_]+|[\W_]+$", "", reason).lower().split()) not in _EMPTY_REASONS:
             return start, index + 1
     return None
+
+
+def _box(line: str) -> tuple[str, str] | None:
+    """``(mark, text)`` when a box starts this line. Without a list sign only a mark of one character counts."""
+    box = _BOX.match(line)
+    return (box[2], box[3]) if box and (box[1].strip(" >") or len(box[2]) < 2) else None
 
 
 def _row(mark: str, body: str, line: int, parked: bool) -> dict:
@@ -107,6 +119,8 @@ def _row(mark: str, body: str, line: int, parked: bool) -> dict:
     checked = mark.lower() == "x"
     if not text.strip() or _TEMPLATE.fullmatch(body.strip()):
         disposition, why = "open", "says nothing yet, write what is checked or delete the row"
+    elif _LOOSE.search(_CODE.sub("", body)):
+        disposition, why = "open", "has a box that does not start its row, give every check its own `- [ ]` row"
     elif not checked and mark != " ":
         disposition, why = "open", "has an unknown mark, use [ ] or [x]"
     elif tracked:
@@ -143,7 +157,7 @@ def parse_acceptance(text: str, *, parked: bool = False) -> dict:
 
     for number, line in enumerate(visible_lines(text), 1):
         heading = re.match(r"^(#{1,6})[ \t]+(.*?)[ \t]*$", line)
-        box = _BOX.match(line)
+        box = _box(line)
         if heading:
             finish()
             if len(heading[1]) <= 2:
@@ -153,11 +167,13 @@ def parse_acceptance(text: str, *, parked: bool = False) -> dict:
                 group = heading[2]
         elif inside and box:
             finish()
-            current = [box[1], box[2], number, group == "Custom"]
+            current = [*box, number, group == "Custom"]
         elif current and line.strip() and not _ITEM.match(line) and line.lstrip()[0] not in ">|":
             current[1] += "\n" + line.strip()
         else:
             finish()
+            if inside and _LOOSE.search(_CODE.sub("", line)):
+                current = ["", line.strip(), number, False]
     finish()
     counts = {name: 0 for name in ("passed", "waived", "open", "tracked", "parked")}
     for row in rows:

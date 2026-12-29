@@ -736,9 +736,38 @@
    "complete": true
   },
   {
-   "name": "quoted lines are not checks",
+   "name": "a check in a quote or callout counts",
    "status": "in_progress",
-   "text": "## Acceptance Criteria\n> - [ ] Example\n- [x] One\n",
+   "text": "## Acceptance Criteria\n- [x] One\n\n> [!IMPORTANT]\n> - [ ] Two\n> > 1. [ ] Three\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 2,
+    "tracked": 0,
+    "parked": 0,
+    "total": 3
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    },
+    {
+     "title": "Three",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a fenced example in a quote is not a check",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n> ```md\n> - [ ] Example\n> ```\n- [x] One\n",
    "error": null,
    "counts": {
     "passed": 1,
@@ -755,6 +784,201 @@
     }
    ],
    "complete": true
+  },
+  {
+   "name": "a fence in a quote ends with the quote",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n> ```\n\n- [ ] Two\n> ```\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a list in a list on one line is a check",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n1. - [ ] One\n- 2) [x] Two\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "open"
+    },
+    {
+     "title": "Two",
+     "disposition": "done"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a box without a list sign is a check",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n\n[ ] Two\n[x] Three\n[see] prose\n",
+   "error": null,
+   "counts": {
+    "passed": 2,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 3
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    },
+    {
+     "title": "Three [see] prose",
+     "disposition": "done"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a box that does not start its row is open",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n- Two [ ]\n- [x] Three, and [ ] four\n- [x] Five shows `[ ]` as code\n",
+   "error": null,
+   "counts": {
+    "passed": 2,
+    "waived": 0,
+    "open": 2,
+    "tracked": 0,
+    "parked": 0,
+    "total": 4
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "- Two [ ]",
+     "disposition": "open"
+    },
+    {
+     "title": "Three, and [ ] four",
+     "disposition": "open"
+    },
+    {
+     "title": "Five shows `[ ]` as code",
+     "disposition": "done"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a sign in brackets within the text is no box",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One row with [+] [text] [mic]\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 0,
+    "tracked": 0,
+    "parked": 0,
+    "total": 1
+   },
+   "rows": [
+    {
+     "title": "One row with [+] [text] [mic]",
+     "disposition": "done"
+    }
+   ],
+   "complete": true
+  },
+  {
+   "name": "a box in a table is open",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n\n| Check | Done |\n|---|---|\n| Two | [ ] |\n| Three | [x] |\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "| Two | [ ] |",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a placeholder is no reason however it is written",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [ ] One (waived: `<reason>`)\n- [ ] Two (waived: **<why>**)\n- [ ] Three (waived: \"reason\")\n- [ ] Four (waived: [your reason])\n- [ ] Five (waived: `make test` covers <Button>)\n",
+   "error": null,
+   "counts": {
+    "passed": 0,
+    "waived": 1,
+    "open": 4,
+    "tracked": 0,
+    "parked": 0,
+    "total": 5
+   },
+   "rows": [
+    {
+     "title": "One (waived: `<reason>`)",
+     "disposition": "open"
+    },
+    {
+     "title": "Two (waived: **<why>**)",
+     "disposition": "open"
+    },
+    {
+     "title": "Three (waived: \"reason\")",
+     "disposition": "open"
+    },
+    {
+     "title": "Four (waived: [your reason])",
+     "disposition": "open"
+    },
+    {
+     "title": "Five",
+     "disposition": "waived"
+    }
+   ],
+   "complete": false
   },
   {
    "name": "the next section ends the checks",
