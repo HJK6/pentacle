@@ -28,7 +28,7 @@ async def start(h, lead=True):
 
 
 async def meter(h, pct, *, age=0, failed=False, denied=False, allowed=None, conflict=False,
-                generation=None, window="weekly", provider="codex"):
+                generation=None, window="weekly", provider="codex", credits=False):
     def update(conn):
         account = binding(host=SEAT_B.split(":")[0], provider=provider)
         store = AccountStore(conn, {"enabled": True}, initialize=False)
@@ -41,6 +41,8 @@ async def meter(h, pct, *, age=0, failed=False, denied=False, allowed=None, conf
         reading["windows"]["weekly"].update(pct=pct, reset_at=now + 3600)
         reading["windows"] = {window: reading["windows"]["weekly"]}
         reading["ordinary_usage_allowed"] = allowed
+        if credits:
+            reading["credits_available"] = True
         if conflict:
             reading["provider_id"] = "other"
         if failed:

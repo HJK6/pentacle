@@ -188,7 +188,12 @@ def codex_observation(binding: Binding, *, rpc_factory=CodexRPC, now=time.time, 
                 if key in windows: raise AccountError("provider_windows_conflicting")
                 windows[key] = {"pct": window.get("usedPercent"), "reset_at": window.get("resetsAt"),
                                 "reset_id": str(window.get("resetsAt"))}
+        base = buckets.get("codex") or result.get("rateLimits") or {}
+        credits = base.get("credits") if isinstance(base, dict) else None
         return {"provider_id": identity, "pool_id": identity, "auth_mode": "subscription",
+                "credits_available": (isinstance(credits, dict) and credits.get("hasCredits") is True
+                                      and not base.get("spendControlReached")
+                                      and base.get("rateLimitReachedType") in (None, "rate_limit_reached")),
                 "observed_at": observed, "windows": windows, "collection": "ok",
                 "ordinary_usage_allowed": (result.get("ordinaryUsageAllowed")
                     if type(result.get("ordinaryUsageAllowed")) is bool else None),
