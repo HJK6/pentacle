@@ -2990,6 +2990,7 @@ def notify(args: argparse.Namespace) -> int:
     try:
         if args.ask is not None or args.button or args.actions is not None or args.await_answer:
             raise ValueError(NOTIFY_ANSWER_REFUSAL)
+        if args.resolve_dedup_key == "": raise ValueError("--resolve-dedup-key cannot be empty")
         config = load_config()
         caller_stream_id = getattr(args, "from_stream_id", None) or discover_leader_stream_id_short(config)
         if getattr(args, "resolve_dedup_key", None):

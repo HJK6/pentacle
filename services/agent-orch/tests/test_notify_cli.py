@@ -104,6 +104,13 @@ def test_notify_sends_the_message_and_says_when_it_alerts_nobody(severity, note,
     assert out.get("note") == note
 
 
+def test_notify_rejects_empty_resolution_key_before_loading_config(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "load_config", lambda: pytest.fail("empty key reached configuration"))
+    args = cli.build_parser().parse_args(["notify", "--resolve-dedup-key", ""])
+    assert cli.notify(args) == 2
+    assert "--resolve-dedup-key" in capsys.readouterr().err
+
+
 def test_notify_resolve_dedup_key_calls_dedup_rpc(monkeypatch, capsys, tmp_path):
     calls = []
 
