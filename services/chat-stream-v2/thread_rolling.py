@@ -13,9 +13,9 @@ import sqlite3
 
 from _shared.notifications_store import InvalidNotification, _normalize_agent_question_answer
 from _shared.question_card import QUESTION_SKIP_TEXT, validate_question_card
-from store_work_lanes import require_accountable_source_retained
 import thread_direct
 import thread_direct_answers
+import thread_duties
 import thread_finish_notice
 import thread_home
 import thread_leads
@@ -36,7 +36,8 @@ import thread_work
 ANSWER = "thread.review.answer"
 INVALID = "thread_review_invalid"
 STALE = "thread_revision_conflict"
-KINDS = {"close": {"show_first_message_id"}, "finish": {"ruling_message_id"},
+ENDS = ("finish", "close")
+KINDS = {"close": {"show_first_message_id"}, "finish": set(),
          "defer": {"due_at"}, "merge": {"survivor_id", "expected_survivor_revision"},
          "open": set(), "question": set()}
 
@@ -80,7 +81,7 @@ def _question_ids(conn, ledger, identities):
 def _facts(conn, ledger, identity):
     row = events.job(conn, identity)
     record = review._record(conn, identity)
-    return [registry.revision(conn, identity, ledger.questions_path), review._position(conn, identity),
+    return [registry.state(conn, identity, ledger.questions_path), review._position(conn, identity),
             row and (row["version"], row["show_first"], row["question_needed"], row["feedback"]),
             record and tuple(record[key] for key in ("filing_position", "places_json", "keep_open",
                 "keep_open_until", "next_check", "actor", "generation"))]
@@ -98,7 +99,7 @@ def _hold(conn, ledger, identity, record):
             "until": record["keep_open_until"]}
 
 
-def _question(identity, suggestion, dismissed):
+def _question(conn, identity, suggestion, dismissed):
     intent = suggestion["intent"]
     kind = intent["kind"]
     reason = intent["reason"]
@@ -110,7 +111,8 @@ def _question(identity, suggestion, dismissed):
     elif kind == "defer":
         extra["due_at"] = intent["due_at"]
         label, title = "Defer thread", f"Return on {intent['due_at']}?"
-    revision = digest([suggestion["version"], suggestion["created_at"], reason, dismissed])
+    # A card outlives the update to this version. An answer that was given before it does not.
+    revision = digest([suggestion["version"], suggestion["created_at"], reason, dismissed, *lifecycle.later_words(conn, [""])])
     qid, nid = "q-" + revision, "n-" + revision
     actor, generation = suggestion["desk"]
     options = [{"value": "approve", "label": label}, {"value": "not_now", "label": "Not now"},
@@ -139,7 +141,7 @@ def _current(conn, ledger, identity, row):
             return
     except status.SOURCE_ERRORS:
         return
-    return _question(identity, saved, row["dismissed"])
+    return _question(conn, identity, saved, row["dismissed"])
 
 
 def _recap_sources(conn, ledger, identity, actor, facts):
@@ -249,7 +251,7 @@ def _intent(raw):
         raise ValueError(INVALID)
     kind = raw["kind"]
     required = {"kind", "reason"} | KINDS[kind]
-    allowed = required | ({"return_event"} if kind == "defer" else set())
+    allowed = required | {"defer": {"return_event"}, "finish": {"ruling_message_id"}}.get(kind, set())
     if not required <= set(raw) <= allowed:
         raise ValueError(INVALID)
     for field in required:
@@ -272,7 +274,7 @@ def require_preview(conn, ledger, identity, reference, actor):
         conn.execute("UPDATE v2_thread_review_jobs SET show_first=? WHERE thread_id=?", (reference, identity))
 
 
-def _ready(conn, ledger, identity, actor, report_error, *, preserve_owed=False, consent=False):
+def _ready(conn, ledger, identity, actor, report_error, *, consent=False):
     """The visible preview and its commit use the same strict checks, for both merge sides."""
     if not coverage.scoped(conn, ledger, identity, ("open",)) or not coverage.activation(conn):
         raise ValueError(coverage.UNAVAILABLE)
@@ -280,7 +282,7 @@ def _ready(conn, ledger, identity, actor, report_error, *, preserve_owed=False, 
     sources = thread_public_append.desk_cleanup_sources(conn, ledger, identity)
     events.guard_home(conn, ledger, sources)
     for source in sources:
-        lifecycle.check_pending(conn, ledger.composite_stream, source, preserve_owed=preserve_owed)
+        lifecycle.check_pending(conn, ledger.composite_stream, source)
         if conn.execute("""SELECT 1 FROM v2_chat_send_fences WHERE thread_id=?
                 UNION ALL SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=?""", (source, source)).fetchone():
             raise ValueError("thread_pending_reply")
@@ -296,13 +298,13 @@ def _ready(conn, ledger, identity, actor, report_error, *, preserve_owed=False, 
 def _validate(conn, ledger, identity, intent, desk, report_error):
     actor, _ = desk
     kind = intent["kind"]
-    _ready(conn, ledger, identity, actor, report_error, preserve_owed=kind == "finish",
-           consent=kind in {"close", "defer"})
     row = events.job(conn, identity)
-    if kind in ("finish", "close"):
-        if not organization.filing(conn, identity)["home_lane"]:
-            raise ValueError("thread_home_lane_required")
-        require_accountable_source_retained(conn, identity)
+    if kind in ENDS:
+        # What still waits passes to the desk with the finish. Only a change of the agent comes first.
+        thread_replace.guard(conn, identity, deciding=True)
+        thread_public_append.desk_cleanup_sources(conn, ledger, identity)
+    else:
+        _ready(conn, ledger, identity, actor, report_error, consent=kind == "defer")
     if kind == "close":
         if (intent["show_first_message_id"] != row["show_first"]
                 or not organization._operator_reference(conn, ledger, row["show_first"], actor, thread_id=identity)):
@@ -315,7 +317,8 @@ def _validate(conn, ledger, identity, intent, desk, report_error):
         target = intent["survivor_id"]
         _ready(conn, ledger, target, actor, report_error)
         plan = lifecycle._merge_plan(conn, ledger.composite_stream, identity, target, ledger.questions_path)
-        if plan["expected_survivor_revision"] != intent["expected_survivor_revision"]:
+        if intent["expected_survivor_revision"] not in (plan["expected_survivor_revision"],
+                                                        registry.state(conn, target, ledger.questions_path)):
             raise ValueError(STALE)
         thread_public_append.guard_unfiled_merge(conn, identity)
         thread_record.guard_merge(conn, ledger, identity, target)
@@ -323,34 +326,49 @@ def _validate(conn, ledger, identity, intent, desk, report_error):
                     link_count=len(plan["links"]), released_lead=plan["released_lead"])
 
 
-def _apply(conn, ledger, identity, intent, desk, report_error, finished, *, operator=None, key=None):
-    kind = intent["kind"]
-    action = "thread.finish" if kind in ("finish", "close") else "thread." + kind
-    args = {name: value for name, value in intent.items() if name not in {"kind", "show_first_message_id"}}
-    args.update(thread_id=identity, expected_revision=registry.revision(conn, identity, ledger.questions_path))
-    args["request_id"] = "review-" + digest([key, identity, args])
+def _finish(conn, ledger, identity, intent, desk, facts, finished, *, operator=None, key=None, answer=None, prior=None):
+    """The one finish, for the desk's own decision or for a preview that the operator approved with `answer`.
+
+    `prior` is that same approval as it was stored while it had to wait."""
     actor, generation = desk
     before = thread_finish_notice.latest(conn, identity)
-    if operator is None:
-        if kind != "finish":
-            raise ValueError(review.UNAUTHORIZED)
-        organization.desk_cleanup(conn, ledger, action, args, "desk", actor, generation)
-    elif kind == "close":
-        args["evidence"] = "Operator answer " + key
-    result = registry.request(conn, ledger.composite_stream, action, args, operator or actor,
-                              None if operator else generation, desk_cleanup=operator is None,
-                              questions_path=ledger.questions_path, report_error=report_error,
-                              guard=lambda c, thread: review.guard_close(c, ledger, thread, actor, consent=kind == "close"))
-    if action == "thread.finish":
+    if prior:
+        args = {name: value for name, value in prior.items() if name != "actor"}
+    else:
+        args = dict(thread_id=identity, reason=intent["reason"],
+                    expected_revision=registry.revision(conn, identity, ledger.questions_path))
+        if operator:
+            args.update(evidence="Operator answer " + key, answer=answer)
+        elif "ruling_message_id" in intent:
+            args["ruling_message_id"] = intent["ruling_message_id"]
+        args["request_id"] = "review-" + digest([key, identity, {name: args[name] for name in args if name != "answer"}])
+    who = dict(role="operator" if operator else "desk", actor=operator or actor, generation=None if operator else generation)
+    result = lifecycle.finish(conn, ledger, args, who, facts)
+    if "duties" in result:
         thread_finish_notice.record(conn, ledger, result, before, actor, generation, finished)
+        conn.execute("UPDATE v2_thread_review_jobs SET reason=NULL WHERE thread_id=?", (identity,))
+    return result
+
+
+def _apply(conn, ledger, identity, intent, desk, report_error, *, operator=None, key=None):
+    kind = intent["kind"]
+    action = "thread." + kind
+    args = {name: value for name, value in intent.items() if name not in {"kind", "show_first_message_id"}}
+    args.update(thread_id=identity, expected_revision=registry.revision(conn, identity, ledger.questions_path))
+    if kind == "merge":
+        args["expected_survivor_revision"] = registry.revision(conn, intent["survivor_id"], ledger.questions_path)
+    args["request_id"] = "review-" + digest([key, identity, args])
+    actor, _ = desk
+    registry.request(conn, ledger.composite_stream, action, args, operator, None,
+                              questions_path=ledger.questions_path, report_error=report_error,
+                              guard=lambda c, thread: review.guard_close(c, ledger, thread, actor))
     if kind == "merge":
         thread_record.guard_merge(conn, ledger, identity, intent["survivor_id"])
-    conn.execute("""UPDATE v2_thread_review_jobs SET suggestion=NULL,deadline=NULL,reason=NULL,
-        show_first=CASE WHEN ?='close' THEN NULL ELSE show_first END WHERE thread_id=?""", (kind, identity))
-    return {"thread.finish": "closed", "thread.merge": "merged", "thread.defer": "deferred"}[action]
+    conn.execute("UPDATE v2_thread_review_jobs SET suggestion=NULL,deadline=NULL,reason=NULL WHERE thread_id=?", (identity,))
+    return {"merge": "merged", "defer": "deferred"}[kind]
 
 
-def place(conn, ledger, args, desk, report_error, finished):
+def place(conn, ledger, args, desk, report, finished):
     identity = args["thread_id"]
     intent = _intent(args["review"]) if "review" in args else None
     reference = args.get("show_first_message_id")
@@ -362,7 +380,7 @@ def place(conn, ledger, args, desk, report_error, finished):
     actor, generation = desk
     if intent and ("keep_open" in args or "keep_open_until" in args):
         raise ValueError(INVALID)
-    if reference is None:
+    if reference is None and not (intent and intent["kind"] in ENDS):
         events.guard_home(conn, ledger, [identity])
     prior = review._record(conn, identity)
     result = review.place(conn, ledger, ordinary, "desk", actor, generation, check_only=reference is not None)
@@ -379,9 +397,9 @@ def place(conn, ledger, args, desk, report_error, finished):
     if row["question_needed"] and waiting(conn, ledger, identity):
         events.clear_question(conn, identity)
         row = events.job(conn, identity)
-    if intent and row["question_needed"] and intent["kind"] not in {"open", "question"}:
+    if intent and row["question_needed"] and intent["kind"] not in {"open", "question", "finish"}:
         raise ValueError("thread_question_required")
-    if row["feedback"] and intent and intent["kind"] != "open":
+    if row["feedback"] and intent and intent["kind"] not in {"open", "finish"}:
         raise ValueError("thread_feedback_pending")
     if intent and intent["kind"] == "open":
         conn.execute("UPDATE v2_thread_review_jobs SET feedback=NULL WHERE thread_id=?", (identity,))
@@ -402,10 +420,15 @@ def place(conn, ledger, args, desk, report_error, finished):
     if intent["kind"] in {"open", "question"}:
         conn.execute("UPDATE v2_thread_review_jobs SET suggestion=NULL WHERE thread_id=?", (identity,))
         return result
-    preview = _validate(conn, ledger, identity, intent, desk, report_error)
+    if intent["kind"] == "close" and waiting(conn, ledger, identity):
+        raise ValueError("thread_question_pending")  # The apps show one card at a time, and the question comes first.
+    preview = _validate(conn, ledger, identity, intent, desk, report)
     if intent["kind"] == "finish":
-        result["outcome"] = _apply(conn, ledger, identity, intent, desk, report_error, finished)
-        result["text"] = f"{identity} closed"
+        ended = _finish(conn, ledger, identity, intent, desk, report, finished)
+        waits = ended.get("wait_code")
+        result.update(outcome="waiting" if waits else "closed",
+                      text=f"{identity} waits ({waits})" if waits else f"{identity} closed",
+                      **{key: ended[key] for key in ("duties", "wait_code", "retry_at", "task_id") if key in ended})
         return result
     version = _version(conn, ledger, identity, intent, desk)
     previous = json.loads(row["suggestion"]) if row["suggestion"] else None
@@ -420,7 +443,15 @@ def place(conn, ledger, args, desk, report_error, finished):
     return result
 
 
-def _answer(conn, ledger, args, actor, report_error, finished):
+def record_answer(conn, answer):
+    """The receipt of an operator's answer. That of an approved close is written by the finish itself, whenever it goes through."""
+    conn.execute("""INSERT INTO v2_thread_review_answers
+        (request_id,actor,thread_id,digest,question_json,answer_json,outcome,reason,saved_at,suggestion_version)
+        VALUES (:request_id,:actor,:thread_id,:digest,:question_json,:answer_json,:outcome,:reason,:saved_at,:version)""",
+        dict(answer, saved_at=tags.timestamp()))
+
+
+def _answer(conn, ledger, args, actor, report, finished):
     fields = {k: v for k, v in args.items() if k not in status.TRANSPORT_FIELDS}
     identity, key = args["thread_id"], args.get("request_id")
     if not isinstance(key, str) or not key.strip() or len(key) > 200 or tags.REASON_CONTROL.search(key):
@@ -439,6 +470,17 @@ def _answer(conn, ledger, args, actor, report_error, finished):
         if (receipt["actor"], receipt["digest"]) != (actor, fingerprint):
             raise ValueError("thread_review_request_conflict")
         return dict(thread_id=identity, request_id=key, outcome=receipt["outcome"])
+    # A repeat is known by its own answer, before the card and the state are looked at, which may have moved since.
+    if prior := lifecycle.approval(conn, identity, key):
+        if (prior["answer"]["actor"], prior["answer"]["digest"]) != (actor, fingerprint):
+            raise ValueError("thread_review_request_conflict")
+        ended = _finish(conn, ledger, identity, None, events.binding(conn, ledger), report, finished, operator=actor, prior=prior)
+        return ended if "wait_code" in ended else dict(thread_id=identity, request_id=key, outcome="closed")
+
+    def receipt_of(outcome, question, answer, reason, version):
+        return dict(request_id=key, actor=actor, thread_id=identity, digest=fingerprint, outcome=outcome, reason=reason,
+                    question_json=question and status._json(question), answer_json=status._json(answer), version=version)
+
     row = events.job(conn, identity)
     if not row or not events.visible(conn, ledger, identity):
         raise ValueError(STALE)
@@ -470,31 +512,40 @@ def _answer(conn, ledger, args, actor, report_error, finished):
         saved = json.loads(row["suggestion"])
         intent = _intent(saved["intent"])
         desk = events.binding(conn, ledger)
-        preview = _validate(conn, ledger, identity, intent, desk, report_error)
+        preview = _validate(conn, ledger, identity, intent, desk, report)
         if preview != saved["preview"]:
             raise ValueError(STALE)
         if answer.get("custom_text"):
             outcome = "feedback"
             conn.execute("UPDATE v2_thread_review_jobs SET feedback=?,suggestion=NULL WHERE thread_id=?", (key, identity))
+            lifecycle.later_word(conn, identity, ledger.questions_path)
             events.changed(conn, identity, outcome)
         elif answer["selections"] == ["not_now"]:
             outcome = "dismissed"
-            conn.execute("UPDATE v2_thread_review_jobs SET dismissed=? WHERE thread_id=?", (key, identity))
+            lifecycle.later_word(conn, identity, ledger.questions_path)
+            # The card stays as it is and can still be opened by hand. Only what was approved before is over.
+            saved["version"] = _version(conn, ledger, identity, intent, desk)
+            conn.execute("UPDATE v2_thread_review_jobs SET suggestion=?,dismissed=? WHERE thread_id=?",
+                         (status._json(saved), key, identity))
         elif answer["selections"] == ["keep_open"]:
             outcome = "held"
             conn.execute("UPDATE v2_thread_reviews SET keep_open=1,keep_open_until=NULL WHERE thread_id=?", (identity,))
+            lifecycle.withdraw(conn, identity)
+            lifecycle.later_word(conn, identity, ledger.questions_path)
             conn.execute("UPDATE v2_thread_review_jobs SET suggestion=NULL WHERE thread_id=?", (identity,))
             events.changed(conn, identity, outcome)
             events.schedule(conn, identity)
         elif answer["selections"] == ["approve"]:
-            outcome = _apply(conn, ledger, identity, intent, desk, report_error, finished, operator=actor, key=key)
+            if intent["kind"] == "close":
+                ended = _finish(conn, ledger, identity, intent, desk, report, finished, operator=actor, key=key,
+                                answer=receipt_of("closed", question, answer, reason, saved["version"]))
+                # The answer of a finish that waits is kept with it. The task of the desk repeats both.
+                return ended if "wait_code" in ended else dict(thread_id=identity, request_id=key, outcome="closed")
+            else:
+                outcome = _apply(conn, ledger, identity, intent, desk, report, operator=actor, key=key)
         else:
             raise ValueError(INVALID)
-    conn.execute("""INSERT INTO v2_thread_review_answers
-        (request_id,actor,thread_id,digest,question_json,answer_json,outcome,reason,saved_at,suggestion_version)
-        VALUES (?,?,?,?,?,?,?,?,?,?)""", (key, actor, identity, fingerprint, question and status._json(question),
-                                         status._json(answer), outcome, reason, tags.timestamp(),
-                                         None if release else saved["version"]))
+    record_answer(conn, receipt_of(outcome, question, answer, reason, None if release else saved["version"]))
     return dict(thread_id=identity, request_id=key, outcome=outcome)
 
 
@@ -516,6 +567,9 @@ async def request(ledger, action, args, auth):
         if action == ANSWER:
             row = events.job(conn, identity)
             intent = json.loads(row["suggestion"])["intent"] if row and row["suggestion"] else {}
+            waits = (lifecycle.waiting(conn, identity) or {}).get("answer")
+            if waits and waits["request_id"] == args.get("request_id"):
+                intent = {"kind": "close"}
         else:
             intent = _intent(args["review"]) if "review" in args else {}
         target = intent.get("survivor_id")
@@ -525,19 +579,22 @@ async def request(ledger, action, args, auth):
             identities.append(target)
         sources = [source for item in identities for source in registry.thread_source_ids(conn, item)]
         leads = [thread_leads.current_lead(conn, item) for item in identities]
-        return (actor, generation), leads, sources, thread_work.assignments(conn, sources, "report")
+        return (actor, generation), leads, sources, thread_work.assignments(conn, sources, "report"), intent.get("kind")
 
     finished = []
     try:
         bound = await ledger.store.read_feature(scope)
-        writer, leads, sources, reports = bound
+        writer, leads, sources, reports, kind = bound
         sessions = getattr(ledger.server, "sessions", None)
         assets = getattr(getattr(ledger.server, "notify", None), "report_assets", None)
         async with AsyncExitStack() as stack:
             if sessions is not None:
                 for stream in sorted({lead["stream_id"] for lead in leads if lead}):
                     await stack.enter_async_context(sessions._lifecycle_lock(*sessions.split(stream)))
-            report_error = await _closing_reports(stack, assets, sources, reports) if assets else None
+            if kind in ENDS:
+                report = await thread_duties.review_facts(stack, assets, sources, reports)
+            else:
+                report = await _closing_reports(stack, assets, sources, reports) if assets else None
 
             def commit(conn):
                 with ExitStack() as readers, conn:
@@ -554,12 +611,14 @@ async def request(ledger, action, args, auth):
                                 (args.get("request_id"),)).fetchone()):
                             raise ValueError(STALE)
                     if action == ANSWER:
-                        return _answer(conn, ledger, args, writer[0], report_error, finished)
-                    return place(conn, ledger, args, writer, report_error, finished)
+                        return _answer(conn, ledger, args, writer[0], report, finished)
+                    return place(conn, ledger, args, writer, report, finished)
             result = await ledger.write(commit, settle_on_cancel=True)
     except (sqlite3.Error, OSError, KeyError, TypeError, OverflowError) as exc:
         raise ValueError(coverage.UNAVAILABLE) from exc
     for notice in finished:
         thread_finish_notice.announce(ledger, notice)
     await ledger._notify_origins()
+    if action == ANSWER and "wait_code" in result:
+        raise ValueError(result["wait_code"])
     return result

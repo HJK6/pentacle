@@ -1,5 +1,6 @@
 """End-to-end coverage through the daemon's normal authenticated thread operations."""
 from contextlib import asynccontextmanager
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -500,7 +501,6 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
             if case == "replaced":
                 # The desk replaces a lead that has not answered. Its Chat keeps what it already received.
                 from test_thread_leads import NEXT, seat as open_seat
-                from test_thread_wake import decide
                 import thread_native
                 import thread_organization
                 import thread_tags as tags
@@ -528,8 +528,6 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
                         await filing.tick()
                     assert await h.store.read_feature(lambda c: identity in thread_organization.unanswered(
                         c, ledger.composite_stream, "operator:fixture"), slow=True)
-                    with pytest.raises(VerbError, match="thread_pending_reply"):
-                        await decide(h, identity, "finish", f"close-{filed}", evidence="receipt")
                 past, again, between = await h.store.read_feature(tagged)
                 assert past == again == [("thread", identity)] and ("thread", identity) not in between
                 # Filed, each still proves the assignment it was admitted under.
@@ -538,6 +536,7 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
                             for key in ("past", "again", "between")]
                 first, second, outside = await h.store.submit(admitted)
                 assert first["assignment_sequence"] < second["assignment_sequence"] and outside is None
+                await passes(h, identity, "again", "past")
                 return
             if case == "prefile":
                 assert (await send("prefile"))["submission_confirmed"]
@@ -552,8 +551,7 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
                 assert identity in {row["thread_id"] for row in view["threads"]}
                 assert unrelated not in {row["thread_id"] for row in view["threads"]}
                 assert not (await rpc(h, "thread.review"))["settled"]
-                with pytest.raises(VerbError, match="thread_pending_reply"):
-                    await decide(h, identity, "finish", "close", evidence="receipt")
+                await passes(h, identity, "prefile")
                 return
             if case in ("stage", "retry"):
                 paste = h.tmux.paste
@@ -791,6 +789,16 @@ async def plus_chat(h, tmp_path, monkeypatch):
         c.__dict__.update(ingest=ingest, send=send, final=final, restart=restarted, states=states, links=links,
                           blocked=blocked)
         yield c
+
+
+async def passes(h, identity, *keys):
+    """A finish leaves none of these messages behind. Each one is on the desk's list from then on."""
+    from test_thread_wake import decide
+
+    assert (await decide(h, identity, "finish", "passes", evidence="None"))["state"] == "finished"
+    works = await h.store.read_feature(lambda conn: [row[0].partition(":")[2] for row in conn.execute(
+        "SELECT source_id FROM v2_assistant_owed WHERE source_kind='thread' AND state='open'")])
+    assert sorted(json.loads(work.partition(":")[2])[1] for work in works if work.startswith("message:")) == sorted(keys)
 
 
 def file_store(tmp_path, monkeypatch):
@@ -1097,16 +1105,15 @@ def test_desk_finish_names_only_the_blocking_native_requests(tmp_path, monkeypat
                 return error.value
 
             denied = await refused(seat(h, SEAT_B), current)
-            assert denied.code == "thread_ledger_unauthorized" and str(denied) == denied.code
+            assert denied.code == "thread_ledger_unauthorized" and "--operator-source MESSAGE_ID" in str(denied)
             stale = await refused(h.desk, before)
             assert stale.code == "thread_revision_conflict" and str(stale) == stale.code
-            blocked = await refused(h.desk, current)
-            assert blocked.code == "thread_pending_reply"
             assert (await show(h, h.thread))["revision"] == current
             assert await h.store.read_feature(pending) == dict.fromkeys("abc", "waiting")
             assert not await h.store.read_feature(lambda conn: conn.execute(
                 "SELECT 1 FROM v2_thread_native_members WHERE stream=?", (SEAT_B,)).fetchone())
-            assert str(blocked) == 'thread_pending_reply: blocking_message_ids=["a","b","c"]'
+            await passes(h, h.thread, "a", "b", "c")
+            assert await h.store.read_feature(pending) == dict.fromkeys("abc", "waiting")
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -1262,8 +1269,6 @@ def test_unproven_send_blocks_until_its_deadline_and_again_after_late_proof(tmp_
             if lead in {"replaced-inside", "closed"}:
                 await replace()
                 assert not await settled()
-            with pytest.raises(VerbError, match="thread_pending_reply"):
-                await decide(h, c.tid, "finish", "early", evidence="None")
             if lead == "closed":
                 receipt = await h.store.get_send_receipt(c.sid, "lost")
                 assert (receipt["state"], receipt["reason"]) == ("not_landed", "seat_closed_unproven")
@@ -1291,8 +1296,6 @@ def test_unproven_send_blocks_until_its_deadline_and_again_after_late_proof(tmp_
             assert (await h.store.get_send_receipt(c.sid, "lost"))["late_proof"] is True
             assert await c.blocked()
             assert not await settled()
-            with pytest.raises(VerbError, match="thread_pending_reply"):
-                await decide(h, c.tid, "finish", "late", evidence="None")
             assert await c.states() == {"lost": "waiting"}
             event = await c.final()
             if lead != "same":
@@ -1372,9 +1375,6 @@ def test_an_input_after_the_deadline_waits_for_its_answer(tmp_path, monkeypatch,
             await c.filing.tick()
             assert (await show(h, c.tid))["state"] == state
             assert await c.states() == {"lost": "waiting"} and await c.blocked()
-            if state == "open":
-                with pytest.raises(VerbError, match="thread_pending_reply"):
-                    await decide(h, c.tid, "finish", "late", evidence="None")
             answer = await c.final()
             for _ in range(2):
                 await c.filing.tick()
@@ -1678,14 +1678,10 @@ async def expire(c, key="lost"):
 
 
 async def held(c, key="lost"):
-    """The receiver has the message, so the thread cannot close. Its stamp alone proves nothing else."""
-    from test_thread_wake import decide
-
+    """The receiver has the message, so it waits for an answer. Its stamp alone proves nothing else."""
     for _ in range(2):
         await c.filing.tick()
         assert await c.blocked()
-        with pytest.raises(VerbError, match="thread_pending_reply"):
-            await decide(c.h, c.tid, "finish", "late", evidence="None")
         assert not await c.links() and not await late_rows(c, key)
         await c.restart()
 
@@ -1722,6 +1718,7 @@ def test_the_input_of_a_retry_keeps_its_thread_open(tmp_path, monkeypatch, queue
             await held(c)
             await c.final()
             await held(c)
+            await passes(h, c.tid, "lost")
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -1771,6 +1768,7 @@ def test_only_an_input_with_the_sends_own_stamp_holds_an_expired_send(tmp_path, 
             await expire(c)
             if count:
                 await held(c)
+                await passes(h, c.tid, "lost")
             else:
                 await c.filing.tick()
                 assert not await c.blocked()
@@ -1801,8 +1799,7 @@ def test_an_operator_question_that_quotes_an_agent_header_is_proof(tmp_path, mon
             assert (event["kind"], event["request_id"], event["receipt_id"]) == ("USER", "quote", sent["receipt_id"])
             assert len(await late_rows(c, "quote")) == int(late)
             await c.filing.tick()
-            with pytest.raises(VerbError, match="thread_pending_reply"):
-                await decide(h, c.tid, "finish", "late", evidence="None")
+            assert await c.blocked()
             answer = await c.final()
             for _ in range(2):
                 await c.filing.tick()

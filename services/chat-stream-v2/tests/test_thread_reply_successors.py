@@ -1,6 +1,7 @@
 """Operator replies and an independently authorized desk finish across desk changes."""
 
 from contextlib import closing
+import json
 import uuid
 
 import pytest
@@ -26,6 +27,7 @@ from test_thread_review import cleanup, reviewed, switch
 from test_thread_rolling import enable as enable_rolling
 from test_thread_spawn import (HOST, SPAWN, SpawnCtl, _native_machine, choice, clients,
                                enable, install_transcript, native_event, operator, prepare)
+from thread_items import items
 from v2_runtime import iso_now
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -117,10 +119,8 @@ async def finish(h, client, tid, point, desk, case):
     with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
         await cleanup(h, desk, key="invalid", identity=tid, ruling_message_id="absent")
     if case == "open-point":
-        with pytest.raises(ValueError) as refusal:
-            await cleanup(h, desk, key="unsettled", identity=tid)
-        assert "thread_close_unsettled" in str(refusal.value) and "not filed " + point["id"] in str(refusal.value)
-        assert (await show(client, tid))["state"] == "open"
+        assert (await cleanup(h, desk, key="unsettled", identity=tid))["state"] == "finished"
+        assert point["id"] in json.loads((await items(h))["file"]["source_ids"])
         return
     await rpc(h, "thread.update", seat(h, FINAL), thread_id=tid, key="file",
               changes=[dict(kind="filing", point=point["point"], home=HOME)])

@@ -7,6 +7,7 @@ from test_thread_publish_tags import run
 from test_thread_registry import command, configure, opened
 from test_work_lanes import Env, seed_legacy_done, seed_lane_work, seed_pending_goal, seed_routed_lane_input
 from test_work_lanes_adoption import _admit_routing_lane
+from thread_items import items
 
 SETTING = "thread.lane.ownership"
 
@@ -174,7 +175,7 @@ def test_assignment_changes_are_atomic_and_fence_old_dispatches(tmp_path):
     run(tmp_path, body)
 
 
-def test_bound_lane_blocks_legacy_finish_even_with_writes_disabled(tmp_path):
+def test_bound_lane_passes_to_the_desk_even_with_writes_disabled(tmp_path):
     async def body(h):
         env = Env(h.store, h.composite, h.generation)
         await configure(h)
@@ -186,10 +187,9 @@ def test_bound_lane_blocks_legacy_finish_even_with_writes_disabled(tmp_path):
         assert result["event"]["operation"] == "bind_thread"
         assert (await bind(env, lane, identity))["duplicate"]
         await mode(h, "off")
-        before = await command(h, "show", identity)
-        with pytest.raises(ValueError, match="^thread_accountable_lane_open$"):
-            await command(h, "finish", identity)
-        assert await command(h, "show", identity) == before
+        assert (await command(h, "finish", identity))["state"] == "finished"
+        assert (await items(h)).keys() == {"lane"}
+        assert "accountable_thread_id" not in (await h.store.get_work_lane(lane["lane_id"]))["lane"]
     run(tmp_path, body)
 
 
@@ -295,10 +295,14 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
         with pytest.raises(VerbError, match="work lanes require"):
             await h.server._on_work_lanes_show({**frame, "_auth_context": {}})
 
+        def vacancies_heard():
+            return sum(name == SEAT_A.split(":")[1] and "lane-vacancy" in text for name, text in h.tmux.inputs)
+
         async def scan():
             await return_due(h.composite)
             await return_due(h.composite)
-            return await notices(h)
+            # The thread itself has its own task, see test_thread_task.py.
+            return [row for row in await notices(h) if "lane-vacancy" in row["notice_id"]]
 
         first, = await scan()
         assert first["recipient_stream_id"] == SEAT_A
@@ -308,7 +312,7 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
         shown = next(lane for lane in inventory["lanes"] if lane["lane_id"] == lane_id)
         assert shown["executor"] == {"stream_id": SEAT_B, "generation": h.gen[SEAT_B]}
         await drain(h)
-        assert h.inputs_at(SEAT_A) == 0
+        assert vacancies_heard() == 0
         first, = await scan()
         assert first["terminal_reason"] == "thread_work_superseded"
 
@@ -328,7 +332,7 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
         await drain(h)
         await scan()
         await drain(h)
-        assert h.inputs_at(SEAT_A) == 1
+        assert vacancies_heard() == 1
         await command(h, "lead.clear", thread)
         assert len(await scan()) == 2
         await command(h, "lead.set", thread, stream=SENDER)
@@ -343,7 +347,7 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
             await drain(h)
             proof.landed = True
             await drain(h)
-            assert h.inputs_at(SEAT_A) == expected - 2
+            assert vacancies_heard() == expected - 2
             await h.store.update_session(*SENDER.split(":", 1), offline_since_ts=None)
             assert (await h.server._on_work_lanes_show(frame))["projection"]["executor"]["generation"] == h.gen[SENDER]
             assert len(await scan()) == expected
@@ -360,7 +364,7 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
         stale = (await notices(h))[-1]
         assert stale["notice_id"] == third["notice_id"]
         assert stale["terminal_reason"] == "thread_work_superseded"
-        assert h.inputs_at(SEAT_A) == 3
+        assert vacancies_heard() == 3
         h.composite.thread_ledger, _ = await restart(h, h.ledger)
         await h.store.update_session(*SENDER.split(":", 1), offline_since_ts="2026-01-01T00:00:00Z")
         current = await scan()
@@ -368,7 +372,7 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
         assert current[-1]["notice_id"] != third["notice_id"]
         await drain(h)
         await drain(h)
-        assert h.inputs_at(SEAT_A) == 4
+        assert vacancies_heard() == 4
         assert len(await scan()) == 7
 
         # The staffed sweep wins between the stale refusal and terminal write.
@@ -390,7 +394,7 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
         with monkeypatch.context() as patch:
             patch.setattr(h.store, "terminal_outbound_notice", sweep_first)
             await drain(h)
-        assert observed == [racing["notice_id"]] and h.inputs_at(SEAT_A) == 4
+        assert observed == [racing["notice_id"]] and vacancies_heard() == 4
         await h.store.update_session(*SENDER.split(":", 1), offline_since_ts="2026-01-01T00:00:00Z")
         final = await scan()
         assert len(final) == 9

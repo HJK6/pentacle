@@ -43,12 +43,17 @@ async def test_next_check_survives_park_and_reopen(tmp_path):
 async def test_desk_claim_survives_outbox_cleanup(tmp_path):
     async with live(tmp_path, preview=False) as h:
         await decide(h, progress=False)
-        await command(h, "lead.clear", h.thread, caller=h.desk)
-        due = datetime.now(timezone.utc) + QUIET
+        due = datetime.now(timezone.utc)
+
+        def checkpoint(conn):
+            with conn:
+                events.schedule(conn, h.thread, due_at=tags.timestamp(due))
+
+        await h.store.submit(checkpoint)
         await events.drain(h.ledger, due)
         first, = await review_notices(h)
         assert first["recipient_stream_id"] == h.desk["stream_id"]
-        assert json.loads(first["metadata"])["review"] == "no_lead"
+        assert json.loads(first["metadata"])["review"] == "deadline"
         key = first["notice_id"]
         assert await h.store.claim_outbound_notice(key, owner="queue", lease_s=30)
         assert await h.store.complete_outbound_notice(key, owner="queue")
@@ -60,7 +65,8 @@ async def test_desk_claim_survives_outbox_cleanup(tmp_path):
                 events.changed(conn, h.thread, "registry")
 
         await h.store.submit(trim_and_requeue)
-        await events.drain(h.ledger, due + QUIET)
+        await h.store.submit(checkpoint)
+        await events.drain(h.ledger, due)
         assert not await review_notices(h), "repeated desk notice after retention"
         assert not (await read_job(h))["dirty"]
         assert not h.phones.sent

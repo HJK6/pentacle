@@ -120,6 +120,24 @@ def guard_close(conn, stream, thread):
         raise ValueError("thread_promise_pending")
 
 
+def to_desk(conn, stream, thread):
+    """At a finish the desk keeps the promise: the same item, deadline and proof, now in its own home."""
+    from thread_home import _owner
+
+    home_thread = _owner(conn, stream)
+    rows = conn.execute("""SELECT p.owed_id FROM v2_promise_threads p JOIN v2_assistant_owed o USING(owed_id)
+        WHERE p.thread_id=? AND p.home=0 AND o.stream_id=? AND o.state='open'""", (thread, stream)).fetchall()
+    for (owed,) in rows:
+        if home_thread:
+            conn.execute("UPDATE v2_promise_threads SET thread_id=?,home=1,revision=revision+1 WHERE owed_id=?",
+                         (home_thread, owed))
+        else:
+            conn.execute("DELETE FROM v2_promise_threads WHERE owed_id=?", (owed,))
+        # The reminder of the former lead says nothing to the desk.
+        conn.execute("UPDATE v2_assistant_owed SET due_notice_at=NULL WHERE owed_id=?", (owed,))
+    return [owed for owed, in rows]
+
+
 def assignment(conn, thread):
     import thread_chat, thread_direct, thread_home, thread_leads, thread_registry
     if (not isinstance(thread, str) or thread_home.protected(conn, thread)

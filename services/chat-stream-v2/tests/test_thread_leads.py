@@ -135,7 +135,9 @@ def test_replace_clear_park_finish_and_rebuild(tmp_path):
             assert await events() == before
             await command(h, "lead.set", other, stream=NEXT)
             await command(h, "lead.clear", other)
-            await change("reopen", "reopened")
+            # A finish is a recorded decision, so a return names the state it was decided on.
+            await change("reopen", "reopened", request_id=action, reason="More to say",
+                         expected_revision=(await command(h, "show", identity))["revision"])
         await change("lead.set", "lead_set", stream=OTHER)
         await change("rename", "renamed", title="Still led")
         shown = await command(h, "show", identity)
@@ -344,8 +346,8 @@ def test_overview_reads_plain_leads_with_the_same_queries_for_any_number(tmp_pat
                     conn.set_trace_callback(None)
             return await h.store.read_feature(count)
         await lead(0)
-        assert await queries() == (1, 4)
+        assert await queries() == (1, 5)
         for number in range(1, 100):
             await lead(number)
-        assert await queries() == (100, 4)
+        assert await queries() == (100, 5)
     run(tmp_path, body)

@@ -1,18 +1,305 @@
-"""One desk alert for an unstaffed open discussion, even without pending work."""
+"""One desk task for every open thread that has nobody to answer or nothing left to discuss."""
 
-from functools import cached_property
+from datetime import datetime, timezone
+from functools import cached_property, partial
+import hashlib
+import json
+import shlex
 from time import time
+import uuid
 
 from account_store import AccountStore
+import agent_stop
 from store_assistant_binding import _seat_conn
+from store_lifecycle_authority import configured, front_desk_principal
 import store_work_lanes
+import thread_direct
 import thread_leads
 import thread_public_append
 import thread_registry
+import thread_remaining
 import thread_replace
+import thread_review as review
 import thread_review_events
 import thread_subscription
+import thread_tags as tags
 import work_lane_vacancy
+
+
+# -- the one task of a thread --------------------------------------------------
+#
+# It lives in the thread's row of v2_thread_review_jobs, independent of the rolling fields. An ID without
+# an end is open. Only a finish, the desk's word that the agent is ready, or the same agent coming back ends it.
+
+LOSS, DONE, FINISH, ENDED = "loss", "done", "finish", "ended"
+COLUMNS = dict(task_id="TEXT", task_reasons="TEXT", task_due_at="TEXT", task_end="TEXT", finish_intent="TEXT")
+#: An open task is told again after this long, and after a failed delivery after that long.
+REMIND_S, RETRY_S = 300, 30
+#: A finish or a replacement on its way is no reason to remind. A finish that still waits after this long is.
+WAITING_S = 3600
+
+
+def initialize(conn):
+    have = {row[1] for row in conn.execute("PRAGMA table_info(v2_thread_review_jobs)")}
+    for name, kind in COLUMNS.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE v2_thread_review_jobs ADD COLUMN {name} {kind}")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_task_open ON v2_thread_review_jobs(thread_id)
+        WHERE task_id IS NOT NULL AND task_end IS NULL""")
+    thread_registry.lifecycle.mark_start(conn)
+
+
+def open_task(conn, thread_id):
+    return conn.execute("""SELECT thread_id,task_id,task_reasons,task_due_at,finish_intent FROM v2_thread_review_jobs
+        WHERE thread_id=? AND task_id IS NOT NULL AND task_end IS NULL""", (thread_id,)).fetchone()
+
+
+def _causes(task):
+    return {item["cause"]: item for item in json.loads(task["task_reasons"])}
+
+
+def require_task(conn, thread_id, reason, *, intent=None, **facts):
+    """In the caller's transaction: the ID of the thread's one open task, with this cause added to it.
+
+    `intent` is a finish that has to wait. The regular check repeats it at its `retry_at`."""
+    task = open_task(conn, thread_id)
+    causes = _causes(task) if task else {}
+    waited = json.loads(task["finish_intent"] or "{}") if task else {}
+    if intent and intent["actor"]["role"] == "operator":
+        causes.pop(ENDED, None)
+    fresh = intent is not None and intent["request_id"] != waited.get("request_id")
+    if reason not in causes or fresh or facts:
+        try:
+            lead = thread_leads.current_assignment(conn, thread_id)
+        except thread_leads.ThreadLeadError:
+            lead = None
+        causes[reason] = {"cause": reason, "at": tags.timestamp(), "assignment": lead and lead["assignment_sequence"], **facts}
+    identity = task["task_id"] if task else "task-" + uuid.uuid4().hex
+    stored = json.dumps(intent, sort_keys=True) if intent is not None else task and task["finish_intent"]
+    due_at = task and task["task_due_at"]
+    if intent is not None:  # What ends without an event of its own is looked at with every reminder.
+        due_at = intent.get("retry_at") or tags.timestamp(datetime.fromtimestamp(time() + REMIND_S, timezone.utc))
+    # A new row must not wake the rolling review, whose rows start dirty.
+    conn.execute("""INSERT INTO v2_thread_review_jobs(thread_id,dirty,task_id,task_reasons,task_due_at,finish_intent)
+        VALUES (?,0,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET task_id=excluded.task_id,task_end=NULL,
+        task_reasons=excluded.task_reasons,task_due_at=excluded.task_due_at,finish_intent=excluded.finish_intent""",
+        (thread_id, identity, json.dumps(list(causes.values()), sort_keys=True), due_at, stored))
+    return identity
+
+
+def ended(conn, intent, code):
+    """What the operator asked for themselves never ends without the desk hearing of it. Called while its task is open."""
+    thread = intent["thread_id"]
+    if intent["actor"]["role"] != "operator":
+        return
+    title = conn.execute("""SELECT title FROM v2_thread_events WHERE thread_id=? AND operation IN ('opened','renamed')
+        ORDER BY sequence DESC LIMIT 1""", (thread,)).fetchone()[0]
+    asked = "approval" if "answer" in intent else "Delete"
+    _name(conn, thread_registry.canonical_thread_id(conn, thread), [dict(
+        deleted=f"{asked} of {_causes(open_task(conn, thread))[FINISH]['at']}", title=title, refused=code)])
+
+
+def _name(conn, thread, asked):
+    task = open_task(conn, thread)
+    before = _causes(task).get(ENDED, {}).get("asked", []) if task else []
+    require_task(conn, thread, ENDED, asked=[*before, *(item for item in asked if item not in before)])
+
+
+def merged(conn, thread, survivor):
+    """Nobody sees the task of a thread that is part of another one, so what it says of the operator's Delete moves."""
+    task = open_task(conn, thread)
+    if task and (cause := _causes(task).get(ENDED)):
+        _name(conn, survivor, cause["asked"])
+
+
+def _end(conn, thread_id, kind, **facts):
+    conn.execute("""UPDATE v2_thread_review_jobs SET task_end=?,task_due_at=NULL,finish_intent=NULL
+        WHERE thread_id=? AND task_id IS NOT NULL AND task_end IS NULL""",
+        (json.dumps({"kind": kind, "at": tags.timestamp(), **facts}, sort_keys=True), thread_id))
+
+
+def _drop(conn, task, *reasons, kind="resumed", **facts):
+    """These causes no longer hold. Without another one the task has ended. A finish on its way goes on."""
+    causes = {name: item for name, item in _causes(task).items() if name not in reasons}
+    if causes:
+        conn.execute("UPDATE v2_thread_review_jobs SET task_reasons=? WHERE thread_id=?",
+                     (json.dumps(list(causes.values()), sort_keys=True), task["thread_id"]))
+    else:
+        _end(conn, task["thread_id"], kind, **facts)
+
+
+def finish_task(conn, thread_id, finish_sequence):
+    """In the transaction of a finish: end the task with its receipt."""
+    _end(conn, thread_id, "finished", sequence=finish_sequence)
+
+
+def _ready_key(task, lead):
+    # One word of the desk covers one incident and one exact run in one assignment.
+    facts = [task["task_id"], task["thread_id"], lead["assignment_sequence"], lead["stream_id"], lead["generation"]]
+    return "ready-" + hashlib.sha256(json.dumps(facts).encode()).hexdigest()[:20]
+
+
+def due(conn, ledger, desk):
+    """The open tasks this desk sees, each with the `ready_key` it may confirm."""
+    if desk != (thread_subscription._desk_recipient(conn, ledger.composite) or (None,))[0]:
+        return []
+    scan, items = Scan(conn, ledger), []
+    for row in conn.execute(thread_registry.CURRENT, (ledger.composite_stream,)).fetchall():
+        task = open_task(conn, row["thread_id"]) if row["state"] == "open" else None
+        standing = task and scan.standing(row["thread_id"])
+        if not standing:
+            continue
+        lead, problem = standing
+        ready = _ready_key(task, lead) if lead and not problem else None
+        items.append(dict(thread_id=row["thread_id"], title=row["title"], task_id=task["task_id"],
+                          reasons=list(_causes(task)), since=min(c["at"] for c in _causes(task).values()),
+                          retry_at=task["task_due_at"], lead=lead and dict(lead), ready_key=ready,
+                          text=_body(scan, task, lead, problem)))
+    return items
+
+
+def confirm_ready(conn, thread_id, stream, key, reference, desk):
+    """The desk's word that this agent has read the thread. It ends the task and assigns nobody."""
+    row = conn.execute("SELECT task_id,task_end FROM v2_thread_review_jobs WHERE thread_id=?", (thread_id,)).fetchone()
+    receipt = dict(by=list(desk), stream=stream, key=key, reference=reference)
+    ended = json.loads(row["task_end"]) if row and row["task_end"] else {}
+    if ended.get("kind") == "ready" and all(ended.get(name) == value for name, value in receipt.items()):
+        return dict(thread_id=thread_id, task_id=row["task_id"], state="ready")
+    task, lead = open_task(conn, thread_id), thread_leads.current_assignment(conn, thread_id)
+    if (not task or not lead or lead["stream_id"] != stream or key != _ready_key(task, lead)
+            or not thread_leads.qualifies(conn, thread_id) or agent_stop.current(conn, stream)):
+        raise ValueError("thread_ready_stale")
+    told = conn.execute("SELECT reply,created_at FROM v2_tell_deliveries WHERE tell_id=?", (reference,)).fetchone()
+    delivery = (json.loads(told["reply"]).get("delivery") or {}) if told else {}
+    assigned = conn.execute("SELECT created_at FROM v2_thread_events WHERE sequence=?",
+                            (lead["assignment_sequence"],)).fetchone()[0]
+    causes = _causes(task)
+    # A finish that waits was decided for the thread, whoever leads it. It ends by itself or by a new decision.
+    ending = [name for name in causes if name != FINISH or not task["finish_intent"]]
+    since = max(tags.instant(at) for at in (assigned, *(causes[name]["at"] for name in ending)))
+    # The agent's own message to this desk proves both that it runs and that it can answer.
+    if ((delivery.get("from_stream_id"), delivery.get("to_stream_id")) != (stream, desk[0])
+            or told["created_at"] < since.timestamp()):
+        raise ValueError("thread_ready_reference_invalid")
+    _drop(conn, task, *ending, kind="ready", **receipt)
+    return dict(thread_id=thread_id, task_id=task["task_id"], state="ready")
+
+
+def _owed(conn, thread):
+    """How many answers the thread still owes. Doubtful ones count. What passed to the desk at an earlier finish does not."""
+    from thread_native import _open_inputs
+    from thread_record import pending_rows
+    import thread_duties
+
+    sources = thread_registry.thread_source_ids(conn, thread)
+    stream = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (thread,)).fetchone()[0]
+    found = [(kind, key, chat) for kind, chat, key in _open_inputs(conn, thread)]
+    found += [("operator_message", row["input_request_id"], None) for row in pending_rows(conn, sources, 0, -1)]
+    return sum(not any(thread_duties.taken(conn, stream, source, *item) for source in sources) for item in found)
+
+
+def _body(scan, task, lead, problem):
+    """Which thread, why, what it owes, and the commands ready to copy. Each one is accepted as things stand now."""
+    conn = scan.conn
+    thread, causes, ledger = task["thread_id"], _causes(task), "agent-orch thread-ledger thread"
+    title = conn.execute("""SELECT title FROM v2_thread_events WHERE thread_id=? AND operation IN ('opened','renamed')
+        ORDER BY sequence DESC LIMIT 1""", (thread,)).fetchone()[0]
+    why = [problem] if problem else ["It has a new agent that has not told you yet that it has read the thread."] * (LOSS in causes)
+    if DONE in causes:
+        why.append("Its discussion looks finished. Check the latest words.")
+    intent = json.loads(task["finish_intent"] or "{}")
+    if FINISH in causes:
+        words = thread_registry.lifecycle
+        if intent:
+            why.append(words.wait_words(intent["wait_code"], intent["retry_at"]))
+        elif ENDED not in causes:
+            why.append("A finish that waited no longer fits. " + words.refused_words(causes[FINISH].get("refused")))
+    if ENDED in causes:
+        why += [f"The operator's {item['deleted']} for \"{item['title']}\" ended without closing it. "
+                + thread_registry.lifecycle.refused_words(item["refused"]) for item in causes[ENDED]["asked"]]
+    owed = _owed(conn, thread)
+    lines = [f"\"{title}\" needs you.", *why, f"You owe {owed} answer{'' if owed == 1 else 's'} there." if owed else "No answer is owed there."]
+    if owed and thread_leads.gone(conn, lead):  # Until there is an agent the desk may answer itself.
+        lines += ["To read them and answer yourself:", f"{ledger} pending-replies {thread} --json"]
+    if lead and not problem:
+        if LOSS in causes or DONE in causes or not intent:  # Only a finish that waits is decided.
+            lines += [f"To go on with {lead['stream_id']}, let it read the thread and tell you so. Then:",
+                      f"{ledger} lead set {thread} --stream {lead['stream_id']} --ready-for {_ready_key(task, lead)} --reference TELL_ID"]
+    else:
+        lines += _new_agent(scan, task)
+    return "\n".join([*lines, "To finish it. What is still open becomes yours:", f"{ledger} finish {thread} --reason \"ONE LINE FOR THE OPERATOR\""])
+
+
+def _new_agent(scan, task):
+    """How the thread gets another agent now. The model stays as it was ordered."""
+    conn, thread, ledger = scan.conn, task["thread_id"], "agent-orch thread-ledger thread"
+    lead, change = thread_leads.current_lead(conn, thread), thread_replace.pending(conn, thread)
+    if change and change["state"] != "recovery":
+        return ["A new agent is on its way."]
+    stop = lead and agent_stop.current(conn, lead["stream_id"])
+    if stop and stop["stop_cause"] == agent_stop.REFUSAL:
+        return ["Nobody gets its work before you have judged what was refused:", "agent-orch agent-stop list"]
+    target = {} if not stop else dict(model=stop["requested_model"], effort=stop["requested_effort"])
+    lines = []
+    if lead and (account := scan.account(lead)):
+        alias = scan.spare(lead)
+        if alias:
+            target["account"] = alias
+        else:
+            lines, lead = [f"{account} No other account of the same provider is free now."], None
+    if lead and all(target.values()) and thread_replace.offered(conn, scan.ledger, thread, target):
+        # Each attempt is a request of its own. The same command twice is one attempt.
+        tried = conn.execute("SELECT count(*) FROM v2_thread_replacements WHERE thread_id=?", (thread,)).fetchone()[0]
+        choice = "".join(f" --{name} {shlex.quote(value)}" for name, value in target.items())
+        return ["For a new agent, which reads the thread first:",
+                f"{ledger} replace {thread} --request-id {task['task_id']}-{tried + 1}{choice}"]
+    if change:
+        lines.append("Its last change of agent got stuck. Close the agent that must not lead it.")
+    return [*lines, "To give it to an agent that is free, which reads the thread first:", f"{ledger} lead set {thread} --stream AGENT"]
+
+
+async def retry(ledger):
+    """Try each finish again that had to wait. When the thread has changed since, the desk decides again."""
+    def waiting(conn):
+        return conn.execute(
+            """SELECT thread_id,task_id,finish_intent,task_due_at FROM v2_thread_review_jobs WHERE task_id IS NOT NULL
+            AND task_end IS NULL AND finish_intent IS NOT NULL AND task_due_at<=?""",
+            (tags.timestamp(datetime.fromtimestamp(time(), timezone.utc)),)).fetchall()
+
+    for read in await ledger.store.read_feature(waiting):
+        thread, intent = read["thread_id"], json.loads(read["finish_intent"])
+        try:
+            await thread_registry.lifecycle.repeat(ledger, intent)
+        except ValueError as exc:
+            def give_back(conn, code=str(exc).partition(":")[0]):
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    task = open_task(conn, thread)
+                    if not task or any(task[name] != read[name] for name in ("task_id", "finish_intent", "task_due_at")):
+                        return  # Another word came in between. This check says nothing about it.
+                    thread_registry.lifecycle.refuse(conn, intent, code)
+                    ended(conn, intent, code)
+                    causes = _causes(open_task(conn, thread))
+                    causes[FINISH].update(refused=code, at=tags.timestamp())
+                    conn.execute("UPDATE v2_thread_review_jobs SET finish_intent=NULL,task_due_at=NULL,task_reasons=? "
+                                 "WHERE thread_id=?", (json.dumps(list(causes.values()), sort_keys=True), thread))
+                    if thread_registry.canonical_thread_id(conn, thread) != thread:
+                        _end(conn, thread, "merged")  # Nobody sees the task of a thread that is part of another one.
+            await ledger.write(give_back)
+
+
+def lead_exit(conn, stream, generation):
+    """The open thread this agent would leave without anyone. Asked before every unforced close."""
+    if not thread_replace._ready(conn) or front_desk_principal(conn, configured(conn)) is None:
+        return None  # Without an assistant nobody could take the thread over.
+    identity = thread_leads.lead_thread_of(conn, stream)
+    if (not identity or thread_leads.current_lead(conn, identity) != dict(stream_id=stream, generation=generation)
+            or thread_direct.audience(conn, identity) is not None or thread_replace.pending(conn, identity)
+            or agent_stop.current(conn, stream)  # Its thread has lost it already.
+            or (task := open_task(conn, identity)) and task["finish_intent"]  # Its last words are stored and the desk has the rest.
+            or conn.execute("SELECT 1 FROM v2_assistant_home_threads WHERE thread_id=?", (identity,)).fetchone()):
+        return None
+    return identity
 
 
 class Scan:
@@ -22,21 +309,32 @@ class Scan:
         self.conn, self.ledger = conn, ledger
 
     @cached_property
-    def pools(self):
+    def usage(self):
         runtime = getattr(self.ledger.server, "account_runtime", None)
-        store = AccountStore(self.conn, getattr(runtime, "policy", {}), initialize=False)
-        return {(p["provider"], p["pool_id"]): p for p in store.readback(now=time())["quota_pools"]}
+        return AccountStore(self.conn, getattr(runtime, "policy", {}), initialize=False).readback(now=time())
+
+    @cached_property
+    def pools(self):
+        return {(p["provider"], p["pool_id"]): p for p in self.usage["quota_pools"]}
 
     def problem(self, lead):
         """A reason confirms loss, False confirms recovery, None proves neither."""
         if not lead:
             return "No lead is assigned."
         target = lead["stream_id"], lead["generation"]
+        if agent_stop.current(self.conn, target[0]):
+            return "Its agent is stopped and takes no input. Rule on the stop first, see agent-orch agent-stop list."
         seat = _seat_conn(self.conn, target[0]) if thread_leads.seat_active(self.conn, *target) else None
         if not seat or seat["pane_status"] == "pane_dead" or seat.get("presumed_dead_at") or seat.get("offline_since_ts"):
             return "The assigned seat is unavailable."
         if seat["pane_status"] != "pane_alive":
             return None
+        return self.account(lead)
+
+    def account(self, lead):
+        """What `problem` says of the account alone. It outlives the agent."""
+        target = lead["stream_id"], lead["generation"]
+        seat = _seat_conn(self.conn, target[0])
         account = self.conn.execute("""SELECT b.active,b.host,b.provider,b.pool_id,b.health
             FROM v2_account_session_bindings s LEFT JOIN v2_account_bindings b USING(binding_key)
             WHERE s.stream_id=? AND s.generation=?""", target).fetchone()
@@ -48,7 +346,24 @@ class Scan:
             return "The provider refused the lead's account."
         if account["health"] != "healthy":
             return None
-        pool = self.pools.get((account["provider"], account["pool_id"]))
+        return self._allowance(account["provider"], account["pool_id"])
+
+    def spare(self, lead):
+        """Another account of the same provider and host with proven allowance, the freest one first."""
+        own = self.conn.execute("""SELECT b.host,b.provider,b.pool_id FROM v2_account_session_bindings s
+            JOIN v2_account_bindings b USING(binding_key) WHERE s.stream_id=? AND s.generation=?""",
+            (lead["stream_id"], lead["generation"])).fetchone()
+        free = []
+        for item in self.usage["accounts"]:
+            pool = self.pools.get((item["provider"], item["pool_id"]))
+            if (item["active"] and item["health"] == "healthy" and (item["host"], item["provider"]) == (own["host"], own["provider"])
+                    and item["pool_id"] != own["pool_id"] and pool["eligibility"]["eligible"]
+                    and self._allowance(item["provider"], item["pool_id"]) is False):
+                free.append((max(window["pct"] for window in pool["observation"]["windows"].values()), item["alias"]))
+        return min(free)[1] if free else None
+
+    def _allowance(self, provider, pool_id):
+        pool = self.pools.get((provider, pool_id))
         if not pool or not pool["fresh"]:
             return None
         reading = pool["observation"]
@@ -66,46 +381,154 @@ class Scan:
             return "The lead's account is out of usage."
         return False
 
-    def incident(self, thread):
+    def standing(self, thread):
+        """The assignment and what `problem` says of it. None when the desk has no part in this thread."""
         conn, ledger = self.conn, self.ledger
-        if thread_replace.pending(conn, thread):
-            return  # The replacement finds the next lead or asks the desk itself.
         try:
             if not thread_review_events.visible(conn, ledger, thread):
-                return
+                return None
             lead = thread_leads.current_assignment(conn, thread)
-        except thread_leads.ThreadLeadError:
+            problem = self.problem(lead)
+            if problem or open_task(conn, thread):
+                thread_public_append.desk_cleanup_sources(conn, ledger, thread)
+            # A vacant work lane hides the lead that a stop keeps in place.
+            hidden = None if lead else thread_leads.current_lead(conn, thread)
+        except ValueError:
+            return None
+        if hidden and agent_stop.current(conn, hidden["stream_id"]):
+            problem = self.problem(hidden)
+        return lead, problem
+
+    def _quiet(self, thread):
+        """Look once when the quiet time of a healthy thread ends. Its row keeps the time of the next look."""
+        conn, now = self.conn, datetime.fromtimestamp(time(), timezone.utc)
+        row = conn.execute("SELECT task_due_at,task_end FROM v2_thread_review_jobs WHERE thread_id=?", (thread,)).fetchone()
+        if row and row["task_due_at"] and tags.instant(row["task_due_at"]) > now:
             return
-        if not lead and store_work_lanes.open_accountable_lane_conn(conn, thread):
-            return  # The lane vacancy worker already owns this loss.
-        reason = self.problem(lead)
-        if reason is None:
-            return
-        episode = lead["assignment_sequence"] if lead else conn.execute("""SELECT max(sequence)
-            FROM v2_thread_events WHERE thread_id=? AND operation IN
-            ('opened','lead_cleared','reopened','merge_undo_open')""", (thread,)).fetchone()[0]
-        base = f"{work_lane_vacancy.ASSIGNMENT}{thread}:{episode}"
-        identity = work_lane_vacancy.incident_id(conn, base)
-        if not reason:
-            return base, identity, episode, None
         try:
-            thread_public_append.desk_cleanup_sources(conn, ledger, thread)
+            desk = thread_review_events.binding(conn, self.ledger)
         except ValueError:
             return
-        desk = thread_subscription._desk_recipient(conn, ledger.composite)
-        body = (f"Thread {thread} needs an assignee. {reason} Check the assignment and arrange a successor. "
-                "The successor must read pending requests and verify prior results before continuing.\n"
-                f"agent-orch thread-ledger thread show {thread} --json")
-        return base, identity, episode, (identity, desk, body)
+        said, again = thread_remaining.settled(conn, self.ledger, thread, desk[0], now)
+        ended = row and row["task_end"] and json.loads(row["task_end"])
+        judged = ended and ended["kind"] != "held"  # A hold only put the question off.
+        if said and not (judged and said <= tags.instant(ended["at"])):
+            yield partial(require_task, conn, thread, DONE)
+        else:
+            # The desk has judged these words. Only new ones can end the discussion again.
+            again = again or now + review.QUIET
+            yield partial(conn.execute, """INSERT INTO v2_thread_review_jobs(thread_id,dirty,task_due_at) VALUES (?,0,?)
+                ON CONFLICT(thread_id) DO UPDATE SET task_due_at=excluded.task_due_at""", (thread, tags.timestamp(again)))
+
+    def _talked(self, task):
+        """New words of the operator after the discussion was called finished."""
+        since = tags.instant(_causes(task)[DONE]["at"])
+        try:
+            desk = thread_review_events.binding(self.conn, self.ledger)
+            latest = next(thread_remaining._activity_rows(self.conn, self.ledger, task["thread_id"], desk[0]), None)
+        except thread_remaining.status.SOURCE_ERRORS:
+            return False
+        return bool(latest) and latest["author"] == "operator" and tags.instant(latest["happened_at"]) > since
+
+    def notice(self, thread):
+        """What the desk has to be told now: one message at the start and then a reminder, never one per input."""
+        conn, task = self.conn, open_task(self.conn, thread)
+        standing = task and self.standing(thread)
+        desk = standing and thread_subscription._desk_recipient(conn, self.ledger.composite)
+        moving = thread_replace.pending(conn, thread)
+        if not desk or moving and moving["state"] != "recovery":
+            return None  # A running replacement has its own deadline and tells the desk how it ended.
+        lead, problem = standing
+        if self._recovered(task, lead, problem):
+            return None
+        last, number, now = self._last(task), 0, time()
+        intent = json.loads(task["finish_intent"] or "{}")
+        if intent and not (intent["wait_code"] in ("thread_kept_open", "thread_show_first") and LOSS in _causes(task)):
+            # Someone is finishing it. The desk hears of a finish that was not its own once, and then only while it takes long.
+            began = heard = tags.instant(_causes(task)[FINISH]["at"])
+            if last and last["delivered_at"]:
+                heard = max(began, tags.instant(last["delivered_at"]))
+            if (intent["actor"]["role"] == "desk" or heard > began) and now < heard.timestamp() + WAITING_S:
+                return None
+        if last is None:
+            opened = min(tags.instant(item["at"]).timestamp() for item in _causes(task).values())
+            lane = store_work_lanes.open_accountable_lane_conn(conn, thread)
+            told = (moving or lane and not store_work_lanes.lane_executor_conn(conn, lane, retained=True)
+                    or self._reported(thread, lead))
+            if told and now - opened < REMIND_S:
+                return None  # The stuck replacement, the vacant work lane or the service before its update has told the desk.
+        else:
+            number = int(last["notice_id"].rsplit(":", 1)[1])
+            if last["delivered_at"]:
+                wait = tags.instant(last["delivered_at"]).timestamp() + REMIND_S
+            elif last["terminal_at"]:
+                stale = "superseded" in f"{last['terminal_reason']} {last['last_error']}"
+                wait = tags.instant(last["terminal_at"]).timestamp() + (0 if stale else RETRY_S)
+            else:
+                wait = None
+            if wait is not None:
+                if now < wait:
+                    return None
+                number += 1
+        return f"{self._prefix(task)}{number:06d}", desk, _body(self, task, lead, problem)
+
+    @staticmethod
+    def _prefix(task):
+        return f"{work_lane_vacancy.ASSIGNMENT}{task['thread_id']}:{task['task_id']}:"
+
+    def _reported(self, thread, lead):
+        """Whether an earlier version of the service told the desk of this very loss. Its notices name the assignment."""
+        episode = lead["assignment_sequence"] if lead else self.conn.execute("""SELECT max(sequence) FROM v2_thread_events
+            WHERE thread_id=? AND operation IN ('opened','lead_cleared','reopened','merge_undo_open')""", (thread,)).fetchone()[0]
+        base = f"{work_lane_vacancy.ASSIGNMENT}{thread}:{episode}"
+        return self.conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=? AND delivered_at IS NOT NULL",
+                                 (work_lane_vacancy.incident_id(self.conn, base),)).fetchone() is not None
+
+    def _last(self, task):
+        return self.conn.execute("""SELECT notice_id,delivered_at,terminal_at,terminal_reason,last_error
+            FROM v2_outbound_notices WHERE notice_id GLOB ? ORDER BY notice_id DESC LIMIT 1""",
+            (self._prefix(task) + "*",)).fetchone()
+
+    def _recovered(self, task, lead, problem):
+        """Nobody missed anything: the very run that was lost is back in its assignment, and what came meanwhile is
+        delivered to it. Or a new thread got its first agent before the desk heard of it."""
+        causes = _causes(task)
+        if problem is not False or LOSS not in causes:
+            return False
+        lost = causes[LOSS]["assignment"]
+        if lost is not None:
+            return lead["assignment_sequence"] == lost
+        last = self._last(task)
+        return not (last and last["delivered_at"]) and self.conn.execute(
+            "SELECT count(*) FROM v2_thread_events WHERE thread_id=? AND operation='lead_set'",
+            (task["thread_id"],)).fetchone()[0] == 1
 
     def changes(self):
-        rows = self.conn.execute(thread_registry.CURRENT, (self.ledger.composite_stream,))
-        for row in rows:
+        """Steps for the caller's transaction, in order. Each one is applied before the next is asked for."""
+        conn = self.conn
+        for row in conn.execute(thread_registry.CURRENT, (self.ledger.composite_stream,)).fetchall():
+            thread, task = row["thread_id"], open_task(conn, row["thread_id"])
             if row["state"] != "open":
+                if task and row["state"] == "finished":
+                    yield partial(_end, conn, thread, "closed")
                 continue
-            incident = self.incident(row["thread_id"])
-            if incident:
-                base, identity, episode, decision = incident
-                sent = self.conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=?", (identity,)).fetchone()
-                if (sent and not decision) or (not sent and decision and decision[1]):
-                    yield base, episode, decision
+            standing = self.standing(thread)
+            if standing is None:
+                continue
+            lead, problem = standing
+            if not task and not problem:
+                yield from self._quiet(thread)
+            elif task and DONE in _causes(task):
+                held = review._kept_open(review._record(conn, thread), datetime.fromtimestamp(time(), timezone.utc))
+                if held or self._talked(task):
+                    yield partial(_drop, conn, task, DONE, kind="held" if held else "resumed")
+                    task = open_task(conn, thread)
+            if problem and not (task and LOSS in _causes(task)):
+                yield partial(require_task, conn, thread, LOSS)
+            elif task and self._recovered(task, lead, problem):
+                yield partial(_drop, conn, task, LOSS, kind="recovered")
+            decision = self.notice(thread)
+            if decision and not conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=?", (decision[0],)).fetchone():
+                yield partial(thread_subscription.notify, conn, decision[0], ("thread_event", "", str(conn.execute(
+                    "SELECT max(sequence) FROM v2_thread_events WHERE thread_id=?", (thread,)).fetchone()[0])),
+                    *decision[1:], kind="thread_delivery", event=("thread_event", ""), path="thread_work")

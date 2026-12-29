@@ -8,7 +8,10 @@ import desk_stamp
 import store_routing as routing
 import thread_answer
 import thread_chat
+import thread_direct
+import thread_duties
 import thread_filing as filing
+import thread_registry as registry
 import thread_tags as tags
 import thread_turn_boundary as boundary
 
@@ -295,6 +298,36 @@ def unfiled_sends(conn):
             yield thread, stream, request, history
 
 
+def chat_input(conn, sources):
+    """What the operator sent to the agents of these threads and no thread holds, whatever became of it: stream, ID and place.
+
+    An agent that took a thread over has no served Chat there. All it was sent while it led counts, filed or not, also
+    after the next change. What came in the same second as a change counts too. `unfiled_sends` cannot see any of that,
+    so the fourth value is when one was sent that is not filed yet."""
+    from thread_leads import terms
+
+    return [tuple(row) for row in conn.execute(f"""WITH served AS (
+            SELECT stream_id,floor,ceiling FROM {thread_chat.SERVED} WHERE thread_id IN (SELECT value FROM json_each(:sources))),
+        chats AS (SELECT *,NULL AS since,NULL AS until FROM served UNION ALL
+            SELECT json_extract(value,'$[0]'),0,NULL,json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(:terms))
+        SELECT stream,request,min(place),CASE WHEN since IS NOT NULL AND NOT filed THEN min(sent) END FROM (
+            SELECT r.to_stream_id AS stream,r.request_id AS request,r.rowid AS place,r.created_at AS sent,c.since,EXISTS (
+                SELECT 1 FROM v2_thread_filing_state p WHERE p.source='reply' AND p.subject_stream=r.to_stream_id
+                AND p.subject_id=r.request_id) AS filed
+            FROM chats c CROSS JOIN {tags.RECEIPT_TABLE} r ON r.to_stream_id=+c.stream_id AND r.rowid>c.floor
+                AND (c.ceiling IS NULL OR r.rowid<=c.ceiling)
+            WHERE r.rowid>(SELECT coalesce(max(entries),0) FROM v2_thread_finish_decisions WHERE request_id=:mark)
+            AND CASE WHEN c.since IS NULL THEN NOT filed ELSE {tags.second('r.created_at')}>={tags.second('c.since')}
+                AND ({tags.second('r.created_at')}<={tags.second('c.until')} OR c.until IS NULL)
+                AND NOT EXISTS (SELECT 1 FROM served s WHERE s.stream_id=r.to_stream_id AND r.rowid>s.floor
+                    AND (s.ceiling IS NULL OR r.rowid<=s.ceiling)) END
+            AND r.actor_trusted=1 AND r.actor_stream_id LIKE 'operator:%'
+            AND coalesce(r.reason,'') NOT LIKE 'coalesced_replay:%')
+        WHERE NOT EXISTS (SELECT 1 FROM v2_thread_public_appends a WHERE a.lead_stream_id=stream AND a.request_id=request)
+        AND NOT EXISTS (SELECT 1 FROM {tags.ROUTE_TABLE} o WHERE o.input_request_id=request)
+        GROUP BY 1,2""", dict(sources=json.dumps(sources), terms=json.dumps(terms(conn, sources)), mark=registry.lifecycle.LATER))]
+
+
 def _binding(conn, stream, generation=None):
     try:
         return thread_chat.send_binding(conn, stream, generation)
@@ -364,10 +397,10 @@ def late_claim_entry(conn, rows, thread_id=None):
 def _complete(conn, assignment, birth, previous, final, revisions):
     """A landed queue row without its USER can still change the apparent interval."""
     stream = assignment["stream_id"]
-    start = conn.execute("""SELECT position FROM v2_thread_filing_state
-        WHERE source IN ('plus_started','desk_chat_started') AND subject_stream=? AND subject_id=?""",
-        (stream, assignment["thread_id"])).fetchone()
-    if not start:
+    # A Chat that led this thread twice has two floors. The first one sees every row that may count.
+    start = conn.execute(f"SELECT min(floor) FROM {thread_chat.SERVED} WHERE stream_id=? AND thread_id=? AND generation=?",
+                         (stream, assignment["thread_id"], assignment["generation"])).fetchone()
+    if start[0] is None:
         return False
     # Do not re-prove earlier settled turns or unregistered queue entries.
     # Refuse an overfull unresolved window instead of inferring a singleton.
@@ -434,7 +467,7 @@ def _machine_input(conn, event, event_id):
 
 def window(conn, assignment, *, final=None, legacy=False, interval=None, read_only=False):
     stream = assignment["stream_id"]
-    if legacy:
+    if final:
         birth = final["session_created_at"]
     else:
         seat = thread_chat._seat_conn(conn, stream)
@@ -505,21 +538,40 @@ def declare(conn, ledger, fields, writer):
     return dict(reply_set=digest, members=members, duplicate=bool(saved))
 
 
+def _still_its_answer(conn, assignment, admitted, final):
+    """An agent answers for a thread as long as it leads it. What it says after that may be about anything."""
+    from thread_lifecycle import STATE_EVENTS
+
+    stream, thread = assignment["stream_id"], assignment["thread_id"]
+    if registry.canonical_thread_id(conn, thread) != thread or thread_direct.membership(conn, stream):
+        return False
+    # A time in full seconds leaves the order within its second open, which is a doubt.
+    start, said = tags.instant(admitted).replace(microsecond=0), tags.instant(final["event_ts"])
+    ends = (tags.instant(at) for at, in conn.execute(f"""SELECT e.created_at FROM v2_thread_events e
+        LEFT JOIN v2_thread_lead_events l USING(sequence) WHERE e.thread_id=? AND e.sequence>?
+        AND (e.operation IN ('lead_cleared',{STATE_EVENTS})
+          OR e.operation='lead_set' AND (l.lead_stream_id<>? OR l.lead_generation<>?))""",
+        (thread, assignment["assignment_sequence"], stream, assignment["generation"])))
+    return all(end < start or said < (end if said.microsecond else end.replace(microsecond=0)) for end in ends)
+
 def decision(conn, row, archived):
+    """The turn that answers this message, for the lead that received it, also when it no longer leads."""
     stream, request = row["subject_stream"], row["subject_id"]
-    assignment = _binding(conn, stream)
+    rows, source = _proof(conn, stream, request)
+    assignment = source and admission(conn, stream, rows)
     if not assignment:
         return None
-    _, source = _proof(conn, stream, request)
-    if not source:
-        return None
     final = filing.first_native_final(conn, source, archived)
-    if not final or tags.instant(final["event_ts"]) > tags.instant(row["happened_at"]) + filing.REPLY_WINDOW:
+    if (not final or tags.instant(final["event_ts"]) > tags.instant(row["happened_at"]) + filing.REPLY_WINDOW
+            or not _still_its_answer(conn, assignment, rows[0]["created_at"], final)):
         return None
     turn = window(conn, assignment, final=final)
     if not turn or request not in turn[1]:
         return None
     key, revisions = turn
+    # Only an answer that names it settles a message the desk has. The end of that turn says nothing about it.
+    if any(thread_duties.handed_over(conn, stream, member) for member in revisions):
+        return None
     declaration = conn.execute("""SELECT * FROM v2_thread_native_declarations
         WHERE stream=? AND birth=? AND previous=?""", key).fetchone()
     if declaration:
@@ -587,3 +639,84 @@ def commit(conn, assignment, final, selector, revisions, prior=()):
             raise ValueError("thread_reply_conflict")
         tags.add_tags(conn, entry, [("thread", thread)], origin="default")
     routing.record_member_receipts(conn, stream, event_id, revisions, prior=prior)
+
+
+def _open_inputs(conn, thread_id):
+    """Every direct message of this thread that still waits for an answer, with its filing row if it has one."""
+    sources = json.dumps(registry.thread_source_ids(conn, thread_id))
+    result = {("direct_message", stream, request): None for thread, stream, request, _ in unfiled_sends(conn)
+              if thread in json.loads(sources)}
+    for row in conn.execute(f"""SELECT f.* FROM v2_thread_filing_state f
+            JOIN v2_thread_tags t ON t.subject_kind='direct_message' AND t.subject_stream=f.subject_stream
+                AND t.subject_id=f.subject_id AND t.target_kind='thread' AND t.retired_at IS NULL
+            WHERE f.source='reply' AND {routing.DIRECT_PENDING} AND t.target_id IN (SELECT value FROM json_each(?))
+            AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends p WHERE p.lead_stream_id=f.subject_stream
+                            AND p.request_id=f.subject_id) ORDER BY f.rowid""", (sources,)):
+        result["direct_message", row["subject_stream"], row["subject_id"]] = row
+    return result
+
+
+def answered(conn, stream, request):
+    """Whether a stored answer names this direct message."""
+    return (conn.execute("SELECT 1 FROM sqlite_master WHERE name='v2_thread_native_members'").fetchone() is not None
+            and conn.execute("SELECT 1 FROM v2_thread_native_members WHERE stream=? AND request_id=?",
+                             (stream, request)).fetchone() is not None)
+
+
+def provable(conn, subject, row):
+    """(assignment, user event, revision) of a message that an answer can settle by its name, or None."""
+    _, stream, request = subject
+    rows, source = _proof(conn, stream, request) if row else ((), None)
+    assignment = source and admission(conn, stream, rows)
+    revision = assignment and _revision(conn, assignment, request, source, rows)
+    return (assignment, source, revision) if revision else None
+
+
+def _named(conn, thread_id, final, members):
+    """A lead closes its thread in the middle of its turn. It names the messages its stored last answer covers."""
+    event = tags.bound_event(conn, final)
+    raw = json.loads(event["event_json"]).get("raw") or {} if event else {}
+    writer = raw.get("published_by") or {}
+    if (raw.get("publish_kind") != "prose" or (raw.get("thread") or {}).get("id") != thread_id
+            or not writer.get("stream_id") or not writer.get("generation")):
+        raise ValueError("thread_reply_final_invalid")
+    credited = {("direct_message", *row) for row in conn.execute(
+        "SELECT stream,request_id FROM v2_thread_native_members WHERE event_id=?", (final,))}
+    for subject, row in members.items():
+        _, stream, request = subject
+        proof = provable(conn, subject, row)
+        if not proof or proof[1]["event_id"] >= final:
+            continue
+        if not credited:
+            conn.execute("INSERT INTO v2_thread_native_finals VALUES (?,?,?,?,?,?)",
+                         (final, event["stream_id"], thread_id, writer["generation"], "named", body_hash(event)))
+        routing.record_member_receipts(conn, stream, final, {request: proof[2]})
+        credited.add(subject)
+    return credited
+
+
+def credit(conn, thread_id, *, final=None, members=None):
+    """Settle the direct messages of a thread that their lead's own final provably answers.
+
+    Returns (credited, unanswered), which together hold every message that was open. `members` limits what
+    may be credited. `final` is the stored last answer of a lead that closes the thread, and credits only the
+    `members` it names. A doubt leaves the message unanswered. The caller owns the transaction."""
+    waiting = _open_inputs(conn, thread_id)
+    wanted = set(waiting if members is None else members)
+    if final is not None:
+        credited = _named(conn, thread_id, final, {} if members is None else
+                          {subject: row for subject, row in waiting.items() if subject in wanted})
+        return credited, set(waiting) - credited
+    archived = tags.archived_event_table(conn)
+    credited = set()
+    for subject, row in waiting.items():
+        if row is None or subject in credited or subject not in wanted:
+            continue
+        entry = decision(conn, row, archived)
+        if not entry:
+            continue
+        answered = {("direct_message", subject[1], request) for request in entry[1][-1]}
+        if answered <= wanted:
+            commit(conn, *entry[1])
+            credited |= answered
+    return credited, set(waiting) - credited

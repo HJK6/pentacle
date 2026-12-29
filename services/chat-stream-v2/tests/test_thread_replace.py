@@ -4,12 +4,14 @@ from datetime import timedelta
 import json
 from pathlib import Path
 import re
+from time import time
 
 import pytest
 
 import handoff
 import test_send_semantics
 import thread_leads
+import thread_lifecycle
 import thread_replace as replace
 from _shared.spawn_profiles import catalog
 from sessions import VerbError, closing_seats
@@ -257,8 +259,9 @@ def test_new_agent_takes_the_thread_after_its_answer(tmp_path, monkeypatch, chan
             assert new["account_binding"]["alias"] == "spare"
         await one_delivery(h, tid, fresh, [lead], before)
         assert (await send(client, tid))["dispatch_id"] == saved["dispatch_id"]
-        order = [n["notice_id"].split(":")[0] for n in await notices(h) if n["recipient_stream_id"] == fresh["stream_id"]]
-        assert order == ["thread-replace", "thread-work"]
+        told = [n for n in await notices(h) if n["recipient_stream_id"] == fresh["stream_id"]]
+        assert [n["notice_id"].split(":")[0] for n in told] == ["thread-replace", "thread-work"]
+        assert thread_lifecycle.lead_words(tid) in told[0]["body"]  # How it closes both, before anybody tells it to.
         await send(client, tid, "next")
         await one_delivery(h, tid, fresh, [lead], before, "next")
 
@@ -641,18 +644,18 @@ def test_a_crashed_lead_and_a_silent_successor_go_to_the_desk(tmp_path, monkeypa
         await ask(client, tid, lead, target=target())
         if queued:
             await send(client, tid)
-        ended = await reach(h, tid, "recovery")
+        # Both are gone for certain. The thread has lost its agent and gets the one task, like every other one.
+        ended = await reach(h, tid, "failed")
         assert ended["error"] == "thread_replacement_unanswered"
         for _ in range(3):
             await filing.tick()
             await deliver(h)
         told = [n for n in await notices(h) if n["recipient_stream_id"] == SEAT_A and tid in n["body"]]
-        assert [n["notice_id"].startswith(replace.NOTICE) for n in told] == [True], told
+        assert [n["notice_id"].startswith("thread-help:assignment:") for n in told] == [True], told
         fresh = await successor(h, tid)
         assert (await h.store.fetch_session(*fresh["stream_id"].split(":")))["status"] == "closed"
         assert not h.inputs_at(lead["stream_id"]) and not h.inputs_at(fresh["stream_id"])
         await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
-        assert (await reach(h, tid, "failed"))["error"] == "thread_replacement_superseded"
         if queued:
             await one_delivery(h, tid, dict(stream_id=SEAT_B), [lead, fresh], {})
 
@@ -708,6 +711,78 @@ def test_a_restart_in_any_state_finishes_the_one_decision(tmp_path, monkeypatch,
     journey(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("by", ["operator", "desk"])
+def test_an_order_to_change_the_agent_is_a_word_for_going_on(tmp_path, monkeypatch, by):
+    """Also when the change fails. What the operator wrote with it is the desk's when the thread is closed after all."""
+    async def body(h, client, pane, filing, tid, lead):
+        async def refuse(*args, **kwargs):
+            raise VerbError("account_pool_unavailable", "No capacity")
+        monkeypatch.setattr(h.server.spawnctl, "_resolve_launch", refuse)
+        old, words = await show(client, tid), "Look at the northern part again. " * 8
+        if by == "operator":
+            await ask(client, tid, lead, prompt=words)
+        else:
+            await rpc(h, replace.REPLACE, seat(h, SEAT_A), thread_id=tid, request_id="replace-1", target=another(), prompt=words)
+        await reach(h, tid, "failed")
+
+        def delete(seen, key):
+            return client.rpc("thread_ledger.thread.archive.v1", thread_id=tid, request_id=key,
+                              expected_revision=seen["revision"], expected_lead=seen["lead"])
+        first = await delete(old, "before")
+        if by == "desk":
+            assert first["state"] == "finished", first
+            return
+        assert first["error_code"] == "thread_revision_conflict"
+        assert (await delete(await show(client, tid), "after"))["state"] == "finished"
+        left = (await h.composite.owed.request("list", {}, seat(h, SEAT_A)))["items"]
+        [item] = [item for item in left if "wrote for a new agent" in item["label"]]
+        assert " ".join(words.split()) in item["command"] and f"assistant owed close {item['owed_id']}" in item["command"]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("change", ["same second", "next second", None, "before", "failed"])
+def test_a_word_to_a_new_agent_outlives_the_next_change(tmp_path, monkeypatch, change):
+    """Its receipt has whole seconds, the change does not. In doubt the word came later and the thread stays open."""
+    async def body(h, client, pane, filing, tid, lead):
+        await ask(client, tid, lead)
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        if change not in ("before", "failed"):
+            await pane.reply()
+            await reach(h, tid, "complete")
+        await client.rpc("thread_ledger.thread.append.v2", thread_id=tid, request_id="close", input="Close this and yourself")
+        await asyncio.sleep(1.05 - time() % 1)  # Early in a second, so that what follows stays in it.
+        sent = await client.rpc("send", to_stream_id=fresh["stream_id"], request_id="wait", text="Wait, leave it open")
+        assert sent["submission_confirmed"], sent
+        await filing.tick()
+        leader = fresh["stream_id"]
+        if change == "before":  # The word came while the old agent still led.
+            await asyncio.sleep(1.1)
+            await pane.reply()
+            await reach(h, tid, "complete")
+        elif change == "failed":
+            def overdue(conn):
+                with conn:
+                    conn.execute("UPDATE v2_thread_replacements SET deadline=started_at WHERE thread_id=?", (tid,))
+            await h.store.submit(overdue)
+            await reach(h, tid, "failed")
+            leader = lead["stream_id"]
+        elif change:
+            await asyncio.sleep(1.1 if change == "next second" else 0)
+            leader = SEAT_B
+            await command(h, "lead.set", tid, stream=leader, caller=seat(h, SEAT_A))
+
+        def finish(source):
+            return rpc(h, "thread.finish", seat(h, leader), thread_id=tid, operator_source=source, final="Done.")
+        with pytest.raises(VerbError, match="thread_cleanup_unauthorized"):
+            await finish("close")
+        assert (await show(client, tid))["state"] == "open"
+        await client.rpc("thread_ledger.thread.append.v2", thread_id=tid, request_id="now", input="Close it now, and yourself")
+        assert (await finish("now")).get("state") == "finished"
+    journey(tmp_path, monkeypatch, body)
+
+
 @pytest.mark.parametrize("state", ["starting", "confirming", "moving"])
 def test_another_run_under_the_old_name_is_never_touched(tmp_path, monkeypatch, state):
     async def body(h, client, pane, filing, tid, lead):
@@ -724,7 +799,7 @@ def test_another_run_under_the_old_name_is_never_touched(tmp_path, monkeypatch, 
         created = pane.created
         await release()
         # Nothing has moved before the last state. There the desk decides.
-        ended = await reach(h, tid, "failed" if state == "starting" else "recovery")
+        ended = await reach(h, tid, "recovery" if state == "moving" else "failed")
         assert ended["error"] == ("handoff_source_changed" if state == "moving" else "thread_replacement_source_changed")
         after = await h.store.fetch_session(*lead["stream_id"].split(":"))
         assert (after["status"], after["session_generation"]) == ("open", other["session_generation"])
@@ -919,11 +994,10 @@ def test_a_new_agent_lost_after_the_move_goes_to_the_desk(tmp_path, monkeypatch)
         monkeypatch.setattr(replace, "_settle", settle)
         for _ in range(3):
             await filing.tick()
-        ended = await reach(h, tid, "recovery")
-        assert ended["error"] == "thread_replacement_owner_unproven"
+        await reach(h, tid, "failed")
         for _ in range(2):
             await filing.tick()
-        assert len([n for n in await notices(h) if n["notice_id"].startswith(replace.NOTICE)]) == 1
+        assert not [n for n in await notices(h) if n["notice_id"].startswith(replace.NOTICE)]
         await deliver(h)
         assert not h.inputs_at(fresh["stream_id"]) and not h.inputs_at(lead["stream_id"])
         await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
@@ -1029,12 +1103,8 @@ def test_uncertain_ownership_holds_input_until_the_desk_settles_it(tmp_path, mon
         notice, = [n for n in await notices(h) if n["notice_id"].startswith(replace.NOTICE)]
         assert notice["recipient_stream_id"] == SEAT_A and lead["stream_id"] in notice["body"]
         assert (await ask(client, tid, fresh, key="replace-2"))["error_code"] == replace.PENDING
-        # Ending the thread now would leave an agent that nobody decides about.
         with pytest.raises(ValueError, match=replace.PENDING):
             await command(h, "lead.clear", tid)
-        revision = (await command(h, "show", tid))["revision"]
-        with pytest.raises(ValueError, match=replace.PENDING):
-            await command(h, "finish", tid, request_id="done", reason="Done", evidence="Answered", expected_revision=revision)
 
         monkeypatch.setattr(h.sessions, "_close_locked", close)
         if winner == "old":
@@ -1047,6 +1117,41 @@ def test_uncertain_ownership_holds_input_until_the_desk_settles_it(tmp_path, mon
         await filing.tick()
         await reach(h, tid, "complete", "failed")
         await one_delivery(h, tid, keeper, [lead], {})
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("way", ["desk", "delete"])
+def test_a_finish_ends_a_stuck_change_and_stops_both_agents(tmp_path, monkeypatch, way):
+    async def body(h, client, pane, filing, tid, lead):
+        close = h.sessions._close_locked
+
+        async def stuck(host, name, *args, **kwargs):
+            if f"{host}:{name}" == lead["stream_id"]:
+                return dict(failed=True, reason="pane_process_unkillable")
+            return await close(host, name, *args, **kwargs)
+
+        monkeypatch.setattr(h.sessions, "_close_locked", stuck)
+        await ask(client, tid, lead)
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        await pane.reply()
+        await reach(h, tid, "recovery")
+        shown = await show(client, tid)
+        if way == "desk":
+            done = await command(h, "finish", tid, caller=seat(h, SEAT_A), request_id="done", reason="Done")
+        else:
+            assert shown["archive_protocol"] == "thread_archive_v1"
+            done = await client.rpc("thread_ledger.thread.archive.v1", request_id="done", thread_id=tid,
+                                    expected_revision=shown["revision"], expected_lead=shown["lead"])
+        assert done["state"] == "finished", done
+        assert (await row(h, tid))["error"] == "thread_finished"
+        monkeypatch.setattr(h.sessions, "_close_locked", close)
+        async with asyncio.timeout(20):
+            for agent in (lead, fresh):
+                while (await h.store.fetch_session(*agent["stream_id"].split(":")))["status"] != "closed":
+                    await h.ledger.retry_archive_closes()
+                    await asyncio.sleep(0.05)
 
     journey(tmp_path, monkeypatch, body)
 
@@ -1091,11 +1196,13 @@ def test_only_one_replacement_of_a_thread_runs(tmp_path, monkeypatch):
         await reach(h, tid, "confirming")
         other = await hand_over(h, client, lead["stream_id"], "other")
         assert other["error_code"] == "thread_replace_required", other
-        for action, args in (("lead.clear", {}), ("park", dict(request_id="park", reason="Later", due_at="2099-01-01T00:00:00Z")),
-                             ("finish", dict(request_id="done", reason="Done", evidence="Answered"))):
+        for action, args in (("lead.clear", {}), ("park", dict(request_id="park", reason="Later", due_at="2099-01-01T00:00:00Z"))):
             revision = {} if action == "lead.clear" else dict(expected_revision=(await command(h, "show", tid))["revision"])
             with pytest.raises(ValueError, match=replace.PENDING):
                 await command(h, action, tid, **args, **revision)
+        # A finish waits for the replacement instead, and is tried again by itself.
+        waits = await command(h, "finish", tid, request_id="done", reason="Done")
+        assert (waits["state"], waits["wait_code"]) == ("open", replace.PENDING)
         assert pane.created == 2 and (await row(h, tid))["state"] == "confirming"
 
     journey(tmp_path, monkeypatch, body)

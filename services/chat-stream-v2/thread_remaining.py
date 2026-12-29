@@ -154,6 +154,33 @@ def paused(conn, ledger, identity):
             or _snooze(conn, ledger, identity, None) is not None)
 
 
+def settled(conn, ledger, identity, actor, now):
+    """(latest words, None) when a discussion has been quiet long enough and nothing in it is left to discuss.
+    Otherwise (None, the next time to look). A source that cannot be read never means that nothing is left."""
+    from thread_promises import guard_close
+    from thread_review_events import job, obligations
+
+    again = now + timedelta(minutes=5)
+    try:
+        latest = next(_activity_rows(conn, ledger, identity, actor), None)
+        if latest is None:
+            return None, again
+        said = tags.instant(latest["happened_at"])
+        if said + review.QUIET > now:
+            return None, said + review.QUIET
+        left = obligations(conn, ledger, identity, actor)
+        row = job(conn, identity)
+        # A point without a place is no open discussion. The desk takes it over with the finish.
+        if (any(left[name] for name in ("messages", "delegated", "questions", "hold"))
+                or row and (row["feedback"] or row["question_needed"] or row["show_first"])
+                or any(_scan(conn, ledger, identity, actor, status._history(conn, identity)[0]))):
+            return None, again
+        guard_close(conn, ledger.composite_stream, identity)
+    except status.SOURCE_ERRORS:
+        return None, again
+    return said, None
+
+
 def working(ledger, stream):
     sessions = getattr(ledger.server, "sessions", None)
     if sessions is None:
@@ -232,9 +259,7 @@ def reconcile(conn, ledger, identity, desk, owner, now):
         delay = min(timedelta(hours=1), max(timedelta(minutes=1), now - due))
         schedule(now + delay)
     if not owner:
-        for key in sorted(missing.keys() - claimed.keys()):
-            events.notice(conn, identity, desk, "no_lead", key, "No live lead. Read remaining work in thread status.")
-        return
+        return  # The staffing task has told the desk, once for the thread and not once per source.
     stream, generation = owner
     items = coverage.pending(conn, ledger, identity, stream, history, unclaimed=True, limit=None, strict=True)
     actionable = bool(items or missing.keys() - claimed.keys())

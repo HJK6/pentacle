@@ -1,4 +1,4 @@
-"""Archive a thread for the operator: the guarded finish, then the normal close of its own agent.
+"""Archive a thread for the operator: the one finish, then the normal close of its own agent.
 
 The finish and the record of the exact agent are one transaction. The record drives the close, so an
 agent that is still busy, or a daemon that stops in between, is taken up again by the sweep."""
@@ -8,7 +8,7 @@ import logging
 import sqlite3
 
 import thread_leads as leads
-import thread_registry as registry
+import thread_lifecycle
 import thread_replace
 import thread_start
 import thread_tags as tags
@@ -17,7 +17,9 @@ from thread_record import ENVELOPE
 
 ARCHIVE = "thread.archive.v1"
 PROTOCOL = "thread_archive_v1"
+PREFIX = "archive:"
 REASON = "Archived by the operator"
+FINISHED = "Its thread was finished"
 #: The client waits ten seconds. A close that takes longer goes on and is reported as closing.
 CLOSE_WAIT_S = 5.0
 log = logging.getLogger(__name__)
@@ -66,7 +68,7 @@ def advertise(conn, ledger, item, auth):
     except ValueError:
         return
     if (item["state"] == "finished" or item.get("merged_into") or audience(conn, item["thread_id"]) is not None
-            or thread_replace.pending(conn, item["thread_id"])):
+            or thread_replace.running(conn, item["thread_id"])):
         return
     item["archive_protocol"] = PROTOCOL
 
@@ -85,35 +87,34 @@ def _parse(args):
     return args["request_id"], args["thread_id"], args["expected_revision"], lead
 
 
+def record(conn, request, thread, actor, revision, lead):
+    """With the finish: the exact run of the agent to stop. Its close can only start after the commit."""
+    # A parked thread can retain an agent that nobody was shown. It is not closed here.
+    agent = None if lead else "kept" if leads.retained_lead(conn, thread) else "none"
+    conn.execute("INSERT INTO v2_thread_archives VALUES (?,?,?,?,?,?,?)",
+                 (request.removeprefix(PREFIX), thread, actor, revision, lead and lead["stream_id"],
+                  lead and lead["generation"], agent))
+
+
 async def request(ledger, args, auth):
     actor = thread_start._operator(ledger, auth)
     key, thread, revision, lead = _parse(args)
     target = (thread, actor, revision, lead and lead["stream_id"], lead and lead["generation"])
 
-    held = await hold(ledger, lead["stream_id"], lead["generation"], thread) if lead else None
-
     def admit(conn):
         """Runs in the transaction of the finish, before it."""
         if thread_start._operator(ledger, auth) != actor:
             raise ValueError("thread_ledger_unauthorized")
-        if audience(conn, thread) is not None:
-            raise ValueError("thread_direct_unauthorized")
-        thread_replace.guard(conn, thread)
-        if leads.current_lead(conn, thread) != lead:
-            raise ValueError("thread_revision_conflict")
-        if held not in (None, OTHER_WORK):
-            raise ValueError(held)
-        # A parked thread can retain an agent that the operator was not shown. It is not closed here.
-        agent = None if lead else "kept" if leads.retained_lead(conn, thread) else "none"
-        conn.execute("INSERT INTO v2_thread_archives VALUES (?,?,?,?,?,?,?)", (key, *target, agent))
 
     async with ledger.archive_lock:  # A repeat that overtakes the first request waits for its record.
         prior = await ledger.store.read_feature(lambda conn: conn.execute("""SELECT thread_id,actor,expected_revision,
             lead_stream_id,lead_generation FROM v2_thread_archives WHERE request_id=?""", (key,)).fetchone())
         if prior is None:
-            await ledger.request("thread.finish", {
-                "thread_id": thread, "request_id": "archive:" + key, "expected_revision": revision,
+            result = await thread_lifecycle.close(ledger, {
+                "thread_id": thread, "request_id": PREFIX + key, "expected_revision": revision, "expected_lead": lead,
                 "reason": REASON, "evidence": REASON}, auth, admit=admit)
+            if "wait_code" in result:
+                raise ValueError(result["wait_code"])  # The desk has it as a task now, and the finish is tried again.
         elif tuple(prior) != target:
             raise ValueError("thread_request_conflict")
     return {"thread_id": thread, "request_id": key, "state": "finished", "agent": await settle(ledger, key)}
@@ -181,6 +182,8 @@ class _Held(Exception):
 async def _close(ledger, key):
     row = await ledger.store.read_feature(lambda conn: conn.execute(
         "SELECT * FROM v2_thread_archives WHERE request_id=?", (key,)).fetchone())
+    if row is None:
+        return "none"  # The thread was finished before this request.
     if row["agent"]:
         return row["agent"]
     agent = await _close_agent(ledger, row)
@@ -204,12 +207,16 @@ async def _close_agent(ledger, row):
         if held := await hold(ledger, stream, generation, None):
             raise _Held(held)
 
+    # Whoever finished the thread closes its agent: the operator, the agent itself or the desk.
+    actor = row["actor"]
+    kind = "operator" if actor.startswith("operator:") else "self" if actor == stream else sessions.assistant.manager_kind
     try:
         result = await sessions.close(
-            *sessions.split(stream), REASON, expected_generation=generation, close_kind="operator_close",
+            *sessions.split(stream), REASON if kind == "operator" else FINISHED, expected_generation=generation, close_kind="operator_close",
             defer_if_working=True, guarded=True, operator_guard=True, admission_guard=own_agent, audit_deferred=False,
-            attribution={"actor_kind": "operator", "closed_by": row["actor"], "auth_kind": "operator_authenticated",
-                         "peer": "thread_archive", "request_id": "archive:" + row["request_id"], "defer_if_working": True})
+            attribution={"actor_kind": kind, "closed_by": actor,
+                         "auth_kind": "operator_authenticated" if kind == "operator" else "token_verified",
+                         "peer": "thread_archive", "request_id": PREFIX + row["request_id"], "defer_if_working": True})
     except _Held as exc:
         return "kept" if exc.args[0] == OTHER_WORK else "closing"
     except VerbError as exc:

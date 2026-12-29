@@ -4,11 +4,12 @@ import json
 
 import pytest
 
-from test_assistant_composite_addressing import SEAT_B, SENDER, _run
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run
 from test_report_cards_real_assets import _card
 from test_thread_assets import enable, publish, services, setup
 from test_thread_registry import OPERATOR, command
 from test_typed_question_cards import _ask
+from thread_items import items
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
@@ -296,14 +297,33 @@ def test_finished_binding_allows_read_and_replay_only(tmp_path, monkeypatch):
             assert (await call(assets, "review.submit", question_id="review", submit_id="end"))["left"] == 0
             await h.queue.drain_once(force=True)
             from test_thread_lifecycle import decision
-            with pytest.raises(ValueError, match="thread_report_pending"):
-                await decision(h, "finish", identity, "too-early", evidence="unresolved")
             resolved = await call(assets, "comment.resolve", actor(h, SENDER), comment_id="note")
             assert resolved["type"] == "asset.comment.resolve.ok", resolved
             await decision(h, "finish", identity, "finish", evidence="resolved")
             assert await partial(assets) == first
             assert (await call(assets, "review.get"))["type"] == "asset.review.get.ok"
             assert (await call(assets, "section.accept", section_id="second", accepted=True))["error_code"] == "asset_unauthorized"
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_the_desk_settles_an_open_comment_of_a_finished_thread(tmp_path, monkeypatch):
+    async def body(h):
+        async with setup(h, tmp_path, monkeypatch) as (identity, notify, assets):
+            h.composite.thread_ledger = h.ledger
+            await start(h, identity, notify, assets, monkeypatch)
+            await partial(assets)
+            await call(assets, "section.accept", section_id="second", accepted=True)
+            assert (await call(assets, "review.submit", question_id="review", submit_id="end"))["left"] == 0
+            await h.queue.drain_once(force=True)
+            from test_thread_lifecycle import decision
+            await decision(h, "finish", identity, "finish", evidence="unresolved")
+            row = (await items(h))["report"]
+            assert row["label"].startswith("Answer the comments on the report") and row["due_at"]
+            assert (await call(assets, "comment.resolve", actor(h, SENDER), comment_id="note"))["type"] == "asset.error"
+            resolved = await call(assets, "comment.resolve", actor(h, SEAT_A), comment_id="note")
+            assert resolved["type"] == "asset.comment.resolve.ok", resolved
+            await h.composite.owed.tick()
+            assert not await items(h)
     _run(tmp_path, body, front_desk=True)
 
 

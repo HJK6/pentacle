@@ -941,8 +941,7 @@ async def test_desk_hint_admission_and_projection_failure(tmp_path, monkeypatch,
     monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "fixture")
     async with daemon(tmp_path) as h:
         desk = await public_thread(h)
-        if case != "off":
-            await enable(h)
+        await (disable_enforcement if case == "off" else enable)(h)
         route = await desk_input(h, "input")
         target = "thr-" + "a" * 32 if "unknown" in case else h.thread
         plain = {"input": {"tags": ["thread:" + target]}}
@@ -1153,14 +1152,14 @@ def test_final_to_idle_freshness(tmp_path, monkeypatch, case):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tags", ["thread", "none"])
-@pytest.mark.parametrize("disabled", ["default", "toggled"])
+@pytest.mark.parametrize("disabled", ["saved", "toggled"])
 async def test_off_hint_refusal_matches_base(tmp_path, monkeypatch, tags, disabled):
     monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "fixture")
     async with daemon(tmp_path) as h:
         desk = await public_thread(h)
         if disabled == "toggled":
             await enable(h)
-            await disable_enforcement(h)
+        await disable_enforcement(h)
         route = await desk_input(h, "input")
         inputs = {"input": {"tags": ["thread:" + h.thread] if tags == "thread" else ["none"],
                             "status_by_thread": {h.thread: "query"}}}
@@ -1205,6 +1204,7 @@ async def test_desk_setting_requires_operator_ruling_and_audits_both_directions(
         other = await seat(h, "not-desk")
         other_token = await grant(h, other)
         name = tags.STATUS_ENFORCEMENT
+        await h.store.put(name, "off")
         fields = {"name": name, "value": "on", "ruling_message_id": "operator-switch-ruling",
                   "reason": "Operator requested enforcement"}
 
