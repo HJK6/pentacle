@@ -79,7 +79,7 @@ def overview(conn, stream, state, actor, path, *, browse=False):
     private = {key for key, owner in direct.items() if owner != actor}
     items, activity, placements, linked = [], {}, {}, {}
     visible_sources = set()
-    for row in conn.execute(registry.LISTED + " ORDER BY t.rowid DESC", (stream,)):
+    for row in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.rowid DESC", (stream,)):
         key = row["thread_id"]
         survivor = canonical.get(key, key)
         if not survivor:

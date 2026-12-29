@@ -182,17 +182,13 @@ async def tick(ledger):
                 conn.execute("DELETE FROM v2_thread_filing_state WHERE source=? AND subject_stream=?",
                              (CURSOR, ledger.composite_stream))
 
-            return scan.empty_chats
-
     def has_work(conn):
         return (conn.execute(f"SELECT 1 {pending} LIMIT 1").fetchone()
                 or next(thread_staffing.Scan(conn, ledger).changes(), None))
 
     await thread_staffing.retry(ledger)
     if await ledger.store.read_feature(has_work):
-        import thread_empty
-        for candidate in await ledger.write(visit):
-            await thread_empty.expire(ledger, *candidate)
+        await ledger.write(visit)
 
 
 def owns(identity):

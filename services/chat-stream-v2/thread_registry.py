@@ -86,13 +86,6 @@ CURRENT = f"""SELECT t.thread_id, t.stream_id,
     FROM v2_threads t WHERE t.stream_id=?"""
 
 
-# Keep the exact finished record addressable for a device draft. Reopening lists it again.
-LISTED = CURRENT + " AND " + thread_home.VISIBLE_THREAD + f""" AND NOT EXISTS (
-    SELECT 1 FROM v2_thread_lifecycle_events d WHERE d.sequence=(
-        SELECT sequence FROM v2_thread_events WHERE thread_id=t.thread_id AND operation IN ({lifecycle.STATE_EVENTS})
-        ORDER BY sequence DESC LIMIT 1) AND json_extract(d.decision_json,'$.empty_chat')=1)"""
-
-
 def thread_membership(conn, thread_id):
     """Return the effective thread and the event that joined this source to it."""
     row = conn.execute("""SELECT e.operation,d.survivor_id,e.sequence FROM v2_thread_events e
@@ -265,7 +258,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
         if state is not None and state not in ("open", "parked", "finished"):
             raise ValueError("thread_state_invalid")
         rows = [_projection(conn, row, questions_path) for row in conn.execute(
-                    LISTED + " ORDER BY t.rowid DESC", (stream,))
+                    CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.rowid DESC", (stream,))
                 if state is None or row["state"] == state]
         from thread_direct import audience
         rows = [shared_view(row) if audience(conn, row["thread_id"]) not in (None, actor) else row for row in rows]

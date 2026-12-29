@@ -737,7 +737,7 @@ def withdraw(conn, identity):
     return asked or True
 
 
-def finish(conn, ledger, intent, actor, review, *, words=None, empty=False):
+def finish(conn, ledger, intent, actor, review, *, words=None):
     """Finish a thread for the desk, for its lead or for the operator. Everything that still waits becomes the desk's.
 
     The caller owns the locks and the transaction. `actor` holds role, actor and generation, already verified, and
@@ -812,8 +812,6 @@ def finish(conn, ledger, intent, actor, review, *, words=None, empty=False):
         decision["evidence"] = evidence
     if ruling:
         decision["ruling_message_id"] = ruling
-    if empty:
-        decision["empty_chat"] = True
     left = thread_duties.gather(conn, ledger, current, review,
                                 owner_decision=decision if actor["role"] == "operator" else None)
     if left and not ledger.composite.enabled:
@@ -882,7 +880,7 @@ def reserve_discussion(readers, ledger):
         raise ValueError("thread_revision_conflict") from exc
 
 
-async def close(ledger, intent, auth, *, authorize=None, admit=None, words=None, empty_at=None):
+async def close(ledger, intent, auth, *, authorize=None, admit=None, words=None):
     """The way into `finish` for every caller: the locks, the review facts, one transaction, then the notice.
 
     `authorize(conn)` returns role, actor and generation. `admit(conn)` runs first in the transaction, `words` in `finish`."""
@@ -919,21 +917,15 @@ async def close(ledger, intent, auth, *, authorize=None, admit=None, words=None,
         with ExitStack() as readers, conn:
             conn.execute("BEGIN IMMEDIATE")
             task = thread_staffing.open_task(conn, identity) if bound[0]["role"] == "desk" else None
-            if empty_at is not None or task and thread_staffing.DONE in thread_staffing._causes(task):
+            if task and thread_staffing.DONE in thread_staffing._causes(task):
                 reserve_discussion(readers, ledger)
             if admit:
                 admit(conn)
             if scope(conn) != bound:
                 raise ValueError("thread_revision_conflict")
             before = _latest_state(conn, identity)
-            if empty_at is not None:
-                import thread_empty
-                thread_empty.require_empty(conn, ledger, identity, empty_at, facts)
-            result = finish(conn, ledger, intent, bound[0], facts, words=words, empty=empty_at is not None)
-            if empty_at is not None:
-                if result.get("duties") != []:  # Roll back even a deferred finish or a transfer.
-                    raise ValueError("thread_revision_conflict")
-            elif bound[0]["role"] != "operator" and "duties" in result:
+            result = finish(conn, ledger, intent, bound[0], facts, words=words)
+            if bound[0]["role"] != "operator" and "duties" in result:
                 thread_finish_notice.record(conn, ledger, result, before, bound[0]["actor"], bound[0]["generation"], finished)
             return result
 

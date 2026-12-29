@@ -280,18 +280,6 @@ its own question outside the thread keeps it open until the answer has
 arrived. The `error` says the reason in a plain sentence. The apps show their
 own sentence for each code.
 
-### Unused New Chats
-
-The hourly discussion check removes an unused New Chat from all lists, including
-Finished, once it is at least one hour old. Without a bound front desk the chat
-stays open. The check requires the original idle agent and no messages, answers,
-questions, pending sends or filed work. A message arriving during the check
-keeps the chat open. Home is protected.
-
-The service uses the same finish and agent close as Delete. An unsent draft
-stays on its device. Opening the chat directly restores the draft, and Send
-reopens the same chat and puts it back on the list.
-
 ### Finish a thread
 
 The desk, a lead with a close instruction, an approved preview and Delete
