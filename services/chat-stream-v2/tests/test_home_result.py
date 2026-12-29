@@ -271,3 +271,136 @@ def test_proof_is_checked_before_a_result_can_be_written(tmp_path, monkeypatch):
         assert not await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key LIKE 'thread-post:%'")
         assert len(await query(h, "SELECT 1 FROM v2_outbound_notices WHERE kind='thread_lead_return'")) == 1
     journey_of(tmp_path, monkeypatch, body)
+
+
+def test_planner_wakes_after_commentary_and_links_one_result(tmp_path, monkeypatch, capsys):
+    import asyncio
+    import json
+    import shlex
+    from types import SimpleNamespace
+
+    import machines
+    import thread_tags
+    from agent_orch.cli import main
+    from test_codex_setup_opening import normalize
+    from test_home_idea_chat import planner
+    from test_thread_home_route import Fenced, OutboundNoticeQueue
+    from watch_wake import WatchWake
+
+    async def body(h, client):
+        h.planner_provider = "codex"
+        pane = planner(h, tmp_path, monkeypatch)
+        monkeypatch.setattr(machines, "load_machines", lambda: [
+            SimpleNamespace(is_local=True, codex_bin="/bin/echo", claude_bin="/absent")])
+        row, own = await say(h, client, "plan", text="Prepare an itinerary")
+        await classify(h, row, own, {"places": [{"new": "Travel"}], "ongoing": True})
+        await pump(h)
+        item, = await query(h, "SELECT * FROM v2_home_discussions WHERE input_id='plan'")
+        target, request = item["target"], item["send_key"]
+        wire, = [text for name, text in h.tmux.inputs if name == target.split(":")[1]]
+        original, = [e for e in await h.store.fetch_session_event_tail(target, limit=10) if e["kind"] == "USER"]
+        assert original["text"] == "Prepare an itinerary"
+        assert "agent-orch" not in str(original)
+
+        async def answer(phase, text):
+            event = normalize({"type": "response_item", "timestamp": thread_tags.timestamp(), "payload": {
+                "type": "message", "id": phase, "role": "assistant", "phase": phase,
+                "content": [{"type": "output_text", "text": text}]}}, target)
+            await h.store.append_session_event(target, event, identity=phase, limit=100)
+            await ThreadLedgerFiling(h.ledger).tick()
+            await pump(h)
+
+        # Use the normal planner launch identity and its own staged file, with
+        # no second grant, injected peer, operator credential or configured wake.
+        token_path, = pane.stages
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("AGENT_ORCH_WS_URL", f"ws://127.0.0.1:{h.server.port}")
+        monkeypatch.setenv("AGENT_ORCH_STREAM_TOKEN_FILE", str(token_path))
+        monkeypatch.setenv("PENTACLE_STREAM_ID", target)
+        monkeypatch.setenv("AGENT_ORCH_STREAM_ID", target)
+
+        async def run(command, expected=0):
+            program, *args = shlex.split(command)
+            assert program == "agent-orch"
+            capsys.readouterr()
+            code = await asyncio.to_thread(main, ["Finished" if a == "$RESULT" else a for a in args])
+            assert code == expected
+            return json.loads(capsys.readouterr().out)
+
+        await answer("commentary", "Checking the dates.")
+        post = (f'agent-orch thread-ledger thread post mine --key result-{request} '
+                f'--result-for {request} --message "$RESULT"')
+        refused = await run(post, expected=1)
+        assert refused["error_code"] == "home_result_unavailable"
+        assert not await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE "
+                               "publication_key LIKE 'thread-post:%' OR reply_to_message_id='plan'")
+        assert not await query(h, "SELECT 1 FROM v2_watch_wake WHERE kind='wake' AND owner=?", target)
+        assert "agent-orch wake " in refused["error"]
+        guidance = refused["error"].split(": ", 1)[1]
+        assert guidance in wire and post in guidance and "progress notes do not count" in guidance
+        assert guidance.index("agent-orch wake ") < guidance.index("end this turn") < guidance.index("--result-for")
+        wake = guidance.split("`")[1]
+        alarm = (await run(wake))["wake"]
+        assert request in alarm["note"] and alarm["owner_generation"] == item["target_generation"]
+        assert (await run(wake))["wake"]["id"] == alarm["id"]
+        await answer("final_answer", "I will prepare the itinerary.")
+        transport = Fenced(h.store)
+        queue = OutboundNoticeQueue(h.store, transport)
+        watcher = WatchWake(h.store, h.sessions, queue, clock=lambda: alarm["due_at"])
+        for _ in range(2):
+            await watcher.wake_tick()
+            await queue.drain_once(force=True)
+        assert [to for to, text in transport.pasted if alarm["note"] in text] == [target]
+        shown = await run("agent-orch thread-ledger thread show mine --json")
+        entry, = shown["home_results"]
+        assert entry["pending"] and entry["command"] == post
+        linked = await run(entry["command"])
+        replay = await run(entry["command"])
+        assert replay["duplicate"] and replay["home_event_id"] == linked["home_event_id"]
+        assert replay["event_id"] == linked["event_id"]
+        events = await history(client, include_thread_origins=True)
+        assert [e["text"] for e in events if e.get("reply_to_message_id") == "plan"] == [
+            "I will prepare the itinerary.", "Finished"]
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_early_guidance_requires_live_exact_delivery(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import home_discussion
+    import home_results
+
+    async def body(h, client):
+        _, request = await deliver(h, client, monkeypatch)
+        with pytest.raises(ValueError, match="^home_result_unavailable$"):
+            await h.ledger.request("thread.post", result("home-forward-" + "f" * 64), h.lead)
+        with pytest.raises(ValueError, match="^thread_lead_unverified$"):
+            await h.ledger.request("thread.post", {**result(request), "thread_id": h.thread}, h.desk)
+        with pytest.raises(ValueError, match="agent-orch wake") as error:
+            await h.ledger.request("thread.post", result(request), h.lead)
+        assert "--result-for " + request in str(error.value)
+        with monkeypatch.context() as scope:
+            scope.setattr(home_results.native, "_proof", lambda *args, **kwargs: ([], None))
+            with pytest.raises(ValueError, match="^home_result_unavailable$"):
+                await h.ledger.request("thread.post", result(request), h.lead)
+        with monkeypatch.context() as scope:
+            scope.setattr(home_results, "time", SimpleNamespace(time=lambda: float("inf")))
+            with pytest.raises(ValueError, match="^home_result_unavailable$"):
+                await h.ledger.request("thread.post", result(request), h.lead)
+        principal = await h.store.read_feature(lambda c: home_discussion.source(c, h.ledger.composite_stream, "build")[1])
+        h.server.operator_credential_registry.revoke(principal.removeprefix("operator:"))
+        with pytest.raises(ValueError, match="^home_result_unavailable$"):
+            await h.ledger.request("thread.post", result(request), h.lead)
+        assert not await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key LIKE 'thread-post:%'")
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_both_result_hints_are_private():
+    from message_envelopes import has_home_hint
+    from store import _private_provider_spans
+
+    for hint in ("\n[Service: after your first answer, set RESULT to your finished work and run ",
+                 "\n[Service: first set a wake to continue "):
+        note = hint + "example.]"
+        assert has_home_hint("User words" + note)
+        assert note.strip() in _private_provider_spans(["User words" + note])

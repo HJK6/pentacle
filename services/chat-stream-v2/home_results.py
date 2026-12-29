@@ -1,5 +1,8 @@
 """A lead can explicitly link one thread post after its verified first answer."""
 import json
+import time
+
+from retention import RetentionError
 
 import home_handover as handover
 import thread_home_route as routes
@@ -64,6 +67,23 @@ def _proof(conn, ledger, key, data, part):
     return None
 
 
+def _awaiting_first(conn, ledger, key, data, part, lead):
+    """Only a live, proven recipient can get the private continuation commands."""
+    from thread_filing import REPLY_WINDOW
+
+    if (not part["binding"] or any(part["binding"].get(k) != v for k, v in lead.items())
+            or not handover.active(conn, ledger.composite_stream, key)):
+        return False
+    # _landed can return None for either missing proof or no final yet.
+    checked = dict(part, receipt_id=None)
+    try:
+        answer = handover._landed(conn, ledger, key, data, checked)
+    except (ValueError, RetentionError):
+        return False
+    return (answer is None and checked["receipt_id"] == part["receipt_id"]
+            and time.time() < (tags.instant(checked["landed_at"]) + REPLY_WINDOW).timestamp())
+
+
 def link(conn, ledger, identity, lead, request, stored):
     """The post and its link share a transaction, including repair of a missed link."""
     stream = ledger.composite_stream
@@ -74,8 +94,11 @@ def link(conn, ledger, identity, lead, request, stored):
         raise ValueError(UNAVAILABLE)
     data = json.loads(mark["handover_json"])
     part = next((p for p in data["parts"] if p["request_id"] == request and p["thread_id"] == identity), None)
-    if (not part or part["state"] != "answered" or part.get("result_return")
-            or part["receipt_id"] != claim["receipt_id"]):
+    if not part or part.get("result_return") or part.get("receipt_id") != claim["receipt_id"]:
+        raise ValueError(UNAVAILABLE)
+    if part["state"] != "answered":
+        if part["state"] == "landed" and _awaiting_first(conn, ledger, key, data, part, lead):
+            raise ValueError(f"{UNAVAILABLE}: {handover.result_steps(request).strip()}")
         raise ValueError(UNAVAILABLE)
     native_final = _proof(conn, ledger, key, data, part)
     if not native_final:

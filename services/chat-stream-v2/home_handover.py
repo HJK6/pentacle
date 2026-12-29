@@ -10,7 +10,7 @@ import time
 
 from retention import RetentionError
 
-from message_envelopes import HOME_HINT, HOME_RESULT_HINT
+from message_envelopes import HOME_HINT, HOME_WAKE_HINT
 import home_discussion as discussion
 import home_results
 import store_routing as routing
@@ -152,12 +152,20 @@ def command(request):
             f'--result-for {request} --message "$RESULT"')
 
 
+def result_steps(request):
+    wake = (f"agent-orch wake --in 30s --request-id continue-{request} "
+            f"--note 'Continue {request}. Check agent-orch thread-ledger thread show mine for the result command'")
+    return (f"{HOME_WAKE_HINT}the work. Run `{wake}`. Then end this turn with your first final answer. "
+            "Commentary and progress notes do not count. On the next turn, finish the work, "
+            f"set RESULT to your finished work and run `{command(request)}` once.]")
+
+
 def context(conn, stream, key, request=None):
     parts = read(conn, stream, key)["parts"]
     hint = HOME_HINT if len(parts) == 2 else ""
     part = next(p for p in parts if (p["request_id"] == request if request else p["new"]))
     if part.get("ongoing"):
-        hint += HOME_RESULT_HINT + command(part["request_id"]) + ". Recover with agent-orch thread-ledger thread show mine.]"
+        hint += result_steps(part["request_id"])
     return hint
 
 
