@@ -732,7 +732,9 @@ class OutboundNoticeQueue:
                 recipient = {"to_stream_id": row["recipient_stream_id"],
                              "notification_answer_generation": metadata["root_generation"]}
                 async with self._lease_renewed(row):
-                    await self.store.submit(lambda conn: check_notice(self.owner, conn, row["tell_id"], recipient))
+                    # Keep copy authorization in writer order with changes to the lead.
+                    await self.thread_ledger.write(
+                        lambda conn: check_notice(self.owner, conn, row["tell_id"], recipient))
                     paths = await self.comms.stage_attachments(row["recipient_stream_id"], files)
                     row = await self.thread_ledger.write(partial(
                         place_files, row=row, owner=self.owner, paths=paths, release=stage_only))
