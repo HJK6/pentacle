@@ -136,8 +136,8 @@ def record(conn, *, stream, thread, writer, key, message, dispatch_id=None, mess
         payload.update(carried)
         raw.update(carried)
         event.update(attachments=attachments)
-        if destination is not None:
-            event["provider"] = destination.provider
+    if isinstance(destination, DesignPostDestination):
+        event["provider"] = destination.provider
     action = None
     if promise_flags:
         owner = destination.composite if destination else stream
@@ -208,7 +208,7 @@ def post(conn, stream, args, auth, *, ledger=None, design=None):
     from thread_home_route import require_issue_post
     require_issue_post(conn, stream, identity, key, lead)
     destination = None
-    if design is not None:
+    if not direct_action:
         # The receipt fixes a first delivery's physical stream. A later Chat
         # registration must not relocate an identical retry.
         prior = conn.execute("SELECT stream_id FROM v2_assistant_composite_publications WHERE publication_key=?",
@@ -218,7 +218,7 @@ def post(conn, stream, args, auth, *, ledger=None, design=None):
         else:
             destination = design_destination(conn, stream, identity)
             stream = destination.stream
-    elif direct_action and tags.setting(conn, tags.LEGACY_CUTOFF) == "on":
+    elif tags.setting(conn, tags.LEGACY_CUTOFF) == "on":
         destination = promises.destination(conn, ledger, identity, key)
         stream = destination.stream
     try:

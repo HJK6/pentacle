@@ -77,6 +77,8 @@ async def test_lead_posts_then_replacement_takes_over(tmp_path):
     async with daemon(tmp_path) as h:
         await mode(h, "post")
         before = await h.store.submit(snapshot)
+        physical = "thread:" + h.thread
+        preview = h.server.sessions.get(CHAT).get("last_text")
         for key, kind in [("first", "prose"), ("second", "status")]:
             previous = await timeline(h, h.thread)
             result = await cli(h, h.source, h.token, key, status=kind == "status")
@@ -89,19 +91,19 @@ async def test_lead_posts_then_replacement_takes_over(tmp_path):
             assert row["publish_kind"] == kind and row["event_id"] == result["event_id"]
             writer = {"stream_id": h.source[0], "generation": h.source[1]}
             assert json.loads(row["canonical_payload_json"]) == {
-                "composite_stream_id": CHAT, "message": "Update " + key, "publish_kind": kind,
+                "composite_stream_id": physical, "message": "Update " + key, "publish_kind": kind,
                 "thread_id": h.thread, "published_by": writer}
             event = json.loads(row["event_json"])
-            assert event["kind"] == "ASSIST_TEXT" and event["stream_id"] == CHAT
+            assert event["kind"] == "ASSIST_TEXT" and event["stream_id"] == row["stream_id"] == physical
             assert event["text"] == "Update " + key and event["publish_kind"] == kind
             assert event["reply_to_message_id"] is None and not event["raw"]["dispatch_id"]
             raw = event["raw"]
             assert raw["thread"] == {"id": h.thread, "title": "A"}
             assert raw["actor_stream_id"] == h.source[0] and raw["published_by"] == writer
             assert "actor_generation" not in raw
-            h.composite.broadcast.assert_any_await({"type": "chat.event", "event": event | {
-                "daemon_seq": result["event_id"]}})
-            assert h.server.sessions.get(CHAT)["last_text"] == event["text"]
+            h.composite.broadcast.assert_not_awaited()
+            assert h.server.sessions.get(CHAT).get("last_text") == preview
+            assert not await h.store.fetch_session_event_tail(CHAT, limit=10)
             added, = [item for item in await timeline(h, h.thread) if item not in previous]
             assert added["subject_id"] == publication and added["author"] == h.source[0]
             assert added["entry_kind"] == "publication"
@@ -351,9 +353,15 @@ async def test_one_transaction_through_publication_and_filing(tmp_path, monkeypa
             h.composite.broadcast.assert_not_awaited()
         else:
             assert not (await attempt)["duplicate"]
-            assert h.server.sessions.get(CHAT)["last_text"] == "Committed"
-        assert [name for name, _ in connections] == [
-            "current_lead", "seat_active", "_record_publication_conn", "apply_tag"]
+            assert h.server.sessions.get(CHAT).get("last_text") == preview
+            h.composite.broadcast.assert_not_awaited()
+            saved, = await timeline(h, h.thread, kind="publication", full=True)
+            assert saved["text"] == "Committed"
+        # Resolving the advertised destination also verifies the current lead.
+        names = [name for name, _ in connections]
+        assert names[:2] == ["current_lead", "seat_active"]
+        assert set(names[2:-2]) <= {"current_lead", "seat_active"}
+        assert names[-2:] == ["_record_publication_conn", "apply_tag"]
         assert len({conn for _, conn in connections}) == 1
         assert [sql for sql in statements if sql.startswith(("BEGIN", "COMMIT", "ROLLBACK"))] == [
             "BEGIN IMMEDIATE", "ROLLBACK" if fail else "COMMIT"]

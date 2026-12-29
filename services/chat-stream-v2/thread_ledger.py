@@ -2208,8 +2208,10 @@ class ThreadLedger:
                 return result
             if action in {"thread.post", "thread.reply"}:
                 if result["stream_id"] == self.composite_stream:
-                    await thread_lead_publish.fanout(self.composite, result)
-                elif (design is not None and not result["duplicate"]
+                    # A retry of a historical standalone post must not echo it again.
+                    if action == "thread.reply" or not result["duplicate"] or thread_promises.requested(args):
+                        await thread_lead_publish.fanout(self.composite, result)
+                elif (action == "thread.post" and not result["duplicate"]
                       and not result["stream_id"].startswith("thread:")):
                     # The registered Chat uses ordinary live and replay events.
                     event, = await self.store.project_session_events([result["event"]])

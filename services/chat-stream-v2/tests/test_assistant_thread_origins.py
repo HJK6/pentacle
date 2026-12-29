@@ -13,6 +13,7 @@ from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, 
 from test_assistant_home_protection import seat
 from test_thread_direct import prepare
 from test_thread_record import opened, rpc
+from test_thread_standalone_post import legacy_post
 from test_thread_start import clients
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -160,10 +161,9 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                         inputs={"classified": {"tags": ["thread:" + first]},
                                 "unfiled": {"tags": ["general_question"]}})
                     assert classification.get("status") == "committed", classification
-                async with seat(h, SEAT_B) as lead:
-                    publication = await lead("thread_ledger.thread.post", thread_id=first,
-                                             key="first", message="Lead update")
-                    assert publication.get("event_id"), publication
+                lead = h.peer(stream_id=SEAT_B, session_generation=h.gen[SEAT_B])
+                publication = await legacy_post(h, first, lead, "first", "Lead update", live=True)
+                assert publication.get("event_id"), publication
                 pub = "publication:" + publication["publication_key"]
                 unfiled = await input_row(h, "unfiled")
                 async with seat(h, SEAT_A) as front_desk:

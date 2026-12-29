@@ -18,6 +18,7 @@ from test_thread_direct import prepare
 from test_thread_cutover import cutoff
 from test_thread_record import enable, opened, rpc
 from test_thread_replies import DELIVERY, ENFORCE, MODE
+from test_thread_standalone_post import legacy_post
 from test_thread_start import clients
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -97,9 +98,9 @@ async def scene(h, tmp_path, monkeypatch, *, prior_tag=False):
                                    inputs={"one": {"tags": ["thread:" + s.first]}, "two": {"tags": ["thread:" + s.second]},
                                            "unfiled": {"tags": ["general_question"]}})
                 assert filed.get("status") == "committed", filed
-            async with seat(h, SEAT_B) as lead:
-                s.post = await lead("thread_ledger.thread.post", thread_id=s.first, key="post", message="Lead update")
-                assert s.post.get("event_id"), s.post
+            lead = h.peer(stream_id=SEAT_B, session_generation=h.gen[SEAT_B])
+            s.post = await legacy_post(h, s.first, lead, "post", "Lead update", live=True)
+            assert s.post.get("event_id"), s.post
             s.one, s.two, s.unfiled = [(await input_row(h, key))["event_id"] for key in ("one", "two", "unfiled")]
             _, scope = h.server.operator_credential_registry.issue("pentacle-mobile", scope={"stream": COMPOSITE_CHAT})
             async with operator(h, scope) as s.scoped:
