@@ -483,7 +483,7 @@ async def _check_late_queued_command(tmp_path, *, peer):
         rows = await store.submit(lambda conn: [tuple(row) for row in conn.execute(
             "SELECT reason, json_extract(meta_json, '$._input_proof.proof_event_id') "
             "FROM v2_send_receipts WHERE request_id=? AND state='landed'", (request,))])
-        assert rows == [("provider_queued", None)]
+        assert rows == [("provider_queued", None if peer else echo["daemon_seq"])]
         assert tmux.pastes == [expected]
     finally:
         for state in ingest._streams.values():

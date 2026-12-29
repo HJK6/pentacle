@@ -163,10 +163,10 @@ def _snooze(conn, ledger, identity, now):
                     return tags.instant(until)
 
 
-def paused(conn, ledger, identity):
+def paused(conn, ledger, identity, *, placement=False):
     from thread_review_events import visible
 
-    return (not visible(conn, ledger, identity)
+    return (not visible(conn, ledger, identity, placement=placement)
             or _snooze(conn, ledger, identity, None) is not None)
 
 

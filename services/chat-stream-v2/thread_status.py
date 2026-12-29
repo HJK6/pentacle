@@ -214,7 +214,8 @@ def authorize_write(conn, ledger, identity, role, actor, generation):
 def _unsaved(conn, ledger, identity, role, actor, records):
     """The messages still to be saved. After a finish the desk saves what is on its list."""
     states = thread_duties.STATES if role == "desk" and thread_duties.rows(conn, ledger.composite_stream, identity) else ("open",)
-    return enforcement.pending(conn, ledger, identity, actor, records, states=states)
+    merged = role == "desk" and registry.canonical_thread_id(conn, identity) != identity
+    return enforcement.pending(conn, ledger, identity, actor, records, states=states, filing=merged)
 
 
 def _rows(conn, identity, actor, *, subjects=None, kinds=None, own=False):
@@ -598,11 +599,33 @@ def _receipt(identity, row, filed):
             "changed": last - first + 1 if first is not None else 0, "points": filed}
 
 
+def _merged_filing(conn, ledger, identity, changes):
+    """The bound desk can finish this filing, never edit the rest of the absorbed thread."""
+    item = thread_duties.filing(conn, ledger.composite_stream, identity)
+    if not item:
+        raise ValueError(UNAUTHORIZED)
+    left = thread_duties.filing_work(conn, ledger, identity, item)
+    for change in changes:
+        if change["kind"] == "filing":
+            if change["point"] not in left.points:
+                raise ValueError(UNAUTHORIZED)
+            continue
+        if change["kind"] == "progress" or "supersedes" in change:
+            raise ValueError(UNAUTHORIZED)
+        subject = _source_identity(change["source"])
+        if subject not in left.messages:
+            raise ValueError(UNAUTHORIZED)
+
+
 def update(conn, ledger, args, role, actor, generation):
     if set(args) - TRANSPORT_FIELDS != {"thread_id", "key", "changes"}:
         raise ValueError(INVALID)
     identity, key = args["thread_id"], args["key"]
-    authorize_write(conn, ledger, identity, role, actor, generation)
+    if role == "desk":
+        _authorize_read_scope(conn, identity)
+        registry.require_enabled(conn)
+    else:
+        authorize_write(conn, ledger, identity, role, actor, generation)
     if (not isinstance(key, str) or not re.fullmatch(r"[^\s]{1,120}", key)
             or tags.REASON_CONTROL.search(key)):
         raise ValueError(INVALID)
@@ -612,10 +635,18 @@ def update(conn, ledger, args, role, actor, generation):
         raise ValueError(UNAUTHORIZED)
     prior = conn.execute("""SELECT * FROM v2_thread_status_batches
         WHERE thread_id=? AND retry_key=?""", (identity, key)).fetchone()
-    if prior:
-        if (prior["writer"], prior["generation"], prior["digest"]) != (actor, generation, digest):
-            raise ValueError("thread_status_key_conflict")
+    if prior and (prior["writer"], prior["generation"], prior["digest"]) == (actor, generation, digest):
+        if role == "desk":
+            # A receipt outlives the filing, but never the desk binding or linked audience.
+            thread_composite._sources(conn, ledger, identity)
         return _receipt(identity, prior, points.receipt(conn, identity, key))
+    merged = role == "desk" and registry.canonical_thread_id(conn, identity) != identity
+    if merged:
+        _merged_filing(conn, ledger, identity, args["changes"])
+    elif role == "desk":
+        authorize_write(conn, ledger, identity, role, actor, generation)
+    if prior:
+        raise ValueError("thread_status_key_conflict")
     records, _ = _history(conn, identity)
     objective, checks, decisions, _, progress = _fold(records)
     folded = [points.fold(records)]
@@ -648,6 +679,10 @@ def update(conn, ledger, args, role, actor, generation):
             fact["source"] = None
         kind = fact["kind"]
         sequence = previous + len(changes) + 1
+        # Reusing an objective or check ID would silently replace another message's fact.
+        if merged and ((kind == "objective" and objective is not None)
+                       or (kind == "check" and change["check_id"] in folded[0][1])):
+            raise ValueError(UNAUTHORIZED)
         if kind == "decision":
             prior = next((record for record in (*decisions.values(), *changes) if _fact(record) == fact), None)
         elif kind == "idea":
@@ -674,7 +709,8 @@ def update(conn, ledger, args, role, actor, generation):
             changes.append(prior)
         if kind in points.CHANGES:
             facts[index] = prior
-    authorize_write(conn, ledger, identity, role, actor, generation)
+    if not merged:
+        authorize_write(conn, ledger, identity, role, actor, generation)
     enforcement.record_lead(conn, ledger, identity, actor, generation, marks, changes, records)
     first = previous + 1 if changes else None
     last = previous + len(changes) if changes else None
@@ -682,7 +718,7 @@ def update(conn, ledger, args, role, actor, generation):
                  (identity, key, actor, generation, digest, first, last, saved_at,
                   _json(frontier), _json(changes)))
     filed = points.save(conn, ledger, identity, key, actor, generation, args["changes"], facts,
-                        [*records, *changes], saved_at)
+                        [*records, *changes], saved_at, require_home=merged)
     if done:
         import thread_discussion
         source = next(change["source"] for change in args["changes"] if change.get("done"))
@@ -855,7 +891,7 @@ def read(conn, ledger, args, role, actor, generation, auth):
         seen = points.visible(conn, ledger, identity, actor, records)
         result["open_points"] = points.open_points(seen)
         result["filing_position"] = points.filing_position(conn, identity, records)
-        result.update(review.status(conn, ledger, identity, role, seen))
+        result.update(review.status(conn, ledger, identity, role, seen, records))
 
     def frame_size():
         envelope = {"type": "thread_ledger.thread.status.ok", **result}
@@ -920,8 +956,9 @@ def confirm(conn, ledger, identity, role, actor, generation, auth, result):
         fresh = _unsaved(conn, ledger, identity, role, actor, _history(conn, identity)[0])
         result["pending"] = [item for item in result["pending"] if item in fresh]
     if result.get("open_points") or result.get("unplaced"):
-        seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0])
+        history = _history(conn, identity)[0]
+        seen = points.visible(conn, ledger, identity, actor, history)
         for field, fresh in (("open_points", points.open_points(seen)),
-                             ("unplaced", review.status(conn, ledger, identity, role, seen)["unplaced"])):
+                             ("unplaced", review.status(conn, ledger, identity, role, seen, history)["unplaced"])):
             result[field] = [item for item in result[field] if item in fresh]
     authorize_read(conn, ledger, identity, role, actor, generation, auth)

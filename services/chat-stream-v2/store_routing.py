@@ -272,6 +272,24 @@ CREATE TABLE IF NOT EXISTS v2_assistant_deferred_tag_filing (
 )
 """
 
+def record_notice_proof_conn(conn, tell_id, payload):
+    """Settle notice side effects in the same transaction as the verified tell."""
+    from v2_runtime import iso_now
+
+    if tell_id.startswith("child-report-ready-v2-"):
+        from parent_report_notice import withdraw
+        withdraw(conn, tell_id)
+    # A notice already settled unproved keeps its terminal state; the late
+    # proof is recorded on it.
+    delivery = payload.get("delivery") if isinstance(payload.get("delivery"), dict) else {}
+    conn.execute(
+        "UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.late_proof',json(?)) "
+        "WHERE tell_id=? AND terminal_reason LIKE 'unproved_after_deadline%' AND delivered_at IS NULL",
+        (json.dumps({"at": delivery.get("delivery_ack_at") or iso_now(),
+                     "proof_event_id": delivery.get("proof_event_id")}), tell_id),
+    )
+
+
 def _existing_outbound_notice_conn(
     conn: sqlite3.Connection, *, notice_id: str, kind: str, dedupe_key: str,
     recipient_stream_id: str, tell_id: str, digest: str,
@@ -512,6 +530,10 @@ def _retarget_front_desk_notice_conn(
         and metadata.get("thread_subject") == ["report", row["source_stream_id"], report_id]
         and row["dedupe_key"] == f"report:{report_id}" and row["notice_id"] == row["tell_id"]
     )
+    from parent_report_notice import input_pending
+    if report and input_pending(row, metadata):
+        # Possible input binds the notice to the original recipient generation.
+        return None
     principal = None
     subscriber_lane = metadata.get("subscriber_lane") if row["kind"] == "lane_digest" else None
     if subscriber_lane and metadata.get("front_desk_digest"):
@@ -4781,7 +4803,8 @@ class _RoutingStoreMixin:
                 row = conn.execute(
                     """UPDATE v2_outbound_notices SET lease_until=?
                        WHERE notice_id=? AND lease_owner=? AND delivered_at IS NULL AND terminal_at IS NULL
-                       RETURNING *""", (lease_until, notice_id, owner),
+                         AND (json_extract(metadata,'$.report_claim') IS NULL OR lease_until>?)
+                       RETURNING *""", (lease_until, notice_id, owner, time.time()),
                 ).fetchone()
                 conn.commit()
                 return None if row is None else dict(row)
@@ -4812,6 +4835,12 @@ class _RoutingStoreMixin:
                        WHERE notice_id=?""", (now + FRONT_DESK_NOTICE_DEFER_S, notice_id))
                 conn.commit()
                 return None
+            if notice_id.startswith("child-report-ready-v2-"):
+                # As for outcome custody, overlapping drains share a worker ID.
+                # Scope every mutation, including a failed stage, to one claim.
+                conn.execute("""UPDATE v2_outbound_notices
+                    SET lease_owner=lower(hex(randomblob(16))), metadata=json_set(metadata,'$.report_claim',1)
+                    WHERE notice_id=? AND json_extract(metadata,'$.report_input') IS NOT NULL""", (notice_id,))
             row = conn.execute(
                 "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)
             ).fetchone()

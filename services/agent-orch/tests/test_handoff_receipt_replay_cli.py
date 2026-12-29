@@ -86,25 +86,14 @@ def test_foreign_or_mismatched_cache_is_ignored(monkeypatch, env):
     assert cli._stored_handoff_request(config, "node-b:old", "k")["idempotency_key"] == "k"
 
 
-def test_lifecycle_transfer_binds_fresh_readback(monkeypatch, env):
-    calls: list[dict] = []
+def test_lifecycle_inspect_reads_target_once(monkeypatch, env):
+    calls = []
 
     async def fake_lifecycle(_config, fields, *, timeout, from_stream_id):
-        calls.append({**fields, "_from": from_stream_id})
-        if fields["action"] == "inspect":
-            return {"type": "assistant.lifecycle.ok", "grant": {"revision": 4},
-                    "target": {"stream_id": "node-b:lead2", "session_generation": "g2", "eligible": True}}
-        return {"type": "assistant.lifecycle.ok", "receipt": {"revision": 5}}
+        calls.append((fields, from_stream_id))
+        return {"type": "assistant.lifecycle.ok", "grant": {"revision": 4}}
 
     monkeypatch.setattr(cli, "assistant_lifecycle_once", fake_lifecycle)
-    args = cli.build_parser().parse_args(["lifecycle", "transfer", "node-b:lead2", "--reason", "hand over",
-                                          "--request-id", "req-1"])
-    assert cli.lifecycle(args) == 0
-    assert calls[1] == {"action": "transfer", "request_id": "req-1", "reason": "hand over",
-                        "target_stream_id": "node-b:lead2", "target_generation": "g2", "expected_revision": 4,
-                        "_from": "node-b:old"}
-
-
-def test_lifecycle_transfer_requires_reason():
-    with pytest.raises(SystemExit):
-        cli.build_parser().parse_args(["lifecycle", "transfer", "node-b:lead2"])
+    args = cli.build_parser().parse_args(["lifecycle", "inspect", "--target", "node-b:lead2"])
+    assert args.func(args) == 0
+    assert calls == [({"action": "inspect", "target_stream_id": "node-b:lead2"}, "node-b:old")]

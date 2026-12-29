@@ -5,6 +5,7 @@ import hashlib
 import json
 
 import desk_stamp
+from receipt_proof import never_arrived, unsubmitted, winning_claim
 import store_routing as routing
 import thread_answer
 import thread_chat
@@ -70,25 +71,6 @@ def registration(conn, stream, rows):
     return chat
 
 
-def _unsubmitted(rows):
-    from store import _attachment_failure_identity
-
-    last = rows[-1]
-    return (last["state"] == last["delivery"] == "not_landed"
-            and all(not r["submission_confirmed"] and r["attempts"] in (None, 0)
-                    and r["delivery"] in ("accepted", "not_landed") for r in rows)
-            and (json.loads(last["meta_json"]).get("pool_input_not_started") is True
-                 or _attachment_failure_identity(rows) is not None))
-
-
-def _never_arrived(rows):
-    """An attempt that ended as not landed, with no input of the receiver bound to it."""
-    last = rows[-1]
-    return (last["state"] == last["delivery"] == "not_landed" and not any(
-        r["submission_confirmed"] or (json.loads(r["meta_json"]).get("_input_proof") or {}).get(
-            "proof_event_id") is not None for r in rows))
-
-
 def _unproven(rows):
     """A send past its deadline without proof owes no answer. Late proof makes it wait for one."""
     from outbound_notices import PROOF_SETTLE_S
@@ -97,40 +79,8 @@ def _unproven(rows):
     if rows[-1]["delivery"] == SEND_UNPROVED_DELIVERY:
         return not any(_send_late_proof(r) for r in rows)
     # An attempt that ended earlier, as with the death of its seat, is never settled. It keeps the same deadline.
-    return (_never_arrived(rows) and
+    return (never_arrived(rows) and
             tags.instant(rows[0]["created_at"]) + timedelta(seconds=PROOF_SETTLE_S) <= datetime.now(timezone.utc))
-
-
-def winning_claim(conn, rows, *, interrupted=False):
-    """Use only a unique winning physical claim after attempts that never arrived."""
-    from store import _send_is_alias, _send_logical_identity, _send_attempt_lifecycle
-
-    attempts = {}
-    for row in rows:
-        if _send_is_alias(row):
-            return None
-        attempts.setdefault(row["receipt_id"], []).append(row)
-    if not attempts:
-        return None
-    *prior, winner = attempts.values()
-    # At replacement only a possible input creates work. Once recorded,
-    # its immutable interruption pointer survives a later transport result.
-    if interrupted and _unsubmitted(winner):
-        return None
-    claim = winner[0]
-    if claim["state"] != "accepted" or claim["delivery"] != "accepted":
-        return None
-    scope = _send_attempt_lifecycle(conn, winner)
-    for earlier in prior:
-        first = earlier[0]
-        if (not (_unsubmitted(earlier) or _never_arrived(earlier)) or earlier[-1]["receipt_rowid"] >= claim["receipt_rowid"]
-                or first["state"] != "accepted" or _send_attempt_lifecycle(conn, earlier) != scope
-                or _send_logical_identity(first) != _send_logical_identity(claim)
-                or first["wire_digest"] != claim["wire_digest"]
-                or json.loads(first["meta_json"]).get("_registered_chat") !=
-                   json.loads(claim["meta_json"]).get("_registered_chat")):
-            return None
-    return claim
 
 
 def _at_admission(conn, chat, claim):
@@ -293,7 +243,7 @@ def unfiled_sends(conn):
         attempts = {}
         for row in history:
             attempts.setdefault(row["receipt_id"], []).append(row)
-        possible = [attempt for attempt in attempts.values() if not _unsubmitted(attempt)]
+        possible = [attempt for attempt in attempts.values() if not unsubmitted(attempt)]
         if possible and (not all(map(_unproven, possible)) or _received(conn, stream, history)):
             yield thread, stream, request, history
 

@@ -231,6 +231,105 @@ def test_standalone_timer_is_never_replaced_enabled_or_removed(params, monkeypat
     assert all(path.read_bytes() == b"existing manual timer" for path in existing)
 
 
+def _interrupt_after_rename(params, runner, monkeypatch, target, *, replace=False):
+    write = installer._write_atomic
+
+    def interrupt(path, data):
+        write(path, data)
+        if path == target:
+            raise KeyboardInterrupt("after rename")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(installer, "_write_atomic", interrupt)
+        with pytest.raises(KeyboardInterrupt, match="after rename"):
+            installer.install(params, runner, replace=replace)
+    assert not runner.calls
+
+
+@pytest.mark.parametrize("systemd, existing, cut", [
+    (False, False, 0), (False, False, 1), (False, True, 1),
+    (True, False, 0), (True, False, 1), (True, False, 2), (True, True, 1), (True, True, 2),
+], ids=["launchd-daemon", "launchd-agent", "launchd-add-agent", "systemd-daemon",
+        "systemd-service", "systemd-timer", "systemd-add-service", "systemd-add-timer"])
+def test_first_observer_interrupted_after_each_rename(params, monkeypatch, systemd, existing, cut):
+    monkeypatch.setattr(installer, "_systemd", lambda: systemd)
+    runner = _Runner((0, "inactive") if systemd else LAUNCHD_STOPPED)
+    expected = installer.target_files(params)
+    daemon, *jobs = expected
+    store = installer.preimage_dir(params.home)
+    manifest = store / "manifest.json"
+    if existing:
+        # A daemon installed before the observer was bundled, with its own rollback copy.
+        installer._write_atomic(daemon, expected[daemon])
+        installer._write_atomic(store / daemon.name, b"original daemon")
+        installer._write_atomic(manifest, json.dumps({str(daemon): daemon.name}).encode())
+
+    _interrupt_after_rename(params, runner, monkeypatch, list(expected)[cut])
+    pending = json.loads(manifest.read_text())
+    for job in jobs:
+        assert pending[str(job)] == {"pending": hashlib.sha256(expected[job]).hexdigest()}
+    installer.install(params, runner)
+    assert all(path.read_bytes() == data for path, data in expected.items())
+    installer.enable(params.home, runner)
+    if systemd:
+        assert runner.calls.count(("systemctl", "--user", "enable", "--now", installer.SERVICE,
+                                   installer.OBSERVER_TIMER)) == 1
+    else:
+        assert runner.calls.count(("launchctl", "bootstrap", f"gui/{os.getuid()}", str(jobs[0]))) == 1
+    installer.rollback(params.home, runner)
+    assert not manifest.exists() and not any(job.exists() for job in jobs)
+    if existing:
+        assert daemon.read_bytes() == b"original daemon"
+    else:
+        assert not daemon.exists()
+
+
+@pytest.mark.parametrize("systemd", [False, True], ids=["launchd", "systemd"])
+def test_first_observer_write_failure_removes_pending_manifest(params, monkeypatch, systemd):
+    monkeypatch.setattr(installer, "_systemd", lambda: systemd)
+    runner = _Runner()
+    expected = installer.target_files(params)
+    daemon, *jobs = expected
+    manifest = installer.preimage_dir(params.home) / "manifest.json"
+    write = installer._write_atomic
+
+    def fail(path, data):
+        if path == jobs[0]:
+            assert daemon.exists() and manifest.exists()
+            raise OSError("observer write failed")
+        write(path, data)
+
+    monkeypatch.setattr(installer, "_write_atomic", fail)
+    with pytest.raises(OSError, match="observer write failed"):
+        installer.install(params, runner)
+    assert not manifest.exists() and not any(path.exists() for path in expected)
+    assert not runner.calls
+
+
+@pytest.mark.parametrize("systemd", [False, True], ids=["launchd", "systemd"])
+@pytest.mark.parametrize("original", [None, b"hand-built daemon\n"], ids=["absent", "replace"])
+def test_identical_standalone_timer_survives_interrupted_daemon_install(params, monkeypatch, systemd, original):
+    monkeypatch.setattr(installer, "_systemd", lambda: systemd)
+    runner = _Runner((0, "inactive") if systemd else LAUNCHD_STOPPED)
+    manual = installer.observer_files(params)
+    for path, data in manual.items():
+        installer._write_atomic(path, data)
+    daemon, = installer.target_files(params)
+    if original is not None:
+        installer._write_atomic(daemon, original)
+    _interrupt_after_rename(params, runner, monkeypatch, daemon, replace=original is not None)
+    assert daemon.read_bytes() == installer.target_files(params)[daemon]
+    installer.install(params, runner, replace=True)
+    installer.enable(params.home, runner)
+    installer.rollback(params.home, runner)
+    assert all(path.read_bytes() == data for path, data in manual.items())
+    assert not any("desk-heartbeat" in " ".join(cmd) for cmd in runner.calls)
+    if original is None:
+        assert not daemon.exists()
+    else:
+        assert daemon.read_bytes() == original
+
+
 @pytest.mark.parametrize("systemd", [False, True])
 def test_timer_upgrade_and_replacement_after_install(params, monkeypatch, systemd):
     from dataclasses import replace

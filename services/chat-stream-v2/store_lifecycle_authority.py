@@ -24,7 +24,7 @@ import sqlite3
 import time
 from typing import Any
 
-ACTIONS = ("designate", "transfer", "revoke")
+ACTIONS = ("designate", "revoke")
 MAX_REASON = 1024
 MAX_REQUEST_ID = 128
 # A long mixed-case alphanumeric run is treated as a possible credential and
@@ -314,10 +314,10 @@ def mutate(conn: sqlite3.Connection, msg: dict[str, Any], auth: dict[str, Any],
         audit(conn, **base, result="refused", refusal_code=code)
         raise AuthorityError(code)
 
-    if action not in ACTIONS:
-        refuse("authority_action_invalid")
     if action == "transfer":
         refuse("authority_transfer_disabled")
+    if action not in ACTIONS:
+        refuse("authority_action_invalid")
     if action in {"designate", "revoke"} and not auth.get("_consent_id"):
         if not (action == "revoke" and auth.get("_emergency_verified")):
             refuse("consent_required")

@@ -35,7 +35,7 @@ class AssistantPolicy:
         # names the front-desk seat without a store read.
         self._front_desk = None
         self.lock = asyncio.Lock()
-        # Fleet lifecycle authority: designate/transfer/revoke/handoff-carry and a
+        # Fleet lifecycle authority: designate/revoke/handoff-carry and a
         # manager close/reparent from admission through effect all hold this
         # lock, so the grant cannot change under an admitted effect. Ordering:
         # authority (outermost) -> per-target lifecycle lock -> graph lock.

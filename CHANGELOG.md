@@ -17,6 +17,10 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- Repeated messages now get separate delivery confirmations. In chats that started before the update, repeated short messages may still show as unconfirmed even though they arrived.
+
+- Use `agent-orch prompt ask` for questions. `agent-orch notify` now rejects answer buttons because clients cannot display them. Informational notices say that they alert nobody. `agent-orch triage scan-publish` lists pending decisions with `--dry-run` and refuses to publish them.
+
 - The [daemon login installer](services/chat-stream-v2/deploy/daemon/README.md) now supplies one read-only desk health timer on macOS and Linux. A local desk gets passive checks automatically. Saved choices and separately installed timers stay in place.
 
 - Atlas follows agents working on started items even when the lane lead is resting or an assignment has ended. An assigned planner counts as the item owner in Atlas and the fleet check. `pentacle doctor` lists busy agents with unclear assignments. After three minutes the front desk gets one notice per agent run.

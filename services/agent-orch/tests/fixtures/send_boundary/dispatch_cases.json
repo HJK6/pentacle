@@ -1728,6 +1728,49 @@
     "not_applicable": null
   },
   {
+    "command": "model-routing authorize-focus",
+    "argv": [
+      "model-routing",
+      "authorize-focus",
+      "--expected-revision",
+      "1",
+      "--policy-file",
+      "__JSON__",
+      "--mode",
+      "compare",
+      "--reason",
+      "fixture",
+      "--confirm-policy",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "--confirm-source",
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
+    "command": "model-routing focus",
+    "argv": [
+      "model-routing",
+      "focus",
+      "codex"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
+    "command": "model-routing differences",
+    "argv": [
+      "model-routing",
+      "differences"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
     "command": "model-routing history",
     "argv": [
       "model-routing",
@@ -3074,8 +3117,8 @@
       "__ROOT__"
     ],
     "handler": "agent_orch.cli.triage_scan_publish",
-    "network_entry": "fetch_snapshot / notification_create_once",
-    "not_applicable": null
+    "network_entry": null,
+    "not_applicable": "local read; publishing is refused"
   },
   {
     "command": "triage apply-answer",
@@ -3336,19 +3379,6 @@
     "argv": [
       "lifecycle",
       "inspect"
-    ],
-    "handler": "agent_orch.cli.lifecycle",
-    "network_entry": "assistant_lifecycle_once",
-    "not_applicable": null
-  },
-  {
-    "command": "lifecycle transfer",
-    "argv": [
-      "lifecycle",
-      "transfer",
-      "fixture:target",
-      "--reason",
-      "fixture"
     ],
     "handler": "agent_orch.cli.lifecycle",
     "network_entry": "assistant_lifecycle_once",

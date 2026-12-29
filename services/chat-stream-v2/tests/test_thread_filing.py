@@ -1221,9 +1221,13 @@ def test_queued_native_send_needs_a_matching_user_before_filing(tmp_path, shape)
                 event["receipt_id"] = "not-this-receipt"
             await store.append_session_event(STREAM, event, identity="input", limit=50)
             if shape == "ambiguous":
+                # A surplus occurrence cannot replace or invalidate a bound input.
+                first = await store.read_history(resolve)
+                assert first is not None and first["identity"] == "input"
                 await store.append_session_event(STREAM, dict(event, timestamp=tags.timestamp(), raw={
                     **event["raw"], "uuid": "second"}), identity="second", limit=50)
-            if shape != "exact":
+                assert (await store.read_history(resolve))["event_id"] == first["event_id"]
+            if shape in {"absent", "different"}:
                 assert await store.read_history(resolve) is None
                 return
             from store import physical_send_user_occurrence

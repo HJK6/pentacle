@@ -40,6 +40,7 @@ import json
 import os
 import shlex
 import subprocess
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -938,6 +939,52 @@ def read_remote(machine: dict, *, max_age_s: int = DEFAULT_MAX_AGE_SECONDS,
         read_remote_claude(machine, now_ms=now, max_age_s=max_age_s, env=env, runner=runner, pluck=pluck),
         read_remote_codex(machine, now_ms=now, env=env, runner=runner, plucked=pluck[1], max_age_s=max_age_s),
     ]
+
+
+def managed_rows(host: str, max_age_s: int) -> list[dict] | None:
+    """Use the service's coherent pools for this host's active accounts."""
+    from . import account_cli
+
+    try:
+        status = account_cli.usage_status("account-usage-" + uuid.uuid4().hex, host=host)
+    except Exception as exc:
+        raise UsageReadbackError("account status unavailable") from exc
+    if not isinstance(status, dict) or status.get("type") != "account.ok":
+        raise UsageReadbackError("account status unavailable")
+    if status.get("enabled") is False:
+        return None
+    pools = {(p["provider"], p["pool_id"]): p for p in status.get("quota_pools", [])}
+    rows = []
+    for account in status.get("accounts", []):
+        if account.get("host") != host or not account.get("active"):
+            continue
+        provider = account["provider"]
+        pool = pools.get((provider, account["pool_id"]), {})
+        obs = pool.get("observation") or {}
+        windows = obs.get("windows") or {}
+        week, short = ("codex:10080", "codex:300") if provider == "codex" else ("seven_day", "five_hour")
+        weekly = windows.get(week) or {}
+        age = pool.get("age_seconds")
+        stamp = obs.get("observed_at")
+        reset = weekly.get("reset_at")
+        pct = weekly.get("pct")
+        if pool.get("identity_conflict") or account.get("health") == "identity_conflict":
+            outcome = OUTCOME_ACCOUNT_MISMATCH
+        elif account.get("health") == "auth_unhealthy":
+            outcome = OUTCOME_AUTH_ERROR
+        elif account.get("health") != "healthy" or obs.get("collection") != "ok":
+            outcome = OUTCOME_PROVIDER_ERROR
+        elif pct is None or reset is None or stamp is None or age is None:
+            outcome = OUTCOME_NO_WEEKLY_LIMITS
+        elif not pool.get("fresh") or not 0 <= age <= max_age_s:
+            outcome = OUTCOME_STALE
+        else:
+            outcome = OUTCOME_OK
+        rows.append(_row(host, provider, outcome, account_id=account["alias"], source="account-pool",
+                         pct=pct, age_seconds=age, fetched_at=_iso_from_ms(stamp * 1000) if stamp else None,
+                         resets_at_iso=_iso_from_ms(reset * 1000) if reset else None,
+                         five_hour_pct=(windows.get(short) or {}).get("pct") if outcome in PCT_OUTCOMES else None))
+    return rows or None
 
 
 # --- top-level orchestration ------------------------------------------------

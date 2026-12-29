@@ -433,6 +433,8 @@ def place(conn, ledger, args, desk, report, finished):
                          (intent["reason"], source, identity))
     pending = events.job(conn, identity)
     reason = "question" if pending["question_needed"] else "feedback" if pending["feedback"] else None
+    if not reason and {"objective", "home"}.intersection(result["unplaced"]) and review.answered(conn, identity):
+        reason = "unplaced"
     if prior and review._kept_open(prior) and not review._kept_open(record) and not intent:
         reason = "released"
     conn.execute("UPDATE v2_thread_review_jobs SET reason=?,dirty=1 WHERE thread_id=?", (reason, identity))

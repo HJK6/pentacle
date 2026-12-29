@@ -2174,12 +2174,16 @@ filing position has moved since the read. Each call replaces the record,
 except the keep-open flag. Set that on the operator's word with `--keep-open`
 or `--keep-open-until UTC_TIME`, and clear it with `--clear-keep-open`.
 
-A thread is placed when no filing statement is newer than the desk's last call
-and that call gives a place to every spec and goal the current statements
-name. Only points with a visible message take part. A thread without
-statements is placed. Rules, contacts, lanes and drops
-need no place, only a call after them. Messages and lifecycle events do not
-undo it. A new desk keeps the record. `review` shows the desk's own places as
+An open thread with a lead needs a saved objective and a home. A lane
+filing, an accountable lane, a current point filed to a lane or work item,
+or a work item in the desk's review supplies the home. The status lists a
+missing `objective` or `home` even at filing position `0.0`.
+
+For the points themselves, no filing statement can be newer than the desk's
+last call and that call must give a place to each spec and goal they name.
+Only points with a visible message take part. Rules, contacts, lanes and
+drops need no place, only a call after them. Messages and lifecycle events
+do not undo that call. A new desk keeps the record. `review` shows the desk's own places as
 it saved them, also when a point behind one can no longer be seen.
 
 The setting `thread.close.check` defaults to `on` while counting is on.
@@ -2196,9 +2200,21 @@ or a trial list of comma-separated thread IDs. An invalid value disables the
 check. For a checked thread
 the daemon refuses a merge with `thread_close_unsettled` while a point of
 either side has no statement, a counted message is pending, the thread is not
-placed or it is kept open, because the merged thread's statements are frozen
-from then on. The message names what is missing. A finish transfers
-unsaved messages and unfiled points to the desk. A missing delivery record
+placed or it is kept open. The message names what is missing. A finish
+transfers unsaved messages and unfiled points to the desk.
+
+The operator can merge a finished thread while the desk files that exact
+work. The filing stays on the original thread with the same ID and due time.
+Promises, unanswered messages, review holds and other outstanding work
+still block the merge. The desk uses the commands in its existing list
+on the original thread. It can save the outstanding messages and file
+their points there. Each new point needs a home in the same update.
+Existing objectives and checks stay unchanged. A retry with the same
+writer, generation, key and changes returns the receipt even after the
+filing closes. Undo restores the original thread with its saved facts and
+any remaining filing. It does not reopen a completed filing.
+
+A missing delivery record
 for a current counted message stops a merge with `thread_ledger_source_unavailable`. A retired or untagged
 message is not current. An operator tell counts only while its delivery row
 exists, and retention deletes delivered rows beyond the newest 1000. With
@@ -2418,6 +2434,12 @@ ten newest visible source references with `classification` (null when
 missing) and `missing_action` (`classify`, `save_decision` or
 `save_objective`). Resolved references disappear. Operator reads and later
 history pages omit this field.
+
+After the lead's first finished answer, a missing objective earns one
+reminder for the thread. This works for a desk opening without a message
+inside the chat and while the desk owes a copy of the first answer in the
+main chat. That handoff still requires the exact answer. The desk can see
+the missing placement in `thread due`. A blank chat triggers no reminder.
 
 A verified finished provider turn checks the already available sources.
 An assigned or lead-delegated input requires its own committed final reply.
@@ -2835,6 +2857,25 @@ Read reason counts and representative IDs on demand.
 
 ## Reports and daemon notices
 
+If a parent report notice still lacks confirmation two minutes after possible
+input, `agent-orch thread-ledger audit --outbox` includes it under overdue.
+The next regular desk poll queues one digest warning with the notice ID and
+recipient. The warning omits report contents. Inspect the original report
+and receipt before acting. A delayed receipt can still confirm the input.
+
+The settlement deadline runs from notice creation. A long hold can exhaust
+that window before the first paste. The audit then keeps the terminal record,
+and the desk still gets one warning if the input remains unproved. For an
+older attempt missing both receipt and reservation time, the warning uses
+notice creation time only with pending or unproved delivery evidence.
+A hold alone produces no digest warning.
+
+Confirmation clears the active warning. If the digest has been assembled
+but has no input reservation, the daemon withdraws the warning and keeps
+the other members for delivery. An attempted digest retains its history.
+The [parent report transport](../../services/chat-stream-v2/README.md#parent-report-notices)
+retries only a proven pre-input miss.
+
 With thread filing on, each accepted report files at ingest, including
 parentless reports and progress. `done` and `progress` are `report` details.
 `error` and `aborted` use `failure:report`. In both cases the source is the
@@ -2921,8 +2962,8 @@ A proof-pending notice that passes the 30-minute settle deadline ends as
 `tell_row_missing`. `cancelled` is reserved for deliberate supersession. The
 `delivery_outcome` notice that reports an adverse terminal is not filed as a
 delivery of its own. `thread-ledger audit --outbox [--since <timestamp>]` lists
-terminal outbox rows and pending rows past the deadline instead of the
-coverage sections. See the
+terminal outbox rows, pending rows past the deadline and unconfirmed
+parent report notices in place of the coverage sections. See the
 [daemon README](../../services/chat-stream-v2/README.md#proof-pending-settlement).
 
 An attachment records the existing wake receipt and its held members. A

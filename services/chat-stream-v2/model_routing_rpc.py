@@ -216,6 +216,38 @@ def _approve(conn, msg, active, who, reason, cat):
     return dict(approval_id=key, revision=active["revision"], expires_at=expires)
 
 
+def _focus(conn, msg, active, cat, who):
+    """The operator stages a revision-bound snapshot. Only the current desk can apply it."""
+    auth = msg.get("_auth_context") or {}
+    if msg["action"] == "authorize_focus":
+        after = _snapshot(conn, msg, active, cat)
+        digest = db.digest([active["revision"], after])
+        if (not direct(auth) or "enforce" in (active["mode"], after["mode"])
+                or "policy" not in msg or "mode" not in msg or after["policy"]["version"] != 2
+                or msg.get("confirm_policy") != digest
+                or msg.get("confirm_source") != after["policy"]["assignment_rules"]["source_digest"]):
+            raise VerbError("routing_confirmation_required", "Confirm the exact off or compare profile preview")
+        approval = dict(revision=active["revision"], confirm_policy=digest,
+                        provider=after["policy"]["preferred_provider"], mode=after["mode"])
+        conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES ('model_routing.focus',?)", (
+            db.canonical(dict(approval, policy=after["policy"], reason=audit_text(msg.get("reason")))),))
+        return approval
+
+    if any(k in msg for k in ("policy", "mode", "target_revision")):
+        raise VerbError("routing_invalid_snapshot", "Select only the authorized focus")
+    row = conn.execute("SELECT v FROM kv WHERE k='model_routing.focus'").fetchone()
+    grant = json.loads(row[0]) if row else {}
+    if (not grant or grant["revision"] != active["revision"] or msg.get("provider") != grant["provider"]
+            or "enforce" in (active["mode"], grant["mode"])
+            or msg.get("confirm_policy", grant["confirm_policy"]) != grant["confirm_policy"]):
+        raise VerbError("routing_confirmation_required", "Obtain a current operator confirmation for this focus")
+    after = _snapshot(conn, grant, active, cat)
+    if db.digest([active["revision"], after]) != grant["confirm_policy"]:
+        raise VerbError("routing_confirmation_required", "Refresh the exact operator preview")
+    return dict(db.publish(conn, active, after, who, grant["reason"], None),
+                provider=grant["provider"], confirm_policy=grant["confirm_policy"])
+
+
 def _dispatch(conn, msg, cat):
     auth = msg.get("_auth_context") or {}
     caller = actor(conn, auth)
@@ -229,6 +261,14 @@ def _dispatch(conn, msg, cat):
         return dict(active, catalog=public, can_write=admin, can_confirm=direct(auth))
     if action == "history":
         return dict(history=db.history(conn))
+    if action == "differences":
+        if not admin:
+            raise VerbError("routing_forbidden", "Only the desk or direct operator may inspect comparisons")
+        rows = conn.execute("""SELECT receipt FROM routing_decisions
+            WHERE json_array_length(receipt,'$.differences') > 0 ORDER BY rowid DESC LIMIT 100""")
+        fields = ("decision_id", "revision", "stream_id", "generation", "role", "spec_id", "msg_id",
+                  "actual", "account", "proposed", "differences")
+        return dict(differences=[{k: v for k, v in json.loads(row[0]).items() if k in fields} for row in rows])
     if action == "decision":
         if not isinstance(msg.get("decision_id"), str):
             raise VerbError("routing_decision_unknown", "Provide a decision ID")
@@ -268,6 +308,8 @@ def _dispatch(conn, msg, cat):
                              proposed=_preview(after, case, cat)) for case in cases])
     if not admin and action != "qa_attest_legacy":
         raise VerbError("routing_forbidden", "Only the bound desk or direct operator may write")
+    if action == "focus" and (caller["kind"] != "seat" or not is_desk(conn, caller)):
+        raise VerbError("routing_forbidden", "Only the current desk can switch focus")
     who = ("operator" if direct(auth) else caller["stream_id"] + "@" + caller["session_generation"])
     request_id = msg.get("request_id")
     if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
@@ -281,10 +323,13 @@ def _dispatch(conn, msg, cat):
         if fingerprint != prior[0]:
             raise VerbError("idempotency_key_conflict", "Request ID already used for a different edit")
         return json.loads(prior[1])
-    if type(msg.get("expected_revision")) is not int or msg["expected_revision"] != active["revision"]:
+    expected = msg.get("expected_revision", active["revision"] if action == "focus" else None)
+    if type(expected) is not int or expected != active["revision"]:
         raise VerbError("routing_revision_conflict", "Refresh policy before saving", revision=active["revision"])
-    reason = audit_text(msg.get("reason"))
-    if action == "qa_attest_legacy":
+    reason = audit_text(msg.get("reason")) if action != "focus" else None
+    if action in ("focus", "authorize_focus"):
+        result = _focus(conn, msg, active, cat, who)
+    elif action == "qa_attest_legacy":
         import model_routing_qa
         result = model_routing_qa.attest_legacy(conn, {**msg, "reason": reason}, caller)
     elif action == "approve":
@@ -299,6 +344,9 @@ def _dispatch(conn, msg, cat):
             if (not direct(auth) or msg.get("confirm_policy") != db.digest([active["revision"], after])
                     or (source and msg.get("confirm_source") != source)):
                 raise VerbError("routing_confirmation_required", "Operator must confirm the exact preview")
+        elif any((state["policy"] or {}).get("version") == 2 for state in (active, after)):
+            if not (direct(auth) and after["mode"] == "off"):
+                raise VerbError("routing_confirmation_required", "Use the approved desk focus switch")
         if after["mode"] == "enforce":
             import model_routing_qa
             model_routing_qa.require_legacy_ready(conn)
@@ -310,7 +358,7 @@ def _dispatch(conn, msg, cat):
 
 
 def read_only(msg):
-    return msg.get("action") in ("get", "history", "decision", "preview")
+    return msg.get("action") in ("get", "history", "decision", "preview", "differences")
 
 
 def dispatch(conn, msg):

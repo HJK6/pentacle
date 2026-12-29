@@ -482,8 +482,11 @@ def test_registered_native_chat_uses_distinct_receipts_and_proven_current_final(
                         assert reply["changed"] == 0
                     await native_event(h, sid, "Final response", "assistant", "final-" + key)
                     await finish_turn(h)
-                    assert len(await notice_rows(h)) == int(not marked)
-                row, = await notice_rows(h)
+                    row, = await notice_rows(h)
+                    if marked:
+                        initial = row["notice_id"]
+                        assert json.loads(row["metadata"])["items"] == []
+                assert row["notice_id"] == initial and "no saved objective" in row["body"]
                 item, = json.loads(row["metadata"])["items"]
                 assert item["source"]["subject_id"] == "second"
                 assert item["source"]["subject_stream"] == sid
@@ -533,12 +536,14 @@ async def test_late_filing_waits_and_claim_survives_lead_replacement(tmp_path):
         await input_source(h, "late-filing")
         await provider_event(h, "ASSIST_TEXT", "first genuine final")
         await finish_turn(h)
-        assert await notice_rows(h) == []
+        initial, = await notice_rows(h)
+        assert not json.loads(initial["metadata"])["items"] and "no saved objective" in initial["body"]
         h.server.sessions.apply_live(h.source[0], working=True)
         await provider_event(h, "USER", "next actual input")
         await provider_event(h, "ASSIST_TEXT", "next actual final")
         await finish_turn(h)
         row, = await notice_rows(h)
+        assert row["notice_id"] == initial["notice_id"] and "no saved objective" in row["body"]
         assert [item["source"]["subject_id"] for item in json.loads(row["metadata"])["items"]] == ["late-filing"]
         old = h.source
         h.source = await seat(h, "replacement")

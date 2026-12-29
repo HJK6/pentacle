@@ -284,6 +284,11 @@ def report_watch_conn(conn, report):
     result = coalesce_notice_conn(conn, dict(notice_id=nid, tell_id=nid, kind="thread_delivery",
         dedupe_key=f"report:{report['report_id']}", recipient_stream_id=owner, source_stream_id=child,
         body=body, metadata=metadata), report, enrich_report=False)
+    if result.get("created"):
+        # Mutable dispatch state stays outside the immutable insertion digest.
+        # Never infer non-input for a legacy notice from a missing receipt.
+        conn.execute("UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.report_input','unreserved') "
+                     "WHERE notice_id=?", (nid,))
     return result.get("created", False)
 
 
@@ -518,7 +523,9 @@ def move_watch_custody_conn(conn, source, generation, target, target_generation,
             metadata["owner_generation"] = target_generation
         if (notice["kind"] == "thread_delivery" and metadata.get("report_id")
                 and metadata.get("root_generation") == generation):
-            if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (notice["tell_id"],)).fetchone():
+            from parent_report_notice import input_pending
+            if input_pending(notice, metadata) or conn.execute(
+                    "SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (notice["tell_id"],)).fetchone():
                 continue
             metadata["root_generation"] = target_generation
         encoded = _json(metadata)

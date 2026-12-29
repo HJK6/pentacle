@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 
 from _shared.spawn_profiles import catalog, resolve_spawn, SpawnProfileError
-from account_store import transaction
+from account_store import AccountStore, transaction
+from provider_accounts import AccountError
 import model_routing_policy as policy
 import model_routing_qa as qa
 import model_routing_schedule as schedules
@@ -136,19 +138,18 @@ def _handoff(conn, msg, caller, privileged):
                                                   for k in ("candidate", "producers")):
             raise VerbError("routing_qa_handoff_conflict", "Keep the same candidate and producers")
         msg = {**msg, **saved, "routing": {**saved["routing"], **supplied}}
-    elif prior and prior.get("declared_complexity"):
+    elif prior and prior.get("outcome") == "accepted" and prior.get("declared_complexity"):
         if "routing" not in msg:
             msg = {**msg, "routing": {"version": 1, "complexity": prior["declared_complexity"], "risk": prior["risk"]}}
-        if prior.get("outcome") == "accepted":
-            previous = prior
-            assignment = prior.get("assignment")
-            if assignment and prior["role"] != "qa":
-                if (msg.get("role", source.get("role")) != source.get("role")
-                        or prior["spec_id"] != effective_assignment(source)):
-                    raise VerbError("routing_assignment_stale", "Keep the verified predecessor assignment")
+        previous = prior
+        assignment = prior.get("assignment")
+        if assignment and prior["role"] != "qa":
+            if (msg.get("role", source.get("role")) != source.get("role")
+                    or prior["spec_id"] != effective_assignment(source)):
+                raise VerbError("routing_assignment_stale", "Keep the verified predecessor assignment")
         # A verified work function outlives its first worker generation. Never
         # derive this authority from a claimed role or a simulated decision.
-        if prior.get("outcome") == "accepted" and prior["role"] in ("advisor", "solver"):
+        if prior["role"] in ("advisor", "solver"):
             commission = prior
     if previous and previous.get("risk") == "elevated" and isinstance(msg.get("routing"), dict):
         if msg["routing"].get("risk", "elevated") != "elevated":
@@ -164,10 +165,58 @@ def _handoff(conn, msg, caller, privileged):
     return {**msg, "_routing_qa_predecessor": predecessor}, source, commission, assignment, minimum
 
 
-def _check_account(settings, row):
+def ordered_account(conn, profile, host, provider, *, now, requested=None, meter=None, attempt=None):
+    """Read one consistent inventory. Neither selection nor comparison changes a default."""
+    from provider_cli_pin import check
+
+    order = profile["assignment_rules"]["account"][provider]
+    accounts = AccountStore(conn, meter or {}, initialize=False)
+    proof = []
+    try:
+        # readback computes account_pool_control.eligibility from these same readings.
+        pools = {p["pool_id"]: p for p in accounts.readback(now=now)["quota_pools"]
+                 if p["provider"] == provider}
+        for alias in order:
+            if attempt is not None:
+                attempt.clear()
+            binding = accounts.available_alias(host, provider, alias)
+            if attempt is not None:
+                attempt.update(alias=alias, pool_id=binding.pool_id)
+            check(accounts, binding)
+            pool = pools[binding.pool_id]
+            if proof and proof[0]["pool_id"] == binding.pool_id:
+                raise VerbError("routing_account_forbidden", "Fallback requires a separate pool")
+            control, result = pool["cap"] or {}, pool["eligibility"]
+            if result["code"] == "account_pool_blocked":
+                raise VerbError(result["code"], "The account pool is blocked")
+            if (control.get("stop_pct") is None or not pool["fresh"]
+                    or pool["latest_observation"] != pool["observation"]):
+                raise VerbError("account_pool_meter_unavailable", "Require a current limit and fresh usage")
+            proof.append(dict(pool_id=binding.pool_id, generation=binding.generation,
+                              revision=result["control_revision"], reset_id=result.get("reset_id")))
+            if result["eligible"]:
+                if requested is not None and requested != alias:
+                    raise VerbError("routing_account_forbidden", "Keep the approved account order")
+                return dict(host=host, provider=provider, alias=alias, generation=binding.generation,
+                            pool_id=binding.pool_id, controls=proof)
+            if result["code"] != "account_pool_cap_reached" or alias == order[-1] or requested == alias:
+                raise VerbError(result["code"], "Account is ineligible for this start")
+    except AccountError as exc:
+        raise VerbError(str(exc), "Refresh the active account binding and CLI pin") from None
+
+
+def _check_account(settings, row, proposed=None):
     rules = settings["policy"].get("assignment_rules")
-    if rules and (row.get("account_binding") or {}).get("alias") != rules["account"]:
-        raise VerbError("routing_account_forbidden", "The resolved account does not match the approved policy")
+    binding = row.get("account_binding") or {}
+    if not rules:
+        return
+    if settings["policy"]["version"] == 2:
+        if (proposed and row.get("provider") == proposed["provider"]
+                and all(binding.get(k) == proposed[k] for k in ("host", "provider", "alias", "pool_id", "generation"))):
+            return
+    elif binding.get("alias") == rules["account"]:
+        return
+    raise VerbError("routing_account_forbidden", "The resolved account does not match the approved policy")
 
 
 def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approved=None):
@@ -256,6 +305,18 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
     if source:
         receipt["predecessor"] = msg["_routing_qa_predecessor"]
     chosen = {k: receipt[k] for k in PAIR}
+    if settings["policy"]["version"] == 2 and not options.get("preview"):
+        attempt = {}
+        try:
+            receipt["proposed_account"] = ordered_account(
+                conn, settings["policy"], host, chosen["provider"], requested=wire.get("account"),
+                now=time.time(), meter=options.get("meter"), attempt=attempt)
+        except VerbError as exc:
+            if settings["mode"] != "compare":
+                raise
+            receipt["error_code"] = exc.code
+            if attempt:
+                receipt["proposed_account"] = attempt
     if settings["mode"] == "compare":
         return {**wire, "_model_routing": dict(receipt, outcome="comparison")}
     if "routing" not in msg and any(wire.get(k) != chosen[k] for k in PAIR):
@@ -287,8 +348,73 @@ def preview_handoff(conn, case, auth, active):
                                    "desk_approval_required", "sources", "decision_id")}
 
 
+def _compare(conn, msg, active, options, identifier):
+    # Never return a simulated wire, use it for a handoff, or spend its grant.
+    try:
+        return _resolve(conn, dict(msg), active, options, identifier)["_model_routing"]
+    except Exception as exc:
+        code = exc.code if isinstance(exc, ERRORS) else "routing_comparison_failed"
+        auth = msg.get("_auth_context") or {}
+        return dict(decision_id=identifier, revision=active["revision"], error_code=code,
+                    outcome="comparison", host=options["host"], spec_id=options.get("spec_id"),
+                    role=msg.get("role"), caller_stream_id=auth.get("stream_id"),
+                    caller_generation=auth.get("session_generation"))
+
+
+def _comparison(receipt, row, error=None):
+    binding = row.get("account_binding") or {}
+    account = {k: binding[k] for k in ("alias", "pool_id", "revision", "generation") if k in binding}
+    actual = dict(getattr(error, "routing_attempt", {}), error_code=error.code) if error else _tuple(row)
+    proposed = {k: receipt[k] for k in (*PAIR, "error_code") if k in receipt}
+    if selection := receipt.get("proposed_account"):
+        proposed.update(account=selection["alias"], pool_id=selection["pool_id"])
+    if account:
+        actual.update(account=account.get("alias"), pool_id=account.get("pool_id"))
+    fields = []
+    if actual.get("error_code") != proposed.get("error_code"):
+        fields.append("refusal")
+    fields.extend(k for k in PAIR if k in actual and k in proposed and actual[k] != proposed[k])
+    if "account" in proposed and ("account" in actual or not error) and any(
+            actual.get(k) != proposed[k] for k in ("account", "pool_id")):
+        fields.append("account")
+    return dict(receipt, stream_id=row.get("stream_id"), generation=row.get("session_generation"),
+                actual=actual, account=account, proposed=proposed, differences=fields)
+
+
+async def _record_comparison(ctl, comparison):
+    def write(conn):
+        with transaction(conn):
+            # Deliberately leave the unique launch binding empty. A simulation
+            # is never predecessor evidence, even after the mode changes.
+            db.record(conn, comparison)
+    try:
+        await ctl.store._submit_spec_commit(write)
+    except Exception:
+        logging.getLogger(__name__).warning("Routing comparison unavailable for %s", comparison["decision_id"])
+
+
+def compare_reviewer(conn, active, msg, target, owner, msg_id):
+    """Observe a committed legacy send without admitting a governed commission."""
+    identifier = uuid.uuid4().hex
+    try:
+        # A legacy send cannot carry a routed candidate. Report the actual
+        # missing evidence instead of inventing a candidate or actor token.
+        try:
+            qa.origin(conn, msg, owner)
+        except QaError as exc:
+            proposal = dict(role="qa", decision_id=identifier, revision=active["revision"],
+                            outcome="comparison", spec_id=msg["qa_spec_id"], msg_id=msg_id,
+                            caller_stream_id=owner.get("stream_id"), caller_generation=owner.get("session_generation"),
+                            error_code=exc.code)
+            with transaction(conn):
+                db.record(conn, _comparison(proposal, target))
+    except Exception:
+        logging.getLogger(__name__).warning("Routing review comparison unavailable for %s", identifier)
+
+
 async def prepare(ctl, msg, host, *, schedule=False, binding=None, front_desk=False, continuity=False):
     options = dict(host=host, spec_id=effective_assignment(binding or msg), schedule=schedule, front_desk=front_desk)
+    options["meter"] = getattr(ctl.store, "routing_meter", {})
     identifier = uuid.uuid4().hex
 
     # Admission can persist a refusal and must see ordered assignment and
@@ -304,8 +430,11 @@ async def prepare(ctl, msg, host, *, schedule=False, binding=None, front_desk=Fa
             if "routing" in msg:
                 raise VerbError("routing_continuity_conflict", "Retain the original launch identity")
             return {**msg, "_routing_continuity": True, "_routing_wire": msg}
-        if mode == "off" and "routing" not in msg:
-            return msg
+        if mode != "enforce" and "routing" not in msg:
+            if mode == "off" or schedule:
+                return msg
+            comparison = _compare(conn, msg, active, options, identifier)
+            return {**msg, "_routing_comparison": comparison, "_routing_wire": msg}
         try:
             if mode != "enforce" and "routing" in msg:
                 raise VerbError("routing_inactive", "Use preview until model routing is enabled")
@@ -315,8 +444,6 @@ async def prepare(ctl, msg, host, *, schedule=False, binding=None, front_desk=Fa
             failure = dict(decision_id=identifier, revision=revision, error_code=exc.code, host=host,
                            caller_stream_id=auth.get("stream_id"), caller_generation=auth.get("session_generation"),
                            outcome="refused")
-            if mode == "compare" and "routing" not in msg:
-                return {**msg, "_model_routing": dict(failure, outcome="comparison"), "_routing_wire": msg}
             if not schedule:
                 with transaction(conn):
                     db.record(conn, failure)
@@ -337,7 +464,7 @@ def _check(conn, msg, row, *, consume=False, delivery=False):
     current = db.current(conn)
     if current["revision"] != receipt["revision"] or current["mode"] != "enforce":
         raise VerbError("routing_revision_conflict", "Policy changed before launch. Refresh the request")
-    _check_account(current, row)
+    _check_account(current, row, receipt.get("proposed_account"))
     if receipt["role"] == "coordinator" and receipt.get("assignment"):
         expected = f'{receipt["host"]}:{receipt["assignment"]["nexus_name"]}'
         actual = row.get("stream_id") or f'{row.get("host")}:{row.get("session_name")}'
@@ -376,6 +503,10 @@ def admission(msg, row, previous):
 
 
 async def refused(ctl, msg, exc):
+    if comparison := msg.get("_routing_comparison"):
+        row = dict(stream_id=f"{comparison['host']}:{msg.get('session_name')}")
+        await _record_comparison(ctl, _comparison(comparison, row, exc))
+        return None
     receipt = msg.get("_model_routing")
     if not receipt or receipt["outcome"] == "comparison":
         return None
@@ -447,7 +578,11 @@ async def accepted(ctl, msg, row):
             except QaError as exc:
                 raise _translated(exc) from None
             return stored if receipt else None
-    return await ctl.store._submit_spec_commit(record)
+    result = await ctl.store._submit_spec_commit(record)
+    if comparison := msg.get("_routing_comparison"):
+        result = _comparison(comparison, row)
+        await _record_comparison(ctl, result)
+    return result
 
 
 def check_reviewer(conn, msg, row, actor, *, repair=False, continuing=False):
@@ -470,8 +605,12 @@ def check_reviewer(conn, msg, row, actor, *, repair=False, continuing=False):
             context["assignment"] = inherited
         scope = rpc.authorize(conn, active, context, origin, msg.get("request_id"), inherited=bool(inherited),
                               privileged=context["authorized_override"], continuing=identifier if continuing else None)
-        _check_account(active, row)
         receipt = _decision(active, context, origin, identifier, retained=_tuple(row) if repair else None)
+        if active["policy"]["version"] == 2:
+            receipt["proposed_account"] = ordered_account(
+                conn, active["policy"], row["host"], receipt["provider"], now=time.time(),
+                meter=msg.get("_routing_meter"))
+        _check_account(active, row, receipt.get("proposed_account"))
         rpc.bind_grant(receipt, context, scope)
         if row.get("routing_integrity") == "mismatch" or _tuple(row) != {k: receipt[k] for k in PAIR}:
             raise VerbError("routing_reviewer_mismatch", "Commission an eligible independent reviewer")

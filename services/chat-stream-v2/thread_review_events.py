@@ -297,11 +297,23 @@ def guard_home(conn, ledger, sources, *, replacing=False):
         raise ValueError("thread_pending_reply")
 
 
-def visible(conn, ledger, identity):
+def answered_opening(conn, identity):
+    """The original planner has finished, even if the desk still owes the main-chat copy."""
+    from thread_status_reminders import CURSOR
+
+    lead = thread_leads.current_lead(conn, identity)
+    return lead and conn.execute("""SELECT 1 FROM v2_home_discussions d
+        JOIN v2_thread_filing_state f ON f.source=? AND f.subject_stream=d.target
+            AND f.subject_id=d.target_generation AND f.position>0
+        WHERE d.thread_id=? AND d.target=? AND d.target_generation=? AND d.receipt_id IS NOT NULL""",
+        (CURSOR, identity, lead["stream_id"], lead["generation"])).fetchone()
+
+
+def visible(conn, ledger, identity, *, placement=False):
     row = conn.execute(registry.CURRENT + " AND t.thread_id=? AND " + thread_home.VISIBLE_THREAD,
                        (ledger.composite_stream, identity)).fetchone()
     if (row and row["state"] == "open" and thread_direct.audience(conn, identity) is None
-            and not home_pending(conn, identity)):
+            and (not home_pending(conn, identity) or placement and answered_opening(conn, identity))):
         return row
 
 
@@ -330,7 +342,7 @@ def obligations(conn, ledger, identity, actor):
     with tags.open_questions(ledger.questions_path) as db:
         questions.update(row["question_id"] for _, _, row in thread_work.question_work(conn, db, sources))
     return dict(messages=len(pending), unfiled=len(thread_points.open_points(seen)),
-                placement_required=review._unplaced(review._record(conn, identity), seen) is not None,
+                placement_required=review.placement(conn, identity, seen, records, review._record(conn, identity)) is not None,
                 delegated=held, questions=len(questions), hold=review._kept_open(review._record(conn, identity)))
 
 
@@ -339,7 +351,7 @@ def due(conn, ledger, actor, now):
     for row in conn.execute("""SELECT * FROM v2_thread_review_jobs
             WHERE reason IS NOT NULL OR deadline<=? ORDER BY thread_id""", (tags.timestamp(now),)):
         identity = row["thread_id"]
-        current = visible(conn, ledger, identity)
+        current = visible(conn, ledger, identity, placement=True)
         if not current:
             continue
         record = review._record(conn, identity)
@@ -561,9 +573,15 @@ def evaluate(conn, ledger, row, now):
 
     identity = row["thread_id"]
     if not visible(conn, ledger, identity):
-        conn.execute("""UPDATE v2_thread_review_jobs SET dirty=0,reason=NULL,deadline=NULL,quiet_due=NULL,recap_due=NULL,
+        # A finished planner turn needs placement while the main-chat copy
+        # is pending. It grants no other review, staffing or close authority.
+        reason = None
+        if visible(conn, ledger, identity, placement=True) and review.reader_missing(
+                conn, ledger, identity, binding(conn, ledger)[0], status._history(conn, identity)[0]):
+            reason = "unplaced"
+        conn.execute("""UPDATE v2_thread_review_jobs SET dirty=0,reason=?,deadline=NULL,quiet_due=NULL,recap_due=NULL,
             waiting_for_idle=0,suggestion=NULL
-            WHERE thread_id=?""", (identity,))
+            WHERE thread_id=?""", (reason, identity))
         return
     # A recap-only wake refreshes open readers through drain's normal
     # notification. Never claim a reminder or advance the desk checkpoint.

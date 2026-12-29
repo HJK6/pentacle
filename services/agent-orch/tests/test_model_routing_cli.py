@@ -268,6 +268,13 @@ def test_policy_admin_and_preview_request_shapes(calls, tmp_path):
 
     assert run("get")["action"] == "get"
     assert run("history")["action"] == "history"
+    assert run("differences")["action"] == "differences"
+    switch = run("focus", "codex", "--confirm-policy", digest)
+    assert switch["action"] == "focus" and switch["provider"] == "codex" and "mode" not in switch
+    authorization = run("authorize-focus", "--expected-revision", "3", "--mode", "compare",
+                        "--confirm-policy", digest, "--confirm-source", digest,
+                        "--policy-file", str(snapshot), "--reason", "Fixture approval")
+    assert authorization["action"] == "authorize_focus" and authorization["policy"] == policy
     assert run("decision", "decision-1")["decision_id"] == "decision-1"
     preview = run("preview", "--mode", "enforce", "--policy-file", str(snapshot),
                   "--cases-file", str(case_file))

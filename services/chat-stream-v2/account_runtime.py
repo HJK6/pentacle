@@ -258,6 +258,8 @@ class AccountRuntime:
         server.account_runtime=spawnctl.account_runtime=comms.account_runtime=self
         server.handlers["account"]=self.operation
         self.store.account_control_closed = close_effects
+        self.store.routing_meter = {k: self.policy[k] for k in (
+            "observation_max_age", "usage_reading_grace_seconds") if k in self.policy}
 
     @property
     def upgrades(self):
@@ -450,7 +452,7 @@ class AccountRuntime:
     async def enrolled(self,host,provider=None):
         return await self.run(lambda a:_enrolled_conn(a.conn,host,provider))
 
-    async def choose_launch(self,*,host,provider,model,effort,message):
+    async def choose_launch(self,*,host,provider,model,effort,message,routed_alias=None):
         await self.authorize_choice(message)
         if await self.enrolled(host,provider) and not self.manages(host,provider):
             raise AccountError("provider_cli_pin_unavailable",host=host,provider=provider,reason="account_policy_off")
@@ -477,7 +479,7 @@ class AccountRuntime:
             raise AccountError("account_resume_cross_home_forbidden")
         # A refusal keeps its private snapshot; only the spawn route publishes.
         binding=await self.run(lambda accounts:accounts.select(
-            host=host,provider=provider,alias=message.get("account")))
+            host=host,provider=provider,alias=message.get("account",routed_alias)))
         from provider_cli_pin import check
         await self.run(lambda a:check(a,binding))
         await self._pool_launch(binding,message)
@@ -609,6 +611,8 @@ class AccountRuntime:
             "account_pool_meter_unavailable": "The account has no usable usage reading.",
         }
         error.detail = f"{cause[result['code']]} Use an allowed account."
+        # Retain only public identifiers for comparison, outside the wire error.
+        error.attempted_account = dict(account=binding.alias, pool_id=binding.pool_id)
         raise error
 
     async def bind_launch(self,row):

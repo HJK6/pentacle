@@ -422,6 +422,26 @@ write queued before the question. A poll also goes to the writer at once when
 the history reader has other work, such as opening a chat, has not answered
 after 0.1 s (`PROOF_READER_WAIT_S`), or fails. Single lookups stay on the writer.
 
+## Parent report notices
+
+The original `child_report_ready` notice keeps its report and tell IDs.
+A claim gets a single-use lease token. After tmux loads the buffer and checks
+the pane, the writer verifies the claim, attempt and live parent generation.
+It marks possible input and records the tell in one transaction before paste.
+A failed load can therefore retry with backoff. A held choice still waits.
+A later claim cannot type into a replacement generation or a former desk.
+An unclaimed notice still follows the existing desk binding rules.
+
+After reservation, a crash, a missing receipt, or silence from a busy agent
+permits evidence checks only. Legacy attempts without a reservation marker
+also keep this protection. See [report warnings](../../docs/reference/thread-ledger.md#reports-and-daemon-notices)
+for the early audit and digest. The usual settlement deadline still applies.
+
+For rollback, stop the candidate and restore the preceding daemon with the
+same database. Preserve all outbox rows, tell receipts and digest members.
+Inspect outstanding notices by ID before any intervention. The preceding
+daemon lacks the new reservation check and warning withdrawal.
+
 ## Proof-pending settlement
 
 A committed delivery whose arrival is never proved settles once, 30 minutes
@@ -483,7 +503,8 @@ so a periodic reclaim cannot start a second attempt. Delivered callbacks run
 only when the completing write committed.
 
 `agent-orch thread-ledger audit --outbox [--since <iso>]` lists terminal rows
-since the time and pending rows past the deadline, with ID, kind, recipient,
+since the time, pending rows past the deadline and early parent report
+warnings, with ID, kind, recipient,
 attempts and reason (at most 200 of each). Before a release that adds
 settlement, count the rows the first passes will settle with a read-only
 query on `~/.local/share/pentacle-stream/sessions.db`:

@@ -215,6 +215,15 @@ export function threadEntryBody(entry: ThreadTimelineEntry): { text: string; ful
   const full = entry.full_text === true && typeof entry.text === 'string';
   return { text: full ? entry.text! : entry.opening_words, full, sourceMissing: entry.source_missing };
 }
+// A preview, missing source or mismatched pointer never authorizes enrichment.
+export function threadAnswerId(entry: ThreadTimelineEntry): string | undefined {
+  if (entry.subject_kind !== 'answer' || entry.entry_kind !== 'answer' || entry.subject_stream !== ''
+    || entry.source_missing || entry.full_text !== true || typeof entry.text !== 'string'
+    || entry.pointer?.question_id !== entry.subject_id) return;
+  const id = entry.pointer.notification_id;
+  return typeof id === 'string' && id.trim() ? id : undefined;
+}
+
 export type ThreadEntryPresentation = 'input' | 'reply' | 'activity';
 export function threadEntryPresentation(entry: ThreadTimelineEntry): ThreadEntryPresentation {
   if (entry.subject_kind === 'operator_message' || entry.subject_kind === 'direct_message') return 'input';
