@@ -459,7 +459,7 @@ def _ordinary_receipts(conn, row):
     return None if thread_native.registration(conn, stream, rows) else [tuple(receipt) for receipt in rows]
 
 
-def _reply_decision(conn, row, now, archived, ledger):
+def _reply_decision(conn, row, now, archived, ledger, windows):
     stream, identity = row["subject_stream"], row["subject_id"]
     public = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
                           (identity, stream)).fetchone()
@@ -496,7 +496,7 @@ def _reply_decision(conn, row, now, archived, ledger):
     import thread_native
     rows = tags.receipt_rows(conn, identity, stream).fetchall()
     if thread_native.registration(conn, stream, rows):
-        decision = thread_native.decision(conn, row, archived)
+        decision = thread_native.decision(conn, row, archived, windows)
         if decision:
             return decision
         return ("no_reply", None) if now >= tags.instant(row["happened_at"]) + REPLY_WINDOW else None
@@ -774,6 +774,8 @@ class ThreadLedgerFiling:
         if rows:
             archived = tags.archived_event_table(conn)
             covered = set()
+            # The probe and the writer each own a separate, read-consistent page.
+            windows = {}
             asked = self.clock()
             newest = _newest_event(conn, archived) if rest is not None else 0
             finals = _finals_after(conn, min(seen[0] for seen in rest.values()), archived) if rest else {}
@@ -788,7 +790,7 @@ class ThreadLedgerFiling:
                             and asked - proved < REPLY_REST
                             and now < tags.instant(row["happened_at"]) + REPLY_WINDOW):
                         continue
-                decision = _reply_decision(conn, row, now, archived, self.ledger)
+                decision = _reply_decision(conn, row, now, archived, self.ledger, windows)
                 if decision is not None:
                     changes.append((row, decision))
                     if decision[0] == "native":
