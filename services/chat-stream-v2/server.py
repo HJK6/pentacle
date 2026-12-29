@@ -1022,6 +1022,7 @@ class Server:
             store.on_home_started = self._home_started
         self.sessions = sessions
         self.spawnctl = spawnctl
+        self.edit_gate = None
         self.token_telemetry = token_telemetry or getattr(spawnctl, "token_telemetry", None)
         self.comms = comms
         # Attached by main after the durable store is available.  Keeping it
@@ -7446,6 +7447,7 @@ class Server:
         stats = {
             "unsupported_in_v2": self._unsupported_stats_snapshot(),
             "seat_tokens": self.token_telemetry.snapshot(),
+            "edit_gate": dict(self.edit_gate.counts) if self.edit_gate else {},
             "admission": self._admission_snapshot(),
         }
         boot_queue_depths = getattr(self.spawnctl, "boot_queue_depths", None)

@@ -9,6 +9,42 @@ sessions. To switch an existing chat, [move the conversation](#move-a-conversati
 If the account is missing, ask the host owner to check
 [enrollment](#private-configuration-and-enrollment) and [availability](#usage-availability-and-re-login).
 
+## Claude edit recording
+
+Managed Claude launches record repository edits that would require starting a
+work item. Recording allows every edit. The check uses the current seat's
+assignment and explicit grants. Any item in `in_progress` qualifies. A work
+item in analysis alone does not qualify.
+
+The shared launch settings add a `PreToolUse` command for `Write`, `Edit` and
+`NotebookEdit`. The hook resolves each file on the seat host and sends the
+launch route and repository identities through the seat's authenticated
+`agent-orch` connection. It strips logins and keeps file contents local.
+Set the daemon's `PENTACLE_MEMORY_ROOT` and each peer CLI's
+`memory_repo_path` to the workspace on that host. Files inside it are free,
+including a bundled `process/` folder. The surrounding checkout still counts.
+Outside it, the hook checks origin or, in its absence, all remotes. It follows
+local clones for up to three steps. Trees without remotes and separate memory
+clones are free. Shell writes and other providers are outside this check.
+
+The daemon reads `edit-gate.mode` beside its database on every call. An
+absent file means `observe`. Write `off` for immediate rollback. Use
+`enforce` only in isolated validation until activation is authorized.
+Unknown ownership, stale data, missing helpers, missing credentials and
+timeouts leave the edit allowed. In the daemon log and managed `hourly.log`, `edit_gate` records
+name the seat, role, route, origins, reason and outcome.
+`daemon.stats` returns process-local counters under `stats.edit_gate`,
+including `bare.would_refuse` and `bare.allow`.
+
+Counts are a lower bound. Seat verification uses the database writer. If
+the writer stays busy beyond the two-second call timeout, the edit can
+wait about two seconds, proceed and leave no record.
+
+Ship the matching CLI and helper release containing `tools/edit_gate.py`
+on every host. Relaunch old seats to pick up the settings. After a provider
+update, replay every launch route against a disposable daemon and verify
+file presence and call counts. A missing hook produces no calls.
+
 ## Controls
 
 Authenticated operator clients and current token/generation-verified seats can

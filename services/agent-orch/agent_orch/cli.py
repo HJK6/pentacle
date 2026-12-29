@@ -8599,6 +8599,9 @@ def main(argv: list[str] | None = None) -> int:
     # flag-like tokens (-i, -v, -h, -p, -J), so we slice argv ourselves before
     # any argparse logic runs.
     effective_argv = sys.argv[1:] if argv is None else argv
+    if list(effective_argv[:2]) == ["work", "edit-check"]:
+        from .work_report_cli import edit_check_main
+        return edit_check_main(effective_argv[2:])
     if list(effective_argv[:2]) == ["work", "wait-check"]:
         from .work_report_cli import wait_check_main
         return wait_check_main(effective_argv[2:])

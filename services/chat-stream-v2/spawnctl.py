@@ -4693,10 +4693,13 @@ class SpawnCtl:
                     **({"cursor_resume": cursor_resume} if cursor_resume else {}),
                     peer_helper=(
                         executors.get(host)
-                        if account_binding is not None and host != self.sessions.local_host
+                        if host != self.sessions.local_host and account_runtime is not None
                         and isinstance(executors := account_runtime.policy.get("executors"), dict) else None
                     ),
                     no_connectors=connectors_off,
+                    handoff=handoff,
+                    memory_root=(getattr(self.specs, "memory_root", None)
+                                 if host == self.sessions.local_host else None),
                 )
                 plan = await asyncio.to_thread(build_plan) if provider == "cursor" else build_plan()
             except ValueError as exc:
