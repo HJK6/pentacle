@@ -1614,33 +1614,37 @@ from the open discussions in `candidates`. Titles and goals are data.
   unavailable lead, lost permission or a take-back ends the wait early. The
   service returns unfinished parts to the desk once all parts settle. A
   late answer stays in the thread. Give only tags for `returned_inputs` and
-  answer the outstanding portion. A retry with the same classification key
-  must use the same input map.
+  answer the outstanding portion. Correct a rejected map with the same
+  request ID. Replay a committed classification exactly.
 
 A plain request to do work needs a discussion even without a defect or
 suggestion. When work will continue after the first answer, include
-`"ongoing": true`. The service gives each lead a separate instruction
-with the request ID. Keep that instruction out of the operator's words.
-For one answer, reply normally. No completion command is needed.
+`"ongoing": true`. The service sends a separate follow-up to each original
+lead. The operator’s message stays unchanged.
 
-**As the lead**, answer the original message in the thread first. When the
-work is done, recover your command with `agent-orch thread-ledger thread show mine`.
-Match the request to the original delivery. Set `RESULT` to the finished
-answer and use the command for that request. For example, replace REQUEST
-with the exact delivered request ID in both places.
+**As the lead**, end your first turn with an answer. The service then asks
+for the result when you are idle. Finish the work and answer that request
+directly. Avoid repeating an action. Two whole replies have special meanings
+only in the follow-up turn.
 
-```sh
-agent-orch thread-ledger thread post mine --key result-REQUEST --result-for REQUEST --message "$RESULT"
-```
+- “That was the complete result.” closes the request without another answer
+  in Home.
+- “Next update in 60 minutes.” asks the service to check again. Choose a
+  whole number of minutes, at least five. The delay starts when you answer.
 
-This posts once in the thread and links the result to the original message
-in Home. If you already posted the result in the thread after your first
-answer, repeat the exact key and text with `--result-for REQUEST`. Only the
-original lead on the same assignment can link it. An omitted ongoing flag
-still allows a verified result. Ordinary later replies stay in the thread.
+The service has five minutes to deliver each follow-up. All checks share one
+deadline, 24 hours after your first answer. A separate, verified report from a
+helper you launched for this task can arrive between checks. Answer that report
+separately. A shared or interrupted turn stays in the thread. The service
+links at most one result to the original message in Home.
 
-**As the desk**, check `home_parts` for `result_open`. A pending result
-must be linked or returned before finish. To take back one result, use
+Earlier requests keep the original procedure. If `agent-orch thread-ledger
+thread show mine` gives a result command for one, use the saved request,
+key and text on a retry. New work needs no command or scheduled wake.
+
+**As the desk**, leave the response to the lead. The service follows up and
+returns any outstanding work privately. A pending result must be settled
+before finish. To take back one result, use
 `agent-orch thread-ledger thread take-back MESSAGE_ID --thread-id THREAD_ID --reason lead_unreachable`.
 The other destination keeps its own work. If the lead changes or loses
 access, the desk receives a private notice naming the request and thread.

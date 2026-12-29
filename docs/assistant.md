@@ -73,9 +73,9 @@ Saved choices take precedence. An invalid value disables that setting.
 
 On a new installation, the primary assistant gets a [protected Home](reference/thread-ledger.md#protected-assistant-home)
 during first setup. Only a protected Home can hand a message to a thread.
-For work that continues after the first answer, follow the
-[thread handover instructions](reference/thread-ledger.md#hand-a-home-message-to-its-threads-lead)
-to link one result to the original request.
+For [ongoing work](reference/thread-ledger.md#hand-a-home-message-to-its-threads-lead),
+the service asks each lead for the result after the first answer and links it
+to the original message.
 
 **Upgrading from 3.0.0?** If Home is already protected and you never saved
 a routing choice, routing changes from off to on for new messages. To keep
