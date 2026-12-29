@@ -3324,8 +3324,8 @@ class Comms:
         # generation receipts.  It is never ordinary user QA/progress work.
         # The private marker is introduced only by send_assistant_backend;
         # Server strips it from all ordinary wire sends.
-        from start_threads import desk_send_guard
-        origin = desk_send_guard(getattr(getattr(self.sessions, "assistant", None), "front_desk", None), msg)
+        desk = getattr(getattr(self.sessions, "assistant", None), "front_desk", None)
+        origin = desk.send_guard(msg) if desk is not None else None
         if origin:
             await self.store.read_feature(lambda conn: origin(conn, target, request_id), slow=True)
         commission = None

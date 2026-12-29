@@ -1360,6 +1360,9 @@ class ThreadLedger:
         handlers[home_setup.VERB] = self._handle_home_enroll
         return handlers
 
+    async def enroll_fresh_home(self, auth):
+        return await home_setup.enroll(self, auth, automatic=True)
+
     async def _handle_home_enroll(self, msg, *, admit_operator=None):
         if not await self.wait_ready():
             raise VerbError("thread_ledger_unavailable", "Thread storage is unavailable.")

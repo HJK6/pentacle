@@ -4865,9 +4865,8 @@ class Server:
             if (not refresh and snapshot_requested and getattr(ledger, "home_setup_pending", False)
                     and ledger.available and isinstance(caps, dict) and caps.get("assistant_composite_v1") is True
                     and caps.get("work_lanes_v1") is True and (proof := self._home_admission(msg))):
-                import home_setup
                 try:
-                    await home_setup.enroll(ledger, dict(auth, current_operator=proof), automatic=True)
+                    await ledger.enroll_fresh_home(dict(auth, current_operator=proof))
                 except (ValueError, sqlite3.Error, OSError):
                     log.warning("subsystem=assistant_home fresh_enrollment=unavailable")
             if self.store and self._operator_authenticated(websocket) and self._connection_trust[websocket].client_kind == 'pentacle-mobile':

@@ -2543,6 +2543,10 @@ class AssistantComposite:
         actor = str(actor_stream_id)
         return dispatch_id, actor, await self._authenticated_generation(msg, actor)
 
+    def send_guard(self, msg):
+        from start_threads import desk_send_guard
+        return desk_send_guard(self, msg)
+
     async def classify(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
         about = msg.get("correct_about") is True
         if "correct_about" in msg and not about:
