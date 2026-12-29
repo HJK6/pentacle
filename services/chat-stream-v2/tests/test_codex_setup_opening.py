@@ -125,7 +125,7 @@ def test_planner_opening_still_requires_the_first_real_input(tmp_path, monkeypat
             if earlier == "codex":
                 item = setup()
             else:
-                prior = {"user": "Do this first.", "tell": "[from hosta:v2-abc] [tell:t1]\nEarlier",
+                prior = {"user": "Do this first.", "tell": "[from fixture:v2-abc] [tell:t1]\nEarlier",
                          "lookalike": HEADER + "\n" + ENV}[earlier]
                 item = record((prior, "user.text", {"type": "user"}))
             previous = await append(stream, item)
