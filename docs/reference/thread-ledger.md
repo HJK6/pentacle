@@ -2857,6 +2857,25 @@ Read reason counts and representative IDs on demand.
 
 ## Reports and daemon notices
 
+If a parent report notice still lacks confirmation two minutes after possible
+input, `agent-orch thread-ledger audit --outbox` includes it under overdue.
+The next regular desk poll queues one digest warning with the notice ID and
+recipient. The warning omits report contents. Inspect the original report
+and receipt before acting. A delayed receipt can still confirm the input.
+
+The settlement deadline runs from notice creation. A long hold can exhaust
+that window before the first paste. The audit then keeps the terminal record,
+and the desk still gets one warning if the input remains unproved. For an
+older attempt missing both receipt and reservation time, the warning uses
+notice creation time only with pending or unproved delivery evidence.
+A hold alone produces no digest warning.
+
+Confirmation clears the active warning. If the digest has been assembled
+but has no input reservation, the daemon withdraws the warning and keeps
+the other members for delivery. An attempted digest retains its history.
+The [parent report transport](../../services/chat-stream-v2/README.md#parent-report-notices)
+retries only a proven pre-input miss.
+
 With thread filing on, each accepted report files at ingest, including
 parentless reports and progress. `done` and `progress` are `report` details.
 `error` and `aborted` use `failure:report`. In both cases the source is the
@@ -2943,8 +2962,8 @@ A proof-pending notice that passes the 30-minute settle deadline ends as
 `tell_row_missing`. `cancelled` is reserved for deliberate supersession. The
 `delivery_outcome` notice that reports an adverse terminal is not filed as a
 delivery of its own. `thread-ledger audit --outbox [--since <timestamp>]` lists
-terminal outbox rows and pending rows past the deadline instead of the
-coverage sections. See the
+terminal outbox rows, pending rows past the deadline and unconfirmed
+parent report notices in place of the coverage sections. See the
 [daemon README](../../services/chat-stream-v2/README.md#proof-pending-settlement).
 
 An attachment records the existing wake receipt and its held members. A

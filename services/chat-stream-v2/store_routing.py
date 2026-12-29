@@ -512,6 +512,9 @@ def _retarget_front_desk_notice_conn(
         and metadata.get("thread_subject") == ["report", row["source_stream_id"], report_id]
         and row["dedupe_key"] == f"report:{report_id}" and row["notice_id"] == row["tell_id"]
     )
+    if report and metadata.get("report_input") == "reserved":
+        # Possible input binds the notice to the original recipient generation.
+        return None
     principal = None
     subscriber_lane = metadata.get("subscriber_lane") if row["kind"] == "lane_digest" else None
     if subscriber_lane and metadata.get("front_desk_digest"):
@@ -4781,7 +4784,8 @@ class _RoutingStoreMixin:
                 row = conn.execute(
                     """UPDATE v2_outbound_notices SET lease_until=?
                        WHERE notice_id=? AND lease_owner=? AND delivered_at IS NULL AND terminal_at IS NULL
-                       RETURNING *""", (lease_until, notice_id, owner),
+                         AND (json_extract(metadata,'$.report_claim') IS NULL OR lease_until>?)
+                       RETURNING *""", (lease_until, notice_id, owner, time.time()),
                 ).fetchone()
                 conn.commit()
                 return None if row is None else dict(row)
@@ -4812,6 +4816,12 @@ class _RoutingStoreMixin:
                        WHERE notice_id=?""", (now + FRONT_DESK_NOTICE_DEFER_S, notice_id))
                 conn.commit()
                 return None
+            if notice_id.startswith("child-report-ready-v2-"):
+                # As for outcome custody, overlapping drains share a worker ID.
+                # Scope every mutation, including a failed stage, to one claim.
+                conn.execute("""UPDATE v2_outbound_notices
+                    SET lease_owner=lower(hex(randomblob(16))), metadata=json_set(metadata,'$.report_claim',1)
+                    WHERE notice_id=? AND json_extract(metadata,'$.report_input') IS NOT NULL""", (notice_id,))
             row = conn.execute(
                 "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)
             ).fetchone()
