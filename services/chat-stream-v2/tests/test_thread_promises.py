@@ -608,7 +608,16 @@ def test_shipment_requires_a_fresh_post_with_the_exact_build_and_report(tmp_path
         with pytest.raises(ValueError, match="thread_promise_unavailable"):
             await command(h, "post", different, caller=second, key="wrong-conversation", message="Build A is installed.",
                           **closing, shipment_reports={GUIDE: "report-1"})
-        assert len(await h.answers()) == 2
+        # The promise is public. The ordinary update has no Home parent.
+        async def destinations(*home):
+            assert [e["daemon_seq"] for e in await h.answers()] == [p["event_id"] for p in home]
+            local, = await h.store.submit(lambda c: c.execute(
+                "SELECT event_id, event_json FROM session_event_tail WHERE stream_id=?",
+                ("thread:" + h.thread,)).fetchall())
+            assert local["event_id"] == earlier["event_id"]
+            assert json.loads(local["event_json"])["text"] == "I saw a deployment report."
+
+        await destinations(first)
         assert (await pending(h))[0]["owed_id"] == oid
 
         finish = dict(closing, shipment_reports={GUIDE: "report-1"})
@@ -620,7 +629,8 @@ def test_shipment_requires_a_fresh_post_with_the_exact_build_and_report(tmp_path
             "SELECT evidence FROM v2_promise_actions WHERE publication_key=?", (result["publication_key"],)).fetchone()[0])
         proof, = json.loads(stored)["delivery"]
         assert proof["deployment"]["report_id"] == "report-1"
-        assert not await pending(h) and len(await h.answers()) == 3
+        assert not await pending(h)
+        await destinations(first, result)
         clock.at(first["next_check_in"])
         await tick(h)
         assert await notices(h) == []
