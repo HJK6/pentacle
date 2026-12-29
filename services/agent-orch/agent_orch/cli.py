@@ -8450,7 +8450,7 @@ def build_parser() -> argparse.ArgumentParser:
     await_spawn_parser.set_defaults(func=await_spawn)
 
     list_parser = subparsers.add_parser("list")
-    list_parser.add_argument("--include-children", action="store_true", help="Deprecated no-op; direct snapshots include subagents.")
+    accept_retired_option(list_parser, "--include-children")
     list_parser.add_argument("--timeout", type=float, default=None)
     list_parser.set_defaults(func=list_sessions)
 
