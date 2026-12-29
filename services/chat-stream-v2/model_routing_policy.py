@@ -250,8 +250,10 @@ def validate_policy(policy: dict, catalog: dict) -> dict:
         required=("version", "providers", "preferred_provider", "qa_mode", "elevated_minimum", "roles"),
         optional=("spec_minimums", "restrictions", "assignment_rules"),
     )
-    if type(policy["version"]) is not int or policy["version"] != 1:
-        _invalid("version", "supported version is 1")
+    if type(policy["version"]) is not int or policy["version"] not in (1, 2):
+        _invalid("version", "supported versions are 1 and 2")
+    if policy["version"] == 2 and "assignment_rules" not in policy:
+        _invalid("assignment_rules", "a focus profile requires explicit assignment rules")
     providers = policy["providers"]
     if not _unique_list(providers, PROVIDERS):
         _invalid("providers", "choose a unique nonempty list of governed providers")
@@ -266,9 +268,19 @@ def validate_policy(policy: dict, catalog: dict) -> dict:
     if "assignment_rules" in policy:
         config = _object(policy["assignment_rules"], "assignment_rules",
                          required=("source_digest", "preservation", "difficult_lanes", "account"))
+        account = config["account"]
+        if policy["version"] == 2:
+            _object(account, "account", required=("codex", "claude"))
+            order = account["codex"]
+            if (not isinstance(order, list) or len(order) not in (1, 2)
+                    or not all(_text(a) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", a) for a in order)
+                    or len(set(order)) != len(order) or account["claude"] != order[:1]):
+                _invalid("account", "use the same primary and at most one distinct Codex fallback")
+        elif not _text(account):
+            _invalid("account", "provide an account alias")
         lanes = config["difficult_lanes"]
         if (not _text(config["source_digest"]) or not re.fullmatch("[0-9a-f]{64}", config["source_digest"])
-                or type(config["preservation"]) is not bool or not _text(config["account"])
+                or type(config["preservation"]) is not bool
                 or not isinstance(lanes, list) or not all(_text(lane) for lane in lanes)
                 or len(set(lanes)) != len(lanes)):
             _invalid("assignment_rules", "provide a digest, preservation flag, unique lane IDs and account")
@@ -364,7 +376,18 @@ def _assignment_limits(policy, context, complexity, provider, pair, *, preferred
     model, effort = pair["model"], pair["effort"]
     case = assignment_case(policy, context)
     allowed = preferred_match
-    if preferred_match is None:
+    if policy["version"] == 2:
+        # A retained reviewer keeps its provider across a focus switch. Use
+        # that provider's effective choice for this class, phase and impact.
+        if preferred_match is None:
+            row = policy["roles"][role]
+            rules = {_exception_key(rule): rule for rule in row.get("exceptions", [])}
+            requester = context.get("caller_provider"), context.get("caller_model")
+            _, choices, _, _ = _preferences(policy, row, rules, complexity, context.get("phase"), requester, case)
+            allowed = choices.get(provider) == pair
+        if role in ("qa", "worker") and complexity == "very_high":
+            allowed = allowed and effort == "high"
+    elif preferred_match is None:
         # A new preference is not a revocation. Check the review tier and
         # impact independently, then enforce current grants in _eligible.
         if case == "important_review":
@@ -375,14 +398,14 @@ def _assignment_limits(policy, context, complexity, provider, pair, *, preferred
         else:
             allowed = (provider, model, effort) in (
                 ("codex", "gpt-6.2-sol", "medium"), ("claude", "claude-opus-5-5", "medium"))
-    if role == "worker" and complexity == "very_high":
+    if policy["version"] == 1 and role == "worker" and complexity == "very_high":
         allowed = False
-    if role == "lead" and complexity == "routine" and model == "gpt-6.1-terra" and effort == "xhigh":
+    if policy["version"] == 1 and role == "lead" and complexity == "routine" and model == "gpt-6.1-terra" and effort == "xhigh":
         allowed = True
     if model.startswith(("gpt-6-luna", "claude-sonnet")):
         allowed = (role in ("worker", "qa") and complexity == "routine" and allowed
                    and (provider != "claude" or not config["preservation"]))
-    if role == "qa" and complexity == "very_high":
+    if policy["version"] == 1 and role == "qa" and complexity == "very_high":
         allowed = (explicit and effort == "high" and (
             (provider == "codex" and model == "gpt-6.3-astra") or
             (provider == "claude" and model == "claude-opus-5-5" and case == "important_review")))
@@ -435,7 +458,7 @@ def _eligible(policy, context, catalog, restrictions, provider, pair, approved_t
     statuses = {_grant_status(grant, provider, pair) for grant in grants}
     if "forbidden" in statuses:
         raise RoutingError("routing_model_forbidden", "The current role and scope need an exact grant for the selected model and effort.")
-    frontier = ("assignment_rules" in policy and context["role"] == "qa"
+    frontier = (policy["version"] == 1 and "assignment_rules" in policy and context["role"] == "qa"
                 and pair["model"] == "claude-opus-5-5" and pair["effort"] == "high")
     desk_required = frontier or "desk_required" in statuses
     if desk_required and approved_tuple != {"provider": provider, **pair}:

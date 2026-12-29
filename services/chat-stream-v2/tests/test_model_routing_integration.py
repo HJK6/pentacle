@@ -566,6 +566,9 @@ async def test_explicit_qa_send_requires_enforcement_but_exact_retry_survives(mo
         assert await store.submit(lambda c: c.execute("SELECT COUNT(*) FROM v2_qa_commissions").fetchone()[0]) == 1
         legacy = await comms.send(send_msg("qa2", 9))
         assert legacy["delivery"] == "landed" and "model_routing" not in legacy
+        if mode == "compare":
+            [entry] = (await call(ctl, "differences"))["differences"]
+            assert entry["msg_id"] == 9 and entry["proposed"]["error_code"] == "qa_candidate_required"
     finally:
         store.stop()
 

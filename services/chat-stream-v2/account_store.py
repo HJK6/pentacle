@@ -172,6 +172,10 @@ class AccountStore:
             raise AccountError("account_default_unavailable")
         return home
 
+    def available_alias(self, host, provider, alias):
+        """Read a specific active cell in the caller's snapshot, without resolving defaults."""
+        return self._available(self._cell(host, provider, alias))
+
     def select(self,*,host,provider,alias=None):
         try:
             if self.policy.get("enabled") is not True: raise AccountError("account_feature_off")
@@ -181,7 +185,7 @@ class AccountStore:
                     default=self.conn.execute("SELECT * FROM v2_account_defaults WHERE host=? AND provider=?",(host,provider)).fetchone()
                     if default is None: raise AccountError("account_default_unconfigured")
                     alias,revision=default["alias"],default["revision"]
-                return replace(self._available(self._cell(host,provider,alias)),default_revision=revision)
+                return replace(self.available_alias(host,provider,alias),default_revision=revision)
         except AccountError as exc:
             exc.context.update(host=host,provider=provider,account=alias or "unconfigured")
             raise
