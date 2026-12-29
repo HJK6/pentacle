@@ -3385,19 +3385,6 @@
     "not_applicable": null
   },
   {
-    "command": "lifecycle transfer",
-    "argv": [
-      "lifecycle",
-      "transfer",
-      "fixture:target",
-      "--reason",
-      "fixture"
-    ],
-    "handler": "agent_orch.cli.lifecycle",
-    "network_entry": "assistant_lifecycle_once",
-    "not_applicable": null
-  },
-  {
     "command": "lifecycle revoke",
     "argv": [
       "lifecycle",

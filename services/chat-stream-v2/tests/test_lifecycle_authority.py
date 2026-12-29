@@ -1,7 +1,7 @@
-"""Operator-designated fleet lifecycle authority (designate/transfer/revoke).
+"""Operator-designated fleet lifecycle authority (designate/revoke).
 
-Covers the locked contract: operator-only designation and revocation, holder
-own-generation transfer, recipient eligibility re-read in the mutation
+Covers the locked contract: operator-only designation and revocation, legacy
+transfer refusal, recipient eligibility re-read in the mutation
 transaction, verified attribution, idempotent receipts, durability across a
 store reopen, and the manager close/reparent fences (re-checked under the
 lifecycle lock before any kill).

@@ -8341,7 +8341,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     async def lifecycle_authority_mutate(
         self, msg: dict[str, Any], auth: dict[str, Any], protected_role: str,
     ) -> dict[str, Any]:
-        """Atomic designate/transfer/revoke; a refusal commits only its audit row."""
+        """Atomic designation or revocation; a refusal commits only its audit row."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             if msg.get('retire_fd_generation') is True:
                 try:

@@ -4886,7 +4886,7 @@ def lifecycle(args: argparse.Namespace) -> int:
 
     With a primary direct binding the current front desk holds it automatically;
     otherwise the operator-designated grant does. Designation and ordinary
-    revocation go through phone consent; transfer is disabled.
+    revocation go through phone consent.
     """
     config = load_config()
     caller = getattr(args, "from_stream_id", None) or discover_leader_stream_id_short(config)
@@ -4921,26 +4921,11 @@ def lifecycle(args: argparse.Namespace) -> int:
             print(f"agent-orch lifecycle revoke: {type(exc).__name__}", file=sys.stderr)
             return 1
 
-    def call(fields: dict[str, object]) -> dict[str, object]:
-        return asyncio.run(assistant_lifecycle_once(config, fields, timeout=timeout, from_stream_id=caller))
-
     try:
-        target = getattr(args, "target", None)
-        inspected = call({"action": "inspect", **({"target_stream_id": target} if target else {})})
-        if args.lifecycle_command == "inspect" or inspected.get("type") != "assistant.lifecycle.ok":
-            response = inspected
-        else:
-            readback = inspected.get("target") or {}
-            generation = getattr(args, "target_generation", None) or readback.get("session_generation")
-            expected = getattr(args, "expected_revision", None)
-            request_id = getattr(args, "request_id", None) or f"lifecycle-{uuid.uuid4()}"
-            print(f"lifecycle request id: {request_id}", file=sys.stderr)
-            response = call({
-                "action": "transfer", "request_id": request_id, "reason": args.reason,
-                "target_stream_id": target, "target_generation": generation,
-                "expected_revision": expected if expected is not None
-                else int((inspected.get("grant") or {}).get("revision") or 0),
-            })
+        fields = {"action": "inspect"}
+        if args.target:
+            fields["target_stream_id"] = args.target
+        response = asyncio.run(assistant_lifecycle_once(config, fields, timeout=timeout, from_stream_id=caller))
     except ServiceCredentialUnavailable:
         raise
     except Exception as exc:
@@ -8319,12 +8304,6 @@ def build_parser() -> argparse.ArgumentParser:
     lifecycle_sub = lifecycle_parser.add_subparsers(dest="lifecycle_command", required=True)
     lifecycle_inspect = lifecycle_sub.add_parser("inspect", help="effective holder and policy, raw grant, recent audit, optional target readback")
     lifecycle_inspect.add_argument("--target", help="stream id to read back generation and eligibility")
-    lifecycle_transfer = lifecycle_sub.add_parser("transfer", help="disabled (authority_transfer_disabled): authority follows the front-desk binding; use operator designate or revoke")
-    lifecycle_transfer.add_argument("target", help="recipient stream id (existing open lead or protected assistant)")
-    lifecycle_transfer.add_argument("--reason", required=True)
-    lifecycle_transfer.add_argument("--target-generation", help="exact recipient generation (default: fresh readback)")
-    lifecycle_transfer.add_argument("--expected-revision", type=int, help="grant revision (default: fresh readback)")
-    lifecycle_transfer.add_argument("--request-id", help="idempotency key; reuse it to retry the same transfer")
     lifecycle_revoke = lifecycle_sub.add_parser("revoke", help="loopback emergency reduction of authority")
     lifecycle_revoke.add_argument("--emergency", action="store_true", required=True)
     lifecycle_revoke.add_argument("--reason", required=True)
@@ -8334,7 +8313,7 @@ def build_parser() -> argparse.ArgumentParser:
     lifecycle_revoke.add_argument("--expected-revision", type=int)
     lifecycle_revoke.add_argument("--request-id")
     lifecycle_revoke.add_argument("--composite-stream-id")
-    for sub in (lifecycle_inspect, lifecycle_transfer, lifecycle_revoke):
+    for sub in (lifecycle_inspect, lifecycle_revoke):
         sub.add_argument("--from-stream-id", dest="from_stream_id", default=None)
         sub.add_argument("--timeout", type=float, default=30.0)
         sub.set_defaults(func=lifecycle)
