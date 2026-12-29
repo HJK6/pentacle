@@ -5,6 +5,12 @@ import time
 from sessions import VerbError
 
 
+def input_pending(row, metadata):
+    """Legacy reports can lose their tell receipt but still await proof at the original seat."""
+    state = metadata.get("report_input")
+    return state == "reserved" or (state is None and row["last_error"] == "submission_proof_pending")
+
+
 def reserve(row, conn, tell_id, delivery):
     """Called inside the tell insert, after staging and before the first possible paste."""
     import store_lifecycle_authority as authority
@@ -22,7 +28,7 @@ def reserve(row, conn, tell_id, delivery):
     if target in front_desk_aliases_conn(conn, desk):
         principal = authority.front_desk_principal(conn, desk)
         if not principal or (principal["stream_id"], principal["session_generation"]) != (target, generation):
-            raise VerbError("unknown_session", "Original report recipient is no longer the front desk")
+            raise VerbError("report_attempt_stale", "Original report recipient is no longer the front desk")
     # Attempts may be refunded on a hold. Compare the claim token as well as the count.
     changed = conn.execute("""UPDATE v2_outbound_notices SET metadata=json_set(
             metadata,'$.report_input','reserved','$.report_reserved_at',?)

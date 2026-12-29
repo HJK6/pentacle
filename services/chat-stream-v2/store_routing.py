@@ -512,7 +512,8 @@ def _retarget_front_desk_notice_conn(
         and metadata.get("thread_subject") == ["report", row["source_stream_id"], report_id]
         and row["dedupe_key"] == f"report:{report_id}" and row["notice_id"] == row["tell_id"]
     )
-    if report and metadata.get("report_input") == "reserved":
+    from parent_report_notice import input_pending
+    if report and input_pending(row, metadata):
         # Possible input binds the notice to the original recipient generation.
         return None
     principal = None
