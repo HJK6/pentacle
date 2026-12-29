@@ -1538,7 +1538,7 @@ continues. `thread lead set` and a host transfer assign the lead directly.
 ### Hand a Home message to its thread's lead
 
 `thread.home.route.mode` decides what a mark on a protected Home message
-does. It defaults to `off`. A write of `observe` or `on` by the desk or the
+does. It defaults to `on`. A write of `observe` or `on` by the desk or the
 operator names the operator's ruling message. The daemon checks that source.
 
 ```sh
@@ -1576,7 +1576,14 @@ limit. The receipt lists the message under `delegated`. The desk's attempt to
 answer it fails with `thread_lead_holds_reply`, also after the lead's final.
 In every other case the desk answers and the ledger stores one reason: `none`,
 `several`, `thread_not_open`, `no_lead`, the desk's own reason or one of the
-three above. `observe` stores the same decision and admits nothing for a mark
+three above. A distinct idea selected for `new_discussion` keeps the desk
+responsible for the acknowledgment and the exact linked planner final. Name the
+existing threads listed in `acknowledge_threads`. With routing and posting
+enabled, each eligible lead receives instructions to post its part in its
+own thread. The planner receives only the selected idea. A continuation
+citing `thread:ID` must include that thread in `about_thread_ids`.
+
+`observe` stores the same decision and admits nothing for a mark
 the desk set.
 
 The first mark decides who answers, also the one the service sets for a direct
@@ -1698,8 +1705,8 @@ without moving that new reply or its duty.
 
 ### Deliver messages to a thread lead
 
-Start in observation
-mode and check `delivery` on the thread before enabling copies.
+To preview decisions without sending copies, switch to observation mode
+and check `delivery` on the thread before restoring delivery.
 
 ```sh
 agent-orch thread-ledger setting set thread.delivery.lead.mode observe
@@ -1707,7 +1714,7 @@ agent-orch thread-ledger thread show <thread-id> --json
 agent-orch thread-ledger setting set thread.delivery.lead.mode on
 ```
 
-The default mode is `off`. With the mode off, filing records no delivery decision. In `observe`, eligible messages get
+The default mode is `on`. With the mode off, filing records no delivery decision. In `observe`, eligible messages get
 `observe_only`. In `on`, the lead gets a copy with the thread ID and title,
 message ID, send time, attachment count and full original text. Attachments
 stay on the original message. The assistant receives the direct dispatch.
@@ -1717,7 +1724,11 @@ assignment and the recorded duty control who can reply.
 The ledger decides once per operator message when it first gets tags,
 including through a reply, a manual addition or recovered filing. It uses
 the complete tag set at the end of that write and the lead and settings
-then in effect. Exactly one live thread tag must remain. Any previous tag
+then in effect. Exactly one live thread tag can transfer the reply duty.
+With multiple ordinary thread tags on a first classification, each eligible
+lead gets one information copy and the desk answers. Check copies and
+landing times with `agent-orch thread-ledger home-routes --since UTC_TIME`.
+Any previous tag
 history, even retired tags or `none`, precludes a new decision. A correction,
 a new lead, a rebuild or enabling delivery never sends old messages.
 
@@ -1755,8 +1766,8 @@ awaiting proof.
 
 ### Post as the lead
 
-The operator or front desk can turn on
-posting. The default is `off`. Run the post commands from the assigned seat.
+The default `reply` permits posts and replies. To allow posts alone, set
+`post`. Run the post commands from the assigned seat.
 
 ```sh
 agent-orch thread-ledger setting set thread.lead.publish.mode post
@@ -1800,7 +1811,7 @@ new posts and retries while keeping existing lines.
 
 ### Answer a delegated message
 
-Turn on lead delivery, then set the publication mode.
+To restore the default modes, enable delivery and replies.
 
 ```sh
 agent-orch thread-ledger setting set thread.delivery.lead.mode on
@@ -1808,7 +1819,7 @@ agent-orch thread-ledger setting set thread.lead.publish.mode reply
 agent-orch thread-ledger thread show <thread-id>
 ```
 
-The default publication mode `off` disables posts and replies. The `post`
+The publication mode `off` disables posts and replies. The `post`
 mode allows posts alone. The `reply` mode allows both.
 
 Only a new copy admitted during the assistant's first classification can give the
@@ -3255,11 +3266,12 @@ Setting the same value never replaces a saved choice.
 A choice saved by an earlier release is ignored. It stays in the settings
 store, so that release reads it again after a rollback. While the ledger is
 unavailable and no kinds are saved, routing uses the built-in list without
-`thread`. Home routing and the desk start guard stay off by default.
+`thread`. The four [routing defaults](../assistant.md#supplying-assistant-guidelines)
+apply on installation and update. Each stored choice overrides its default.
+Invalid stored values for these four settings count as `off`.
 
-Set `thread.first_reply_enforcement` to `on`
-to require classified first replies on the primary assistant. It defaults
-to `off`. Routing continues during a ledger outage. A desk warning and the
+The default `thread.first_reply_enforcement` value of `on` requires classified
+first replies on the primary assistant. Routing continues during a ledger outage. A desk warning and the
 `deferred_pending` count track work until healthy startup reconciles it.
 Corrections wait for recovery.
 

@@ -5,9 +5,9 @@ read the replies and pick up where you left off.
 
 ## Let the assistant start one
 
-If you already use an assistant, ask the installation owner to
-[turn on automatic threads](assistant.md#supplying-assistant-guidelines).
-Automatic threads are off by default. Once they’re on, talk to your assistant as usual.
+The assistant routes messages to matching threads by default. For a new
+discussion, check that the [configured planner](assistant.md#supplying-assistant-guidelines)
+is available. The installation owner can disable automatic routing.
 
 1. Send a new idea, such as “I want to think through how to organize my screenshots so I can find the right one later.”
 2. Look for a short reply from the assistant. Open **Threads** and select the new title. A second agent, the planner, should join the discussion.

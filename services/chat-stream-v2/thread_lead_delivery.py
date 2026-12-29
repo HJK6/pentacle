@@ -49,20 +49,45 @@ def first_tags(conn, stream_id, *, classified=False, store=None):
     yield
     # Scan only the newly appended range. Probe the indexed subject history
     # for each candidate, irrespective of the kind of its earlier tags.
-    first = conn.execute("""SELECT subject_id,target_id FROM v2_thread_tags t NOT INDEXED
+    first = conn.execute("""SELECT subject_id,min(target_id),count(*) FROM v2_thread_tags t NOT INDEXED
         WHERE t.id>? AND t.subject_kind='operator_message' AND t.subject_stream=?
           AND t.target_kind='thread' AND t.retired_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM v2_thread_tags old WHERE old.subject_kind=t.subject_kind
               AND old.subject_stream=t.subject_stream AND old.subject_id=t.subject_id AND old.id<=?)
-        GROUP BY subject_id HAVING count(*)=1 ORDER BY min(t.id)""", (before, stream_id, before))
-    for message_id, thread_id in first.fetchall():
-        admit(conn, stream_id, message_id, thread_id, tags.timestamp(), classified=classified, store=store)
+        GROUP BY subject_id ORDER BY min(t.id)""", (before, stream_id, before))
+    for message_id, thread_id, count in first.fetchall():
+        if count == 1:
+            admit(conn, stream_id, message_id, thread_id, tags.timestamp(), classified=classified, store=store)
+        elif classified and tags.setting(conn, tags.LEAD_MODE) == "on":
+            current = tags.live_tags(conn, ("operator_message", stream_id, message_id))
+            inform_leads(conn, stream_id, message_id, [identity for kind, identity in current if kind == "thread"])
 
 
-def copy_text(route, thread, who, summary_block="", *, marked=False):
+def inform_leads(conn, stream, message, threads):
+    """Multiple ordinary tags share the information-copy outbox. Only the desk may reply."""
+    import thread_home_route
+
+    route = thread_home_route._route(conn, stream, message)
+    if not route or _member_finalized_conn(conn, stream, message):
+        return
+    now = tags.timestamp()
+    for identity in threads:
+        lead, _ = thread_home_route._eligible(conn, stream, identity)
+        if lead:
+            seat = lead["stream_id"], lead["generation"]
+            decisions = _resolve(conn, ("operator_message", stream, message), identity, seat)
+            if decisions and all(row.timing == "immediate" for row in decisions):
+                thread_home_route._copy(conn, route, identity, lead, now, holds=False)
+
+
+def copy_text(route, thread, who, summary_block="", *, marked=False, post_key=None):
     count = len(json.loads(route["attachments_json"]))
     ending = f"{duty.assistant_title()} answers this message."
-    if who == "lead":
+    if post_key:
+        ending = (f"Answer only your part in this thread with agent-orch thread-ledger thread post "
+                  f"{thread['thread_id']} --key {post_key} --message <answer>. "
+                  "The planner covers the separate idea. Do not reply to the original message.")
+    elif who == "lead":
         start = duty.landed_at(json.loads(route["route_json"]))
         ending = duty.instruction_text(duty.instructions(route["input_identity"], start, marked=marked))
     sender = json.loads(route["route_json"] or "{}").get("home_sender")

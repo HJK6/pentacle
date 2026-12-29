@@ -32,6 +32,8 @@ def home(tmp_path, monkeypatch, check, *, count=1, enabled=True, words=WORDS, me
         await cutoff(h)
         for name in (thread_tags.PROTECTED_HOME, thread_tags.ENFORCE) + ((thread_tags.STATUS_ENFORCEMENT,) if status else ()):
             assert (await rpc(h, "setting.set", name=name, value="on"))["value"] == "on"
+        # Exercise the independent discussion contract without requiring routing marks.
+        await rpc(h, "setting.set", name=thread_tags.HOME_ROUTE, value="off")
         if planner_route:
             await rpc(h, "setting.set", name=thread_tags.PLANNER, value=planner_route)
         h.planner_provider = (planner_route or thread_tags.DEFAULTS[thread_tags.PLANNER]).split("/")[0]

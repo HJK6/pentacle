@@ -423,7 +423,13 @@ the [return notice](thread-ledger.md#return-a-message-to-the-assistant)
 before answering. An acknowledgment removes the silence deadline.
 
 1. Run `agent-orch assistant pending-replies --dispatch-id D`. Recover an
-   unfinished pass first. Otherwise use the returned `classify_command` with a
+   unfinished pass first. Follow `classification_instructions` for each
+   subject, including both `issue` and `idea` when applicable. Keep any
+   matching work and thread tags. For two established discussions the desk
+   answers and each eligible lead receives a copy. For a new discussion
+   alongside an existing issue in Home, name the existing thread in the
+   acknowledgment and let its lead post the issue answer there. Use only
+   the planner's exact final for the idea. Use the returned `classify_command` with a
    JSON map on stdin, such as `{"one":{"tags":["issue"]},"two":{"tags":["issue"]}}`.
    Include every pending input with its exact enabled tags. On a mismatch,
    refresh the list and fix the missing or stale entries.

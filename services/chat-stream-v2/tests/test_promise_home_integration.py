@@ -100,6 +100,7 @@ def test_legacy_proactive_receipt_on_protected_alias_with_history_off(tmp_path, 
         h.composite.thread_ledger, _ = await prepare(h)
         await enable(h)
         await cutoff(h)
+        await h.store.put(thread_tags.ENFORCE, "off")  # Legacy exchange before protected Home.
         h.composite.dispatch = _landed
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
         async with clients(h, tmp_path) as devices, operator(h, devices[0][1]) as peer, seat(h, SEAT_A) as desk:
@@ -287,6 +288,10 @@ def test_separate_home_post_and_delay_replay_after_the_original_time(tmp_path, m
             dispatch = await new_home_input(h, devices, "pending-home")
             origin = await input_row(h, "pending-home")
             home = json.loads(origin["route_json"])["home_thread_id"]
+            classified = await desk("assistant.classify", dispatch_id=dispatch, request_id="classify:" + dispatch,
+                                    inputs={"pending-home": {"tags": ["thread:" + home],
+                                                             "about_thread_ids": [], "answer": "leads"}})
+            assert classified.get("status") == "committed", classified
             preview = await desk("assistant.owed.reconcile", home_thread_id=home)
             assert (await desk("assistant.owed.reconcile", home_thread_id=home,
                                apply_digest=preview["digest"]))["imported"] == []

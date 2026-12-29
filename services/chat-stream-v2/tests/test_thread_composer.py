@@ -103,7 +103,7 @@ def test_composer_private_history_reconnect_merge_return_and_finish(tmp_path, mo
                           reason="Old", due_at="2099-01-01")
         filed = await command(h, "file", tid, home_lane=LANE, goal=GOAL, expected_filing=0)
         assert filed["goal"] == GOAL
-        key = await desk_exchange(h, tid)
+        key = await desk_exchange(h, tid, classify=True)
         duplicate = await direct(h, "start", start_args(request_id="second", input="Composer duplicate"))
         other = duplicate["thread_id"]
         await native_event(h, duplicate["lead"]["stream_id"], "Second done", "assistant", "final-two")

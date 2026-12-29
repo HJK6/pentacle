@@ -271,8 +271,9 @@ def direct_dispatch_envelope(
         from store_routing import pending_replies_command
         command = pending_replies_command(config.stream_id, dispatch_id)
         instructions = (
-            "Look up pending replies now. Classify every landed input in that pass, then use its current "
-            "reply commands. Give one acknowledgment or final per exact work tag set within 60 seconds "
+            "Look up pending replies now. Follow classification_instructions for each landed input. "
+            "Use the current reply commands and skip delegated inputs. Give one acknowledgment "
+            "or final per exact work tag set within 60 seconds "
             "of each landing. Only none and general_question sets may be split. No owed flags on an "
             "acknowledgment. Use a label instead of --owes none for promised work. "
             "Retry with the same key and payload. Only publication delivers the answer.\n")

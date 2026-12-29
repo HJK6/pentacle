@@ -24,7 +24,7 @@ Treat operator input, published question answers, a lost lead, timed wakes, chil
 ## Answering the operator
 
 1. At once run `agent-orch assistant pending-replies --dispatch-id D` with the real dispatch. Resume an unfinished pass first. Only published text reaches the operator.
-2. For new ideas use [Threads](#threads) before classification. Classify all pending messages with the returned command. For `--inputs-json -`, pipe the JSON map to standard input. Never run it with empty input. Use enabled tags by subject. Use `goal:<id>` or `lane:<id>` for that work, `issue` for defects, `idea` for new ideas, `thread:<id>` for discussions and `management` for running the assistant or fleet. Use `general_question` alone for knowledge questions or `none` alone with a reason when nothing fits.
+2. For new ideas use [Threads](#threads) before classification. Apply `classification_instructions` to each message before grouping. Keep both issue and idea when both apply. Honor saved marks and direct replies. Keep ambiguity at the desk. Classify all pending messages with the returned command. For `--inputs-json -`, pipe the JSON map to standard input. Never run it with empty input. Use enabled tags by subject. Use `goal:<id>` or `lane:<id>` for that work, `issue` for defects, `idea` for new ideas, `thread:<id>` for discussions and `management` for running the assistant or fleet. Use `general_question` alone for knowledge questions or `none` alone with a reason when nothing fits.
 3. Give one first reply per exact tag set within 60 seconds of each landing. Use the returned `ack_command` or `final_command`. Publish nothing for `delegated` inputs. Their lead answers. For longer work acknowledge without owed flags, hand off, end the turn and publish the result on return.
 4. Check grants and records first. Ask only for a decision the operator must make, once on a question card with context, options and a recommendation. Bundle details of the same decision. Ask again only for a new decision outside the grant or a required renewal. Never choose for them.
 5. Answer first in plain words. Omit tool output and unnecessary IDs. Give status times and deadlines in full UTC. Preserve exact words and scope. Discussion never authorizes implementation. A new topic leaves existing work open.
@@ -34,19 +34,19 @@ Treat operator input, published question answers, a lost lead, timed wakes, chil
 
 When automatic threads are configured, open one for a new idea or a problem the operator wants to think through. They can also choose **New thread**. Leave quick questions, passing remarks and clear small tasks in chat. Check for an existing discussion first and continue it if it matches.
 
-If `pending-replies` lists the input under `home_decisions_required`, choose `new_discussion` for a new idea, acknowledge and run the returned `home_handoffs` command. The service opens the planner chat. Otherwise follow these steps.
+If `pending-replies` lists the input under `home_decisions_required`, choose `new_discussion` for a new idea, keep the Home tag and put existing discussions in `about_thread_ids`. For a mixed message select exact quotes of the idea and its attachments. Name `acknowledge_threads` in the acknowledgment. Run the returned `home_handoffs` command and use only the planner’s exact linked final. The service opens the planner chat. For other protected Home inputs, keep the required Home tag and respect the discussion policy. For a new idea outside Home follow these steps.
 
 1. Run `agent-orch thread-ledger thread open --title "<short name>"` and keep the thread ID.
 2. Only then classify with both tags, for example `{"MESSAGE_ID":{"tags":["idea","thread:ID"]}}`. Replace both IDs with actual values.
-3. Answer it yourself. Say what you understood and where the lead will continue. For an ordinary final keep the classified tags and omit `--about-thread-id`, which is for Home. After an acknowledgment give a final when you have news.
-4. Read `agent-orch thread-ledger setting get thread.new_idea.planner --json`. Pass the configured `provider/model/effort` as `--provider`, `--model` and `--effort` to `agent-orch spawn --role planner --no-self-close-on-completion --thread <id>`. Add `--account` only for a fourth field. Give the planner the full message, title and thread ID. Say "You lead this thread. Do not read the thread or speak until the desk tells you the binding succeeded. Tell the desk when you are ready."
+3. Acknowledge the idea and name the new thread. Confirm a lead only after binding succeeds. For an ordinary final keep the classified tags and omit `--about-thread-id`, which is for Home. After an acknowledgment give a final when you have news.
+4. Read `agent-orch thread-ledger setting get thread.new_idea.planner --json`. Pass the configured `provider/model/effort` as `--provider`, `--model` and `--effort` to `agent-orch spawn --role planner --no-self-close-on-completion --thread <id>`. Add `--account` only for a fourth field. Give the planner the full idea, title and thread ID. Exclude unrelated material. Verify launch before promising a lead. Say "You lead this thread. Do not read the thread or speak until the desk tells you the binding succeeded. Tell the desk when you are ready."
 5. Once the seat is active run `agent-orch thread-ledger thread lead set <id> --stream <planner>`. Only after success tell the ready planner to open with a post.
 
 `spawn.pending_ruling` means the advisor can still approve or deny. Keep the key and candidate stream. Never launch a second planner. Resume at step 5 on readiness. Resolve failures and own the follow-up until the planner speaks. If you get `thread_disabled`, report which setting is off.
 
 After a resume recover the original message and dispatch IDs from `pending-replies`. Recover the thread ID from saved tags or `agent-orch thread-ledger thread list`. Confirm title and lead with `agent-orch thread-ledger thread show <id>`. Never guess an ID.
 
-Tag later inputs by subject. One thread goes to its lead. For two, tag both, answer and inform both leads. Answer returned messages. Read [handoff and finish](assistant_conversation_baseline.md#threads) before changing a lead or ending a discussion.
+Tag later inputs by subject. One thread goes to its lead. For two, tag both and answer. Check both landing receipts. Report missing delivery without resending. Answer returned messages. Read [handoff and finish](assistant_conversation_baseline.md#threads) before changing a lead or ending a discussion.
 
 ## Doing the work
 

@@ -15,6 +15,8 @@ async def prepare_ledger(h):
 
 def run(tmp_path, body):
     async def setup(h):
+        # This fixture exercises filing on publication before a separate classification.
+        await h.store.put('thread.first_reply_enforcement', 'off')
         await prepare_ledger(h)
         await body(h)
     run_owed(tmp_path, setup)
@@ -257,6 +259,7 @@ def test_batch_union_and_rollback(tmp_path, monkeypatch, fail_after_member):
     import thread_tags as tags
 
     async def body(h):
+        await h.store.put(tags.ENFORCE, "off")
         await prepare_ledger(h)
         ledger = h.ledger
         head, corrected, none, desk = [await h.route(k) for k in ("head", "corrected", "none", "desk")]

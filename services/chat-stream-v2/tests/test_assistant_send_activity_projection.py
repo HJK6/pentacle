@@ -233,6 +233,7 @@ async def _direct_pair(tmp_path, monkeypatch, *, selected, mode="sound", trace=T
     comms, store, sessions = _new_comms(tmux, tmp_path)
     composite = None
     try:
+        await store.put("thread.first_reply_enforcement", "off")  # Legacy batch envelope.
         await _open(comms, sessions)
         root = await store.fetch_session(HOST, NAME)
         generation = root["session_generation"]

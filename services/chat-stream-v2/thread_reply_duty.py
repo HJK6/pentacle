@@ -35,13 +35,14 @@ def timestamp(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def admission(conn, route, *, classified, store, marked=False):
+def admission(conn, route, *, classified, store, marked=False, opening=False):
     """Called for admitted copies only, before either the copy or decision is written.
 
     A mark names its lead at any time, so the landing age does not apply to it."""
     import thread_tags as tags
 
-    if tags.setting(conn, tags.LEAD_PUBLISH_MODE) != "reply":
+    publication = tags.setting(conn, tags.LEAD_PUBLISH_MODE)
+    if publication != "reply" and not (opening and publication == "post"):
         return "assistant", "mode"
     if not classified:
         return "assistant", "not_classified"
@@ -239,16 +240,24 @@ def check_notice(owner, conn, tell_id, delivery):
     if not notice or not thread_leads.seat_active(conn, *recipient):
         stale()
     if notice["kind"] == "thread_delivery":
-        from thread_home_route import copy_of
+        import thread_home_route
         row = conn.execute("SELECT * FROM v2_thread_lead_deliveries WHERE notice_id=?", (tell_id,)).fetchone()
-        copy = None if row else copy_of(conn, tell_id)
+        copy = None if row else thread_home_route.copy_of(conn, tell_id)
         row = row or copy
         if (not row or copy and copy["duty"]
                 or not thread_leads.lead_may_read(conn, *recipient, row["thread_id"])):
             stale()
         stream, key = row["stream_id"], row["message_id"]
-        if (not selects(conn, stream, key, row["thread_id"])
-                or not copy and row["duty"] == "lead" and (not held(conn, stream, key) or _member_finalized_conn(conn, stream, key))):
+        # Only a non-duty information copy may match one of several live ordinary tags.
+        mark = copy and thread_home_route.saved(conn, stream, key)
+        if mark and mark["outcome"] == "discussion_withdrawn":
+            stale()
+        if copy and not mark:
+            if ("thread", row["thread_id"]) not in tags.live_tags(conn, ("operator_message", stream, key)):
+                stale()
+        elif not selects(conn, stream, key, row["thread_id"]):
+            stale()
+        if not copy and row["duty"] == "lead" and (not held(conn, stream, key) or _member_finalized_conn(conn, stream, key)):
             stale()
         return
     kind, _, dispatch = tell_id.partition(":")
