@@ -118,7 +118,10 @@ def test_continue_thread_needs_its_association(tmp_path, monkeypatch):
     journey_of(tmp_path, monkeypatch, check)
 
 
-@pytest.mark.parametrize("mode", ["reply", "post", "correct_queued", "correct_landed", "no_lead", "posted_cleared"])
+@pytest.mark.parametrize("mode", [
+    "reply", "post", "correct_queued", "correct_landed", "no_lead",
+    "posted_cleared", "posted_followup", "posted_dashboard",
+])
 def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
     from test_thread_home_route import home
     monkeypatch.chdir(tmp_path)
@@ -165,9 +168,19 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
                 return
             handoff, = (await pending(h, row))["home_handoffs"]
             assert handoff["acknowledge_threads"] == ["Colors"]
-            posted = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Checking sound.")
+            extra = {}
+            if mode == "posted_followup":
+                plan = await h.composite.owed.request("reconcile", {"home_thread_id": own}, h.desk)
+                await h.composite.owed.request("reconcile", {"home_thread_id": own, "apply_digest": plan["digest"]}, h.desk)
+                monkeypatch.setenv("PENTACLE_THREAD_PROMISES_ENABLED", "1")
+                extra = dict(owes="Report the sound check", owes_due="+1h")
+            if mode == "posted_dashboard":
+                from test_send_dashboard_link import _catalog
+                monkeypatch.setattr(h.ledger.server, "_dashboard_catalog_boards", _catalog(), raising=False)
+                extra = dict(dashboard_link={"dashboard": "fixture-adapter"})
+            posted = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Checking sound.", **extra)
             assert posted["publication_key"]
-            if mode == "posted_cleared":
+            if mode.startswith("posted_"):
                 await rpc(h, "thread.lead.clear", thread_id=h.thread)
                 handoff, = (await pending(h, row))["home_handoffs"]
                 assert not handoff.get("acknowledge_threads")
