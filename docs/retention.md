@@ -211,6 +211,13 @@ and TELL inputs. An archive failure during stamping stops admission before
 append. If a failure happens after commit, the input remains durable. Replay
 rechecks the proof even when it finds an existing event.
 
+When the front desk answers, the writer must also identify earlier inputs
+in that turn to copy the reply to the right chat. If history is unavailable
+or locked, only this projection can use the current session's local receipts.
+Retention keeps these receipts in the main database. A send must already
+name the exact event. An unverified follow-up cannot authorize a copy.
+This fallback does not admit an input or change its delivery state.
+
 After committing other records, including assistant replies, the writer still
 looks for matching sends. A quoted message can help locate an earlier native
 input. The quote itself cannot prove delivery. The candidate lookup uses no

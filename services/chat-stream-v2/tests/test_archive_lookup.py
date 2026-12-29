@@ -388,3 +388,144 @@ def test_interleaved_proof_read_allows_identity_index_rebuild():
         assert await _read(store, second, _said("old")) == [None]
 
     _run(body)
+
+
+@pytest.mark.parametrize("outage,verified", [
+    ("healthy", True), ("missing", True), ("foreign", True), ("locked", True), ("missing", False),
+])
+def test_operator_answer_after_peer_tell_is_mirrored_once(monkeypatch, tmp_path, outage, verified):
+    import comms
+    from assistant_composite import AssistantComposite
+    from codex_rollout_norm import normalize_codex_rollout_record
+    from ingest import append_ingested_event
+    from test_assistant_prose_mirror import ASSISTANT, _answer_rows, _config_for, _route_for
+    from test_tell_late_proof_controls import setup
+
+    monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
+
+    async def run():
+        store, _, sender, pane, request = await setup(tmp_path / "sessions.db")
+        target = request["stream_id"]
+        host, name = target.split(":")
+        composite = None
+        frames = []
+
+        async def dispatch(route):
+            return {"delivery": "landed"}
+
+        async def broadcast(frame):
+            frames.append(frame["event"])
+
+        def message(identity, text, role="user"):
+            item = {"type": "message", "id": identity, "role": role,
+                    "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}]}
+            if role == "assistant":
+                item["phase"] = "final_answer"
+            event, = normalize_codex_rollout_record(
+                {"type": "response_item", "timestamp": "2026-10-31T22:00:00Z", "payload": item},
+                host=host, session_name=name, session_id="turn-session")
+            return event
+
+        try:
+            await store.update_session(host, name, pane_pid="4242")
+            life = await store.fetch_open_session_lifecycle(target, pane_pid="4242")
+            composite = AssistantComposite(store, config=_config_for(target, life["generation"]), dispatch=dispatch)
+            await composite.ensure_projection()
+            await assemble_retention(store, cfg()).run_pass()
+            route = await _route_for(composite, store, "question")
+            wire = json.loads(route["route_json"])["direct_envelope"]["wire_body"]
+
+            async def ingest(event):
+                return await append_ingested_event(store, broadcast, event, recent_limit=100, lifecycle=life)
+
+            assert await ingest(message("operator", wire))
+            peer = "localhost:v2-sender"
+            request.update(from_stream_id=peer, _auth_context={"stream_id": peer, "token_verified": True,
+                                                             "session_generation": "peer-generation"})
+            assert (await sender.tell(request))["delivery_status"] == "committed_pending_proof"
+            tell = message("peer", pane.pastes[0])
+            assert tell["kind"] == "TELL"
+            tell_seq = await ingest(tell)
+            proof = await store.get_tell_delivery(request["tell_id"])
+            assert proof["reply"]["proof_event_id"] == tell_seq
+            if not verified:
+                assert await ingest(message("unknown", "Unverified follow-up"))
+            frames.clear()
+            answer = message("answer", "Answer to operator", "assistant")
+            if outage == "locked":
+                lock = sqlite3.connect(_archive_of(store))
+                lock.execute("BEGIN EXCLUSIVE")
+                restore = lock.close
+            elif outage == "healthy":
+                restore = lambda: None
+            else:
+                restore = _without(_archive_of(store), outage)
+            try:
+                began = time.monotonic()
+                seq = await ingest(answer)
+                assert time.monotonic() - began < 1
+                assert seq and not await store.submit(lambda c: c.in_transaction)
+                assert [e["stream_id"] for e in frames].count(target) == 1
+                copy = await store.assistant_mirror_event_for_source(seq)
+                if verified:
+                    assert copy and copy["stream_id"] == ASSISTANT
+                    assert copy["reply_to_message_id"] == "question"
+                    assert copy["text"] == "Answer to operator"
+                else:
+                    assert copy is None
+            finally:
+                restore()
+            assert await ingest(answer) is None
+            mirrored = await _answer_rows(store)
+            assert [e["daemon_seq"] for e in mirrored] == ([copy["daemon_seq"]] if verified else [])
+            if verified:
+                assert mirrored[0]["raw"]["mirrored_from"]["event_id"] == seq
+            assert await store.get_tell_delivery(request["tell_id"]) == proof
+            assert len(pane.pastes) == 1
+        finally:
+            if composite is not None:
+                await composite.stop()
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_turn_origin_needs_the_exact_send_anchor_during_outage(tmp_path):
+    from tell_proof import input_origin, turn_input_origin
+
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        try:
+            await store.open_session(*TARGET.split(":"), created_at=BIRTH, session_generation=GENERATION)
+            await assemble_retention(store, cfg()).run_pass()
+            event = dict(kind="USER", stream_id=TARGET, provider="claude", text=BODY, timestamp=EVENT_TIME)
+            seq = await store.append_session_event(TARGET, event, identity="input", limit=100)
+            proof = dict(to_stream_id=TARGET, proof_session_created_at=BIRTH, proof_generation=GENERATION,
+                         proof_watermark=0, proof_watermark_state="reachable", wire_text=BODY,
+                         wire_length=len(BODY), wire_sha256=hashlib.sha256(BODY.encode()).hexdigest(),
+                         sender_kind="service", sender_verified=True)
+            for bound in (False, True):
+                if bound:
+                    proof["proof_event_id"] = seq
+                await store.append_send_receipt(
+                    request_id="send", receipt_id="receipt", to_stream_id=TARGET, state="accepted",
+                    wire_text=BODY, display_text=BODY, attachments=[], delivery="committed_pending_proof",
+                    submission_confirmed=False, attempts=1, created_at=CLAIM,
+                    meta_json=json.dumps({"_input_proof": proof}))
+                restore = _without(_archive_of(store), "missing")
+                try:
+                    with pytest.raises(RetentionError):
+                        await store.submit(lambda c: input_origin(c, event, seq))
+                    origin = await store.submit(lambda c: turn_input_origin(c, event, seq))
+                    assert origin["kind"] == ("service" if bound else "unknown")
+                    assert origin["verified"] is bound
+                    other = await store.submit(lambda c: turn_input_origin(c, event, seq + 1))
+                    assert not other["verified"]
+                finally:
+                    restore()
+        finally:
+            store.stop()
+
+    asyncio.run(run())

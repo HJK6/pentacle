@@ -31,7 +31,7 @@ an asyncio background task is a `BaseException` that bypasses ordinary handling.
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import logging
 import os
@@ -487,6 +487,20 @@ def history_union_sql(conn, table, archive_schema, *, receipt_stream=False):
             f'UNION ALL SELECT {cold} FROM {archive_schema}."{table}" a LEFT JOIN main."{table}" h '
             f'ON ({join}) WHERE CASE WHEN h."{hot_key}" IS NULL THEN 1 '
             f'WHEN {equal} THEN 0 ELSE history_identity_conflict() END {cold_scope}')
+
+
+@contextmanager
+def nonblocking_history(conn, *, enabled=True):
+    """Limit only an optional reader's lock wait on the Store worker."""
+    if not enabled or getattr(conn, "history_archive_path", None) is None:
+        yield
+        return
+    timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute("PRAGMA busy_timeout=0")
+    try:
+        yield
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={timeout}")
 
 
 def history_query(conn, sql, parameters=(), *, receipt_stream=None):

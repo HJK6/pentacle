@@ -10,7 +10,7 @@ from contextlib import closing
 from dataclasses import dataclass
 
 from submission_events import EventProof, provider_text_digest
-from retention import (RetentionError, history_query, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE,
+from retention import (RetentionError, history_query, nonblocking_history, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE,
                        DELIVERY_PROOF_VALID, DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE)
 from message_envelopes import strip_peer_delivery
 
@@ -798,7 +798,7 @@ def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=Fa
     return None
 
 
-def retained_proof(conn, payload, *, deliveries=None):
+def retained_proof(conn, payload, *, deliveries=None, hot_only=False):
     """Run inside the promotion transaction; never infer missing original anchors."""
     delivery = payload.get("delivery") or {}
     target = delivery.get("to_stream_id")
@@ -846,7 +846,7 @@ def retained_proof(conn, payload, *, deliveries=None):
     reuse = deliveries.reuse if deliveries is not None else None
     anchor = delivery.get("proof_event_id")
     tails = (_retained_send_tail(conn, target, birth, watermark, anchor)
-             if "_send_receipt_id" in delivery else None)
+             if "_send_receipt_id" in delivery and not hot_only else None)
     if (tails is None and reuse is not None and reuse.exact_anchors and type(anchor) is int
             and _SQLITE_MIN_INTEGER <= anchor <= _SQLITE_MAX_INTEGER
             and watermark <= _SQLITE_MAX_INTEGER and _lookup_string(birth)
@@ -931,7 +931,7 @@ def _has_rival_tell(conn, delivery, event_id, digest, *, deliveries):
 
 
 
-def send_proofs(conn, target, text, *, scope=None, watermark_before=None):
+def send_proofs(conn, target, text, *, scope=None, watermark_before=None, hot_only=False):
     """Read only daemon pre-input receipt JSON; public meta is voice-only."""
     attempts = {}
     no_input = set()
@@ -944,17 +944,20 @@ def send_proofs(conn, target, text, *, scope=None, watermark_before=None):
     if watermark_before is not None:
         filters += " AND json_extract(meta_json,'$._input_proof.proof_watermark')<?"
         parameters.append(watermark_before)
-    cursor = history_query(conn,
+    sql = (
         "SELECT rowid,* FROM v2_send_receipts WHERE to_stream_id=? "
         "AND COALESCE(reason,'') NOT LIKE 'coalesced_replay:%' "
         f"AND {RECEIPT_PROOF_PREDICATE} "
-        f"AND instr(?,{RECEIPT_PROOF_WIRE})>0{filters} ORDER BY rowid LIMIT 513",
-        parameters, receipt_stream=target)
-    try:
-        rows = cursor.fetchall()
-    except sqlite3.Error as exc:
-        # SQLite can discover an archive error while stepping later rows.
-        raise RetentionError("incomplete send proof history") from exc
+        f"AND instr(?,{RECEIPT_PROOF_WIRE})>0{filters} ORDER BY rowid LIMIT 513")
+    if hot_only:
+        rows = conn.execute(sql, parameters).fetchall()
+    else:
+        cursor = history_query(conn, sql, parameters, receipt_stream=target)
+        try:
+            rows = cursor.fetchall()
+        except sqlite3.Error as exc:
+            # SQLite can discover an archive error while stepping later rows.
+            raise RetentionError("incomplete send proof history") from exc
     if len(rows) > 512:
         return  # Unbounded/ambiguous history is never an origin grant.
     for row in rows:
@@ -1169,7 +1172,18 @@ def split_native_input(conn, event, *, lookup_deadline=None):
     return result
 
 
-def input_origin(conn, event, event_id, *, deliveries=None):
+def turn_input_origin(conn, event, event_id):
+    """Only for a live turn input read from the same writer transaction."""
+    try:
+        with nonblocking_history(conn):
+            return input_origin(conn, event, event_id)
+    except RetentionError:
+        # _settled_receipt keeps the current session's receipts in main.
+        # No archive is needed to verify a bound occurrence still in the hot tail.
+        return input_origin(conn, event, event_id, hot_only=True)
+
+
+def input_origin(conn, event, event_id, *, deliveries=None, hot_only=False):
     """Read-only classification against exact dispatch/delivery occurrence."""
     text = delivery_wire(event)
     target = event.get('stream_id')
@@ -1188,7 +1202,7 @@ def input_origin(conn, event, event_id, *, deliveries=None):
         payloads = [json.loads(row["reply"]) for row in conn.execute(
             "SELECT reply FROM v2_tell_deliveries WHERE json_extract(reply,'$.delivery.to_stream_id')=? "
             "AND json_extract(reply,'$.delivery.text')=?", (target, text))]
-    payloads.extend(payload for payload, _ in send_proofs(conn, target, text))
+    payloads.extend(payload for payload, _ in send_proofs(conn, target, text, hot_only=hot_only))
     for payload in payloads:
         delivery = payload.get('delivery') or {}
         if delivery.get('text') != text or delivery.get('proof_generation') != generation:
@@ -1197,8 +1211,10 @@ def input_origin(conn, event, event_id, *, deliveries=None):
         # An anchored proof can only confirm the event it names.
         if type(anchor) is int and type(event_id) is int and anchor != event_id:
             continue
-        proof = (retained_proof(conn, payload) if deliveries is None
-                 else retained_proof(conn, payload, deliveries=deliveries))
+        if hot_only and "_send_receipt_id" in delivery and type(anchor) is not int:
+            # An unbound send might have another occurrence in the missing tail.
+            return {"kind": "unknown", "verified": False}
+        proof = retained_proof(conn, payload, deliveries=deliveries, hot_only=hot_only)
         if proof is None or proof.get('proof_event_id') != event_id:
             continue
         trigger = trigger_wire(delivery)

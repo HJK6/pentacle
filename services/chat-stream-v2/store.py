@@ -44,7 +44,7 @@ from typing import Any, Callable, NamedTuple
 import unicodedata
 import uuid
 
-from retention import (HistoryConnection, prepare_history_schema, history_query,
+from retention import (HistoryConnection, prepare_history_schema, history_query, nonblocking_history,
                        next_receipt_rowid, bind_history_archive, default_archive_path,
                        migrate_route_batch_archive, ROUTE_ADDITIVE_COLUMNS, DELIVERY_PROOF_VALID,
                        DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE, RetentionError,
@@ -4719,14 +4719,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """A proven operator remains owner across later excluded inputs."""
         if not isinstance(transcript, str) or not transcript:
             return "unknown"
-        from tell_proof import input_origin, delivery_wire
+        from tell_proof import turn_input_origin, delivery_wire
         excluded = False
         for row in self._assistant_turn_inputs_conn(conn, source_stream_id, session_created_at,
                                                     source_event_id, transcript):
             event = json.loads(row["event_json"])
             if not str(delivery_wire(event) or "").strip():
                 continue
-            origin = input_origin(conn, event, row["event_id"])
+            origin = turn_input_origin(conn, event, row["event_id"])
             if origin["kind"] == "operator":
                 return "operator"
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
@@ -4742,14 +4742,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         recorded_at: float,
     ) -> tuple[int, str] | None:
         """Project the proven operator dispatch across later excluded peer inputs."""
-        from tell_proof import input_origin, operator_dispatch, delivery_wire
+        from tell_proof import turn_input_origin, operator_dispatch, delivery_wire
         route = None
         for candidate in self._assistant_turn_inputs_conn(conn, source_stream_id, session_created_at,
                                                           source_event_id, transcript, window_start):
             event = json.loads(candidate["event_json"])
             if not str(delivery_wire(event) or "").strip():
                 continue
-            origin = input_origin(conn, event, candidate["event_id"])
+            origin = turn_input_origin(conn, event, candidate["event_id"])
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
                 continue
             if origin["kind"] != "operator":
@@ -4903,7 +4903,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # unclassified older assistant row must not lend its input to this turn.
         boundary = self._assistant_turn_boundary_conn(conn, source_stream_id, source["created_at"],
                                                       event_id, transcript, record)
-        from tell_proof import delivery_wire, input_origin, operator_dispatch
+        from tell_proof import delivery_wire, turn_input_origin, operator_dispatch
         for candidate in self._assistant_turn_inputs_conn(conn, source_stream_id, source["created_at"],
                                                           event_id, transcript,
                                                           boundary["event_id"] if boundary else 0):
@@ -4911,7 +4911,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             wire = delivery_wire(item)
             if not str(wire or "").strip():
                 continue
-            origin = input_origin(conn, item, candidate["event_id"])
+            origin = turn_input_origin(conn, item, candidate["event_id"])
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
                 continue
             if origin["kind"] != "operator":
@@ -10458,12 +10458,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # committed output before broadcast. Native proof stays mandatory.
             owned = not conn.in_transaction
             optional = owned and conn.history_archive_path is not None and not is_native_input_event(event)
-            timeout = None
-            if optional:
-                timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-                conn.execute("PRAGMA busy_timeout=0")
             try:
-                candidates = list(send_proofs(conn, target, occurrence_wire, scope=scope))
+                with nonblocking_history(conn, enabled=optional):
+                    candidates = list(send_proofs(conn, target, occurrence_wire, scope=scope))
             except RetentionError as exc:
                 if owned and conn.in_transaction:
                     conn.rollback()
@@ -10471,9 +10468,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     raise
                 self._archived_events.record_lookup("receipts", exc)
                 return
-            finally:
-                if timeout is not None:
-                    conn.execute(f"PRAGMA busy_timeout={timeout}")
             self._archived_events.record_lookup("receipts")
             deliveries = [payload["delivery"] for payload, _ in candidates]
             for payload, row in candidates:
