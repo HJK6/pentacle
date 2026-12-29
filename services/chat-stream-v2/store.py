@@ -10878,6 +10878,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                             session_generation=session_generation)
                 with store_call_diag.episode_phase(phases, "lookup"):
                     deliveries = self._history_deliveries(conn, shared)
+                    if conn.history_reader:
+                        # Keep only this recipient's indexed proof rows on the history
+                        # reader. Each page still checks the current delivery revision.
+                        deliveries = deliveries.for_proof(stream_id)
+                        conn.projection_deliveries = deliveries
                 try:
                     if phases is not None:
                         deliveries.reuse.rebuild_timer = lambda: store_call_diag.episode_phase(phases, "delivery_rebuild")

@@ -366,9 +366,9 @@ class ProjectionDeliveries:
         self.reuse = ProjectionReuse()
 
     def for_proof(self, target):
-        # Keep a warm full lookup. On a miss, build only this recipient's
-        # candidates and rivals. Never publish a partial table to history.
-        if self._by_target is not None or self._legacy:
+        # A warm full lookup covers every recipient. History also retains
+        # indexed lookups, which cover only one recipient and its rivals.
+        if self._target in (None, target) and (self._by_target is not None or self._legacy):
             return self
         page = ProjectionDeliveries(target=target)
         page.reuse, self.reuse = self.reuse, None

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import shutil
+import sqlite3
 
 import pytest
 
@@ -197,6 +198,83 @@ async def test_wire_history_builds_deliveries_again_only_after_commit(daemon, mo
     builds = [sql for sql in statements if sql.startswith("SELECT tell_id,reply,json_extract")]
     assert len(builds) == (2 if mutate else 1), builds
     assert seen[store.history_read_diag] == [WIRE_PAGE, WIRE_PAGE]
+
+
+@pytest.mark.asyncio
+async def test_wire_history_changing_deliveries_do_not_rescan_other_recipients(daemon):
+    store = daemon.store
+    await open_history(store)
+    await append(store)
+    tell = await delivery(store)
+
+    def seed(conn):
+        with conn:
+            conn.executemany("INSERT INTO v2_tell_deliveries VALUES(?,?,1)", (
+                (f"background-{i}", json.dumps({"delivery": {
+                    "to_stream_id": f"host:other-{i % 40}", "text": f"other {i}"}, "padding": "p" * 2600}))
+                for i in range(11000)))
+            conn.executemany(
+                "INSERT INTO session_event_tail(stream_id,session_created_at,event_key,event_json,recorded_at) "
+                "VALUES (?,?,?,?,1)",
+                ((TARGET, BIRTH, f"history-{i}", json.dumps({
+                    "stream_id": TARGET, "kind": "USER", "text": f"line {i}"})) for i in range(299)))
+
+    await store.submit(seed)
+    await daemon.sessions.refresh()
+    unrelated_rows = 0
+
+    def count_rows(cursor, row):
+        nonlocal unrelated_rows
+        if cursor.description[0][0] == "tell_id" and str(row[0]).startswith("background-"):
+            unrelated_rows += 1
+        return sqlite3.Row(cursor, row)
+
+    def change(conn):
+        with conn:
+            conn.execute("UPDATE v2_tell_deliveries SET reply=json_set(reply,'$.edit',created_at), "
+                         "created_at=created_at+1 WHERE tell_id='background-0'")
+
+    async with connected(daemon) as (socket, welcome, _):
+        await authenticate(daemon, socket, welcome)
+        await store.read_history(lambda conn: setattr(conn, "row_factory", count_rows))
+        answer = []
+        async for frame in await dispatch(daemon, socket, limit=300, chunk_limit=8):
+            chunk = json.loads(frame.payload)
+            if chunk["events"]:
+                answer.append(chunk["events"])
+                if len(answer) < 38:
+                    await store.submit(change)
+        await store.read_history(lambda conn: setattr(conn, "row_factory", sqlite3.Row))
+    assert len(answer) == 38
+    assert sum(map(len, answer)) == 300
+    assert answer[-1][0]["daemon_seq"] == tell
+    assert answer[-1][0]["raw"]["input_provenance"]["kind"] == "peer"
+    assert unrelated_rows == 0
+
+
+@pytest.mark.asyncio
+async def test_wire_history_switches_recipient_without_a_delivery_write(daemon):
+    store = daemon.store
+    await open_history(store)
+    await append(store)
+    await delivery(store)
+    other = f"{HOST}:other"
+    await store.open_session(HOST, "other", provider="claude", pane_pid="456", pane_status="pane_alive",
+                             created_at=BIRTH, session_generation="other-generation")
+    await store.append_session_events_lifecycle_cas(
+        [{"stream_id": other, "event": {"stream_id": other, "text": "other input", "kind": "USER"}}],
+        limit=100,
+    )
+    statements = []
+    await store.read_history(lambda conn: conn.set_trace_callback(statements.append))
+    for recipient in (TARGET, other, TARGET):
+        args = dict(before_daemon_seq=None, limit=1)
+        page = await store.fetch_session_event_page(recipient, history=True, **args)
+        assert page and page == await store.fetch_session_event_page(recipient, **args)
+    builds = [sql for sql in statements if sql.startswith("SELECT tell_id,reply,json_extract")]
+    assert len(builds) == 3
+    assert [TARGET in sql for sql in builds] == [True, False, True]
+    assert other in builds[1]
 
 
 @pytest.mark.asyncio
