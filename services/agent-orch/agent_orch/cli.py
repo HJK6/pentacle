@@ -6848,7 +6848,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     stop_parser = subparsers.add_parser("stop", help="Deprecated no-op; no local wrapper is running.")
     accept_retired_option(stop_parser, "--workspace", takes_value=True)
-    stop_parser.add_argument("--kill-children", action="store_true", help=argparse.SUPPRESS)
+    accept_retired_option(stop_parser, "--kill-children")
     stop_parser.set_defaults(func=stop)
 
     compact_parser = subparsers.add_parser("compact", help="Request context compaction for this seat now.")
