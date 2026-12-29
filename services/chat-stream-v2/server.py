@@ -567,8 +567,6 @@ RECENT_LIMIT = int(os.environ.get("PENTACLE_RECENT_LIMIT", "500"))
 # This is deliberately not environment-overridable: it is an implementation
 # bound, not an operational knob.
 STREAM_EVENTS_PAGE_MAX = 8
-MOBILE_OLDER_PAGES_PER_MINUTE = 6  # Zero disables the temporary mobile walk limit.
-MOBILE_ORIGIN_PAGES_PER_MINUTE = 3  # Within the same total, leaving room for scrolling.
 # Mobile and desktop clients accept websocket messages below 1 MiB. Each
 # resumable frame is assembled to this fixed wire budget; unlike the retired
 # whole-reply cap, no oversized history is fetched and then trimmed.
@@ -692,7 +690,6 @@ def _event_frame_parts(
     stream_id: str,
     complete: bool,
     session_generation: str | None = None,
-    history_limited: bool = False,
     thread_origins_incomplete: bool = False,
 ) -> tuple[bytes, bytes]:
     """Return the JSON prefix/suffix around the events array.
@@ -707,8 +704,6 @@ def _event_frame_parts(
         "events": [],
         "complete": complete,
     }
-    if history_limited:
-        envelope["history_limited"] = True
     if thread_origins_incomplete:
         envelope["thread_origins_incomplete"] = True
     if session_generation:
@@ -813,8 +808,6 @@ def _assemble_event_frames(
     stream_id: str,
     force_chunks: bool,
     session_generation: str | None = None,
-    complete: bool = True,
-    history_limited: bool = False,
     thread_origins_incomplete: bool = False,
 ) -> list[_EncodedFrame]:
     """Encode one bounded page in one pass and return wire-ready frames.
@@ -830,8 +823,7 @@ def _assemble_event_frames(
         frame_type=direct_type,
         request_id=request_id,
         stream_id=stream_id,
-        complete=complete,
-        history_limited=history_limited,
+        complete=True,
         thread_origins_incomplete=thread_origins_incomplete,
         session_generation=session_generation,
     )
@@ -1097,7 +1089,6 @@ class Server:
         self._client_opened_by_host_ids: dict[Any, frozenset[str] | None] = {}
         self._client_exclude_event_types: dict[Any, frozenset[str]] = {}
         self._client_events_mode: dict[Any, str] = {}
-        self._mobile_older_pages: dict[Any, dict[str, list[tuple[float, bool]]]] = {}
         self._client_snapshot_requested: dict[Any, bool] = {}
         self._client_assistant_composite_v1: dict[Any, bool] = {}
         self._client_work_lanes_v1: dict[Any, bool] = {}
@@ -2578,7 +2569,6 @@ class Server:
         self._client_opened_by_host_ids.pop(websocket, None)
         self._client_exclude_event_types.pop(websocket, None)
         self._client_events_mode.pop(websocket, None)
-        self._mobile_older_pages.pop(websocket, None)
         self._client_snapshot_requested.pop(websocket, None)
         self._client_assistant_composite_v1.pop(websocket, None)
         self._client_work_lanes_v1.pop(websocket, None)
@@ -7083,36 +7073,13 @@ class Server:
         if requested_chunk_limit:
             page_size = min(page_size, requested_chunk_limit)
 
-        websocket = msg.get("_client_websocket")
-        connection = self._connection_diagnostics.get(websocket)
+        connection = self._connection_diagnostics.get(msg.get("_client_websocket"))
         origin_auth = None
         if msg.get("include_thread_origins") is True and admit_operator and not recovered_history:
             origin_auth = dict(auth, current_operator=admit_operator())
-        request_id = msg.get("request_id")
-        limited = False
-        origin = isinstance(request_id, str) and request_id.startswith("assistant-origins-")
-        trust = self._connection_trust.get(websocket)
-        if (trust is not None and trust.client_kind == "pentacle-mobile"
-                and before_daemon_seq is not None and effective_limit > 0 and MOBILE_OLDER_PAGES_PER_MINUTE > 0):
-            pages = self._mobile_older_pages.setdefault(websocket, {})
-            now = _monotonic()
-            recent = [read for read in pages.get(stream_id, ()) if read[0] > now - 60]
-            limited = len(recent) >= MOBILE_OLDER_PAGES_PER_MINUTE or (
-                origin and sum(is_origin for _, is_origin in recent) >= MOBILE_ORIGIN_PAGES_PER_MINUTE)
-            if limited:
-                # A short success stops ordinary paging. Origin refreshes keep
-                # walking even on an empty page unless explicitly incomplete.
-                effective_limit = 0
-                log.info("mobile_history_walk_limited conn_id=%s origin_refresh=%s",
-                         connection.conn_id if connection else None, origin)
-            else:
-                recent.append((now, origin))
-                pages[stream_id] = recent
         return self._stream_request_stream_events(
             stream_id=stream_id,
-            request_id=request_id,
-            complete=not (limited and origin),
-            history_limited=limited,
+            request_id=msg.get("request_id"),
             limit=effective_limit,
             before_daemon_seq=before_daemon_seq,
             page_size=page_size,
@@ -7151,8 +7118,6 @@ class Server:
         generation: str | None = None,
         client_kind: str = "unknown",
         origin_auth: dict[str, Any] | None = None,
-        complete: bool = True,
-        history_limited: bool = False,
     ) -> Any:
         """Walk a bounded cursor page at a time, yielding wire-ready frames."""
         remaining = limit
@@ -7190,8 +7155,7 @@ class Server:
             started = _monotonic()
             try:
                 return await asyncio.to_thread(_assemble_event_frames, page, request_id=request_id,
-                                               stream_id=stream_id, force_chunks=force_chunks, complete=complete,
-                                               history_limited=history_limited,
+                                               stream_id=stream_id, force_chunks=force_chunks,
                                                thread_origins_incomplete=origins_incomplete,
                                                session_generation=lifecycle[1] if lifecycle else None)
             finally:

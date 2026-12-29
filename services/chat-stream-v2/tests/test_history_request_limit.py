@@ -234,147 +234,17 @@ def mobile(h):
     return operator_auth.decode_envelope(h.registry.issue("pentacle-mobile")[1])
 
 
-def test_mobile_walk_leaves_room_for_heartbeat(tmp_path, monkeypatch):
-    """An impaired link stops draining once a half MiB burst fills the send buffer."""
-    async def run():
-        async with history(tmp_path) as h:
-            ids = await h.seed(960, padding="x" * 1200)
-            async with h.connect(mobile(h)) as ws:
-                peer, = h.server._clients
-                send = peer.send
-                probe, drain = asyncio.Event(), asyncio.Event()
-                volume = 0
-
-                async def slow_send(payload):
-                    nonlocal volume
-                    volume += len(payload.encode())
-                    if volume > 512 * 1024:
-                        probe.set()
-                        await drain.wait()
-                    await send(payload)
-
-                monkeypatch.setattr(peer, "send", slow_send)
-
-                async def walk():
-                    cursor = ids[-1]
-                    for i in range(20):
-                        frames = await h.request(ws, request_id=f"page-{i}", limit=48, before_daemon_seq=cursor)
-                        assert frames[-1]["type"] == "request_stream_events.ok"
-                        page = [e["daemon_seq"] for f in frames for e in f["events"]]
-                        if len(page) < 48:
-                            return i
-                        cursor = min(page)
-
-                task = asyncio.create_task(walk())
-                task.add_done_callback(lambda _: probe.set())
-                try:
-                    await asyncio.wait_for(probe.wait(), 10)
-                    if not task.done():
-                        task.cancel()
-                        await asyncio.gather(task, return_exceptions=True)
-                    await ws.send(json.dumps({"type": "ping", "request_id": "heartbeat"}))
-                    async with asyncio.timeout(1):
-                        while json.loads(await ws.recv()).get("type") != "pong":
-                            pass
-                    assert await task == 6
-                finally:
-                    drain.set()
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-    asyncio.run(run())
-
-
-def test_mobile_older_pages_only(tmp_path, monkeypatch, caplog):
-    import server
-    async def run():
-        async with history(tmp_path) as h:
-            ids = await h.seed(500)
-            other = await h.seed(2, stream=OTHER)
-            phone = mobile(h)
-            async with h.connect() as web:
-                for _ in range(8):
-                    assert_history(await h.request(web, before_daemon_seq=ids[-1], limit=1), ids[:-1], 1)
-            async with h.connect(phone) as ws:
-                now = server._monotonic()
-                monkeypatch.setattr(server, "_monotonic", lambda: now)
-                for i in range(6):
-                    now += 2
-                    cursor = ids[-1 - 48 * i]
-                    frames = await h.request(ws, before_daemon_seq=cursor, limit=48)
-                    assert_history(frames, ids[:-1 - 48 * i], 48)
-                for request, complete in (("history", True), ("assistant-origins-123", False)):
-                    frames = await h.request(ws, request_id=request, before_daemon_seq=cursor,
-                                             limit=48, include_thread_origins=True)
-                    assert_history(frames, [], 0, request_id=request)
-                    assert frames[0]["complete"] is complete
-                    assert frames[0].get("history_limited") is True
-                    assert frames[0]["session_generation"] and "rehydrate_failed" not in frames[0]
-                assert "mobile_history_walk_limited" in caplog.text
-                newest = await h.request(ws, limit=300)
-                assert_history(newest, ids, 300)
-                assert newest[-1]["complete"] is True
-                assert all("history_limited" not in frame for frame in newest)
-                for cursor_value in (None, "bad", -1):
-                    frames = await h.request(ws, request_id="assistant-origins-newest",
-                                             before_daemon_seq=cursor_value, limit=1)
-                    assert_history(frames, ids, 1, request_id="assistant-origins-newest")
-                    assert frames[0]["complete"] is True
-                frames = await h.request(ws, stream_id=OTHER, before_daemon_seq=other[-1], limit=1)
-                assert frames[0]["events"][0]["daemon_seq"] == other[0]
-                async with h.connect(phone) as fresh:
-                    assert_history(await h.request(fresh, before_daemon_seq=ids[-1], limit=1), ids[:-1], 1)
-                now += 51
-                frames = await h.request(ws, request_id="assistant-origins-456", before_daemon_seq=ids[-1],
-                                         include_thread_origins=True, limit=48)
-                assert_history(frames, ids[:-1], 48, request_id="assistant-origins-456")
-                assert frames[-1]["complete"] is True
-                assert_history(await h.request(ws, before_daemon_seq=ids[-1], limit=1), [], 0)
-                monkeypatch.setattr(server, "MOBILE_OLDER_PAGES_PER_MINUTE", 0)
-                assert_history(await h.request(ws, before_daemon_seq=ids[-1], limit=1), ids[:-1], 1)
-    caplog.set_level("INFO", logger="chat_streamd_v2.server")
-    asyncio.run(run())
-
-
-def test_mobile_origin_burst_leaves_three_older_pages(tmp_path, monkeypatch):
-    import server
-
+def test_a_phone_reads_older_pages_as_often_as_it_asks(tmp_path):
     async def run():
         async with history(tmp_path) as h:
             ids = await h.seed(500)
             async with h.connect(mobile(h)) as ws:
-                now = 500  # Exercise the exact 60-second boundary without fractional rounding.
-                monkeypatch.setattr(server, "_monotonic", lambda: now)
-                origins = []
-                for i in range(6):
-                    origins.append(await h.request(ws, request_id=f"assistant-origins-{i}",
-                                                   before_daemon_seq=ids[-1]+1, limit=10,
-                                                   include_thread_origins=True))
-                    now += 1
-                # Loaded labels must not exhaust the 499 older rows on this connection.
-                for i in range(3):
-                    offset = -1 - i * 48
-                    frames = await h.request(ws, before_daemon_seq=ids[offset], limit=48,
-                                             include_thread_origins=True)
-                    assert_history(frames, ids[:offset], 48)
-                    assert all("history_limited" not in f for f in frames)
-                for i, frames in enumerate(origins):
-                    assert_history(frames, ids, 10 if i < 3 else 0, request_id=f"assistant-origins-{i}")
-                    if i < 3:
-                        assert all("history_limited" not in f for f in frames)
+                for name in ("history", "assistant-origins-1"):
+                    for i in range(9):
+                        older = ids[:-1 - 48 * i]
+                        frames = await h.request(ws, request_id=name, before_daemon_seq=ids[-1 - 48 * i], limit=48,
+                                                 include_thread_origins=True)
+                        assert_history(frames, older, 48, request_id=name)
                         assert frames[-1]["complete"] is True
-                    else:
-                        assert frames[0]["history_limited"] is True and frames[0]["complete"] is False
-                capped = await h.request(ws, before_daemon_seq=ids[100], limit=48)
-                assert_history(capped, [], 0)
-                assert capped[0]["history_limited"] is True and capped[0]["complete"] is True
-                now += 54  # Only the first admitted read has expired.
-                resumed = await h.request(ws, request_id="assistant-origins-new",
-                                          before_daemon_seq=ids[-1], limit=1)
-                assert_history(resumed, ids[:-1], 1, request_id="assistant-origins-new")
-                assert "history_limited" not in resumed[0]
-                now += 61
-                for before, limit in ((ids[0], 48), (ids[-1], 0)):
-                    empty = await h.request(ws, before_daemon_seq=before, limit=limit)
-                    assert_history(empty, [], 0)
-                    assert "history_limited" not in empty[0] and empty[0]["complete"] is True
     asyncio.run(run())
+
