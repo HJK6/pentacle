@@ -144,7 +144,7 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
                 handoff, = view["home_handoffs"]
                 assert not handoff.get("acknowledge_threads")
                 assert handoff["answer_here_threads"] == ["Colors"]
-                assert "answer_here_threads" in view["classification_instructions"]
+                assert "Answer the parts for answer_here_threads yourself in the acknowledgment" in handoff["instruction"]
                 return
             if mode != "correct_queued":
                 assert await recipients(h, text, instruction="thread-ledger thread post") == [SEAT_B]

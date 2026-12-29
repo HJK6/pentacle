@@ -472,6 +472,18 @@ def withdraw_issue_posts(conn, stream, message):
         _withdraw_unsent(conn, notice, "discussion_withdrawn")
 
 
+def has_issue_post(conn, stream, message, thread_id):
+    """Only a live order for the current lead counts. An information copy alone does not."""
+    lead, _ = _eligible(conn, stream, thread_id)
+    if not lead or tags.setting(conn, tags.LEAD_PUBLISH_MODE) == "off":
+        return False
+    return conn.execute("""SELECT 1 FROM v2_home_route_copies c JOIN v2_outbound_notices n USING(notice_id)
+        WHERE c.stream_id=? AND c.message_id=? AND c.thread_id=? AND c.duty=0
+        AND c.lead_stream_id=? AND c.lead_generation=? AND n.recipient_stream_id=c.lead_stream_id
+        AND n.terminal_at IS NULL AND instr(n.body, ? || c.notice_id)>0""",
+        (stream, message, thread_id, lead["stream_id"], lead["generation"], ISSUE_POST)).fetchone() is not None
+
+
 def require_issue_post(conn, stream, thread_id, key, lead):
     """Fence a printed issue post against the corrected decision in the publication transaction."""
     if not key.startswith(ISSUE_POST):

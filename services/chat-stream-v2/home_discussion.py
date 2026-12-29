@@ -698,11 +698,15 @@ def lookup(conn, stream, actor, generation, dispatch):
             import thread_home_route
             from assistant_thread_origins import _accessible
             about = thread_home_route.ids_of(conn, stream, row["input_id"])
-            names = [thread["title"] for identity in about if _accessible(conn, stream, identity)
-                     and (thread := conn.execute(thread_registry.CURRENT + " AND t.thread_id=?",
-                                                 (stream, identity)).fetchone())]
-            if names:
-                item["acknowledge_threads"] = names
+            for identity in about:
+                if not _accessible(conn, stream, identity):
+                    continue
+                thread = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
+                assigned = thread_home_route.has_issue_post(conn, stream, row["input_id"], identity)
+                item.setdefault("acknowledge_threads" if assigned else "answer_here_threads", []).append(thread["title"])
+            if item.get("answer_here_threads"):
+                item["instruction"] = ("Answer the parts for answer_here_threads yourself in the acknowledgment. "
+                                       "Do not promise a lead reply for those threads.")
         if missing == "linked_final":
             item["final_message"] = _answer(conn, row)
         elif missing == "opening" and _confirmed(conn, row):
