@@ -595,7 +595,12 @@ def assemble_chat_videos(server, blobs: BlobStore, root, *, settings=None, **kwa
             await server.store.enqueue_composite_tell(
                 name=composite.config.name, tell_id=tell_id, from_stream_id=source, body=text, request_id="")
 
+    def desk_bound() -> bool:
+        desk = server._composites().get(primary_assistant_name())
+        return bool(desk and desk.enabled and desk.config.direct_primary)
+
     videos = ChatVideos(server.store, blobs, FolderPlace(root), settings or VideoSettings.from_env(),
+                        desk_bound=desk_bound,
                         sends_to=sends_to, tell_desk=tell_desk, broadcast=server.broadcast, **kwargs)
     server.chat_videos = server.store.chat_videos = videos
     server.handlers.update(videos.wire_handlers())

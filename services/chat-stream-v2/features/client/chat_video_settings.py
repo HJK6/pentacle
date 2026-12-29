@@ -24,6 +24,7 @@ class VideoSettings:
     prepare_seconds: float = 120.0
     ffmpeg: str | None = None
     ffprobe: str | None = None
+    requires_desk: bool = False
 
     @classmethod
     def from_env(cls, env=None) -> "VideoSettings":
@@ -36,13 +37,17 @@ class VideoSettings:
             # `which` also checks an absolute path given by the setting.
             return shutil.which(str(env.get(PREFIX + name.upper()) or name), path=env.get("PATH"))
 
+        ffmpeg, ffprobe = tool("ffmpeg"), tool("ffprobe")
+        automatic = SWITCH not in env
         return cls(
-            enabled=str(env.get(SWITCH) or "").strip().lower() in {"1", "true", "yes", "on"},
+            enabled=(bool(ffmpeg and ffprobe) if automatic else
+                     str(env[SWITCH]).strip().lower() in {"1", "true", "yes", "on"}),
+            requires_desk=automatic,
             max_bytes=number("MAX_BYTES", cls.max_bytes),
             free_floor_bytes=number("FREE_FLOOR_BYTES", cls.free_floor_bytes),
             notice_bytes=number("NOTICE_BYTES", cls.notice_bytes),
             prepare_seconds=number("PREPARE_SECONDS", cls.prepare_seconds, float),
-            ffmpeg=tool("ffmpeg"), ffprobe=tool("ffprobe"),
+            ffmpeg=ffmpeg, ffprobe=ffprobe,
         )
 
     @property
