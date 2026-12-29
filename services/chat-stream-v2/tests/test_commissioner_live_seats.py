@@ -243,6 +243,17 @@ def _fixture_spawn(name, **extra):
     return {"session_name": name, "command": "fixture", "objective": "Fixture commission", **extra}
 
 
+def _active_item(ctl, tmp_path):
+    from _shared.specs_service import SpecsSubsystem
+
+    spec_id = "spec_fixture__ceiling"
+    spec_file = tmp_path / "work/in_progress/fixture__ceiling/spec.md"
+    spec_file.parent.mkdir(parents=True)
+    spec_file.write_text(f"---\nid: {spec_id}\ntitle: Fixture\nstatus: in_progress\n---\n")
+    ctl.specs = SpecsSubsystem(memory_root=tmp_path, session_summaries=lambda: [], changed_callback=lambda _: None)
+    return spec_id
+
+
 @pytest.mark.asyncio
 async def test_default_charges_verified_caller_not_supplied_parent_and_honors_replay(
     tmp_path, monkeypatch, admission,
@@ -251,17 +262,11 @@ async def test_default_charges_verified_caller_not_supplied_parent_and_honors_re
     policy = json.loads(defaults.read_text())
     del policy[LIMIT_KEY]
     defaults.write_text(json.dumps(policy))
-    from _shared.specs_service import SpecsSubsystem
-
-    spec_id = "spec_fixture__ceiling"
-    spec_file = tmp_path / "work/in_progress/fixture__ceiling/spec.md"
-    spec_file.parent.mkdir(parents=True)
-    spec_file.write_text(f"---\nid: {spec_id}\ntitle: Fixture\nstatus: in_progress\n---\n")
     store = Store(":memory:")
     store.start()
     try:
         ctl, server, _ = admission(store)
-        ctl.specs = SpecsSubsystem(memory_root=tmp_path, session_summaries=lambda: [], changed_callback=lambda _: None)
+        spec_id = _active_item(ctl, tmp_path)
         await store.open_session("local", "caller", session_generation="current")
         await store.open_session("local", "different")
         actor = _actor("local:caller")
@@ -306,6 +311,7 @@ async def test_ruling_and_schedule_keep_recorded_commissioner(tmp_path, monkeypa
     store.start()
     try:
         ctl, server, _ = admission(store)
+        spec_id = _active_item(ctl, tmp_path)
         for name in ("requester", "schedule-owner", "parent"):
             await store.open_session("local", name, session_generation="current")
         ruled = _actor("local:requester", ruled_release=True)
@@ -315,12 +321,12 @@ async def test_ruling_and_schedule_keep_recorded_commissioner(tmp_path, monkeypa
             (ruled, "ruled", "local:requester"), (scheduled, "scheduled", "local:schedule-owner"),
         ):
             result = await ctl.spawn(_fixture_spawn(
-                name, _auth_context=identity, parent_stream_id="local:parent",
+                name, _auth_context=identity, parent_stream_id="local:parent", spec_id=spec_id,
             ), "local")
             assert result["type"] == "spawn.ok"
             assert (await _read_capacity(server, commissioner))["live_count"] == 1
             with pytest.raises(VerbError) as refusal:
-                await ctl.spawn(_fixture_spawn(f"second-{name}", _auth_context=identity), "local")
+                await ctl.spawn(_fixture_spawn(f"second-{name}", _auth_context=identity, spec_id=spec_id), "local")
             assert refusal.value.code == LIMIT_CODE
         assert (await _read_capacity(server, "local:parent"))["live_count"] == 0
     finally:
@@ -399,6 +405,7 @@ async def test_exemptions_use_current_binding_and_private_restore_identity(tmp_p
     store.start()
     try:
         ctl, server, _ = admission(store)
+        spec_id = _active_item(ctl, tmp_path)
         primary = "local:primary"
         await store.open_session("local", "primary", session_generation="current")
         await store.open_session("local", "existing", parent_stream_id=primary)
@@ -420,7 +427,7 @@ async def test_exemptions_use_current_binding_and_private_restore_identity(tmp_p
             ), "local")
         assert spoofed.value.code == LIMIT_CODE
         assert (await ctl.spawn(_fixture_spawn(
-            "primary-child", _auth_context=_actor(primary), parent_stream_id=primary,
+            "primary-child", _auth_context=_actor(primary), parent_stream_id=primary, spec_id=spec_id,
         ), "local"))["type"] == "spawn.ok"
         assert (await ctl.spawn(_fixture_spawn(
             "operator-child", _auth_context=_operator(), parent_stream_id=primary,
