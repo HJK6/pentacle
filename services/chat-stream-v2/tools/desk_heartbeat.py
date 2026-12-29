@@ -33,6 +33,7 @@ TIMER = {"version": 2, "modes": ["on", "off", "passive"]}
 SUPERVISED = ("on", "passive")
 OUTAGE_PINGS = 2
 DISPATCH_STALL_S = 900
+CHOICE_WAIT_S = 300
 
 
 def read_json(path, default=None):
@@ -298,6 +299,23 @@ class Timer:
                                    detail=f"The local daemon has not answered since {utc(outage['since'])}.")
         self.report_incident(self.carrier(run), episode, status)
 
+    def choice_alert(self, run, wait):
+        """An open list can block a busy desk too. Warn the operator outside the pane."""
+        binding = self.state.get("binding")
+        if (not wait or not binding or self.state["mode"] not in SUPERVISED
+                or self.state.get("coverage") != "local" or self.now - wait["since"] < CHOICE_WAIT_S):
+            self.state.pop("choice_episode", None)
+            return
+        identity = str(uuid5(NAMESPACE_URL, "pentacle-heartbeat-choice:" + wait["id"]))
+        episode = self.state.get("choice_episode")
+        if not episode or episode["id"] != identity:
+            episode = {"id": identity, "first_at": wait["since"], "reason": "choice_wait",
+                       "stream": binding["stream_id"]}
+            self.state["choice_episode"] = episode
+        status = self.outside_mail(episode, headline="A choice is holding a message for {label}",
+                                   detail=f"A message has been queued since {utc(wait['since'])}. Check the open choice.")
+        self.report_incident(self.carrier(run), episode, status)
+
     def dispatch_alert(self, run, dispatch):
         """Mail once when an operator dispatch stays unanswered while the desk shows no work."""
         if (dispatch is None or self.state["mode"] not in SUPERVISED
@@ -364,9 +382,12 @@ class Timer:
     def run(self):
         self.recover()
         run, reply = self.tick(confirmed=False)
-        if run["reason"] == "mode_unconfirmed" and reply is not None and self.state["mode"] == "on":
+        # An idle pane with an open choice cannot take a heartbeat either.
+        if (run["reason"] == "mode_unconfirmed" and reply is not None
+                and self.state["mode"] == "on" and not reply.get("choice_wait")):
             run, reply = self.tick(confirmed=True)
         if reply is not None:
+            self.choice_alert(run, reply.get("choice_wait"))
             self.dispatch_alert(run, reply.get("dispatch"))
             self.save()
         LOG.info("heartbeat outcome=%s reason=%s", run["outcome"], run["reason"])

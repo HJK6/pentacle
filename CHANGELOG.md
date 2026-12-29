@@ -26,6 +26,9 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Tell an agent to close the thread and itself, and one request does both. Its last answer is saved first.
 - An answer counts only for the messages the agent received and answered while it led the thread, also after a change of agent. In doubt a message stays open.
 - **Existing installations:** these changes apply after the update and have no switch. A request to close a thread from before the update no longer counts. Ask again. Without an assistant, a thread with something open still cannot be finished. Two settings are now on unless you saved a choice: an agent is reminded once of a message it left without a saved decision or a mark, in place of the reminder to update its status card, and a thread your assistant closes shows one line in its lane and on your phone. If the close check is already on, the rolling review starts too. A saved `off` stays off. To switch the two off, run `agent-orch thread-ledger setting set thread.close.notice off` and the same for `thread.status.enforcement.enabled`. If the service refuses, first switch off what it names, `thread.review.rolling` or `thread.close.check`.
+- Atlas shows a goal as moving as soon as one of its items has started, also before the goal has a lead.
+- New Claude and Codex chats put their work item in progress and assign it to themselves before they build. An item that the agent of an open thread is working on is no longer reported as unattended.
+- [Completing a work item](process/README.md#create-a-spec) needs every acceptance check ticked, or waived with a reason. This holds for items completed from 2026-12-31 on, older ones only warn. `PENTACLE_COMPLETION_CHECKS=off` turns it off.
 
 ## 2026-12-28
 

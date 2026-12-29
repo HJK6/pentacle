@@ -32,6 +32,8 @@ Before editing, record and compare intended versus actual checkout toplevel, ful
 
 ## Spec lifecycle
 
+Before you start implementing by changing files in a code repository, make sure the work item is `in_progress` and assigned to you. With Pentacle, run `agent-orch spec assign <stream_id> <spec_id>` with your own stream. Questions, planning, review and memory work need no start.
+
 Each item contains `spec.md` and a short `summary.md` under `work/<status>/<repo>__<topic>/`. Keep frontmatter status and source paths aligned with the directory. Keep lightweight evidence pointers in `_artifacts/`, with external raw artifact location and SHA256; private raw logs/assets stay outside the public kit. Keep the spec readable, with one current checkpoint rather than an append-only transcript. [Memory authoring](../../MEMORY.md) describes facts, preferences and decisions separately from work lifecycle.
 
 | Status | Required next outcome |
@@ -105,7 +107,7 @@ A work item closes with one explicit disposition:
 - **Tracked:** remaining changes are committed and pushed to a named branch with an owned, resumable work record describing what remains. This does not satisfy an original request to ship when shipping prerequisites are still owned and actionable.
 - **Handed off:** a named successor accepts ownership with the spec, artifact identity, authority, evidence and next action intact.
 
-Check or explicitly waive every acceptance criterion with its reason and authority. Keep owned working trees clean. Include a short retrospective of lessons, not raw logs. Keep unfinished requirements in the active item; use separate backlog specs only for actual out-of-scope work. Do not use a deadline or a growing backlog to redefine success.
+Check or explicitly waive every acceptance criterion with its reason and authority, `(waived: reason)` at the end of the row. Then complete the item with [`scripts/complete_work_item.py`](../../README.md#create-a-spec), which refuses while a check is open. Keep owned working trees clean. Include a short retrospective of lessons, not raw logs. Keep unfinished requirements in the active item; use separate backlog specs only for actual out-of-scope work. Do not use a deadline or a growing backlog to redefine success.
 
 ## Keeping derived guidance in step
 

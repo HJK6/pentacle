@@ -32,7 +32,7 @@ OUTCOMES = {
     "uncertain": {"readback_unknown"},
 }
 # Outside incidents a timer can report; the outage and dispatch ones come only from passive-capable timers.
-INCIDENTS = OUTCOMES["refused"] | {"daemon_unreachable", "dispatch_unanswered"}
+INCIDENTS = OUTCOMES["refused"] | {"daemon_unreachable", "dispatch_unanswered", "choice_wait"}
 MAIL_STATES = {"intent", "sent", "failed", "unknown", "mail_unavailable"}
 TIMER_MODES = {"on", "off", "passive"}
 GENUINE_ACTIVITY = ("ASSIST_TEXT", "TOOL_USE", "TOOL_RESULT")
@@ -183,6 +183,18 @@ class DeskHeartbeat:
             return "remote"
         return "local" if self.timer_desk(row) else "unverified"
 
+    def pending_choice(self, conn, desk):
+        wait = getattr(self.server.assistant_composite, "choice_wait", None)
+        if not desk or not wait:
+            return None
+        route, created, target, generation = wait
+        if (target, generation) != (desk["stream_id"], desk["session_generation"]):
+            return None
+        since = epoch(created)
+        if since is not None and conn.execute("""SELECT 1 FROM v2_assistant_composite_routes
+                WHERE route_id=? AND routing_state='queued' AND dispatch_id IS NULL""", (route,)).fetchone():
+            return {"id": route, "since": since}
+
     def pending_dispatch(self, conn, row):
         """Oldest landed operator dispatch to this desk generation with no publication and no desk work since."""
         if row is None:
@@ -272,6 +284,7 @@ class DeskHeartbeat:
                     "desk": self.timer_desk(desk),
                     "coverage": self.coverage(desk),
                     "dispatch": self.pending_dispatch(conn, desk),
+                    "choice_wait": self.pending_choice(conn, desk),
                 }
         reply = await self.write(accept)
         self.wake.wake()

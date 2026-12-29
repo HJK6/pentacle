@@ -28,6 +28,7 @@ class Pane(_CodexNoticeTmux):
     host, agents = "checkin-fixture", Agents()
     paste = Tmux.paste
     _look = Tmux._look
+    input_choice_open = Tmux.input_choice_open
     _cancel_copy_mode = Tmux._cancel_copy_mode
     pane_id = "%1"
 

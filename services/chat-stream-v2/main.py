@@ -1025,6 +1025,10 @@ async def run(args: argparse.Namespace) -> int:
             "request_id": dispatch_id,
             "optimistic_id": dispatch_id,
             "from_stream_id": route_stream_id,
+            "_desk_choice_route": route["route_id"] if (
+                route_stream_id == primary_stream and route_payload.get("admission_mode") == "direct_primary"
+                and not route_payload.get("desk_dispatch") and str(route.get("actor_stream_id")).startswith("operator:")
+            ) else None,
             "_assistant_expected_generation": str(route.get("route_target_generation") or "")
             if route_payload.get("admission_mode") == "direct_primary" or route.get("_accountable_lane_dispatch") else None,
         })

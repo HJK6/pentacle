@@ -2,6 +2,7 @@
 
 `test_thread_finish_orders.py` runs every order in memory. These are the cases that need the real way in."""
 import asyncio
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 from time import time
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from _shared.notifications_store import NotificationStore
 from sessions import VerbError
 import thread_duties
 import thread_lifecycle as lifecycle
@@ -29,6 +31,7 @@ from test_thread_registry import command, tag
 from test_thread_rolling import live, send, show as shown, state, suggest, tap
 from test_thread_status_enforcement import input_source
 from test_thread_task import case, close_both, published, waits
+from test_thread_wake import FUTURE, decide, tick
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
@@ -377,6 +380,66 @@ def test_a_check_that_fails_says_nothing_about_the_finish_that_came_in_between(t
     case(tmp_path, monkeypatch, scenario)
 
 
+@pytest.mark.parametrize("why", ["update", "word", "hold", "other"])
+def test_an_agent_reads_why_a_close_message_no_longer_counts(tmp_path, monkeypatch, why):
+    async def scenario(w):
+        h = w.h
+        await save(h, h.thread, "close", "Close this thread and yourself.")
+        if why == "update":
+            await old_version(h)
+            await started(h)
+        elif why == "word":
+            await save(h, h.thread, "more", "One more question first.")
+        elif why == "hold":
+            await held_and_lifted(w)
+        with pytest.raises(VerbError) as error:
+            await finish(w, SEAT_B, operator_source="no-such-message" if why == "other" else "close", final="Done.")
+        code, _, words = str(error.value).partition(": ")
+        assert code == "thread_cleanup_unauthorized"
+        assert ("before the last update" in words) == (why == "update")
+        assert ("after that message" in words) == (why in ("word", "hold"))
+        assert ("Ask the operator" in words) == (why != "other")
+        await save(h, h.thread, "now", "Now close the thread and yourself.")
+        assert (await finish(w, SEAT_B, operator_source="now", final="Done."))["state"] == "finished"
+    case(tmp_path, monkeypatch, scenario)
+
+
+def test_a_deferral_that_the_operator_approved_is_their_word(tmp_path, monkeypatch):
+    async def scenario(w):
+        h, auth = w.h, w.auth(SEAT_A)
+        h.tmux.has_session = AsyncMock(return_value=False)
+        h.ledger.questions_path = str(tmp_path / "ruling.db")
+        with closing(NotificationStore(h.ledger.questions_path)) as db:
+            await save(h, h.thread, "close", "Close this thread and yourself.")
+            args = dict(thread_id=h.thread, reason="Please leave it for later", ruling_id="q-later", due_at=FUTURE,
+                        expected_revision=(await command(h, "show", h.thread))["revision"])
+            card = (await h.ledger.request("thread.proposal", dict(args, action="thread.defer"), auth))["question"]
+            db.create_agent_question(envelope={**card, "producer_stream_id": SEAT_A, "producer_session_generation": h.gen[SEAT_A]})
+            db.answer_agent_question_for_notification(db.get_agent_question("q-later")["notification_id"], dict(
+                actor_class="direct_operator", actor_verified=True, selections=["approve"]))
+            assert (await h.ledger.request("thread.defer", dict(args, request_id="later"), auth))["state"] == "parked"
+            assert await tick(h, FUTURE) and await is_open(h)
+            assert await refused(finish(w, SEAT_B, operator_source="close", final="Done.")) == "thread_cleanup_unauthorized"
+            await save(h, h.thread, "now", "Now close the thread and yourself.")
+            assert (await finish(w, SEAT_B, operator_source="now", final="Done."))["state"] == "finished"
+    case(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_a_thread_that_a_message_woke_goes_on_only_when_somebody_reopens_it(tmp_path, monkeypatch, confirmed):
+    async def scenario(w):
+        h = w.h
+        h.tmux.has_session = AsyncMock(return_value=False)
+        await decide(h, h.thread, "defer", "later", due_at=FUTURE)
+        await save(h, h.thread, "close", "Close this thread and yourself.")
+        if confirmed:
+            await decide(h, h.thread, "reopen", "resume")
+            assert await refused(finish(w, SEAT_B, operator_source="close", final="Done.")) == "thread_cleanup_unauthorized"
+            await save(h, h.thread, "now", "Now close the thread and yourself.")
+        assert (await finish(w, SEAT_B, operator_source="now" if confirmed else "close", final="Done."))["state"] == "finished"
+    case(tmp_path, monkeypatch, scenario)
+
+
 # -- the desk's own command ----------------------------------------------------
 
 
@@ -425,4 +488,22 @@ def test_a_delete_that_ended_is_named_where_the_desk_looks(tmp_path, monkeypatch
             assert 'for "Notes" ended without closing it.' in item["text"]
             assert ("Something new happened" if before else "combined into another one") in item["text"]
             assert "thread-ledger thread finish " + survivor in item["text"]
+    case(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("by", ["operator", "desk"])
+def test_a_hold_of_the_desk_names_the_delete_it_ends(tmp_path, monkeypatch, by):
+    async def scenario(w):
+        h = w.h
+        async with desk(h, tmp_path, monkeypatch) as page:
+            waits(monkeypatch)
+            if by == "operator":
+                assert (await archive(page.phone, await show(page.phone, h.thread), request_id="d1"))["error_code"]
+            else:
+                assert (await finish(w))["wait_code"]
+            held = await reviewed(h, w.auth(SEAT_A), keep_open=True)
+            assert held["finish_withdrawn"] is True and "The finish that was waiting is withdrawn" in held["text"]
+            assert ("It was the operator's Delete of 20" in held["text"]) is (by == "operator")
+            # The desk knows it from its own answer. A task would ask for a finish that the hold refuses.
+            assert not await w.due() and not await task(h)
     case(tmp_path, monkeypatch, scenario)

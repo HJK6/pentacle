@@ -94,6 +94,15 @@ def _version(conn, ledger, identity, intent, desk):
     return digest([identity, terms, desk, _facts(conn, ledger, identity), target and _facts(conn, ledger, target)])
 
 
+def _versions(conn, ledger, identity, intent, desk):
+    """The version of a suggestion, and any other one it may be stored under. A merge can name its survivor in the form
+    of before the last update or in the one of now. It is the same suggestion."""
+    if intent["kind"] != "merge":
+        return [_version(conn, ledger, identity, intent, desk)]
+    return [_version(conn, ledger, identity, {**intent, "expected_survivor_revision": form(
+        conn, intent["survivor_id"], ledger.questions_path)}, desk) for form in (registry.state, registry.revision)]
+
+
 def _hold(conn, ledger, identity, record):
     return {"revision": digest(["hold", identity, record["saved_at"], _facts(conn, ledger, identity)]),
             "until": record["keep_open_until"]}
@@ -132,7 +141,7 @@ def _current(conn, ledger, identity, row):
         return
     saved = json.loads(row["suggestion"])
     intent, desk = saved["intent"], events.binding(conn, ledger)
-    if saved["version"] != _version(conn, ledger, identity, intent, desk):
+    if saved["version"] not in _versions(conn, ledger, identity, intent, desk):
         return
     if intent["kind"] == "defer" and tags.instant(intent["due_at"]) <= datetime.now(timezone.utc):
         return
@@ -430,15 +439,16 @@ def place(conn, ledger, args, desk, report, finished):
                       text=f"{identity} waits ({waits})" if waits else f"{identity} closed",
                       **{key: ended[key] for key in ("duties", "wait_code", "retry_at", "task_id") if key in ended})
         return result
-    version = _version(conn, ledger, identity, intent, desk)
+    versions = _versions(conn, ledger, identity, intent, desk)
     previous = json.loads(row["suggestion"]) if row["suggestion"] else None
-    unchanged = previous and previous["version"] == version
+    unchanged = previous and previous["version"] in versions
     if not unchanged or previous["intent"] != intent:
-        saved = dict(version=version, intent=intent, preview=preview, desk=desk, created_at=tags.timestamp())
+        saved = dict(version=versions[0], intent=intent, preview=preview, desk=desk, created_at=tags.timestamp())
         conn.execute("""UPDATE v2_thread_review_jobs SET suggestion=?,dismissed=(
-            SELECT request_id FROM v2_thread_review_answers WHERE thread_id=? AND suggestion_version=?
+            SELECT request_id FROM v2_thread_review_answers WHERE thread_id=?
+            AND suggestion_version IN (SELECT value FROM json_each(?))
             AND outcome='dismissed' ORDER BY rowid DESC LIMIT 1) WHERE thread_id=?""",
-            (status._json(saved), identity, version, identity))
+            (status._json(saved), identity, json.dumps(versions), identity))
     result["outcome"] = "proposed"
     return result
 
@@ -524,7 +534,7 @@ def _answer(conn, ledger, args, actor, report, finished):
             outcome = "dismissed"
             lifecycle.later_word(conn, identity, ledger.questions_path)
             # The card stays as it is and can still be opened by hand. Only what was approved before is over.
-            saved["version"] = _version(conn, ledger, identity, intent, desk)
+            saved["version"], *_ = _versions(conn, ledger, identity, intent, desk)
             conn.execute("UPDATE v2_thread_review_jobs SET suggestion=?,dismissed=? WHERE thread_id=?",
                          (status._json(saved), key, identity))
         elif answer["selections"] == ["keep_open"]:

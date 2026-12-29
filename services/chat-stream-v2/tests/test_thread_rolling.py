@@ -10,6 +10,7 @@ import pytest
 from _shared.notifications_store import NotificationStore
 from _shared.question_card import validate_question_card
 import thread_rolling as rolling
+import thread_registry as registry
 import thread_review_events as events
 import thread_tags as tags
 from test_thread_finish_notice import prepared, settle, updates
@@ -148,6 +149,28 @@ async def test_explicit_preview_dismiss_recover_and_replay(tmp_path):
         await settle()
         assert len(h.phones.sent) == 1
         assert (await show(h))["state"] == "finished"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first,then", [("state", "revision"), ("revision", "state")])
+async def test_a_dismissed_merge_stays_dismissed_in_both_forms_of_the_revision(tmp_path, first, then):
+    """The version before the last update named the state of the survivor in another way. The card is still the same."""
+    async with live(tmp_path) as h:
+        survivor = (await command(h, "open", caller=h.desk, title="Survivor"))["thread_id"]
+        await reviewed(h, h.desk, identity=survivor)
+
+        async def merge(form):
+            named = await h.store.read_feature(lambda c: getattr(registry, form)(c, survivor, h.ledger.questions_path))
+            return await suggest(h, dict(kind="merge", reason="Same trail maps", survivor_id=survivor,
+                                         expected_survivor_revision=named))
+
+        card = await merge(first)
+        assert not card["dismissed"]
+        assert (await send(h, tap(card, "not_now")))["outcome"] == "dismissed"
+        assert (await merge(then))["dismissed"] and (await merge(first))["dismissed"]
+        await command(h, "rename", survivor, title="Trails")
+        await reviewed(h, h.desk, identity=survivor)
+        assert not (await merge(then))["dismissed"]
 
 
 @pytest.mark.asyncio

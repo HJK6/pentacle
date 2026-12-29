@@ -45,6 +45,18 @@ def test_each_kind_order_and_old_events():
     assert progress_trail(events, {C}) == []
 
 
+def test_checks_keep_waivers_apart_from_passes():
+    def counted(checked, waived=None):
+        return {**state(checked=checked), **({} if waived is None else {'ac_waived': waived})}
+    for prior, after, expected in [
+        ((1, 0), (3, 1), {'count': 1, 'waived': 1}), ((1, 0), (2, 1), {'count': 0, 'waived': 1}),
+        ((1, 0), (2, 0), {'count': 1, 'waived': 0}), ((2, 1), (2, 0), {'count': 1, 'waived': 0}),
+        ((2, 0), (1, 0), None), ((1,), (3, 1), {'count': 2}), ((1,), (3,), {'count': 2}), ((3,), (3, 1), None),
+    ]:
+        trail = progress_trail([event('2026-11-10T07:00:00.000Z', A, counted(*prior), counted(*after))], {A})
+        assert trail == ([{'at': '2026-11-10T07:00:00Z', 'spec_id': A, 'kind': 'checks', **expected}] if expected else [])
+
+
 def test_six_entry_cap_and_current_members_only():
     events = [event(f'2026-11-10T{hour:02}:00:00Z', A if hour % 2 else C, state(checked=0), state(checked=1), rev=hour)
               for hour in range(20, 0, -1)]
