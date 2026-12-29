@@ -335,3 +335,27 @@ async def test_decision_without_counted_point_needs_no_home(tmp_path, monkeypatc
             await h.composite.owed.tick()
             assert "file" not in await items(h)
             assert await save(h, "approved", decision) == saved
+
+
+@pytest.mark.parametrize("filed_when", ["before_finish", "after_finish"])
+async def test_rolling_merge_needs_no_placement_on_finished_source(tmp_path, filed_when):
+    from test_thread_finish import finish as close
+    from test_thread_rolling import live
+
+    async with live(tmp_path, preview=False) as h:
+        source = await input_source(h, "choice")
+        decision = dict(kind="decision", choice="Blue", source=source, home=spec())
+        if filed_when == "before_finish":
+            await update(h, "lead-choice", [decision])
+            await input_source(h, "later")
+        await answered(h)
+        await close(h, h.thread, h.desk)
+        filing = (await items(h))["file"]
+        if filed_when == "after_finish":
+            await save(h, "desk-choice", decision)
+            await duties.reconcile(h.ledger)
+            assert not await items(h)
+        h.other = (await command(h, "open", caller=h.desk, title="Survivor"))["thread_id"]
+        assert (await combine(h))["merged_into"] == h.other
+        if filed_when == "before_finish":
+            assert (await items(h))["file"] == filing

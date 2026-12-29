@@ -243,11 +243,14 @@ def _missing(conn, ledger, identity, actor, retained=None):
         pending = [m for m in pending if tuple(m["source"][f] for f in SOURCE_FIELDS) not in retained.messages]
     if pending:
         missing.append("messages not saved " + ", ".join(item["source"]["subject_id"] for item in pending))
-    record = _record(conn, identity)
-    if (unplaced := _unplaced(record, seen)) is not None:
-        missing.append("not placed by the desk" + (" " + ", ".join(unplaced) if unplaced else ""))
-    if _kept_open(record):
-        missing.append("kept open" + (" until " + record["keep_open_until"] if record["keep_open_until"] else ""))
+    # The desk can place or hold a thread only while it is open or parked.
+    current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (ledger.composite_stream, identity)).fetchone()
+    if current["state"] in ("open", "parked"):
+        record = _record(conn, identity)
+        if (unplaced := _unplaced(record, seen)) is not None:
+            missing.append("not placed by the desk" + (" " + ", ".join(unplaced) if unplaced else ""))
+        if _kept_open(record):
+            missing.append("kept open" + (" until " + record["keep_open_until"] if record["keep_open_until"] else ""))
     return missing
 
 
