@@ -32,6 +32,60 @@ def test_registration_rotation_refuses_token_takeover_and_removal_is_own_only(tm
     scenario(check)
 
 
+@pytest.mark.parametrize('removed', [False, True], ids=['revoked', 'deleted'])
+def test_new_login_reclaims_only_the_registration(tmp_path, monkeypatch, removed):
+    monkeypatch.setenv('EXPO_PROJECT_ID', PROJECT)
+    token = 'ExpoPushToken[returning-phone]'
+
+    async def check(env):
+        old, new = await setup(env, tmp_path)
+        await old.call('consent.push_register', **fields(token))
+        await old.offer()
+        prior, = await env.store.consent_push_due(old.registry, env.sessions.assistant.role)
+        assert prior['credential_id'] == old.cid
+        await new.call('consent.push_register', **fields('ExpoPushToken[temporary]'))
+        await refuses(new.call('consent.push_register', **fields(token)), 'consent_push_token_bound')
+        old.registry.revoke(old.cid)
+        if removed:
+            old.registry.delete(old.cid)
+        registered = await new.call('consent.push_register', **fields(token))
+        assert registered['push_status'] == 'registered'
+        # A late provider response belongs only to the original login.
+        await env.store.consent_push_finish(prior, {'code': 'DeviceNotRegistered'})
+        rows = await env.store.submit(lambda conn: conn.execute(
+            'SELECT credential_id,token FROM v2_consent_push_registrations').fetchall())
+        assert [tuple(row) for row in rows] == [(new.cid, token)]
+
+        offer = await new.offer()
+        job, = await env.store.consent_push_due(new.registry, env.sessions.assistant.role)
+        assert (job['kind'], job['credential_id'], job['token'], job['request_id']) == (
+            'enrollment', new.cid, token, offer['offer_id'])
+        await new.enroll()
+        await env.open('assistant', role='lead')
+        intent = (await new.call('consent.request', action='lifecycle.designate',
+            target_stream_id='node-a:assistant', target_generation=await env.gen('assistant'),
+            expected_revision=0, reason='Approval after signing in again'))['intent']
+        job, = await env.store.consent_push_due(new.registry, env.sessions.assistant.role)
+        assert (job['kind'], job['credential_id'], job['token'], job['request_id']) == (
+            'approval', new.cid, token, intent['request_id'])
+    scenario(check)
+
+
+def test_unreadable_registry_preserves_push_address(tmp_path, monkeypatch):
+    monkeypatch.setenv('EXPO_PROJECT_ID', PROJECT)
+    token = 'ExpoPushToken[registered-phone]'
+
+    async def check(env):
+        old, new = await setup(env, tmp_path)
+        await old.call('consent.push_register', **fields(token))
+        old.registry.path.write_text('invalid')
+        await refuses(new.call('consent.push_register', **fields(token)), 'consent_registry_unavailable')
+        rows = await env.store.submit(lambda conn: conn.execute(
+            'SELECT credential_id,token FROM v2_consent_push_registrations').fetchall())
+        assert [tuple(row) for row in rows] == [(old.cid, token)]
+    scenario(check)
+
+
 def test_real_sender_payload_is_opaque_and_provider_receipt_is_persisted(tmp_path, monkeypatch):
     monkeypatch.setenv('EXPO_PROJECT_ID', PROJECT)
     requests = []

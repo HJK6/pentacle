@@ -223,6 +223,7 @@ class _CaptureBatch:
         self.probing = False
         self.strict = False
         self.admission = False
+        self.assignment_id = None
 
 
 class SpecResolutionSnapshot:
@@ -230,6 +231,7 @@ class SpecResolutionSnapshot:
     def __init__(self, service: "SpecsSubsystem", catalog, tree, inputs, seal=None) -> None:
         self._service, self._catalog, self._tree = service, catalog, tree
         self._inputs, self.admission_seal = inputs, seal
+        self._base_seal = seal
         self._resolved: dict[str | None, dict[str, Any]] = {}
 
     def resolve_for_spawn(self, spec_id: str | None) -> dict[str, Any]:
@@ -273,6 +275,37 @@ class SpecResolutionSnapshot:
             raise SpecResolutionUnavailable("spec_changed")
         return captured[1]
 
+    def observation_paths(self, ids):
+        """An admission capture also covers attendance for exact declared IDs."""
+        stamps, matches = {}, {}
+        for spec in ids:
+            owners = self._tree.owners.get(spec, ())
+            if len(owners) != 1:
+                return None
+            _, folder = owners[0]
+            if folder.name.startswith(("_", ".")) or len(self._service._matches_from_index(self._tree, spec)) != 1:
+                return None
+            matches[spec] = folder
+            stamps[folder] = self._inputs[folder / "spec.md"][0]
+        return stamps, matches
+
+    def recheck_assignment(self, ids):
+        """Catch newly duplicated or moved documents, including across a slow fallback."""
+        seal = self.admission_seal
+        if seal is not None and seal.precise:
+            if self.checkpoint_index(self._service.memory_root) is None:
+                raise SpecResolutionUnavailable("spec_identity_changed")
+        self.verify(ids)
+
+    def checkpoint_index(self, root):
+        """Post-write metadata probe. Never use the earlier view alone as evidence."""
+        seal = self.admission_seal
+        if (self._service.memory_root == root and seal is not None and seal.precise
+                and self._service._monotonic() - seal.captured_at < 600
+                and self._service._probe_admission_seal(seal, base=self._base_seal) is not None):
+            return seal.current
+        return None
+
     def verify(self, ids):
         paths = {folder / "spec.md" for spec_id in ids
                  for match in (self._service._matches_from_index, self._service._declared_matches_from_index)
@@ -287,7 +320,8 @@ class SpecResolutionSnapshot:
             self._service._matches_from_index(self._catalog, spec_id))
 
 
-async def spec_resolution_view(specs: Any, *, ids=(), admission=False, join=True, tag_view=None, read_tags=None) -> Any:
+async def spec_resolution_view(specs: Any, *, ids=(), admission=False, join=True, tag_view=None, read_tags=None,
+                               assignment_id=None) -> Any:
     """Coalesce overlapping tree captures with at most 16 admitted callers.
 
     A caller that grants something durable passes join=False: its view then never comes
@@ -320,6 +354,7 @@ async def spec_resolution_view(specs: Any, *, ids=(), admission=False, join=True
         joined = time.monotonic()
         batch, owner = specs._request_capture(strict=strict, admission=admission, join=join)
         if owner:
+            batch.assignment_id = assignment_id
             async def drive():
                 if not batch.ready.done():
                     await asyncio.shield(asyncio.wrap_future(batch.ready))
@@ -433,6 +468,7 @@ class SpecsSubsystem:
         self._status_card_metadata_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._identity_cache = {}
         self._work_observation_cache = {}
+        self._observed_declarations = {}
         self._capture_lock = threading.Lock()
         self._active_capture = self._pending_capture = None
         self._capture_waiters = 0
@@ -693,6 +729,109 @@ class SpecsSubsystem:
                 "uncertain_work_goals": self._uncertain_work_goals(candidates, errors),
                 **self._scan_goal_candidates(now)}
 
+    def observation_guard(self):
+        """Metadata only. Changed goal sources require the ordinary membership pass."""
+        if self.memory_root is None:
+            return None
+        root = self.memory_root / "epics"
+        goals = {}
+        try:
+            if root.exists():
+                with _bounded_directory(root) as fd:
+                    for name in os.listdir(fd):
+                        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        goals[name] = _folder_stamp(st)
+                        if stat.S_ISDIR(st.st_mode):
+                            goals[name, "epic.md"] = self._identity_fingerprint(root / name / "epic.md")
+            return _input_token(self._capture_statuses_input()), goals
+        except SOURCE_READ_ERRORS:
+            return None
+
+    def observation_declarations(self):
+        """Only fresh full-scan parses. Do not pin the previous cache of complete item facts."""
+        return {folder: (stamp[0], candidate["spec_id"], candidate["document_revisions"]["spec.md"])
+                for folder, (stamp, candidate) in self._work_observation_cache.items()}
+
+    def _observation_paths(self, ids, cache):
+        """Check actual membership twice. Only changed or unknown declarations need parsing."""
+        matches = {}
+        aliases = {alias for spec in ids for alias in self._spec_id_aliases(spec)}
+        stamps = {}
+        for bucket in self._spawn_work_dirs():
+            if not bucket.exists():
+                continue
+            with _bounded_directory(bucket) as fd:
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if name.startswith(("_", ".")) or _is_spec_sync_conflict(name):
+                            continue
+                        if entry.is_symlink():
+                            return None
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        folder = bucket / name
+                        path = folder / "spec.md"
+                        try:
+                            st = os.stat(name + "/spec.md", dir_fd=fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            token = None
+                        else:
+                            token = self._opened_fingerprint(path, st)
+                        stamps[folder] = token
+                        prior = cache.get(folder)
+                        if (prior and token and token == prior[0]
+                                and token[-1] % 1_000_000_000):
+                            identity = prior[1]
+                        else:
+                            with _bounded_directory(folder, parent_fd=fd) as directory:
+                                captured = self._read_identity_input(path, directory_fd=directory)
+                            if captured[0] != token:
+                                return None
+                            identity = _parse_identity_bytes(path, captured[1]).get("id")
+                        if identity not in ids and isinstance(identity, str) and aliases.intersection(
+                                self._spec_id_aliases(identity)):
+                            return None
+                        if identity in ids:
+                            if identity in matches:
+                                return None
+                            matches[identity] = folder
+        return stamps, matches
+
+    def scan_work_items(self, ids, memo, view=None):
+        """Read current pairs without publishing partial entries into the shared scan cache."""
+        cache, guard = memo
+        now = time.time()
+        try:
+            if guard is None or guard != self.observation_guard():
+                return None
+            reuse = (isinstance(view, SpecResolutionSnapshot) and view._service is self
+                     and view.admission_seal is not None and view.admission_seal.precise)
+            first = view.observation_paths(ids) if reuse else self._observation_paths(ids, cache)
+            if not first or first[1].keys() != ids:
+                return None
+            candidates = {}
+            for spec, folder in first[1].items():
+                with _bounded_directory(folder) as fd:
+                    if any(_is_spec_sync_conflict(n) and n.startswith(("spec.", "summary."))
+                           for n in os.listdir(fd)):
+                        return None
+                    fingerprint, candidate = self._cached_work_candidate(
+                        folder, folder.parent.name, now, {}, directory_fd=fd)
+                if (fingerprint[0] != first[0][folder] or candidate["spec_id"] != spec
+                        or candidate["quality"] != "fresh"):
+                    return None
+                candidates[spec] = [candidate]
+            if reuse:
+                view.recheck_assignment(ids)
+            elif first != self._observation_paths(ids, cache):
+                return None
+            if guard != self.observation_guard():
+                return None
+            return {"available": True, "scanned_at": now, "candidates": candidates, "errors": {}}
+        except SOURCE_READ_ERRORS + (TypeError, KeyError):
+            return None
+
     def _cached_work_candidate(self, folder, status, now, prior_cache, *, directory_fd=None):
         paths = (folder / "spec.md", folder / "summary.md")
         fingerprint = tuple(self._identity_fingerprint(path, directory_fd=directory_fd) for path in paths)
@@ -941,7 +1080,12 @@ class SpecsSubsystem:
                     manifest[status_dir] = ()
                 with _bounded_directory(status_dir) as status_fd:
                     for child in status_dir.iterdir():
-                        if _is_spec_sync_conflict(child) or child.is_symlink() or not child.is_dir():
+                        if _is_spec_sync_conflict(child):
+                            continue
+                        # Classify once on the open parent. Never follow a
+                        # symlink, even when a directory is being replaced.
+                        mode = os.stat(child.name, dir_fd=status_fd, follow_symlinks=False).st_mode
+                        if not stat.S_ISDIR(mode):
                             continue
                         members.add(child.name)
                         path = child / "spec.md"
@@ -961,10 +1105,15 @@ class SpecsSubsystem:
                             digest = token[1]
                             prior = self._identity_cache.get(path)
                             parsed = _PARSED_IDENTITIES.get(path)
+                            observed = self._observed_declarations.get(child) if manifest is not None else None
                             if prior is not None and prior[3] == digest:
                                 declared_id, has_id = prior[1:3]
                             elif parsed is not None and parsed[0] == digest:
                                 declared_id, has_id = parsed[1:]
+                            elif (observed and digest and observed[2] == digest.hex() and b"\r" not in content):
+                                # Same YAML parser, byte for byte. Keep both strict reads
+                                # and membership checks. CR handling differs between readers.
+                                declared_id, has_id = observed[1], True
                             else:
                                 front = _parse_identity_bytes(path, content)
                                 has_id = bool(front.get("id"))
@@ -1218,6 +1367,8 @@ class SpecsSubsystem:
                     batch.probing = (not batch.strict and seal is not None and seal.precise
                                      and self._monotonic() - seal.captured_at < 600)
                 view = self._probe_admission_seal(seal) if batch.probing else None
+                if view is None and batch.probing and batch.assignment_id:
+                    view = self._changed_assignment_view(seal, batch.assignment_id)
                 if view is None:
                     with self._capture_lock:
                         batch.probing = False
@@ -1233,7 +1384,34 @@ class SpecsSubsystem:
                     batch.result.set_exception(failure)
                 self._advance_capture()
 
-    def _probe_admission_seal(self, seal):
+    def _changed_assignment_view(self, seal, spec_id):
+        """One changed body, identical declaration. Never extend or replace the shared seal."""
+        owners = seal.tree.owners.get(spec_id, ())
+        if len(owners) != 1:
+            return None
+        _, folder = owners[0]
+        path = folder / "spec.md"
+        try:
+            first = self._read_identity_input(path)
+            if (not first[0] or first[0] == seal.current.inputs[path][0]
+                    or _parse_identity_bytes(path, first[1]).get("id") != spec_id):
+                return None
+            # Keep every alias, member and bucket fixed. Recheck the entry
+            # names even when a directory timestamp repeats after replacement.
+            folders = dict(seal.folders)
+            bucket = folders[folder.parent] = dict(folders[folder.parent])
+            bucket[folder.name] = (bucket[folder.name][0], first[0], None)
+            current = copy.copy(seal.current)
+            current.inputs = MappingProxyType({**current.inputs, path: _input_token(first)})
+            updated = seal._replace(current=current, folders=MappingProxyType(folders))
+            view = self._probe_admission_seal(updated, base=seal)
+            if view is not None:
+                view._verified_input(path)
+            return view
+        except SOURCE_READ_ERRORS:
+            return None
+
+    def _probe_admission_seal(self, seal, *, base=None):
         try:
             with _bounded_directory(self.memory_root / "work"):
                 config = self._capture_statuses_input()
@@ -1244,8 +1422,10 @@ class SpecsSubsystem:
                     self._probe_folders(self._work_dirs(statuses=statuses), seal.folders)
                 match = (_input_token(self._capture_statuses_input()) == seal.status_token
                          and not set(self._work_dirs(statuses=[])).difference(seal.folders))
-            if match and self._admission_seal is seal:
-                return self._view_from_seal(seal)
+            if match and self._admission_seal is (base or seal):
+                view = self._view_from_seal(seal)
+                view._base_seal = base or seal
+                return view
         except SOURCE_READ_ERRORS:
             return None
 

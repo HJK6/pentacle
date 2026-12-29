@@ -36,6 +36,55 @@ for line in sys.stdin:
 """
 
 
+@pytest.mark.parametrize("local_first", [True, False])
+def test_child_retains_both_nested_barriers(tmp_path, local_first):
+    from contextlib import AsyncExitStack
+    from thread_public_transport import ACTIVE_FDS, dispatch_barrier
+
+    store = tmp_path / "sessions.db"
+    claim = {"stream_id": "localhost:lead", "request_id": "nested"}
+    guard = Path(__file__).resolve().parents[1] / "thread_public_send_guard.py"
+
+    async def prove():
+        initial = ACTIVE_FDS.get()
+        async with AsyncExitStack() as outer:
+            if local_first:
+                local = await outer.enter_async_context(local_barrier(store, claim))
+            else:
+                directory = outer.enter_context(dispatch_barrier(store))
+            inherited = ACTIVE_FDS.get()
+            async with AsyncExitStack() as inner:
+                if local_first:
+                    directory = inner.enter_context(dispatch_barrier(store))
+                else:
+                    local = await inner.enter_async_context(local_barrier(store, claim))
+                stat = os.fstat(local)
+                identity = stat.st_dev, stat.st_ino
+                fds = ACTIVE_FDS.get()
+                child = subprocess.Popen(
+                    [sys.executable, guard, ",".join(map(str, fds)), "10",
+                     sys.executable, "-c", "import sys; sys.stdin.read()"],
+                    pass_fds=fds, stdin=subprocess.PIPE)
+            restored = ACTIVE_FDS.get()
+        try:
+            assert restored == inherited and ACTIVE_FDS.get() == initial
+            with pytest.raises(BlockingIOError):
+                with dispatch_barrier(store, exclusive=True):
+                    pytest.fail("child lost the directory lock")
+            with pytest.raises(ValueError, match="thread_public_append_fence_busy"):
+                async with local_barrier(store, claim, create=False, expected=identity, timeout=0):
+                    pytest.fail("child lost the request lock")
+        finally:
+            child.stdin.close()
+            assert child.wait(timeout=15) == 0
+        with dispatch_barrier(store, exclusive=True) as released:
+            assert released == directory
+        async with local_barrier(store, claim, create=False, expected=identity, timeout=0):
+            pass
+
+    asyncio.run(prove())
+
+
 def test_recovery_waits_for_orphan_before_no_late_input(tmp_path):
     claim = {"stream_id": "localhost:lead", "request_id": "guard-test"}
     root = tmp_path / "thread-public-transport-locks"

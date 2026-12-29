@@ -425,11 +425,11 @@ class UIVerbs:
             raise VerbError("invalid_stream_id", "host and session_name are required")
         if action == "unassign":
             # Only the work assignment ends; authority tags are untouched.
-            if await self.store.fetch_session(host, name) is None:
+            source = await self.store.fetch_session(host, name)
+            if source is None:
                 raise VerbError("session_not_found", "session does not exist", stream_id=f"{host}:{name}")
-            available = await self.sessions.refresh_attendance()
+            available = await self.sessions.refresh_attendance(source=source)
             async with self.sessions._graph_lock:
-                source = await self.store.fetch_session(host, name)
                 updated = await self.store.update_session(
                     host, name, expected_spec_source=spec_binding_source(source), attendance_gate="unassign", attendance_available=available,
                     assigned_spec_id=UNASSIGNED,
@@ -453,7 +453,8 @@ class UIVerbs:
         # One tree walk, in a worker thread, serves every comparison below. An unchanged tree
         # is not read again; the named items always are.
         named = (spec_id, *normalize_spec_ids(source.get("spec_ids"), source.get("spec_id")))
-        view = await spec_resolution_view(self._spec_catalog, ids=named, admission=True, join=False)
+        view = await spec_resolution_view(self._spec_catalog, ids=named, admission=True, join=False,
+                                          assignment_id=spec_id if action in {"assign", "detach"} else None)
         resolver = getattr(view, "resolution_for", resolver)
         resolution = resolver(spec_id)
         if resolution != "resolved":
@@ -572,7 +573,14 @@ class UIVerbs:
                 except QaError as exc:
                     raise VerbError(exc.code, str(exc), **exc.extra) from exc
 
-        available = await self.sessions.refresh_attendance() if action in {"assign", "detach"} else True
+        available = await self.sessions.refresh_attendance(
+            source=source, target=spec_id, view=view) if action in {"assign", "detach"} else True
+        # Recheck even if a failed probe sent attendance down the full path.
+        if action in {"assign", "detach"} and hasattr(view, "recheck_assignment"):
+            if not isinstance(available, frozenset):
+                await asyncio.to_thread(view.recheck_assignment, named)
+            else:
+                await asyncio.to_thread(view.verify, named)
         async with self.sessions._graph_lock:
             updated = await self.store.update_session(
                 host,
@@ -602,7 +610,7 @@ class UIVerbs:
             "session": updated,
         }
         if action == "assign":
-            checkpoint = await self.spawnctl.work_checkpoint_warning(msg, stream_id)
+            checkpoint = await self.spawnctl.work_checkpoint_warning(msg, stream_id, view)
             if checkpoint is not None:
                 reply["work_checkpoint"] = checkpoint  # a warning, never a refusal (FD GO)
         return reply

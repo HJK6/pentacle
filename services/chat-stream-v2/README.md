@@ -120,6 +120,8 @@ For delivered handoffs, startup and the bounded recurring spawn pass resume
 unfinished custody from the original delivery receipt. No new worker or
 configuration is required. See [handoff delivery and recovery](../../docs/handoff_delivery.md)
 for exact-generation checks, manual stops and the separate host-transfer limit.
+After a lost reply, a retired protected assistant can repeat its original
+handoff request and key even if the service supplied the objective.
 
 Cancelled remote spawns retain exact cleanup ownership until creation commands
 are terminal and the pane is absent. See [remote creation cleanup](docs/remote-creation-cleanup.md)
@@ -135,6 +137,23 @@ size, mtime and ctime of `spec.md` and `summary.md`; conflict markers are checke
 each scan, and removed folders leave the cache. Missing/ambiguous observations
 retain the existing 300-second settle default (`WORK_INDEX_SETTLE_S`). Sweep
 duration is logged as `work index phase=worktree_sweep duration_s=...`.
+
+After a successful sweep, assignment, detachment, unassignment, role changes
+and closure can read the affected spec and summary pairs while another sweep
+runs. These reads check current folder membership and identity, including
+explicit grants and unresolved close obligations. Admission and the reply
+checkpoint still verify the named documents. A changed spec can require a
+strict identity capture. Missing, conflicting, unsettled or ambiguous input
+and changed goals require the ordinary full refresh. If the writer rejects
+that refresh as stale, the command stops with `work_observation_changed`.
+The next request or scheduled scan can refresh the index once the clock
+catches up.
+
+Each accepted item read advances only its own observation clock. The writer
+orders reads by their start sequence. A late sweep skips newer items and
+requests another pass. Boot disables reuse until a complete scan succeeds.
+To roll back, restore the previous daemon with its database intact and verify
+one successful full sweep before relying on observations.
 
 ## Periodic maintenance
 
@@ -575,7 +594,7 @@ keeps an admitted failure `indeterminate`; the review raises its own check.
 The authenticated current primary front desk may also list, get, pause and delete
 rules whose creators are proved by the daemon's primary FD binding history,
 including open predecessors and earlier seat generations. This is a retirement
-exception: update, resume, run and one-shot access retain their existing scope.
+exception. It does not authorize updates, resume, manual runs or one-shot access.
 Creator identity, template and already-materialised occurrences remain unchanged.
 Parent mode alone never makes a rule eligible. Other named assistants are excluded.
 The exception requires the exact open, unretired bound generation and an enabled
@@ -587,7 +606,7 @@ delete after a lost successful response returns the usual `not_found`. Retiremen
 prevents future materialisation across recovery; it does not cancel an occurrence
 that was already materialised.
 
-The same bound primary FD may also switch and pause any other creator's rule,
+The bound primary FD can also switch, pause or resume another creator's rule,
 including rules from closed seats, services and the operator (the override path).
 The proof is the retirement proof above with no legacy-grant fallback, read at
 lookup and again inside the `BEGIN IMMEDIATE` write under the FD fence; losing it
@@ -595,7 +614,7 @@ at either point returns `not_found` and writes nothing.
 
 - `list` returns every rule to that FD. `get` of a foreign rule omits
   `initial_prompt_b64` and keeps `prompt_preview`. Own and alias rules keep the
-  full projection. Resume, delete and run on a foreign rule stay `not_found`.
+  full projection. Delete and run on a foreign rule stay `not_found`.
 - `update` on a foreign or alias rule takes only `provider`, `account`, `model`,
   `reason` (1–500 characters after scrubbing), `expected_generation` and the
   transport identity, token and request id; any other key, or a missing reason,
@@ -615,9 +634,12 @@ at either point returns `not_found` and writes nothing.
   fire time it is current while a configured, enabled, open and unretired
   primary FD exists, whichever stream or generation now holds the binding;
   otherwise the occurrence fails `stale_owner_generation` with no spawn.
-- `pause` on a foreign rule needs a reason. Pausing an already-paused rule with a
-  new request id records an audited no-op and leaves the row unchanged. Alias
-  rules keep the retirement path above, with no reason and no override receipt.
+- `pause` and `resume` on a foreign rule require a reason of 1–500 characters
+  after scrubbing. Resuming schedules the first occurrence strictly after the
+  transaction time. Paused intervals produce no runs and no missed counts.
+  Repeating the current state with a new request id records an audited no-op
+  and leaves the next occurrence unchanged. For an earlier desk's rule,
+  `pause` keeps the retirement path above. Resuming requires the override.
 - Each override always compares and sets against the generation it read and
   writes one `schedule.recurring.fd_override` `row_committed` receipt in the same
   transaction: actor, binding, actor generation, creator, scrubbed reason,

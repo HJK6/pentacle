@@ -94,3 +94,21 @@ def wait_check_main(argv):
 def lane_state_main(argv):
     return _main(argv, command="agent-orch work lane-state", field="lane_id", lookup=get_lane_state,
                  ok_type="work.lane.state.ok")
+
+
+def edit_check_main(argv):
+    """Private hook transport. Require the current seat, even on loopback."""
+    import sys
+    from .role_baseline import resolve_memory_repo_path
+    from .send_boundary import defer_stream_token, seat_only_config
+
+    config = seat_only_config(load_config())
+    if argv == ["--memory-root"]:
+        print(resolve_memory_repo_path(config) or "")
+        return 0
+    fields = json.load(sys.stdin)
+    payload = defer_stream_token({"type": "work.edit.check", "request_id": str(uuid.uuid4()),
+        "route": fields["route"], "trees": fields["trees"], "cause": fields.get("cause")}, require=True)
+    answer = asyncio.run(wsclient._one_shot_rpc(config, payload, prefix="work.edit.check", timeout=2))
+    print(json.dumps(answer))
+    return 0 if answer.get("type") == "work.edit.check.ok" else 1

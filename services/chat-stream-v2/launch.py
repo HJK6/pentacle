@@ -90,29 +90,32 @@ def _wsl_interop_export() -> str:
             '[ -n "$interop" ] && export WSL_INTEROP="$interop"; exec ')
 
 
-def _claude_seat_settings(python: str, service_file: str) -> str:
-    """Settings of managed Claude seats, with the command guard installed beside `service_file`.
+def _claude_seat_settings(*, account, peer_helper, no_connectors, route, memory_root):
+    """Use the seat host's helper release. A missing hook exits 1 and never blocks."""
+    helper = peer_helper if isinstance(peer_helper, dict) else {}
+    python, script = helper.get("python"), helper.get("script")
+    if not all(isinstance(p, str) and os.path.isabs(p) and Path(p).name for p in (python, script)):
+        python, script = sys.executable, str(Path(__file__).resolve())
+        if route == "peer":
+            route = "account" if account else "bare"
 
-    The first line of the guard says what it refuses. A hook error or a timeout
-    lets the command run. A missing script (moved checkout, rollback) exits 1,
-    which never blocks."""
-    guard = shlex.quote(str(Path(service_file).with_name("tools") / "search_root_guard.py"))
-    return json.dumps({
-        "forceLoginMethod": "claudeai", "apiKeyHelper": "", "autoMemoryEnabled": False,
-        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 5, "command":
-            f"test -f {guard} && exec {shlex.quote(python)} -I {guard}"}]}]},
-    }, separators=(",", ":"))
+    def hook(matcher, filename, *args):
+        path = str(Path(script).with_name("tools") / filename)
+        quoted = shlex.quote(path)
+        # Python exits 2 on an unreadable file. Claude treats that as an explicit refusal.
+        command = f"test -f {quoted} && test -r {quoted} && exec " + shlex.join([python, "-I", path, *args])
+        return {"matcher": matcher, "hooks": [{"type": "command", "timeout": 5, "command": command}]}
 
+    entries = []
+    settings = {"hooks": {"PreToolUse": entries}}
+    if account:
+        settings.update(forceLoginMethod="claudeai", apiKeyHelper="", autoMemoryEnabled=False)
+        entries.append(hook("Bash", "search_root_guard.py"))
+    if no_connectors:
+        settings.update(NO_CONNECTORS_SETTING)
+    entries.append(hook("Edit|Write|NotebookEdit", "edit_gate.py", route, str(memory_root or "")))
+    return json.dumps(settings, separators=(",", ":"))
 
-CLAUDE_SEAT_SETTINGS = _claude_seat_settings(sys.executable, str(Path(__file__).resolve()))
-
-
-def _peer_seat_settings(helper: Any) -> str:
-    """The same settings with the account helper's Python and release folder on the seat's own machine."""
-    paths = [helper.get(key) for key in ("python", "script")] if isinstance(helper, dict) else [None]
-    if not all(isinstance(path, str) and os.path.isabs(path) and Path(path).name for path in paths):
-        return CLAUDE_SEAT_SETTINGS
-    return _claude_seat_settings(*paths)
 
 #: Operator-question policy injected as a launch-level developer_instructions
 #: override (ranks above AGENTS.md). The portable public default routes operator
@@ -508,13 +511,13 @@ def _claude_command(
     resume: bool = False,
     launch_cwd: str | None = None,
     no_connectors: bool = False,
-    own_settings: bool = True,
+    settings: str,
+    account: bool,
 ) -> str:
     """The claude launch shell command (v1 session.py:1417). `launch_model`/
     `launch_effort` are the flags v1 passes ONLY when the client explicitly asked
     for them; a profile-default spawn passes none and the CLI uses its own default
-    (which the profile is defined to match). `own_settings=False` leaves the
-    `--no-connectors` setting to the caller, which passes its own `--settings`."""
+    (which the profile is defined to match)."""
     claude_bin = _resolve_local_executable(_shell_executable(machine.claude_bin))
     model_flag = f"--model {shlex.quote(launch_model)} " if launch_model else ""
     effort_flag = f"--effort {shlex.quote(launch_effort)} " if launch_effort else ""
@@ -530,14 +533,13 @@ def _claude_command(
             f"{shlex.quote(NO_CONNECTORS_DISALLOWED_TOOLS)} "
             f"--strict-mcp-config --mcp-config {shlex.quote(NO_CONNECTORS_MCP_CONFIG)}"
         )
-        if own_settings:
-            settings = json.dumps(NO_CONNECTORS_SETTING, separators=(",", ":"))
-            disallowed_tools += f" --settings {shlex.quote(settings)}"
+    sources = "--setting-sources user " if account else ""
     return (
         f"cd {shlex.quote(launch_cwd or machine.cwd)} && "
         f"{agent_orch_path_export(machine, provider_bin=claude_bin)}"
         f"{stream_env_assignments(machine, tmux_session, stream_token_file)} "
         f"{env_lock}exec {shlex.quote(claude_bin)} "
+        f"{sources}--settings {shlex.quote(settings)} "
         f"--dangerously-skip-permissions "
         f"--permission-mode bypassPermissions "
         f"--disallowed-tools {disallowed_tools} "
@@ -727,7 +729,9 @@ def build_launch(
     cursor_resume: dict | None = None,
     peer_helper: Any = None,
     no_connectors: bool = False,
-    own_settings: bool = True,
+    memory_root: Path | None = None,
+    handoff: bool = False,
+    _account: bool = False,
 ) -> LaunchPlan:
     """Turn a RESOLVED (provider, model, effort) tuple into the exact launch v1
     emits. `launch_model`/`launch_effort` are None for a profile-default spawn
@@ -756,16 +760,8 @@ def build_launch(
             launch_model=launch_model, launch_effort=launch_effort, operator_facing=operator_facing,
             initial_prompt_file=initial_prompt_file, resume_session_id=resume_session_id,
             resume_jsonl_path=resume_jsonl_path, resume_cwd=resume_cwd, cwd=cwd,
-            no_connectors=no_connectors, own_settings=False)
-        if provider == "claude":
-            # Keep the curated common settings and instructions; project/local
-            # authentication helpers cannot override the selected subscription.
-            settings = _peer_seat_settings(peer_helper)
-            if no_connectors:
-                settings = json.dumps({**json.loads(settings), **NO_CONNECTORS_SETTING}, separators=(",", ":"))
-            marker = f"exec {shlex.quote(_resolve_local_executable(account_binding.executable))} "
-            plan = replace(plan, command=plan.command.replace(marker, marker +
-                "--setting-sources user --settings " + shlex.quote(settings) + " ", 1))
+            no_connectors=no_connectors, peer_helper=peer_helper, memory_root=memory_root,
+            handoff=handoff, _account=True)
         # The target shell expands only allowlisted names, then execs a clean
         # non-login shell. API/WIF/cloud/token/endpoint overrides cannot leak in.
         passthrough = " ".join(f'{key}="${{{key}-}}"' for key in sorted(ENV_ALLOWLIST - {"PENTACLE_AUTH_CLAUDE_BIN"}))
@@ -791,13 +787,18 @@ def build_launch(
             logging.getLogger(__name__).warning("Ignoring Claude cwd %s: folder trust is not established", cwd)
             cwd = None
         effective_cwd = resume_cwd or cwd or machine.cwd
+        route = ("handoff" if handoff else "resume" if resume_session_id else
+                 "no-connectors" if no_connectors else "peer" if peer_helper else
+                 "account" if _account else "bare")
+        settings = _claude_seat_settings(account=_account, peer_helper=peer_helper,
+            no_connectors=no_connectors, route=route, memory_root=memory_root)
         command = _claude_command(
             machine, tmux_session, session_id, stream_token_file,
             launch_model=launch_model, launch_effort=launch_effort,
             operator_facing=operator_facing,
             resume=resume_session_id is not None,
             launch_cwd=effective_cwd,
-            no_connectors=no_connectors, own_settings=own_settings,
+            no_connectors=no_connectors, settings=settings, account=_account,
         )
         jsonl_path = (
             resume_jsonl_path

@@ -197,7 +197,8 @@ _streams: tuple[ManagedStream, ManagedStream] | None = None
 def _hourly_filter(record: logging.LogRecord) -> bool:
     try:
         return record.getMessage().startswith(
-            ("store_call_top", "store_read_top", "send_latency", "send_pending", "send_start", "send_attempt", "ingest_pass_summary"))
+            ("store_call_top", "store_read_top", "send_latency", "send_pending", "send_start", "send_attempt",
+             "ingest_pass_summary", "edit_gate "))
     except Exception:
         return False
 
@@ -229,7 +230,7 @@ def install(env: Mapping[str, str] | None = None) -> None:
     handler.setFormatter(UTCFormatter("%(asctime)s.%(msecs)03dZ %(levelname)s %(name)s %(message)s",
                                       datefmt="%Y-%m-%dT%H:%M:%S"))
     handler.addFilter(_hourly_filter)
-    for name in ("store", "ingest"):
+    for name in ("store", "ingest", "edit_gate"):
         logging.getLogger("chat_streamd_v2." + name).addHandler(handler)
     _streams = stdout, stderr
     sys.stdout, sys.stderr = _streams

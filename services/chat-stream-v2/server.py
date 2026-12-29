@@ -1022,6 +1022,7 @@ class Server:
             store.on_home_started = self._home_started
         self.sessions = sessions
         self.spawnctl = spawnctl
+        self.edit_gate = None
         self.token_telemetry = token_telemetry or getattr(spawnctl, "token_telemetry", None)
         self.comms = comms
         # Attached by main after the durable store is available.  Keeping it
@@ -3416,6 +3417,13 @@ class Server:
         if not begun:
             for frame in frames:
                 refused_before_input(frame)
+        if (verb == "thread_ledger.thread.list" and frames and frames[0].get("type") == verb + ".ok"
+                and frames[0].get("view") == "open_attention" and self._thread_labels_enabled(websocket)
+                and "assistant.thread_origins.changed" not in self._client_exclude_event_types.get(websocket, ())
+                and self.thread_ledger.composite is self.assistant_composite
+                and callable(getattr(self.assistant_composite, "notify_thread_origins_changed", None))
+                and callable(getattr(self.assistant_composite, "broadcast", None))):
+            frames[0]["thread_list_changes_v1"] = True
         if (websocket in self._client_send_locks and verb == "thread_ledger.assistant.home.history"
                 and frames and frames[0].get("type") == "thread_ledger.assistant.home.history.ok"):
             self._client_home_history.add(websocket)
@@ -6508,6 +6516,7 @@ class Server:
                 "source_confirmed": stored_answer.get("source") == answer_source}
 
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
+        from work_lane_members import WorkTitleTooLong
         from store_work_lanes import (LaneIconRefused, WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
                                       WorkLaneMemberInUse, WorkLanePauseRefused, WorkLaneLeadAlreadyBound)
         composite = self._composite_for_message(msg)
@@ -6551,7 +6560,7 @@ class Server:
             raise VerbError(exc.code, str(exc), other_lane_id=exc.other_lane_id) from exc
         except LaneIconRefused as exc:
             raise VerbError(exc.code, str(exc), suggestions=exc.suggestions) from exc
-        except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse) as exc:
+        except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse, WorkTitleTooLong) as exc:
             raise VerbError(exc.code, str(exc)) from exc
         except ValueError as exc:
             raise VerbError(str(exc), str(exc)) from exc
@@ -7262,6 +7271,7 @@ class Server:
         sent_frame = False
         sent_chunks = False
         origins_incomplete = False
+        request_started = _monotonic()
         timing = RequestTiming()
         pages = events = wire_bytes = 0
         frame_s = 0.0
@@ -7381,6 +7391,7 @@ class Server:
             log.info("wire_history_timing %s", json.dumps({
                 "request_hash": request_hash, "client_kind": client_kind, "pages": pages,
                 "events": events, "bytes": wire_bytes, "frame_ms": round(frame_s * 1000, 3),
+                "elapsed_ms": round((_monotonic() - request_started) * 1000, 3),
                 **timing.fields(),
             }, separators=(",", ":")))
 
@@ -7443,6 +7454,7 @@ class Server:
         stats = {
             "unsupported_in_v2": self._unsupported_stats_snapshot(),
             "seat_tokens": self.token_telemetry.snapshot(),
+            "edit_gate": dict(self.edit_gate.counts) if self.edit_gate else {},
             "admission": self._admission_snapshot(),
         }
         boot_queue_depths = getattr(self.spawnctl, "boot_queue_depths", None)

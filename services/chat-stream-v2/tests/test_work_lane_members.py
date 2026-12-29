@@ -84,3 +84,51 @@ def test_server_set_members_checks_only_new_catalog_members(tmp_path):
             await server._on_assistant_operation(message)
         assert error.value.code == "work_lane_members_unchanged"
     run(body)
+
+
+def test_lane_title_limit_on_adoption():
+    from test_work_lanes import run
+
+    async def body(env):
+        with pytest.raises(ValueError, match="shorter lane name.*20"):
+            await env.adopt(title="a" * 21, state="paused", owner="operator")
+        lane = (await env.adopt(key="stream:b", title="é" * 20, state="paused", owner="operator"))["lane"]
+        assert lane["title"] == "é" * 20
+    run(body)
+
+
+def test_lane_title_limit_on_rename_preserves_legacy_names():
+    from main import assemble_server, assemble_sessions
+    from sessions import VerbError
+    from test_work_lanes import ASSISTANT, FD, run
+
+    async def body(env):
+        lane = (await env.adopt(state="paused", owner="operator"))["lane"]
+        lid = lane["lane_id"]
+        legacy = "An existing long lane name"
+
+        def seed(conn):
+            conn.execute("UPDATE v2_assistant_composite_lanes SET title=? WHERE lane_id=?", (legacy, lid))
+            conn.commit()
+        await env.store.submit(seed)
+        for version, payload in enumerate([{"summary": "First"}, {"title": legacy, "summary": "Second"}], 1):
+            result = await env.op("set_text", payload, lane=lid, version=version)
+            assert result["lane"]["title"] == legacy
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
+        await sessions.refresh()
+        server = assemble_server(store=env.store, sessions=sessions, local_host="fixture-root")
+        server.assistant_composite = env.composite
+        message = {"type": "assistant.operation", "request_id": "rename", "composite_stream_id": ASSISTANT,
+                   "dispatch_id": "none", "operation": "work_lane.set_text", "lane_id": lid,
+                   "expected_lane_version": 3, "payload": {"title": "a" * 21, "summary": "No partial save"},
+                   "_auth_context": {"token_verified": True, "stream_id": FD, "session_generation": env.gen}}
+        before = await env.store.get_work_lane(lid)
+        with pytest.raises(VerbError, match="shorter lane name.*20") as error:
+            await server._on_assistant_operation(message)
+        assert error.value.code == "work_lane_title_too_long"
+        assert await env.store.get_work_lane(lid) == before
+        renamed = await env.op("set_text", {"title": "b" * 20}, lane=lid, version=3)
+        assert renamed["lane"]["title"] == "b" * 20
+        with pytest.raises(ValueError, match="shorter lane name"):
+            await env.op("set_text", {"title": legacy}, lane=lid, version=4)
+    run(body)

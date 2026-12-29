@@ -16,7 +16,8 @@ files in mode 0600. No directory is created implicitly. Malformed configuration
 fails startup; missing/insecure files leave monitoring unavailable while existing
 daemon work continues. With neither setting, only local diagnostics run.
 
-`loop_watchdog.py` owns a single publisher thread and a one-second MAIN pulse.
+`loop_watchdog.py` owns one publisher thread and a 200 ms MAIN pulse. The
+publisher still exchanges progress once per second.
 The Store's enqueue/start/finish hooks update counters and a queue-capped deque
 in O(1), without SQL, file I/O, logging, payload inspection or history scans. The
 publisher takes coherent snapshots and atomically replaces the progress file
@@ -36,6 +37,22 @@ payload, identity-bearing path, command, credential or contact information.
 `read_json`, `validate_snapshot`, and `cause_at` expose the strict portable wire
 contract. Invalid/future/negative/impossible progress is unavailable, not healthy.
 Monotonic timestamps are host-local and must not become persisted wall-clock ages.
+
+## Local loop samples
+
+By default, after more than one second without a pulse, that publisher
+samples the loop thread once. The local `loop_stall_sample` log entry includes
+up to 20 frames, innermost first, each with only a file basename, line number
+and function name. Names are bounded and the JSON stays under 4096 bytes.
+No source text, arguments or local values are collected. The sample does
+not enter the progress file or trigger an alert.
+
+The first returning pulse ends the measurement. If the loop is still silent at
+five seconds, the publisher emits once with `recovered=false` and the duration
+so far. `silence_ms` starts at the last pulse. `process_cpu_ms` covers the
+whole process over that interval. Wall time minus CPU time cannot measure
+disk wait. Entries are at least 30 seconds apart per publisher. Capture is
+best effort when the Python runtime or publisher itself cannot run.
 
 ## Independent checker contract
 
@@ -133,8 +150,9 @@ callable's `__qualname__` reduced to `[A-Za-z0-9._:-]` and 96 characters, or
   made by that alert task log but never alert.
 
 Lines and alerts carry safe names and numbers only. The caller is captured
-at admission. Worker instrumentation runs after the call's outcome is captured,
-inside one guard; a worker instrumentation failure is counted and dropped.
+at admission. Phase clocks run inside the call and tolerate missing measurements. The
+worker emits the record after capturing the outcome and counts failures
+without changing the result.
 
 Portable focused checks are `tests/test_loop_stall_guard.py`, the existing
 logging/adapter/core suites and held-component process tests. Required installed
@@ -147,3 +165,29 @@ Source tests and isolated sink receipts do not establish live SMS protection.
 Rollback disables only this integration and reverts its instrumentation while
 preserving episode evidence and the existing alert policy. No auto-kill,
 auto-restart, stack collection or new messaging authority is introduced.
+
+### Slow history pages
+
+For `Store.fetch_wire_history_page` on the history worker, the existing
+`store_call_slow` line can include `history_phase_ms`. All fields are
+milliseconds. Missing measurements are unknown.
+
+- `thread_cpu` and `process_cpu` measure CPU during that worker call after
+  dequeue. Process CPU includes all threads and can exceed elapsed time.
+  Low reader CPU with high process CPU suggests competing work. Low CPU on
+  both is consistent with waiting. Neither observation proves a specific
+  interpreter, disk or lock delay.
+- `lifecycle`, `rows`, `lookup` and `projection_inclusive` measure elapsed
+  time checking the session, reading the page, selecting the delivery lookup
+  and projecting events. Connection and transaction work can fall outside
+  those intervals.
+- `delivery_rebuild` is **inside** projection. Count it only once. It covers
+  an attempted rebuild even if the lookup falls back to legacy SQL. Later
+  pages can keep using that fallback without another rebuild.
+
+A page delayed only in the queue emits no slow line. Check preceding calls
+on the same serial reader for work that held it. The existing
+`wire_history_timing` line includes `elapsed_ms` from the request generator's
+first step through the last send or close. It includes time suspended while
+sending frames and between pages. Store and frame totals cover only parts
+of that interval. The service cannot infer when a client displayed the rows.

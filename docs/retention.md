@@ -114,8 +114,13 @@ and never treats retention ownership as fetch authorization.
 
 Terminal session rows and archivable `session_event_tail` rows move in the same
 order, one batch at a time, on the Store connection with the archive attached.
-Selection only chooses candidate keys; nothing it read is trusted later. Both
-transactions below hold the hot write lock and re-read the current hot rows:
+A receipt lookup can leave the same file open read-only on the writer
+connection between batches. Immediately before attaching the archive for
+writing, each session or event batch detaches that reader and clears its cached
+identity and schema version. The next lookup validates the pair again.
+
+Selection only chooses candidate keys. Both transactions hold the hot write
+lock and re-read the current hot rows.
 
 1. A `BEGIN IMMEDIATE` transaction copies the candidates that are present and
    eligible now into the archive. It changes only the archive, so its commit is
@@ -184,6 +189,43 @@ An archive outage that also stops the copy fails the pass as before. The index
 changes no table, marker or pair id, and older code reads and writes an indexed
 archive the same way. To remove it, run
 `DROP INDEX IF EXISTS idx_archive_session_event_tail_identity` on the archive.
+
+The index also serves the replay check of a resumed seat (`retention.ArchivedEvents`).
+Ingest reads a resumed transcript from the start, and a record an earlier
+lifecycle of the stream holds in the live table or in the archive is not a new
+event. The check reads the live table first and the archive second, which is safe
+because the archive copy is committed before the live row is deleted. It uses its
+own read-only connection for one append transaction or one routing check of a
+stored record. Each releases the connection even if the archive is unavailable.
+The check waits at most 100 ms for a lock and never scans the archive. If the
+index is missing or the archive is missing, locked or foreign, the check lets the
+append proceed. Archived records count as new again and the daemon logs one
+`archived events unavailable` line per outage.
+An older copy of the same archive hides nothing new. Only records moved after
+that copy repeat.
+
+### Receipt lookup during ingest
+
+Local and satellite ingest still require receipt history for native USER
+and TELL inputs. An archive failure during stamping stops admission before
+append. If a failure happens after commit, the input remains durable. Replay
+rechecks the proof even when it finds an existing event.
+
+When the front desk answers, the writer must also identify earlier inputs
+in that turn to copy the reply to the right chat. If history is unavailable
+or locked, only this projection can use the current session's local receipts.
+Retention keeps these receipts in the main database. A send must already
+name the exact event. An unverified follow-up cannot authorize a copy.
+This fallback does not admit an input or change its delivery state.
+
+After committing other records, including assistant replies, the writer still
+looks for matching sends. A quoted message can help locate an earlier native
+input. The quote itself cannot prove delivery. The candidate lookup uses no
+lock wait on the paired archive. A failed lookup leaves the receipt unchanged and lets
+the committed output reach live readers. The next replay can bind the original
+input once history is available. No message is sent again. Proof writes and
+other storage errors still propagate. A missing event identity index alone
+does not disable the independent receipt lookup.
 
 Late receipt reconciliation treats one empty-identity event that is found in both
 files with the same id and bytes as a single match.

@@ -63,10 +63,12 @@ def wait_change(conn, spec, member, lane, reason, until, stamp, renew):
                spec=spec, until=date)
 
 
-def goals(conn):
-    from store_work_index import _state_conn
+def goals(conn, *, state=None):
+    if state is None:
+        from store_work_index import _state_conn
+        state = _state_conn(conn)
     return {goal_id(identity): record["facts"]
-            for identity, record in _state_conn(conn).get("goal_observations", {}).items()
+            for identity, record in state.get("goal_observations", {}).items()
             if record.get("facts") and record.get("quality") != "missing"}
 
 
@@ -157,9 +159,9 @@ def page(conn, msg):
             "new_total": _count(conn, lane), "next": rows[limit - 1]["seq"] if len(rows) > limit else None}
 
 
-def screens(conn, lanes, *, detail=False):
+def screens(conn, lanes, *, detail=False, state=None):
     """Use indexed latest-row seeks. Global counts and latest include lanes outside the preview."""
-    titles = goals(conn)
+    titles = goals(conn, state=state)
 
     def latest(*ids):
         where = ("", " AND u.lane_id=?", " AND u.lane_id=? AND u.goal_id=?")[len(ids)]

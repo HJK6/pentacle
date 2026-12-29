@@ -659,6 +659,12 @@ def assemble_server(**kwargs) -> Server:
     server.token_telemetry = server.token_telemetry or SeatTokenTelemetry()
     if server.store is not None:
         server.lane_rulings = AssistantLaneRulings(server)
+        from work_edit_gate import EditGate
+        from _shared.specs_service import _resolve_specs_memory_root
+        memory = getattr(getattr(server.spawnctl, "specs", None), "memory_root", None)
+        server.edit_gate = EditGate(server.store, memory or _resolve_specs_memory_root()[0])
+        server.handlers["work.edit.check"] = server.edit_gate.check
+        server.lock_free_reads.add("work.edit.check")
         server.handlers.update(deferral_handlers(server.store, inventory=lambda: server.work_lanes))
         server.handlers["work.wait.check"] = partial(check_reader, server)
         server.handlers["work.wait.retire"] = partial(retire, server)
@@ -1153,6 +1159,7 @@ async def run(args: argparse.Namespace) -> int:
     work_lanes = WorkLanesInventory(store, sessions, server.broadcast, specs=specs,
                                    episode_sink=WorkLaneAlertSink(alerts))
     sessions.refresh_work_for_close = work_lanes.observe_for_close
+    sessions.refresh_work_items = work_lanes.observe_items
     sessions.refresh_work_for_report = work_lanes.refresh
     sessions.request_lane_reconcile = work_lanes.refresh
     server.work_lanes = work_lanes

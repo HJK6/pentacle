@@ -44,12 +44,12 @@ from typing import Any, Callable, NamedTuple
 import unicodedata
 import uuid
 
-from retention import (HistoryConnection, prepare_history_schema, history_query,
+from retention import (HistoryConnection, prepare_history_schema, history_query, nonblocking_history,
                        next_receipt_rowid, bind_history_archive, default_archive_path,
                        migrate_route_batch_archive, ROUTE_ADDITIVE_COLUMNS, DELIVERY_PROOF_VALID,
                        DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE, RetentionError,
                        RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE,
-                       committed_history_binding, _history_identity_conflict)
+                       committed_history_binding, _history_identity_conflict, ArchivedEvents)
 from send_metadata import (SUMMARY_REQUEST_CUE, has_summary_request, message_reference, normalize_send_meta,
                            summary_request_block)
 from loop_watchdog import StoreProgress, request_timing
@@ -3411,6 +3411,8 @@ from store_watch_wake import (
 # for correctness belong on the Store.start critical path.
 _AFTER_READY_INDEX_DDL = (
     *WATCH_LOOKUP_INDEX_DDL,
+    # The implicit rowid suffix breaks equal timestamps in insertion order.
+    "CREATE INDEX IF NOT EXISTS idx_tell_retention ON v2_tell_deliveries(created_at DESC)",
     # Close and reopen retire routing notices for a single source.
     "CREATE INDEX IF NOT EXISTS idx_v2_outbound_active_routing "
     "ON v2_outbound_notices(source_stream_id) "
@@ -3514,6 +3516,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # (stream_id, session_created_at) -> the stream's other event lifecycles;
         # read and written only on the store thread.
         self._other_event_lifecycles: dict[tuple[str, str], tuple[str, ...]] = {}
+        self._archived_events = ArchivedEvents()
         # The version table + triggers are created on the first lineage read,
         # not at init (only question/asset scope read lineage), so most Stores
         # never pay the DDL. Store-thread only.
@@ -3541,6 +3544,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._feature = _StoreReader("feature", window_origin)
         # Slow feature reads. They need the archive too, but must never hold up an opening chat.
         self._slow = _StoreReader("slow", window_origin)
+        # Lane reads can outlast launch admission. A stalled preflight must
+        # also leave greeting reads alone. Like other readers, start on demand.
+        self._admission = _StoreReader("admission", window_origin)
+        self._feature_readers = (self._feature, self._slow, self._admission)
+        self._readers = (self._advisory, self._history, *self._feature_readers)
         self.read_diag, self.history_read_diag = self._advisory.diag, self._history.diag
         self.feature_read_diag, self.slow_read_diag = self._feature.diag, self._slow.diag
         self._history_binding = None
@@ -3601,7 +3609,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if self._closing:
                     raise RuntimeError("store is still stopping: its worker still owns the database")
             else:
-                for reader in (self._advisory, self._history, self._feature, self._slow):
+                for reader in self._readers:
                     if reader.thread is not None and reader.thread.is_alive():
                         raise RuntimeError("store is still stopping: its reader still owns a connection")
                     reader.thread = None
@@ -3666,7 +3674,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return False
         try:
             thread = self._thread
-            workers = [thread, *(r.thread for r in (self._advisory, self._history, self._feature, self._slow))]
+            workers = [thread, *(r.thread for r in self._readers)]
             if thread is None:
                 return True
             if not self._closing:
@@ -3680,7 +3688,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 except queue.Full:
                     pass
             # Feature reads not yet started fail now, not behind a stuck in-flight read.
-            for reader in (self._feature, self._slow):
+            for reader in self._feature_readers:
                 while reader.queue:
                     fut, loop = reader.queue.popleft()[1:3]
                     with suppress(RuntimeError):
@@ -3699,7 +3707,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             try:
                 if self._thread is thread:
                     self._thread = None
-                    for reader in (self._advisory, self._history, self._feature, self._slow):
+                    for reader in self._readers:
                         reader.thread = None
                     self._closing = False
             finally:
@@ -4261,6 +4269,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     complete, outcome = _set_exception, RuntimeError("store stopped before this read ran")
                 else:
                     callback = _READER_CALLBACK.set(reader)
+                    phases = store_call_diag.history_sample(reader.diag.worker, name, fn)
+                    if phases is not None:
+                        store_call_diag.history_cpu(phases, start=True)
                     try:
                         if conn is None:
                             conn = sqlite3.connect(self._database + "?mode=ro", uri=True, factory=HistoryConnection)
@@ -4291,7 +4302,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         complete = _set_result
                     _READER_CALLBACK.reset(callback)  # so alert tasks from `record` do not inherit it
                     finished = time.monotonic()
-                    reader.diag.record(name, quiet, loop, queued, started, finished, caller)
+                    if phases is None:
+                        reader.diag.record(name, quiet, loop, queued, started, finished, caller)
+                    else:
+                        store_call_diag.history_cpu(phases, start=False)
+                        reader.diag.record(name, quiet, loop, queued, started, finished, caller, None, phases)
                     if timing is not None:
                         with suppress(RuntimeError):
                             loop.call_soon_threadsafe(timing.add, queued, started, finished)
@@ -4343,13 +4358,20 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         results (no cursor or iterator), manages no transaction, and never waits on
         another read: a read submitted from inside the reader's callback, on its thread
         or bridged to an event loop, raises."""
+        reader = self._slow if slow and self._history_binding is not None else self._feature
+        return await self._read_feature(reader, fn, deadline_s)
+
+    async def read_admission(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        """Read the current account pool off the writer, with one second including queue time."""
+        return await self._read_feature(self._admission, fn, 1.0)
+
+    async def _read_feature(self, reader, fn, deadline_s):
         if deadline_s is None:
             deadline_s = FEATURE_READ_DEADLINE_S
         elif not deadline_s <= FEATURE_READ_DEADLINE_S:
             raise ValueError(f"feature read deadline cannot exceed {FEATURE_READ_DEADLINE_S} s, "
                              f"got {deadline_s!r}")
         submitted = time.monotonic()
-        reader = self._slow if slow and self._history_binding is not None else self._feature
         if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
@@ -4429,10 +4451,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if only_idle and (reader.active or reader.queue):
                 raise StoreReadBusy("store reader has other work")
             # Reserve the head for execution even before an idle worker pops it.
-            if reader is self._advisory and len(reader.queue) >= 4 + (not reader.active):
+            if reader in (self._advisory, self._admission) and len(reader.queue) >= 4 + (not reader.active):
                 raise StoreReadBusy("store reader queue is full")
             # A feature reader loop that died outside its per-job catch is replaced, never queued into.
-            if reader.thread is None or reader in (self._feature, self._slow) and not reader.thread.is_alive():
+            if reader.thread is None or reader in self._feature_readers and not reader.thread.is_alive():
                 thread = threading.Thread(target=self._run_reads, args=(reader,),
                                           name=f"store-{reader.diag.worker}", daemon=True)
                 thread.start()
@@ -4718,14 +4740,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """A proven operator remains owner across later excluded inputs."""
         if not isinstance(transcript, str) or not transcript:
             return "unknown"
-        from tell_proof import input_origin, delivery_wire
+        from tell_proof import turn_input_origin, delivery_wire
         excluded = False
         for row in self._assistant_turn_inputs_conn(conn, source_stream_id, session_created_at,
                                                     source_event_id, transcript):
             event = json.loads(row["event_json"])
             if not str(delivery_wire(event) or "").strip():
                 continue
-            origin = input_origin(conn, event, row["event_id"])
+            origin = turn_input_origin(conn, event, row["event_id"])
             if origin["kind"] == "operator":
                 return "operator"
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
@@ -4741,14 +4763,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         recorded_at: float,
     ) -> tuple[int, str] | None:
         """Project the proven operator dispatch across later excluded peer inputs."""
-        from tell_proof import input_origin, operator_dispatch, delivery_wire
+        from tell_proof import turn_input_origin, operator_dispatch, delivery_wire
         route = None
         for candidate in self._assistant_turn_inputs_conn(conn, source_stream_id, session_created_at,
                                                           source_event_id, transcript, window_start):
             event = json.loads(candidate["event_json"])
             if not str(delivery_wire(event) or "").strip():
                 continue
-            origin = input_origin(conn, event, candidate["event_id"])
+            origin = turn_input_origin(conn, event, candidate["event_id"])
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
                 continue
             if origin["kind"] != "operator":
@@ -4902,7 +4924,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # unclassified older assistant row must not lend its input to this turn.
         boundary = self._assistant_turn_boundary_conn(conn, source_stream_id, source["created_at"],
                                                       event_id, transcript, record)
-        from tell_proof import delivery_wire, input_origin, operator_dispatch
+        from tell_proof import delivery_wire, turn_input_origin, operator_dispatch
         for candidate in self._assistant_turn_inputs_conn(conn, source_stream_id, source["created_at"],
                                                           event_id, transcript,
                                                           boundary["event_id"] if boundary else 0):
@@ -4910,7 +4932,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             wire = delivery_wire(item)
             if not str(wire or "").strip():
                 continue
-            origin = input_origin(conn, item, candidate["event_id"])
+            origin = turn_input_origin(conn, item, candidate["event_id"])
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
                 continue
             if origin["kind"] != "operator":
@@ -7403,8 +7425,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "AND NOT EXISTS (SELECT 1 FROM json_each(reply,'$.delivery.front_desk_attachment.batch_ids') a "
                 "JOIN v2_outbound_notices n ON n.notice_id=a.value WHERE n.delivered_at IS NULL "
                 "AND n.terminal_at IS NULL AND json_extract(n.metadata,'$.front_desk_reserved')=1) "
-                "AND tell_id NOT IN"
-                " (SELECT tell_id FROM v2_tell_deliveries ORDER BY created_at DESC LIMIT ?)",
+                "AND rowid IN (SELECT rowid FROM v2_tell_deliveries "
+                "ORDER BY created_at DESC, rowid ASC LIMIT -1 OFFSET ?)",
                 (TELL_RETENTION,),
             )
             conn.commit()
@@ -9077,6 +9099,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         keeps the row and reports it as not new, so it is neither broadcast as
         a live event nor mirrored again. The other lifecycles of a stream are
         fixed once a lifecycle starts appending, so they are listed once.
+
+        Retention may have moved the record, and may move it while we look: it
+        commits the archive copy before it deletes the live row, so the live
+        table is read first and the archive second. The caller releases
+        `_archived_events` when its transaction is over.
         """
         if identity is None:
             return False
@@ -9088,10 +9115,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 _EVENT_LIFECYCLES + "SELECT created FROM lifecycles WHERE created IS NOT NULL",
                 (stream_id,),
             ).fetchall()
-            others = tuple(str(r[0]) for r in rows if str(r[0]) != session_created_at)
-            if len(self._other_event_lifecycles) >= 4096:
-                self._other_event_lifecycles.clear()
-            self._other_event_lifecycles[key] = others
+            archived = self._archived_events.lifecycles(conn, stream_id)
+            others = tuple(dict.fromkeys(
+                created for created in [*(str(r[0]) for r in rows), *(archived or ())]
+                if created != session_created_at))
+            if archived is not None:  # an outage must not hide a lifecycle for good
+                if len(self._other_event_lifecycles) >= 4096:
+                    self._other_event_lifecycles.clear()
+                self._other_event_lifecycles[key] = others
         for other in others:
             if conn.execute(
                 "SELECT 1 FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
@@ -9099,15 +9130,20 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 (stream_id, other, identity, event_id),
             ).fetchone():
                 return True
-        return False
+        return any(self._archived_events.holds(conn, stream_id, other, identity) for other in others)
 
     def recorded_in_other_run_conn(
         self, conn: sqlite3.Connection, stream_id: str, session_created_at: str, event_id: int,
     ) -> bool:
         """The same check for a stored row. It compares record identities, never the clocks of two hosts."""
         row = conn.execute("SELECT identity FROM session_event_tail WHERE event_id=?", (event_id,)).fetchone()
-        return row is not None and self._recorded_by_other_lifecycle_conn(
-            conn, stream_id, session_created_at, row[0], event_id)
+        if row is None:
+            return False
+        try:
+            return self._recorded_by_other_lifecycle_conn(conn, stream_id, session_created_at, row[0], event_id)
+        finally:
+            # Routing reads stored records outside the append transactions.
+            self._archived_events.release()
 
     async def prepare_native_input_events(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         from tell_proof import split_native_input
@@ -9398,6 +9434,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                self._archived_events.release()
 
         trace = next((e["send_trace"] for e in entries if e.get("send_trace")), None)
         inserted, committed_at, fates = await self.submit(_op, **({"send_trace": trace} if trace else {}))
@@ -10399,6 +10437,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                self._archived_events.release()
         event_id = await self.submit(transaction)
         if mirror_fates is not None:
             mirror_fates.append(None)
@@ -10417,8 +10457,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         an ingest envelope alone never establishes delivery.
         """
         from queue_map import header_markers
-        from tell_proof import (delivery_wire, is_structured_claude_queued_user, queued_peer_wire_matches,
-                                retained_proof, send_proofs)
+        from tell_proof import (delivery_wire, is_native_input_event, is_structured_claude_queued_user,
+                                queued_peer_wire_matches, retained_proof, send_proofs)
 
         target = str(event.get("stream_id") or "")
         wire = delivery_wire(event)
@@ -10442,7 +10482,22 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             occurrence_wire = candidate
                             break
             scope = _history_lifecycle_conn(conn, target, None)
-            candidates = list(send_proofs(conn, target, occurrence_wire, scope=scope))
+            # Even a quoted reply can help bind an earlier native input. Keep
+            # trying on replay, but never let this optional read strand a
+            # committed output before broadcast. Native proof stays mandatory.
+            owned = not conn.in_transaction
+            optional = owned and conn.history_archive_path is not None and not is_native_input_event(event)
+            try:
+                with nonblocking_history(conn, enabled=optional):
+                    candidates = list(send_proofs(conn, target, occurrence_wire, scope=scope))
+            except RetentionError as exc:
+                if owned and conn.in_transaction:
+                    conn.rollback()
+                if not optional:
+                    raise
+                self._archived_events.record_lookup("receipts", exc)
+                return
+            self._archived_events.record_lookup("receipts")
             deliveries = [payload["delivery"] for payload, _ in candidates]
             for payload, row in candidates:
                 delivery = payload["delivery"]
@@ -10714,20 +10769,31 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if read is None and not (history and limit <= 0):
             return []
 
+        # The snapshot owns one sample. Do not capture the snapshot itself in
+        # its closure or leave a reference on the connection's delivery cache.
+        sample = {} if history and history_name == store_call_diag.WIRE_HISTORY_PAGE else None
+
         def snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             shared = not conn.in_transaction
             conn.execute("SAVEPOINT session_history_snapshot")
             try:
-                created_at, session_generation = _history_lifecycle_conn(conn, stream_id, generation)
-                newest_first = read(conn) if read is not None else None
+                phases = sample if conn.history_reader else None
+                with store_call_diag.episode_phase(phases, "lifecycle"):
+                    created_at, session_generation = _history_lifecycle_conn(conn, stream_id, generation)
+                with store_call_diag.episode_phase(phases, "rows"):
+                    newest_first = read(conn) if read is not None else None
                 if newest_first is None:
                     return SessionEventPage(session_created_at=created_at,
                                             session_generation=session_generation)
-                deliveries = self._history_deliveries(conn, shared)
+                with store_call_diag.episode_phase(phases, "lookup"):
+                    deliveries = self._history_deliveries(conn, shared)
                 try:
-                    return SessionEventPage(reversed(_project_session_events_conn(
-                        conn, newest_first, deliveries=deliveries, source_scope=(created_at, session_generation))),
-                        session_created_at=created_at, session_generation=session_generation)
+                    if phases is not None:
+                        deliveries.reuse.rebuild_timer = lambda: store_call_diag.episode_phase(phases, "delivery_rebuild")
+                    with store_call_diag.episode_phase(phases, "projection_inclusive"):
+                        return SessionEventPage(reversed(_project_session_events_conn(
+                            conn, newest_first, deliveries=deliveries, source_scope=(created_at, session_generation))),
+                            session_created_at=created_at, session_generation=session_generation)
                 finally:
                     deliveries.reuse = None
             finally:
@@ -10735,6 +10801,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         if history:
             snapshot.__qualname__ = history_name
+            if sample is not None:
+                snapshot._history_phase_ms = sample
             return await self.read_history(snapshot)
         return await self.submit(snapshot)
 

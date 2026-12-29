@@ -72,6 +72,13 @@ caller, generations and receipt revision. A matching live caller or parent can
 retry the same request. Retired callers have only their existing receipt access.
 Recovery never redispatches the schedule or starts another successor.
 
+A retired protected assistant can repeat its original request with the same
+idempotency key to recover the receipt. When the objective was omitted or
+blank, the service derives it again from the same prompt, title or default.
+It checks the owner, generation and key before reading an uploaded prompt.
+The upload must still be readable. A changed prompt or objective conflicts.
+This lookup cannot send another prompt or transfer authority.
+
 With both generations open, the daemon checks current custody again to pick up
 late arrivals. It retries recoverable conflicts up to three times. After its own
 proved close it can finish a missing grant carry or receipt write. A replaced

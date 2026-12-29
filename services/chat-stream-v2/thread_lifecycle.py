@@ -906,6 +906,9 @@ async def close(ledger, intent, auth, *, authorize=None, admit=None, words=None)
         result = await ledger.write(commit, settle_on_cancel=True)
     for notice in finished:
         thread_finish_notice.announce(ledger, notice)
+    # Only the write that finished the thread returns the transferred duties.
+    if "duties" in result:
+        await ledger._notify_origins([])
     return result
 
 

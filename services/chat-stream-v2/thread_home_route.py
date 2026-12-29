@@ -336,7 +336,7 @@ def _copy(conn, route, thread_id, lead, now, *, holds, acknowledged=False):
     return notice
 
 
-def place_files(conn, *, row, owner, paths):
+def place_files(conn, *, row, owner, paths, release=False):
     """Freeze the staged paths in the copy, so every retry and proof uses the same text."""
     from store_routing import _outbound_notice_digest
 
@@ -346,7 +346,11 @@ def place_files(conn, *, row, owner, paths):
     digest = _outbound_notice_digest(row["kind"], row["dedupe_key"], row["recipient_stream_id"], row["tell_id"], body,
                                      metadata, row["source_stream_id"] or "", row["episode_id"] or "")
     with conn:
-        placed = conn.execute("""UPDATE v2_outbound_notices SET body=?,metadata=?,payload_digest=?
+        # The periodic worker freezes and releases in one transaction. Staging
+        # alone spends no delivery attempt, even if the daemon now restarts.
+        ready = (", attempts=max(0,attempts-1), lease_owner=NULL, lease_until=NULL, next_attempt_at=0"
+                 if release else "")
+        placed = conn.execute(f"""UPDATE v2_outbound_notices SET body=?,metadata=?,payload_digest=?{ready}
             WHERE notice_id=? AND lease_owner=? AND delivered_at IS NULL AND terminal_at IS NULL RETURNING *""",
             (body, metadata, digest, row["notice_id"], owner)).fetchone()
     if placed is None:
@@ -625,7 +629,9 @@ def _own_turn(conn, ledger, current, started):
     turns = turns if generation == current["lead_generation"] else ()
     near = [start for start in (*(turn[0] for turn in turns), started) if abs(start - at) <= START_SLACK_S]
     if not event or not _joined(conn, event):
-        return started >= max(near, default=at)  # The copy began the last turn near it.
+        # A post-landing start counts even if another follows immediately.
+        # Only use rounding slack for an early reading with no better start.
+        return started >= at or started >= max(near, default=at)
     if not any(start <= at and (end is None or end > at) for start, end in turns):
         at = min((start for start in near if start > at), default=at)  # The turn it joined, seen a moment late.
     return started > at

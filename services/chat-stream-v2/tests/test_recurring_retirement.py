@@ -173,8 +173,8 @@ def test_successor_cannot_rearm_or_edit_predecessor(tmp_path, verb):
             await h.bind(A, B)
             before = await h.row(rid)
             reply = await h.rpc(verb, recurring_id=rid, name="Changed")
-            # An alias set takes the FD override path, which refuses any key but provider, account and model.
-            assert reply["error_code"] == ("not_authorized" if verb == "update" else "not_found")
+            # An alias update or resume needs the separate override authority and a reason.
+            assert reply["error_code"] == ("not_authorized" if verb in ("update", "resume") else "not_found")
             assert await h.row(rid) == before
             assert h.spawn.calls == []
     asyncio.run(go())

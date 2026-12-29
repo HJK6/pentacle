@@ -130,7 +130,14 @@ def test_create_timeout_names_the_receipt_recovery(monkeypatch, tmp_path, capsys
     assert "row_committed" in captured.err
 
 
-def test_front_desk_override_sends_reason_with_set_and_pause_only(calls, capsys):
+def test_front_desk_resume_forwards_reason(calls):
+    assert run(["resume", RULE["recurring_id"], "--reason", "Maintenance finished"]) == 0
+    assert calls[-1]["type"] == "schedule.recurring.resume"
+    assert calls[-1]["reason"] == "Maintenance finished"
+    assert run(["resume", RULE["recurring_id"]]) == 0 and "reason" not in calls[-1]
+
+
+def test_front_desk_set_and_pause_forward_reason_but_run_and_rm_reject_it(calls, capsys):
     request_id = "22222222-2222-4222-8222-222222222222"
     assert run(["set", RULE["recurring_id"], "--account", "second", "--reason", "Move the slot to the second account",
                 "--request-id", request_id]) == 0
@@ -140,7 +147,7 @@ def test_front_desk_override_sends_reason_with_set_and_pause_only(calls, capsys)
     assert run(["pause", RULE["recurring_id"], "--reason", "Redundant copy"]) == 0
     assert calls[-1]["type"] == "schedule.recurring.pause" and calls[-1]["reason"] == "Redundant copy"
     assert run(["pause", RULE["recurring_id"]]) == 0 and "reason" not in calls[-1]
-    for verb in ("resume", "run", "rm"):
+    for verb in ("run", "rm"):
         with pytest.raises(SystemExit):
             run([verb, RULE["recurring_id"], "--reason", "not offered"])
     capsys.readouterr()

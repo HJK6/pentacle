@@ -23,6 +23,21 @@ test('actual Chrome and WKWebView reject shifted nested rails and accept aligned
 });
 
 
+test('Chrome and WKWebView compare the edges of a clamped label', { skip: process.platform !== 'darwin' || !process.env.PENTACLE_CHROME }, async () => {
+  let browser;
+  const launch = async () => browser ??= await chromium.launch(recorder.launchOptions());
+  const screen = change => [{ id: 'label', size: { width: 800, height: 600 }, selector: 'main',
+    html: `<!doctype html><style>body{margin:0}main{min-height:80px}.label{width:220px;line-height:22px;overflow:hidden;
+      display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1}</style>
+      <main><div class="label">An example of a long label that wraps across several lines</div></main>
+      <script>if (!navigator.userAgent.includes('Chrome')) document.querySelector('.label').style.cssText = '${change}'</script>` }];
+  try {
+    await checkScreens(screen(''), { launch });
+    await assert.rejects(checkScreens(screen('margin-left:14px'), { launch }), /label: content edges differ .* at 0\.0\.0 /);
+    await assert.rejects(checkScreens(screen('display:none'), { launch }), /label: content edge correspondence differs/);
+  } finally { if (browser) await browser.close(); }
+});
+
 test('normal publish rejects a real engine mismatch before changing selection', { skip: process.platform !== 'darwin' || !process.env.PENTACLE_CHROME }, async t => {
   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
   const fixture = require('./fixtures/design_library.cjs');

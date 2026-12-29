@@ -679,8 +679,15 @@ In the operator overview, a currently accessible registered Chat can
 advance an open thread’s activity time. Use the later of the ledger time
 and the visible message preview time for that exact generation. Tools,
 hidden activity and an unregistered lead cannot advance it. The Web
-picker loads on entry and refreshes every five seconds while visible.
-Threads waiting for the operator still come first in Recent.
+picker loads on entry. Threads waiting for the operator still come first in Recent.
+
+An `open_attention` overview with `include_context: true` can return
+`thread_list_changes_v1: true` to an operator who can receive origin notices.
+Opening, parking, reopening, clearing a lead or finishing a thread sends
+`assistant.thread_origins.changed` with `refresh_only: true` after commit.
+An unchanged retry sends no new notice. Refresh the visible list on changes
+and check once a minute for missed updates. Without an explicit `true` on
+the latest reply, keep checking every five seconds.
 
 For browsing, add `view: "open_attention"` without a state. The reply
 echoes this view and includes open threads and accessible finished or
@@ -1559,8 +1566,14 @@ The first mark decides who answers, also the one the service sets for a direct
 reply. A later correction on a message no lead holds changes only the stored
 mark.
 
-The copy carries the message's files, staged on the lead's host and listed as
-`Files:`, and a voice message's context. The thread's timeline shows the
+The copy carries the message's files, listed as `Files:`, and a voice
+message's context. The service checks that the lead may still read the
+thread before copying files and again before delivering the notice.
+The periodic worker stages one copy at a time per destination host.
+Other notices, even a later text to the same lead, can arrive first.
+The copy carries the original send time. Once the paths are saved, retries
+use that same text. A lead sees each document's short staged name. The
+operator keeps the original name. The thread's timeline shows the
 message while the lead holds it and after the answer, with its files or voice
 length.
 
