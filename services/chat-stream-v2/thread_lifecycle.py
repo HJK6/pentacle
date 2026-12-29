@@ -1,9 +1,10 @@
 """Decisions attached to the registry's immutable state events."""
 
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import sqlite3
 import uuid
 
 import thread_tags as tags
@@ -869,6 +870,15 @@ def _require_quiet(conn, identity, review, *, consent):
         raise Wait("thread_show_first")
 
 
+def reserve_discussion(readers, ledger):
+    """Pin the question state across the input and pending-work reads. Never wait on a writer."""
+    try:
+        if thread_work._external(readers, ledger.questions_path, True) is None:
+            raise ValueError("thread_revision_conflict")
+    except (sqlite3.Error, OSError) as exc:
+        raise ValueError("thread_revision_conflict") from exc
+
+
 async def close(ledger, intent, auth, *, authorize=None, admit=None, words=None):
     """The way into `finish` for every caller: the locks, the review facts, one transaction, then the notice.
 
@@ -899,8 +909,15 @@ async def close(ledger, intent, auth, *, authorize=None, admit=None, words=None)
     finished = []
 
     def commit(conn):
-        with conn:
+        import thread_staffing
+
+        # Exit the ledger transaction before releasing the question reservation,
+        # just as the rolling review caller does for its own finish.
+        with ExitStack() as readers, conn:
             conn.execute("BEGIN IMMEDIATE")
+            task = thread_staffing.open_task(conn, identity) if bound[0]["role"] == "desk" else None
+            if task and thread_staffing.DONE in thread_staffing._causes(task):
+                reserve_discussion(readers, ledger)
             if admit:
                 admit(conn)
             if scope(conn) != bound:

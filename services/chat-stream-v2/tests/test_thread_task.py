@@ -979,3 +979,96 @@ async def test_hold_and_answer_order_uses_snapshot_even_with_identical_time(tmp_
         import thread_discussion
         with pytest.raises(ValueError, match="thread_input_order_unknown"):
             await h.store.submit(lambda c: thread_discussion.latest(c, h.ledger, h.thread, h.source[0]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["offer", "finish", "answered_first", "busy"])
+async def test_question_reservation_protects_discussion(tmp_path, monkeypatch, path):
+    """Force the separate question writer into the gap between the two checks."""
+    from contextlib import closing
+    import sqlite3
+    from test_thread_rolling import NotificationStore
+    from test_thread_review import cleanup
+
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        assert await look(h, monkeypatch, said + QUIET) == ["done"]
+        with closing(NotificationStore(h.ledger.questions_path)) as writer:
+            writer._conn.execute("PRAGMA busy_timeout=0")
+            if path == "busy":
+                writer._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    with pytest.raises(ValueError, match="thread_revision_conflict"):
+                        await cleanup(h, h.desk, ruling_message_id=None)
+                finally:
+                    writer._conn.rollback()
+                assert (await command(h, "show", h.thread))["state"] == "open"
+                assert (await cleanup(h, h.desk, ruling_message_id=None))["state"] == "finished"
+                return
+            card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+                "question_id": "race", "dedup_key": "race", "producer_stream_id": h.source[0],
+                "producer_session_generation": h.source[1], "title": "Which?", "body": "Choose",
+                "response_mode": "free_text"})
+            await h.ledger.request("tag.add", {"subject": "question:race", "tag": "thread:" + h.thread}, OPERATOR)
+
+            def answer():
+                writer.answer_agent_question_for_notification(card["notification_id"], {
+                    "actor_class": "direct_operator", "actor_verified": True, "text": "Revise the draft"})
+                writer.consume_answered_agent_question_for_notification(card["notification_id"])
+
+            attempted = []
+            original = staffing.Scan._talked
+
+            def interleave(scan, task):
+                stale = original(scan, task)
+                if not attempted:
+                    try:
+                        answer()
+                        attempted.append("consumed")
+                    except sqlite3.OperationalError as exc:
+                        writer._conn.rollback()
+                        assert "locked" in str(exc)
+                        attempted.append("reserved")
+                return stale
+
+            if path == "answered_first":
+                answer()
+            else:
+                monkeypatch.setattr(staffing.Scan, "_talked", interleave)
+            if path == "offer":
+                assert not await h.store.submit(lambda c: staffing.Scan(c, h.ledger).present(staffing.open_task(c, h.thread)))
+            else:
+                with pytest.raises(ValueError, match="thread_question_pending|thread_revision_conflict"):
+                    await cleanup(h, h.desk, ruling_message_id=None)
+            if path != "answered_first":
+                assert attempted == ["reserved"]
+                answer()
+            assert (await command(h, "show", h.thread))["state"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_discussion_reservation_lasts_through_ledger_commit(tmp_path, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+    import thread_finish_notice
+    from test_thread_review import cleanup
+
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        assert await look(h, monkeypatch, said + QUIET) == ["done"]
+        original = thread_finish_notice.record
+        seen = []
+
+        def after_finish(conn, *args):
+            assert conn.in_transaction
+            with closing(sqlite3.connect(h.ledger.questions_path, timeout=0)) as other:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    other.execute("BEGIN IMMEDIATE")
+            seen.append(True)
+            return original(conn, *args)
+
+        monkeypatch.setattr(thread_finish_notice, "record", after_finish)
+        assert (await cleanup(h, h.desk, ruling_message_id=None))["state"] == "finished"
+        assert seen == [True]
+        with closing(sqlite3.connect(h.ledger.questions_path, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")

@@ -1,5 +1,6 @@
 """One desk task for every open thread that has nobody to answer or nothing left to discuss."""
 
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from functools import cached_property, partial
 import hashlib
@@ -460,10 +461,12 @@ class Scan:
             return task
         thread = task["thread_id"]
         try:
-            if not self._talked(task) and not review._kept_open(review._record(self.conn, thread)):
-                thread_registry.lifecycle.check_close(self.conn, thread, self.ledger.questions_path, None)
-                if causes[DONE].get("input"):
-                    return task
+            with ExitStack() as readers:
+                thread_registry.lifecycle.reserve_discussion(readers, self.ledger)
+                if not self._talked(task) and not review._kept_open(review._record(self.conn, thread)):
+                    thread_registry.lifecycle.check_close(self.conn, thread, self.ledger.questions_path, None)
+                    if causes[DONE].get("input"):
+                        return task
         except thread_remaining.status.SOURCE_ERRORS:
             pass
         del causes[DONE]
