@@ -1429,3 +1429,81 @@ def test_attempted_desk_failure_follows_authenticated_source_lane(
         assert len(h.tmux.inputs) == 1
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("thread_owned", [False, True])
+def test_handoff_files_successor_on_first_tick(tmp_path, monkeypatch, thread_owned):
+    from datetime import datetime, timedelta, timezone
+
+    from outbound_notices import OutboundNoticeQueue
+    from test_thread_brief import LANE, OPERATOR
+    from test_thread_leads import seat
+    from test_thread_registry import command, configure, opened
+    from thread_delivery_events import LeadHistory, _when
+    from thread_tags import timestamp
+
+    async def journey(h):
+        h.ledger, filing = await setup_filing(h)
+        h.composite.thread_ledger = h.ledger
+        old = await seat(h, "fixture-root:former", role="lead")
+        if thread_owned:
+            await configure(h)
+            thread = await opened(h, "Project updates")
+            await command(h, "lead.set", thread, stream=old["stream_id"])
+
+        def staff(conn):
+            with conn:
+                conn.execute("UPDATE sessions SET role='lead' WHERE host || ':' || session_name=?", (SEAT_B,))
+                conn.execute("""UPDATE v2_assistant_composite_lanes SET stream_id=?,bound_stream_id=?,
+                    bound_generation=?,accountable_thread_id=? WHERE lane_id=?""",
+                    (h.composite.config.stream_id, old["stream_id"], old["session_generation"],
+                     thread if thread_owned else None, LANE))
+
+        await h.store.submit(staff)
+
+        # Lane timestamps have milliseconds, queued notices can have whole seconds.
+        async def handoff(source, target, offset):
+            stamp = timestamp(datetime.now(timezone.utc) + timedelta(seconds=offset))
+            with monkeypatch.context() as patch:
+                patch.setattr("store_work_lanes._now", lambda: stamp)
+                moved, = await h.store.work_lane_handoff(source, target)
+                assert moved["lane_id"] == LANE
+
+        await handoff(old["stream_id"], SEAT_B, -2)
+        receipt = await h.tell(to_stream_id=SEAT_B, tell_id="after-handoff", text="GATE Work received")
+        assert receipt["submission_confirmed"]
+
+        # A queued delivery needs the lead at settlement, even after a second handoff.
+        _capture_notice_proof(h, monkeypatch, SEAT_B)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        await h.store.enqueue_outbound_notice(notice_id="handoff-report", kind="report",
+            dedupe_key="handoff-report", tell_id="lead-report", recipient_stream_id=SEAT_B, body="Progress")
+        assert await queue.deliver_now("handoff-report")
+        next_lead = await seat(h, "fixture-root:later", role="lead")
+        await handoff(SEAT_B, next_lead["stream_id"], 2)
+        await filing.tick()
+        decisions = await _decisions(h)
+        entry, pointer = decisions["tell:after-handoff"]
+        assert entry == "delivery" and pointer["cohort"] == "bound_lead"
+        entries = (await h.ledger.request("timeline", {"lane": LANE, "kind": "tell"}, OPERATOR))["entries"]
+        assert [e["subject_id"] for e in entries] == ["tell:after-handoff"]
+
+        assert "handoff-report" in decisions, list(decisions)
+        assert decisions["handoff-report"][1]["cohort"] == "bound_lead"
+
+        def check(conn):
+            change, later = conn.execute("""SELECT created_at FROM v2_work_lane_events
+                                       WHERE lane_id=? AND operation='lead_handoff' ORDER BY rowid""", (LANE,))
+            at = _when(change[0])
+            history = LeadHistory(conn)
+            assert history.bound(SEAT_B, h.gen[SEAT_B], at)
+            outgoing, = (prior for lane, when, _, prior in history._changes(SEAT_B)
+                         if lane == LANE and when == _when(later[0]))
+            assert outgoing == {"stream_id": SEAT_B, "generation": h.gen[SEAT_B]}
+            assert not history.bound(SEAT_B, h.gen[SEAT_B], _when(later[0]))
+            assert not history.bound(SEAT_B, "another-generation", at)
+            assert not history.bound(old["stream_id"], old["session_generation"], at)
+
+        await h.store.read_feature(check)
+
+    _run(tmp_path, journey, front_desk=True, digest=True)
