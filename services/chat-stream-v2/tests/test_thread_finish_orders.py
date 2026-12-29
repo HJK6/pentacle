@@ -554,6 +554,11 @@ class Model:
         return request
 
     def again(self, request, writer):
+        if request.key not in self.admitted and self.current and request.kind == self.current.kind == "A" and (
+                request.frame[1]["operator_source"] == self.current.frame[1]["operator_source"]):
+            # It was not taken then. Now a finish with the same message of the operator waits, and this is the same one with
+            # another ID, as `x` sends it.
+            request = self.current
         if request.key not in self.admitted and request.kind in "WPVDQA":
             return self.arrive(request, True)
         if self.valid and self.current.key == request.key and self.current.writer == writer and not self.waits(request, True):
@@ -1077,6 +1082,7 @@ async def world(fix, start, monkeypatch):
 #: Longer orders that the complete run of three cannot reach. Each of them was once wrong, in the service or in the model.
 LONGER = ["s l n J o", "s l n . J o", "s l j J O", "s l n s l O", "s l j Z J O", "J s l n J O", "s l s l j A", "S l s l j D C",
           "P Q S 1", "P Q s 1", "f W Z q F s 2", "Q L V d f 3 4 C", "S k w", "G H U", "s e",
+          "W O Y F O 1", "W O Y F O N 1", "W O Y F O J 1",
           "s l s h l w", "s h . l o", "s h . l J O", "s h c . l o", "S c h . l o", "s h k o", "S c O k o", "b z o", "z b o", "z s . l o"]
 #: The same with a merge, which is not possible once a message stands in an agent's chat.
 MERGES = ["I c g o", "i c g o", "I c g c o", "I W g C", "M g J o", "W M g C"]
