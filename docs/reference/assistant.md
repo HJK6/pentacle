@@ -44,11 +44,11 @@ This recipe is for an unprotected front-desk row. When `PENTACLE_ASSISTANT_ROLE`
 
 ### Automatic restore of the bound seat
 
-The daemon can bring a dead bound seat back itself: it resumes the same Claude session on the same stream and moves the binding to the resumed generation. It is off by default.
+By default the daemon resumes an eligible dead seat on the same stream with the same Claude session. It moves the binding to the resumed generation.
 
 **What it covers.** A direct-primary composite whose bound seat runs on the daemon's own host, is a Claude seat with a recorded session id, and is not role-protected. A role-protected holder, a router-backed composite, a seat on another host and a non-Claude seat are refused and reported as `ineligible`. It never designates lifecycle authority. A lifecycle-manager grant the operator already gave to the bound seat moves with the seat only in the case described under "The lifecycle-manager grant" below.
 
-**Turning it on.** Set `PENTACLE_ASSISTANT_AUTO_RESTORE=1` in the daemon's environment and restart the daemon. Unset, empty or `0` leaves it off; any other value stops the daemon at startup. To hold it during planned maintenance, create the file `assistant-auto-restore.inhibit` beside the daemon database; remove the file to resume. The file stops new automatic work only: a resume that was already sent is still followed to its end, and an operator request is not held.
+Set `PENTACLE_ASSISTANT_AUTO_RESTORE=0` and restart the daemon to pause automatic recovery. An empty value also disables it. Remove the setting or use `1` to resume. Other values stop startup. For planned maintenance, create `assistant-auto-restore.inhibit` beside the daemon database. Remove it to resume. The file stops new automatic attempts. A resume already sent runs to completion, and operator requests still work.
 
 **When it acts.** Only on proof that the bound seat is dead, checked when a restore starts and again before every attempt:
 
