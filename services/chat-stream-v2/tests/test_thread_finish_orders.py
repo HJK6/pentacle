@@ -212,7 +212,7 @@ class World:
                 return rolling.place(self.conn, self.l, args, self.desk, self.facts, [])
         if kind in "VKXf":
             with self.conn.point("answer"):
-                return rolling._answer(self.conn, self.l, args, "operator:W", self.facts, [])
+                return rolling._answer(self.conn, self.l, args, "operator:W", self.facts, [], [])
         if kind == "N":
             return await record.admit(self.l, args, OPERATOR)
         if kind in "Ss":
