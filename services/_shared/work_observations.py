@@ -16,7 +16,7 @@ from pathlib import Path
 from .acceptance import VERSION as ACCEPTANCE_VERSION
 from .specs_parser import WORK_SPEC_ID_RE, load_frontmatter, parse_work_facts
 
-MATERIAL_FIELDS = ("status", "ac_checked", "ac_total", "estimate", "estimate_exempt", "status_text", "next_action_text", "criteria", "transitions")
+MATERIAL_FIELDS = ("status", "ac_checked", "ac_total", "estimate", "estimate_exempt", "status_text", "next_action_text", "criteria", "checks", "transitions")
 # What a change event says about the item before and after.
 EVENT_FIELDS = ("status", "ac_checked", "ac_total", "estimate", "estimate_exempt")
 

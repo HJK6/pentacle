@@ -225,6 +225,11 @@ error text is never copied: Cursor's error output is never stored, and the
 transcript keeps only the structural fields of a failed `result` (type,
 subtype, `is_error`, durations and token counts). The next turn works.
 
+Cursor takes no separate instructions. A visible session therefore gets the
+launch text (title, status, starting its work item) in front of the first message
+of a new chat. Pentacle's chat shows that message as it was sent. Hidden and
+resumed sessions get no launch text.
+
 ## Resume
 
 ```sh

@@ -1,6 +1,6 @@
 {
  "version": 1,
- "about": "How one Acceptance Criteria section reads. rows hold every check; a client gets at most 40, unresolved ones first, in file order. complete says whether the item may be completed.",
+ "about": "How one Acceptance Criteria section reads. rows hold every check; a client gets at most 40, unresolved ones first, in file order. complete says whether the item may be completed. counts is null when nobody can say what the checks are (two sections, or a fence that never closes); the service then sends no checks, no rows and acceptance_error.",
  "cases": [
   {
    "name": "none of three, flat",
@@ -511,9 +511,192 @@
    "complete": false
   },
   {
+   "name": "a malformed mark is an open check",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [??] Two marks\n- [N/A] Not needed\n- [ok] Fine\n- [x] One\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 3,
+    "tracked": 0,
+    "parked": 0,
+    "total": 4
+   },
+   "rows": [
+    {
+     "title": "Two marks",
+     "disposition": "open"
+    },
+    {
+     "title": "Not needed",
+     "disposition": "open"
+    },
+    {
+     "title": "Fine",
+     "disposition": "open"
+    },
+    {
+     "title": "One",
+     "disposition": "done"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "an unknown mark stays open beside a waiver",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [~] Half (waived: no phone part)\n",
+   "error": null,
+   "counts": {
+    "passed": 0,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 1
+   },
+   "rows": [
+    {
+     "title": "Half",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a checked row that is tracked elsewhere is not finished",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One tracked: spec_demo__later (new_scope)\n- [x] Two tracked: spec_demo__later (new_scope) (waived: moved)\n",
+   "error": null,
+   "counts": {
+    "passed": 0,
+    "waived": 0,
+    "open": 0,
+    "tracked": 2,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "tracked"
+    },
+    {
+     "title": "Two",
+     "disposition": "tracked"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "the words of the help text are no reason",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [ ] One (waived: why it does not apply)\n- [ ] **Two** (waived: <reason>) — a reviewer read it.\n",
+   "error": null,
+   "counts": {
+    "passed": 0,
+    "waived": 0,
+    "open": 2,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One (waived: why it does not apply)",
+     "disposition": "open"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a waiver closes its brackets",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [ ] One (waived: test (unit)\n- [ ] Two (waived: test (unit))\n",
+   "error": null,
+   "counts": {
+    "passed": 0,
+    "waived": 1,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One (waived: test (unit)",
+     "disposition": "open"
+    },
+    {
+     "title": "Two",
+     "disposition": "waived"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a fenced example inside a list is not a check",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n  - [x] Inner\n    ```md\n    - [ ] Example\n    ```\n  - [ ] Still open\n",
+   "error": null,
+   "counts": {
+    "passed": 2,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 3
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Inner",
+     "disposition": "done"
+    },
+    {
+     "title": "Still open",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "code within a line opens no fence",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n  ```a``` and ```b```\n- [ ] Two\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One ```a``` and ```b```",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
    "name": "links and notes are not checks",
    "status": "in_progress",
-   "text": "## Acceptance Criteria\n- [a](https://example.org) link\n- [1] note\n- plain\n- [x] One\n",
+   "text": "## Acceptance Criteria\n- [a](https://example.org) link\n- [1] note\n- [^2] footnote\n- [text][ref] link\n- [two words] prose\n- plain\n- [x] One\n",
    "error": null,
    "counts": {
     "passed": 1,
@@ -652,14 +835,7 @@
    "status": "in_progress",
    "text": "## Acceptance Criteria\n- [x] One\n## Acceptance Criteria\n- [x] Two\n",
    "error": "repeated",
-   "counts": {
-    "passed": 2,
-    "waived": 0,
-    "open": 0,
-    "tracked": 0,
-    "parked": 0,
-    "total": 2
-   },
+   "counts": null,
    "rows": [
     {
      "title": "One",
@@ -677,14 +853,7 @@
    "status": "in_progress",
    "text": "## Acceptance Criteria\n- [x] One\n```\n- [ ] Hidden\n",
    "error": "unclosed",
-   "counts": {
-    "passed": 1,
-    "waived": 0,
-    "open": 0,
-    "tracked": 0,
-    "parked": 0,
-    "total": 1
-   },
+   "counts": null,
    "rows": [
     {
      "title": "One",

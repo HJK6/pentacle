@@ -115,7 +115,7 @@ def test_example_dispositions_and_invalid_parks_do_not_dispose_criteria():
 
 
 def test_only_file_details_extend_material_fields():
-    assert MATERIAL_FIELDS == ("status", "ac_checked", "ac_total", "estimate", "estimate_exempt", "status_text", "next_action_text", "criteria", "transitions")
+    assert MATERIAL_FIELDS == ("status", "ac_checked", "ac_total", "estimate", "estimate_exempt", "status_text", "next_action_text", "criteria", "checks", "transitions")
     def candidate(facts, digest):
         return {"quality": "fresh", "facts": facts, "source_hash": digest, "path": "/synthetic"}
     facts = parse_work_facts(spec("## Acceptance Criteria\n### Custom\n- [ ] First"), "", "in_progress")

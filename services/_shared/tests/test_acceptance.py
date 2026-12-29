@@ -33,7 +33,12 @@ def test_shared_cases(case):
 def test_the_daemon_sends_totals_and_rows_from_one_reading(case):
     text = HEAD + (PARKED if case.get("parked") else "") + case["text"]
     facts = parse_work_facts(text, "", case["status"])
-    counts, checks = case["counts"], facts["checks"]
+    counts, checks = case["counts"], facts.get("checks")
+    if counts is None:  # Nobody can say what these checks are, so no number may look like progress.
+        assert (facts["ac_checked"], facts["ac_total"], facts["criteria"], checks) == (None, None, [], None)
+        assert facts["acceptance_error"] == case["error"] and facts["checkpoint_state"] == "invalid"
+        assert facts["checkpoint_deficiencies"][-1]["code"] == "acceptance_" + case["error"]
+        return
     listed = case["error"] != "missing"
     assert {key: checks[key] for key in counts} == counts
     assert facts["ac_total"] == (counts["total"] if listed else None)
@@ -73,6 +78,11 @@ def test_reading_an_unchanged_file_with_a_new_parser_is_no_activity():
     # An edit made before the first new reading cannot tell a pass from a waiver.
     _, change = observe(record, now, "edited", 2)
     assert "ac_waived" not in change["prior"] and change["next"]["ac_waived"] == 1
+    # A change beyond the rows that are sent is a change too.
+    many = HEAD + "## Acceptance Criteria\n" + "- [x] Done\n" * 40
+    first, _ = observe(None, parse_work_facts(many + "- [ ] Last (waived: no screen)\n", "", "in_progress"), "a", 1)
+    second, change = observe(first, parse_work_facts(many + "- [x] Last\n", "", "in_progress"), "b", 2)
+    assert second["member"]["obs_rev"] == 2 and (change["prior"]["ac_waived"], change["next"]["ac_waived"]) == (1, 0)
     # From then on it can.
     _, change = observe(reread, parse_work_facts(text.replace("- [ ] Two (waived: no phone part)", "- [x] Two"), "", "in_progress"), "edited", 3)
     assert (change["prior"]["ac_waived"], change["next"]["ac_waived"]) == (1, 0)

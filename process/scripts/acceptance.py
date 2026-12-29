@@ -17,16 +17,18 @@ VERSION = 1
 # warn. PENTACLE_COMPLETION_CHECKS=off, or None here, turns the rule off.
 RULE_START = date(2026, 12, 31)
 
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+# A fence may sit inside a list, so its indentation does not matter.
+_FENCE = re.compile(r"^\s*(?:(?:[-*+]|\d{1,9}[.)])\s+)*(`{3,}|~{3,})(.*)$")
 _SECTION = re.compile(r"^##[ \t]+Acceptance Criteria[ \t]*$", re.I)
 _ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s")
-# Any one-character mark, a missing one or stray spaces: an unknown mark is an open check, not a hidden one.
-_BOX = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[(\s*[^\]\s\d]?\s*)\](?![(\[:])[ \t]*(.*)$")
+# Whatever one word stands in the brackets, the row is a check: an unknown mark stays open
+# instead of disappearing. Links, footnotes and numbered notes are none.
+_BOX = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[(?!\^|\s*\d+\s*\])(\s*[^\]\s]*\s*)\](?![(\[:])[ \t]*(.*)$")
 _EXAMPLE = re.compile(r"(`+).*?\1|(?<!\w)([\"']).*?\2(?!\w)", re.S)
 _TRACKED = re.compile(r"\btracked:\s*spec_[A-Za-z0-9_-]+\s*\((?:external_event|operator_action|new_scope)\)[\s.*_]*\Z")
 _TEMPLATE = re.compile(r"(?:\*\*[^*]+\*\*\s*[—–:-]*\s*)?<[^<>]+>[\s.]*")
-_EMPTY_REASONS = {"reason", "why", "tbd", "todo", "example"}
-FIX = "Check it once it is verified, or end the row with (waived: why it does not apply)."
+_EMPTY_REASONS = {"reason", "why", "why it does not apply", "tbd", "todo", "example"}
+FIX = "Check it once it is verified, or end the row with (waived: <reason>) and your reason in it."
 
 
 def rule_start() -> date | None:
@@ -34,24 +36,23 @@ def rule_start() -> date | None:
     return None if os.environ.get("PENTACLE_COMPLETION_CHECKS", "").strip().lower() == "off" else RULE_START
 
 
-def _waiver(text: str) -> int | None:
-    """Where the row's ``(waived: reason)`` starts, when it gives a reason. It is the last
-    thing in the row, or it stands right after the bold label the row starts with."""
+def _waiver(text: str) -> tuple[int, int] | None:
+    """Where the row's ``(waived: reason)`` stands, when it is closed and gives a reason. It is
+    the last thing in the row, or it stands right after the bold label the row starts with."""
     end = len(text.rstrip(" \t\n.*_"))
     label = re.match(r"\*\*[^*]+\*\*[\s*_]*", text)
     for match in re.finditer(r"\(\s*waived:", text, re.I):
-        start, depth, close = match.start(), 0, end - 1
+        start, depth = match.start(), 0
         for index in range(start, end):
             depth += {"(": 1, ")": -1}.get(text[index], 0)
             if depth == 0:
-                close = index
                 break
-        if text[close] != ")" or close != end - 1 and not (label and label.end() == start):
+        if depth or index != end - 1 and not (label and label.end() == start):
             continue
-        reason = text[match.end():close].strip(" \t\n.*_")
+        reason = " ".join(text[match.end():index].strip(" \t\n.*_").split())
         if (re.search(r"\w", reason) and not re.fullmatch(r"<[^<>]*>", reason)
                 and reason.lower() not in _EMPTY_REASONS):
-            return start
+            return start, index + 1
     return None
 
 
@@ -59,28 +60,32 @@ def _row(mark: str, body: str, line: int, parked: bool) -> dict:
     # Quoted and code examples decide nothing. Blank them in place, so offsets stay valid.
     declared = _EXAMPLE.sub(lambda match: " " * len(match[0]) if re.search("waived:|tracked:", match[0], re.I)
                             else match[0], body)
-    waiver, tracked = _waiver(declared), _TRACKED.search(declared)
-    cut = [at for at in (waiver, tracked and tracked.start()) if at is not None]
+    waiver = _waiver(declared)
+    # Work handed to another item is not done here, whatever the box or a waiver beside it says.
+    rest = declared if waiver is None else declared[:waiver[0]] + " " * (waiver[1] - waiver[0]) + declared[waiver[1]:]
+    tracked = _TRACKED.search(rest)
+    cut = [at for at in (waiver and waiver[0], tracked and tracked.start()) if at is not None]
     text = body[:min(cut, default=len(body))].rstrip(" \t\n*_")
-    checked, why = mark.lower() == "x", None
+    checked = mark.lower() == "x"
     if not text.strip() or _TEMPLATE.fullmatch(body.strip()):
         disposition, why = "open", "says nothing yet, write what is checked or delete the row"
-    elif tracked and not checked:
-        disposition = "tracked"
+    elif not checked and mark != " ":
+        disposition, why = "open", "has an unknown mark, use [ ] or [x]"
+    elif tracked:
+        disposition, why = "tracked", "is tracked in another item, so it is not finished here"
     elif waiver is not None:
-        disposition = "waived"
+        disposition, why = "waived", "is waived"
     elif checked:
-        disposition = "done"
+        disposition, why = "done", "is done"
     else:
-        disposition = "parked" if parked else "open"
-        if mark != " ":
-            why = "has an unknown mark, use [ ] or [x]"
-        elif re.search("waived", declared, re.I):
-            why = "is open, a waiver counts only as (waived: reason) at the end of the row or right after its bold label"
+        disposition, why = ("parked", "is parked") if parked else ("open", "is open")
+        if re.search("waived", declared, re.I):
+            why += (", a waiver counts only as (waived: <reason>) with a real reason and closed brackets, "
+                    "at the end of the row or right after its bold label")
     bold = re.match(r"\*\*(.+?)\*\*", body, re.S)
     title = " ".join((bold[1] if bold else text).split())
     return {"title": title if len(title) <= 120 else title[:119] + "…", "disposition": disposition, "line": line,
-            "why": why or f"is {disposition}"}
+            "why": why}
 
 
 def parse_acceptance(text: str, *, parked: bool = False) -> dict:
@@ -88,6 +93,7 @@ def parse_acceptance(text: str, *, parked: bool = False) -> dict:
 
     A row runs over its wrapped lines. ``error`` is None, ``missing``, ``empty``,
     ``repeated`` (two sections) or ``unclosed`` (a code fence hides the rest).
+    ``counts`` is None for the last two: nobody can say what those checks are.
     """
     rows, fence, sections, inside, group, current = [], None, 0, False, "", None
 
@@ -100,6 +106,8 @@ def parse_acceptance(text: str, *, parked: bool = False) -> dict:
 
     for number, line in enumerate(text.splitlines(), 1):
         marker = _FENCE.match(line)
+        if marker and marker[1][0] == "`" and "`" in marker[2]:
+            marker = None  # Code within one line, no fence.
         if fence:
             if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
                 fence = None
@@ -134,7 +142,7 @@ def parse_acceptance(text: str, *, parked: bool = False) -> dict:
     counts["total"] = len(rows)
     error = ("unclosed" if fence else "missing" if not sections else "repeated" if sections > 1
              else "empty" if not rows else None)
-    return {"rows": rows, "counts": counts, "error": error}
+    return {"rows": rows, "counts": None if error in ("repeated", "unclosed") else counts, "error": error}
 
 
 _ERRORS = {

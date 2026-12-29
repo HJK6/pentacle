@@ -63,7 +63,7 @@ Complete an item with the command, not by moving its folder:
 .venv/bin/python scripts/complete_work_item.py example-app__example_change
 ```
 
-It first reads the acceptance criteria. Tick a check once it is verified, or end its row with `(waived: why it does not apply)`. The waiver may also stand right after the bold label. While a check is open, or the Retro section is missing, the command names what is left and changes nothing. Otherwise it moves the item to `work/completed/` and sets the status, path and dates in both files. Record the disposition, bring the Status line up to date, then regenerate and validate the catalogs.
+It first reads the acceptance criteria. Tick a check once it is verified, or end its row with `(waived: <reason>)` and your reason in it. The waiver may also stand right after the bold label. While a check is open, or the Retro section is missing, the command names what is left and changes nothing. Otherwise it moves the item to `work/completed/` and sets the status, path and dates in both files. Record the disposition, bring the Status line up to date, then regenerate and validate the catalogs.
 
 The validator reports an item that was moved by hand with open checks. Items completed before 2026-12-31 only give one warning with their number; `validate_memory_v2.py --list-unresolved` names them. Set `PENTACLE_COMPLETION_CHECKS=off` to turn the rule off.
 

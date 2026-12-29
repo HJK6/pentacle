@@ -8,7 +8,7 @@ from datetime import date
 import yaml
 from pathlib import Path
 
-from .acceptance import VERSION as ACCEPTANCE_VERSION, parse_acceptance
+from .acceptance import VERSION as ACCEPTANCE_VERSION, parse_acceptance, unresolved
 from .summary_prose import field_line
 
 DEFAULT_STATUSES = [
@@ -176,6 +176,8 @@ CHECK_ROWS = 40
 
 def _checks(parsed: dict) -> dict:
     """Totals of the whole section and at most CHECK_ROWS of its rows, from one reading."""
+    if parsed["counts"] is None:
+        return {"criteria": [], "acceptance_error": parsed["error"]}
     rows = parsed["rows"]
     if len(rows) > CHECK_ROWS:
         # What is left goes first; the kept rows stay in file order.
@@ -266,10 +268,14 @@ def parse_work_facts(spec_text: str, summary_text: str, status: str) -> dict:
             else:
                 parked = f"{match[1]} {match[2]} — {' '.join(match[3].split())}"
     acceptance = parse_acceptance(spec_text, parked=parked is not None)
-    counts, listed = acceptance["counts"], acceptance["error"] != "missing"
+    counts = acceptance["counts"] if acceptance["error"] != "missing" else None
     status_text, next_text = label("Status"), label("Next action")
     from .checkpoint_policy import parse_checkpoint, bounded_prose
     checkpoint = parse_checkpoint(summary, status)
+    if acceptance["counts"] is None:
+        checkpoint = {**checkpoint, "checkpoint_state": "invalid", "checkpoint_deficiencies": [
+            *checkpoint["checkpoint_deficiencies"], {"field": "acceptance", "code": "acceptance_" + acceptance["error"],
+                                                     "fix": unresolved(spec_text)[0]}]}
     goal = bounded_prose(_section(spec, "Goal"))
     organization = {}
     if "epic" in fm or "epic" in summary_fm:
@@ -290,8 +296,8 @@ def parse_work_facts(spec_text: str, summary_text: str, status: str) -> dict:
             "_blocked_by": _blocked_by(summary_fm.get("blocked_by")),
             **({"parked_declaration": parked} if parked else {}),
             "terminal": status if status in ("completed", "deprecated") else None,
-            "ac_checked": counts["passed"] + counts["waived"] if listed else None,
-            "ac_total": counts["total"] if listed else None,
+            "ac_checked": counts["passed"] + counts["waived"] if counts else None,
+            "ac_total": counts["total"] if counts else None,
             "estimate": estimate, "estimate_first": estimate_first, "estimate_exempt": estimate_exempt,
             "status_text": status_text, "next_action_text": next_text}
 

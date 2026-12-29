@@ -77,7 +77,7 @@ def test_an_open_item_is_refused_named_and_completed_after_the_repair(kit):
     said = refused.stderr
     assert "Nothing was changed" in said and ITEM in said and "3 acceptance checks are not resolved" in said
     line = spec.read_text().splitlines().index("- [ ] One") + 1
-    assert f"line {line} “One” is open" in said and "(waived: why it does not apply)" in said
+    assert f"line {line} “One” is open" in said and "(waived: <reason>)" in said
     spec.write_text(spec.read_text().replace(OPEN, DONE))
     done = kit.run("complete_work_item.py", ITEM)
     assert done.returncode == 0, done.stderr
@@ -119,33 +119,67 @@ def test_a_missing_retro_and_a_wrong_name_change_nothing(kit):
 
 
 STOP = """
-import pathlib, sys
-sys.path.insert(0, {scripts!r}); sys.argv = ["complete_work_item.py", {item!r}]
+import os, sys
+sys.path.insert(0, {scripts!r}); sys.argv = ["complete_work_item.py", {item!r}, "--date", {date!r}]
 import complete_work_item as command
-real, seen = pathlib.Path.rename, []
-def rename(self, target):
-    seen.append(target)
+from pathlib import Path
+swap, rename, seen = os.replace, Path.rename, []
+def act(name):
+    seen.append(name)
     if len(seen) == {stop}: {action}
-    return real(self, target)
-pathlib.Path.rename = rename
+def swapped(source, target):
+    act("swap"); return swap(source, target)
+def renamed(self, target):
+    act("rename"); return rename(self, target)
+os.replace, Path.rename = swapped, renamed
 command.main()
 """
 
 
-@pytest.mark.parametrize("action", ["raise KeyboardInterrupt", "import os; os._exit(9)"])
-@pytest.mark.parametrize("stop", [1, 2])
-def test_a_stopped_run_never_leaves_half_a_move(kit, stop, action):
+def halted(kit, stop, action):
+    code = STOP.format(scripts=str(kit.root / "scripts"), item=ITEM, date=AFTER, stop=stop, action=action)
+    return subprocess.run([sys.executable, "-c", code], cwd=kit.root, capture_output=True, text=True)
+
+
+def bodies(folder):
+    return {path.name: path.read_text().split("---\n", 2)[2] for path in sorted(folder.glob("*.md"))}
+
+
+@pytest.mark.parametrize("action", ["raise KeyboardInterrupt", "os._exit(9)"])
+@pytest.mark.parametrize("stop", [1, 2, 3])
+def test_a_stopped_run_keeps_the_whole_item_in_one_visible_place(kit, stop, action):
     kit.item(DONE)
-    before = kit.tree()
-    code = STOP.format(scripts=str(kit.root / "scripts"), item=ITEM, stop=stop, action=action)
-    halted = subprocess.run([sys.executable, "-c", code], cwd=kit.root, capture_output=True, text=True)
-    assert halted.returncode != 0 and not kit.folder("completed").exists()
-    if "Keyboard" in action:
-        assert kit.tree() == before
-    done = kit.run("complete_work_item.py", ITEM)  # The next run puts a killed one back and finishes.
+    before, extra = bodies(kit.folder("in_progress")), kit.folder("in_progress") / "log.md"
+    extra.write_text("---\nid: x\n---\nKept.\n")
+    before["log.md"] = "Kept.\n"
+    assert halted(kit, stop, action).returncode != 0
+    assert bodies(kit.folder("in_progress")) == before and not kit.folder("completed").exists()
+    half = [path.name for path in kit.folder("in_progress").glob("*.md") if "status: completed" in path.read_text()]
+    assert len(half) == stop - 1
+    if half:  # The validator says so until the command is run again.
+        assert "example_app__checked_change" in kit.validate().stderr
+    done = kit.run("complete_work_item.py", ITEM)
     assert done.returncode == 0, done.stderr
-    assert kit.folder("completed").is_dir() and not kit.folder("in_progress").exists()
-    assert not list(kit.root.glob(".completing-*"))
+    assert bodies(kit.folder("completed")) == before and not kit.folder("in_progress").exists()
+
+
+@pytest.mark.parametrize("stop", [1, 2, 3])
+def test_an_edit_made_meanwhile_is_kept_and_judged(kit, stop):
+    """While the command runs, someone adds a file, writes a later word and at last reopens a check."""
+    kit.item(DONE)
+    folder, name = str(kit.folder("in_progress")), "summary.md" if stop != 2 else "spec.md"
+    reopen = "q = f / 'spec.md'; q.write_text(q.read_text().replace('- [x] One', '- [ ] One')); " if stop == 3 else ""
+    late = halted(kit, stop, f"f = Path({folder!r}); f.joinpath('note.txt').write_text('mine'); p = f / {name!r}; {reopen}"
+                             "p.write_text(p.read_text() + 'A later word.' + chr(10))")
+    target = kit.folder("completed")
+    assert (target / "note.txt").read_text() == "mine" and not kit.folder("in_progress").exists()
+    assert "A later word." in (target / name).read_text()
+    assert all("status: completed\n" in (target / name).read_text() for name in ("spec.md", "summary.md"))
+    if stop == 3:
+        assert late.returncode == 1 and "edited while it was completed" in late.stderr and "“One” is open" in late.stderr
+        assert "- [ ] One" in (target / "spec.md").read_text() and SPEC_ID in kit.validate().stderr
+    else:
+        assert late.returncode == 0, late.stderr
 
 
 def test_old_records_warn_and_later_ones_fail(kit):
@@ -163,6 +197,14 @@ def test_old_records_warn_and_later_ones_fail(kit):
     checkpoint = work_checkpoint(SPEC_ID, root=kit.root)
     assert checkpoint["state"] == "invalid" and "warnings" not in checkpoint
     assert "acceptance_unresolved" in [row["code"] for row in checkpoint["deficiencies"]]
+
+
+def test_the_stale_warning_reads_the_same_checks(kit):
+    kit.item("## Acceptance Criteria\n```\n- [ ] Example\n```\n- [ ] One (waived: no phone part)\n")
+    assert "no acceptance check resolved" not in kit.validate().stderr
+    kit.folder("in_progress").joinpath("spec.md").write_text(
+        kit.folder("in_progress").joinpath("spec.md").read_text().replace("(waived: no phone part)", ""))
+    assert "no acceptance check resolved (1)" in kit.validate().stderr
 
 
 def test_one_setting_turns_the_rule_off(kit, monkeypatch):

@@ -37,7 +37,7 @@ def checkpoint_deficiencies(spec_text: str, summary_text: str,
                             status: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
     facts = parse_work_facts(spec_text, summary_text, status)
     found: list[dict[str, str]] = []
-    if facts["terminal"] is None and not facts["ac_total"]:
+    if facts["terminal"] is None and not facts["ac_total"] and "acceptance_error" not in facts:
         found.append({"field": "acceptance", "code": "acceptance_missing",
                       "fix": "spec.md: add `## Acceptance Criteria` with `- [ ] <criterion>` lines"})
     found.extend(facts["checkpoint_deficiencies"])

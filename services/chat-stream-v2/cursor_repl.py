@@ -145,6 +145,9 @@ class Repl:
         self.line(f'▶ #{self.current}')
         self.said(message)
         args = self.args
+        if self.current == 1 and getattr(args, 'setup', ''):
+            # Cursor takes no separate instructions. The chat keeps the message as it was sent.
+            message = args.setup + '\n\n' + message
         command = [args.agent, '-p', '--trust', '--force', '--disable-auto-update',
                    '--workspace', args.cwd, '--resume=' + args.chat_id,
                    '--output-format', 'stream-json', '--stream-partial-output',
@@ -368,6 +371,7 @@ def main():
     for name in ('agent', 'session-id', 'chat-id', 'transcript', 'cwd', 'model', 'cli-version'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--plan', default='unknown')
+    parser.add_argument('--setup', default='', help='instructions placed before the first message')
     return Repl(parser.parse_args()).run()
 
 

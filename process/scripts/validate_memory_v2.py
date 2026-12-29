@@ -41,7 +41,7 @@ from memory_frontmatter import (
     validate_frontmatter,
 )
 from strict_memory_loader import StrictLoaderError
-from acceptance import explain, finished_findings
+from acceptance import explain, finished_findings, parse_acceptance
 
 
 SCHEMA_PATH = ROOT / "schema" / "document.schema.json"
@@ -425,13 +425,14 @@ def _check_live_work_item_name_uniqueness(root: Path = ROOT, live_statuses: set 
 
 
 def _acceptance_counts(path: Path) -> tuple[int, int]:
+    """Resolved and unresolved checks."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return 0, 0
-    checked = len(re.findall(r"(?m)^\s*-\s*\[[xX]\]\s+", text))
-    unchecked = len(re.findall(r"(?m)^\s*-\s*\[\s\]\s+", text))
-    return checked, unchecked
+    counts = parse_acceptance(text)["counts"] or {"passed": 0, "waived": 0, "total": 0}
+    resolved = counts["passed"] + counts["waived"]
+    return resolved, counts["total"] - resolved
 
 
 def _parse_frontmatter_date(value) -> date | None:
@@ -462,7 +463,7 @@ def _check_stale_in_progress_lint(docs: dict, root: Path = ROOT, stale_days: int
                 hints.append(f"updated_at stale by {age}d")
         checked, unchecked = _acceptance_counts(root / rel_path)
         if unchecked > 0 and checked == 0:
-            hints.append(f"all AC unchecked ({unchecked})")
+            hints.append(f"no acceptance check resolved ({unchecked})")
         if hints:
             warnings.append(f"{doc_id}: stale in_progress lint: {', '.join(hints)}; likely disposition needed")
     return warnings

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+import launch
 from _shared import operator_auth
 from tests.soak import restart_matrix as rm
 from tests.test_close_unanswered import _cli, _operator_send
@@ -349,7 +350,9 @@ def test_urgent_message_arrives_whole(cell):
     wait(cell.stub.prompts, what='first turn')
     send(cell, 'cj-urgent', 'after it')
     wait(lambda: 'after it' in cell.stub.prompts(), what='next turn')
-    assert cell.stub.prompts() == [message, 'after it']
+    # Only the first message of a new chat carries the launch text, and the chat shows it as it was sent.
+    assert cell.stub.prompts() == [launch.VISIBLE_SESSION_METADATA_INSTRUCTION + '\n\n' + message, 'after it']
+    assert message in texts(cell, 'cj-urgent')
 
 
 def test_cursor_turn_end_closes_the_seat_and_shows_it_working(cell):

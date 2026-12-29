@@ -5,28 +5,31 @@ Usage:
     python3 scripts/complete_work_item.py <repo>__<topic> [--date YYYY-MM-DD]
 
 The item completes when every acceptance check is ticked or ends with
-(waived: why it does not apply) and spec.md has a Retro section. Otherwise the
+(waived: <reason>) and spec.md has a Retro section. Otherwise the
 command names what is left and changes nothing. It sets status, source_path,
 updated_at and completed_at in both files and keeps everything else.
 
-The finished folder is prepared aside and takes the place of the open one in
-one step. A run that was cut off at that moment is put back by the next run.
+Both files are changed where they are, each in one step. Then the folder is
+renamed once, so the item is always in exactly one place. A run that was cut off
+in between is finished by running the command again; until then the validator
+says that the status and the folder differ.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as _dt
-import shutil
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import memory_config  # noqa: E402
 from acceptance import explain, rule_start, unresolved  # noqa: E402
-from memory_frontmatter import load_frontmatter_and_body  # noqa: E402
-from new_work_item import load_statuses, render_frontmatter, validate_files  # noqa: E402
+from memory_frontmatter import load_frontmatter_and_body, load_schema, validate_frontmatter  # noqa: E402
+from new_work_item import load_statuses, render_frontmatter  # noqa: E402
 from validate_memory_v2 import _has_retro_header  # noqa: E402
 
 NAMES = ("spec.md", "summary.md")
@@ -57,51 +60,50 @@ def refusals(item: str, spec: str) -> list[str]:
     return found
 
 
-def recover(root: Path, item: str, target: Path) -> None:
-    """Clear what a cut-off run left. The open folder is set aside under the status it had."""
-    for kept in root.glob(f".completing-{item}@*"):
-        origin = root / "work" / kept.name.rpartition("@")[2] / item
-        if target.exists():
-            shutil.rmtree(kept)  # The finished folder is in place; this is the former open one.
-        elif origin.exists():
-            raise SystemExit(f"{kept.name} holds an earlier copy of {item}. Compare it with "
-                             f"{origin.relative_to(root)} and remove one of them.")
-        else:
-            kept.rename(origin)
-    shutil.rmtree(root / f".completing-{item}", ignore_errors=True)
+def finished(path: Path, item: str, today: str) -> tuple[dict, str]:
+    """This file as it will be: only the frontmatter changes, the text stays."""
+    metadata, body = load_frontmatter_and_body(path)
+    metadata.update(status="completed", source_path=f"work/completed/{item}/{path.name}",
+                    updated_at=today, completed_at=today)
+    return metadata, render_frontmatter(metadata) + body
+
+
+def finish(root: Path, path: Path, item: str, today: str) -> None:
+    """Write the finished file aside, then swap it in. An edit made meanwhile starts this over."""
+    handle, name = tempfile.mkstemp(prefix=".completing-", dir=root)
+    os.close(handle)
+    try:
+        os.chmod(name, path.stat().st_mode & 0o777)
+        while True:
+            before = path.read_bytes()
+            Path(name).write_text(finished(path, item, today)[1], encoding="utf-8")
+            if path.read_bytes() == before:
+                break
+        os.replace(name, path)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
 
 
 def complete(root: Path, item: str, today: str) -> Path:
     target = root / "work" / "completed" / item
-    recover(root, item, target)
     source = find_open(root, item)
     if target.exists():
         raise SystemExit(f"{target.relative_to(root)} already exists.")
-    before = {name: (source / name).read_bytes() for name in NAMES}
-    found = refusals(item, before["spec.md"].decode("utf-8"))
+    found = refusals(item, (source / "spec.md").read_text(encoding="utf-8"))
+    schema = load_schema(root / "schema" / "document.schema.json")
+    for name in NAMES:
+        found += [f"{name}: {problem}" for problem in validate_frontmatter(finished(source / name, item, today)[0], schema)]
     if found:
         raise SystemExit("Nothing was changed.\n" + "\n".join(f"- {line}" for line in found))
-    staged, kept = root / f".completing-{item}", root / f".completing-{item}@{source.parent.name}"
-    # Prepared under its final path, so the workspace's own file check reads it as it will be.
-    final = staged / "work" / "completed" / item
-    try:
-        shutil.copytree(source, final, symlinks=True)
-        shutil.copytree(root / "schema", staged / "schema")
-        for name in NAMES:
-            metadata, body = load_frontmatter_and_body(final / name)
-            metadata.update(status="completed", source_path=f"work/completed/{item}/{name}",
-                            updated_at=today, completed_at=today)
-            (final / name).write_text(render_frontmatter(metadata) + body, encoding="utf-8")
-        problems = validate_files([final / name for name in NAMES], staged)
-        if problems:
-            raise SystemExit("Nothing was changed.\n" + "\n".join(f"- {line}" for line in problems))
-        if {name: (source / name).read_bytes() for name in NAMES} != before:
-            raise SystemExit("Nothing was changed. The item was edited meanwhile, run the command again.")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        source.rename(kept)
-        final.rename(target)
-    finally:
-        recover(root, item, target)
+    for name in NAMES:
+        finish(root, source / name, item, today)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    source.rename(target)
+    late = refusals(item, (target / "spec.md").read_text(encoding="utf-8"))
+    if late:
+        raise SystemExit(f"{target.relative_to(root)} was edited while it was completed. Correct it there.\n"
+                         + "\n".join(f"- {line}" for line in late))
     return target
 
 
