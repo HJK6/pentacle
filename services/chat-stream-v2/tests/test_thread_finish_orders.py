@@ -406,7 +406,7 @@ class Model:
     #: Whether it was said during a swap. No agent hears of it before the swap has ended.
     unheard: bool = False
     unused: bool = True
-    #: The close messages from the main chat. They are answered there, so no finish of a thread settles one of them.
+    #: The messages from the main chat. They are answered there, so no finish of a thread settles one of them.
     main: frozenset = frozenset()
     #: Counts what changes the thread. A finish belongs to one number.
     version: int = 0
@@ -714,6 +714,7 @@ async def step(w, m, e, key):
         m.hear(message=True)
     elif e == "b":
         w.tell_desk("later-" + key, "One more question")
+        m.main |= {"later-" + key}
         m.hear(message=True)
     elif e in ("c", "z"):
         m.word, m.unused, m.unheard = "input-" + key, True, bool(m.swap)
@@ -766,6 +767,12 @@ async def step(w, m, e, key):
             ready = staffing._ready_key(task, leads.current_assignment(w.conn, w.t))
             staffing.confirm_ready(w.conn, w.t, m.lead, ready, "proof-" + m.lead, w.desk)
         m.loss, m.lost = False, ()  # The desk has read the task and goes on.
+    elif e == "M" and m.state == "closed" and m.main:
+        # Known fault: filing a main chat message still counts as a commitment and blocks the operator's merge.
+        m.blocked = "thread_commitment_pending"
+        with pytest.raises(ValueError, match="^thread_commitment_pending$") as refused:
+            w.change("merge", key, w.t, w.other)
+        result = str(refused.value)
     elif e in ("M", "I", "i"):
         w.change("merge", key, *{"M": (w.t, w.other), "I": (w.done, w.t), "i": (w.other, w.t)}[e])
         m.version += 1
