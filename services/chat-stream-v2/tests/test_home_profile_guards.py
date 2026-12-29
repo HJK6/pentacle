@@ -95,12 +95,17 @@ def test_revocation_stops_queued_and_new_person_updates(tmp_path, monkeypatch):
     paired(tmp_path, monkeypatch, check)
 
 
-@pytest.mark.parametrize("current", [False, True], ids=["legacy", "linked"])
-def test_retirement_during_live_home_projection(tmp_path, monkeypatch, request, current):
-    if not current:
-        # desk_line seeds the earlier protocol for a stored desk publication.
-        request.getfixturevalue("legacy_home_decisions")
+@pytest.mark.usefixtures("legacy_home_decisions")
+def test_retirement_during_live_home_projection(tmp_path, monkeypatch):
+    # desk_line seeds the earlier protocol for a stored desk publication.
+    _retirement_during_projection(tmp_path, monkeypatch, current=False)
 
+
+def test_retirement_during_linked_home_projection(tmp_path, monkeypatch):
+    _retirement_during_projection(tmp_path, monkeypatch, current=True)
+
+
+def _retirement_during_projection(tmp_path, monkeypatch, *, current):
     async def check(h, first, second, unnamed):
         async with operator(h, second) as sender:
             if current:
