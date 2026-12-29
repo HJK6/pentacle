@@ -474,7 +474,7 @@ def record_answer(conn, answer):
         dict(answer, saved_at=tags.timestamp()))
 
 
-def _answer(conn, ledger, args, actor, report, finished):
+def _answer(conn, ledger, args, actor, report, finished, merged):
     fields = {k: v for k, v in args.items() if k not in status.TRANSPORT_FIELDS}
     identity, key = args["thread_id"], args.get("request_id")
     if not isinstance(key, str) or not key.strip() or len(key) > 200 or tags.REASON_CONTROL.search(key):
@@ -570,6 +570,8 @@ def _answer(conn, ledger, args, actor, report, finished):
                 return ended if "wait_code" in ended else dict(thread_id=identity, request_id=key, outcome="closed")
             else:
                 outcome = _apply(conn, ledger, identity, intent, desk, report, operator=actor, key=key)
+                if outcome == "merged":
+                    merged.append(identity)  # Replaying an old receipt must not withdraw a restored thread.
         else:
             raise ValueError(INVALID)
     record_answer(conn, receipt_of(outcome, question, answer, reason, None if release else saved["version"]))
@@ -609,6 +611,7 @@ async def request(ledger, action, args, auth):
         return (actor, generation), leads, sources, thread_work.assignments(conn, sources, "report"), intent.get("kind")
 
     finished = []
+    merged = []
     try:
         bound = await ledger.store.read_feature(scope)
         writer, leads, sources, reports, kind = bound
@@ -638,14 +641,17 @@ async def request(ledger, action, args, auth):
                                 (args.get("request_id"),)).fetchone()):
                             raise ValueError(STALE)
                     if action == ANSWER:
-                        return _answer(conn, ledger, args, writer[0], report, finished)
+                        return _answer(conn, ledger, args, writer[0], report, finished, merged)
                     return place(conn, ledger, args, writer, report, finished)
             result = await ledger.write(commit, settle_on_cancel=True)
     except (sqlite3.Error, OSError, KeyError, TypeError, OverflowError) as exc:
         raise ValueError(coverage.UNAVAILABLE) from exc
     for notice in finished:
         thread_finish_notice.announce(ledger, notice)
-    await ledger._notify_origins()
+    if merged:
+        await ledger._notify_origins(thread_id=merged[0])
+    else:
+        await ledger._notify_origins([])
     if action == ANSWER and "wait_code" in result:
         raise ValueError(result["wait_code"])
     return result

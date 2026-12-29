@@ -81,12 +81,31 @@ async def send(h, args, caller=OPERATOR):
     return await command(h, "review.answer", h.thread, caller=caller, **args)
 
 
+def origin_notices(h):
+    return [call.args[0] for call in h.composite.broadcast.await_args_list
+            if call.args[0]["type"] == "assistant.thread_origins.changed"]
+
+
 @pytest.mark.asyncio
-async def test_finish_on_placement_with_existing_authority_and_one_milestone(tmp_path):
+async def test_review_refresh_keeps_home_labels(tmp_path, monkeypatch):
+    async with live(tmp_path, preview=False) as h:
+        h.composite.broadcast.reset_mock()
+        monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", h.composite.config.name)
+        await reviewed(h, h.desk, review={"kind": "open", "reason": "Waiting for a reply."})
+        await events.drain(h.ledger)
+        refresh = dict(type="assistant.thread_origins.changed", stream_id=h.ledger.composite_stream, refresh_only=True)
+        assert origin_notices(h) == [refresh, refresh]
+
+
+@pytest.mark.asyncio
+async def test_finish_on_placement_with_existing_authority_and_one_milestone(tmp_path, monkeypatch):
     async with live(tmp_path, preview=False) as h:
         assert "proposal" not in await state(h)
+        monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", h.composite.config.name)
         result = await reviewed(h, h.desk, review=FINISH)
         assert result["outcome"] == "closed"
+        assert origin_notices(h) == [dict(type="assistant.thread_origins.changed",
+                                          stream_id=h.ledger.composite_stream, refresh_only=True)]
         await settle()
         assert (await show(h))["state"] == "finished"
         assert len(h.phones.sent) == 1
@@ -303,7 +322,7 @@ async def test_one_deferred_return_and_expired_suggestion(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_merge_requires_same_destination_facts_and_both_guards(tmp_path):
+async def test_merge_requires_same_destination_facts_and_both_guards(tmp_path, monkeypatch):
     async with live(tmp_path, preview=False) as h:
         target = (await command(h, "open", caller=h.desk, title="Trail maps"))["thread_id"]
         await reviewed(h, h.desk, identity=target)
@@ -320,8 +339,16 @@ async def test_merge_requires_same_destination_facts_and_both_guards(tmp_path):
         # The hold was a word about the target, so the merge has to be looked at again.
         preview = await command(h, "merge.preview", h.thread, caller=h.desk, survivor_id=target)
         card = await suggest(h, proposal | {"expected_survivor_revision": preview["expected_survivor_revision"]})
+        h.composite.broadcast.reset_mock()
+        monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", h.composite.config.name)
         assert (await send(h, tap(card, key="confirmed")))["outcome"] == "merged"
+        assert origin_notices(h) == [dict(type="assistant.thread_origins.changed",
+                                          stream_id=h.ledger.composite_stream, affected_thread_id=h.thread)]
         assert (await show(h))["canonical_thread_id"] == target
+        h.composite.broadcast.reset_mock()
+        assert (await send(h, tap(card, key="confirmed")))["outcome"] == "merged"
+        assert origin_notices(h) == [dict(type="assistant.thread_origins.changed",
+                                          stream_id=h.ledger.composite_stream, refresh_only=True)]
 
 
 async def review_notices(h):
