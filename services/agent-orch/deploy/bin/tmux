@@ -46,8 +46,8 @@ for arg in "$@"; do
   esac
 done
 
-if [[ -n "${TMUX:-}" && "$is_kill_server" == 1 && "$has_explicit_socket" == 0 ]]; then
-  printf 'pentacle tmux guard: refusing tmux kill-server inside $TMUX without explicit -S or -L\n' >&2
+if [[ ( -n "${TMUX:-}" || -n "${AGENT_ORCH_STREAM_ID:-}" ) && "$is_kill_server" == 1 && "$has_explicit_socket" == 0 ]]; then
+  printf 'pentacle tmux guard: refusing tmux kill-server inside a managed seat or tmux without explicit -S or -L\n' >&2
   exit 64
 fi
 

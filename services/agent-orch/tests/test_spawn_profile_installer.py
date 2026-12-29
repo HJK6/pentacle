@@ -1868,3 +1868,100 @@ def test_full_cli_recorded_snapshot_survives_process_restart(tmp_path):
     refused = subprocess.run(recorded, env=env, capture_output=True, text=True)
     assert refused.returncode == 1 and "preflight_binding_mismatch" in refused.stdout
     assert not lock.exists() and not root.exists()
+
+
+@pytest.mark.parametrize("prior", ["absent", "reviewed", "legacy", "unrelated", "tampered", "replaced"])
+def test_tmux_guard_activation_and_stamped_rollback(tmp_path, monkeypatch, prior):
+    # Exercise the real launcher snapshot and restore, without migrating any host site packages.
+    monkeypatch.setattr(installer, "_migrate_legacy_residue", lambda *args, **kwargs: None)
+    root = tmp_path / ".local/share/pentacle/releases"
+    target = installer.Target("local", "localhost", str(root), True)
+    path = tmp_path / ".local/bin/tmux"
+    source = SCRIPT.parent / "bin/tmux"
+    path.parent.mkdir(parents=True)
+    if prior == "reviewed":
+        shutil.copy(source, path)
+    if prior == "legacy":
+        path.write_bytes(b"#!/bin/sh\nexit 64\n")
+        path.chmod(0o711)
+        monkeypatch.setattr(installer, "LEGACY_TMUX_SHA256", hashlib.sha256(path.read_bytes()).hexdigest(), raising=False)
+    if prior == "unrelated":
+        path.write_text("private executable")
+    repo = tmp_path / "project"
+    contract = repo / "services/_shared/spawn_profiles.py"
+    contract.parent.mkdir(parents=True)
+    contract.write_text('CATALOG_VERSION = "spawn-catalog-v2"\n')
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for name in ("previous", "next"):
+        if name == "next":
+            wrapper = repo / "services/agent-orch/deploy/bin/tmux"
+            wrapper.parent.mkdir(parents=True)
+            shutil.copy(source, wrapper)
+        subprocess.run(["git", "-C", repo, "add", "."], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", name], check=True)
+        commit = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+        release = root / commit
+        release.mkdir(parents=True)
+        manifest = installer._archive(repo, commit, release)
+        subprocess.run(["tar", "-xf", release / "pentacle.tar", "-C", release], check=True)
+        (release / "app").mkdir()
+        (release / "services").rename(release / "app/services")
+        if name == "previous":
+            previous = str(release)
+            (root / "active").symlink_to(previous)
+    if prior == "tampered":
+        (release / "app/services/agent-orch/deploy/bin/tmux").write_text("changed after staging")
+    if prior in ("unrelated", "tampered"):
+        with pytest.raises(subprocess.CalledProcessError):
+            installer.activate(target, commit, manifest, previous, dry_run=False, runner=_localhost_runner)
+        assert os.readlink(root / "active") == previous
+        assert (path.read_text() if path.exists() else None) == ("private executable" if prior == "unrelated" else None)
+        return
+    installer.activate(target, commit, manifest, previous, dry_run=False, runner=_localhost_runner)
+    assert path.read_bytes() == source.read_bytes() and os.access(path, os.X_OK)
+    fake = tmp_path / "fake"
+    fake.write_text("#!/bin/sh\nexit 42\n")
+    fake.chmod(0o700)
+    env = dict(PATH=str(path.parent) + ":/usr/bin:/bin", TMUX="fixture", PENTACLE_REAL_TMUX=str(fake))
+    assert subprocess.run([path, "kill-server"], env=env).returncode == 64
+    assert subprocess.run([path, "-L", "fixture", "kill-server"], env=env).returncode == 42
+    if prior == "replaced":
+        path.unlink()
+        path.write_text("other tool")
+        with pytest.raises(subprocess.CalledProcessError):
+            installer.rollback(target, previous, stamp=manifest["stamp"], dry_run=False, runner=_localhost_runner)
+        assert path.read_text() == "other tool"
+        return
+    installer.rollback(target, previous, stamp=manifest["stamp"], dry_run=False, runner=_localhost_runner)
+    assert not path.is_symlink()
+    if prior == "legacy":
+        assert path.read_bytes() == b"#!/bin/sh\nexit 64\n" and path.stat().st_mode & 0o777 == 0o711
+    else:
+        assert path.read_bytes() == source.read_bytes() if prior == "reviewed" else not path.exists()
+
+
+def test_guard_only_then_cli_ownership_and_rollback(tmp_path):
+    target = installer.Target("local", "localhost", str(tmp_path / ".local/share/pentacle/releases"), True)
+    guard = tmp_path / ".local/bin/tmux"
+    source = SCRIPT.parent / "bin/tmux"
+    guard.parent.mkdir(parents=True)
+    cli = guard.with_name("agent-orch")
+    cli.write_text("original CLI")
+
+    def run(stamp, **kwargs):
+        cmd = installer._tmux_guard_command(target, stamp, **kwargs)
+        installer._remote(target, cmd, dry_run=False, runner=_localhost_runner)
+
+    args = dict(source=str(source), digest=installer._sha256(source))
+    with pytest.raises(subprocess.CalledProcessError):
+        run("guard-alone", source=str(source), digest="0" * 64)
+    assert not guard.exists()
+    run("guard-alone", **args)
+    run("later-cli", **args)
+    run("later-cli")
+    assert guard.read_bytes() == source.read_bytes()
+    run("guard-alone")
+    run("guard-alone")
+    assert not guard.exists() and cli.read_text() == "original CLI"
+    assert not (Path(target.root) / "active").exists()

@@ -189,3 +189,34 @@ def test_same_command_protections_as_claude(tmp_path, route):
         assert actual.stderr == reference.stderr
     missing = call(command, environ | {'PENTACLE_HOOK_DIR': str(tmp_path / 'gone')}, data)
     assert missing.returncode != 2
+
+
+@pytest.mark.parametrize('provider', ['codex', 'claude'])
+def test_account_seat_protects_default_server_without_tmux(tmp_path, provider):
+    executable = str(_claude(tmp_path))
+    machine = launch.local_machine(HOST, cwd=str(tmp_path), codex_bin=executable, claude_bin=executable,
+                                   agent_orch_bin_dir=str(tmp_path))
+    home = tmp_path / 'account'
+    home.mkdir()
+    account = Binding(provider, 'example', HOST, str(home), 'login-a', 'profile-a', executable,
+                      '0.171.0' if provider == 'codex' else '2.1.321', 'macos')
+    plan = launch.build_launch(machine, provider=provider, tmux_session='seat', launch_model=None,
+                               launch_effort=None, account_binding=account)
+    subprocess.run(['/bin/sh', '-c', plan.command], check=True,
+                   env={'HOME': str(tmp_path), 'PATH': '/usr/bin:/bin', 'TMUX': 'discarded'})
+    _, environ = json.loads((tmp_path / 'seen.json').read_text())
+    assert environ['AGENT_ORCH_STREAM_ID'] == 'localhost:seat'
+    assert 'TMUX' not in environ
+    guard = tmp_path / 'tmux'
+    shutil.copy(Path(launch.__file__).resolve().parents[1] / 'agent-orch/deploy/bin/tmux', guard)
+    assert shutil.which('tmux', path=environ['PATH']) == str(guard)
+    fake = tmp_path / 'real-tmux'
+    fake.write_text('#!/bin/sh\necho called > "$MARK"\nexit 42\n')
+    fake.chmod(0o700)
+    mark = tmp_path / 'called'
+    environ.update(PENTACLE_REAL_TMUX=str(fake), MARK=str(mark))
+    assert subprocess.run([guard, 'kill-server'], env=environ).returncode == 64
+    assert not mark.exists()
+    for option, value in [('-L', 'fixture'), ('-S', str(tmp_path / 'sock'))]:
+        assert subprocess.run([guard, option, value, 'kill-server'], env=environ).returncode == 42
+    assert subprocess.run([fake, 'list-sessions'], env=environ).returncode == 42
