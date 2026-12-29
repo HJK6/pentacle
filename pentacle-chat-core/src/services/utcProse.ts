@@ -138,7 +138,7 @@ function makeFormatter(timeZone?: string): ZoneFormatter {
     if (!show.dated && dayKey(instant) === dayKey(contextInstant)) return time;
     const dayParts = day.formatToParts(instant);
     const dayPart = (type: string) => dayParts.find((p) => p.type === type)?.value || '';
-    const name = show.weekday ? `${weekday().formatToParts(instant).find((p) => p.type === 'weekday')?.value || ''}, ` : '';
+    const name = show.weekday ? `${weekday().format(instant)}, ` : '';
     return `${name}${dayPart('month')} ${dayPart('day')}${show.year ? `, ${dayPart('year')}` : ''}, ${time}`;
   };
 }
