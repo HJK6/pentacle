@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import threading
+import pytest
 
 from smoke.test_assistant_owed_socket import eventually
 from test_assistant_batched_replies import (COMPOSITE, GOAL, ack_args, classify_args, daemon, enable_enforcement,
@@ -150,3 +151,19 @@ def test_relink_and_queue_through_the_command_line(tmp_path):
         queue = cli("assistant", "owed", "queue", "--composite-stream-id", COMPOSITE)
         assert {row["spec_id"] for row in queue["rows"]} >= {GUIDE, TEXTING}
         assert [p["owed_id"] for p in queue["promises"]] == [oid]
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["fresh", "upgrade"])
+def test_default_requires_disposition_from_current_cli(tmp_path, upgrade):
+    if upgrade:
+        with daemon(tmp_path, owes_required=False, extra_env={"PENTACLE_ASSISTANT_OWES_REQUIRED": "0"}) as (state, cli):
+            first = final_args(land(state, tmp_path, "first"), "first")
+            original = cli(*first)
+    with daemon(tmp_path, owes_required=False) as (state, cli):
+        if upgrade:
+            replay = cli(*first)
+            assert replay["duplicate"] and replay["event_id"] == original["event_id"]
+        args = final_args(land(state, tmp_path, "next"), "next")
+        refusal = cli(*args, expected=1)
+        assert refusal["error_code"] == "assistant_publish_owes_required"
+        assert cli(*args, "--owes", "none")["owed_id"] is None
