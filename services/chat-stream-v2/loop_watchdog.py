@@ -17,12 +17,17 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import threading
 import time
 import uuid
 
 log = logging.getLogger("chat_streamd_v2.loop_watchdog")
 INTERVAL_S = 1.0
+# Local sampling only. The external checker and handoff still run once a second.
+PULSE_S = 0.2
+SAMPLE_AFTER_S = 1.0
+SAMPLE_COOLDOWN_S = 30.0
 STALL_S = 5.0
 MAX_BYTES = 4096
 CAUSES = frozenset({"loop", "store", "loop_store", "unavailable"})
@@ -264,6 +269,22 @@ async def _no_record(**_fields) -> None:
     return None
 
 
+def _loop_stack(ident):
+    """Innermost first. Never format a traceback, read source, or retain frames."""
+    frame = sys._current_frames().get(ident)
+    stack = []
+    while frame is not None and len(stack) < 20:
+        code = frame.f_code
+        name = os.path.basename(code.co_filename.replace("\\", "/"))
+        stack.append({
+            "file": name if re.fullmatch(r"[\w.-]{1,56}\.py", name, re.ASCII) else "<unknown>",
+            "line": frame.f_lineno,
+            "function": code.co_name if re.fullmatch(r"[\w<>]{1,56}", code.co_name, re.ASCII) else "<unknown>",
+        })
+        frame = frame.f_back
+    return stack
+
+
 class LoopWatchdog:
     """One bounded publisher thread, loop pulse and serialized handoff consumer."""
     def __init__(self, store, on_loop_stalled=_no_record, *, progress_path: Path | None = None,
@@ -283,6 +304,11 @@ class LoopWatchdog:
         self.stop_event = threading.Event()
         self.thread = None
         self.pulse_handle = None
+        self.loop_ident = None
+        self.loop_cpu = 0.0
+        self.sampled_seq = None
+        self.sample_after = 0.0
+        self.pending_sample = self.recovered = None
         self.last_diagnostic = None
         self.binding_available = False
 
@@ -295,15 +321,50 @@ class LoopWatchdog:
     def start(self, loop) -> None:
         if self.thread is not None:
             raise RuntimeError('monitor_already_started')
+        self.loop_ident = threading.get_ident()
+
         def pulse():
-            with self.lock:
-                self.loop_seq += 1
-                self.loop_at = time.monotonic()
+            self._pulse()
             if not self.stop_event.is_set():
-                self.pulse_handle = loop.call_later(INTERVAL_S, pulse)
+                self.pulse_handle = loop.call_later(PULSE_S, pulse)
         pulse()
         self.thread = threading.Thread(target=self._publish, name='loop-progress', daemon=True)
         self.thread.start()
+
+    def _pulse(self):
+        with self.lock:
+            self.loop_seq += 1
+            self.loop_at, self.loop_cpu = time.monotonic(), time.process_time()
+            if self.pending_sample is not None and self.recovered is None:
+                self.recovered = self.loop_at, self.loop_cpu
+
+    def _sample_stall(self):
+        # Only the publisher samples or logs. Capture in flight, then report the
+        # first returning pulse or a lower bound if the loop is still blocked.
+        now = time.monotonic()
+        with self.lock:
+            seq, at, cpu = self.loop_seq, self.loop_at, self.loop_cpu
+        if self.pending_sample is None:
+            if seq == self.sampled_seq or now < self.sample_after or now - at <= SAMPLE_AFTER_S:
+                return
+            self.sampled_seq = seq
+            stack = _loop_stack(self.loop_ident)
+            with self.lock:
+                if self.loop_seq != seq:
+                    return  # Recovered during capture. Do not attribute a healthy stack.
+                self.pending_sample = at, cpu, stack
+
+        at, cpu, stack = self.pending_sample
+        with self.lock:
+            end = self.recovered
+            if end is None and now - at < STALL_S:
+                return
+            self.pending_sample = self.recovered = None
+        self.sample_after = now + SAMPLE_COOLDOWN_S
+        elapsed, used = end or (now, time.process_time())
+        entry = {"silence_ms": round((elapsed - at) * 1000), "recovered": end is not None,
+                 "process_cpu_ms": round((used - cpu) * 1000), "stack": stack}
+        _diagnostic("loop_stall_sample %s", json.dumps(entry, separators=(",", ":")))
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -364,7 +425,15 @@ class LoopWatchdog:
                 _diagnostic('daemon_progress cause=%s checker_handoff_available=%s protected=false',
                             cause or 'healthy', self.binding_available)
                 self.last_diagnostic = diagnostic
-            self.stop_event.wait(INTERVAL_S)
+            deadline = time.monotonic() + INTERVAL_S
+            while (remaining := deadline - time.monotonic()) > 0:
+                if self.stop_event.wait(min(PULSE_S, remaining)):
+                    return
+                try:
+                    self._sample_stall()
+                except Exception:
+                    # An unavailable stack must never interrupt the checker.
+                    pass
 
     async def consume_once(self) -> None:
         with self.lock:

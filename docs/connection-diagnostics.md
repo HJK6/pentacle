@@ -16,7 +16,8 @@ files in mode 0600. No directory is created implicitly. Malformed configuration
 fails startup; missing/insecure files leave monitoring unavailable while existing
 daemon work continues. With neither setting, only local diagnostics run.
 
-`loop_watchdog.py` owns a single publisher thread and a one-second MAIN pulse.
+`loop_watchdog.py` owns one publisher thread and a 200 ms MAIN pulse. The
+publisher still exchanges progress once per second.
 The Store's enqueue/start/finish hooks update counters and a queue-capped deque
 in O(1), without SQL, file I/O, logging, payload inspection or history scans. The
 publisher takes coherent snapshots and atomically replaces the progress file
@@ -36,6 +37,22 @@ payload, identity-bearing path, command, credential or contact information.
 `read_json`, `validate_snapshot`, and `cause_at` expose the strict portable wire
 contract. Invalid/future/negative/impossible progress is unavailable, not healthy.
 Monotonic timestamps are host-local and must not become persisted wall-clock ages.
+
+## Local loop samples
+
+By default, after more than one second without a pulse, that publisher
+samples the loop thread once. The local `loop_stall_sample` log entry includes
+up to 20 frames, innermost first, each with only a file basename, line number
+and function name. Names are bounded and the JSON stays under 4096 bytes.
+No source text, arguments or local values are collected. The sample does
+not enter the progress file or trigger an alert.
+
+The first returning pulse ends the measurement. If the loop is still silent at
+five seconds, the publisher emits once with `recovered=false` and the duration
+so far. `silence_ms` starts at the last pulse. `process_cpu_ms` covers the
+whole process over that interval. Wall time minus CPU time cannot measure
+disk wait. Entries are at least 30 seconds apart per publisher. Capture is
+best effort when the Python runtime or publisher itself cannot run.
 
 ## Independent checker contract
 

@@ -3411,6 +3411,8 @@ from store_watch_wake import (
 # for correctness belong on the Store.start critical path.
 _AFTER_READY_INDEX_DDL = (
     *WATCH_LOOKUP_INDEX_DDL,
+    # The implicit rowid suffix breaks equal timestamps in insertion order.
+    "CREATE INDEX IF NOT EXISTS idx_tell_retention ON v2_tell_deliveries(created_at DESC)",
     # Close and reopen retire routing notices for a single source.
     "CREATE INDEX IF NOT EXISTS idx_v2_outbound_active_routing "
     "ON v2_outbound_notices(source_stream_id) "
@@ -7404,8 +7406,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "AND NOT EXISTS (SELECT 1 FROM json_each(reply,'$.delivery.front_desk_attachment.batch_ids') a "
                 "JOIN v2_outbound_notices n ON n.notice_id=a.value WHERE n.delivered_at IS NULL "
                 "AND n.terminal_at IS NULL AND json_extract(n.metadata,'$.front_desk_reserved')=1) "
-                "AND tell_id NOT IN"
-                " (SELECT tell_id FROM v2_tell_deliveries ORDER BY created_at DESC LIMIT ?)",
+                "AND rowid IN (SELECT rowid FROM v2_tell_deliveries "
+                "ORDER BY created_at DESC, rowid ASC LIMIT -1 OFFSET ?)",
                 (TELL_RETENTION,),
             )
             conn.commit()
