@@ -56,6 +56,7 @@ PACKAGE_ROUTING = [
     ("wsclient", "upload_prompt_blob_once", "upload_prompt_blob_chunk", "upload-prompt"),
     ("wsclient", "upload_video_once.call", "request", "upload-video"),
     ("wsclient", "upload_video_once.call", "chat_video.append", "upload-video"),
+    ("fetch_attachments", "fetch.ask", "request", "fetch-attachments"),
     ("wsclient", "_fetch_blob_once_attempt", "fetch_blob", "fetch"),
     ("work_report_cli", "_read", "hello", "reader"),
     ("work_report_cli", "_read", "request", "reader"),
@@ -166,7 +167,7 @@ def test_package_egress_inventory():
     assert not errors, "\n".join(errors)
     assert Counter(sends) == Counter({(BOUNDARY, "send_frame"): 1, (BOUNDARY, "send_uncredentialed"): 1})
     assert Counter(connects) == Counter(CONNECTS)
-    assert len(PACKAGE_ROUTING) == len(set(row[:3] for row in PACKAGE_ROUTING)) == 33
+    assert len(PACKAGE_ROUTING) == len(set(row[:3] for row in PACKAGE_ROUTING)) == 34
     expected = Counter((module, function, "send_uncredentialed" if (module, function, kind) in UNCREDED else "send_frame") for module, function, kind, _ in PACKAGE_ROUTING)
     assert Counter(routes) == expected
 

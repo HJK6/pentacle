@@ -1,3 +1,4 @@
+import { hasChatVideo } from './chatVideo';
 import { acceptedOrigin, decodeThreadOrigin, directInputProof, threadOriginSequence, type OriginEvent, type ThreadOrigin } from './threadOrigins';
 import { decodeChildAgents } from "./daemonUpdates";
 import { dedupeRecentEventsByStream, mergeProgressiveUpdate } from './pentacleEventUtils';
@@ -12,6 +13,7 @@ import {
 import {
   findMatchingCompositeQueuedOptimisticIds,
   optimisticMatchesServerUser,
+  matchesVideoEcho,
   parseServerEventTimeStrict,
 } from './optimisticMatch';
 import { isHelperSuggestionEvent, isTerminalDividerText, isTransientTranscriptNoise } from './pentacleEventInterpreter';
@@ -521,6 +523,7 @@ function optimisticEventFromSend(
     text: send.text,
     client_origin: true,
     optimistic_id: send.optimistic_id,
+    ...(send.session_generation && { session_generation: send.session_generation }),
     pending: isOptimisticSendPending(send),
     created_at: send.created_at,
     ...(send.queued_at !== undefined ? { queued_at: send.queued_at } : {}),
@@ -777,7 +780,10 @@ export function sendOptimisticMessage(
     beginTurn?: boolean;
   },
 ): PentacleStreamState {
+  const recipient = hasChatVideo(args.attachments) ? sessionForStream(state, args.streamId) : undefined;
   const send: OptimisticSendState = {
+    ...(recipient && (recipient.session_kind === 'assistant_composite'
+      ? { video_home: true } : { session_generation: recipient.session_generation })),
     optimistic_id: args.optimisticId,
     request_id: args.requestId,
     stream_id: args.streamId,
@@ -1084,6 +1090,9 @@ export function reconcileOptimisticSendWithServerEvent(
   optimisticId: string,
   serverEvent: PentacleEvent,
 ): PentacleStreamState {
+  const pending = state.optimisticSends?.[optimisticId];
+  if ((hasChatVideo(pending?.attachments) || hasChatVideo(serverEvent.attachments))
+      && (!pending || !matchesVideoEcho(pending, serverEvent))) return state;
   if (isReturnedToPromptUserEvent(serverEvent)) {
     return markOptimisticReturnedToPromptByOptimisticId(state, optimisticId, Date.now());
   }
@@ -1175,6 +1184,7 @@ export function serverUserEchoMatchesAttachmentWrapper(
   caption: string,
   eventText: string,
 ): boolean {
+  if (hasChatVideo(attachments)) return false;
   const keys = (attachments ?? [])
     .map((attachment) => String(attachment.key || '').toLowerCase())
     .filter(Boolean);
@@ -1242,6 +1252,7 @@ function findUnambiguousOptimisticEchoMatch(
       send &&
       !matchedOptimisticIds?.has(event.optimistic_id) &&
       send.stream_id === event.stream_id &&
+      (!(hasChatVideo(send.attachments) || hasChatVideo(event.attachments)) || matchesVideoEcho(send, event)) &&
       send.turn_queued !== true &&
       send.status !== 'cancelled' &&
       send.status !== 'returned_to_prompt'
@@ -1259,10 +1270,11 @@ function findUnambiguousOptimisticEchoMatch(
     return compositeOptimisticIds.find((optimisticId) => !matchedOptimisticIds?.has(optimisticId)) ?? null;
   }
 
+  if (hasChatVideo(event.attachments)) return null;
   const sameTextCandidates = availableOptimisticSends(optimisticSends, matchedOptimisticIds)
     .filter(([, send]) => (
       send.turn_queued !== true &&
-      canUseTextFallbackStatus(send.status) &&
+      !hasChatVideo(send.attachments) && canUseTextFallbackStatus(send.status) &&
       send.stream_id === event.stream_id &&
       // An attachment send's echo is the daemon wrapper, not the caption; match
       // it by its embedded attachment keys so it reconciles like a plain echo.
@@ -1321,9 +1333,27 @@ function reconcileCompositeOptimisticEcho(
   return next;
 }
 
+// The ordinary merge also uses optimistic_id as a visual row key. Strip an
+// unproven correlation before that path can replace the operator's pending row.
+function guardVideoEcho(state: PentacleStreamState, event: PentacleEvent): PentacleEvent {
+  if (!event.optimistic_id || event.client_origin) return event;
+  const send = state.optimisticSends?.[event.optimistic_id];
+  if (!send || (!hasChatVideo(send.attachments) && !hasChatVideo(event.attachments))
+      || matchesVideoEcho(send, event)) return event;
+  const { optimistic_id: _unmatched, ...uncorrelated } = event;
+  return uncorrelated;
+}
+
+function matchesPriorVideo(prior: PentacleEvent, event: PentacleEvent) {
+  if (!hasChatVideo(prior.attachments) && !hasChatVideo(event.attachments)) return true;
+  return !!prior.optimistic_id && matchesVideoEcho({
+    ...prior, optimistic_id: prior.optimistic_id, video_home: !prior.session_generation && prior.message_id === prior.optimistic_id,
+  }, event);
+}
+
 function snapshotEventMatchesPriorCorrelatedOptimistic(prior: PentacleEvent, event: PentacleEvent) {
   const priorDaemonSeq = Number(prior.correlatedDaemonSeq);
-  if (!prior.optimistic_id || !Number.isFinite(priorDaemonSeq)) return false;
+  if (!prior.optimistic_id || !Number.isFinite(priorDaemonSeq) || !matchesPriorVideo(prior, event)) return false;
   return (
     event.stream_id === prior.stream_id &&
     event.kind === prior.kind &&
@@ -2110,7 +2140,7 @@ export function applyPentacleEvent(
   rawEvent: PentacleEvent,
   limit = PENTACLE_RECENT_EVENT_LIMIT,
 ): PentacleStreamState {
-  const event = normalizeEvent(rawEvent);
+  const event = guardVideoEcho(state, normalizeEvent(rawEvent));
   const existing = state.sessions.find((item) => item.stream_id === event.stream_id);
   const turnTransitionTarget = nextTurnStateForEvent(
     state.workingByStream?.[event.stream_id],
@@ -2215,8 +2245,10 @@ export function applyPentacleEvent(
 
   const eventSeq = Number(event.correlatedDaemonSeq ?? event.daemon_seq);
   const eventStreamId = String(event.stream_id || '');
+  // A conflicting server video must not consume the ID of a later canonical echo.
   const optimisticPriorIndex = event.optimistic_id
-    ? state.events.findIndex((item) => item.optimistic_id === event.optimistic_id)
+    ? state.events.findIndex((item) => item.optimistic_id === event.optimistic_id
+      && (item.client_origin === true || event.client_origin === true || matchesPriorVideo(item, event)))
     : -1;
   if (optimisticPriorIndex !== -1 || Number.isFinite(eventSeq)) {
     const priorIndex = optimisticPriorIndex !== -1
@@ -2227,6 +2259,7 @@ export function applyPentacleEvent(
       ));
     if (priorIndex !== -1) {
       const prior = state.events[priorIndex];
+      if (prior.client_origin && !event.client_origin && !matchesPriorVideo(prior, event)) return state;
       const sameOptimisticClientReplacement = event.client_origin === true &&
         Boolean(event.optimistic_id) && event.optimistic_id === prior.optimistic_id;
       const merged = sameOptimisticClientReplacement
@@ -2685,7 +2718,7 @@ export function selectCurrentTailEvents(
   }
   return filterCurrentTailRegression(
     state,
-    normalizeFetchedIncomingEvents(rawEvents),
+    normalizeFetchedIncomingEvents(rawEvents).map(event => guardVideoEcho(state, event)),
     requestedStreamIds,
     ingressSource,
   );
@@ -2731,7 +2764,7 @@ export function applyFetchedStreamEvents(
   }
   const incoming = carryPriorCorrelatedOptimisticEvents(
     state,
-    normalizeFetchedIncomingEvents(rawEvents),
+    normalizeFetchedIncomingEvents(rawEvents).map(event => guardVideoEcho(state, event)),
   );
   if (incoming.length === 0) {
     if (requestedStreamIds.size > 0) {
@@ -2946,7 +2979,7 @@ export function applyPentacleSnapshotMessage(
     : null;
   const hasIncomingEvents = incomingEvents !== null;
   const events = incomingEvents
-    ? dedupeRecentEventsByStream(incomingEvents.map(normalizeEvent).filter((event) => (
+    ? dedupeRecentEventsByStream(incomingEvents.map(event => guardVideoEcho(state, normalizeEvent(event))).filter((event) => (
       event.kind !== 'DRAFT' &&
       event.kind !== 'WORKING' &&
       !isHelperSuggestionEvent(event) &&

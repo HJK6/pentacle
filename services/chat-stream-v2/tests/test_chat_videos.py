@@ -77,7 +77,7 @@ def test_agent_playback_does_not_enable_operator_sending(tmp_path):
         async with videos_fixture(tmp_path) as (videos, _store):
             assert (await call(videos, "limits", auth=AUTH))["upload"] is True
             assert (await call(videos, "limits", auth=OPERATOR))["upload"] is False
-            assert (await refused(call(videos, "begin", auth=OPERATOR, name="a.mp4", size_bytes=1)))[0] == "chat_video_off"
+            assert (await refused(call(videos, "begin", auth=OPERATOR, name="a.mp4", size_bytes=1)))[0] == "operator_videos_disabled"
     asyncio.run(run())
 
 

@@ -1,3 +1,4 @@
+import { hasChatVideo, sameChatVideo } from './chatVideo';
 import type { OptimisticSendState, PentacleEvent } from '../types/pentacle';
 import { normalizeSubmissionText, providerDisplayText } from './providerWrapper';
 
@@ -22,6 +23,17 @@ export function parseServerEventTimeStrict(event: PentacleEvent): number | null 
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+type VideoSend = Pick<OptimisticSendState, 'stream_id' | 'optimistic_id' | 'attachments' | 'video_home' | 'session_generation'>;
+
+/** A caption, request attempt or physical receipt never identifies a video send. */
+export function matchesVideoEcho(send: VideoSend, event: PentacleEvent): boolean {
+  return event.kind === 'USER' && !event.client_origin && send.stream_id === event.stream_id
+    && !!send.optimistic_id && event.optimistic_id === send.optimistic_id
+    && sameChatVideo(send.attachments, event.attachments)
+    && (send.video_home ? event.message_id === send.optimistic_id
+      : !!send.session_generation && event.session_generation === send.session_generation);
+}
+
 /**
  * Pure optimistic-send ↔ server-USER-echo matcher. Returns true when the given
  * server event is the daemon's echo of this optimistic send:
@@ -38,13 +50,14 @@ export function parseServerEventTimeStrict(event: PentacleEvent): number | null 
  * window constant while sharing one matcher.
  */
 export function optimisticMatchesServerUser(
-  send: Pick<OptimisticSendState, 'stream_id' | 'text' | 'created_at' | 'optimistic_id' | 'message_id'>,
+  send: Pick<OptimisticSendState, 'stream_id' | 'text' | 'created_at' | 'optimistic_id' | 'message_id' | 'session_generation' | 'video_home' | 'attachments'>,
   serverEvent: PentacleEvent,
   windowMs: number,
 ): boolean {
   if (String(serverEvent.kind || '').toUpperCase() !== 'USER') return false;
   if (serverEvent.client_origin === true) return false;
   if (serverEvent.stream_id !== send.stream_id) return false;
+  if (hasChatVideo(send.attachments) || hasChatVideo(serverEvent.attachments)) return matchesVideoEcho(send, serverEvent);
   if (serverEvent.optimistic_id) return serverEvent.optimistic_id === send.optimistic_id;
   if (serverEvent.message_id && send.message_id) return serverEvent.message_id === send.message_id;
   if (normalizeSubmissionText(providerDisplayText(serverEvent)) !== normalizeSubmissionText(send.text)) return false;
@@ -59,17 +72,17 @@ export function optimisticMatchesServerUser(
  * already-addressed echo from settling an optimistic row accidentally.
  */
 export function findMatchingCompositeQueuedOptimisticIds(
-  event: Pick<PentacleEvent, 'kind' | 'text' | 'stream_id' | 'optimistic_id'>,
-  sends: Iterable<Pick<OptimisticSendState, 'optimistic_id' | 'stream_id' | 'text' | 'created_at' | 'queued_at' | 'status'>>,
+  event: Pick<PentacleEvent, 'kind' | 'text' | 'stream_id' | 'optimistic_id' | 'attachments'>,
+  sends: Iterable<Pick<OptimisticSendState, 'optimistic_id' | 'stream_id' | 'text' | 'created_at' | 'queued_at' | 'status' | 'attachments'>>,
 ): string[] {
-  if (String(event.kind || '').toUpperCase() !== 'USER' || event.optimistic_id) return [];
+  if (String(event.kind || '').toUpperCase() !== 'USER' || event.optimistic_id || hasChatVideo(event.attachments)) return [];
   const queuedStatuses = new Set<OptimisticSendState['status']>([
     'queued', 'dispatched', 'acked', 'indeterminate', 'echoed', 'failed',
   ]);
   const queued = Array.from(sends)
     .filter((send) => send.stream_id === event.stream_id && send.queued_at !== undefined && queuedStatuses.has(send.status))
     .sort((left, right) => left.created_at - right.created_at);
-  if (queued.length < 2) return [];
+  if (queued.length < 2 || queued.some(send => hasChatVideo(send.attachments))) return [];
   return queued.map((send) => send.text).join('\n') === String(event.text || '')
     ? queued.map((send) => send.optimistic_id)
     : [];

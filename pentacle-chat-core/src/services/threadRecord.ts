@@ -1,4 +1,6 @@
 /** Thread-owned messages. An agent or a delivery attempt never identifies a submission. */
+import { chatVideoAttachment, hasChatVideo } from './chatVideo.ts';
+import type { ChatAttachment } from '../types/pentacle';
 import type { ThreadShow } from './threadTimeline';
 
 type Identity = { readonly thread_id: string; readonly request_id: string };
@@ -6,9 +8,15 @@ export type ClosedDecision = { readonly expected_revision: string } &
   ({readonly route: 'reopen' | 'new'; readonly destination_id?: never} |
    {readonly route: 'existing'; readonly destination_id: string});
 type ThreadImage = {readonly key: string; readonly mime: string; readonly bytes?: number; readonly width?: number; readonly height?: number};
-export type ThreadMedia = {readonly attachments?: readonly ThreadImage[]; readonly voice?: {readonly duration_s: number}};
+export type ThreadMedia = {readonly attachments?: readonly ChatAttachment[]; readonly operator_video_target?: string; readonly voice?: {readonly duration_s: number}};
 
-export function threadMedia({attachments, voice}: ThreadMedia = {}): ThreadMedia {
+export function threadMedia({attachments, voice, operator_video_target}: ThreadMedia = {}): ThreadMedia {
+  if (hasChatVideo(attachments) || operator_video_target !== undefined) {
+    const video = attachments?.length === 1 && chatVideoAttachment(attachments[0]);
+    if (!video || voice !== undefined || !valid(operator_video_target)) throw new TypeError('Invalid thread video');
+    Object.freeze(video.still);
+    return { attachments: Object.freeze([Object.freeze(video)]), operator_video_target };
+  }
   if (voice !== undefined) {
     const duration_s = voice?.duration_s;
     if (attachments !== undefined || !Number.isFinite(duration_s) || duration_s < 0.001 || duration_s > 600)
@@ -25,7 +33,20 @@ export function threadMedia({attachments, voice}: ThreadMedia = {}): ThreadMedia
   }))};
 }
 
-export function acceptsThreadMedia(request: ThreadMedia, source?: {media_protocol?: string} | null) {
+// Callers supply only a fresh, scoped show. The opaque value pins the
+// assignment across upload and retry. The service still checks access.
+export function threadVideoTarget(show: Partial<ThreadShow> | null | undefined, threadId: string): string | undefined {
+  return show?.type === 'thread_ledger.thread.show.ok' && valid(threadId) && show.thread_id === threadId
+    && show.canonical_thread_id === threadId && show.merged_into === null && show.state === 'open'
+    && show.append_protocol === 'composite_v2' && show.media_protocol === 'thread_media_v1'
+    && valid(show.operator_video_target) ? show.operator_video_target : undefined;
+}
+
+export function acceptsThreadMedia(request: ThreadMedia & { thread_id?: string }, source?: Partial<ThreadShow> | null) {
+  if (hasChatVideo(request.attachments) || request.operator_video_target !== undefined) {
+    return valid(request.thread_id) && valid(request.operator_video_target)
+      && threadVideoTarget(source, request.thread_id) === request.operator_video_target;
+  }
   return (!request.attachments && !request.voice) || source?.media_protocol === 'thread_media_v1';
 }
 
@@ -74,8 +95,9 @@ export function matchesRecordTarget(show: ThreadShow | null, id: string, fresh: 
 export function threadRecordAppend(request: Submission) {
   const {thread_id, request_id, input, closed_decision} = request;
   const media = threadMedia(request);
-  if (!valid(thread_id) || !valid(request_id) || !(valid(input) || (input === '' && media.attachments))) throw new TypeError('Invalid thread submission');
-  if (closed_decision !== undefined && !validDecision(closed_decision, thread_id)) throw new TypeError('Invalid destination');
+  const caption = typeof input === 'string' && media.attachments && (input === '' || media.operator_video_target);
+  if (!valid(thread_id) || !valid(request_id) || !(valid(input) || caption)) throw new TypeError('Invalid thread submission');
+  if (closed_decision !== undefined && (media.operator_video_target || !validDecision(closed_decision, thread_id))) throw new TypeError('Invalid destination');
   return {type: append, thread_id, request_id, input, ...media,
     ...(closed_decision ? {closed_decision: Object.freeze({...closed_decision})} : {})} as const;
 }
@@ -192,7 +214,7 @@ export function validThreadOpening(value: unknown): value is ThreadOpening {
 
 function openingInput(request_id: string, input: string, source?: string, request?: ThreadMedia) {
   const media = threadMedia(request);
-  if (!valid(request_id) || !(valid(input) || (input === '' && media.attachments))) throw new TypeError('Invalid first message');
+  if (media.operator_video_target || !valid(request_id) || !(valid(input) || (input === '' && media.attachments))) throw new TypeError('Invalid first message');
   return {request_id, input, ...sourceRef(source), ...media};
 }
 export function startMessage(request_id: string, input: string, source?: string, media?: ThreadMedia) {

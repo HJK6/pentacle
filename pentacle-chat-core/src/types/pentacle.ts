@@ -99,6 +99,7 @@ export type PentacleMessageSummary = { text: string; revision: number };
 export type PentacleMessageDutyState = 'waiting' | 'working' | 'acknowledged' | 'answered';
 
 export interface PentacleEvent {
+  session_generation?: string;
   /** The agent's summary of this operator message, when one is saved. */
   summary?: PentacleMessageSummary;
   daemon_seq: number;
@@ -665,6 +666,9 @@ export type OptimisticSendStatus =
 export type PentacleSendState = 'queued' | 'sending' | 'failed' | 'cancelled';
 
 export interface OptimisticSendState {
+  /** Original recipient for a direct video. Home uses its logical message ID. */
+  session_generation?: string;
+  video_home?: boolean;
   optimistic_id: string;
   request_id: string;
   stream_id: string;

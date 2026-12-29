@@ -605,6 +605,7 @@ def assemble_chat_videos(server, blobs: BlobStore, root, *, settings=None, **kwa
     videos = ChatVideos(server.store, blobs, FolderPlace(root), settings or VideoSettings.from_env(),
                         desk_bound=desk_bound,
                         sends_to=sends_to, tell_desk=tell_desk, broadcast=server.broadcast, **kwargs)
+    videos.operator.server = server
     server.chat_videos = server.store.chat_videos = videos
     server.handlers.update(videos.wire_handlers())
     server.lock_free_reads.update({"chat_video.read", "chat_video.get", "chat_video.limits"})

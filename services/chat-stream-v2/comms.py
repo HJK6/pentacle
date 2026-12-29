@@ -1004,6 +1004,14 @@ class Comms:
             # No intent row proves this code has not reached its paste boundary.
             # A queue claim alone is not permission to call it an ambiguous send.
             check_existing = False
+        if "_operator_video_owner" in msg:
+            # Prior receipts return above. Only new input needs a live receiver.
+            from functools import partial
+            videos = getattr(self.store, "chat_videos", None)
+            if videos is None:
+                raise VerbError("operator_videos_disabled", "Operator video sending is switched off.")
+            await videos.operator.require_receiver(msg["to_stream_id"])
+            msg = {**msg, "_thread_work_check": partial(videos.operator.notice, msg["_operator_video_owner"])}
         route, body = await self._route(msg)
         target = str(route["final_target"])
         await self._validate_assistant_request_target(msg, route)
@@ -2332,7 +2340,15 @@ class Comms:
         await self._assert_codex_input_allowed(route, body, msg)
 
         raw_attachments = msg.get("attachments")
-        if raw_attachments is None or raw_attachments == []:
+        videos = getattr(self.store, "chat_videos", None)
+        film = videos and videos.operator.video(raw_attachments)
+        if film:
+            if not (msg.get("_video_sender") or msg.get("_assistant_composite_backend_dispatch")):
+                raise VerbError("operator_video_sender_unverified", "The sender has changed.")
+            if route["forwarded"]:
+                raise VerbError("chat_video_other_chat", "A video cannot be forwarded.")
+            attachments = raw_attachments
+        elif raw_attachments is None or raw_attachments == []:
             attachments: list[dict] = []
         elif operator_documents.has_documents(raw_attachments):
             attachments = await self._document_send_attachments(msg, route, raw_attachments)
@@ -2346,7 +2362,7 @@ class Comms:
             raise VerbError("bad_request", "message is empty after sanitize")
         if not body.strip() and not attachments:
             raise VerbError("bad_request", "message is required")
-        display_text = body.strip() if attachments else body
+        display_text = body.strip() if attachments and not film else body
         # Stamp wire_text only; display_text stays the operator-visible payload.
         # Attachments re-derive wire_text in _materialize_send_plan (re-stamped there).
         send_anchor = str(msg.get("request_id") or msg.get("msg_id") or "send")
@@ -2483,6 +2499,13 @@ class Comms:
         """Materialize and stage every attachment before the first paste."""
         if not plan.attachments:
             return plan
+        if locator := plan.message.get("_media_locator"):
+            caption = plan.display_text
+            wire = self.store.chat_videos.operator.command(locator) + ("\n" + caption if caption else "")
+            wire = self._peer_delivery_wire(plan.message, "send", plan.message["request_id"], wire)
+            assert_injectable(wire)
+            # Preserve the admission wire so the caller records the materialized wire before paste.
+            return replace(plan, wire_text=wire)
         paths = await self.stage_attachments(str(plan.route["final_target"]), plan.attachments)
         wire_text = build_attachment_inject_text(
             paths, plan.display_text, exact="_home_opening" in plan.meta or "_home_forward" in plan.meta,
@@ -2612,6 +2635,7 @@ class Comms:
             raise VerbError("thread_public_append_provider_unsupported", "Thread input provider is unsupported", phase="not_started")
         tmux = self.hosts.tmux_for(host) if self.hosts is not None else self.spawnctl.tmux
         entered = False
+        media = "_media_locator" in plan.message
 
         @asynccontextmanager
         async def input_guard(**kwargs):
@@ -2623,6 +2647,9 @@ class Comms:
                     entered = True
                 if chat := plan.meta.get("_registered_chat"):
                     self.store.registered_chat.check_operator(self, plan.message["_auth_context"], chat)
+                # The first paste checks after staging. An Enter-only retry still needs its own check.
+                if media and kwargs.get("phase") == "enter_failed":
+                    await self.store.chat_videos.operator.before_input(plan)
                 yield
 
         before: str | None = None
@@ -2658,12 +2685,19 @@ class Comms:
                     if not str(exc).startswith("home_discussion_"):
                         raise
                     raise VerbError(str(exc), str(exc), phase="not_started") from None
+            if media:
+                # Only activate retrieval once staging has finished and the pane is still eligible.
+                try:
+                    await self.store.chat_videos.operator.before_input(plan)
+                except VerbError as exc:
+                    exc.extra["phase"] = "not_started"
+                    raise
             if chat:
                 plan.chat_paste_possible = True
 
         # load-buffer can yield after the account guard. Recheck just before paste-buffer.
         staged = ({"before_body": before_body}
-                  if plan.receiver is not None or plan.meta.get("_registered_chat") or "_home_opening" in plan.meta else {})
+                  if media or plan.receiver is not None or plan.meta.get("_registered_chat") or "_home_opening" in plan.meta else {})
         observation: list[str] = []
         if provider not in SUBMIT_PREDICATES:
             async with input_guard(claim=True, recovery_verb="send"):
@@ -3403,6 +3437,8 @@ class Comms:
             meta_json=json.dumps(plan.meta, separators=(",", ":"), sort_keys=True),
             thread_public_claim=public_claim,
             **({"home_guard": origin} if origin else {}),
+            **({"video_message": plan.message} if plan.message.get("_video_sender") or
+               (plan.attachments and plan.attachments[0].get("mime") == "video/mp4") else {}),
             **({"home_guard": msg["_auth_context"]["home_opening"][0]} if "_home_opening" in plan.meta else {}),
             **({"home_guard": msg["_auth_context"]["home_forward"][0]} if "_home_forward" in plan.meta else {}),
         )
@@ -3570,6 +3606,8 @@ class Comms:
         row = self.sessions.get(stream_id) or await self.store.fetch_session(host, name) or {}
         caption = (caption or "").strip()
         content_kind = ("image_and_text" if caption else "attachment_only") if attachments else "text"
+        if caption and attachments and attachments[0].get("mime") == "video/mp4":
+            content_kind = "video_and_text"
         event = {
             "stream_id": stream_id,
             "host": host,

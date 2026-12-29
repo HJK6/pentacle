@@ -13,6 +13,8 @@ VIDEO_MEDIA_TYPE = "video/mp4"
 VIDEO_EXTENSIONS = (".mp4", ".mov")
 #: Decoded bytes in one piece, either way.
 PIECE_MAX_BYTES = 1024 * 1024
+#: Receiver bound includes the maximum index growth after upload.
+PREPARED_MAX_BYTES = 200_000_000 + 4 * 1024 * 1024
 #: What every client draws. A film beyond it would show as an unsupported attachment.
 SIDE_MAX = 16_384
 LENGTH_MAX_MS = 24 * 3600 * 1000
