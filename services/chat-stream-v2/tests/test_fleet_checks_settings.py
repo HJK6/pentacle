@@ -28,13 +28,13 @@ async def rows(h, sql, *params):
     return await h.store.read_feature(lambda c: [tuple(r) for r in c.execute(sql, params)])
 
 
-def test_defaults_are_off_with_the_documented_intervals(tmp_path):
+def test_only_fleet_defaults_on_with_the_documented_intervals(tmp_path):
     async def body(h):
         feature = make(h)
         status = await feature.fleet.read(OPERATOR)
         checks = {row["key"]: row for row in status["checks"]}
         assert set(checks) == {"fleet", "guidance"}
-        assert (checks["fleet"]["mode"], checks["fleet"]["interval_s"], checks["fleet"]["source"]) == ("off", 300, "default")
+        assert (checks["fleet"]["mode"], checks["fleet"]["interval_s"], checks["fleet"]["source"]) == ("on", 300, "default")
         assert (checks["guidance"]["mode"], checks["guidance"]["interval_s"]) == ("off", 86400)
         assert checks["fleet"]["next_eval_at"] is None and checks["fleet"]["last_eval_at"] is None
     run(tmp_path, body)
@@ -72,7 +72,7 @@ def test_malformed_values_and_unknown_keys_are_rejected_atomically(tmp_path, nam
     run(tmp_path, body)
 
 
-def test_unreadable_stored_value_reads_as_the_default(tmp_path):
+def test_unreadable_mode_disables_the_check(tmp_path):
     async def body(h):
         def corrupt(conn):
             with conn:
@@ -84,7 +84,7 @@ def test_unreadable_stored_value_reads_as_the_default(tmp_path):
     run(tmp_path, body)
 
 
-def test_remove_returns_to_default_off_and_keeps_evidence_and_cursor(tmp_path):
+def test_remove_stores_off_and_keeps_evidence_and_cursor(tmp_path):
     async def body(h):
         feature = make(h)
         await put(h, "check.fleet.mode", "on")
@@ -99,12 +99,12 @@ def test_remove_returns_to_default_off_and_keeps_evidence_and_cursor(tmp_path):
         await h.store.submit(seed)
         result = await feature.fleet.remove(OPERATOR, "fleet")
         assert result["key"] == "fleet" and result["mode"] == "off" and result["interval_s"] == 300
-        assert await rows(h, "SELECT k FROM kv WHERE k LIKE 'check.fleet.%'") == []
+        assert await rows(h, "SELECT k,v FROM kv WHERE k LIKE 'check.fleet.%'") == [("check.fleet.mode", "off")]
         assert await rows(h, "SELECT cursor FROM v2_fleet_check_state WHERE key='fleet'") == [("cursor-1",)]
         assert await rows(h, "SELECT pass_id FROM v2_fleet_check_evidence") == [("p1",)]
         row = next(r for r in (await feature.fleet.read(OPERATOR))["checks"] if r["key"] == "fleet")
-        assert (row["mode"], row["source"], row["cursor"]) == ("off", "default", "cursor-1")
-        # Removing a key with nothing configured is a clean no-op; an unknown key is refused.
+        assert (row["mode"], row["source"], row["cursor"]) == ("off", "override", "cursor-1")
+        # Removing an already stopped check is a clean no-op; an unknown key is refused.
         assert (await feature.fleet.remove(OPERATOR, "fleet"))["removed"] is False
         for bad in ("nope", "", "Fleet", None, "fleet.mode"):
             with pytest.raises(ValueError, match="heartbeat_check_unknown"):

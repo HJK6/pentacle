@@ -119,6 +119,15 @@ Set `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0` and restart the daemon to stop
 future deliveries. The switch cannot erase instructions a running agent already received.
 You can still use **New thread** with the [manual prerequisites](thread-ledger.md#start-one-yourself).
 
+## Service defaults
+
+On a new installation or upgrade, the service keeps your saved choices.
+A damaged mode disables that check.
+
+- The front desk names a [thread](reference/thread-ledger.md) for each new start, including scheduled starts, or gives a reason with `--no-thread`. Existing schedules still run.
+- The [close check](reference/thread-ledger.md#the-desks-review-and-the-close-check) follows status counting. Rolling review waits for its sources.
+- [Fleet checks](../services/chat-stream-v2/deploy/fleet-checks.md) start when a desk is bound. To stop them, run `agent-orch heartbeat check-remove fleet`.
+
 ## Bootstrap your own assistant
 
 This recipe is for a fresh installation. It uses a separate database and

@@ -88,6 +88,7 @@ DEFAULTS = {
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
     MESSAGE_SUMMARY: "off", MESSAGE_SUMMARY_MIN: "400",
     **{name: "off" if field == "mode" else str(CHECK_KEYS[key]) for name, (key, field) in CHECK_SETTINGS.items()},
+    "check.fleet.mode": "on",
 }
 # Managed desk copies, item reminders, parent reports and subscriber timing always use the
 # rows. The keys stay readable; a stored off is not in effect and cannot be set again.
@@ -384,10 +385,16 @@ def check_settings(conn, key):
 
 
 def remove_check(conn, key):
-    """Clear a check's override so it reads as the default off; its state and evidence stay."""
+    """Stop the check and reset its interval. Preserve state and evidence."""
     if not isinstance(key, str) or key not in CHECK_KEYS:
         raise ValueError("heartbeat_check_unknown")
-    removed = conn.execute("DELETE FROM kv WHERE k IN (?,?)", (f"check.{key}.mode", f"check.{key}.interval_s")).rowcount
+    mode = f"check.{key}.mode"
+    removed = conn.execute("DELETE FROM kv WHERE k=?", (f"check.{key}.interval_s",)).rowcount
+    if DEFAULTS[mode] == "on":
+        removed += conn.execute("""INSERT INTO kv(k,v) VALUES (?, 'off')
+            ON CONFLICT(k) DO UPDATE SET v='off' WHERE v!='off'""", (mode,)).rowcount
+    else:
+        removed += conn.execute("DELETE FROM kv WHERE k=?", (mode,)).rowcount
     check_changed(conn, key, stop=True)
     return bool(removed)
 

@@ -6939,7 +6939,7 @@ def build_parser() -> argparse.ArgumentParser:
     heartbeat_actions.add_parser("checks", help="Read each fleet check's mode, schedule and outstanding reason"
                                  ).set_defaults(func=heartbeat)
     heartbeat_remove = heartbeat_actions.add_parser(
-        "check-remove", help="Return a fleet check to its default off; its evidence and cursor stay")
+        "check-remove", help="Stop a check and reset its interval while keeping its evidence and cursor")
     heartbeat_remove.add_argument("key", help="The check key, such as fleet or guidance")
     heartbeat_remove.set_defaults(func=heartbeat)
     heartbeat_ping = heartbeat_actions.add_parser("ping", help="Submit a timer run over native loopback")

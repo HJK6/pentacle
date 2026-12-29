@@ -46,6 +46,7 @@ def test_off_checks_do_nothing_on_the_wake(tmp_path):
         clock = Clock()
         feature = make(h, clock)
         await feature.initialize()
+        await put(h, "check.fleet.mode", "off")
         await lane(h, "wl-a", [SPEC], bound=await seat(h, "lead-dead", status="closed"))
         await observe(h, {SPEC: "in_progress"})
         for _ in range(5):
@@ -396,6 +397,7 @@ def test_guidance_waits_for_the_configured_nine_then_runs_once_a_day(tmp_path, m
         clock = Clock(datetime(2026, 12, 13, 9, 30, tzinfo=CHICAGO).timestamp())
         feature = make(h, clock)
         await feature.initialize()
+        await put(h, "check.fleet.mode", "off")
         await put(h, "check.guidance.mode", "observe")
         assert await feature.fleet.tick() == []
         due = (await state(h, "guidance"))["next_due_at"]
@@ -421,6 +423,7 @@ def test_guidance_with_no_anchor_runs_when_enabled_and_then_every_interval(tmp_p
         clock = Clock()
         feature = make(h, clock)
         await feature.initialize()
+        await put(h, "check.fleet.mode", "off")
         await put(h, "check.guidance.mode", "observe")
         assert await feature.fleet.tick() == ["guidance"]
         assert (await state(h, "guidance"))["next_due_at"] == pytest.approx(clock() + 86400)
