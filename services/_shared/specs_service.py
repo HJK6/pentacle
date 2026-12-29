@@ -223,6 +223,7 @@ class _CaptureBatch:
         self.probing = False
         self.strict = False
         self.admission = False
+        self.assignment_id = None
 
 
 class SpecResolutionSnapshot:
@@ -230,6 +231,7 @@ class SpecResolutionSnapshot:
     def __init__(self, service: "SpecsSubsystem", catalog, tree, inputs, seal=None) -> None:
         self._service, self._catalog, self._tree = service, catalog, tree
         self._inputs, self.admission_seal = inputs, seal
+        self._base_seal = seal
         self._resolved: dict[str | None, dict[str, Any]] = {}
 
     def resolve_for_spawn(self, spec_id: str | None) -> dict[str, Any]:
@@ -300,7 +302,7 @@ class SpecResolutionSnapshot:
         seal = self.admission_seal
         if (self._service.memory_root == root and seal is not None and seal.precise
                 and self._service._monotonic() - seal.captured_at < 600
-                and self._service._probe_admission_seal(seal) is not None):
+                and self._service._probe_admission_seal(seal, base=self._base_seal) is not None):
             return seal.current
         return None
 
@@ -318,7 +320,8 @@ class SpecResolutionSnapshot:
             self._service._matches_from_index(self._catalog, spec_id))
 
 
-async def spec_resolution_view(specs: Any, *, ids=(), admission=False, join=True, tag_view=None, read_tags=None) -> Any:
+async def spec_resolution_view(specs: Any, *, ids=(), admission=False, join=True, tag_view=None, read_tags=None,
+                               assignment_id=None) -> Any:
     """Coalesce overlapping tree captures with at most 16 admitted callers.
 
     A caller that grants something durable passes join=False: its view then never comes
@@ -351,6 +354,7 @@ async def spec_resolution_view(specs: Any, *, ids=(), admission=False, join=True
         joined = time.monotonic()
         batch, owner = specs._request_capture(strict=strict, admission=admission, join=join)
         if owner:
+            batch.assignment_id = assignment_id
             async def drive():
                 if not batch.ready.done():
                     await asyncio.shield(asyncio.wrap_future(batch.ready))
@@ -1363,6 +1367,8 @@ class SpecsSubsystem:
                     batch.probing = (not batch.strict and seal is not None and seal.precise
                                      and self._monotonic() - seal.captured_at < 600)
                 view = self._probe_admission_seal(seal) if batch.probing else None
+                if view is None and batch.probing and batch.assignment_id:
+                    view = self._changed_assignment_view(seal, batch.assignment_id)
                 if view is None:
                     with self._capture_lock:
                         batch.probing = False
@@ -1378,7 +1384,34 @@ class SpecsSubsystem:
                     batch.result.set_exception(failure)
                 self._advance_capture()
 
-    def _probe_admission_seal(self, seal):
+    def _changed_assignment_view(self, seal, spec_id):
+        """One changed body, identical declaration. Never extend or replace the shared seal."""
+        owners = seal.tree.owners.get(spec_id, ())
+        if len(owners) != 1:
+            return None
+        _, folder = owners[0]
+        path = folder / "spec.md"
+        try:
+            first = self._read_identity_input(path)
+            if (not first[0] or first[0] == seal.current.inputs[path][0]
+                    or _parse_identity_bytes(path, first[1]).get("id") != spec_id):
+                return None
+            # Keep every alias, member and bucket fixed. Recheck the entry
+            # names even when a directory timestamp repeats after replacement.
+            folders = dict(seal.folders)
+            bucket = folders[folder.parent] = dict(folders[folder.parent])
+            bucket[folder.name] = (bucket[folder.name][0], first[0], None)
+            current = copy.copy(seal.current)
+            current.inputs = MappingProxyType({**current.inputs, path: _input_token(first)})
+            updated = seal._replace(current=current, folders=MappingProxyType(folders))
+            view = self._probe_admission_seal(updated, base=seal)
+            if view is not None:
+                view._verified_input(path)
+            return view
+        except SOURCE_READ_ERRORS:
+            return None
+
+    def _probe_admission_seal(self, seal, *, base=None):
         try:
             with _bounded_directory(self.memory_root / "work"):
                 config = self._capture_statuses_input()
@@ -1389,8 +1422,10 @@ class SpecsSubsystem:
                     self._probe_folders(self._work_dirs(statuses=statuses), seal.folders)
                 match = (_input_token(self._capture_statuses_input()) == seal.status_token
                          and not set(self._work_dirs(statuses=[])).difference(seal.folders))
-            if match and self._admission_seal is seal:
-                return self._view_from_seal(seal)
+            if match and self._admission_seal is (base or seal):
+                view = self._view_from_seal(seal)
+                view._base_seal = base or seal
+                return view
         except SOURCE_READ_ERRORS:
             return None
 

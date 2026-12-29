@@ -478,3 +478,40 @@ async def test_close_history_is_not_global_success(tmp_path):
         assert {ITEM, NEXT} <= seen
     finally:
         r.store.stop()
+
+
+@pytest.mark.parametrize("extra", ["body", "identity", "other", "expiry", "duplicate"])
+async def test_same_declared_target_edit_requires_a_complete_probe(tmp_path, monkeypatch, extra):
+    r = await rig(tmp_path)
+    try:
+        await command(r, 'assign')
+        seal = r.specs._admission_seal
+        captures = []
+        strict = r.specs._strict_capture
+        def record(**kwargs):
+            captures.append(True)
+            return strict(**kwargs)
+        monkeypatch.setattr(r.specs, '_strict_capture', record)
+        with (r.second/'spec.md').open('a') as f:
+            f.write('\nNew target body.\n')
+        if extra == 'expiry':
+            monkeypatch.setattr(r.specs, '_monotonic', lambda: seal.captured_at + 601)
+        if extra == 'other':
+            with (r.first/'spec.md').open('a') as f:
+                f.write('\nAnother change.\n')
+        if extra == 'identity':
+            (r.second/'spec.md').write_text('---\nid: spec_demo__changed\n---\n')
+        if extra == 'duplicate':
+            write_item(tmp_path, 'other', status='backlog', epic=None)
+        if extra in ('identity', 'duplicate'):
+            with pytest.raises(VerbError):
+                await command(r, 'assign')
+        else:
+            response = await command(r, 'assign')
+            from _shared.work_checkpoint import work_checkpoint
+            assert response['work_checkpoint'] == work_checkpoint(NEXT, root=tmp_path)
+        assert bool(captures) == (extra != 'body')
+        if extra == 'body':
+            assert r.specs._admission_seal.captured_at == seal.captured_at
+    finally:
+        r.store.stop()

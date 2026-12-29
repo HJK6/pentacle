@@ -449,7 +449,8 @@ class UIVerbs:
         # One tree walk, in a worker thread, serves every comparison below. An unchanged tree
         # is not read again; the named items always are.
         named = (spec_id, *normalize_spec_ids(source.get("spec_ids"), source.get("spec_id")))
-        view = await spec_resolution_view(self._spec_catalog, ids=named, admission=True, join=False)
+        view = await spec_resolution_view(self._spec_catalog, ids=named, admission=True, join=False,
+                                          assignment_id=spec_id if action in {"assign", "detach"} else None)
         resolver = getattr(view, "resolution_for", resolver)
         resolution = resolver(spec_id)
         if resolution != "resolved":
