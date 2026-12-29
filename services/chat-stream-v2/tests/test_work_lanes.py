@@ -130,7 +130,8 @@ class Env:
             epic = synthetic_epic(key)
             await seed_pending_goal(self.store, epic, target)
             goals = [epic]
-        payload = {"adoption_key": key, "title": "Lane " + key, "summary": "Goal line", "owner_kind": owner,
+        title = "Lane " + key if len(key) <= 15 else "Lane " + derive_lane_id(ASSISTANT, key)[-10:]
+        payload = {"adoption_key": key, "title": title, "summary": "Goal line", "owner_kind": owner,
                    "work_state": state, "visible_chat": chat or {"stream_id": ASSISTANT}, "goals": goals,
                    "no_spec_reason": None if extra.get("members") else "Synthetic test lane.", **extra}
         if lead:

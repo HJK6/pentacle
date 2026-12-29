@@ -342,7 +342,7 @@ def test_v4_open_unplaced_item_keeps_lane_open(tmp_path):
         write_item(root, 'done1', status='completed', epic='epic_g')
         write_item(root, 'loose', status='in_progress', epic=None)
         await reconcile(env.store, scanner(root))
-        await env.op('adopt', {'adoption_key': key, 'title': 'Lane ' + key, 'summary': 'g', 'owner_kind': 'operator',
+        await env.op('adopt', {'adoption_key': key, 'title': 'Unplaced work', 'summary': 'g', 'owner_kind': 'operator',
             'work_state': 'paused', 'visible_chat': {'stream_id': ASSISTANT}, 'goals': ['epic_g'],
             'members': ['spec_demo__loose']}, request_id='adopt:' + key, inject_goals=False)
         await reconcile(env.store, scanner(root))
@@ -629,7 +629,7 @@ def test_v7_open_unplaced_item_stays_closed(tmp_path):
         write_item(root, 'done1', status='completed', epic='epic_g')
         write_item(root, 'loose', status='completed', epic=None)
         await reconcile(env.store, scanner(root))
-        await env.op('adopt', {'adoption_key': key, 'title': 'Lane ' + key, 'summary': 'g', 'owner_kind': 'operator',
+        await env.op('adopt', {'adoption_key': key, 'title': 'Unplaced work', 'summary': 'g', 'owner_kind': 'operator',
             'work_state': 'paused', 'visible_chat': {'stream_id': ASSISTANT}, 'goals': ['epic_g'],
             'members': ['spec_demo__loose']}, request_id='adopt:' + key, inject_goals=False)
         await reconcile(env.store, scanner(root))
@@ -725,7 +725,7 @@ def test_v7e_member_conflict_leaves_settled_lane_done(tmp_path):
         write_item(root, 'i1', status='completed', epic='epic_g')
         write_item(root, 'loose', status='completed', epic=None)
         await reconcile(env.store, scanner(root))
-        await env.op('adopt', {'adoption_key': 'stream:v7e1', 'title': 'Lane with unplaced work', 'summary': 'g',
+        await env.op('adopt', {'adoption_key': 'stream:v7e1', 'title': 'Unplaced work', 'summary': 'g',
             'owner_kind': 'operator', 'work_state': 'paused', 'visible_chat': {'stream_id': ASSISTANT},
             'goals': ['epic_g'], 'members': ['spec_demo__loose']}, request_id='adopt:v7e1', inject_goals=False)
         await reconcile(env.store, scanner(root))

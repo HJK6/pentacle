@@ -80,11 +80,13 @@ def test_routing_lanes_from_one_request_get_distinct_adoption_keys():
         keys = sorted(c["adoption_key"] for c in routing.values())
         assert len(set(keys)) == 2, keys
         assert all(k.startswith("request:msg-1:") for k in keys), keys
-        # Apply exactly what the preview proposed (FD adds owner_kind); both land, second is not a key clash.
+        # Review the long suggestion before adopting both distinct keys.
         for lane_id in ("lane-a", "lane-b"):
             entry = dict(routing[lane_id], owner_kind="fd")
             payload = {k: entry[k] for k in ("adoption_key", "title", "summary", "owner_kind", "work_state",
                                              "visible_chat", "lane_id")}
+            if lane_id == "lane-a":
+                payload["title"] = "Host migration"
             payload["no_spec_reason"] = "Synthetic routing fixture."
             await env.op("adopt", payload, request_id="adopt:" + entry["adoption_key"])
         rows = await env.store.work_lane_rows()
@@ -272,7 +274,7 @@ def test_ordinary_provenance_preview_lists_sorted_conflicts_and_apply_rechecks()
         assert candidate["member_conflicts"] == expected
         assert await a1_snapshot(env) == before
         # A clear preview is advisory: a new holder inserted after preview must still refuse apply.
-        clear = dict(candidate, members=["spec_demo__later"])
+        clear = dict(candidate, title="Later candidate", members=["spec_demo__later"])
         await env.adopt("stream:later-holder", state="paused", owner="operator", members=clear["members"])
         payload = {k: clear[k] for k in ("adoption_key", "title", "work_state", "lead", "visible_chat", "members")}
         payload["owner_kind"] = "fd"

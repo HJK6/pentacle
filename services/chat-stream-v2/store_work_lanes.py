@@ -1838,7 +1838,7 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             if not payload or set(payload) - {"title", "summary", "icon"}:
                 raise ValueError("work_lane_payload_invalid")
             if "title" in payload:
-                changes["title"] = validate_title(_text(payload["title"], TITLE_MAX, "work_lane_title_invalid", required=True))
+                changes["title"] = validate_title(payload["title"], current=lane.get("title"))
             if "summary" in payload:
                 changes["summary"] = _text(payload["summary"], SUMMARY_MAX, "work_lane_payload_invalid") or ""
             # Checked on every text write, so none leaves a lane without a symbol.
@@ -1961,7 +1961,7 @@ def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_
         raise ValueError("work_lane_adoption_key_invalid")
     if conn.execute("SELECT 1 FROM v2_assistant_composite_lanes WHERE adoption_key=?", (key,)).fetchone():
         raise ValueError("work_lane_adoption_key_exists")
-    title = validate_title(_text(payload.get("title"), TITLE_MAX, "work_lane_title_invalid", required=True))
+    title = validate_title(payload.get("title"))
     if conn.execute("SELECT 1 FROM v2_assistant_composite_lanes WHERE title=? "
                     "AND work_state IN ('active','paused','blocked')", (title,)).fetchone():
         raise ValueError("work_lane_title_conflict")
