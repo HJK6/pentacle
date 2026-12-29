@@ -37,7 +37,7 @@ def epoch(stamp):
 
 
 def enabled():
-    return os.environ.get("PENTACLE_ITEM_TRACKING_RELEASE") == "1"
+    return os.environ.get("PENTACLE_ITEM_TRACKING_RELEASE", "1") == "1"
 
 
 def active(conn):

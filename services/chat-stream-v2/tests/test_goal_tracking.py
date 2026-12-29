@@ -61,6 +61,22 @@ def clock(monkeypatch, isolated_config):
 
 
 @pytest.mark.asyncio
+async def test_new_installation_warns_once_for_deprecated_goal(tmp_path, monkeypatch, isolated_config):
+    monkeypatch.delenv("PENTACLE_ITEM_TRACKING_RELEASE")
+    monkeypatch.delenv("PENTACLE_GOAL_TRACKING_RELEASE", raising=False)
+    async with instance(tmp_path) as env:
+        wire_questions(env)
+        await fixture_lane(env, tmp_path)
+        await snapshot(env, tmp_path)
+        notice, = await pending_notices(env)
+        assert notice["meta"]["epic_id"] == GOAL
+        assert notice["meta"]["deprecated_count"] == 2
+        assert await dispatch(env) == 1
+        await drain(env)
+        assert await pending_notices(env) == []
+
+
+@pytest.mark.asyncio
 async def test_full_paused_lane_census_only_repeats_qualifying_goals(tmp_path, clock):
     async with instance(tmp_path) as env:
         wire_questions(env)

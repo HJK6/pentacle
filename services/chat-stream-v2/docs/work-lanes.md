@@ -1102,8 +1102,10 @@ Open, unparked lanes carry `activity`: `working`, `waiting_on_dot`, `waiting_on_
 
 ### Hourly item notices
 
-On a release-qualified deployment, `PENTACLE_ITEM_TRACKING_RELEASE=1` enables
-per-item tracking. Notices reach the current front desk after the condition qualifies.
+Per-item tracking is on by default. Set `PENTACLE_ITEM_TRACKING_RELEASE=0`
+to disable item notices and reminders for goals with only deprecated items.
+The service honors existing settings on upgrade. Notices reach the current
+front desk after the condition qualifies.
 An unchanged cause repeats from its last delivered notice at
 `WORK_ALERT_REPEAT_S` (default 3,600 seconds).
 
