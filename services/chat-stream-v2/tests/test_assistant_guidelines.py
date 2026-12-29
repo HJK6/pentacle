@@ -275,10 +275,9 @@ def test_missing_file_during_compaction_retries_when_file_returns(tmp_path, monk
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("status", ["committed_pending_proof", "pasted_unsubmitted", "proof_unavailable"])
-def test_unconfirmed_guidelines_are_not_claimed_or_repeated(tmp_path, monkeypatch, status):
+def test_unconfirmed_guidelines_are_not_claimed_or_repeated(tmp_path, monkeypatch, subtests):
     files(tmp_path, monkeypatch)
-    async def go():
+    async def go(status):
         class PendingStore(Store):
             confirmed = False
             async def get_tell_delivery(self, tell_id):
@@ -305,7 +304,9 @@ def test_unconfirmed_guidelines_are_not_claimed_or_repeated(tmp_path, monkeypatc
         assert len(comms.sent) == 1
         record = json.loads(store.kv['assistant.guidelines.front_desk'])
         assert record['pending'] and record['delivery_status'] == 'delivered'
-    asyncio.run(go())
+    for status in ("committed_pending_proof", "pasted_unsubmitted", "proof_unavailable"):
+        with subtests.test(status=status):
+            asyncio.run(go(status))
 
 
 @pytest.mark.parametrize("status", ["committed_pending_proof", "pasted_unsubmitted", "proof_unavailable"])
