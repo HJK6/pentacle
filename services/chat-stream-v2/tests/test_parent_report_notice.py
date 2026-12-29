@@ -41,6 +41,8 @@ async def prepare(h, monkeypatch, failure, parent=SEAT_B):
     async def run(verb, *args, **opts):
         if verb == "load-buffer":
             h.staged.append(Path(args[-1]).read_text())
+            if failure == "move" and len(h.staged) == 1:
+                await h.move_to_b()
         if verb == "capture-pane" and failure == "choice" and len(h.staged) == 1:
             return 0, "Allow this action?\n❯ 1. Yes\n  2. No"
         if verb == "paste-buffer":
@@ -402,4 +404,56 @@ def test_legacy_hold_without_an_input_clock_stays_quiet(tmp_path, monkeypatch, a
         assert not await h.composite.front_desk_digest._rows(SEAT_A)
         assert not (await h.store.read_feature(lambda c: outbox_audit(c, now=now)))["overdue"]
         assert not h.pastes
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_desk_moves_after_staging_before_reservation(tmp_path, monkeypatch):
+    async def journey(h):
+        queue = await prepare(h, monkeypatch, "move", parent=SEAT_A)
+        row = await _stored_notice(h.store, NOTICE)
+        assert len(h.staged) == 1 and not h.pastes and not await h.store.get_tell_delivery(NOTICE)
+        assert not row["terminal_at"] and not row["delivered_at"]
+
+        def expire(conn):
+            with conn:
+                conn.execute("UPDATE v2_outbound_notices SET lease_until=0 WHERE notice_id=?", (NOTICE,))
+
+        await h.store.submit(expire)
+        h.parent = SEAT_B
+        monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_B)
+        assert await queue.deliver_now(NOTICE)
+        assert (await _stored_notice(h.store, NOTICE))["recipient_stream_id"] == SEAT_B
+        assert h.pastes == [h.staged[0]] and len(h.keys) == 1
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("transfer", [False, True], ids=["desk", "watch"])
+@pytest.mark.parametrize("attempted", [False, True], ids=["fresh", "lost-receipt"])
+def test_legacy_report_recipient_after_move(tmp_path, monkeypatch, transfer, attempted):
+    async def journey(h):
+        queue = await prepare(h, monkeypatch, "late" if attempted else "choice", parent=SEAT_A)
+
+        def legacy(conn):
+            with conn:
+                conn.execute("DELETE FROM v2_tell_deliveries WHERE tell_id=?", (NOTICE,))
+                conn.execute("UPDATE v2_outbound_notices SET metadata=json_remove(metadata,"
+                             "'$.report_input','$.report_claim','$.report_reserved_at') WHERE notice_id=?", (NOTICE,))
+
+        await h.store.submit(legacy)
+        if transfer:
+            await h.store.transfer_watch_custody(SEAT_A, h.gen[SEAT_A], SEAT_B, h.gen[SEAT_B])
+        await h.move_to_b()
+        h.parent = SEAT_B
+        monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_B)
+        assert (await queue.deliver_now(NOTICE)) == (not attempted)
+        row = await _stored_notice(h.store, NOTICE)
+        target = SEAT_A if attempted else SEAT_B
+        assert row["recipient_stream_id"] == target
+        assert json.loads(row["metadata"])["root_generation"] == h.gen[target]
+        assert len(h.pastes) == len(h.keys) == 1
+        if attempted:
+            digest = h.composite.front_desk_digest
+            await digest.tick(now=time.time() + 180)
+            warning, = await digest._rows(SEAT_B)
+            assert NOTICE in warning["body"] and SEAT_A in warning["body"]
     _run(tmp_path, journey, front_desk=True)
