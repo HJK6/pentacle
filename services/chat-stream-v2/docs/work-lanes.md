@@ -735,7 +735,7 @@ or seats left on stopped items. Legacy lanes stored as paused with reason
   - Store startup backfills open single-spec rows idempotently.
   - A fresh completed or deprecated record clears the matching assignment. The daemon preserves its execution guard through cleanup until verified idle or closure.
   - The fleet check and Atlas include a live planner for their assigned item. This leaves the lane lead, release authority and assignment permissions unchanged.
-- **Unclear assignments.** Run `pentacle doctor` for current busy agents with a missing or ambiguous item and the observed duration. The daemon tells the front desk on the first pass after three minutes of confirmed work, once per agent generation across restarts. A missing reading cannot trigger a notice. This check runs by default and never blocks work.
+- **Unclear assignments.** Run `pentacle doctor` for current busy agents with a missing or ambiguous item and the observed duration. An itemless planner leading the Home idea it was started for is omitted from both the list and the notice. The daemon tells the front desk on the first pass after three minutes of confirmed work, once per agent generation across restarts. A missing reading cannot trigger a notice. This check runs by default and never blocks work.
 - **New commissions.** A spawn from a token-verified agent stream that is not a handoff, resume, daemon fire or ruled release is a new commission. Seat operator elevation does not exempt it. Message text is never inspected.
   - It resolves its assignment from the first `--spec-id`, else from the source seat's effective assignment. Otherwise it is refused with `work_assignment_required`.
   - Lane membership and state are not execution permission.

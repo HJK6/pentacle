@@ -144,6 +144,22 @@ ASSIGNMENT_GRACE_S = 180
 _GAP = "atlas.assignment:"
 
 
+def _leads_home_idea(conn, row):
+    """A Home discussion creates its own planner before there is a work item."""
+    from thread_leads import current_lead
+    from work_attendance import attendance_ids
+
+    if row.get("role") != "planner" or attendance_ids(row):
+        return False
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_home_discussions'").fetchone():
+        return False
+    stream, generation = row["stream_id"], row["session_generation"]
+    idea = conn.execute("""SELECT thread_id FROM v2_home_discussions
+        WHERE target=? AND target_generation=? AND stopped IS NULL AND thread_id IS NOT NULL""",
+        (stream, generation)).fetchone()
+    return idea is not None and current_lead(conn, idea[0]) == {"stream_id": stream, "generation": generation}
+
+
 def assignment_gaps(conn, store, now, *, snapshot=None, seats=None, persist=False, timers=None, take_breaks=None):
     """The doctor reads current agents immediately. Only the periodic writer advances grace."""
     from message_envelopes import build_notice_body
@@ -177,7 +193,7 @@ def assignment_gaps(conn, store, now, *, snapshot=None, seats=None, persist=Fals
             if busy is None or focus.unknown:
                 available = False
                 continue
-            if not busy:
+            if not busy or _leads_home_idea(conn, row):
                 continue
             gen = row["session_generation"]
             key = _GAP + gen

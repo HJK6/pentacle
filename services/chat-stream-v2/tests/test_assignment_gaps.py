@@ -200,6 +200,54 @@ async def test_failed_writer_keeps_interruption_for_retry(tmp_path, isolated_con
         assert not await gap_notices(s)
 
 
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_new_idea_planner_without_an_item_is_not_an_assignment_gap(tmp_path, isolated_config, monkeypatch):
+    from test_home_idea_chat import home, planner, seeded_start
+
+    async def journey(h, desk, dispatch, classify, publish):
+        planner(h, tmp_path, monkeypatch)
+        open_one = await seeded_start(h, dispatch, classify, publish)
+        opened = await open_one("idea")
+        chat = opened["chat"]
+        idea = presence(chat["stream_id"], chat["generation"], True)
+        ordinary = await h.store.open_session("fixture", "unassigned", role="planner", provider="codex",
+                                              pane_status="pane_alive")
+        other = presence("fixture:unassigned", ordinary["session_generation"], True)
+        await seed_observations(h.store, [])
+        start = int(time.time())
+        for dt in (0, 60, 120):
+            assert not await sweep(h, [idea, other], start + dt)
+        notices = await sweep(h, [idea, other], start + 180)
+        assert len(notices) == 1
+        assert other["stream_id"] in notices[0]["body"]
+        gaps = (await h.store.work_unattended(now=start + 180))["assignment_gaps"]
+        assert gaps["agents"] == [{"stream_id": other["stream_id"], "age_s": 180, "reason": "missing"}]
+
+        # Explicitly attached competing work is a real ambiguity, even for this lead.
+        await seed_observations(h.store, [dict(member("in_progress"), spec_id=k) for k in (A, B)])
+        target = chat["stream_id"].split(":", 1)
+        await h.store.update_session(*target, assigned_spec_id="", spec_ids=[A, B],
+                                     spec_binding_provenance=[grant(k, "operator_v2") for k in (A, B)])
+        report = await h.store.work_unattended(now=start + 180)
+        assert {a["stream_id"]: a["reason"] for a in report["assignment_gaps"]["agents"]} == {
+            idea["stream_id"]: "ambiguous", other["stream_id"]: "missing"}
+        await h.store.update_session(*target, spec_ids=[], spec_binding_provenance=[])
+
+        # A former lead should start a fresh interval even if the discussion record remains.
+        def release(conn):
+            from thread_leads import write_lead_clear
+            from test_home_idea_chat import SEAT_A
+            with conn:
+                write_lead_clear(conn, opened["thread_id"], chat, SEAT_A, h.gen[SEAT_A])
+
+        await h.store.submit(release)
+        for dt in (181, 241, 301, 360):
+            assert len(await sweep(h, [idea, other], start + dt)) == 1
+        assert len(await sweep(h, [idea, other], start + 361)) == 2
+
+    home(tmp_path, monkeypatch, journey)
+
+
 @pytest.mark.asyncio
 async def test_disabled_ordinary_digest_does_not_cancel_assignment_notice(tmp_path, isolated_config, monkeypatch):
     from watch_wake import WatchWake
