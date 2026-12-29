@@ -779,10 +779,6 @@ class FrontDeskDigest:
                 subscribers = await self.store.read_feature(self._subscriber_bindings)
             except Exception:
                 subscribers = await self.store.submit(self._subscriber_bindings)
-            if binding:
-                from parent_report_notice import enqueue_warnings, uncertain
-                if await self.store.read_feature(lambda conn: uncertain(conn, now, unqueued=True).fetchone()):
-                    await self.store.submit(lambda conn: enqueue_warnings(conn, binding, now))
             plans = ([(None, binding)] if binding else []) + subscribers
             current = dict(plans)
             self.offers = {nid: offer for nid, offer in self.offers.items()
@@ -792,8 +788,12 @@ class FrontDeskDigest:
 
             # Attribute the plan's reader and writer to this digest tick.
             async def read_tick_plan(lane, target, deadline_s, inflight):
-                return await self.store.read_feature(
-                    lambda conn: self._tick_plan(conn, target, now, deadline_s, inflight, lane))
+                def read(conn):
+                    from parent_report_notice import uncertain
+
+                    warning_due = lane is None and uncertain(conn, now, unqueued=True).fetchone() is not None
+                    return warning_due, self._tick_plan(conn, target, now, deadline_s, inflight, lane)
+                return await self.store.read_feature(read)
 
             for lane, target in plans:
                 prepared = await self._prepare_subscriber(lane, target, now, effective, read_tick_plan)
@@ -828,12 +828,13 @@ class FrontDeskDigest:
         revision = self.offer_revision
         inflight = frozenset(self.inflight)
         try:
-            typed, pending, ready, reservations, proved, ended = await read_tick_plan(lane, binding, deadline_s, inflight)
+            warning_due, plan = await read_tick_plan(lane, binding, deadline_s, inflight)
+            typed, pending, ready, reservations, proved, ended = plan
             if effective == 'observe' and lane is None:
                 self.observed = ((binding, [row['notice_id'] for row in pending], self._deadline(pending, deadline_s))
                                  if pending else None)
             changed, _, _ = self._draft_changes(pending, reservations, binding, now, deadline_s)
-            if not (proved or ended or changed or self._due(typed, now, deadline_s)):
+            if not (warning_due or proved or ended or changed or self._due(typed, now, deadline_s)):
                 if self.offer_revision == revision:
                     self._replace_offers(lane, ready)
                 return
@@ -849,6 +850,9 @@ class FrontDeskDigest:
                 current = role_binding(conn, lane) if lane else self.binding()
                 if current != binding:
                     return {}, []
+                if lane is None:
+                    from parent_report_notice import enqueue_warnings
+                    enqueue_warnings(conn, current, now)
                 typed, pending, ready, reservations, proved, ended = self._tick_plan(
                     conn, current, now, deadline_s, inflight, lane)
                 self._fold_errors(conn, typed, *current, now, deadline_s)

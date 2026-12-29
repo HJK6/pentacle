@@ -94,6 +94,7 @@ from store_work_lane_episodes import WorkLaneEpisodesStoreMixin
 from store_screen_lease import SCREEN_LEASE_DDL, ScreenLeaseStoreMixin, release_holder_conn
 from store_external_work import EXTERNAL_WORK_DDL, _ExternalWorkStoreMixin
 from store_routing import (
+    record_notice_proof_conn,
     thread_route_id,
     ASSISTANT_CLASSIFICATION_PASSES_DDL,
     ASSISTANT_CLASSIFICATION_PASSES_OWNER_INDEX_DDL,
@@ -1230,18 +1231,7 @@ def _write_tell_envelope(conn, tell_id, payload, settled, *, verified=False):
     conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
                  (json.dumps(payload, separators=(",", ":")), tell_id))
     if verified:
-        if tell_id.startswith("child-report-ready-v2-"):
-            from parent_report_notice import withdraw
-            withdraw(conn, tell_id)
-        # A notice already settled unproved keeps its terminal state; the late
-        # proof is recorded on it.
-        delivery = payload.get("delivery") if isinstance(payload.get("delivery"), dict) else {}
-        conn.execute(
-            "UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.late_proof',json(?)) "
-            "WHERE tell_id=? AND terminal_reason LIKE 'unproved_after_deadline%' AND delivered_at IS NULL",
-            (json.dumps({"at": delivery.get("delivery_ack_at") or iso_now(),
-                         "proof_event_id": delivery.get("proof_event_id")}), tell_id),
-        )
+        record_notice_proof_conn(conn, tell_id, payload)
 
 
 def _expired_standalone_tell(conn, tell_id, created_at, payload, cutoff):
@@ -1456,7 +1446,7 @@ def _insert_observed_send_landing(conn, latest, *, reason, commit=True):
 def _ordered_operator_claim(conn, claim, other, occurrence):
     """An equal request is not a rival when this input belongs to the earlier claim."""
     from tell_proof import is_primary_input
-    from thread_native import winning_claim
+    from receipt_proof import winning_claim
 
     target = claim["to_stream_id"]
     if not _operator_send(claim):

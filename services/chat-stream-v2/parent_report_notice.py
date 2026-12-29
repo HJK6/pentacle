@@ -78,14 +78,14 @@ def enqueue_warnings(conn, binding, now):
     from store_routing import _insert_outbound_notice_conn
 
     target, generation = binding
-    with conn:
-        for row in uncertain(conn, now, unqueued=True).fetchall():
-            notice = row["notice_id"]
-            key = WARNING_PREFIX + notice
-            _insert_outbound_notice_conn(conn, notice_id=key, tell_id=key, dedupe_key=key,
-                kind=HELD_KIND, recipient_stream_id=target,
-                body=f"Report notice {notice} to {row['recipient_stream_id']} is unconfirmed. Check the original report before acting.",
-                metadata={"root_generation": generation, "report_warning": notice})
+    # The digest writer owns the transaction and rechecks the binding.
+    for row in uncertain(conn, now, unqueued=True).fetchall():
+        notice = row["notice_id"]
+        key = WARNING_PREFIX + notice
+        _insert_outbound_notice_conn(conn, notice_id=key, tell_id=key, dedupe_key=key,
+            kind=HELD_KIND, recipient_stream_id=target,
+            body=f"Report notice {notice} to {row['recipient_stream_id']} is unconfirmed. Check the original report before acting.",
+            metadata={"root_generation": generation, "report_warning": notice})
 
 
 def withdraw(conn, tell_id):

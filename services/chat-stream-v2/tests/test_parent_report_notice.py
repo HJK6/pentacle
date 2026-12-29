@@ -457,3 +457,34 @@ def test_legacy_report_recipient_after_move(tmp_path, monkeypatch, transfer, att
             warning, = await digest._rows(SEAT_B)
             assert NOTICE in warning["body"] and SEAT_A in warning["body"]
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_warning_read_timeout_rechecks_in_digest_writer(tmp_path, monkeypatch):
+    import parent_report_notice
+    from store import FeatureReadTimeout
+
+    async def journey(h):
+        await prepare(h, monkeypatch, "late")
+        digest = h.composite.front_desk_digest
+        digest.mode = "on"
+        now = time.time() + 180
+        original = parent_report_notice.uncertain
+        reads = 0
+
+        def timeout_once(conn, at, *, unqueued=False):
+            nonlocal reads
+            if unqueued:
+                reads += 1
+                if reads == 1:
+                    raise FeatureReadTimeout("warning lookup timed out")
+            return original(conn, at, unqueued=unqueued)
+
+        monkeypatch.setattr(parent_report_notice, "uncertain", timeout_once)
+        await digest.tick(now=now)
+        assert reads == 2
+        warning, = await digest._rows(SEAT_A)
+        assert NOTICE in warning["body"]
+        await digest.tick(now=now)
+        assert await digest._rows(SEAT_A) == [warning]
+        assert len(h.pastes) == 1
+    _run(tmp_path, journey, front_desk=True)

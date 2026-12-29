@@ -39,8 +39,10 @@ async def _harness(tmp_path):
         # targets separate so advisor setup delivery is not a desk publication.
         original_paste = provider.paste
         other_pastes = []
-        async def targeted_paste(name, text):
-            if name == "v2-test": return await original_paste(name, text)
+        async def targeted_paste(name, text, *, before_body=None):
+            if name == "v2-test": return await original_paste(name, text, before_body=before_body)
+            if before_body is not None:
+                await before_body()
             other_pastes.append((name, text))
         provider.paste = targeted_paste
         generation = sessions.get(DESK)["session_generation"]

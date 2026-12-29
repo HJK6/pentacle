@@ -923,11 +923,9 @@ def test_interrupted_message_blocks_next_input_until_receiver_ack(tmp_path, monk
             await native_event(h, SEAT_B, "abandonedcontrol", "user", "wrong-body")
         await ledger.initialize()
         assert (await command(h, "show", identity, include_context=True))["append_target"] is None
+        # A partial match neither releases the fence nor vetoes a later
+        # exact arrival. Recovery still waits for the answer before a new paste.
         await native_event(h, SEAT_B, calls[0][1], "user", "receiver-ack")
-        if mismatched:
-            await ledger.initialize()
-            assert (await command(h, "show", identity, include_context=True))["append_target"] is None
-            return
         await asyncio.wait_for(ledger._public_fence_recovery_task, 4)
         assert (await command(h, "show", identity, include_context=True))["append_target"] == view["lead"]
         assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
@@ -939,6 +937,13 @@ def test_interrupted_message_blocks_next_input_until_receiver_ack(tmp_path, monk
         from thread_filing import ThreadLedgerFiling
         await native_event(h, SEAT_B, "Recovered answer", "assistant", "recovered-final")
         await ThreadLedgerFiling(ledger).tick()
+        if mismatched:
+            # The stray input still prevents assigning the final to this turn.
+            # The exact receipt must not authorize a second send over it.
+            with pytest.raises(ValueError, match="thread_receiver_pending"):
+                await ledger.request("thread.append", following, OPERATOR)
+            assert h.inputs_at(SEAT_B) == 0
+            return
         for _ in range(2):
             assert (await ledger.request("thread.append", following, OPERATOR))["state"] == "landed"
         assert h.inputs_at(SEAT_B) == 1

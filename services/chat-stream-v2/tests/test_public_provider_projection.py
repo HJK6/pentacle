@@ -349,17 +349,22 @@ def test_public_provider_projection_cell(ledger, shape, media, placement, peer_s
         before = await ledger.store.get_send_receipt(STREAM, REQUEST)
         assert before["receipt_id"] == original["receipt_id"] and before["attempts"] == 1
         if not peer_send:
-            assert before["submission_confirmed"] is True
+            # G10 joins an operator send directly to a tell, without a newline.
+            # The public views still hide both envelopes, but that cut proves no send.
+            assert before["submission_confirmed"] is (shape != "G10")
             if shape == "G7":
                 assert (before["state"], before["delivery"], before["reason"]) == (
                     "landed", "landed", "provider_queued",
                 )
+            if shape in {"G7", "G10"}:
                 proof_anchor = await ledger.store.submit(lambda conn: conn.execute(
                     "SELECT json_extract(meta_json, '$._input_proof.proof_event_id') "
                     "FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? AND receipt_id=? "
                     "ORDER BY rowid DESC LIMIT 1", (STREAM, REQUEST, before["receipt_id"]),
                 ).fetchone()[0])
-                assert proof_anchor is None
+                # Queue admission alone is insufficient. The native G7 event
+                # binds the receipt to this exact occurrence.
+                assert proof_anchor == (ids[subject] if shape == "G7" else None)
         await _placement(ledger, placement, ids)
         after_placement = await ledger.store.get_send_receipt(STREAM, REQUEST)
         assert (after_placement["receipt_id"], after_placement["attempts"], after_placement["submission_confirmed"]) == (

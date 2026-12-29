@@ -24,6 +24,57 @@ IDENTITY_FIELDS = ("to_stream_id", "request_id", "receipt_id", "wire_digest", "d
                    "actor_stream_id", "actor_trusted", "meta_json")
 
 
+def unsubmitted(rows):
+    from store import _attachment_failure_identity
+
+    last = rows[-1]
+    return (last["state"] == last["delivery"] == "not_landed"
+            and all(not r["submission_confirmed"] and r["attempts"] in (None, 0)
+                    and r["delivery"] in ("accepted", "not_landed") for r in rows)
+            and (json.loads(last["meta_json"]).get("pool_input_not_started") is True
+                 or _attachment_failure_identity(rows) is not None))
+
+
+def never_arrived(rows):
+    """An attempt that ended as not landed, with no input of the receiver bound to it."""
+    last = rows[-1]
+    return (last["state"] == last["delivery"] == "not_landed" and not any(
+        r["submission_confirmed"] or (json.loads(r["meta_json"]).get("_input_proof") or {}).get(
+            "proof_event_id") is not None for r in rows))
+
+
+def winning_claim(conn, rows, *, interrupted=False):
+    """Use only a unique winning physical claim after attempts that never arrived."""
+    from store import _send_is_alias, _send_logical_identity, _send_attempt_lifecycle
+
+    attempts = {}
+    for row in rows:
+        if _send_is_alias(row):
+            return None
+        attempts.setdefault(row["receipt_id"], []).append(row)
+    if not attempts:
+        return None
+    *prior, winner = attempts.values()
+    # At replacement only a possible input creates work. Once recorded,
+    # its immutable interruption pointer survives a later transport result.
+    if interrupted and unsubmitted(winner):
+        return None
+    claim = winner[0]
+    if claim["state"] != "accepted" or claim["delivery"] != "accepted":
+        return None
+    scope = _send_attempt_lifecycle(conn, winner)
+    for earlier in prior:
+        first = earlier[0]
+        if (not (unsubmitted(earlier) or never_arrived(earlier)) or earlier[-1]["receipt_rowid"] >= claim["receipt_rowid"]
+                or first["state"] != "accepted" or _send_attempt_lifecycle(conn, earlier) != scope
+                or _send_logical_identity(first) != _send_logical_identity(claim)
+                or first["wire_digest"] != claim["wire_digest"]
+                or json.loads(first["meta_json"]).get("_registered_chat") !=
+                   json.loads(claim["meta_json"]).get("_registered_chat")):
+            return None
+    return claim
+
+
 def verified_original_generation(value, target, request_id):
     if type(value) is dict and "protocol" in value:
         if set(value) != {"protocol", "logical_id", "target", "generation", "sequence"}:

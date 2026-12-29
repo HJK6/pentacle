@@ -272,6 +272,24 @@ CREATE TABLE IF NOT EXISTS v2_assistant_deferred_tag_filing (
 )
 """
 
+def record_notice_proof_conn(conn, tell_id, payload):
+    """Settle notice side effects in the same transaction as the verified tell."""
+    from v2_runtime import iso_now
+
+    if tell_id.startswith("child-report-ready-v2-"):
+        from parent_report_notice import withdraw
+        withdraw(conn, tell_id)
+    # A notice already settled unproved keeps its terminal state; the late
+    # proof is recorded on it.
+    delivery = payload.get("delivery") if isinstance(payload.get("delivery"), dict) else {}
+    conn.execute(
+        "UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.late_proof',json(?)) "
+        "WHERE tell_id=? AND terminal_reason LIKE 'unproved_after_deadline%' AND delivered_at IS NULL",
+        (json.dumps({"at": delivery.get("delivery_ack_at") or iso_now(),
+                     "proof_event_id": delivery.get("proof_event_id")}), tell_id),
+    )
+
+
 def _existing_outbound_notice_conn(
     conn: sqlite3.Connection, *, notice_id: str, kind: str, dedupe_key: str,
     recipient_stream_id: str, tell_id: str, digest: str,
