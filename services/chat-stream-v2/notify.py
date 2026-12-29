@@ -683,11 +683,19 @@ class Notify(SecretViewNotify):
 
     def wire_handlers(self) -> dict[str, Callable[[dict[str, Any]], Awaitable[Any]]]:
         prompt = {f"prompt.{v}": self.prompt
-                  for v in ("ask", "status", "answer", "cancel", "list", "snooze", "disposition")}
+                  for v in ("ask", "status", "cancel", "list", "snooze", "disposition")}
         notif = {f"notification.{v}": self.notification
                  for v in ("create", "resolve_by_dedup", "await", "list", "resolve")}
-        return {**prompt, **notif, "voice_answer.answer": self.voice_answer, **self.secret_entry.wire_handlers(),
+        return {**prompt, **notif, "prompt.answer": self._prompt_answer_wire,
+                "voice_answer.answer": self.voice_answer, **self.secret_entry.wire_handlers(),
                 **self.secret_reveal.wire_handlers()}
+
+    async def _prompt_answer_wire(self, msg: dict[str, Any]) -> dict[str, Any]:
+        # Installed phones settle a pending answer only on prompt.answer.ok or .error.
+        reply = await self.prompt(msg)
+        if reply.get("type") == "prompt.error":
+            return {**reply, "type": "prompt.answer.error"}
+        return reply
 
     # -- hello snapshot ----------------------------------------------------
 
