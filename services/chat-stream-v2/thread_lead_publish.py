@@ -205,6 +205,8 @@ def post(conn, stream, args, auth, *, ledger=None, design=None):
             raise ValueError("thread_promise_unavailable")
     elif not thread_leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity):
         raise ValueError("thread_lead_unverified")
+    from thread_home_route import require_issue_post
+    require_issue_post(conn, stream, identity, key, lead)
     destination = None
     if design is not None:
         # The receipt fixes a first delivery's physical stream. A later Chat

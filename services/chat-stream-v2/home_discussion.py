@@ -371,8 +371,10 @@ def sync(conn, stream, entries):
         if not decision:
             continue
         if decision["kind"] != "new_discussion":
-            conn.execute("""DELETE FROM v2_home_discussions WHERE stream_id=? AND input_id=?
-                AND claimed_at IS NULL AND stopped IS NULL""", (stream, key))
+            if conn.execute("""DELETE FROM v2_home_discussions WHERE stream_id=? AND input_id=?
+                    AND claimed_at IS NULL AND stopped IS NULL""", (stream, key)).rowcount:
+                import thread_home_route
+                thread_home_route.withdraw_issue_posts(conn, stream, key)
             continue
         token = hashlib.sha256(json.dumps([stream, key]).encode()).hexdigest()
         conn.execute(f"""INSERT INTO v2_home_discussions(stream_id,input_id,dispatch_id,send_key,mode)

@@ -4,6 +4,7 @@ import pytest
 
 import thread_tags as tags
 from outbound_notices import OutboundNoticeQueue
+from sessions import VerbError
 from test_advisor_rule_forward import input_row, operator
 from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, _run
 from test_assistant_home_protection import seat
@@ -148,7 +149,7 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
                 assert not (await pending(h, row)).get("home_handoffs")
                 assert await recipients(h, text) == []
                 if mode == "correct_landed":
-                    with pytest.raises(ValueError, match="thread_reply_superseded"):
+                    with pytest.raises(VerbError, match="thread_reply_superseded"):
                         await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Stale.")
                 await desk_answer(h, row)
                 return

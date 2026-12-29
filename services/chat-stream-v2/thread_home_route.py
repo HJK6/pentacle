@@ -30,6 +30,7 @@ DESK_REASONS = frozenset({"operations", "cross_lane_ruling", "lead_unreachable"}
 TAKE_BACK_REASONS = frozenset({"wrong_mark", "lead_unreachable", "cross_lane_ruling"})
 CASE = "home-route-case:"
 WITHDRAWN = "home-route-withdrawn:"
+ISSUE_POST = "home-issue:"
 WAIT_S = 300
 LIMIT_S = 1800
 # Capture reports a turn's start in whole seconds, so it can differ from its own input's timestamp.
@@ -157,7 +158,7 @@ def _eligible(conn, stream, thread_id):
     return lead, None
 
 
-def _select(conn, store, route, ids, answer, reason):
+def _select(conn, store, route, ids, answer, reason, *, opening=False):
     """Why the desk answers, or None when the duty may be admitted."""
     if answer == "desk":
         return reason
@@ -168,7 +169,7 @@ def _select(conn, store, route, ids, answer, reason):
         return blocked
     if tags.setting(conn, tags.LEAD_MODE) != "on":
         return "mode"
-    return duty.admission(conn, route, classified=True, store=store, marked=True)[1]
+    return duty.admission(conn, route, classified=True, store=store, marked=True, opening=opening)[1]
 
 
 def _record(conn, route, answer, reason, outcome, set_by, now):
@@ -185,7 +186,7 @@ def decide(conn, store, stream, message, ids, answer, reason, *, set_by, opening
     route = _route(conn, stream, message)
     if route is None:
         raise ValueError("assistant_classify_dispatch_state_invalid")
-    outcome = _select(conn, store, route, ids, answer, reason) or "lead"
+    outcome = _select(conn, store, route, ids, answer, reason, opening=opening) or "lead"
     # The desk must keep the opening in its pass so it can acknowledge it and link the planner's final.
     if opening and ids and outcome in ("lead", "several"):
         outcome = "new_discussion"
@@ -330,11 +331,11 @@ def _copy(conn, route, thread_id, lead, now, *, holds, acknowledged=False):
     thread = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?", (stream, thread_id)).fetchone()
     block = summary_request_block(route["body"], message_reference(stream, message), rule(conn, stream)) if holds else ""
     mark = saved(conn, stream, message)
-    who = "lead" if holds else "assistant"
+    post_key = None
     if (not holds and mark and mark["outcome"] == "new_discussion" and mark["mode"] == "on"
             and tags.setting(conn, tags.LEAD_PUBLISH_MODE) != "off"):
-        who = "post"
-    text = copy_text(route, thread, who, block, marked=True)
+        post_key = ISSUE_POST + notice
+    text = copy_text(route, thread, "lead" if holds else "assistant", block, marked=True, post_key=post_key)
     if acknowledged:
         text += "\nAn earlier lead already acknowledged this message. Send only the final."
     # Ordinary multi-thread copies have the same text-only scope as a single ordinary copy.
@@ -459,6 +460,33 @@ def _withdraw_unsent(conn, notice_id, reason):
         WHERE notice_id=? AND delivered_at IS NULL AND terminal_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=v2_outbound_notices.tell_id)""",
         (tags.timestamp(), reason, notice_id)).rowcount == 1
+
+
+def withdraw_issue_posts(conn, stream, message):
+    """Revoke the order even if a lead already received it. A later edit cannot resurrect the old key."""
+    if not conn.execute("""UPDATE v2_home_route_marks SET outcome='discussion_withdrawn'
+            WHERE stream_id=? AND message_id=? AND outcome='new_discussion'""", (stream, message)).rowcount:
+        return
+    for notice, in conn.execute("""SELECT notice_id FROM v2_home_route_copies
+            WHERE stream_id=? AND message_id=? AND duty=0""", (stream, message)):
+        _withdraw_unsent(conn, notice, "discussion_withdrawn")
+
+
+def require_issue_post(conn, stream, thread_id, key, lead):
+    """Fence a printed issue post against the corrected decision in the publication transaction."""
+    if not key.startswith(ISSUE_POST):
+        return
+    row = copy_of(conn, key.removeprefix(ISSUE_POST))
+    if (not row or row["duty"] or (row["stream_id"], row["thread_id"]) != (stream, thread_id)
+            or (row["lead_stream_id"], row["lead_generation"]) != (lead["stream_id"], lead["generation"])):
+        raise ValueError("thread_reply_superseded")
+    message = row["message_id"]
+    mark = saved(conn, stream, message)
+    if (not mark or mark["outcome"] != "new_discussion" or mark["mode"] != "on"
+            or thread_id not in ids_of(conn, stream, message)
+            or not conn.execute("""SELECT 1 FROM v2_home_discussions
+                WHERE stream_id=? AND input_id=? AND stopped IS NULL""", (stream, message)).fetchone()):
+        raise ValueError("thread_reply_superseded")
 
 
 def _move(conn, route, current, thread_id, lead, *, tell_previous=True):

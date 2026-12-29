@@ -35,13 +35,14 @@ def timestamp(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def admission(conn, route, *, classified, store, marked=False):
+def admission(conn, route, *, classified, store, marked=False, opening=False):
     """Called for admitted copies only, before either the copy or decision is written.
 
     A mark names its lead at any time, so the landing age does not apply to it."""
     import thread_tags as tags
 
-    if tags.setting(conn, tags.LEAD_PUBLISH_MODE) != "reply":
+    publication = tags.setting(conn, tags.LEAD_PUBLISH_MODE)
+    if publication != "reply" and not (opening and publication == "post"):
         return "assistant", "mode"
     if not classified:
         return "assistant", "not_classified"
@@ -248,7 +249,10 @@ def check_notice(owner, conn, tell_id, delivery):
             stale()
         stream, key = row["stream_id"], row["message_id"]
         # Only a non-duty information copy may match one of several live ordinary tags.
-        if copy and not thread_home_route.saved(conn, stream, key):
+        mark = copy and thread_home_route.saved(conn, stream, key)
+        if mark and mark["outcome"] == "discussion_withdrawn":
+            stale()
+        if copy and not mark:
             if ("thread", row["thread_id"]) not in tags.live_tags(conn, ("operator_message", stream, key)):
                 stale()
         elif not selects(conn, stream, key, row["thread_id"]):

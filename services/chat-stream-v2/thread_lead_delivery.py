@@ -80,13 +80,12 @@ def inform_leads(conn, stream, message, threads):
                 thread_home_route._copy(conn, route, identity, lead, now, holds=False)
 
 
-def copy_text(route, thread, who, summary_block="", *, marked=False):
+def copy_text(route, thread, who, summary_block="", *, marked=False, post_key=None):
     count = len(json.loads(route["attachments_json"]))
     ending = f"{duty.assistant_title()} answers this message."
-    if who == "post":
-        key = sha256(json.dumps([route["stream_id"], route["input_identity"]]).encode()).hexdigest()
+    if post_key:
         ending = (f"Answer only your part in this thread with agent-orch thread-ledger thread post "
-                  f"{thread['thread_id']} --key issue-{key} --message <answer>. "
+                  f"{thread['thread_id']} --key {post_key} --message <answer>. "
                   "The planner covers the separate idea. Do not reply to the original message.")
     elif who == "lead":
         start = duty.landed_at(json.loads(route["route_json"]))
