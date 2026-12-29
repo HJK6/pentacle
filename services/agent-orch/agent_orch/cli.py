@@ -8372,7 +8372,7 @@ def build_parser() -> argparse.ArgumentParser:
     reparent_parser.set_defaults(func=reparent)
 
     await_parser = subparsers.add_parser("await")
-    await_parser.add_argument("--read-outbox", action="store_true", help="Deprecated no-op; await uses chat_streamd await_report.")
+    accept_retired_option(await_parser, "--read-outbox")
     await_parser.add_argument("--include-details", action="store_true")
     await_parser.add_argument("--include-extras", action="store_true")
     # default None → resolved in parse_args to a mode-aware default (30s for
