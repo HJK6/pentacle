@@ -333,6 +333,8 @@ class _PreparingQaStore:
 
 def _launch_payload(msg: dict[str, Any]) -> dict[str, Any]:
     """Keep routing bookkeeping out of the frozen payload checked at selection and admission."""
+    if msg.get("_routing_comparison"):
+        return {k: v for k, v in msg.items() if k not in {"_routing_comparison", "_routing_wire"}}
     if msg.get("_verified_continuation") is True and msg.get("_routing_continuity") is True:
         return {k: v for k, v in msg.items()
                 if k not in {"_verified_continuation", "_routing_continuity", "_routing_wire"}}
@@ -3506,7 +3508,7 @@ class SpawnCtl:
                 if isinstance(exc, SpecInputsUnavailable):
                     exc = VerbError("spec_source_changed", "source lifecycle or spec binding changed")
                 reason = getattr(exc, "code", None) or "spawn_failed"
-                if isinstance(exc, VerbError) and msg.get("_model_routing"):
+                if isinstance(exc, VerbError) and (msg.get("_model_routing") or msg.get("_routing_comparison")):
                     try:
                         if refused := await model_routing.refused(self, msg, exc):
                             delivery_receipt["model_routing"] = refused
@@ -4641,11 +4643,16 @@ class SpawnCtl:
         if account_runtime is not None and provider != "cursor":
             from provider_accounts import AccountError
             try:
+                route = msg.get("_model_routing") or {}
+                selection = route.get("proposed_account") if route.get("outcome") == "selected" else None
                 account_binding = await account_runtime.choose_launch(host=host, provider=provider, model=model,
-                    effort=effort, message=msg)
+                    effort=effort, message=msg, **({"routed_alias": selection["alias"]} if selection else {}))
             except AccountError as exc:
                 await self.hooks.on_spawn_refused(exc, msg, host, name, resolved.get("role", msg.get("role")))
-                raise VerbError(str(exc), exc.detail, **exc.context) from None
+                refusal = VerbError(str(exc), exc.detail, **exc.context)
+                refusal.routing_attempt = dict(provider=provider, model=model, effort=effort,
+                                               **getattr(exc, "attempted_account", {}))
+                raise refusal from None
             if override := msg.get("_pool_spawn_override"):
                 selection_request["_pool_spawn_override"] = override
         if account_binding is not None and handoff and not self._prompt_requested(msg):

@@ -202,7 +202,7 @@ def _call(config, payload: dict, timeout: float) -> int:
         _print_response(response)
         print(f"agent-orch model-routing: {message}", file=sys.stderr)
         return exit_code
-    if payload["action"] in {"publish", "rollback", "approve", "qa_attest_legacy"}:
+    if payload["action"] in {"authorize_focus", "focus", "publish", "rollback", "approve", "qa_attest_legacy"}:
         response.setdefault("request_id", payload["request_id"])
     _print_response(response)
     return 0 if response.get("type") == "model_routing.ok" and response.get("ok") is not False else 1
@@ -325,7 +325,10 @@ def register(subparsers) -> None:
         ("get", "Show active mode, revision, policy and catalog."),
         ("preview", "Compare current and proposed decisions without dispatch."),
         ("publish", "Publish a complete policy at the expected revision."),
+        ("authorize-focus", "Confirm an exact off or compare preview for the desk as direct operator."),
+        ("focus", "Apply the operator-approved focus as the current desk."),
         ("history", "Show policy revision history."),
+        ("differences", "List the last 100 decisions where comparison differed from actual work."),
         ("rollback", "Restore a previous snapshot as a new revision."),
         ("decision", "Look up a saved routing decision."),
         ("qa-attest-legacy", "Confirm the contributors to a legacy review candidate."),
@@ -344,7 +347,16 @@ def register(subparsers) -> None:
             command.add_argument("--producer", action="append", type=_producer, required=True)
             command.add_argument("--evidence-ref", type=nonblank, required=True)
             command.add_argument("--external-packets-file", type=Path)
-        if action in {"publish", "rollback", "approve", "qa_attest_legacy"}:
+        if action == "focus":
+            command.add_argument("provider", choices=PROVIDERS)
+            command.add_argument("--request-id", type=nonblank)
+            command.add_argument("--confirm-policy", type=_policy_digest)
+        if action == "authorize-focus":
+            command.add_argument("--mode", choices=("off", "compare"), required=True)
+            command.add_argument("--policy-file", type=Path, required=True)
+            command.add_argument("--confirm-policy", type=_policy_digest, required=True)
+            command.add_argument("--confirm-source", type=_policy_digest, required=True)
+        if action in {"authorize-focus", "publish", "rollback", "approve", "qa_attest_legacy"}:
             command.add_argument("--expected-revision", required=True, type=_revision)
             command.add_argument("--reason", required=True, type=nonblank)
             command.add_argument("--request-id", type=nonblank, help="Reuse this ID to retry the same mutation.")

@@ -187,7 +187,8 @@ async def start_existing_review(store, msg, reviewer, commission, *, continuing=
                 authenticated = _session(conn, commission["coordinator"]) or {}
                 if authenticated.get("session_generation") != commission["coordinator_generation"]:
                     raise QaError("qa_unauthorized", "QA owner generation changed before input")
-            start_review(conn, target, {**msg, "phase": commission["phase"]}, authenticated,
+            start_review(conn, target, {**msg, "phase": commission["phase"],
+                                        "_routing_meter": getattr(store, "routing_meter", {})}, authenticated,
                          commission["msg_id"], policy_check=check_reviewer, continuing=continuing)
 
     try:

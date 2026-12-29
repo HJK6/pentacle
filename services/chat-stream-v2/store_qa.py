@@ -858,6 +858,7 @@ class QaStoreMixin:
                         from model_routing import check_reviewer
 
                         repair = routing_qa.repair_eligible(conn, reviewer, generation, provenance)
+                        review_msg["_routing_meter"] = getattr(self, "routing_meter", {})
                         decision = check_reviewer(conn, review_msg, target, owner, repair=repair) or {}
                         review_msg["_model_routing"] = decision
                 if spec or surface:
@@ -878,6 +879,10 @@ class QaStoreMixin:
                                                 revision=state["revision"], repair=repair)
                 if transaction:
                     conn.commit()
+                    if existing_reviewer and state["mode"] == "compare" and not (check_only or validate_only):
+                        from model_routing import compare_reviewer
+                        compare_reviewer(conn, state, dict(review_msg, qa_spec_id=spec, qa_surface=surface,
+                                                          qa_cycle=cycle), target, owner, msg_id)
                 result = {"spec_id": spec, "surface": surface, "cycle": cycle,
                           "coordinator_generation": coordinator_generation, "generation": generation}
                 if governed:
