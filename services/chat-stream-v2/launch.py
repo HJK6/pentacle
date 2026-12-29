@@ -169,7 +169,7 @@ class LocalMachine:
     agent_orch_bin_dir: str | None = None
     gemini_bin: str = "gemini"
     resolve_cwd_locally: bool = True
-    cursor_agent_bin: str = "agent"
+    cursor_agent_bin: str = ""
     cursor_repl: str = str(Path(__file__).with_name("cursor_repl.py"))
     cursor_version: str = "2026.10.22-27dcf5f"
     claude_file_mentions: bool = False
@@ -201,7 +201,7 @@ def local_machine(
         claude_bin=resolved_claude,
         codex_bin=codex_bin or "codex",
         gemini_bin=gemini_bin or "gemini",
-        cursor_agent_bin=cursor_agent_bin or "agent",
+        cursor_agent_bin=(cursor_agent_bin or "").strip(),
         cursor_repl=cursor_repl or str(Path(__file__).with_name("cursor_repl.py")),
         cursor_version=cursor_version or "2026.10.22-27dcf5f",
         projects_root=projects_root or os.path.join(home, ".claude/projects"),

@@ -45,7 +45,7 @@ class MachineConfig:
     label: str | None = None
     smoke_optional: bool = False
     gemini_bin: str = "gemini"
-    cursor_agent_bin: str = "agent"
+    cursor_agent_bin: str = ""
     cursor_repl: str = str(Path(__file__).with_name("cursor_repl.py"))
     cursor_version: str = "2026.10.22-27dcf5f"
     # Private, host-scoped native qualification; absent/invalid disables only
@@ -159,7 +159,7 @@ def _machine_from_dict(raw: dict) -> MachineConfig:
         claude_bin=_expand(str(raw.get("claude_bin") or claude_default)),
         codex_bin=_expand(str(raw.get("codex_bin") or codex_default)),
         gemini_bin=_expand(str(raw.get("gemini_bin") or gemini_default)),
-        cursor_agent_bin=_expand(str(raw.get("cursor_agent_bin") or "agent")),
+        cursor_agent_bin=_expand(str(raw.get("cursor_agent_bin") or "").strip()),
         cursor_repl=_expand(str(raw.get("cursor_repl") or defaults.cursor_repl)),
         cursor_version=str(raw.get("cursor_version") or defaults.cursor_version),
         projects_root=_expand(str(raw.get("projects_root") or projects_default)),

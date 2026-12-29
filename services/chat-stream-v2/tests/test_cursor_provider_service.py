@@ -67,7 +67,7 @@ def option(argv, name):
 
 SENTENCES = {
     'cursor_not_authenticated': 'Cursor is signed out on this machine. Sign in with the Cursor command line, then start again.',
-    'provider_executable_missing': 'Cursor is not installed or not set up on this machine.',
+    'provider_executable_missing': 'Set cursor_agent_bin to the full path of the pinned Cursor launcher on this machine.',
     'cursor_version_mismatch': 'The Cursor release on this machine is not the one Pentacle is set to use.',
     'cursor_status_unreadable': 'Cursor did not answer the sign-in check. Try again in a minute.',
     'cursor_chat_create_failed': 'Cursor could not create a chat. Try again in a minute.',
@@ -636,16 +636,53 @@ def test_interrupt_key_by_provider(live, stored, key, reads):
 
 # --- W7: the phone asks for extra providers -----------------------------------
 
-def test_mobile_accept_providers(monkeypatch):
+@pytest.mark.parametrize('configured, hidden, visible', [
+    (None, False, False), ('   ', False, False),
+    ('/pinned/cursor-agent', False, True), ('/pinned/cursor-agent', True, False),
+])
+def test_cursor_picker_requires_local_launcher(local_catalog, configured, hidden, visible):
+    import machines
+    import uiverbs
+
+    if hidden:
+        local_catalog(available_models={'cursor': []})
+    entry = {'name': 'local'}
+    if configured is not None:
+        entry['cursor_agent_bin'] = configured
+    machine = launch.local_machine_from_config(machines._machine_from_dict(entry))
+    ui = uiverbs.UIVerbs(None, None, ctl_for(machine))
+    for client, extra in [('web', []), ('pentacle-mobile', ['cursor']), ('pentacle-mobile', [])]:
+        response = asyncio.run(ui.spawn_catalog_get({
+            '_auth_context': {'connection_client': client}, 'accept_providers': extra,
+        }))
+        expected = visible and (client == 'web' or bool(extra))
+        assert ('cursor' in response['available_models']) == expected
+        assert 'cursor' in response['models']
+        assert 'codex' in response['available_models']
+
+
+def test_cursor_unconfigured_start_never_uses_agent_from_path(monkeypatch, seats, stub):
+    (seats / 'agent').symlink_to(stub.agent)
+    monkeypatch.setenv('PATH', str(seats) + os.pathsep + os.environ['PATH'])
+    with pytest.raises(VerbError) as refused:
+        resolve(ctl_for(launch.local_machine('local', cwd=str(seats))), {'model': 'auto'})
+    assert refused.value.code == 'provider_executable_missing'
+    assert 'cursor_agent_bin' in str(refused.value)
+    assert not stub.calls()
+
+
+def test_mobile_accept_providers(monkeypatch, stub, seats):
     import uiverbs
     from copy import deepcopy
     models = {p: {f'{p}-m': {'efforts': ['default']}} for p in ('claude', 'codex', 'gemini', 'cursor')}
     value = {'catalog_version': 'v', 'models': deepcopy(models), 'available_models': deepcopy(models)}
     monkeypatch.setattr(uiverbs, 'spawn_catalog', lambda: deepcopy(value))
 
+    ctl = ctl_for(machine_for(stub, seats))
+
     def reply(client, **fields):
         request = {'request_id': 'r', **fields, '_auth_context': {'connection_client': client}}
-        return asyncio.run(uiverbs.UIVerbs(None, None, None).spawn_catalog_get(request))
+        return asyncio.run(uiverbs.UIVerbs(None, None, ctl).spawn_catalog_get(request))
 
     mobile = lambda **f: list(reply('pentacle-mobile', **f)['available_models'])
     assert mobile() == ['claude', 'codex']

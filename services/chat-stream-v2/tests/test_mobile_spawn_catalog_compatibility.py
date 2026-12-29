@@ -1,9 +1,15 @@
 import asyncio
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
 import uiverbs
+
+
+def configured_ui():
+    machine = SimpleNamespace(cursor_agent_bin='/pinned/cursor-agent')
+    return uiverbs.UIVerbs(None, None, SimpleNamespace(machine=machine))
 
 
 @pytest.fixture
@@ -31,7 +37,7 @@ def reply(connection_client=None, **fields):
     request = {'request_id': 'catalog-compat', **fields}
     if connection_client is not None:
         request['_auth_context'] = {'connection_client': connection_client}
-    return asyncio.run(uiverbs.UIVerbs(None, None, None).spawn_catalog_get(request))
+    return asyncio.run(configured_ui().spawn_catalog_get(request))
 
 
 def test_mobile_projects_only_optional_narrowing_and_retains_full_catalog(catalog):
@@ -116,7 +122,7 @@ def test_real_dispatch_uses_hello_label_and_strips_rpc_auth_context(catalog, hel
     async def run():
         daemon = assemble_server()
         socket = Socket()
-        daemon.handlers['spawn_catalog_get'] = uiverbs.UIVerbs(None, None, None).spawn_catalog_get
+        daemon.handlers['spawn_catalog_get'] = configured_ui().spawn_catalog_get
         try:
             await daemon._dispatch_inner(json.dumps({'type': 'hello', 'client': hello_client, 'snapshot': False}), websocket=socket)
             frames = await daemon._dispatch_inner(json.dumps({
