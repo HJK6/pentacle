@@ -426,6 +426,7 @@ class AssistantComposite:
         self.dashboard_boards = dashboard_boards
         self._worker: asyncio.Task[None] | None = None
         self._worker_lock = asyncio.Lock()
+        self.desk_queue_held = False
         self._choice_timer: asyncio.TimerHandle | None = None
         self.choice_wait: tuple[str, str, str, str] | None = None
         # Set by _wake_worker; consumed at each worker exit decision so a wake
@@ -967,12 +968,17 @@ class AssistantComposite:
         if self.broadcast is not None:
             await self.broadcast({"type": "working.state", **self.working_payload()})
 
-    async def refresh_activity(self, *, broadcast=True):
+    async def refresh_activity(self, *, broadcast=True, desk_queue_held: bool | None = None):
         if not self.enabled:
             return
         async with self._activity_lock:
             next_activity = await self.store.assistant_composite_activity_summary(stream_id=self.config.stream_id)
             changed = next_activity != self._activity
+            # Admission and an actual wait both have routing_state=queued. Send
+            # a fresh frame on the transition even when the rows did not change.
+            if desk_queue_held is not None and self.desk_queue_held != desk_queue_held:
+                self.desk_queue_held = desk_queue_held
+                changed = True
             self._activity = next_activity
             if changed and broadcast and self.broadcast is not None:
                 await self.broadcast({"type": "working.state", **self.working_payload()})
@@ -1552,6 +1558,8 @@ class AssistantComposite:
                                 log.warning("Assistant home answer recovery failed for input %s (%s)",
                                             input_id, type(exc).__name__)
                     if await self._waiting_for_choice():
+                        if not self.desk_queue_held:
+                            await self.refresh_activity(desk_queue_held=True)
                         if self._worker_rewake:
                             continue
                         return
@@ -1560,11 +1568,12 @@ class AssistantComposite:
                         stream_id=self.config.stream_id, owner=self._owner,
                         public_home=self.config.name == primary_assistant_name(),
                     )
+                    if route is not None or self.desk_queue_held:
+                        await self.refresh_activity(desk_queue_held=False)
                     if route is None:
                         if self._worker_rewake:
                             continue
                         return
-                    await self.refresh_activity()
                     try:
                         await self._classify_one(route)
                         if self.choice_wait and not self._worker_rewake:
@@ -1583,6 +1592,7 @@ class AssistantComposite:
                         # once; otherwise pause rather than busy-spin while still
                         # unbound.  A later wake (recovery `recover()` or a manual
                         # `_on_assistant_rebind`) resumes processing.
+                        await self.refresh_activity(desk_queue_held=True)
                         if self._worker_rewake:
                             continue
                         return
@@ -2180,7 +2190,7 @@ class AssistantComposite:
             head = await self.store.next_desk_input(self.config.stream_id)
             if head and head[0] == route["route_id"]:
                 self._defer_choice(*head, route["route_target"], route["route_target_generation"])
-                await self.refresh_activity()
+                await self.refresh_activity(desk_queue_held=True)
                 return
         failure_code = (reason if re.fullmatch(r"[a-z][a-z0-9_]{0,127}", reason)
                         else "assistant_dispatch_failed") if state == "failed" else None

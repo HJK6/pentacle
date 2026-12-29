@@ -334,3 +334,44 @@ def test_phone_can_answer_a_card_and_interrupt_the_pane_during_the_wait(tmp_path
             assert len(pane.effects) == 3 and pane.effects[-1] == "Enter"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "open", "late", "unbound"])
+def test_phone_only_names_a_queue_held_at_the_desk(tmp_path, mode):
+    async def run():
+        pane = Pane(mode)
+        async with desk(tmp_path, pane) as server:
+            composite = server.assistant_composite
+            frames = []
+
+            def results(state):
+                return server._mobile_working_state("phone", state)["assistant_input_results"]
+
+            async def observe(frame):
+                if frame["type"] == "working.state":
+                    frames.append(results(frame))
+
+            composite.broadcast = observe
+            if mode == "unbound":
+                await server.store.mark_closed(HOST, NAME, closed_at="2026-01-01T00:00:00Z", pane_status="pane_dead")
+            await send(server, "first")
+            await settled(server)
+            if mode == "ordinary":
+                assert (await route(server, "first"))["delivery_state"] == "landed"
+                assert frames and all(frame == {} for frame in frames), frames
+                return
+            assert not pane.effects
+            assert frames[-1] == {"first": "queued"}
+            await send(server, "second")
+            await settled(server)
+            assert frames[-1] == results(composite.working_payload()) == {"first": "queued", "second": "queued"}
+            if mode != "unbound":
+                pane.choice = None
+                composite.wake_route_worker()
+                await settled(server)
+                assert frames[-1] == results(composite.working_payload()) == {}
+                await send(server, "ordinary")
+                await settled(server)
+                assert all("ordinary" not in frame for frame in frames)
+
+    asyncio.run(run())

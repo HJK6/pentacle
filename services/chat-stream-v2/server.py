@@ -4196,7 +4196,8 @@ class Server:
             # A recorded failure or uncertainty keeps its state after a late answer, so
             # the answer time decides whether the input still needs attention.
             visible = {"failed", "uncertain"}
-            if self.assistant_composite and state.get("stream_id") == self.assistant_composite.config.stream_id:
+            desk = self.assistant_composite
+            if desk and state.get("stream_id") == desk.config.stream_id and desk.desk_queue_held:
                 visible.add("queued")
             projected["assistant_input_results"] = {
                 message_id: item["response_state"] for message_id, item in state["assistant_activity"]["inputs"].items()
