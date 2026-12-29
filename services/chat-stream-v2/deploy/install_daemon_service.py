@@ -269,7 +269,9 @@ def install(params: Params, runner: Runner = _run, *, replace: bool = False) -> 
         if path.name in (OBSERVER_SERVICE, OBSERVER_TIMER, OBSERVER_LABEL + ".plist"):
             digest = hashlib.sha256(files[path]).hexdigest()
             manifest[str(path)] = {"observer": digest}
-            if prior[path] is not None and prior[path] != files[path]:
+            if prior[path] is None:
+                pending[str(path)] = {"pending": digest}
+            elif prior[path] != files[path]:
                 pending[str(path)] = {"observer": hashlib.sha256(prior[path]).hexdigest(), "pending": digest}
             continue
         if str(path) in manifest:
@@ -278,7 +280,8 @@ def install(params: Params, runner: Runner = _run, *, replace: bool = False) -> 
             shutil.copy2(path, store / path.name)
             manifest[str(path)] = path.name
         else:
-            manifest[str(path)] = "absent"
+            # Record the daemon's absence even when a standalone timer excludes the observer.
+            manifest[str(path)] = pending[str(path)] = "absent"
     params.state_dir.mkdir(parents=True, exist_ok=True)
     if not _systemd():
         params.log_dir.mkdir(parents=True, exist_ok=True)
@@ -289,8 +292,8 @@ def install(params: Params, runner: Runner = _run, *, replace: bool = False) -> 
             # Keep the original across repeated installs until an explicit --enable.
             _write_atomic(restart, hashlib.sha256(prior[unit]).digest())
 
-    # A replacement can be interrupted on either side of an atomic rename.
-    # Recognize both exact versions until the full set is in place.
+    # Publish ownership before the first unit rename. A retry can then recognize
+    # a partial first install as well as either version of a managed replacement.
     if pending:
         _write_atomic(manifest_path, json.dumps(manifest | pending, indent=2).encode())
     changed = []
@@ -307,7 +310,10 @@ def install(params: Params, runner: Runner = _run, *, replace: bool = False) -> 
             else:
                 _write_atomic(path, prior[path])
         if pending:
-            _write_atomic(manifest_path, json.dumps(previous, indent=2).encode())
+            if previous:
+                _write_atomic(manifest_path, json.dumps(previous, indent=2).encode())
+            else:
+                manifest_path.unlink(missing_ok=True)
         raise
     if _systemd():
         _checked(runner, "systemctl", "--user", "daemon-reload")
