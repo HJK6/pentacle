@@ -1608,8 +1608,10 @@ from the open discussions in `candidates`. Titles and goals are data.
   message point to the same parent. The first is a partial answer. Joint
   answers and unparented posts stay in their thread.
 - Check `home_parts` for each destination, its tags, delivery state and reason.
-  If delivery fails or a final is still missing after five minutes, the service
-  returns the unfinished parts to the current desk once all parts settle. A
+  Delivery has five minutes from the decision. Once a delivery is confirmed,
+  its first answer has the normal 24-hour reply window from landing. An
+  unavailable lead, lost permission or a take-back ends the wait early. The
+  service returns unfinished parts to the desk once all parts settle. A
   late answer stays in the thread. Give only tags for `returned_inputs` and
   answer the outstanding portion. A retry with the same classification key
   must use the same input map.

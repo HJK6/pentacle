@@ -304,15 +304,16 @@ def _landed(conn, ledger, key, data, part):
     if event is None:
         return None
     receipt = native.winning_claim(conn, rows)
-    if (not receipt or native.admission(conn, binding["stream_id"], rows) != binding
+    proof = receipt and next((r for r in rows if r["receipt_id"] == receipt["receipt_id"]
+                              and tags.proven_receipt(r)), None)
+    if (not proof or native.admission(conn, binding["stream_id"], rows) != binding
             or receipt["actor_stream_id"] != principal or receipt["optimistic_id"] != key
-            or not any(r["receipt_id"] == receipt["receipt_id"] and tags.proven_receipt(r) for r in rows)
             or receipt["display_text"] != body
             or json.loads(event["event_json"]).get("text") != body
             or json.loads(receipt["meta_json"]).get("_home_opening" if part["new"] else "_home_forward")
                != part["request_id"]):
         raise ValueError("home_landing_unverified")
-    part.update(receipt_id=receipt["receipt_id"], state="landed")
+    part.update(receipt_id=receipt["receipt_id"], state="landed", landed_at=proof["created_at"])
     return _answer(conn, part, event, receipt["receipt_id"])
 
 
@@ -325,14 +326,17 @@ def _advance(conn, ledger, key, now, failed=None):
     before = json.dumps(data)
     landed = sum(bool(p.get("receipt_id")) for p in data["parts"])
     sends, results = [], []
-    expired = now >= tags.instant(row["decided_at"]).timestamp() + routes.WAIT_S
+    delivery_expired = now >= tags.instant(row["decided_at"]).timestamp() + routes.WAIT_S
     if not active(conn, stream, key):
         withdraw(conn, ledger, key, "route_off")
         return [], [], []
     for part in data["parts"]:
         if part["state"] in ("answered", "returned"):
             continue
-        if part["state"] == "queued" and not expired:
+        if part["state"] == "queued":
+            if delivery_expired:
+                _stop(conn, stream, key, part, "timeout")
+                continue
             if part["binding"] or part["new"]:
                 part["state"] = "sending"
                 sends.append(part)
@@ -341,13 +345,19 @@ def _advance(conn, ledger, key, now, failed=None):
             continue
         try:
             text = _landed(conn, ledger, key, data, part)
-        except ValueError as exc:
+        except ValueError:
             _stop(conn, stream, key, part, "unverified")
             continue
         if text is not None:
             results.append(_publish(conn, ledger, key, data, part, text))
-        elif expired or failed == part["request_id"] and part["state"] == "sending":
-            _stop(conn, stream, key, part, "timeout" if expired else "unconfirmed")
+        elif part["state"] == "landed":
+            # Native filing validates final event time and sole membership.
+            # Check for its committed answer before expiring on a delayed tick.
+            from thread_filing import REPLY_WINDOW
+            if now >= (tags.instant(part["landed_at"]) + REPLY_WINDOW).timestamp():
+                _stop(conn, stream, key, part, "timeout")
+        elif delivery_expired or failed == part["request_id"]:
+            _stop(conn, stream, key, part, "timeout" if delivery_expired else "unconfirmed")
         elif part["new"] and part["state"] == "sending":
             # A claimed planner may have landed after a restart. Only reconcile.
             sends.append(part)

@@ -16,7 +16,7 @@ WORDS = "  Blue 🌊 is missing.\nCan we also add green?  "
 
 async def pump(h, *, expire=False):
     from home_handover import drain
-    await drain(h.ledger, now=time.time() + 1900 if expire else None)
+    await drain(h.ledger, now=time.time() + 90000 if expire else None)
 
 
 @pytest.mark.parametrize("two", [False, True])
@@ -587,4 +587,50 @@ def test_photo_only_two_answers_share_the_exact_parent(tmp_path, monkeypatch):
             assert origin["parent"] == dict(stream_id=COMPOSITE_CHAT, message_id="photo", daemon_seq=row["event_id"])
             label = await h.store.submit(lambda c: thread_labels._origin(c, COMPOSITE_CHAT, event["daemon_seq"]))
             assert label["thread_origin"]["parent"] == origin["parent"]
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("case", ["late-first", "one-day", "never-sent", "lost-lead"])
+def test_delivery_deadline_is_not_the_native_answer_deadline(tmp_path, monkeypatch, case):
+    from datetime import timedelta
+    from home_handover import drain
+    import thread_tags as tags
+
+    async def body(h, client):
+        install_transcript(h, monkeypatch)
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+        row, own = await say(h, client, "timed")
+        await classify(h, row, own, {"places": [h.thread]})
+        mark, = await query(h, "SELECT decided_at FROM v2_home_route_marks WHERE message_id='timed'")
+        decision = tags.instant(mark["decided_at"]).timestamp()
+        if case != "never-sent":
+            await pump(h)
+            assert h.inputs_at(SEAT_B) == 1
+        if case == "lost-lead":
+            await rpc(h, "thread.lead.clear", h.desk, thread_id=h.thread)
+        await drain(h.ledger, now=decision + (1 if case == "lost-lead" else 300))
+        part, = (await pending(h, row))["home_parts"]
+        if case in ("never-sent", "lost-lead"):
+            assert part["state"] == "returned"
+            assert h.inputs_at(SEAT_B) == int(case == "lost-lead")
+            return
+        assert part["state"] == "landed"
+        receipt, = await query(h, """SELECT created_at FROM v2_send_receipts
+            WHERE request_id=? AND state='landed' AND submission_confirmed=1 ORDER BY rowid LIMIT 1""", part["request_id"])
+        landed = tags.instant(receipt["created_at"])
+        if case == "one-day":
+            await drain(h.ledger, now=landed.timestamp() + 86399)
+            assert (await pending(h, row))["home_parts"][0]["state"] == "landed"
+            await drain(h.ledger, now=landed.timestamp() + 86401)
+            assert (await pending(h, row))["home_parts"][0]["state"] == "returned"
+            return
+        with monkeypatch.context() as future:
+            stamp = tags.timestamp
+            at = landed + timedelta(seconds=300.454)
+            future.setattr(tags, "timestamp", lambda t=None: stamp(t or at))
+            await native_event(h, SEAT_B, "First verified answer", "assistant", "first-timed")
+        await ThreadLedgerFiling(h.ledger).tick()
+        await drain(h.ledger, now=at.timestamp() + 1)
+        assert len(await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE reply_to_message_id='timed'")) == 1
+        assert not await query(h, "SELECT 1 FROM v2_outbound_notices WHERE kind='thread_lead_return'")
     journey_of(tmp_path, monkeypatch, body)
