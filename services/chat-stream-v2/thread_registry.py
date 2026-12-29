@@ -111,6 +111,11 @@ def thread_source_ids(conn, thread_id):
 
 
 def revision(conn, thread_id, questions_path=None):
+    """What a reader has to give back to change the thread. What was read before the update to this version fits no more."""
+    return hashlib.sha256(json.dumps([state(conn, thread_id, questions_path), *lifecycle.later_words(conn, [""])]).encode()).hexdigest()
+
+
+def state(conn, thread_id, questions_path=None):
     """Opaque version of the thread history and current activity across its sources."""
     sources = thread_source_ids(conn, thread_id)
     identities = json.dumps(sources)
@@ -337,6 +342,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
         (thread_id,operation,title,actor,actor_generation,created_at) VALUES (?,?,?,?,?,?)""",
         (identity, operation, title, actor, generation, tags.timestamp()))
     tags.ensure_entry(conn, resolve(conn, event.lastrowid))
+    lifecycle.goes_on(conn, operation, actor, [identity], questions_path)
     if operation == "parked":
         from store_work_lanes import sync_accountable_staffing_conn
         sync_accountable_staffing_conn(conn, identity, event.lastrowid, actor, generation)

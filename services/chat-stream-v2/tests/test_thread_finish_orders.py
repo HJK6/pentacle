@@ -16,6 +16,7 @@ from pathlib import Path
 import random
 import re
 import sqlite3
+import sys
 from time import monotonic, time
 from types import SimpleNamespace
 
@@ -50,25 +51,34 @@ pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 #: What each letter does. A capital finish meets an unfinished report and has to wait, a small one meets nothing.
 #: A digit sends the frame of that number again. Two signs in front of a letter let it come in between:
 #: `!` while a check cannot read its source, `+` while a check that would finish has read it and not yet written.
+#: In long orders also `~` while a Delete has read and not yet written, and `^` while the agent closes with the last close message.
 ACTIONS = dict(
     W="Delete on the web", P="Delete on the phone", U="Delete from a screen of the very beginning, delivered now",
     V="the preview is approved", D="the desk finishes", Q="the desk finishes while it files",
-    A="the operator says close, and the agent does", O="the agent closes with the old close message", H="keep open",
+    A="the operator says close, and the agent does", O="the agent closes with the last close message",
+    c="the operator says close, and the agent has not done it yet", z="the same in the main chat", H="keep open",
     T="keep open for a time", K="keep open on the preview",
     L="the hold is lifted", t="the hold runs out", E="the desk files and decides nothing", X="not now", f="written feedback",
-    N="a message in the thread", n="a message in the agent's chat", j="the same, not filed before the next action is over",
-    S="the operator swaps the agent", s="the desk swaps the agent", k="the swap fails", l="the new agent leads",
+    N="a message in the thread", b="a message in the main chat, filed in the thread", n="a message in the agent's chat",
+    j="the same, not filed before the next action is over",
+    S="the operator swaps the agent", s="the desk swaps the agent", h="a message to the new agent, which does not lead yet", k="the swap fails", l="the new agent leads",
     J="another agent is assigned", G="the agent is lost", Y="the desk calls the agent ready", M="merged into another thread",
     R="reopened", Z="the service restarts", B="a check that still has to wait", C="a check that need not wait",
-    F="a check whose source fails")
-FINISHES = "WwPpDdQqAaVvOoU"
+    F="a check whose source fails", I="a finished thread is merged into this one", i="an open thread is merged into this one",
+    g="the last merge is undone", e="a placement of the desk from the very beginning, delivered now",
+    r="the approval of a preview from before the update, delivered now")
+LATE = "~N ~n ~H ~X ~M ^N ^n ^H ^X ^M".split()
+ACTIONS["."] = "more than a second passes"  # Only in long orders. In the others everything happens within one second.
+FINISHES = "WwPpDdQqAaVvOoUer"
 BETWEEN = "DWHNM"
 #: The error of a finish that would only push out a Delete of the operator.
 BLOCKED = "thread_operator_finish_waiting"
 CONFLICT, MERGED, KEPT, SOURCE = ("thread_revision_conflict", "thread_merged", "thread_kept_open", "thread_ledger_source_unavailable")
 STARTS = {"thread": "the close message stands in the thread", "chat": "it stands in the agent's own chat",
-          "legacy": "the thread was held and released by a version without a mark for it"}
-TOKEN = re.compile(r"[mxuy!+]?[0-9]|[!+]?[A-Za-z]")
+          "main": "it stands in the main chat and is filed in the thread",
+          "legacy": "the thread was held and released by a version without a mark for it",
+          "plain": "it comes from that version too, with a preview and without a hold"}
+TOKEN = re.compile(r"[mxuy!+]?[0-9]|[!+~^]?[A-Za-z]|\.")
 
 
 class Branch(sqlite3.Connection):
@@ -116,8 +126,9 @@ def client(name):
 
 
 class World:
-    def __init__(self, fixture, conn, other, neighbour, letters, questions, monkeypatch):
+    def __init__(self, fixture, conn, other, neighbour, done, letters, questions, monkeypatch):
         h = fixture.h
+        self.done, self.clock = done, float(int(time()) + 2)  # After all that is in the file, at the beginning of a second.
         self.conn, self.t, self.other, self.neighbour, self.auth = conn, h.thread, other, neighbour, fixture.auth
         self.l = copy(h.ledger)
         self.l.server = copy(self.l.server)
@@ -131,15 +142,26 @@ class World:
         self.l.write = self.l._store.submit = self.l._store.read_feature = self.submit
         self.l._store.on_home_started = None
         self.stream, self.desk, self.letters = self.l.composite_stream, (SEAT_A, h.gen[SEAT_A]), letters
-        self.titles = [registry._show(conn, self.stream, thread)["title"] for thread in (h.thread, other)]
+        self.titles = [registry._show(conn, self.stream, thread)["title"] for thread in (h.thread, other, neighbour)]
         self.between = self.before_write = None
-        self.fails, self.unfiled, self.facts, self.now = False, (), dict(busy=True, reports=[]), time()
+        self.fails, self.unfiled, self.facts, self.now = False, (), dict(busy=True, reports=[]), self.clock
         monkeypatch.setattr(duties, "review_facts", self.review_facts)
         monkeypatch.setattr(archive, "settle", discard)  # No pane ends.
         monkeypatch.setattr(publish, "fanout", discard)
         monkeypatch.setattr(notice, "announce", lambda *_: None)
         monkeypatch.setattr(swaps, "start", lambda *_: None)
         monkeypatch.setattr(staffing, "time", lambda: self.now)
+        world = self
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                world.clock += 0.000002
+                return datetime.fromtimestamp(world.clock, tz)
+
+        for name, module in list(sys.modules.items()):
+            if name.startswith("thread_") and getattr(module, "datetime", None) is datetime:
+                monkeypatch.setattr(module, "datetime", Clock)
 
     async def submit(self, step, **kwargs):
         if self.before_write:  # What was read is known, nothing of it is written yet.
@@ -213,13 +235,16 @@ class World:
     def say(self, key, words):
         return "N", dict(thread_id=self.t, request_id=key, input=words)
 
-    def send(self, key):
+    def send(self, key, stream=None):
         """A message in the chat of the agent, as `Comms` left it in `letters` when it was really sent."""
         lead = leads.current_assignment(self.conn, self.t)
-        saved, event = self.letters[lead["stream_id"]]
+        stream = stream or lead["stream_id"]
+        saved, event = self.letters[stream]
         last = self.sql("SELECT max(event_id) FROM session_event_tail").fetchone()[0]
 
-        words, now = "Question " + key, tags.timestamp()
+        # The receipt has whole seconds, as `iso_now` writes them. The transcript of the agent has thousandths.
+        words, sent = "Question " + key, datetime.fromtimestamp(self.clock, timezone.utc)
+        now, received = (sent.isoformat(timespec=size).replace("+00:00", "Z") for size in ("milliseconds", "seconds"))
         digest = hashlib.sha256(words.encode()).hexdigest()
 
         def own(row, **changed):
@@ -240,22 +265,23 @@ class World:
                 meta["_registered_chat"]["assignment_sequence"] = lead["assignment_sequence"]
             if "_input_proof" in meta:
                 meta["_input_proof"].update(proof_watermark=last, wire_length=len(words))
-            self.insert("v2_send_receipts", own(row, meta_json=json.dumps(meta), created_at=now))
-        self.unfiled += ((lead["stream_id"], key),)
+            self.insert("v2_send_receipts", own(row, meta_json=json.dumps(meta), created_at=received))
+        self.unfiled += ((stream, key),)
+
+    def tell_desk(self, key, words):
+        """A message in the main chat, which the desk files in the thread. The apps give it two IDs: the receipt stands
+        under the one of the request, everything else under the one of the message."""
+        text = json.dumps(self.letters["main"])
+        now = datetime.fromtimestamp(self.clock, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        for name, value in {"time-of-letter": now, "Main letter": words, "letter": key}.items():
+            text = text.replace(name, value)
+        route, receipt = json.loads(text)
+        self.insert(tags.ROUTE_TABLE, route)
+        self.insert(tags.RECEIPT_TABLE, receipt)
+        tags.file_classification(self.conn, self.stream, {key: dict(tags=["thread:" + self.t])}, *self.desk, ledger=self.l)
 
     def insert(self, table, row):
         self.sql(f"INSERT INTO {table}({','.join(row)}) VALUES ({','.join('?' * len(row))})", *row.values())
-
-    def arrive(self):
-        """What is not filed came just now, however long the orders before this one took."""
-        now = tags.timestamp()
-        for stream, key in self.unfiled:
-            before = tags.receipt_rows(self.conn, key, stream).fetchone()["created_at"]
-            self.sql("UPDATE v2_send_receipts SET created_at=? WHERE to_stream_id=? AND request_id=?", now, stream, key)
-            row = self.sql("SELECT event_id,event_json FROM session_event_tail WHERE identity=?", "native-" + key).fetchone()
-            body = row["event_json"].replace(before, now)
-            self.sql("UPDATE session_event_tail SET event_ts=?,event_json=?,event_key=? WHERE event_id=?", now, body,
-                     hashlib.sha256(body.encode()).hexdigest(), row["event_id"])
 
     def file(self):
         for stream, key in self.unfiled:
@@ -265,10 +291,11 @@ class World:
                                          effective_membership_ids_conn(self.conn), self.l)
         self.unfiled = ()
 
-    def change(self, kind, key):
-        args = dict(thread_id=self.t, request_id=key, expected_revision=self.revision(), reason="Test")
-        if kind == "merge":
-            args.update(survivor_id=self.other, expected_survivor_revision=registry.revision(self.conn, self.other))
+    def change(self, kind, key, source=None, survivor=None):
+        source = source or self.t
+        args = dict(thread_id=source, request_id=key, expected_revision=registry.revision(self.conn, source), reason="Test")
+        if survivor:
+            args.update(survivor_id=survivor, expected_survivor_revision=registry.revision(self.conn, survivor))
         elif kind == "lead.set":
             args = dict(thread_id=self.t, stream=self.successor())
         with self.conn.point("registry"):
@@ -284,12 +311,17 @@ class World:
         self.sql("UPDATE sessions SET pane_status=? WHERE host=? AND session_name=?",
                  "pane_alive" if alive else "pane_dead", *stream.split(":", 1))
 
+    def move(self, state):
+        """The next step of a swap whose new agent runs. From the first one on the swap names it."""
+        row, new = swaps.pending(self.conn, self.t), self.successor()
+        generation = self.auth(new)["session_generation"]
+        assert swaps._move(self.conn, row, state, successor_stream=new, successor_generation=generation)
+        return row, new, generation
+
     def land(self):
         """The end of a swap that went well, after the new agent has confirmed."""
         with self.conn.point("land"):
-            row, new = swaps.pending(self.conn, self.t), self.successor()
-            generation = self.auth(new)["session_generation"]
-            swaps._move(self.conn, row, "moving", successor_stream=new, successor_generation=generation)
+            row, new, generation = self.move("moving")
             leads.follow_seat(self.conn, row["source_stream"], row["source_generation"], new, generation)
             self.alive(new)
             self.alive(row["source_stream"], False)
@@ -362,10 +394,17 @@ class Model:
     credited: frozenset = frozenset()
     #: The one message that may still close the thread: the operator's latest word, as long as nothing contradicts it.
     consent: str | None = "old"
+    #: The close message that `O` uses.
+    word: str = "old"
+    #: Whether it was said during a swap. No agent hears of it before the swap has ended.
+    unheard: bool = False
     unused: bool = True
+    #: The close messages from the main chat. They are answered there, so no finish of a thread settles one of them.
+    main: frozenset = frozenset()
     #: Counts what changes the thread. A finish belongs to one number.
     version: int = 0
-    buffered: bool = True
+    #: Frames that were made at the very beginning. They belong to version 0.
+    buffered: str = "Ue"
     lead: str | None = SEAT_B
     gone: bool = False
     loss: bool = False
@@ -389,30 +428,38 @@ class Model:
     served: str = SEAT_B
     #: With a message in an agent's chat the service merges the thread into no other.
     chat: bool = False
+    #: Which thread is merged into this one, what this one was when it was merged itself, and whether that was undone.
+    inside: str = ""
+    was: str = ""
+    apart: bool = False
+    #: Whether the Delete of the neighbour is from before the update. Then the next check ends it.
+    stale: bool = False
     lag: bool = False
     #: The answer to a finish that is not taken at all.
     blocked: str = ""
 
     def choices(self):
         if self.state == "open":
-            yield from "WwPpDdHTLEN"
+            yield from "WwPpDdHTLENb"
             for kind in BETWEEN if self.current else "":
-                if kind != "M" or not self.swap and not self.chat:
+                if kind != "M" or not (self.swap or self.chat or self.inside):
                     yield from ("!" + kind, "+" + kind)
             if not self.swap:
-                yield from "QqJ" if self.chat else "QqJM"
+                yield from "QqJ" if self.chat else "QqJg" if self.inside else "QqJMIi"
                 yield from "Ss" if self.lead and not self.gone else ""
                 yield from "VvKXf" if not self.held and not self.feedback else ""
             else:
-                yield from "kl"
+                yield from "klh"
             if self.lead and not self.gone:
-                yield from "Gnj" if self.swap else "GnjAa"  # What is said during a swap reaches no agent before its end.
+                yield from "Gnjcz" if self.swap else "GnjAacz"  # What is said during a swap reaches no agent before its end.
                 yield from "Oo" if self.unused else ""
                 yield from "Y" if self.current or self.loss or self.lost else ""
             yield from "t" if self.held == "T" else ""
-            yield from "U" if self.buffered else ""
+            yield from self.buffered
         if self.state == "closed":
-            yield "R"
+            yield from "R" if self.chat or self.inside else "RM"
+        if self.state == "merged":
+            yield "g"
         yield "Z"
         yield from "BCF" if self.current else ""
         for number, request in enumerate(self.log):
@@ -425,6 +472,13 @@ class Model:
                     yield f"u{number}"  # The same ID with the state of now.
             if request.kind == "A":
                 yield from (f"x{number}", f"y{number}")  # The same message with another ID, and without one.
+
+    def longer(self):
+        """What only long orders look at."""
+        yield "."
+        for both in LATE if self.state == "open" else ():
+            if both[1] in self.choices() and (both[0] == "~" or "O" in self.choices() and not self.swap):
+                yield both
 
     # -- the operator's words and other changes
 
@@ -458,7 +512,8 @@ class Model:
         if self.state != "open":
             return False
         if request.kind == "A":
-            return request.frame[1]["operator_source"] == self.consent and request.writer == self.lead
+            source = request.frame[1]["operator_source"]
+            return source == self.consent and request.writer == self.lead and not (self.unheard and source == self.word)
         return request.kind == "D" or request.version == self.version
 
     def waits(self, request, clear):
@@ -466,6 +521,10 @@ class Model:
 
     def arrive(self, request, clear):
         """The first time that the service hears of this finish. Returns it as it is stored, or None."""
+        if self.swap and request.kind == "Q":
+            # A placement of before is out of date. One of now hears of the swap before anything else.
+            self.blocked = swaps.PENDING if self.fresh(request) else CONFLICT
+            return None
         if not self.fresh(request):
             return None
         if self.valid and self.current.operator and not request.operator and self.waits(request, clear):
@@ -479,10 +538,10 @@ class Model:
             source = request.frame[1]["operator_source"]
             self.version += 1  # Its last words stand in the thread before anything can wait.
             self.words += (request.key,)
-            self.credited |= {source} - ({"old"} if self.proof == "lost" else set())
+            self.credited |= {source} - ({"old"} if self.proof == "lost" else set()) - self.main
             self.owed |= set(self.inputs) - self.credited
             self.consent = None
-            self.unused = self.unused and source != "old"
+            self.unused = self.unused and source != self.word
         # What was not taken before is given now, so it belongs to the state of now.
         self.current = request = replace(request, version=self.version)
         self.heard = False
@@ -492,12 +551,9 @@ class Model:
         return request
 
     def again(self, request, writer):
-        if self.swap and request.kind == "Q" and request.key not in self.admitted:
-            # A placement of before is out of date. One of now hears of the swap before anything else.
-            self.blocked = swaps.PENDING if self.fresh(request) else CONFLICT
-        elif request.key not in self.admitted and request.kind in "WPVDQA":
+        if request.key not in self.admitted and request.kind in "WPVDQA":
             return self.arrive(request, True)
-        elif self.valid and self.current.key == request.key and self.current.writer == writer and not self.waits(request, True):
+        if self.valid and self.current.key == request.key and self.current.writer == writer and not self.waits(request, True):
             self.close()
 
     def end(self, *codes):
@@ -529,14 +585,14 @@ def snapshot(w):
     conn, t = w.conn, w.t
     job = staffing.open_task(conn, t)
     slot = json.loads(job["finish_intent"]) if job and job["finish_intent"] else {}
-    kept = staffing.open_task(conn, w.other)
+    kept, beside = staffing.open_task(conn, w.other), staffing.open_task(conn, w.neighbour)
     rows = w.sql("SELECT * FROM v2_assistant_owed WHERE source_kind='thread' AND state='open' AND source_id LIKE ?", t + ":%").fetchall()
     works = [row["source_id"].partition(":")[2].partition(":") for row in rows]
     return SimpleNamespace(
         owed={key if kind == "request" else json.loads(key)[1] for kind, _, key in works if kind in ("request", "message")},
         duties=json.dumps([tuple(row) for row in rows]),
-        credited={row[0] for row in w.sql(f"""SELECT input_identity FROM {tags.ROUTE_TABLE} WHERE stream_id=?
-            AND answered_by_event_id IS NOT NULL UNION SELECT request_id FROM v2_thread_native_members""", "thread:" + t)},
+        credited={row[0] for row in w.sql(f"""SELECT input_identity FROM {tags.ROUTE_TABLE} WHERE stream_id IN (?,?)
+            AND answered_by_event_id IS NOT NULL UNION SELECT request_id FROM v2_thread_native_members""", "thread:" + t, w.stream)},
         slot=slot.get("request_id"), task=job and job["task_id"], causes=staffing._causes(job) if job else {},
         kept=staffing._causes(kept) if kept else {},
         done=tuple(row[0] for row in w.sql("""SELECT d.request_id FROM v2_thread_lifecycle_events d JOIN v2_thread_events e
@@ -546,8 +602,9 @@ def snapshot(w):
             WHERE publication_key LIKE 'thread-final:%' ORDER BY rowid""")),
         receipts={row[0] for row in w.sql("SELECT request_id FROM v2_thread_review_answers WHERE outcome='closed'")},
         archives={row[0] for row in w.sql("SELECT request_id FROM v2_thread_archives WHERE thread_id=?", t)},
-        state={"finished": "closed", "merged": "merged"}.get(lifecycle._latest_state(conn, t)["operation"], "open"),
-        held=bool(review._kept_open(review._record(conn, t))), neighbour=w.rows(w.neighbour), titles=w.titles)
+        state={"finished": "closed", "merge_undo_finished": "closed", "merged": "merged"}.get(lifecycle._latest_state(conn, t)["operation"], "open"),
+        held=bool(review._kept_open(review._record(conn, t))), neighbour=w.rows(w.neighbour), titles=w.titles,
+        beside=staffing._causes(beside) if beside else {})
 
 
 async def invoke(w, frame, clear, writer=None):
@@ -571,24 +628,29 @@ def answer_key(w, frame):
     return ("archive:" if kind in "WP" else "") + args["request_id"]
 
 
+def subject(w, m, source):
+    """The name of a close message in the command of the agent."""
+    return w.old if source == "old" else ("operator_message", w.stream if source in m.main else "thread:" + w.t, source)
+
+
 async def finish(w, m, e, key):
-    kind, writer = {"O": "A", "U": "W"}.get(e.upper(), e.upper()), None
-    if kind == "V":
+    kind, writer = {"O": "A"}.get(e.upper(), e.upper()), None
+    if e in w.buffer:
+        frame, m.buffered = w.buffer[e], m.buffered.replace(e, "")
+    elif kind == "V":
         frame = w.preview("V", key)
         m.preview = True
-    elif e == "U":
-        frame, m.buffered = w.buffer, False
     elif kind == "A":
-        source = "old" if e in "Oo" else "input-" + key
+        source = m.word if e in "Oo" else "input-" + key
         if e in "Aa":
             await w.call(w.say(source, "Close this and yourself"))
             m.inputs += (source,)
             m.hear(close=source)
         writer = m.lead
-        frame = w.frame("A", key, source, w.old if e in "Oo" else ("operator_message", "thread:" + w.t, source))
+        frame = w.frame("A", key, source, subject(w, m, source))
     else:
         frame = w.frame(kind, key)
-    version = 0 if e == "U" else m.version
+    version = 0 if e in w.buffer else m.version
     clear = e.islower() or e == "U"
     result = await invoke(w, frame, clear, writer)
     request = Request(frame, writer, answer_key(w, frame), version)
@@ -600,8 +662,9 @@ async def step(w, m, e, key):
     """Do this in the service and say in the model what has to follow from it."""
     m = replace(m, blocked="")
     lag, m.lag = m.lag, bool(w.unfiled)
-    w.arrive()
+    w.clock += 0.001
     late, result = w.unfiled, ""
+    m.stale = m.stale and not (e in "BCF" or e[0] in "!+")
     if e in FINISHES:
         result = await finish(w, m, e, key)
     elif e in ("H", "T", "L"):
@@ -635,6 +698,18 @@ async def step(w, m, e, key):
         m.log += (Request(frame),)
         m.inputs += ("later-" + key,)
         m.hear()
+    elif e == "b":
+        w.tell_desk("later-" + key, "One more question")
+        m.hear()
+    elif e in ("c", "z"):
+        m.word, m.unused, m.unheard = "input-" + key, True, bool(m.swap)
+        if e == "c":
+            await w.call(w.say(m.word, "Close this and yourself"))
+            m.inputs += (m.word,)
+        else:
+            w.tell_desk(m.word, "Close that thread and its agent")
+            m.main |= {m.word}
+        m.hear(close=m.word)
     elif e in ("n", "j"):
         w.send("later-" + key)
         if e == "n":
@@ -650,14 +725,19 @@ async def step(w, m, e, key):
         m.swap = e
         if e == "S":
             m.hear()
+    elif e == "h":
+        w.move("confirming")
+        w.send("later-" + key, w.successor())
+        w.file()
+        m.hear()  # It counts at once, whether that agent ever leads or not.
     elif e == "k":
         w.fail()
         if m.swap == "S":  # The words that no new agent will read.
             m.said += ([r for r in m.log if r.kind == "S"][-1].frame[1]["prompt"],)
-        m.swap = ""
+        m.swap, m.unheard = "", False
     elif e == "l":
         m.assign(w.land(), swap=True)
-        m.swap = ""
+        m.swap, m.unheard = "", False
     elif e == "J":
         w.change("lead.set", key)
         m.assign(w.lead()["stream_id"], swap=False)
@@ -672,10 +752,24 @@ async def step(w, m, e, key):
             ready = staffing._ready_key(task, leads.current_assignment(w.conn, w.t))
             staffing.confirm_ready(w.conn, w.t, m.lead, ready, "proof-" + m.lead, w.desk)
         m.loss, m.lost = False, ()  # The desk has read the task and goes on.
-    elif e == "M":
-        w.change("merge", key)
+    elif e in ("M", "I", "i"):
+        w.change("merge", key, *{"M": (w.t, w.other), "I": (w.done, w.t), "i": (w.other, w.t)}[e])
         m.version += 1
-        m.consent, m.lead, m.state = None, None, "merged"
+        m.consent = None
+        if e == "M":
+            m.lead, m.gone, m.was, m.state = None, False, m.state, "merged"
+        else:
+            m.inside = e
+    elif e == "g":  # What was said about the threads together says nothing about one of them.
+        w.change("merge.undo", key, *{"I": (w.done, w.t), "i": (w.other, w.t)}.get(m.inside, (w.t, w.other)))
+        m.version += 1
+        m.consent = None
+        if m.inside:
+            m.inside = ""
+        else:
+            m.state, m.apart, m.loss = m.was, True, False
+    elif e == ".":
+        w.clock += 1.5
     elif e == "R":
         w.change("reopen", key)
         m.version += 1
@@ -685,6 +779,20 @@ async def step(w, m, e, key):
     elif e in ("B", "C", "F"):
         await w.check(busy=e == "B", fails=e == "F")
         m.check(busy=e == "B", fails=e == "F")
+    elif e[0] in "~^":
+        writer, source, version = None if e[0] == "~" else m.lead, m.word, m.version
+        frame = w.frame("W", key) if e[0] == "~" else w.frame("A", key, source, subject(w, m, source))
+
+        async def between():
+            nonlocal m
+            m, _ = await step(w, m, e[1], key + "-between")
+        w.between = between
+        result = await invoke(w, frame, True, writer)
+        if w.between or w.before_write:  # It was refused before it read anything.
+            w.between = w.before_write = None
+            await between()
+        request = Request(frame, writer, answer_key(w, frame), version)
+        m.log += (m.arrive(request, True) or request,)
     elif e[0] in "!+":
         first, fails = m.current, e[0] == "!"
 
@@ -766,19 +874,26 @@ def errors(before, after, old, m, e, result):
         if r.key in old.admitted and r.key not in old.done and (not old.current or r.key != old.current.key):
             # A placement hears of a running swap before anything else. That is no wait of its own.
             rule("a finished request was accepted", result != "ok" and result not in lifecycle.WAITS.keys() - {KEPT, swaps.PENDING})
-    if e in FINISHES and m.admitted == old.admitted and not m.blocked:
+    if (e in FINISHES or e[0] in "~^") and m.admitted == old.admitted and not m.blocked:
         rule("an earlier word was accepted", result not in ("ok", "thread_review_busy"))
     if m.blocked:
         rule("the answer does not say why the finish was not taken", e[0] in "!+" or result == m.blocked)
         rule("a finish that was not taken left something behind", e[0] in "!+" or before.all == after.all)
     if m.lost and m.state != "closed":
         rule("a Delete ended and no task says so",
-             named(after.kept if m.state == "merged" else after.causes, after.titles[0], m.lost))
+             m.state != "merged" and named(after.causes, after.titles[0], m.lost)
+             or (m.state == "merged" or m.apart) and named(after.kept, after.titles[0], m.lost))
     if m.state == "merged":
         rule("the Delete that had ended in the surviving thread is forgotten", named(after.kept, after.titles[1], (SOURCE,)))
     if m.state == "closed":
         rule("the words of a swap are lost", all(words in after.duties for words in m.said))
-    rule("another thread was changed", after.neighbour == before.neighbour)
+    if old.stale and not m.stale:
+        rule("a Delete of another thread from before the update goes on", not after.neighbour["intent"] and
+             named(after.beside, after.titles[2], (CONFLICT,)) and all(row[-1] for row in after.neighbour["decisions"]))
+        rule("another thread was changed", all(after.neighbour[name] == before.neighbour[name] for name in (
+            "history", "review", "duties", "words", "members", "answered")))
+    else:
+        rule("another thread was changed", after.neighbour == before.neighbour)
     return wrong
 
 
@@ -803,7 +918,7 @@ class Walk:
         after = self.look()
         wrong = errors(before, after, m, new, e, result)
         if loud:
-            print(name, f"({ACTIONS.get(e, ACTIONS.get(e[-1].upper(), 'again'))})", result, after.state, after.slot, after.done,
+            print(name, f"({ACTIONS.get(e, ACTIONS.get(e[-1], 'again'))})", result, after.state, after.slot, after.done,
                   after.decisions, after.causes, after.kept, wrong, flush=True)
         self.totals["orders"] += 1
         self.totals[f"length {len(path) + 1}"] += 1
@@ -818,10 +933,10 @@ class Walk:
     @contextmanager
     def branch(self):
         w = self.w
-        saved = w.l, w.now, w.unfiled
+        saved = w.l, w.now, w.unfiled, w.clock
         with w.conn.point("prefix", revert=True):
             yield
-        w.l, w.now, w.unfiled = saved
+        w.l, w.now, w.unfiled, w.clock = saved
 
     async def all(self, first, depth, m=None, before=None, path=()):
         m, before = m or self.model, before or self.look()
@@ -839,8 +954,8 @@ class Walk:
                 m, before, path = self.model, self.look(), ()
                 for _ in range(pick.randint(5, 10)):
                     # Repeats are many and an end leaves little to do, so each of them comes up less often.
-                    choices = list(m.choices())
-                    weights = [0.3 if e[-1].isdigit() or e[0] in "!+" else 0.2 if e in "MwpdqavoU" else 1 for e in choices]
+                    choices = [*m.choices(), *m.longer()]
+                    weights = [0.3 if e[-1].isdigit() or e[0] in "!+~^" else 0.2 if e in "MwpdqavoUer" else 1 for e in choices]
                     e, = pick.choices(choices, weights)
                     m, before, good = await self.act(m, before, path, e)
                     path += (e,)
@@ -852,7 +967,7 @@ class Walk:
         with self.branch():
             m, before, path = self.model, self.look(), ()
             for e in TOKEN.findall(order):
-                assert e in m.choices(), f"{e} is not possible after {' '.join(path)}"
+                assert e in [*m.choices(), *m.longer()], f"{e} is not possible after {' '.join(path)}"
                 m, before, _ = await self.act(m, before, path, e, loud=True)
                 path += (e,)
 
@@ -863,7 +978,7 @@ class Walk:
 async def world(fix, start, monkeypatch):
     h = fix.h
     desk = fix.auth(SEAT_A)
-    other, neighbour = await opened(h, "Survivor"), await opened(h, "Neighbour")
+    other, neighbour, done = [await opened(h, title) for title in ("Survivor", "Neighbour", "Finished")]
     await rpc(h, "thread.lead.set", desk, thread_id=h.thread, stream=SEAT_B)  # Set by the desk it also gets a chat.
     for seat in (SEAT_B, SENDER):
         await fix.tells(seat, "proof-" + seat)
@@ -876,7 +991,7 @@ async def world(fix, start, monkeypatch):
     install_transcript(h, monkeypatch)
     for seat in (SEAT_B, SENDER):
         await rpc(h, "thread.lead.set", desk, thread_id=h.thread, stream=seat)
-        sent = await h.server._on_send(dict(type="send", to_stream_id=seat, request_id="letter", optimistic_id="letter",
+        sent = await h.server._on_send(dict(type="send", to_stream_id=seat, request_id="letter", optimistic_id="letter-shown",
                                             text="Question letter", _auth_context=OPERATOR))
         assert sent["submission_confirmed"]
 
@@ -891,6 +1006,19 @@ async def world(fix, start, monkeypatch):
             saved, event = json.loads(text)
             return saved, dict(event, identity="native-letter")
         letters[seat] = await fix.read(read)
+    await h.composite.accept_input(dict(message="Main letter", optimistic_id="letter", request_id="letter-sent"),
+                                   operator_principal="operator:fixture", operator_admission=lambda: "operator:fixture")
+
+    def read_main(source):
+        route = dict(source.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity='letter'",
+                                    (h.composite.config.stream_id,)).fetchone())
+        receipt = dict(source.execute(f"SELECT * FROM {tags.RECEIPT_TABLE} WHERE request_id='letter-sent'").fetchone())
+        text = json.dumps([route, receipt])
+        for name, value in {route["route_id"]: "route-of-letter", route["dispatch_id"] or "-none-": "dispatch-of-letter",
+                            receipt["receipt_id"]: "receipt-of-letter", receipt["created_at"]: "time-of-letter"}.items():
+            text = text.replace(name, value)
+        return json.loads(text)
+    letters["main"] = await fix.read(read_main)
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("UPDATE v2_send_receipt_sequence SET archive_path=''")
     conn.execute("UPDATE v2_tell_deliveries SET created_at=2000000000 WHERE tell_id LIKE 'proof-%'")
@@ -899,7 +1027,7 @@ async def world(fix, start, monkeypatch):
     questions = sqlite3.connect(path)
     questions.row_factory = sqlite3.Row
     monkeypatch.setattr(tags, "open_questions", lambda path: nullcontext(questions))
-    w = World(fix, conn, other, neighbour, letters, path, monkeypatch)
+    w = World(fix, conn, other, neighbour, done, letters, path, monkeypatch)
     for thread in (other, neighbour):  # The one of the surviving thread has ended, the other one waits.
         shown = registry._show(conn, w.stream, thread)
         with pytest.raises(ValueError, match="thread_review_busy"):
@@ -907,36 +1035,55 @@ async def world(fix, start, monkeypatch):
                                             expected_lead=None), client("W"))
         if thread == other:
             await w.check(fails=True)
+    await w.call(("W", dict(thread_id=done, request_id="own-" + done, expected_revision=registry.revision(conn, done),
+                            expected_lead=None)), True)
     if start == "chat":
         w.send("old")
         w.file()
         w.old = "direct_message", SEAT_B, "old"
+    elif start == "main":
+        w.tell_desk("old", "Close that thread and its agent")
+        w.old = "operator_message", w.stream, "old"
     else:
         await w.call(w.say("old", "Close both"))
         w.old = "operator_message", "thread:" + w.t, "old"
-    model = Model(chat=start == "chat", proof="here" if start == "chat" else "")
-    if start == "legacy":
-        w.place(keep_open=True)
-        w.place(keep_open=False)
-        w.sql("DELETE FROM v2_thread_finish_decisions WHERE thread_id IN (?,'')", w.t)  # The empty ID marks the update.
+    model = Model(chat=start == "chat", proof="here" if start == "chat" else "", main=frozenset({"old"} if start == "main" else ()),
+                  inputs=("preview",) if start == "main" else ("preview", "old"))
+    old = "DELETE FROM v2_thread_finish_decisions WHERE thread_id IN (?,'')", w.t  # The empty ID marks the update.
+    if start in ("legacy", "plain"):
+        w.sql(*old)
+    w.buffer = dict(U=w.frame("W", "buffered"), e=w.frame("Q", "buffered"))
+    if start in ("legacy", "plain"):
+        # What the older version left. The frames above still fit there, whatever came after them.
+        if start == "legacy":
+            w.place(keep_open=True)
+            w.place(keep_open=False)
+        else:
+            w.buffer["r"] = w.preview("V", "buffered")
+            model.preview, model.buffered = True, "Uer"
+        w.sql(*old)
         w.restart()
-        model.consent = None
-    w.buffer = w.frame("W", "buffered")
+        # The update changes every thread once, so no frame of before fits any more. No card or message of before closes either.
+        model.consent, model.version, model.stale = None, 1, True
     return w, model
 
 
 #: Longer orders that the complete run of three cannot reach. Each of them was once wrong, in the service or in the model.
-LONGER = ["s l n J o", "s l j J O", "s l n s l O", "s l j Z J O", "J s l n J O", "s l s l j A", "S l s l j D C", "P Q S 1",
-          "P Q s 1", "f W Z q F s 2", "Q L V d f 3 4 C", "S k w", "G H U"]
+LONGER = ["s l n J o", "s l n . J o", "s l j J O", "s l n s l O", "s l j Z J O", "J s l n J O", "s l s l j A", "S l s l j D C",
+          "P Q S 1", "P Q s 1", "f W Z q F s 2", "Q L V d f 3 4 C", "S k w", "G H U", "s e",
+          "s h . l o", "s h . l J O", "s h c . l o", "S c h . l o", "s h k o", "S c O k o", "b z o", "z b o", "z s . l o"]
+#: The same with a merge, which is not possible once a message stands in an agent's chat.
+MERGES = ["I c g o", "i c g o", "I c g c o", "I W g C", "M g J o", "W M g C"]
 
 
 def parts():
     """What this run looks at. The command gives its own parts, one for each of its workers."""
     if given := os.environ.get("FINISH_ORDERS"):
         return json.loads(given)
-    groups = ["WwPp", "DdQq", "HTLEN", "njSsJ", "MGAaZ", "OoVvU", "KXf"]
-    return [dict(start=start, first=first, depth=3 if start == "thread" else 2) for start in STARTS for first in groups] + [
-        dict(start=start, orders=LONGER) for start in STARTS]
+    groups = ["WwPp", "DdQq", "HTLEN", "bz", "njSsJ", "MGAacZ", "OoVvUer", "KXf", "Ii"]
+    return [dict(start=start, first=first, depth=3 if start == "thread" else 2) for start in STARTS for first in groups
+            if (start, first) != ("chat", "Ii")] + [
+        dict(start=start, orders=LONGER + MERGES * (start != "chat")) for start in STARTS]
 
 
 @pytest.mark.parametrize("part", parts(), ids=lambda part: "-".join(str(value) for value in part.values())[:40])

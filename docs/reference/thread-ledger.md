@@ -321,20 +321,28 @@ and returns `wait_code`, `retry_at` and `task_id`:
 
 The last word counts. Only what was asked for after it can finish the thread.
 Such a word is a new message of the operator in the thread or in the chat of the
-agent that led it at that time, an order to keep the thread open, **Not now** or
-a written reply on the card that asks to close it, and an operator's order to
-change the agent, also when that change fails. A Delete, an approval or an
-instruction to the lead from before is refused, even if it arrives later. Merging
-or reopening the thread ends them too. The end of a hold brings nothing back. An answer to a question or
-comments on a report are part of the work and end nothing.
+agent that led it at that time, also to a new agent that a change has just
+started. So is an order to keep the thread open, **Not now** or a written reply on
+the card that asks to close it, and an operator's order to change the agent, also
+when that change fails. A Delete, an approval or an
+instruction to the lead from before is refused, even if it arrives later.
+Merging the thread, undoing a merge and reopening it end them too, for both
+threads, and so does the operator's order to defer it. The end of a hold brings
+nothing back. An answer to a question or comments on a report are part of the
+work and end nothing.
+
+When the order is not certain, the thread stays open and needs a new request.
+That holds for a message in an agent's chat in the same second as a change of the
+agent. It holds for everything from before the update that brought these rules:
+no earlier Delete, approval or instruction closes a thread after it.
 
 At most one finish of a thread waits. A new one takes its place, and the earlier
 one is over for good. One exception protects the operator: while their Delete or
 approval waits, a finish of the desk or the lead that would have to wait too is
 refused with `thread_operator_finish_waiting` and changes nothing. If the thread
 is marked to stay open, the waiting finish is withdrawn, and the answer has
-`finish_withdrawn: true`. When a Delete or an approval ends without closing the
-thread, the task of the desk names it with the reason, after a merge the task of
+`finish_withdrawn: true`. That answer is where the desk learns of it. When a
+Delete or an approval ends without closing the thread for another reason, the task of the desk names it with the reason, after a merge the task of
 the remaining thread.
 
 A repeat with the same ID returns the first result. A changed thread is

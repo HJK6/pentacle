@@ -430,10 +430,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     sequence = _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
     if decision.get("work_tags"):
         thread_work.apply(conn, identity, sequence, decision["work_tags"])
-    if operation in {"reopened", "merged", "merge_undo_open"}:
-        # An instruction given before belongs to the thread as it was.
-        for key in {identity, survivor} - {None}:
-            later_word(conn, key, questions_path)
+    goes_on(conn, operation, actor, {identity, survivor} - {None}, questions_path)
     if operation == "merged":
         import thread_staffing
         thread_staffing.merged(conn, identity, survivor)
@@ -601,7 +598,9 @@ LATER = "later-word:"
 
 
 def mark_start(conn):
-    """Of the time before this version nobody knows which word came last. It ends here."""
+    """Of the time before this version nobody knows which word came last. It ends here, in every thread.
+
+    An instruction to a lead has to be newer, and with this row the revision is another one."""
     conn.execute("""INSERT OR IGNORE INTO v2_thread_finish_decisions
         SELECT ?,'',NULL,json_object('tag',(SELECT coalesce(max(id),0) FROM v2_thread_tags)),?,'thread_revision_conflict'""",
         (LATER, tags.send_receipt_high_water(conn)))
@@ -674,15 +673,23 @@ def _accept(conn, request, actor):
 
 def later_word(conn, identity, questions_path):
     """A word against finishing. Whatever was asked for before it, seen or not, can no longer close the thread."""
-    from thread_registry import revision
+    from thread_registry import state
 
-    before = revision(conn, identity, questions_path)
+    before = state(conn, identity, questions_path)
     conn.execute("""INSERT INTO v2_thread_finish_decisions VALUES (?,?,NULL,?,?,'thread_revision_conflict')
         ON CONFLICT(request_id) DO UPDATE SET intent_json=excluded.intent_json,entries=excluded.entries""",
         (LATER + identity, identity, json.dumps({"token": uuid.uuid4().hex}), tags.send_receipt_high_water(conn)))
     # The word itself is no news for a review of the thread as it stood.
     conn.execute("UPDATE v2_thread_reviews SET revision=? WHERE thread_id=? AND revision=?",
-                 (revision(conn, identity, questions_path), identity, before))
+                 (state(conn, identity, questions_path), identity, before))
+
+
+def goes_on(conn, operation, actor, threads, questions_path):
+    """An instruction given before belongs to the thread as it was. Only the operator can put off what they asked for."""
+    if operation in {"reopened", "merged", "merge_undo_open", "merge_undo_finished"} or (
+            operation == "parked" and actor.startswith("operator:")):
+        for identity in threads:
+            later_word(conn, identity, questions_path)
 
 
 def later_words(conn, sources):
@@ -693,11 +700,7 @@ def later_words(conn, sources):
 
 def spoken_against(conn, sources):
     """The place in the order of receipts after which a message can tell to close these threads."""
-    # A thread that the desk or the operator judged before the update may have been told to stay open then.
-    old = conn.execute("""SELECT 1 FROM (SELECT thread_id FROM v2_thread_reviews UNION ALL SELECT thread_id FROM v2_thread_review_answers
-        WHERE outcome IN ('held','dismissed','feedback')) j WHERE j.thread_id IN (SELECT value FROM json_each(?)) AND NOT EXISTS (
-        SELECT 1 FROM v2_thread_finish_decisions WHERE request_id=? || j.thread_id) LIMIT 1""", (json.dumps(sources), LATER)).fetchone()
-    return max((place for *_, place in later_words(conn, [*sources, ""] if old else sources)), default=0)
+    return max((place for *_, place in later_words(conn, [*sources, ""])), default=0)
 
 
 def refuse(conn, intent, code):

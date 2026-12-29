@@ -392,6 +392,11 @@ def remove_check(conn, key):
     return bool(removed)
 
 
+def second(column):
+    """A receipt can have its time in whole seconds. Within one second nobody knows what came first."""
+    return f"substr({column},1,19)"
+
+
 def send_receipt_high_water(conn):
     return conn.execute(f"""SELECT max(
         coalesce((SELECT high_water FROM v2_send_receipt_sequence WHERE singleton=1),0),

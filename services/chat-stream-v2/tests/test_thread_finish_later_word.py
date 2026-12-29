@@ -1,13 +1,18 @@
 """Only what was asked for after the last word against finishing closes a thread, through the service and its files.
 
 `test_thread_finish_orders.py` runs every order in memory. These are the cases that need the real way in."""
+import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 from time import time
+from unittest.mock import AsyncMock
 
 import pytest
 
 from sessions import VerbError
 import thread_duties
+import thread_lifecycle as lifecycle
+import thread_registry
 import thread_staffing as staffing
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
 from test_shared_answering import file_store
@@ -17,10 +22,12 @@ from test_thread_assets import services
 from test_thread_credit import ask, journey
 from test_thread_finish import reviewed, task
 from test_thread_last_words import close
+from test_thread_merge_work import split
 from test_thread_overlap import restart
 from test_thread_record import OPERATOR, opened, rpc
-from test_thread_registry import command
+from test_thread_registry import command, tag
 from test_thread_rolling import live, send, show as shown, state, suggest, tap
+from test_thread_status_enforcement import input_source
 from test_thread_task import case, close_both, published, waits
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -38,6 +45,27 @@ def finish(w, by=SEAT_A, **extra):
 
 async def is_open(h):
     return (await command(h, "show", h.thread))["state"] == "open"
+
+
+def in_transaction(conn, step):
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return step()
+
+
+async def task_facts(h):
+    """Whether the review of the desk still fits, and whether there is a card to answer."""
+    record = (await command(h, "status", h.thread, caller=h.desk))
+    return record["review"]["revision"] == record["revision"], bool((await state(h)).get("proposal"))
+
+
+async def old_version(h):
+    """The version before this one kept no such rows."""
+    await h.store.submit(lambda conn: in_transaction(conn, lambda: conn.execute("DELETE FROM v2_thread_finish_decisions")))
+
+
+async def started(h):
+    await h.store.submit(lambda conn: in_transaction(conn, lambda: staffing.initialize(conn)))
 
 
 async def held_and_lifted(w):
@@ -135,6 +163,128 @@ def test_an_instruction_goes_with_its_thread_into_no_other(tmp_path, monkeypatch
         assert await refused(finish(w, SEAT_B, thread_id=other, operator_source="close", final="Done.")) == "thread_cleanup_unauthorized"
         assert (await command(h, "show", other))["state"] == "open"
     case(tmp_path, monkeypatch, scenario)
+
+
+async def main_chat(h, key, words):
+    """A message as the apps send it to the main chat: the receipt has another ID than the message."""
+    await h.composite.accept_input({"message": words, "optimistic_id": key, "request_id": "send-" + key}, desk_dispatch=False,
+                                   operator_principal=OPERATOR["operator_principal"], operator_admission=lambda: OPERATOR["operator_principal"])
+    async with asyncio.timeout(3):
+        while not (route := await h.store.get_assistant_composite_route(stream_id=h.ledger.composite_stream, input_identity=key)
+                   ) or (route["routing_state"], route["delivery_state"]) != ("resolved", "landed"):
+            await asyncio.sleep(0.01)
+    receipts = await h.store.read_feature(lambda conn: [tuple(row) for row in conn.execute(
+        "SELECT to_stream_id,request_id FROM v2_send_receipts WHERE request_id IN (?,?)", (key, "send-" + key))])
+    assert receipts == [(h.ledger.composite_stream, "send-" + key)]
+    await tag(h, key, h.thread)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later", ["thread", "main", "hold", None])
+async def test_a_close_message_from_the_main_chat_counts_like_any_other(tmp_path, later):
+    async with live(tmp_path, preview=False) as h:
+        h.composite.thread_ledger = h.ledger
+        lead = dict(token_verified=True, stream_id=h.source[0], session_generation=h.source[1])
+
+        def close(source):
+            return rpc(h, "thread.finish", lead, thread_id=h.thread, operator_source=source, final="Done.")
+        await main_chat(h, "close", "Close that thread and its agent")
+        if later == "thread":
+            await input_source(h, "wait", "Wait, one more question")
+        elif later == "main":
+            await main_chat(h, "wait", "Leave that thread open after all")
+        elif later:
+            await reviewed(h, h.desk, keep_open=True)
+            await reviewed(h, h.desk, keep_open=False)
+        if later:
+            assert await refused(close("close")) == "thread_cleanup_unauthorized"
+            assert (await shown(h))["state"] == "open"
+            await main_chat(h, "now", "Now close it, and its agent")
+        assert (await close("now" if later else "close"))["state"] == "finished"
+
+
+@pytest.mark.parametrize("undo", [False, True])
+@pytest.mark.parametrize("state", ["open", "finished"])
+def test_a_merge_and_its_undo_end_what_was_said_before(tmp_path, monkeypatch, state, undo):
+    """Whatever the other thread was before. What is said after it closes the thread."""
+    async def scenario(w):
+        h, w.h.tmux.has_session = w.h, AsyncMock(return_value=False)
+        dest, h.thread = h.thread, await opened(h, "Another")
+        if state == "finished":
+            assert (await finish(w, request_id="source"))["state"] == "finished"
+        if undo:
+            await merge(h, dest)
+            await save(h, dest, "both", "Close this combined thread and yourself")
+            await rpc(h, "thread.merge.undo", OPERATOR, **await split(h, dest, "split", OPERATOR))
+        else:
+            await save(h, dest, "both", "Close this thread and yourself")
+            await merge(h, dest)
+        end = dict(thread_id=dest, final="I have closed both.")
+        assert await refused(finish(w, SEAT_B, operator_source="both", **end)) == "thread_cleanup_unauthorized"
+        assert (await command(h, "show", dest))["state"] == "open"
+        await save(h, dest, "now", "Close it and yourself")
+        assert (await finish(w, SEAT_B, operator_source="now", **end))["state"] == "finished"
+    case(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("by", ["operator", "desk"])
+def test_only_the_operator_can_put_off_what_the_operator_asked_for(tmp_path, monkeypatch, by):
+    async def scenario(w):
+        h, due = w.h, (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        if by == "operator":  # While a message waits for its answer the desk cannot put the thread off.
+            await save(h, h.thread, "close", "Close this and yourself")
+        shown = await command(h, "show", h.thread)
+        args = dict(thread_id=h.thread, request_id="later", expected_revision=shown["revision"], reason="Tomorrow", due_at=due)
+        args |= dict(ruling_message_id="close") if by == "desk" else {}
+        who = (OPERATOR["operator_principal"], None) if by == "operator" else (SEAT_A, h.gen[SEAT_A])
+        await h.store.submit(lambda conn: in_transaction(conn, lambda: thread_registry.request(
+            conn, h.ledger.composite_stream, "thread.defer", args, *who, desk_cleanup=by == "desk")))
+        back = await h.store.submit(lambda conn: in_transaction(conn, lambda: lifecycle.due(
+            conn, h.ledger.composite_stream, datetime.now(timezone.utc) + timedelta(days=2))))
+        assert back and await is_open(h)
+        words = await h.store.read_feature(lambda conn: lifecycle.later_words(conn, [h.thread]))
+        assert len(words) == (by == "operator")
+        if by == "desk":
+            return
+        assert await refused(finish(w, SEAT_B, operator_source="close", final="Done.")) == "thread_cleanup_unauthorized"
+        await save(h, h.thread, "now", "Close it and yourself")
+        assert (await finish(w, SEAT_B, operator_source="now", final="Done."))["state"] == "finished"
+    case(tmp_path, monkeypatch, scenario)
+
+
+# -- the update ----------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later", ["hold", "not_now", None])
+async def test_nothing_from_before_the_update_closes_a_thread(tmp_path, monkeypatch, later):
+    """Neither a Delete nor a tap that arrives after it, whether or not something was said against it. A new one does."""
+    monkeypatch.setattr("thread_start._operator", lambda ledger, auth: OPERATOR["operator_principal"])
+    async with live(tmp_path) as h:
+        h.composite.thread_ledger = h.ledger
+        await old_version(h)
+        card, old = await suggest(h), fields(await shown(h))
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "later_word", lambda *args: None)  # The version before wrote none.
+            if later == "hold":
+                await reviewed(h, h.desk, keep_open=True)
+                await reviewed(h, h.desk, keep_open=False)
+            elif later:
+                await send(h, tap(card, "not_now", key="no"))
+        before = await task_facts(h)
+        await started(h)
+        assert await refused(h.ledger.request("thread.archive.v1", old, OPERATOR)) == "thread_revision_conflict"
+        assert await refused(send(h, tap(card, key="late"))) == "thread_revision_conflict"
+        assert await is_open(h)
+        assert await task_facts(h) == before  # A review or a card of the thread as it stands is still good.
+        seen = await shown(h)
+        await started(h)
+        assert (await shown(h))["revision"] == seen["revision"]  # Only the first start of this version does it.
+        fresh = dict(fields(seen), request_id="fresh")
+        receipt = await h.ledger.request("thread.archive.v1", fresh, OPERATOR)
+        await old_version(h)
+        await started(h)
+        assert receipt["state"] == "finished" and await h.ledger.request("thread.archive.v1", fresh, OPERATOR) == receipt
 
 
 # -- one finish takes the place of another -------------------------------------

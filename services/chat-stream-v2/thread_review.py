@@ -69,8 +69,9 @@ def status(conn, ledger, identity, role, seen):
     result = {"placed": unplaced is None, "unplaced": unplaced or []}
     if role == "desk":
         result["revision"] = registry.revision(conn, identity, ledger.questions_path)
+        fits = record and record["revision"] == registry.state(conn, identity, ledger.questions_path)
         result["review"] = record and {
-            "revision": record["revision"], "filing_position": record["filing_position"],
+            "revision": result["revision"] if fits else record["revision"], "filing_position": record["filing_position"],
             "next_check": record["next_check"], "places": json.loads(record["places_json"]),
             "keep_open": bool(record["keep_open"]), "keep_open_until": record["keep_open_until"],
             "saved_at": record["saved_at"]}
@@ -134,7 +135,7 @@ def place(conn, ledger, args, role, actor, generation, *, check_only=False):
         if type(keep_open) is not bool or until and not keep_open:
             raise ValueError(INVALID)
     conn.execute("INSERT OR REPLACE INTO v2_thread_reviews VALUES (?,?,?,?,?,?,?,?,?,?)",
-                 (identity, args["expected_revision"], args["filing_position"], next_check,
+                 (identity, registry.state(conn, identity, ledger.questions_path), args["filing_position"], next_check,
                   json.dumps(places, sort_keys=True), int(keep_open), until, actor, generation, tags.timestamp()))
     # Only the desk's own word sets a hold. One that is carried along, or has ended, says nothing new.
     hold = keep_open and ("keep_open" in args or "keep_open_until" in args)
@@ -294,7 +295,7 @@ def _left(conn, ledger, identity, actor, record, started, now):
         if record is None:
             reason = "first_review"
         elif (record["revision"], record["filing_position"]) != (
-                registry.revision(conn, identity, ledger.questions_path), _position(conn, identity)):
+                registry.state(conn, identity, ledger.questions_path), _position(conn, identity)):
             reason = "changed"
     return written and tags.timestamp(written), True, reason
 

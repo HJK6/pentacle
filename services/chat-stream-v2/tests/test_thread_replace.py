@@ -4,6 +4,7 @@ from datetime import timedelta
 import json
 from pathlib import Path
 import re
+from time import time
 
 import pytest
 
@@ -737,6 +738,48 @@ def test_an_order_to_change_the_agent_is_a_word_for_going_on(tmp_path, monkeypat
         [item] = [item for item in left if "wrote for a new agent" in item["label"]]
         assert " ".join(words.split()) in item["command"] and f"assistant owed close {item['owed_id']}" in item["command"]
 
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("change", ["same second", "next second", None, "before", "failed"])
+def test_a_word_to_a_new_agent_outlives_the_next_change(tmp_path, monkeypatch, change):
+    """Its receipt has whole seconds, the change does not. In doubt the word came later and the thread stays open."""
+    async def body(h, client, pane, filing, tid, lead):
+        await ask(client, tid, lead)
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        if change not in ("before", "failed"):
+            await pane.reply()
+            await reach(h, tid, "complete")
+        await client.rpc("thread_ledger.thread.append.v2", thread_id=tid, request_id="close", input="Close this and yourself")
+        await asyncio.sleep(1.05 - time() % 1)  # Early in a second, so that what follows stays in it.
+        sent = await client.rpc("send", to_stream_id=fresh["stream_id"], request_id="wait", text="Wait, leave it open")
+        assert sent["submission_confirmed"], sent
+        await filing.tick()
+        leader = fresh["stream_id"]
+        if change == "before":  # The word came while the old agent still led.
+            await asyncio.sleep(1.1)
+            await pane.reply()
+            await reach(h, tid, "complete")
+        elif change == "failed":
+            def overdue(conn):
+                with conn:
+                    conn.execute("UPDATE v2_thread_replacements SET deadline=started_at WHERE thread_id=?", (tid,))
+            await h.store.submit(overdue)
+            await reach(h, tid, "failed")
+            leader = lead["stream_id"]
+        elif change:
+            await asyncio.sleep(1.1 if change == "next second" else 0)
+            leader = SEAT_B
+            await command(h, "lead.set", tid, stream=leader, caller=seat(h, SEAT_A))
+
+        def finish(source):
+            return rpc(h, "thread.finish", seat(h, leader), thread_id=tid, operator_source=source, final="Done.")
+        with pytest.raises(VerbError, match="thread_cleanup_unauthorized"):
+            await finish("close")
+        assert (await show(client, tid))["state"] == "open"
+        await client.rpc("thread_ledger.thread.append.v2", thread_id=tid, request_id="now", input="Close it now, and yourself")
+        assert (await finish("now")).get("state") == "finished"
     journey(tmp_path, monkeypatch, body)
 
 
