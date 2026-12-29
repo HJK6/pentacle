@@ -117,13 +117,16 @@ def test_continue_thread_needs_its_association(tmp_path, monkeypatch):
     journey_of(tmp_path, monkeypatch, check)
 
 
-def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["reply", "post", "correct_queued", "correct_landed"])
+def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
     from test_thread_home_route import home
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
         await home(h, monkeypatch)
         assert await h.store.get(tags.HOME_ROUTE) is None
+        if mode == "post":
+            await rpc(h, "setting.set", name=tags.LEAD_PUBLISH_MODE, value="post")
         await rpc(h, "setting.set", name=tags.HOME_DISCUSSIONS, value="enforce")
         async with clients(h, tmp_path) as devices, operator(h, devices[0][1]) as client:
             proposal = "Could we add a transcript?"
@@ -132,7 +135,23 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch):
             decision = dict(kind="new_discussion", title="Transcript", quotes=[proposal], attachment_ids=[])
             spec = dict(tags=["thread:" + own, "issue", "idea"], home_decision=decision, **mark(h.thread))
             result = await classify_twice(h, row, spec)
-            assert await recipients(h, text, instruction="thread-ledger thread post") == [SEAT_B]
+            if mode != "correct_queued":
+                assert await recipients(h, text, instruction="thread-ledger thread post") == [SEAT_B]
+            if mode.startswith("correct_"):
+                async with seat(h, SEAT_A) as desk:
+                    corrected = await desk("assistant.classify", dispatch_id=row["dispatch_id"],
+                                           request_id="classify:mixed", correct=True, expected_revision=1,
+                                           inputs={"mixed": {"tags": ["thread:" + own, "issue"],
+                                                             "home_decision": {"kind": "direct_action",
+                                                                               "reason": "Only the defect remains."}}})
+                    assert corrected.get("status") == "corrected", corrected
+                assert not (await pending(h, row)).get("home_handoffs")
+                assert await recipients(h, text) == []
+                if mode == "correct_landed":
+                    with pytest.raises(ValueError, match="thread_reply_superseded"):
+                        await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Stale.")
+                await desk_answer(h, row)
+                return
             posted = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Checking sound.")
             assert posted["publication_key"]
             replay = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Checking sound.")
