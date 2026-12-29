@@ -68,12 +68,27 @@ Save your other current settings so you can restore them.
 
 ### 3. Check automatic threads
 
-Fresh installations and updates use `on`, `on`, `reply` and `off` respectively
-when a setting has no saved value. Each saved choice stays in effect, including
-`off`. An invalid value disables that setting. To keep a feature off through
-an update, explicitly save `off` before upgrading. Home routing applies only
-to an enrolled [protected Home](reference/thread-ledger.md#hand-a-home-message-to-its-threads-lead).
-Changing a mode does not resend old messages.
+The four settings below default to `on`, `on`, `reply` and `on`, in order.
+Saved choices take precedence. An invalid value disables that setting.
+
+On a new installation, the primary assistant gets a [protected Home](reference/thread-ledger.md#protected-assistant-home)
+during first setup. Only a protected Home can hand a message to a thread.
+
+**Upgrading from 3.0.0?** If Home is already protected and you never saved
+a routing choice, routing changes from off to on for new messages. To keep
+it off, run `agent-orch thread-ledger setting set thread.home.route.mode off`
+**before upgrading**. The service does not resend old messages.
+
+An upgrade leaves an unprotected Home unenrolled. To enroll it, run this
+command from the updated checkout in the operator shell. Use your daemon’s
+address. If the command asks for a history review, resolve the choice of
+Home before trying again.
+
+```sh
+python3 tools/enroll_home.py --url ws://127.0.0.1:7791 --credential-file "$OPERATOR_CREDENTIAL"
+```
+
+Check the current settings in the operator shell.
 
 ```sh
 agent-orch thread-ledger setting get thread.first_reply_enforcement
@@ -83,8 +98,11 @@ agent-orch thread-ledger setting get thread.home.route.mode
 ```
 
 Without a saved [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner),
-the service looks for a local Claude launcher first, then Codex with Astra.
-Check the selected profile and make sure that provider is signed in.
+a new thread from Home prefers the primary assistant’s provider when both
+Claude and Codex have supported local launchers. With only one supported
+launcher, Home uses that one. Make sure the provider is signed in.
+The command below shows the saved choice or the general default, which
+prefers Claude. Home tries the selected provider once.
 
 ```sh
 agent-orch thread-ledger setting get thread.new_idea.planner

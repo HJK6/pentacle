@@ -82,6 +82,9 @@ class CommissionerCapacity:
                 self._check_home_launch(conn, msg)
                 # The operator's own idea, one planner each. It is charged to the desk, never refused.
                 return commissioner
+            starts = getattr(getattr(self.server, "spawnctl", None), "start_threads", None)
+            if starts is not None:
+                starts.check_claim(conn, msg, msg.get("_commission_binding"))
             runtime = getattr(self.server, "account_runtime", None)
             if restore_generation or (predecessor and self._protected_handoff(
                 conn, runtime, predecessor, commissioner, generation, direct_operator, target_role

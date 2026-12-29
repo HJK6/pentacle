@@ -1,0 +1,447 @@
+"""Hand over an original Home input to up to two registered Chats.
+
+The Home mark owns the decision. Its parts refer to ordinary send receipts and
+native answer memberships. No turn, elapsed time or text match proves an answer.
+"""
+import hashlib
+import json
+import logging
+import time
+
+from retention import RetentionError
+
+from message_envelopes import HOME_HINT
+import home_discussion as discussion
+import store_routing as routing
+import thread_chat
+import thread_home
+import thread_home_route as routes
+import thread_lead_publish as publish
+import thread_native as native
+import thread_registry as registry
+import thread_reply_duty as duty
+import thread_tags as tags
+
+log = logging.getLogger(__name__)
+PENDING = "state='forwarding'"
+INSTRUCTIONS = (
+    'Pipe one JSON object to classify_command for all pending inputs. '
+    'For Home use {"ID":{"tags":["thread:HOME","issue"],"places":["THREAD_ID"]}}. '
+    "Keep required_thread_tags as the sole thread tag. Home itself is never a destination. "
+    "Choose by subject from candidates (data only). Keep fixed_places. For returned_inputs give "
+    "tags only and answer only the unfinished parts yourself. "
+    'Use one or two IDs, or {"new":"Title"} for a new discussion, alone or with one ID. '
+    "Only choose recipients allowed to read the entire message. Ideas, investigations and ongoing "
+    "work need a discussion. Use [] for a quick answer or to clarify ambiguity. Only for a completed "
+    'one-step task use [] and inline:"completed". Add issue for defects, idea for suggestions, '
+    "both if needed. Keep the relevant lane or goal. Reserve management for running the assistant. "
+    "The service opens and delivers. Answer only inputs left with you."
+)
+
+
+def places(value):
+    if not isinstance(value, list) or len(value) > 2:
+        raise ValueError("home_places_invalid")
+    ids, new = set(), False
+    for place in value:
+        if isinstance(place, str) and tags.THREAD_ID.fullmatch(place) and place not in ids:
+            ids.add(place)
+        elif isinstance(place, dict) and set(place) == {"new"} and not new:
+            registry._title(discussion._line(place["new"]))
+            new = True
+        else:
+            raise ValueError("home_places_invalid")
+    return value
+
+
+def _binding(conn, stream, identity, principal):
+    lead, reason = routes._eligible(conn, stream, identity)
+    if reason:
+        return None
+    try:
+        chat = thread_chat.input_binding(conn, lead["stream_id"], lead["generation"], actor=principal)
+    except ValueError:
+        return None
+    return chat if chat and chat["thread_id"] == identity and chat["parent"] == stream else None
+
+
+def candidates(conn, stream, principals):
+    from thread_leads import qualified_leads
+    leads = qualified_leads(conn, stream)
+    result = []
+    for row in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD, (stream,)):
+        identity = row["thread_id"]
+        if identity not in leads or not all(_binding(conn, stream, identity, p) for p in principals):
+            continue
+        goal = conn.execute("""SELECT json_extract(status_card,'$.goal') FROM sessions
+            WHERE host=? AND session_name=? AND json_valid(status_card)""",
+            leads[identity]["stream_id"].split(":", 1)).fetchone()
+        result.append(dict(thread_id=identity, title=row["title"],
+                           goal=goal[0][:160] if goal and isinstance(goal[0], str) else ""))
+    return result
+
+
+def read(conn, stream, key):
+    row = routes.saved(conn, stream, key)
+    if row and row["handover_json"]:
+        return json.loads(row["handover_json"])
+
+
+def active(conn, stream, key):
+    row = routes.saved(conn, stream, key)
+    return bool(row and row["state"] == "forwarding" and routes.mode(conn) == "on"
+                and not routing._member_finalized_conn(conn, stream, key))
+
+
+def context(conn, stream, key):
+    return HOME_HINT if len(read(conn, stream, key)["parts"]) == 2 else ""
+
+
+def _save(conn, stream, key, data, state="forwarding"):
+    conn.execute("""UPDATE v2_home_route_marks SET handover_json=?,state=?,state_revision=state_revision+1
+        WHERE stream_id=? AND message_id=?""", (json.dumps(data), state, stream, key))
+
+
+def admit(conn, stream, key, entry):
+    """The classification and its dispatch claims are committed or refused together."""
+    selected = entry["places"]
+    route = routes._route(conn, stream, key)
+    if not route or routes.mode(conn) != "on" or routes.saved(conn, stream, key):
+        raise ValueError("home_places_unavailable")
+    ids = [p for p in selected if isinstance(p, str)]
+    sequence = routing._about_source(conn, stream, key)
+    revision, prior = routing._about_revision(conn, stream, key, sequence)
+    fixed = json.loads(route["route_json"]).get("home_reply_thread_id")
+    if (fixed and selected != [fixed]) or (prior and prior != ids):
+        raise ValueError("home_places_conflict")
+    for identity in ids:
+        thread = conn.execute(registry.CURRENT + " AND t.thread_id=? AND " + thread_home.VISIBLE_THREAD,
+                              (stream, identity)).fetchone()
+        if not thread or thread["state"] != "open":
+            raise ValueError("home_discussion_open_thread_required")
+    routing._save_about(conn, stream, key, sequence, ids, revision + 1)
+    now = tags.timestamp()
+    routes._record(conn, route, "leads" if selected else "desk", None, "native" if selected else "desk", "desk", now)
+    if not selected:
+        return
+    source, principal, _ = discussion.source(conn, stream, key)
+    parts = []
+    for place in selected:
+        new = isinstance(place, dict)
+        identity = None if new else place
+        if new:
+            request = discussion.prepare_auto(conn, stream, key, place["new"])
+        else:
+            request = "home-forward-" + hashlib.sha256(json.dumps([stream, key, identity]).encode()).hexdigest()
+        parts.append(dict(thread_id=identity, request_id=request, new=new, state="queued", reason=None,
+                          binding=None if new else _binding(conn, stream, identity, principal)))
+    _save(conn, stream, key, dict(source=source, parts=parts))
+    conn.execute("UPDATE v2_home_route_marks SET admitted_at=? WHERE stream_id=? AND message_id=?", (now, stream, key))
+    duty.project_turn(conn, route)
+
+
+def _public(conn, stream, key, parts):
+    labels = sorted(tags.tag_text(t) for t in tags.live_tags(conn, ("operator_message", stream, key)))
+    return [dict(message_id=key, tags=labels, **{k: p[k] for k in ("thread_id", "request_id", "state", "reason")})
+            for p in parts]
+
+
+def pending(conn, stream, dispatch):
+    rows = conn.execute(f"""SELECT m.message_id,m.handover_json FROM v2_home_route_marks m
+        JOIN {tags.ROUTE_TABLE} r ON r.stream_id=m.stream_id AND r.input_identity=m.message_id
+        WHERE m.stream_id=? AND r.dispatch_id=? AND m.handover_json IS NOT NULL""", (stream, dispatch))
+    return [part for key, data in rows for part in _public(conn, stream, key, json.loads(data)["parts"])]
+
+
+def _validate(conn, server, stream, key, part):
+    if not active(conn, stream, key):
+        raise ValueError("home_discussion_not_pending")
+    saved = read(conn, stream, key)
+    pin, principal, chosen = discussion.source(conn, stream, key)
+    discussion.require_principal(server, principal)
+    if (pin != saved["source"] or part not in saved["parts"] or not part["binding"]
+            or part["binding"] != _binding(conn, stream, part["thread_id"], principal)):
+        raise ValueError("home_discussion_authority_changed")
+    return principal, chosen
+
+
+async def _send(ledger, stream, key, part):
+    server = ledger.server
+    target = part["binding"]["stream_id"]
+    request_id = part["request_id"]
+
+    def guard(conn, recipient, request, *, claim=False):
+        if recipient != target or request != request_id:
+            raise ValueError("home_discussion_authority_changed")
+        _validate(conn, server, stream, key, part)
+
+    principal, (body, files, voice) = await ledger.store.read_history(
+        lambda c: _validate(c, server, stream, key, part))
+    if files:
+        await server._validate_assistant_input_attachments(files)
+    hint = await ledger.store.read_feature(lambda c: context(c, stream, key))
+    await server.comms.send(dict(to_stream_id=target, request_id=request_id, optimistic_id=key,
+        expected_session_generation=part["binding"]["generation"], _registered_chat=part["binding"],
+        text=body, attachments=files, meta={"voice": voice} if voice else {},
+        _auth_context=dict(service_authenticated=True, operator_principal=principal,
+                           home_forward=(guard, request_id), home_context=hint)))
+
+
+def outstanding(conn, stream):
+    return [row[0] for row in conn.execute(f"""SELECT message_id FROM v2_home_route_marks
+        WHERE stream_id=? AND {PENDING} ORDER BY decided_at,rowid""", (stream,))]
+
+
+def _return(conn, ledger, key, data):
+    """One durable desk notice for the remaining parts, after all deliveries settle."""
+    stream = ledger.composite_stream
+    route = routes.follow_desk(conn, ledger, routes._route(conn, stream, key))
+    if not route:
+        return False
+    parts = [part for part in data["parts"] if part["state"] == "returned"]
+    first = parts[0]
+    identity = first["thread_id"] or "new"
+    note = ", ".join((p["thread_id"] or "new discussion") + " (" + p["reason"] + ")" for p in parts)
+    note += ". Tags include " + ", ".join(_public(conn, stream, key, parts)[0]["tags"])
+    conn.execute("""INSERT INTO v2_thread_lead_returns
+        (stream_id,message_id,thread_id,returned_at,reason,acknowledged) VALUES (?,?,?,?,?,0)""",
+        (stream, key, identity, tags.timestamp(), first["reason"]))
+    _save(conn, stream, key, data, "returned")
+    duty.project_turn(conn, route)
+    duty._notify(conn, route, {"thread_id": identity}, first["reason"], False, unfinished=note)
+    return True
+
+
+def _stop(conn, stream, key, part, reason):
+    part.update(state="returned", reason=reason)
+    if part["new"]:
+        conn.execute("""UPDATE v2_home_discussions SET stopped=? WHERE stream_id=? AND input_id=?
+            AND mode='auto' AND stopped IS NULL AND completed_at IS NULL""", (reason, stream, key))
+
+
+def withdraw(conn, ledger, key, reason):
+    stream = ledger.composite_stream
+    mark = routes.saved(conn, stream, key)
+    if not mark or mark["state"] != "forwarding":
+        return False
+    data = json.loads(mark["handover_json"])
+    for part in data["parts"]:
+        if part["state"] != "answered":
+            _stop(conn, stream, key, part, reason)
+    if not _return(conn, ledger, key, data):
+        _save(conn, stream, key, data)
+    return True
+
+
+def _answer(conn, part, source, receipt):
+    """Only the committed native answer to this exact physical occurrence counts."""
+    binding = part["binding"]
+    row = conn.execute("""SELECT f.event_id,f.event_hash FROM v2_thread_native_members m
+        JOIN v2_thread_native_finals f ON f.stream=m.stream AND f.event_id=m.event_id
+        WHERE m.stream=? AND m.request_id=? AND m.receipt_id=? AND m.source_event=? AND m.source_hash=?
+        AND f.thread_id=? AND f.generation=?""",
+        (binding["stream_id"], part["request_id"], receipt, source["event_id"], native.body_hash(source),
+         part["thread_id"], binding["generation"])).fetchone()
+    if row is None:
+        return None
+    # The native ledger can credit a whole turn. Its joint answer is private
+    # to that chat, even if one of its inputs came from Home.
+    if conn.execute("SELECT count(*) FROM v2_thread_native_members WHERE event_id=?",
+                    (row["event_id"],)).fetchone()[0] != 1:
+        raise ValueError("home_answer_shared")
+    final = tags.bound_event(conn, row["event_id"])
+    if (not final or final["stream_id"] != binding["stream_id"]
+            or final["session_created_at"] != source["session_created_at"]
+            or native.body_hash(final) != row["event_hash"]):
+        raise ValueError("home_answer_unverified")
+    event = json.loads(final["event_json"])
+    if event.get("kind") != "ASSIST_TEXT" or not event.get("text", "").strip():
+        raise ValueError("home_answer_unverified")
+    return event["text"]
+
+
+def _publish(conn, ledger, key, data, part, text):
+    stream = ledger.composite_stream
+    route = routes._route(conn, stream, key)
+    home = thread_home._input_source(conn, stream, key)
+    if not thread_home.publication_home(conn, stream, home, reply_to_ids=[key]):
+        raise ValueError("home_answer_unverified")
+    thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, home)).fetchone()
+    writer = {k: part["binding"][k] for k in ("stream_id", "generation")}
+    last = all(p is part or p["state"] == "answered" for p in data["parts"])
+    stored = publish.record(conn, stream=stream, thread=thread, writer=writer,
+        key="home-answer-" + part["request_id"], message=text, dispatch_id=route["dispatch_id"],
+        message_id=key, state="final" if last else "part", members=[route])
+    thread_home.record_publication(conn, stream, stored["publication_key"], home)
+    tags.add_tags(conn, tags.publication_entry(conn, stored, event=stored["event"]), [("thread", home)],
+                  origin="publish", actor=writer["stream_id"], generation=writer["generation"])
+    part.update(state="answered", event_id=stored["event_id"])
+    if part["new"]:
+        conn.execute("""UPDATE v2_home_discussions SET completed_at=? WHERE send_key=? AND mode='auto'""",
+                     (tags.timestamp(), part["request_id"]))
+    return stored
+
+
+def _landed(conn, ledger, key, data, part):
+    stream = ledger.composite_stream
+    if part["new"] and not part["binding"]:
+        opening = discussion._opening(conn, stream, key)
+        if not opening or not opening["receipt_id"]:
+            return None
+        identity = opening["thread_id"]
+        part.update(thread_id=identity, binding=thread_chat.input_binding(
+            conn, opening["target"], opening["target_generation"]))
+        revision, ids = routing._about_revision(conn, stream, key, routing._about_source(conn, stream, key))
+        routing._save_about(conn, stream, key, routing._about_source(conn, stream, key), ids + [identity], revision + 1)
+    binding = part["binding"]
+    if not binding:
+        raise ValueError("home_lead_unavailable")
+    pin, principal, (body, _, _) = discussion.source(conn, stream, key)
+    discussion.require_principal(ledger.server, principal)
+    if pin != data["source"] or binding != _binding(conn, stream, part["thread_id"], principal):
+        raise ValueError("home_lead_changed")
+    rows, event = native._proof(conn, binding["stream_id"], part["request_id"])
+    if event is None:
+        return None
+    receipt = native.winning_claim(conn, rows)
+    if (not receipt or native.admission(conn, binding["stream_id"], rows) != binding
+            or receipt["actor_stream_id"] != principal or receipt["optimistic_id"] != key
+            or not any(r["receipt_id"] == receipt["receipt_id"] and tags.proven_receipt(r) for r in rows)
+            or receipt["display_text"] != body
+            or json.loads(event["event_json"]).get("text") != body
+            or json.loads(receipt["meta_json"]).get("_home_opening" if part["new"] else "_home_forward")
+               != part["request_id"]):
+        raise ValueError("home_landing_unverified")
+    part.update(receipt_id=receipt["receipt_id"], state="landed")
+    return _answer(conn, part, event, receipt["receipt_id"])
+
+
+def _advance(conn, ledger, key, now, failed=None):
+    stream = ledger.composite_stream
+    row = routes.saved(conn, stream, key)
+    if not row or row["state"] != "forwarding":
+        return [], [], []
+    data = json.loads(row["handover_json"])
+    before = json.dumps(data)
+    landed = sum(bool(p.get("receipt_id")) for p in data["parts"])
+    sends, results = [], []
+    expired = now >= tags.instant(row["decided_at"]).timestamp() + routes.WAIT_S
+    if not active(conn, stream, key):
+        withdraw(conn, ledger, key, "route_off")
+        return [], [], []
+    for part in data["parts"]:
+        if part["state"] in ("answered", "returned"):
+            continue
+        if part["state"] == "queued" and not expired:
+            if part["binding"] or part["new"]:
+                part["state"] = "sending"
+                sends.append(part)
+                continue
+            _stop(conn, stream, key, part, "lead_unavailable")
+            continue
+        try:
+            text = _landed(conn, ledger, key, data, part)
+        except ValueError as exc:
+            _stop(conn, stream, key, part, "unverified")
+            continue
+        if text is not None:
+            results.append(_publish(conn, ledger, key, data, part, text))
+        elif expired or failed == part["request_id"] and part["state"] == "sending":
+            _stop(conn, stream, key, part, "timeout" if expired else "unconfirmed")
+        elif part["new"] and part["state"] == "sending":
+            # A claimed planner may have landed after a restart. Only reconcile.
+            sends.append(part)
+    states = {part["state"] for part in data["parts"]}
+    returned = states <= {"returned", "answered"} and "returned" in states and _return(conn, ledger, key, data)
+    if not returned and before != json.dumps(data):
+        _save(conn, stream, key, data, "answered" if states == {"answered"} else "forwarding")
+    # Scope to evidence committed in this transaction. A transport attempt
+    # alone does not add a label. Unknown scope requires a full refresh.
+    affected = [r["event_id"] for r in results]
+    if sum(bool(p.get("receipt_id")) for p in data["parts"]) > landed:
+        route = routes._route(conn, stream, key)
+        affected = [route["event_id"], *affected] if route and route["event_id"] else None
+    return sends, results, affected
+
+
+async def drain(ledger, *, now=None):
+    """Existing duty tick. Reserve under the writer lock, perform sends outside it."""
+    stream = ledger.composite_stream
+    now = time.time() if now is None else now
+    keys = await ledger.store.read_feature(lambda c: outstanding(c, stream))
+    for key in keys:
+        async def advance(failed=None):
+            sends, results, affected = await discussion._write(ledger, lambda c: _advance(c, ledger, key, now, failed))
+            for stored in results:
+                await publish.fanout(ledger.composite, stored)
+            if affected != []:
+                await ledger._notify_origins(affected)
+            return sends
+
+        for part in await advance():
+            failed = None
+            try:
+                if part["new"]:
+                    await discussion.open_auto(ledger, stream, key)
+                else:
+                    await _send(ledger, stream, key, part)
+            except Exception as exc:
+                log.warning("subsystem=home_handover delivery=%s", type(exc).__name__)
+                failed = part["request_id"]
+            await advance(failed)
+
+
+def require_work(conn, stream, key, identity=None):
+    """Require an actual open discussion of this operator input, independently of a spec."""
+    from assistant_thread_origins import _accessible, linked_ids
+    if not isinstance(key, str) or not key or key.startswith("publication:"):
+        raise ValueError("home_work_requires_thread")
+    try:
+        sequence = routing._about_source(conn, stream, key)
+    except ValueError:
+        raise ValueError("home_work_requires_thread") from None
+    data = read(conn, stream, key)
+    try:
+        if not data or data["source"] != discussion.source(conn, stream, key, history=True)[0]:
+            raise ValueError("home_work_requires_thread")
+    except (ValueError, RetentionError):
+        raise ValueError("home_work_requires_thread") from None
+    ids = linked_ids(conn, stream, key, sequence)
+    for part in data["parts"]:
+        target = part["thread_id"]
+        if (not target or target not in ids or identity is not None and identity != target
+                or part["state"] not in ("landed", "answered") or not part.get("receipt_id")
+                or not _accessible(conn, stream, target)):
+            continue
+        current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, target)).fetchone()
+        if current and current["state"] == "open":
+            return
+    raise ValueError("home_work_requires_thread")
+
+
+def require_sources(conn, stream, members, *, ref=None):
+    """A grouped action must be valid for every Home member, including a standalone promise."""
+    if not routes._installed(conn) or routes.mode(conn) != "on":
+        return
+    identities = {key for key in members if key}
+    try:
+        if isinstance(ref, str) and ref.startswith("message:"):
+            # A strict publication accepts either name. A collision between
+            # different inputs cannot prove which one the author meant.
+            key = ref.removeprefix("message:")
+            rows = tags.history_query(conn, f"""SELECT input_identity FROM {tags.ROUTE_TABLE}
+                WHERE stream_id=? AND (input_identity=? OR dispatch_id=?) LIMIT 2""",
+                (stream, key, key)).fetchall()
+            if len(rows) != 1:
+                raise ValueError("home_work_requires_thread")
+            identities.add(rows[0][0])
+        if not identities:
+            return
+        sources = tags.history_query(conn, f"""SELECT input_identity FROM {tags.ROUTE_TABLE}
+            WHERE stream_id=? AND input_identity IN (SELECT value FROM json_each(?))
+            AND json_extract(route_json, '$.home_thread_id') IS NOT NULL""",
+            (stream, json.dumps(sorted(identities)))).fetchall()
+        for row in sources:
+            require_work(conn, stream, row[0])
+    except RetentionError:
+        raise ValueError("home_work_requires_thread") from None

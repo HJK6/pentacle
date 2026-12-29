@@ -188,6 +188,11 @@ def open_item(conn,stream,args,actor,generation,now,*,opened_by='',source_ids=No
                 if asked is None or owed_links.canonical(asked)!=work['declared_json']:
                     raise ValueError('assistant_owed_conflict: this promise was opened with other links; use owed relink for a recorded correction')
             return rowdict(prior)
+    if not threaded:
+        import home_handover
+        payload = json.loads(src["canonical_payload_json"]) if kind == "publication" else {}
+        ref = payload.get("ref") or payload.get("_home_work_source")
+        home_handover.require_sources(conn, stream, source_ids or ([key] if kind == "message" else []), ref=ref)
     deadline=due(args.get('due'),now)
     oid='owed-'+uuid.uuid4().hex[:12]
     conn.execute('INSERT INTO v2_assistant_owed(owed_id,stream_id,label,source_kind,source_id,source_ids,opened_by,due_at,spec_id,lane_id,actor_stream_id,actor_generation,created_at,source_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',

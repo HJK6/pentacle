@@ -22,7 +22,7 @@ from test_thread_standalone_post import legacy_post
 from test_thread_start import clients
 from thread_reply_duty import return_due
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock", "legacy_home_decisions")
 STRICT = "assistant.strict_publication.enabled"
 
 

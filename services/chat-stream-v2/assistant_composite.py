@@ -2503,6 +2503,7 @@ class AssistantComposite:
 
     async def notify_thread_origins_changed(
         self, *, refresh_only=False, affected_seqs=None, publication_seq=None, affected_thread_id=None,
+        list_only=False,
     ):
         """Keep existing labels only when the write preserves the previous links and rights."""
         if self.config.name != primary_assistant_name() or self.broadcast is None:
@@ -2513,6 +2514,8 @@ class AssistantComposite:
                 notice["refresh_only"] = True
                 if publication_seq is not None:
                     notice["publication_seq"] = publication_seq
+                elif list_only:
+                    notice["list_only"] = True
             elif affected_thread_id:
                 notice["affected_thread_id"] = affected_thread_id
             elif affected_seqs:

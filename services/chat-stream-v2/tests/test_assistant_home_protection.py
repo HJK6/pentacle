@@ -117,11 +117,10 @@ def test_protected_assistant_home(tmp_path, monkeypatch, mobile_first, enforce):
                     assert lookup.get("pending_inputs") == [key], lookup
                     assert lookup["required_thread_tags"] == {key: "thread:" + identity}
                     decision = dict(dispatch_id=dispatch, request_id="classify:" + dispatch)
-                    refused = await desk("assistant.classify", **decision, inputs={key: {"tags": ["idea"]}})
+                    refused = await desk("assistant.classify", **decision, inputs={key: {"tags": ["idea"], "places": []}})
                     assert refused.get("error_code") == "assistant_classify_tags_invalid", refused
                     receipt = await desk("assistant.classify", **decision,
-                                         inputs={key: {"tags": ["thread:" + identity, "idea"],
-                                                       "about_thread_ids": [], "answer": "leads"}})
+                                         inputs={key: {"tags": ["thread:" + identity], "places": []}})
                     assert receipt.get("status") == "committed", receipt
                 ack = dict(answer, request_id=answer["request_id"] + ":ack", publish_kind="status",
                            response_state="acknowledged", message="Checking")

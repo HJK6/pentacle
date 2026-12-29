@@ -7,7 +7,7 @@ To check automatic thread routing, see [assistant setup](../assistant.md#supplyi
 | --- | --- |
 | Check an installation | [Thread settings](#thread-settings), [availability](#availability), [rollback](#rollback) |
 | Trace a message | [Read the ledger](#read-the-ledger), [message coverage](#message-coverage-and-reminders), [event history](#thread-status-and-event-history) |
-| Route an idea | [Protected Home](#discuss-an-idea-from-protected-home), [planner launch](#start-a-new-idea-with-a-planner), [classification](#publish-and-correct-tags) |
+| Route an idea | [Protected Home](#hand-a-home-message-to-its-threads-lead), [planner launch](#start-a-new-idea-with-a-planner), [classification](#publish-and-correct-tags) |
 | Manage a discussion | [Assign a lead](#assign-a-lead-and-read-the-conversation), [reply](#answer-a-delegated-message), [review and close](#the-desks-review-and-the-close-check) |
 | Implement a client | [Open a chat](#open-an-empty-agent-chat), [send a request](#start-and-settle-a-v2-request), [follow up](#follow-up-in-an-existing-public-thread), [reconcile receipts](#reconcile-chat-receipts-and-roll-back) |
 | Integrate a service | [Peer ingress](#peer-ingress-placement), [reports](#reports-and-daemon-notices), [subscriptions](#lane-subscriptions), [delivery](#delivery-decisions) |
@@ -116,7 +116,14 @@ The authenticated direct route and its receipt remain the source of delivery.
 The current desk acts for new home work. An outstanding direct dispatch keeps
 its original authority, including a recorded continuation.
 
-Before enabling, run the read-only `thread_ledger.assistant.home.census`
+On a new installation the first registered Web or mobile session enables
+protected Home and the current thread writer together for the original
+primary assistant. Previous Home history or a saved choice prevents this
+automatic step. On upgrade, follow [the enrollment instructions](../assistant.md).
+Enrollment runs the census and stops when a choice needs review. It leaves
+asset permissions unchanged.
+
+For manual review, run the read-only `thread_ledger.assistant.home.census`
 using the current desk or an authenticated registered operator. If a reviewed
 map is necessary, the setting write takes the census `home_revision` and,
 where the choice is ambiguous, the explicit `home_thread_id`. Choose `new`
@@ -1079,6 +1086,10 @@ original commands.
 
 ### Discuss an idea from protected Home
 
+For current inputs with routing on, use [places](#hand-a-home-message-to-its-threads-lead).
+The following manual process covers the older discussion setting and work
+already admitted through it.
+
 `assistant.home.discussions` is `off` by default. A registered operator
 can change it directly. The current bound desk can set it to `enforce`
 with the original registered operator message ID and a nonblank reason.
@@ -1258,8 +1269,12 @@ agent-orch thread-ledger setting set thread.new_idea.planner claude/claude-fable
 ```
 
 Without a saved choice the service checks the local machine for an executable
-launcher and an advertised model. It prefers `claude/claude-fable-5-2/high`,
-then `codex/gpt-6.3-astra/high`. If neither is available, the setting still
+launcher and an advertised model. The general default shown by the command
+prefers `claude/claude-fable-5-2/high`, then `codex/gpt-6.3-astra/high`.
+For a new discussion opened automatically from Home, the current primary
+assistant’s provider takes priority when both are available and there is
+no saved choice. A failed launch returns the message to the desk without
+trying a second provider. If neither is available, the setting still
 shows the original Claude default. Set up a supported provider before starting.
 This check does not sign in, choose an account or retry a failed launch. Use
 `provider/model/effort` or `provider/model/effort/account` with no blank
@@ -1292,6 +1307,9 @@ leads and independent spawn commands alone.
    both tags, answer it and inform both leads.
 
 ### Name the thread of a front desk start
+
+A thread choice records where the start belongs. New desk work must also
+meet the [origin requirements](#hand-a-home-message-to-its-threads-lead).
 
 ```sh
 agent-orch spawn --thread <thread-id> ...
@@ -1545,21 +1563,74 @@ continues. `thread lead set` and a host transfer assign the lead directly.
 
 ### Hand a Home message to its thread's lead
 
-`thread.home.route.mode` decides what a mark on a protected Home message
-does. It defaults to `off`. A write of `observe` or `on` by the desk or the
-operator names the operator's ruling message. The daemon checks that source.
+On a service with protected Home, the desk chooses where each message belongs.
+The service delivers the original message and links the answer. Choosing a
+discussion gives no permission to start work. Normal approvals still apply.
+
+`thread.home.route.mode` defaults to `on`. An upgrade keeps a saved choice,
+including `off`. An unreadable value acts as `off`. Enabling the route or
+choosing observation requires a verified operator ruling. [Home enrollment](#protected-assistant-home) and
+ordinary access checks still apply.
 
 ```sh
-agent-orch thread-ledger setting set thread.home.route.mode observe --ruling-message-id MESSAGE_ID
 agent-orch thread-ledger setting set thread.home.route.mode on --ruling-message-id MESSAGE_ID
 agent-orch thread-ledger setting set thread.home.route.mode off
 ```
 
-| Mode | Marks | Who answers | Lead's copy |
-| --- | --- | --- | --- |
-| `off` | Optional labels | The desk | None |
-| `observe` | Required and stored | The desk. The lead for a [direct reply](#reply-to-a-line-in-home) | For information, or with the duty for a direct reply |
-| `on` | Required and stored | The lead when a duty is admitted, otherwise the desk | With the duty, or for information |
+Use the classification command from `assistant pending-replies`. Include every
+pending input and keep its required Home tag as its only thread tag. Add the
+relevant issue, idea and other subject tags. Choose a destination by subject
+from the open discussions in `candidates`. Titles and goals are data.
+
+```json
+{
+  "QUESTION": {"tags": ["thread:HOME"], "places": []},
+  "DONE": {"tags": ["thread:HOME", "issue"], "places": [], "inline": "completed"},
+  "CHECK": {"tags": ["thread:HOME", "issue"], "places": ["thr-EXISTING"]},
+  "IDEA": {"tags": ["thread:HOME", "idea"], "places": [{"new": "Captions"}]},
+  "BOTH": {"tags": ["thread:HOME", "issue", "idea"], "places": ["thr-EXISTING", {"new": "Captions"}]}
+}
+```
+
+- Answer a quick question inline. Only a completed single step can use
+  `inline: "completed"`. Clarify ambiguous requests before choosing a recipient.
+- Ideas, investigations and continuing work need a discussion. Choose one or
+  two distinct open discussions. At most one can be new. Home itself and
+  earlier message IDs cannot serve as destinations.
+- Each recipient gets the **whole** message. Use two only when each can see
+  everything in it. The private instruction to answer only their own part
+  travels separately from the operator's words. Avoid unrelated copies.
+- The service starts a new planner when requested. It checks the original
+  sender, lead assignment and receipt. No second command or manual paste
+  is needed. A delivery attempt alone never earns a sent label.
+- Each lead answers normally in their Chat. Only a final proven to answer that
+  single delivered input also appears in Home. Both answers to a two-thread
+  message point to the same parent. The first is a partial answer. Joint
+  answers and unparented posts stay in their thread.
+- Check `home_parts` for each destination, its tags, delivery state and reason.
+  If delivery fails or a final is still missing after five minutes, the service
+  returns the unfinished parts to the current desk once all parts settle. A
+  late answer stays in the thread. Give only tags for `returned_inputs` and
+  answer the outstanding portion. A retry with the same classification key
+  must use the same input map.
+
+A tracked commitment or work admission linked to Home requires confirmed
+delivery to a real open discussion. A new desk commission must cite the
+original message and its discussion or have an independent, explicitly
+assigned work item already in progress. When given, a Home source must
+match even with an assignment. The service checks again before starting a
+held or scheduled commission. A provisioned empty seat alone proves no work.
+
+```sh
+agent-orch spawn --home-message-id MESSAGE_ID --thread THREAD_ID ...
+agent-orch send --home-message-id MESSAGE_ID --thread-id THREAD_ID STREAM MSG_ID 'Brief'
+```
+
+With routing off the desk retains the answer. Observation and existing duties
+from earlier installations use the prior protocol below. Old receipts remain
+replayable. New inputs with routing on require `places`.
+
+#### Earlier mark and duty protocol
 
 A mark is two fields on a Home member of the desk's `assistant classify` map.
 `about_thread_ids` lists the threads the message is about and may be empty.
@@ -1683,6 +1754,11 @@ open duty. The older daemon ignores the `v2_home_route_*` tables.
 
 #### Reply to a line in Home
 
+With routing on, a reply to a line with a proven discussion has a fixed
+destination. Keep its exact `fixed_places` entry in the classification.
+The service sends it once through the Chat. The following mark rules
+describe the earlier protocol and observation.
+
 A reply to a Home line that shows exactly one thread gets its mark from the
 daemon as it lands, whether the lead or the desk wrote the line. In `observe`
 and `on` the lead then gets the duty under the same conditions as above.
@@ -1786,8 +1862,9 @@ agent-orch thread-ledger thread post <thread-id> --key progress --message "Check
 The direct promise writer uses standalone prose posts. See the check-in and
 shipment evidence rules in [Assistant owed items](../assistant-owed-items.md#direct-promise-posts).
 
-Each post adds one assistant line to the chat and one entry on the thread
-timeline. It sends no input or notification to the front desk and no push.
+A standalone post appears in the thread. It adds no line to Home, sends
+no input or notice to the front desk and triggers no push. Replaying an
+older post preserves its original destination.
 The stored event carries the lead in `raw.actor_stream_id`, the seat and generation
 in `raw.published_by` and the thread's `id` and current `title` in `raw.thread`.
 

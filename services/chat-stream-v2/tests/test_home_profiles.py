@@ -11,7 +11,7 @@ from test_thread_home_route import (classify, desk_answer, desk_line, home, mark
                                     query, reply, say, switch)
 from test_thread_start import START, clients
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock", "legacy_home_decisions")
 
 
 def paired(tmp_path, monkeypatch, scenario):

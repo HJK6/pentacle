@@ -47,6 +47,9 @@ def _origin(conn, stream, sequence):
             label["parent"] = {key: parent[key] for key in ("stream_id", "message_id", "daemon_seq") if key in parent}
     else:
         return None
+    for field in ("sent_thread_ids", "handover"):
+        if field in origin:
+            label[field] = origin[field]
     return {"message_id": message, "thread_origin": label}
 
 

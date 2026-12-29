@@ -50,6 +50,8 @@ def initialize(conn):
         outcome TEXT NOT NULL, decided_at TEXT NOT NULL, admitted_at TEXT, return_note TEXT,
         state TEXT, state_revision INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(stream_id,message_id))""")
+    if "handover_json" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_home_route_marks)")}:
+        conn.execute("ALTER TABLE v2_home_route_marks ADD COLUMN handover_json TEXT")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_home_route_marks_live
         ON v2_home_route_marks(stream_id) WHERE state IS NOT NULL AND state<>'answered'""")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_home_route_copies (
@@ -66,6 +68,11 @@ def initialize(conn):
 
 def mode(conn):
     return tags.setting(conn, tags.HOME_ROUTE)
+
+
+def native_mode(conn):
+    """New Home decisions use the ordinary registered Chat path."""
+    return mode(conn) == "on"
 
 
 def admits(value, set_by):
@@ -217,6 +224,10 @@ def classify(conn, store, stream, message, spec):
     Only the first mark decides who answers."""
     from store_routing import _about_revision, _about_source, _save_about, initial_about
 
+    if "places" in spec:
+        import home_handover
+        home_handover.admit(conn, stream, message, spec)
+        return
     if mode(conn) == "off":
         if "about_thread_ids" in spec:
             initial_about(conn, stream, message, spec["about_thread_ids"], allow_same=True)
@@ -250,6 +261,8 @@ def correct(conn, ledger, stream, message, ids, spec):
     prior = saved(conn, stream, message)
     if prior is None:
         return
+    if prior["handover_json"]:
+        raise ValueError("home_places_conflict")
     answer, reason = ((spec["answer"], spec.get("answer_reason")) if "answer" in spec
                       else (prior["answer"], prior["answer_reason"]))
     current = open_duty(conn, stream, message)
@@ -303,7 +316,7 @@ def landed(conn, store, route):
             thread = line_thread(conn, stream, route["reply_to_message_id"])
         if thread is not None:
             initial_about(conn, stream, message, [thread])
-            if mode(conn) != "off":
+            if mode(conn) != "off" and not native_mode(conn):
                 decide(conn, store, stream, message, [thread], "leads", None, set_by="service")
         return thread is not None
     except Exception:  # The input has landed. Without a mark it is an ordinary message for the desk.
@@ -428,6 +441,8 @@ def exchanges(conn, sources):
     return [tuple(row) for row in conn.execute(f"""WITH linked AS MATERIALIZED (
             SELECT l.stream_id,l.message_id,l.thread_ids_json FROM v2_assistant_thread_links l
             WHERE l.thread_ids_json IN (SELECT json_array(value) FROM json_each(:sources))
+              AND NOT EXISTS (SELECT 1 FROM v2_home_route_marks m WHERE m.stream_id=l.stream_id
+                              AND m.message_id=l.message_id AND m.handover_json IS NOT NULL)
         ), question AS MATERIALIZED (
             SELECT subject_stream AS stream_id,subject_id AS message_id FROM ({handed_over(conn, threads)})
             UNION
@@ -611,7 +626,9 @@ def take_back(conn, ledger, args, actor, generation):
     if not isinstance(message, str) or not message or reason not in TAKE_BACK_REASONS:
         raise ValueError("thread_take_back_invalid")
     require_about_desk(conn, ledger, actor, generation)
-    give_back(conn, ledger, ledger.composite_stream, message, reason)
+    import home_handover
+    if not home_handover.withdraw(conn, ledger, message, reason):
+        give_back(conn, ledger, ledger.composite_stream, message, reason)
     return {"message_id": message, "state": "returned", "reason": reason, "text": f"{message} is yours again ({reason})."}
 
 
@@ -628,6 +645,10 @@ def set_mode(conn, ledger, args, role, actor):
             raise ValueError("thread_home_route_ruling_unverified")
         conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", (RULING, json.dumps(
             {"value": value, "ruling_message_id": reference, "set_by": actor, "set_at": tags.timestamp()})))
+    if value != "on":
+        import home_handover
+        for key in home_handover.outstanding(conn, ledger.composite_stream):
+            home_handover.withdraw(conn, ledger, key, "route_off")
     for current in open_duties(conn, ledger.composite_stream):
         if not admits(value, current["set_by"]):
             # The periodic check returns what no desk could take now.

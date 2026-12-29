@@ -79,6 +79,15 @@ def test_explicit_account_is_retained_in_scheduled_spawn(monkeypatch, tmp_path, 
     assert captured['payload']['account'] == 'spare'
 
 
+def test_scheduled_spawn_retains_home_source(monkeypatch, tmp_path):
+    captured = {}
+    _install_spawn_fakes(monkeypatch, tmp_path, captured)
+    thread = "thr-" + "a" * 32
+    assert cli.spawn(_spawn_args(handoff=False, delay="2m", start_thread_id=thread, home_message_id="source")) == 0
+    assert captured["payload"]["thread_id"] == thread
+    assert captured["payload"]["home_message_id"] == "source"
+
+
 def test_spawn_handoff_at_inserts_schedule_without_spawning(monkeypatch, tmp_path, capsys):
     captured: dict = {}
     _install_spawn_fakes(monkeypatch, tmp_path, captured)
@@ -377,7 +386,7 @@ def test_spawn_parser_fresh_schedule_matrix_is_total_over_live_actions():
             "--no-reparent-children", "--parent", "--top-level",
             "--self-close-on-completion", "--no-self-close-on-completion",
             "--no-watch", "--account", "--question-id", "--permit-option", "--confirm-token",
-            "--thread", "--no-thread",
+            "--thread", "--no-thread", "--home-message-id",
             "--initial-prompt", "--initial-prompt-file",
         },
         "timing": {"--at", "--delay"},

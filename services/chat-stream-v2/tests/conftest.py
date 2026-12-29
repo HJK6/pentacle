@@ -250,3 +250,11 @@ def short_pane_evidence_wait(monkeypatch):
 
     monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
     monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
+
+
+@pytest.fixture
+def legacy_home_decisions(monkeypatch):
+    """Seed duties with the pre-upgrade desk protocol. Keep the real mode,
+    database, receipt and return paths. New requests are tested separately.
+    """
+    monkeypatch.setattr("thread_home_route.native_mode", lambda conn: False)

@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import socket
+import sqlite3
 import ssl
 import time
 import uuid
@@ -4853,6 +4854,17 @@ class Server:
             # also never enters the operator consent registration below.
             if websocket in self._client_scoped_connections:
                 return self._scoped_hello_frames(events_mode)
+            ledger = getattr(self, "thread_ledger", None)
+            # Both interactive apps negotiate the assistant and work lanes.
+            # A bootstrap readback, RPC client or snapshot refresh must never enroll.
+            if (not refresh and snapshot_requested and getattr(ledger, "home_setup_pending", False)
+                    and ledger.available and isinstance(caps, dict) and caps.get("assistant_composite_v1") is True
+                    and caps.get("work_lanes_v1") is True and (proof := self._home_admission(msg))):
+                import home_setup
+                try:
+                    await home_setup.enroll(ledger, dict(auth, current_operator=proof), automatic=True)
+                except (ValueError, sqlite3.Error, OSError):
+                    log.warning("subsystem=assistant_home fresh_enrollment=unavailable")
             if self.store and self._operator_authenticated(websocket) and self._connection_trust[websocket].client_kind == 'pentacle-mobile':
                 try:
                     # A protected handoff can hold authority_lock throughout

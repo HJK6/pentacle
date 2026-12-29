@@ -100,6 +100,7 @@ def test_legacy_proactive_receipt_on_protected_alias_with_history_off(tmp_path, 
         h.composite.thread_ledger, _ = await prepare(h)
         await enable(h)
         await cutoff(h)
+        await h.store.put(thread_tags.HOME_ROUTE, "off")
         await h.store.put(thread_tags.ENFORCE, "off")  # Legacy exchange before protected Home.
         h.composite.dispatch = _landed
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
@@ -120,6 +121,7 @@ def test_legacy_proactive_receipt_on_protected_alias_with_history_off(tmp_path, 
                         owes="Send the link", owes_due=due)
             opened = await desk("assistant.publish", request_id="legacy-note", **note)
             assert opened.get("owed_id"), opened
+            await h.store.put(thread_tags.HOME_ROUTE, "on")
             # This receipt predates close checks. A checked finish would add a separate filing duty to the migration.
             await h.store.put(thread_tags.CLOSE_CHECK, "off")
             current = await peer.rpc("thread_ledger.thread.show", thread_id=alias)
@@ -292,8 +294,7 @@ def test_separate_home_post_and_delay_replay_after_the_original_time(tmp_path, m
             origin = await input_row(h, "pending-home")
             home = json.loads(origin["route_json"])["home_thread_id"]
             classified = await desk("assistant.classify", dispatch_id=dispatch, request_id="classify:" + dispatch,
-                                    inputs={"pending-home": {"tags": ["thread:" + home],
-                                                             "about_thread_ids": [], "answer": "leads"}})
+                                    inputs={"pending-home": {"tags": ["thread:" + home], "places": []}})
             assert classified.get("status") == "committed", classified
             preview = await desk("assistant.owed.reconcile", home_thread_id=home)
             assert (await desk("assistant.owed.reconcile", home_thread_id=home,
@@ -303,11 +304,20 @@ def test_separate_home_post_and_delay_replay_after_the_original_time(tmp_path, m
                         tags=["thread:" + home])
             opening = dict(note, request_id="new-follow-up", ref="message:pending-home",
                            message="I will send the link when it ships.", owes="Send link")
+            for source in ("pending-home", dispatch, "no-such-input"):
+                refused = await desk("assistant.publish", **dict(opening, ref="message:" + source), owes_due="+1h")
+                code = "assistant_publish_ref_not_found" if source == "no-such-input" else "home_work_requires_thread"
+                assert refused.get("error_code") == code, refused
+            assert not await h.store.submit(lambda c: c.execute("""SELECT 1 FROM v2_assistant_composite_publications
+                WHERE publication_key='new-follow-up' UNION ALL SELECT 1 FROM v2_assistant_owed""").fetchone())
+            # Preserve timing and replay checks for a promise admitted under the old policy.
+            await h.store.put(thread_tags.HOME_ROUTE, "off")
             for when in (None, "+0m", "when it ships", "2000-01-01T00:00Z", "2099-01-01T00:00"):
                 result = await desk("assistant.publish", **opening, owes_due=when)
                 assert result["error_code"] == "assistant_owed_due_invalid", result
             opened = await desk("assistant.publish", **opening, owes_due="+1h")
             assert opened["revision"] == 1
+            await h.store.put(thread_tags.HOME_ROUTE, "on")
             deadline = opened["next_check_in"]
             oid = opened["owed_id"]
             stamp = assistant_owed.stamp

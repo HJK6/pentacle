@@ -175,6 +175,8 @@ async def test_desk_start_without_a_choice_is_refused_before_anything_starts(env
 @pytest.mark.parametrize("kind", ["planner", "promptless"])
 async def test_the_work_item_exemptions_do_not_apply(env, kind):
     desk = await Desk.open(env)
+    # Isolate the start choice from the separate Home work-origin requirement.
+    await change(env.store, "INSERT OR REPLACE INTO kv(k,v) VALUES ('thread.home.route.mode','off')")
     msg = desk.start(spec=None, role="planner" if kind == "planner" else "worker")
     if kind == "promptless":
         msg.pop("command")
@@ -693,6 +695,8 @@ def test_a_guarded_start_binds_its_choice():
     import question_guard as guard
     plain = {"objective": "Go"}
     digests = {guard.action_digest(guard.logical_action({**plain, **choice}))
-               for choice in ({}, {"thread_id": UNKNOWN}, {"no_thread_reason": "One"}, {"no_thread_reason": "Two"})}
-    assert len(digests) == 4
+               for choice in ({}, {"thread_id": UNKNOWN}, {"no_thread_reason": "One"}, {"no_thread_reason": "Two"},
+                              {"thread_id": UNKNOWN, "home_message_id": "first"},
+                              {"thread_id": UNKNOWN, "home_message_id": "second"})}
+    assert len(digests) == 6
     assert json.dumps(guard.logical_action(plain)) == json.dumps(plain)

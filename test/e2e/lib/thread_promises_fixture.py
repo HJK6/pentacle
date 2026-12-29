@@ -235,7 +235,24 @@ class PromiseJourney:
                            _auth_context=self.desk, **flags)
             return await self.composite.publish(request, actor_stream_id=self.desk["stream_id"])
 
-        first = await send()
+        if kind == "home" and phase == "open":
+            # Old-path compatibility. Seed one pre-handover promise in this
+            # isolated store, then prove replay and settlement after upgrade.
+            store = self.composite.store
+            prior = await store.get(tags.HOME_ROUTE)
+            try:
+                await store.put(tags.HOME_ROUTE, "off")
+                first = await send()
+            finally:
+                if prior is None:
+                    def restore(conn):
+                        with conn:
+                            conn.execute("DELETE FROM kv WHERE k=?", (tags.HOME_ROUTE,))
+                    await store.submit(restore)
+                else:
+                    await store.put(tags.HOME_ROUTE, prior)
+        else:
+            first = await send()
         repeat = await send()
         assert repeat["duplicate"] and repeat["event_id"] == first["event_id"]
         publication, = await self.composite.store.read_feature(lambda c: c.execute(

@@ -105,6 +105,7 @@ def test_fresh_thread_delivery(tmp_path, monkeypatch, case):
     ordinary(tmp_path, monkeypatch, check)
 
 
+@pytest.mark.usefixtures("legacy_home_decisions")
 def test_continue_thread_needs_its_association(tmp_path, monkeypatch):
     async def check(h, client):
         await rpc(h, "setting.set", name=tags.HOME_DISCUSSIONS, value="enforce")
@@ -122,6 +123,7 @@ def test_continue_thread_needs_its_association(tmp_path, monkeypatch):
     "reply", "post", "correct_queued", "correct_landed", "no_lead",
     "posted_cleared", "posted_followup", "posted_dashboard", "posted_registered", "other_thread",
 ])
+@pytest.mark.usefixtures("legacy_home_decisions")
 def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
     import machines
     from test_thread_home_route import home, switch

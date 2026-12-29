@@ -845,14 +845,17 @@ def test_list_notice_only_for_committed_changes(tmp_path, monkeypatch):
 
     async def body(s):
         await answered(s)
-        notice = {"type": CHANGED, "stream_id": COMPOSITE_CHAT, "refresh_only": True}
+        notice = {"type": CHANGED, "stream_id": COMPOSITE_CHAT, "refresh_only": True, "list_only": True}
 
         async def change(action, auth, **args):
             async def send():
                 return await rpc(s.h, "thread." + action, auth, **args)
 
             result, sent = await s.notices(send)
-            assert sent == [[notice], [notice], []], action
+            expected = dict(notice)
+            if action != "open":
+                expected.pop("list_only")
+            assert sent == [[expected], [expected], []], action
             again, sent = await s.notices(send)
             assert again["thread_id"] == result["thread_id"]
             assert sent == [[], [], []], action
@@ -915,7 +918,7 @@ def test_list_updates_excluded_by_subscription_keep_the_short_interval(tmp_path,
             start = len(excluded.received)
             _, (reader, other, scoped) = await s.notices(lambda: opened(s.h, "New"))
             await s.settled(excluded)
-            assert reader == other == [{"type": CHANGED, "stream_id": COMPOSITE_CHAT, "refresh_only": True}]
+            assert reader == other == [{"type": CHANGED, "stream_id": COMPOSITE_CHAT, "refresh_only": True, "list_only": True}]
             assert not scoped and not frames(excluded, start)
             assert "thread_list_changes_v1" not in reply
     journey(tmp_path, monkeypatch, body)

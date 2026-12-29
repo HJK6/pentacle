@@ -22,7 +22,7 @@ import thread_status_reminders
 from thread_filing import ThreadLedgerFiling
 from thread_reply_duty import return_due
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock", "legacy_home_decisions")
 INDEX = "idx_assistant_thread_links_thread"
 ANSWER = (SEAT_A, "From the desk.")
 

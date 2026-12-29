@@ -1043,7 +1043,8 @@ class AssistantLaneRulings:
             raise VerbError("attachment_invalid", str(exc)) from exc
         intent = {"to_stream_id": target, "target_generation": generation, "msg_id": msg.get("msg_id", 0),
                   "body": body, "inbox": msg.get("inbox"), "attachments": attachments,
-                  "from_stream_id": str(msg.get("from_stream_id") or auth["stream_id"])}
+                  "from_stream_id": str(msg.get("from_stream_id") or auth["stream_id"]),
+                  **{k: msg[k] for k in ("home_message_id", "thread_id") if k in msg}}
         item, error = await asyncio.to_thread(_work_item, str(spec_id)) if spec_id else (None, None)
         if item is not None:
             item["lane_ids"] = [lane["lane_id"] for lane in await self.store.open_lanes_for_spec(spec_id)]
@@ -1938,7 +1939,8 @@ class AssistantLaneRulings:
                         message = {"to_stream_id": current["target_stream_id"], "text": intent["body"],
                                    "attachments": intent["attachments"], "inbox": intent["inbox"],
                                    "msg_id": intent["msg_id"], "from_stream_id": intent["from_stream_id"],
-                                   "request_id": request_id, "_auth_context": intent["_auth_context"]}
+                                   "request_id": request_id, "_auth_context": intent["_auth_context"],
+                                   **{k: intent[k] for k in ("home_message_id", "thread_id") if k in intent}}
                         await self.server._send_to_resolved_session(message, target_host, target_name,
                                                                     current["target_stream_id"], None)
                         receipt = await self.store.get_send_receipt(current["target_stream_id"], request_id, include_submission_identity=True)

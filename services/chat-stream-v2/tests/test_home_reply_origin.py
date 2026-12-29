@@ -14,7 +14,7 @@ import thread_home_route
 import thread_tags
 from thread_reply_duty import return_due
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock", "legacy_home_decisions")
 
 
 async def origins(client):

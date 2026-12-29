@@ -39,6 +39,7 @@ import thread_review_events
 import thread_rolling
 import thread_direct
 import thread_home
+import home_setup
 import thread_public_append
 import thread_direct_answers
 import thread_finish_notice
@@ -949,6 +950,7 @@ class ThreadLedger:
         self.available = False
         self.duty_holders = {}
         self.summary_frontier = None
+        self.home_setup_pending = False
         self.thread_home = False
         self.protected_home = False
         self.shared_home_history = False
@@ -1254,6 +1256,8 @@ class ThreadLedger:
                 thread_review_events.restore_setting(conn, self)
                 suffix = tags.tag_argument(conn)
                 certified = thread_public_append.receiver_ready(conn)
+                initial = home_setup.reserve(conn, self)
+            self.home_setup_pending = initial
             self.store.no_reply_final_suffix = suffix
             self.store.summary_rule = message_summaries.rule(conn, self.composite_stream)
             self.thread_home = tags.setting(conn, tags.LEGACY_CUTOFF) == "on"
@@ -1353,7 +1357,24 @@ class ThreadLedger:
             handlers["thread_ledger." + action] = self._handle_operator_record
         handlers["thread_ledger." + thread_labels.READ] = self._handle_labels
         handlers["thread_ledger.timeline"] = self._handle_milestone_timeline
+        handlers[home_setup.VERB] = self._handle_home_enroll
         return handlers
+
+    async def _handle_home_enroll(self, msg, *, admit_operator=None):
+        if not await self.wait_ready():
+            raise VerbError("thread_ledger_unavailable", "Thread storage is unavailable.")
+        auth = dict(msg.get("_auth_context") or {}, current_operator=admit_operator() if admit_operator else None)
+        try:
+            status = await home_setup.enroll(self, auth, expected=msg.get("expected_binding"))
+        except ValueError as exc:
+            raise VerbError(str(exc), str(exc)) from None
+        if status == "enabled":
+            # Capabilities are projected at delivery and do not affect the
+            # inventory emitter's raw row signature. Refresh existing app sockets.
+            await self.server.broadcast({"type": "session.inventory", "sessions": self.server.sessions.list_open()})
+        return {"type": home_setup.VERB + ".ok", "status": status}
+
+    _handle_home_enroll.takes_operator_admission = True
 
     async def _handle_milestone_timeline(self, msg, *, admit_operator=None):
         # Supplementary facts use the original socket without changing the
@@ -1398,11 +1419,12 @@ class ThreadLedger:
             await self._notify_origins()
         return {"type": msg["type"] + ".ok", **result}
 
-    async def _notify_origins(self, rows=None, *, thread_id=None):
+    async def _notify_origins(self, rows=None, *, thread_id=None, list_only=False):
         """Empty scope preserves display. Unknown scope still fails closed."""
         notify = getattr(self.composite, "notify_thread_origins_changed", None)
         if notify is not None:
-            await notify(refresh_only=rows == [], affected_seqs=rows, affected_thread_id=thread_id)
+            await notify(refresh_only=rows == [], affected_seqs=rows, affected_thread_id=thread_id,
+                         **({"list_only": True} if list_only else {}))
 
     def advertise_reply(self, conn, item, auth, protocol):
         """Where an operator's reply to this thread can go now. Every send checks it again."""
@@ -2199,7 +2221,8 @@ class ThreadLedger:
             elif merged:
                 await self._notify_origins(thread_id=merged)
             elif list_changed or action in {"thread.merge", thread_work.UNDO}:
-                await self._notify_origins([])
+                # The state and lead of an existing thread can change a row's reply affordance.
+                await self._notify_origins([], list_only=action == "thread.open")
             if action == "thread.reply" and args.get("next_final") is True:
                 return result
             if action in thread_home_route.CHANGES or action == "setting.set" and result["name"] == tags.HOME_ROUTE:

@@ -105,8 +105,13 @@ HELD = """d.duty='lead' AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b
 
 def held(conn, stream, message):
     if _installed(conn):
-        return conn.execute(f"""SELECT d.* FROM v2_thread_lead_deliveries d
+        row = conn.execute(f"""SELECT d.* FROM v2_thread_lead_deliveries d
             WHERE d.stream_id=? AND d.message_id=? AND {HELD}""", (stream, message)).fetchone()
+        if row:
+            return row
+        return conn.execute("""SELECT NULL AS lead_stream_id,NULL AS lead_generation,NULL AS thread_id
+            FROM v2_home_route_marks WHERE stream_id=? AND message_id=? AND state='forwarding'""",
+            (stream, message)).fetchone()
 
 
 def exclude_held(conn):
@@ -114,7 +119,9 @@ def exclude_held(conn):
     if not _installed(conn):
         return ""
     return f""" AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_deliveries d
-        WHERE d.stream_id=r.stream_id AND d.message_id=r.input_identity AND {HELD}) """
+        WHERE d.stream_id=r.stream_id AND d.message_id=r.input_identity AND {HELD})
+        AND NOT EXISTS (SELECT 1 FROM v2_home_route_marks m WHERE m.stream_id=r.stream_id
+            AND m.message_id=r.input_identity AND m.state='forwarding') """
 
 
 def check_publish(conn, stream, dispatch, members):
@@ -127,6 +134,11 @@ def check_publish(conn, stream, dispatch, members):
         (stream, stream, dispatch, json.dumps(members or []))).fetchone()
     if row:
         raise ValueError("thread_lead_holds_reply: " + row[0])
+    if conn.execute("""SELECT 1 FROM v2_home_route_marks m WHERE m.stream_id=? AND m.state='forwarding'
+            AND m.message_id IN (SELECT input_identity FROM v2_assistant_composite_routes
+                WHERE stream_id=? AND dispatch_id=? UNION ALL SELECT value FROM json_each(?))""",
+            (stream, stream, dispatch, json.dumps(members or []))).fetchone():
+        raise ValueError("thread_lead_holds_reply")
 
 
 def project_turn(conn, route):
@@ -144,9 +156,17 @@ def delegated(conn, stream, members):
         FROM v2_thread_lead_deliveries d WHERE d.stream_id=?
         AND d.message_id IN (SELECT value FROM json_each(?)) AND {HELD} ORDER BY d.message_id""",
         (stream, json.dumps(members)))
-    return [{"message_id": row["message_id"], "thread_id": row["thread_id"],
-             "lead": {"stream_id": row["lead_stream_id"], "generation": row["lead_generation"]}}
-            for row in rows]
+    result = [{"message_id": row["message_id"], "thread_id": row["thread_id"],
+               "lead": {"stream_id": row["lead_stream_id"], "generation": row["lead_generation"]}}
+              for row in rows]
+    for key, data in conn.execute("""SELECT message_id,handover_json FROM v2_home_route_marks
+            WHERE stream_id=? AND state='forwarding' AND message_id IN (SELECT value FROM json_each(?))""",
+            (stream, json.dumps(members))):
+        for part in json.loads(data)["parts"]:
+            binding = part["binding"]
+            result.append(dict(message_id=key, thread_id=part["thread_id"],
+                               lead=binding and {k: binding[k] for k in ("stream_id", "generation")}))
+    return result
 
 
 def matches(targets, thread_id):
@@ -281,7 +301,7 @@ def check_notice(owner, conn, tell_id, delivery):
         stale()
 
 
-def _notify(conn, route, thread, reason, acknowledged, note=None):
+def _notify(conn, route, thread, reason, acknowledged, note=None, *, unfinished=None):
     from outbound_notices import ensure_notice_marker
     from store_host_transfer import successor
     from store_routing import (_insert_outbound_notice_conn, _requires_classification_conn,
@@ -291,9 +311,14 @@ def _notify(conn, route, thread, reason, acknowledged, note=None):
     stream, dispatch = route["stream_id"], route["dispatch_id"]
     recipient, generation = successor(conn, route["route_target"], route["route_target_generation"])
     notice = RETURN_KIND + ":" + dispatch
-    lines = [f"Thread {thread['thread_id']}",
-             f"Message {route['input_identity']} returned to you ({reason}). Lead acknowledged: "
-             + ("yes" if acknowledged else "no"), *([f"The lead's reason: {note}"] if note else []), "A final answer is still due, even after acknowledgment."]
+    if unfinished:
+        lines = [f"Message {route['input_identity']} has unfinished parts. Answer only these parts.",
+                 unfinished]
+    else:
+        lines = [f"Thread {thread['thread_id']}",
+                 f"Message {route['input_identity']} returned to you ({reason}). Lead acknowledged: "
+                 + ("yes" if acknowledged else "no"), *([f"The lead's reason: {note}"] if note else []),
+                 "A final answer is still due, even after acknowledgment."]
     if not acknowledged and _requires_classification_conn(conn, route):
         lines.append(pending_replies_command(stream, dispatch))
     else:
@@ -365,6 +390,8 @@ async def return_due(composite):
         await ledger.write(lambda conn: _return_one(conn, ledger, stream, message))
     import thread_home_route
     await thread_home_route.tick(ledger)
+    import home_handover
+    await home_handover.drain(ledger)
     from thread_work_notice import tick
     from work_lane_vacancy import tick as tick_lane_vacancies
     await tick_lane_vacancies(ledger)

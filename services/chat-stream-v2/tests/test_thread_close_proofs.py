@@ -24,7 +24,7 @@ from thread_filing import ThreadLedgerFiling
 from thread_items import items
 from thread_status import SOURCE_FIELDS
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock", "legacy_home_decisions")
 
 
 async def enforce(h):

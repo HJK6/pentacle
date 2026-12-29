@@ -538,3 +538,7 @@ def annotate_message_envelope(event: dict[str, Any]) -> dict[str, Any]:
     clean_raw["envelope_source"] = source
     result["raw"] = clean_raw
     return result
+
+
+# Private wire context. A matching receipt, never the words alone, controls display.
+HOME_HINT = "\n[Service: another thread also has this message. Answer only your part.]"

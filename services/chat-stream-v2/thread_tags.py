@@ -78,7 +78,7 @@ DEFAULTS = {
     LANE_OWNERSHIP: "off",
     START_REQUIRE: "on",
     PLANNER: "claude/claude-fable-5-2/high",
-    LEAD_PUBLISH_MODE: "reply", HOME_ROUTE: "off",
+    LEAD_PUBLISH_MODE: "reply", HOME_ROUTE: "on",
     STATUS_ENFORCEMENT: "on",
     CLOSE_CHECK: "on",
     CLOSE_NOTICE: "on",
@@ -284,7 +284,7 @@ def setting_value(name, value):
     raise ValueError("thread_setting_invalid")
 
 
-def _planner_default():
+def _planner_default(preferred=None):
     """Use an installed local launcher and an advertised fresh model. Spawn owns account selection."""
     import shutil
     from _shared.spawn_profiles import catalog
@@ -294,7 +294,8 @@ def _planner_default():
     local = next((m for m in load_machines() if m.is_local), None)
     if local:
         available = catalog()["available_models"]
-        for choice in (DEFAULTS[PLANNER], "codex/gpt-6.3-astra/high"):
+        choices = (DEFAULTS[PLANNER], "codex/gpt-6.3-astra/high")
+        for choice in sorted(choices, key=lambda item: item.partition("/")[0] != preferred):
             provider, model, effort = choice.split("/")
             if effort not in available.get(provider, {}).get(model, {}).get("efforts", ()):
                 continue
@@ -304,7 +305,7 @@ def _planner_default():
     return DEFAULTS[PLANNER]
 
 
-def setting(conn, name, *, local_desk=False):
+def setting(conn, name, *, local_desk=False, planner_provider=None):
     if not isinstance(name, str) or name not in DEFAULTS:
         raise ValueError("thread_setting_invalid")
     if name in RETIRED:
@@ -321,7 +322,7 @@ def setting(conn, name, *, local_desk=False):
         # Only the read-only timer may supply a default. Mail-capable timers require consent.
         if passive_timer_ready(timer) and timer["modes"] in (["off", "passive"], ["passive", "off"]):
             return "passive"
-    return _planner_default() if name == PLANNER else DEFAULTS[name]
+    return _planner_default(planner_provider) if name == PLANNER else DEFAULTS[name]
 
 
 def require_legacy_writer(conn):

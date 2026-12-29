@@ -90,6 +90,18 @@ def test_agent_orch_send_builds_inline_inbox_without_workspace_file(monkeypatch,
     assert not (tmp_path / "workspace" / "inbox" / "msg_18.json").exists()
 
 
+def test_home_work_send_keeps_source_and_discussion_outside_the_prompt(monkeypatch):
+    captured = {}
+    _install_send_fakes(monkeypatch, captured)
+    thread = "thr-" + "a" * 32
+    args = cli.build_parser().parse_args(["send", "--home-message-id", "source", "--thread-id", thread,
+                                         "hosta:codex-worker", "18", "Check the report"])
+    assert cli.send(args) == 0
+    request = captured["request"]
+    assert (request["home_message_id"], request["thread_id"]) == ("source", thread)
+    assert request["inbox"]["task"] == "Check the report"
+
+
 def test_agent_orch_send_retry_uses_same_inline_path(monkeypatch, tmp_path, capsys) -> None:
     captured: dict = {}
     _install_send_fakes(monkeypatch, captured)

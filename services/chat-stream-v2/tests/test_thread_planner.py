@@ -185,6 +185,8 @@ async def test_explicit_planner_spawn_ignores_setting(ruling_spec_root, held):
         await composite.ensure_projection()
         await server.thread_ledger.initialize()
         await server.thread_ledger.request("setting.set", dict(name=KEY, value=FOUR), desk)
+        # This legacy explicit planner has neither a named work item nor a Home source.
+        await store.put("thread.home.route.mode", "off")
         msg = dict(type="spawn", role="planner", host=host, session_name="planner",
                    objective="Plan a garden", request_id="plan", idempotency_key="plan",
                    no_thread_reason="Check an explicit planner launch",
