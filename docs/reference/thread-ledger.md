@@ -679,8 +679,15 @@ In the operator overview, a currently accessible registered Chat can
 advance an open thread’s activity time. Use the later of the ledger time
 and the visible message preview time for that exact generation. Tools,
 hidden activity and an unregistered lead cannot advance it. The Web
-picker loads on entry and refreshes every five seconds while visible.
-Threads waiting for the operator still come first in Recent.
+picker loads on entry. Threads waiting for the operator still come first in Recent.
+
+An `open_attention` overview with `include_context: true` can return
+`thread_list_changes_v1: true` to an operator who can receive origin notices.
+Opening, parking, reopening, clearing a lead or finishing a thread sends
+`assistant.thread_origins.changed` with `refresh_only: true` after commit.
+An unchanged retry sends no new notice. Refresh the visible list on changes
+and check once a minute for missed updates. Without an explicit `true` on
+the latest reply, keep checking every five seconds.
 
 For browsing, add `view: "open_attention"` without a state. The reply
 echoes this view and includes open threads and accessible finished or

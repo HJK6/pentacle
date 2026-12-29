@@ -917,7 +917,12 @@ def _changed_origins(conn, stream, before, messages):
     return affected_sequences(conn, stream, removed)
 
 
-def _name_and_lane(conn, identity):
+def _list_marker(conn, action, identity):
+    """BEGIN IMMEDIATE excludes other writers. Retries and no-ops add no registry event."""
+    if action in {"thread.open", "thread.park", "thread.reopen", "thread.lead.clear", "thread.finish"}:
+        return conn.execute("SELECT MAX(sequence) FROM v2_thread_events").fetchone()[0]
+    if action not in RELABELS:
+        return None
     if not isinstance(identity, str):
         return None  # The operation itself refuses it.
     title = conn.execute("""SELECT title FROM v2_thread_events WHERE thread_id=? AND title IS NOT NULL
@@ -2112,11 +2117,11 @@ class ThreadLedger:
             return response
 
         if action in WRITES:
-            relabelled = False
+            list_changed = False
             merged = None
 
             def mutate(conn):
-                nonlocal relabelled, merged
+                nonlocal list_changed, merged
                 try:
                     with ExitStack() as external, conn:
                         conn.execute("BEGIN IMMEDIATE")
@@ -2132,9 +2137,9 @@ class ThreadLedger:
                             from assistant_thread_origins import _accessible
                             if _accessible(conn, self.composite_stream, identity):
                                 merged = identity
-                        before = _name_and_lane(conn, identity) if action in RELABELS else None
+                        before = _list_marker(conn, action, identity)
                         result = dispatch(conn, external)
-                        relabelled = action in RELABELS and before != _name_and_lane(conn, identity)
+                        list_changed = before != _list_marker(conn, action, identity)
                 except ValueError as exc:
                     if promise_intent:
                         from thread_promise_refusals import record
@@ -2188,7 +2193,7 @@ class ThreadLedger:
                 await self._notify_origins(withdrawals)
             elif merged:
                 await self._notify_origins(thread_id=merged)
-            elif relabelled or action in {"thread.merge", thread_work.UNDO}:
+            elif list_changed or action in {"thread.merge", thread_work.UNDO}:
                 await self._notify_origins([])
             if action == "thread.reply" and args.get("next_final") is True:
                 return result

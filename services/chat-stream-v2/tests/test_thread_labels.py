@@ -385,7 +385,7 @@ def test_one_known_change_never_retires_unrelated_rows(tmp_path, monkeypatch, ch
     journey(tmp_path, monkeypatch, body)
 
 
-def test_labels_follow_every_change_and_only_names_and_lanes_send_the_notice(tmp_path, monkeypatch):
+def test_labels_follow_every_change_and_list_changes_send_the_notice(tmp_path, monkeypatch):
     async def body(s):
         from _shared.lane_hues import LANE_HUE_KEYS
         h, post, reply = s.h, s.post["event_id"], (await answered(s))["event_id"]
@@ -402,9 +402,9 @@ def test_labels_follow_every_change_and_only_names_and_lanes_send_the_notice(tmp
             ("filed again", 0, lambda: file(s, LANE, 0), lambda a: thread(a)["home_lane"] == LANE),
             ("colour", 0, lambda: s.sql("UPDATE v2_assistant_composite_lanes SET hue=? WHERE lane_id=?",
                                         (LANE_HUE_KEYS[2], LANE)), lambda a: thread(a)["color_key"] == LANE_HUE_KEYS[2]),
-            ("lead cleared", 0, lambda: rpc(h, "thread.lead.clear", s.desk, thread_id=s.first), lambda a: thread(a)["can_reply"]),
-            ("parked", 0, lambda: move(s, "park", "park", due_at="2099-01-01T00:00:00Z"), lambda a: thread(a)["state"] == "parked"),
-            ("reopened", 0, lambda: move(s, "reopen", "reopen"), lambda a: thread(a)["state"] == "open"),
+            ("lead cleared", 1, lambda: rpc(h, "thread.lead.clear", s.desk, thread_id=s.first), lambda a: thread(a)["can_reply"]),
+            ("parked", 1, lambda: move(s, "park", "park", due_at="2099-01-01T00:00:00Z"), lambda a: thread(a)["state"] == "parked"),
+            ("reopened", 1, lambda: move(s, "reopen", "reopen"), lambda a: thread(a)["state"] == "open"),
             ("merged", 1, lambda: move(s, "merge", "merge"), lambda a: a["rows"] == {} == a["threads"]),
             ("undone", 1, lambda: move(s, "merge.undo", "undo"), lambda a: thread(a)["merged_into"] is None),
             ("tag removed", 1, lambda: rpc(h, "tag.remove", none_reason="Synthetic reason", **subject), lambda a: str(s.one) not in a["rows"]),
@@ -420,7 +420,7 @@ def test_labels_follow_every_change_and_only_names_and_lanes_send_the_notice(tmp
                                             "WHERE input_identity='one'"), lambda a: str(s.one) not in a["rows"]),
             ("proof back", 0, lambda: s.sql("UPDATE v2_assistant_composite_routes SET delivery_state='landed' "
                                             "WHERE input_identity='one'"), lambda a: str(s.one) in a["rows"]),
-            ("finished", 0, lambda: move(s, "finish", "finish", evidence="Done"),
+            ("finished", 1, lambda: move(s, "finish", "finish", evidence="Done"),
              lambda a: thread(a)["state"] == "finished" and not thread(a)["can_reply"]),
         ]
         for name, count, change, shows in steps:
@@ -429,7 +429,7 @@ def test_labels_follow_every_change_and_only_names_and_lanes_send_the_notice(tmp
             notice = {"type": CHANGED, "stream_id": COMPOSITE_CHAT}
             if name == "merged":
                 notice["affected_thread_id"] = s.first
-            if name in ("rename", "filed", "tag added", "undone"):
+            if name in ("rename", "filed", "tag added", "undone", "lead cleared", "parked", "reopened", "finished"):
                 notice["refresh_only"] = True
             if name == "tag removed":
                 notice["affected_seqs"] = [s.one]
@@ -806,4 +806,113 @@ def test_snapshot_names_the_read_only_to_a_device_that_may_use_it(tmp_path, monk
         assert (await flags(registry.issue("pentacle-mobile")[1]))["thread_labels_v1"] is True
         assert "thread_labels_v1" not in await flags(
             registry.issue("pentacle-mobile", scope={"stream": COMPOSITE_CHAT})[1])
+    journey(tmp_path, monkeypatch, body)
+
+
+async def browse(client, **options):
+    return await client.rpc("thread_ledger.thread.list", **{
+        "overview": True, "include_context": True, "view": "open_attention", **options})
+
+
+def test_list_updates_require_a_negotiated_reader_and_a_publisher(tmp_path, monkeypatch):
+    from smoke.test_connection_logging_socket import _connection
+
+    async def body(s):
+        flag = "thread_list_changes_v1"
+        for reader in (s.reader, s.other):
+            assert (await browse(reader)).get(flag) is True
+        assert flag not in await browse(s.scoped)
+        for options in ({"overview": False}, {"include_context": False}, {"view": "other"}, {"state": "open"}):
+            assert flag not in await browse(s.reader, **options)
+        async with _connection(s.h.server) as plain:
+            await plain.hello(envelope=s.h.server.operator_credential_registry.issue("pentacle")[1],
+                              subscribe={"snapshot": False, "mode": "rpc"})
+            result = await browse(plain)
+            assert result.get("view") == "open_attention" and flag not in result
+        for method in ("notify_thread_origins_changed", "broadcast"):
+            with monkeypatch.context() as patch:
+                patch.setattr(s.h.composite, method, None)
+                result = await browse(s.reader)
+                assert result.get("view") == "open_attention" and flag not in result
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_list_notice_only_for_committed_changes(tmp_path, monkeypatch):
+    from server import VerbError
+
+    async def body(s):
+        await answered(s)
+        notice = {"type": CHANGED, "stream_id": COMPOSITE_CHAT, "refresh_only": True}
+
+        async def change(action, auth, **args):
+            async def send():
+                return await rpc(s.h, "thread." + action, auth, **args)
+
+            result, sent = await s.notices(send)
+            assert sent == [[notice], [notice], []], action
+            again, sent = await s.notices(send)
+            assert again["thread_id"] == result["thread_id"]
+            assert sent == [[], [], []], action
+            return result["thread_id"]
+
+        async def rows():
+            return {row["thread_id"]: row for row in (await browse(s.other))["threads"]}
+
+        new = await change("open", s.desk, request_id="one-open", title="List update")
+        assert (await rows())[new]["title"] == "List update"
+        await change("lead.clear", s.desk, thread_id=s.first)
+        assert not (await rows())[s.first].get("lead")
+
+        async def rolled_back():
+            def fail(*args):
+                raise ValueError("thread_revision_conflict")
+
+            with monkeypatch.context() as patch, pytest.raises(VerbError):
+                patch.setattr("thread_public_append.record_public_open", fail)
+                await opened(s.h, "Rolled back")
+        assert (await s.notices(rolled_back))[1] == [[], [], []]
+        assert all(row["title"] != "Rolled back" for row in (await rows()).values())
+
+        async def rejected():
+            with pytest.raises(VerbError):
+                await rpc(s.h, "thread.park", thread_id=new, expected_revision="stale", request_id="bad")
+        assert (await s.notices(rejected))[1] == [[], [], []]
+        transitions = [("park", {"due_at": "2099-01-01T00:00:00Z"}), ("reopen", {}), ("finish", {"evidence": "Done"})]
+        for action, fields in transitions:
+            current = await rpc(s.h, "thread.show", thread_id=new)
+            await change(action, OPERATOR, thread_id=new, expected_revision=current["revision"],
+                         request_id=action, reason="List change", **fields)
+            assert (new in await rows()) == (action == "reopen")
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_waiting_for_a_reply_is_not_a_finished_thread(tmp_path, monkeypatch):
+    async def body(s):
+        await answered(s)
+        found = [(s.first, SEAT_B, "unfiled", [{"created_at": tags.timestamp()}])]
+        monkeypatch.setattr("thread_native.unfiled_sends", lambda conn: iter(found))
+        result, sent = await s.notices(lambda: rpc(s.h, "thread.finish", s.desk, thread_id=s.first))
+        assert result["wait_code"] == "thread_pending_reply"
+        assert sent == [[], [], []]
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_list_updates_excluded_by_subscription_keep_the_short_interval(tmp_path, monkeypatch):
+    from smoke.test_connection_logging_socket import _connection
+
+    async def body(s):
+        async with _connection(s.h.server) as excluded:
+            await excluded.hello(envelope=s.h.server.operator_credential_registry.issue("pentacle")[1],
+                                 subscribe={"snapshot": False, "mode": "rpc", "assistant_composite_v1": True,
+                                            "exclude_event_types": [CHANGED]},
+                                 capabilities={"assistant_composite_v1": True})
+            reply = await browse(excluded)
+            assert reply["view"] == "open_attention"
+            assert (await browse(s.reader))["thread_list_changes_v1"] is True
+            start = len(excluded.received)
+            _, (reader, other, scoped) = await s.notices(lambda: opened(s.h, "New"))
+            await s.settled(excluded)
+            assert reader == other == [{"type": CHANGED, "stream_id": COMPOSITE_CHAT, "refresh_only": True}]
+            assert not scoped and not frames(excluded, start)
+            assert "thread_list_changes_v1" not in reply
     journey(tmp_path, monkeypatch, body)
