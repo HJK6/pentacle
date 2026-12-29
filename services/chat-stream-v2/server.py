@@ -7962,7 +7962,7 @@ class Server:
         admission_state["admitted"] = True
 
     async def _on_assistant_lifecycle(self, msg: dict[str, Any]) -> dict[str, Any]:
-        """Operator designate/revoke and holder transfer of lifecycle authority."""
+        """Inspect lifecycle authority or request designation or revocation."""
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         action = str(msg.get("action") or "")
         if action == "inspect":
@@ -7977,10 +7977,10 @@ class Server:
                 reply["target"] = await self.store.lifecycle_authority_target(
                     target, self.sessions.assistant.role)
             return reply
-        if action not in lifecycle_authority.ACTIONS:
-            raise VerbError("invalid_request", "action must be designate, transfer, revoke or inspect")
         if action == "transfer":
             raise VerbError("authority_transfer_disabled", "Use a phone-approved designation to change holders")
+        if action not in lifecycle_authority.ACTIONS:
+            raise VerbError("invalid_request", "action must be designate, revoke or inspect")
         if msg.get("emergency"):
             if action != "revoke" or not auth.get("peer_loopback") or not auth.get("local_admin_verified"):
                 raise VerbError("emergency_local_only", "Emergency revoke requires the local admin token on loopback")
