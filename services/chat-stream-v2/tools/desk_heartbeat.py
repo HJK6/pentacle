@@ -404,6 +404,9 @@ def activity(binding):
     process_ids = set()
     for line in rows.splitlines():
         pid, parent, started = line.split(maxsplit=2)
+        if pid == str(binding["pane_pid"]) and binding.get("pane_started_at"):
+            if started.split() != str(binding["pane_started_at"]).split():
+                raise ValueError("pane_process_changed")
         process_ids.add(pid)
         children.setdefault(parent, []).append((pid, started))
     pid = str(binding["pane_pid"])
@@ -553,7 +556,7 @@ class DependencyUnavailable(ValueError):
     pass
 
 
-def ping_loopback(url, current, pending, outage):
+def ping_loopback(url, current, pending, outage, *, timer=TIMER):
     from websockets.asyncio.client import connect
 
     endpoint = urlsplit(url)
@@ -565,7 +568,7 @@ def ping_loopback(url, current, pending, outage):
             async with connect(url, proxy=None, close_timeout=0.1) as conn:
                 await conn.send(json.dumps({"type": "heartbeat.ping", "request_id": current["id"],
                                             "current": current, "pending": pending, "outage": outage,
-                                            "timer": TIMER}))
+                                            "timer": timer}))
                 while True:
                     reply = json.loads(await conn.recv())
                     if reply.get("request_id") == current["id"]:
@@ -582,12 +585,47 @@ def ping_loopback(url, current, pending, outage):
         raise OSError("heartbeat_ping_unreachable") from exc
 
 
+def observe(port):
+    """One scheduled observation. Never open the active timer's state or delivery adapters."""
+    url = f"ws://127.0.0.1:{port}"
+
+    def report(reason, stream=None):
+        current = {"id": str(uuid4()), "at": time.time(), "stream": stream,
+                   "outcome": "refused" if reason == "target_invalid" else "not_due", "reason": reason}
+        return ping_loopback(url, current, [], None, timer={"version": 2, "modes": ["off", "passive"]})
+
+    reply = report("mode_unconfirmed")
+    if not reply or reply.get("mode") not in SUPERVISED or reply.get("coverage") != "local":
+        return
+    desk = reply["desk"]
+    binding = desk["observer_binding"]
+    if binding["generation"] != desk["session_generation"]:
+        return
+    try:
+        activity({"jsonl_path": desk["jsonl_path"], "pane_pid": binding["pane_pid"],
+                  "pane_started_at": binding["pane_started_at"]})
+    except (OSError, ValueError, subprocess.SubprocessError):
+        report("target_invalid", desk["stream_id"])
+    else:
+        report("healthy", desk["stream_id"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--config", type=Path)
+    mode.add_argument("--observe-port", type=int)
     parser.add_argument("--seed-receipt", type=Path)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    if args.observe_port is not None:
+        if args.seed_receipt or not 1 <= args.observe_port <= 65535:
+            parser.error("observation requires a valid local port and no seed")
+        try:
+            observe(args.observe_port)
+        except (OSError, ValueError, TimeoutError):
+            LOG.info("heartbeat observation unavailable")
+        return
     config = read_json(args.config)
     root = Path(config["state_dir"]).resolve()
     root.mkdir(parents=True, mode=0o700, exist_ok=True)

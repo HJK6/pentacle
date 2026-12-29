@@ -33,16 +33,24 @@ python3 install_daemon_service.py --release-checkout ~/repos/pentacle           
 python3 install_daemon_service.py --enable                                       # start now and at login
 ```
 
-The install step writes one file and starts nothing:
+The install step writes the daemon unit and a [passive desk timer](../desk-heartbeat.md).
+Nothing starts until you run `--enable`. Rerun the install and enable steps on
+an existing installation to add the timer.
 
 | Platform | Unit file |
 |---|---|
 | macOS | `~/Library/LaunchAgents/com.pentacle.chat-streamd-v2.plist` |
 | Linux | `~/.config/systemd/user/pentacle-chat-streamd-v2.service` |
 
-If a unit file is already there with different content, the installer stops and
-changes nothing. Pass `--replace` to overwrite it; the old file is kept for
-`--rollback`.
+The same folder holds `com.pentacle.desk-heartbeat.plist` on macOS or
+`pentacle-desk-heartbeat.service` and `pentacle-desk-heartbeat.timer` on Linux.
+The installer leaves a separately installed timer alone, even with `--replace`.
+For a changed daemon unit or an update to managed paths, use `--replace`.
+The original daemon unit is kept for `--rollback`. A failed file replacement
+keeps the previous timer and its ownership record together. Correct the cause
+and rerun the install step. On Linux, `--enable` restarts an active daemon
+when its unit changed, for example after a port change. Repeating the same
+installation leaves the running daemon alone.
 
 Options:
 
@@ -135,8 +143,10 @@ watchdog starts the daemon again, and `--rollback` refuses because the service i
 no longer stopped. A release needs no hold: the watchdog waits while
 `plain_release.sh` runs.
 
-Rollback restores what was at the unit path before the first install: the earlier
-file, or nothing. It does not stop the service. It changes a file only when the
+Rollback stops and removes the timer supplied by the installer and restores the
+original daemon unit, if any. It leaves separately managed timers and the saved
+heartbeat setting alone. If a managed timer file is missing, rerun the install
+step to repair it before rolling back. Rollback changes files only when the
 service manager explicitly reports the service stopped (launchd no longer knows the
 label; systemd reports the unit `inactive` or `failed`). If the service is running,
 or its state cannot be read, rollback exits with an error, prints the stop command,

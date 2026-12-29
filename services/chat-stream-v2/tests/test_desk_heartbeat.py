@@ -188,6 +188,118 @@ async def test_wait_ready_value_error_does_not_end_loop(monkeypatch):
 TIMER = {"version": 2, "modes": ["on", "off", "passive"]}
 
 
+def test_installed_observer_defaults_only_for_a_local_desk_and_preserves_off(tmp_path):
+    from desk_heartbeat import DeskHeartbeat
+
+    async def body(h):
+        server = SimpleNamespace(store=h.store, thread_ledger=h.ledger, assistant_composite=h.composite,
+                                 local_host="remote")
+        feature = DeskHeartbeat(server)
+        await feature.initialize()
+        observer = {"version": 2, "modes": ["off", "passive"]}
+
+        async def mode(timer=observer):
+            return (await feature.ping(sample(feature.clock()), [], None, timer))["mode"]
+
+        assert await mode() == "off"
+        server.local_host = ROOT.split(":", 1)[0]
+        server.assistant_composite = None
+        assert await mode() == "off"
+        server.assistant_composite = h.composite
+        assert await mode(None) == "off"
+        assert await mode(dict(observer, version=1)) == "off"
+        assert await mode(TIMER) == "off"  # A mail-capable manual timer still requires consent.
+        assert await mode() == "passive"
+        assert (await feature.status(OPERATOR))["mode"] == "passive"
+        assert await h.store.get("heartbeat.mode") is None
+        server.local_host = "remote"
+        assert (await feature.status(OPERATOR))["mode"] == "off"
+        server.local_host = ROOT.split(":", 1)[0]
+        stamp = feature.clock()
+        for at in (stamp - 901, stamp + 901):
+            await h.store.put("heartbeat.timer", json.dumps(dict(observer, at=at)))
+            assert (await feature.status(OPERATOR))["mode"] == "off"
+        assert await mode() == "passive"
+        await h.store.put("heartbeat.mode", "damaged")
+        assert await mode() == "off"
+        assert await h.store.get("heartbeat.mode") == "damaged"
+        await h.ledger.request("setting.set", {"name": "heartbeat.mode", "value": "off"}, OPERATOR)
+        assert await mode() == "off"
+        assert (await feature.status(OPERATOR))["mode"] == "off"
+        await h.ledger.request("setting.set", {"name": "heartbeat.mode", "value": "on"}, OPERATOR)
+        assert await mode() == "on"
+        assert await h.store.get("heartbeat.mode") == "on"
+
+    run(tmp_path, body)
+
+
+def test_observer_command_checks_local_desk_without_waking_or_mailing(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    from main import assemble_server
+
+    async def body(h):
+        host, name = ROOT.split(":", 1)
+        server = assemble_server(host="127.0.0.1", port=0, store=h.store, sessions=None,
+                                 local_host=host, dot_tls_port=0)
+        server.assistant_composite = h.composite
+        await server.thread_ledger.initialize()
+        feature = server.desk_heartbeat
+        await feature.initialize()
+        port = await server.bind()
+        transcript = tmp_path / "example.jsonl"
+        transcript.write_text("{}\n")
+        start = subprocess.check_output(["ps", "-p", str(os.getpid()), "-o", "lstart="],
+                                        text=True, env={**os.environ, "LC_ALL": "C"}).strip()
+
+        def seed(conn):
+            observer = {"generation": h.generation, "pane_pid": str(os.getpid()), "pane_started_at": start,
+                        "transcript": {"path": str(transcript)}}
+            with conn:
+                conn.execute("UPDATE sessions SET observer_binding=?,jsonl_path=? WHERE host=? AND session_name=?",
+                             (json.dumps(observer), str(transcript), host, name))
+
+        async def tick():
+            script = Path(__file__).resolve().parents[1] / "tools" / "desk_heartbeat.py"
+            result = await asyncio.to_thread(subprocess.run,
+                [sys.executable, "-B", str(script), "--observe-port", str(port)],
+                env={"HOME": str(tmp_path), "PATH": os.defpath}, capture_output=True, timeout=20)
+            assert result.returncode == 0, result.stderr
+            return await feature.status(OPERATOR)
+
+        try:
+            await h.store.submit(seed)
+            status = await tick()
+            assert status["timer"]["modes"] == ["off", "passive"]
+            assert status["mode"] == "passive" and status["coverage"] == "local"
+            assert status["recent"][0]["reason"] == "healthy"
+            assert status["recent"][0]["stream"] == ROOT
+
+            async def read_mode():
+                result = await server.thread_ledger.request("setting.get", {"name": "heartbeat.mode"}, OPERATOR)
+                return result["value"]
+
+            assert await read_mode() == "passive"
+            server.local_host = "remote"
+            assert await read_mode() == "off"
+            server.local_host = host
+            transcript.unlink()
+            status = await tick()
+            assert status["recent"][0]["reason"] == "target_invalid"
+            await h.ledger.request("setting.set", {"name": "heartbeat.mode", "value": "off"}, OPERATOR)
+            after = await tick()
+            assert after["mode"] == "off" and len(after["recent"]) == len(status["recent"]) + 1
+            assert all(r["outcome"] in {"not_due", "refused"} and "failure" not in r for r in after["recent"])
+            assert after["unknown_placement"] == 0
+        finally:
+            await server.close()
+
+    run(tmp_path, body)
+
+
 def test_passive_needs_a_recent_ping_from_a_passive_capable_timer(tmp_path):
     async def body(h):
         from desk_heartbeat import DeskHeartbeat

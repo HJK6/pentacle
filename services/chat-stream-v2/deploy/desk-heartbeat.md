@@ -1,5 +1,27 @@
 # Outside heartbeat
 
+## Automatic observation
+
+The [daemon login installer](daemon/README.md) schedules one outside check every
+five minutes through launchd or the systemd user manager. It uses the configured
+loopback port. The first check with a bound local desk and an observation-only
+timer enables passive health by default. The default requires a version 2 or
+newer receipt within the last 15 minutes. It never writes a mode choice.
+A saved `heartbeat.mode` takes precedence, including `off`.
+
+Use `agent-orch heartbeat status` to check the mode, timer version, coverage
+and recent results. The timer asks for current coverage, then checks the local
+transcript file and pane process identity only for a verified binding. It
+records the result through the existing heartbeat connection. It never types
+into a pane, sends mail, starts a provider or sends a user message, even with
+a saved `on`. To stop observation, set `heartbeat.mode` to `off`. The timer
+still checks the setting. Rolling back the login service removes its timer.
+
+## Separately configured timer
+
+A pre-existing standalone job keeps its own configuration. Its delivery
+features require explicit setup. The following instructions apply only to it.
+
 The LaunchAgent runs one timer per tick. It checks the current desk transcript
 and native pane and uses the pinned stall checker's local paste and Gmail
 adapters. The job keeps its own private state and outbox. The stall checker

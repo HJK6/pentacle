@@ -17,6 +17,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+- The [daemon login installer](services/chat-stream-v2/deploy/daemon/README.md) now supplies one read-only desk health timer on macOS and Linux. A local desk gets passive checks automatically. Saved choices and separately installed timers stay in place.
+
 - Atlas follows agents working on started items even when the lane lead is resting or an assignment has ended. An assigned planner counts as the item owner in Atlas and the fleet check. `pentacle doctor` lists busy agents with unclear assignments. After three minutes the front desk gets one notice per agent run.
 
 - The service sends updates only after sign-in, and stops them when the sign-in ends. A client that reads updates has to send `hello` first. The apps and `agent-orch` already do. A connection that neither signs in nor has a request answered is closed after a minute, but not while its request is being worked on. A satellite that is switched off sends nothing, so it now reconnects every minute.

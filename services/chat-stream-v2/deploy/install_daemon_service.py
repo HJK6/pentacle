@@ -3,7 +3,8 @@
 
 Renders the templates in ``daemon/`` (a launchd agent on macOS, a systemd user unit
 on Linux) so the daemon starts at login and restarts if it exits. Both units run the
-same command, built once here. Nothing starts until ``--enable``:
+same command, built once here. The installer also schedules a read-only local
+desk heartbeat unless a standalone timer exists. Nothing starts until ``--enable``:
 
   print:     python install_daemon_service.py --release-checkout ~/repos/pentacle --print
   install:   python install_daemon_service.py --release-checkout ~/repos/pentacle
@@ -19,6 +20,8 @@ given; the first replaced file is kept as the rollback preimage.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import plistlib
 import json
 import os
 import shlex
@@ -39,6 +42,10 @@ SERVICE = "pentacle-chat-streamd-v2.service"
 DAEMON = Path("services/chat-stream-v2/main.py")
 VENV_PYTHON = Path("services/chat-stream-v2/.venv/bin/python")
 DEFAULT_PORT = 7791
+OBSERVER = DAEMON.with_name("tools") / "desk_heartbeat.py"
+OBSERVER_LABEL = "com.pentacle.desk-heartbeat"
+OBSERVER_SERVICE = "pentacle-desk-heartbeat.service"
+OBSERVER_TIMER = "pentacle-desk-heartbeat.timer"
 # The only answers that prove the service is stopped: launchd's "could not find
 # service" exit status, and these systemd ActiveState values.
 LAUNCHCTL_SERVICE_NOT_FOUND = 113
@@ -168,9 +175,57 @@ def unit_dir(home: Path) -> Path:
     return home / (".config/systemd/user" if _systemd() else "Library/LaunchAgents")
 
 
+def observer_files(params: Params) -> dict[Path, bytes]:
+    folder = unit_dir(params.home)
+    command = [str(params.python), "-B", str(params.release_checkout / OBSERVER),
+               "--observe-port", str(params.port)]
+    if _systemd():
+        service = ("[Unit]\nDescription=Observe the local Pentacle desk\n"
+                   f"[Service]\nType=oneshot\nExecStart={shlex.join(command)}\n")
+        timer = ("[Unit]\nDescription=Check the local Pentacle desk every five minutes\n"
+                 "[Timer]\nOnStartupSec=15s\nOnUnitActiveSec=300s\n"
+                 "[Install]\nWantedBy=timers.target\n")
+        return {folder / OBSERVER_SERVICE: service.encode(), folder / OBSERVER_TIMER: timer.encode()}
+    name = OBSERVER_LABEL + ".plist"
+    job = plistlib.loads((DEPLOY_DIR / name).read_bytes())
+    job["ProgramArguments"] = command
+    job["StandardErrorPath"] = str(params.log_dir / "heartbeat.log")
+    return {folder / name: plistlib.dumps(job)}
+
+
+def _manifest(home: Path) -> dict:
+    path = preimage_dir(home) / "manifest.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def _owned(path: Path, manifest: dict) -> bool:
+    entry = manifest.get(str(path))
+    return (isinstance(entry, dict) and not path.is_symlink() and path.is_file()
+            and hashlib.sha256(path.read_bytes()).hexdigest() in (entry.get("observer"), entry.get("pending")))
+
+
+def managed_observer(home: Path, manifest: dict) -> bool:
+    names = (OBSERVER_TIMER, OBSERVER_SERVICE) if _systemd() else (OBSERVER_LABEL + ".plist",)
+    paths = [unit_dir(home) / name for name in names]
+    owned = [_owned(path, manifest) for path in paths]
+    if all(owned):
+        return True
+    if any(owned) or any(str(p) in manifest and not p.exists() for p in paths):
+        raise InstallError("managed desk timer is incomplete; rerun the installer before proceeding")
+    return False
+
+
 def target_files(params: Params) -> dict[Path, bytes]:
     rendered = render_systemd(params) if _systemd() else render_launchd(params)
-    return {unit_dir(params.home) / name: data for name, data in rendered.items()}
+    files = {unit_dir(params.home) / name: data for name, data in rendered.items()}
+    observer = observer_files(params)
+    manifest = _manifest(params.home)
+    # The standalone timer owns the same name. Never replace it, even with --replace.
+    if all(not p.is_symlink() and (not p.exists() or _owned(p, manifest)) for p in observer):
+        if not (params.release_checkout / OBSERVER).is_file():
+            raise InstallError(f"--release-checkout must contain {OBSERVER}")
+        files.update(observer)
+    return files
 
 
 def preimage_dir(home: Path) -> Path:
@@ -198,16 +253,25 @@ def _checked(runner: Runner, *argv: str) -> None:
 
 
 def install(params: Params, runner: Runner = _run, *, replace: bool = False) -> dict:
-    """Write the rendered unit (keeping a preimage) and prepare directories; never starts it."""
+    """Write the daemon and observer units without starting them."""
     files = target_files(params)
+    prior = {path: path.read_bytes() if path.exists() else None for path in files}
     for path, data in files.items():
-        if path.exists() and path.read_bytes() != data and not replace:
+        if prior[path] is not None and prior[path] != data and not replace:
             raise InstallError(f"{path} exists with different content; pass --replace to overwrite it")
     store = preimage_dir(params.home)
     store.mkdir(parents=True, exist_ok=True)
     manifest_path = store / "manifest.json"
-    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+    previous = _manifest(params.home)
+    manifest = previous.copy()
+    pending = {}
     for path in files:  # the first install's preimage is the one rollback restores
+        if path.name in (OBSERVER_SERVICE, OBSERVER_TIMER, OBSERVER_LABEL + ".plist"):
+            digest = hashlib.sha256(files[path]).hexdigest()
+            manifest[str(path)] = {"observer": digest}
+            if prior[path] is not None and prior[path] != files[path]:
+                pending[str(path)] = {"observer": hashlib.sha256(prior[path]).hexdigest(), "pending": digest}
+            continue
         if str(path) in manifest:
             continue
         if path.exists():
@@ -215,12 +279,36 @@ def install(params: Params, runner: Runner = _run, *, replace: bool = False) -> 
             manifest[str(path)] = path.name
         else:
             manifest[str(path)] = "absent"
-    _write_atomic(manifest_path, json.dumps(manifest, indent=2).encode())
     params.state_dir.mkdir(parents=True, exist_ok=True)
     if not _systemd():
         params.log_dir.mkdir(parents=True, exist_ok=True)
-    for path, data in files.items():
-        _write_atomic(path, data)
+    else:
+        unit = unit_dir(params.home) / SERVICE
+        restart = store / "before-restart"
+        if prior[unit] is not None and prior[unit] != files[unit] and not restart.exists():
+            # Keep the original across repeated installs until an explicit --enable.
+            _write_atomic(restart, hashlib.sha256(prior[unit]).digest())
+
+    # A replacement can be interrupted on either side of an atomic rename.
+    # Recognize both exact versions until the full set is in place.
+    if pending:
+        _write_atomic(manifest_path, json.dumps(manifest | pending, indent=2).encode())
+    changed = []
+    try:
+        for path, data in files.items():
+            if prior[path] != data:
+                _write_atomic(path, data)
+                changed.append(path)
+        _write_atomic(manifest_path, json.dumps(manifest, indent=2).encode())
+    except OSError:
+        for path in reversed(changed):
+            if prior[path] is None:
+                path.unlink(missing_ok=True)
+            else:
+                _write_atomic(path, prior[path])
+        if pending:
+            _write_atomic(manifest_path, json.dumps(previous, indent=2).encode())
+        raise
     if _systemd():
         _checked(runner, "systemctl", "--user", "daemon-reload")
     return {"written": sorted(str(path) for path in files), "preimage": str(store)}
@@ -236,8 +324,15 @@ def _stop_launchd_job(label: str, runner: Runner) -> None:
 
 
 def enable(home: Path, runner: Runner = _run) -> None:
+    observe = managed_observer(home, _manifest(home))
     if _systemd():
-        _checked(runner, "systemctl", "--user", "enable", "--now", SERVICE)
+        restart = preimage_dir(home) / "before-restart"
+        if restart.exists():
+            if restart.read_bytes() != hashlib.sha256((unit_dir(home) / SERVICE).read_bytes()).digest():
+                _checked(runner, "systemctl", "--user", "try-restart", SERVICE)
+            restart.unlink()
+        _checked(runner, "systemctl", "--user", "enable", "--now", SERVICE,
+                 *([OBSERVER_TIMER] if observe else []))
         return
     plist = unit_dir(home) / f"{LABEL}.plist"
     if not plist.is_file():
@@ -245,6 +340,9 @@ def enable(home: Path, runner: Runner = _run) -> None:
     domain = f"gui/{os.getuid()}"
     _stop_launchd_job(f"{domain}/{LABEL}", runner)
     _checked(runner, "launchctl", "bootstrap", domain, str(plist))
+    if observe:
+        _stop_launchd_job(f"{domain}/{OBSERVER_LABEL}", runner)
+        _checked(runner, "launchctl", "bootstrap", domain, str(unit_dir(home) / (OBSERVER_LABEL + ".plist")))
 
 
 def rollback(home: Path, runner: Runner = _run) -> dict:
@@ -267,9 +365,21 @@ def rollback(home: Path, runner: Runner = _run) -> dict:
             "the service is not confirmed stopped, so nothing was restored or removed; "
             f"stop it with `{stop_command}` and run --rollback again"
         )
+    manifest = _manifest(home)
+    observe = managed_observer(home, manifest)
+    if observe:
+        if _systemd():
+            _checked(runner, "systemctl", "--user", "disable", "--now", OBSERVER_TIMER)
+            _checked(runner, "systemctl", "--user", "stop", OBSERVER_SERVICE)
+        else:
+            _stop_launchd_job(f"gui/{os.getuid()}/{OBSERVER_LABEL}", runner)
     restored = []
-    for path_text, saved in json.loads(manifest_path.read_text()).items():
+    for path_text, saved in manifest.items():
         path = Path(path_text)
+        if isinstance(saved, dict):
+            if not observe:
+                continue  # Replaced by a separately managed timer.
+            saved = "absent"
         if saved == "absent":
             path.unlink(missing_ok=True)
         else:
@@ -277,6 +387,7 @@ def rollback(home: Path, runner: Runner = _run) -> dict:
         restored.append(path_text)
     manifest_path.unlink()
     if _systemd():
+        (preimage_dir(home) / "before-restart").unlink(missing_ok=True)
         runner(("systemctl", "--user", "daemon-reload"))
     return {"restored": restored}
 
