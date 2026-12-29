@@ -101,7 +101,9 @@ def _claude_seat_settings(*, account, peer_helper, no_connectors, route, memory_
 
     def hook(matcher, filename, *args):
         path = str(Path(script).with_name("tools") / filename)
-        command = f"test -f {shlex.quote(path)} && exec " + shlex.join([python, "-I", path, *args])
+        quoted = shlex.quote(path)
+        # Python exits 2 on an unreadable file. Claude treats that as an explicit refusal.
+        command = f"test -f {quoted} && test -r {quoted} && exec " + shlex.join([python, "-I", path, *args])
         return {"matcher": matcher, "hooks": [{"type": "command", "timeout": 5, "command": command}]}
 
     entries = []

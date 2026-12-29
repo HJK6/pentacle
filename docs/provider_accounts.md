@@ -31,10 +31,14 @@ The daemon reads `edit-gate.mode` beside its database on every call. An
 absent file means `observe`. Write `off` for immediate rollback. Use
 `enforce` only in isolated validation until activation is authorized.
 Unknown ownership, stale data, missing helpers, missing credentials and
-timeouts leave the edit allowed. In the daemon log, `edit_gate` records
+timeouts leave the edit allowed. In the daemon log and managed `hourly.log`, `edit_gate` records
 name the seat, role, route, origins, reason and outcome.
 `daemon.stats` returns process-local counters under `stats.edit_gate`,
 including `bare.would_refuse` and `bare.allow`.
+
+Counts are a lower bound. Seat verification uses the database writer. If
+the writer stays busy beyond the two-second call timeout, the edit can
+wait about two seconds, proceed and leave no record.
 
 Ship the matching CLI and helper release containing `tools/edit_gate.py`
 on every host. Relaunch old seats to pick up the settings. After a provider

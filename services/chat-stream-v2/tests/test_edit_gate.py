@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -155,6 +156,24 @@ async def test_launched_route(tmp_path, monkeypatch, route):
             subprocess.run(["/bin/sh", "-c", "echo shell > shell-file"], cwd=tree, check=True)
             assert (tree / "shell-file").read_text() == "shell\n"
             assert await replay(settings, env, tree / "source", EVENTS[1])
+            # Authentication still uses the writer. A missed observation must allow the edit.
+            (tmp_path / "edit-gate.mode").write_text("observe")
+            started = threading.Event()
+
+            def busy(conn):
+                started.set()
+                time.sleep(3)
+
+            writer = asyncio.create_task(store.submit(busy))
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                hook, = [e["hooks"][0] for e in settings["hooks"]["PreToolUse"] if "Write" in e["matcher"]]
+                result = await asyncio.to_thread(subprocess.run, ["/bin/sh", "-c", hook["command"]],
+                    env=env, text=True, input=json.dumps(dict(EVENTS[0], cwd=str(tree))),
+                    capture_output=True, timeout=hook["timeout"])
+                assert result.returncode == 0
+            finally:
+                await writer
             token.unlink()
             assert not await replay(settings, env, tree / "missing-credential")
         if route == "peer":
@@ -390,3 +409,44 @@ def test_fleet_start_commands(tmp_path):
     line = guidance("fixture:seat", None, {}, True).splitlines()[-1]
     subprocess.run(["/bin/sh", "-c", line], cwd=tmp_path, check=True,
                    env={"PATH": f"{tmp_path}:/usr/bin:/bin", "item": "work/backlog/example__change"})
+
+
+@pytest.mark.parametrize("matcher", ["Bash", "Edit|Write|NotebookEdit"])
+def test_unreadable_hook_never_denies(tmp_path, matcher):
+    helper = tmp_path / "helper"
+    (helper / "tools").mkdir(parents=True)
+    plan = _plan(tmp_path, managed=True, resume=False, peer_helper={
+        "python": sys.executable, "script": str(helper / "provider_account_host.py")})
+    argv = shlex.split(shlex.split(plan.command)[-1])
+    settings = json.loads(argv[argv.index("--settings")+1])
+    hook, = [entry["hooks"][0] for entry in settings["hooks"]["PreToolUse"] if entry["matcher"] == matcher]
+    script = helper / "tools" / ("search_root_guard.py" if matcher == "Bash" else "edit_gate.py")
+    script.write_text("raise SystemExit(0)")
+    script.chmod(0)
+    result = subprocess.run(["/bin/sh", "-c", hook["command"]], capture_output=True, timeout=5)
+    assert result.returncode != 2
+
+
+@pytest.mark.asyncio
+async def test_observation_does_not_queue_behind_writer(tmp_path, monkeypatch):
+    monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
+    async with scratch_daemon(tmp_path, monkeypatch) as (daemon, store, *_):
+        spec = item(tmp_path, "example__change")
+        await accept(store, tmp_path / "work/in_progress/example__change", spec)
+        actor = await seat(store, "direct", role=None)
+        started, release = threading.Event(), threading.Event()
+
+        def hold(conn):
+            started.set()
+            release.wait(4)
+
+        writer = asyncio.create_task(store.submit(hold))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            check = daemon.handlers["work.edit.check"]
+            answer = await asyncio.wait_for(check(request(actor)), 1)
+            assert answer["decision"] == "allow"
+            assert daemon.edit_gate.counts["bare.would_refuse"] == 1
+        finally:
+            release.set()
+            await writer

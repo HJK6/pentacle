@@ -109,8 +109,8 @@ class EditGate:
                 raise ValueError("invalid repository")
             reason = "seat_unknown"
             if stream and auth.get("session_generation"):
-                role, statuses, reason = await self.store.submit(
-                    lambda conn: attendance(conn, stream, auth["session_generation"]))
+                role, statuses, reason = await self.store.read_feature(
+                    lambda conn: attendance(conn, stream, auth["session_generation"]), deadline_s=0.5)
                 if msg.get("cause") in ("memory_unknown", "repository_unknown"):
                     reason = msg["cause"]
                 elif memory is None:

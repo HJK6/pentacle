@@ -72,7 +72,7 @@ def test_peer_start_command_carries_a_quoted_guard_through_ssh_and_tmux(tmp_path
     assert result.returncode == 0, result.stderr
     hook = hook_of(json.loads(seen.read_text()))
     guard = Path(helper["script"]).with_name("tools") / GUARD.name
-    assert shlex.split(hook) == ["test", "-f", str(guard), "&&", "exec", helper["python"], "-I", str(guard)]
+    assert shlex.split(hook) == ["test", "-f", str(guard), "&&", "test", "-r", str(guard), "&&", "exec", helper["python"], "-I", str(guard)]
     assert (hook_exit(hook, REFUSED, tmp_path), hook_exit(hook, ALLOWED, tmp_path)) == (2, 0)
     # Only exit 2 stops a command: without the script or the Python every command runs.
     Path(helper["python"]).unlink()
@@ -137,7 +137,7 @@ def test_each_start_takes_the_entry_of_the_seats_own_machine():
                 for extra in ({}, resumed):
                     command = await start("host-b", **extra)
                     assert ("--resume" in command) is bool(extra)
-                    assert seat_hook(command) == f"test -f {guard} && exec /host-b/python -I {guard}"
+                    assert seat_hook(command) == f"test -f {guard} && test -r {guard} && exec /host-b/python -I {guard}"
                 # A seat that moves back to the daemon's machine has the daemon's script again.
                 assert seat_hook(await start("host-a")) == own
                 assert "search_root_guard" not in await start("host-b", "codex")
@@ -176,7 +176,7 @@ def test_seat_without_connectors_keeps_the_guard_of_its_own_machine(tmp_path, mo
                 edit = config["hooks"]["PreToolUse"].pop()
                 assert shlex.split(edit["hooks"][0]["command"])[-2] == route
             assert settings == ordinary
-            assert shlex.split(hook_of(locked)) == ["test", "-f", guard, "&&", "exec", helper["python"], "-I", guard]
+            assert shlex.split(hook_of(locked)) == ["test", "-f", guard, "&&", "test", "-r", guard, "&&", "exec", helper["python"], "-I", guard]
             assert (hook_exit(hook_of(locked), REFUSED, tmp_path), hook_exit(hook_of(locked), ALLOWED, tmp_path)) == (2, 0)
             assert "ENABLE_CLAUDEAI_MCP_SERVERS=false" in locked[:locked.index("--settings")]
             assert locked.count("--strict-mcp-config") == 1 and json.loads(value("--mcp-config")) == {"mcpServers": {}}
