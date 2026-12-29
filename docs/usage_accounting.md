@@ -394,7 +394,9 @@ unchanged. Volume is about 300 lines a day; no rotation.
 ## Per-host collector and the observation tuple
 
 For managed accounts, a bound agent running `agent-orch usage --host <h>`
-reads the service's account status. Active host bindings select quota pools by
+reads the service's account status. If the requested host has no active
+account, the CLI reads that host directly. A failed status request still
+returns an error. Active host bindings select quota pools by
 provider and pool ID. The account column shows the alias. A shared pool may
 have a newer observation from a different machine. The service must mark the
 pool fresh and its age must also meet `--max-age-seconds`. Missing limits and

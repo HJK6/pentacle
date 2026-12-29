@@ -565,9 +565,14 @@ def test_managed_host_usage(monkeypatch, capsys, provider, weekly, short):
     assert cli.main(["usage", "--host", "peer"]) == 1
     assert not capsys.readouterr().out
 
-    reply.update(type="account.ok", accounts=[])
-    assert cli.main(["usage", "--host", "peer"]) == 1
-    assert "no active accounts" in capsys.readouterr().err
-    reply.update(enabled=False)
-    monkeypatch.setattr(usage_readback, "read_host", lambda *a, **kw: [{"source": "cadence-file"}])
-    assert read()["source"] == "cadence-file"
+    def direct(host, *, max_age_s):
+        assert host == "peer" and max_age_s == 29
+        return [{"source": "cadence-file"}]
+
+    monkeypatch.setattr(usage_readback, "read_host", direct)
+    reply.update(type="account.ok", accounts=[dict(account, host="elsewhere"), dict(account, active=False)])
+    assert read("--max-age-seconds", "29")["source"] == "cadence-file"
+    reply.update(accounts=[])
+    assert read("--max-age-seconds", "29")["source"] == "cadence-file"
+    reply.update(enabled=False, accounts=[account])
+    assert read("--max-age-seconds", "29")["source"] == "cadence-file"

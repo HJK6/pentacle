@@ -984,9 +984,7 @@ def managed_rows(host: str, max_age_s: int) -> list[dict] | None:
                          pct=pct, age_seconds=age, fetched_at=_iso_from_ms(stamp * 1000) if stamp else None,
                          resets_at_iso=_iso_from_ms(reset * 1000) if reset else None,
                          five_hour_pct=(windows.get(short) or {}).get("pct") if outcome in PCT_OUTCOMES else None))
-    if not rows:
-        raise UsageReadbackError(f"unknown host or no active accounts: {host}")
-    return rows
+    return rows or None
 
 
 # --- top-level orchestration ------------------------------------------------
