@@ -1481,8 +1481,7 @@ class ThreadLedger:
             if new:
                 if thread_leads.current_lead(conn, identity) != writer or not thread_leads.may_act(conn, actor, generation):
                     raise ValueError(UNAUTHORIZED)
-                if not organization.told_here(conn, self, args["operator_source"], actor, identity):
-                    raise ValueError("thread_cleanup_unauthorized")
+                organization.require_told_here(conn, self, args["operator_source"], actor, identity)
                 if thread_registry.revision(conn, identity, self.questions_path) != intent["expected_revision"]:
                     raise ValueError("thread_revision_conflict")
             # Before anything can wait: a finish that has to wait keeps the words too, so that the agent can leave.
