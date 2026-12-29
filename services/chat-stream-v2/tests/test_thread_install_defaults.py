@@ -1,5 +1,6 @@
 """Fixed settings answer the same on every installation, whatever choice it stored before."""
 
+import json
 import sqlite3
 from contextlib import closing
 
@@ -93,6 +94,8 @@ def test_changed_host_cannot_adopt_local_threads(tmp_path):
 
 
 def test_first_activation_excludes_existing_receipts(tmp_path):
+    import thread_status_enforcement as enforcement
+
     async def journey(h):
         def before(conn):
             with conn:
@@ -110,7 +113,10 @@ def test_first_activation_excludes_existing_receipts(tmp_path):
         first = await h.store.read_feature(boundary)
         assert first == {"receipts": 1, "direct_input_started": 1}, "no preactivation receipts"
         assert await h.store.get(FILING) is None
+        start = await h.store.read_feature(enforcement.activation)
+        assert start and start["frontier"]["receipts"] == 1
         await ledger.initialize()
+        assert await h.store.read_feature(enforcement.activation) == start
         assert await h.store.read_feature(boundary) == first
 
     _run(tmp_path, journey)
@@ -187,3 +193,54 @@ def test_a_saved_choice_stays_after_an_upgrade(tmp_path, stored):
             assert await h.store.read_feature(enforcement.cutoff) is None
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_first_native_exchange_reminds_the_lead_without_a_desk(tmp_path, monkeypatch):
+    from spawnctl import SpawnCtl
+    from test_spawn_idempotency_key_honoring import _native_machine
+    from test_thread_direct import install_transcript, native_event
+    from test_thread_plus_manual import Pane
+    from test_thread_spawn import SPAWN, choice
+    from test_thread_status_enforcement import finish_turn, notice_rows
+    from thread_filing import ThreadLedgerFiling
+    import thread_peer_ingress as peer
+    import thread_status_enforcement as enforcement
+
+    async def journey(h):
+        h.server.assistant_composite = AssistantComposite(h.store, config=AssistantCompositeConfig.from_env({}))
+        ledger = h.server.thread_ledger
+        assert await h.store.get(tags.STATUS_ENFORCEMENT) is None
+        assert await h.store.get(enforcement.ACTIVATION) is None
+        await ledger.initialize()
+        filing = ThreadLedgerFiling(ledger)
+        monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(
+            h.store, h.sessions, tmux=Pane(), machine=_native_machine(tmp_path)))
+        async with clients(h, tmp_path) as ((_, desktop), _), operator(h, desktop) as client:
+            opened = await client.rpc(SPAWN, request_id="first-thread", **choice())
+            assert opened["type"] == SPAWN + ".ok", opened
+            sid = opened["chat"]["stream_id"]
+            h.source = sid, opened["chat"]["generation"]
+            install_transcript(h, monkeypatch)
+            h.sessions.apply_live(sid, working=True)
+            reply = await client.rpc("send", to_stream_id=sid, request_id="first", optimistic_id="first",
+                                     text="Fix the booking page.")
+            assert reply["submission_confirmed"]
+            await filing.tick()
+            await native_event(h, sid, "I will fix it.", "assistant", "final-first")
+            await finish_turn(h)
+            assert await h.store.read_feature(peer.activation) is None
+            notices = await notice_rows(h)
+            assert len(notices) == 1
+            row = notices[0]
+            assert row["recipient_stream_id"] == sid
+            assert "This thread has no saved objective yet." in row["body"]
+            assert f"agent-orch thread-ledger thread update {opened['thread_id']} --key initial --json" in row["body"]
+            assert f"agent-orch thread-ledger thread status {opened['thread_id']} --json" in row["body"]
+            item, = json.loads(row["metadata"])["items"]
+            assert item["source"]["subject_id"] == "first"
+            start = await h.store.read_feature(enforcement.activation)
+            await ledger.initialize()
+            assert start and await h.store.read_feature(enforcement.activation) == start
+
+    _run(tmp_path, journey)

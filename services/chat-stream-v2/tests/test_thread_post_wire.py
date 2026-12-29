@@ -32,8 +32,8 @@ async def grant(h, seat):
 
 
 @asynccontextmanager
-async def daemon(tmp_path):
-    async with moves.journey(tmp_path) as h:
+async def daemon(tmp_path, *, front_desk=False):
+    async with moves.journey(tmp_path, front_desk=front_desk) as h:
         h.ledger = h.composite.thread_ledger = h.server.thread_ledger
         await h.ledger.initialize()
         h.composite.sessions = h.server.sessions

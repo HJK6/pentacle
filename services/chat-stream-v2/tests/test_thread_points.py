@@ -208,7 +208,7 @@ async def test_a_requirement_keeps_its_number_until_its_text_changes(tmp_path):
 
 @pytest.mark.asyncio
 async def test_only_messages_after_the_pinned_start_make_points(tmp_path):
-    async with daemon(tmp_path) as h:
+    async with daemon(tmp_path, front_desk=True) as h:
         await public_thread(h)
         await index(h)
         old = await input_source(h, "old", "Before counting")
@@ -259,7 +259,7 @@ async def test_neither_read_shows_a_point_without_thread_access_or_a_visible_sou
 
 @pytest.mark.asyncio
 async def test_a_fact_from_a_message_that_does_not_count_never_settles_a_point(tmp_path):
-    async with daemon(tmp_path) as h:
+    async with daemon(tmp_path, front_desk=True) as h:
         await public_thread(h)
         await index(h)
         old = await input_source(h, "old", "Before counting")
