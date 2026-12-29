@@ -172,6 +172,10 @@ def test_split_assigns_open_question_and_report_independently(tmp_path, monkeypa
             await review(assets, "review.set", review_status="approved")
             await h.queue.drain_once(force=True)
             assert (await decide(h, origin, "finish", "finish", evidence="resolved"))["state"] == "finished"
+            # The automatic history tag must not return the transferred question to its old handler.
+            overview = await rpc(h, "thread.list", overview=True, include_context=True)
+            waiting = {row["thread_id"] for row in overview["threads"] if row["waiting"]}
+            assert target in waiting and origin not in waiting
             await answer(notify)
             await h.queue.drain_once(force=True)
             assert h.inputs_at(SEAT_B) == 1 and (await status(notify))["state"] == "consumed"
@@ -327,5 +331,44 @@ def test_unassigned_merge_alert_and_pending_pages(tmp_path, monkeypatch):
         for thread, key in [(h.thread, "first"), (target, "second")]:
             page = await rpc(h, PENDING, thread_id=thread, request_id="check")
             assert [r["request_id"] for r in page["pending"]] == [key]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("file_merged", [True, False])
+@pytest.mark.parametrize("transfer", [False, True])
+def test_question_history_and_waiting_after_undo(tmp_path, monkeypatch, file_merged, transfer):
+    from test_thread_assets import setup as assets_setup, ask, answer, status
+    from thread_filing import ThreadLedgerFiling
+    from thread_tags import live_tags
+
+    async def journey(h):
+        async with assets_setup(h, tmp_path, monkeypatch) as (origin, notify, _):
+            filing = ThreadLedgerFiling(h.ledger)
+            h.thread = origin
+            assert (await notify.prompt(ask(h, origin)))["type"] == "prompt.ask.ok"
+            target = await opened(h, "Second")
+            await rpc(h, "thread.lead.set", thread_id=target, stream=SEAT_B)
+            await combine(h, target, "join")
+            if file_merged:
+                await filing.tick()
+            plan = await split(h, target, "split")
+            question, = plan["work_tags"]
+            owner = target if transfer else origin
+            question["thread_id"] = owner
+            await rpc(h, "thread.merge.undo", **plan)
+            await bind(h, SENDER)
+            await filing.tick()
+            overview = await rpc(h, "thread.list", overview=True, include_context=True)
+            assert {r["thread_id"] for r in overview["threads"] if r["waiting"]} == {owner}
+            for key in (origin, target):
+                assert (await show(h, key))["waiting_for_operator"] == (["q-public"] if key == owner else [])
+            await answer(notify)
+            await h.queue.drain_once(force=True)
+            assert (await status(notify))["state"] == "consumed"
+            await filing.tick()
+            for kind in ("question", "answer"):
+                history = await h.store.read_feature(lambda c: live_tags(c, (kind, "", "q-public")))
+                assert [tag for tag in history if tag[0] == "thread"] == [("thread", origin)]
 
     _run(tmp_path, journey, front_desk=True)

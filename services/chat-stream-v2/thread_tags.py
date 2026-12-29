@@ -697,10 +697,11 @@ def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, no
     return dict(conn.execute("SELECT * FROM v2_thread_tags WHERE id=?", (tag_id,)).fetchone())
 
 
-def add_tags(conn, entry, targets, *, origin, actor="daemon", generation=None, none_reason=None):
+def add_tags(conn, entry, targets, *, origin, actor="daemon", generation=None, none_reason=None,
+             preserve_source=False):
     for target in targets:
         apply_tag(conn, entry, target, "add", origin=origin, actor=actor, generation=generation,
-                  none_reason=none_reason)
+                  none_reason=none_reason, preserve_source=preserve_source)
 
 
 def _goal_for_spec(conn, spec, state):

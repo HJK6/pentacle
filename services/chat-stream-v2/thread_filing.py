@@ -15,6 +15,7 @@ import thread_source_events as source_events
 import thread_status_enforcement
 import thread_tags as tags
 import thread_direct
+import thread_home
 import thread_public_append
 import thread_composite
 import thread_replace
@@ -157,19 +158,29 @@ def _file_publication(conn, row, stream):
     return entry, target
 
 
-def _file_event(conn, entry, spec, seat, snapshot, front_desk):
+def _file_event(conn, entry, spec, seat, snapshot, front_desk, *, thread=None):
     if tags.live_tags(conn, entry.subject):
         return
     direct = thread_direct.membership(conn, seat)
     targets = ([("thread", direct)] if direct else
                tags.spec_targets(conn, spec, snapshot=snapshot) if spec else
                tags.seat_targets(conn, seat or "", front_desk=front_desk, snapshot=snapshot))
-    tags.add_tags(conn, entry, targets, origin="event")
+    if thread and not direct:
+        targets = [target for target in targets if not tags.is_exclusive(target)]
+        targets.append(("thread", thread))
+    # A temporary merge changes the handler, never the physical history.
+    tags.add_tags(conn, entry, targets, origin="event", preserve_source=bool(thread and not direct))
 
 
-def _file_question(conn, row, snapshot, front_desk):
+def _file_question(conn, row, snapshot, front_desk, stream):
     entry = tags.question_entry(row)
-    _file_event(conn, entry, row["spec_id"], row["producer_stream_id"], snapshot, front_desk)
+    # Older question stores have no origin. Only a registered ordinary thread in this ledger qualifies.
+    origin = row["origin_thread_id"] if "origin_thread_id" in row.keys() else None
+    if origin and (not conn.execute("SELECT 1 FROM v2_threads WHERE stream_id=? AND thread_id=?",
+                                   (stream, origin)).fetchone()
+                   or thread_home.protected(conn, origin) or thread_direct.audience(conn, origin) is not None):
+        origin = None
+    _file_event(conn, entry, row["spec_id"], row["producer_stream_id"], snapshot, front_desk, thread=origin)
     conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_id,position)
         VALUES ('question_wait',?,?) ON CONFLICT DO NOTHING""", (row["question_id"], row["filing_rowid"]))
 
@@ -748,7 +759,7 @@ class ThreadLedgerFiling:
                     if entry := message_entry(conn, source, row, stream):
                         tags.ensure_entry(conn, entry)
                 elif source == "questions":
-                    _file_question(conn, row, snapshot, front_desk)
+                    _file_question(conn, row, snapshot, front_desk, self.ledger.composite_stream)
                 elif source == "rulings":
                     _file_ruling(conn, row, snapshot, front_desk)
                 elif source == "reports":
@@ -944,7 +955,7 @@ class ThreadLedgerFiling:
                 for identity, entry in changes:
                     if entry is not None and not tags.live_tags(conn, entry.subject):
                         targets = tags.live_tags(conn, ("question", "", identity))
-                        tags.add_tags(conn, entry, targets, origin="event")
+                        tags.add_tags(conn, entry, targets, origin="event", preserve_source=True)
                     conn.execute("DELETE FROM v2_thread_filing_state WHERE source='question_wait' AND subject_id=?",
                                  (identity,))
                 return result

@@ -1072,3 +1072,67 @@ async def test_discussion_reservation_lasts_through_ledger_commit(tmp_path, monk
         assert seen == [True]
         with closing(sqlite3.connect(h.ledger.questions_path, timeout=0)) as other:
             other.execute("BEGIN IMMEDIATE")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file_before_answer", [False, True])
+async def test_last_answer_completes_its_ordinary_thread_without_manual_tags(tmp_path, file_before_answer):
+    from test_thread_finish import finish
+    from test_thread_review import answered
+    from test_thread_status import update
+    from thread_filing import ThreadLedgerFiling
+
+    async with live(tmp_path, preview=False) as h:
+        earlier = await input_source(h, "earlier")
+        await answered(h)
+        await update(h, "covered", [dict(kind="mark", classification="query", source=earlier)])
+        filing = ThreadLedgerFiling(h.ledger)
+        await filing.tick()
+        card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+            "question_id": "choice", "dedup_key": "choice", "producer_stream_id": h.source[0],
+            "producer_session_generation": h.source[1], "title": "Which?", "body": "Pick", "response_mode": "free_text"})
+        if file_before_answer:
+            await filing.tick()
+        h.db.answer_agent_question_for_notification(card["notification_id"], {
+            "actor_class": "direct_operator", "actor_verified": True, "text": "Small"})
+        h.db.consume_answered_agent_question_for_notification(card["notification_id"])
+        await filing.tick()
+        await filing.tick()
+        with pytest.raises(ValueError, match="thread_revision_conflict"):
+            await update(h, "stale", [dict(kind="progress", source=earlier, outcome="Done", done=True)])
+        source = dict(subject_kind="answer", subject_stream="", subject_id="choice")
+        result = await update(h, "last", [dict(kind="progress", source=source, outcome="Done", done=True)])
+        assert result["changed"] == 1
+        for kind in ("question", "answer"):
+            assert await h.store.read_feature(lambda c: tags.live_tags(c, (kind, "", "choice"))) == [("thread", h.thread)]
+        await finish(h, h.thread, h.desk)
+        assert (await command(h, "show", h.thread))["state"] == "finished"
+
+
+@pytest.mark.asyncio
+async def test_question_and_answer_change_revision_on_arrival_not_automatic_filing(tmp_path):
+    from thread_filing import ThreadLedgerFiling
+
+    async with live(tmp_path, preview=False) as h:
+        async def revision():
+            return (await command(h, "show", h.thread))["revision"]
+
+        filing = ThreadLedgerFiling(h.ledger)
+        await filing.tick()
+        before = await revision()
+        card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+            "question_id": "timing", "dedup_key": "timing", "producer_stream_id": h.source[0],
+            "producer_session_generation": h.source[1], "title": "Which?", "body": "Pick", "response_mode": "free_text"})
+        asked = await revision()
+        assert asked != before
+        await filing.tick()
+        assert await revision() == asked
+        h.db.answer_agent_question_for_notification(card["notification_id"], {
+            "actor_class": "direct_operator", "actor_verified": True, "text": "Large"})
+        answered = await revision()
+        assert answered != asked
+        await filing.tick()
+        assert await revision() == answered
+        await h.ledger.request("tag.remove", {"subject": "answer:timing", "tag": "thread:" + h.thread,
+                                              "none_reason": "Filed elsewhere"}, OPERATOR)
+        assert await revision() != answered

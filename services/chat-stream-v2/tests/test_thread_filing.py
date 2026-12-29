@@ -1249,3 +1249,53 @@ def test_queued_native_send_needs_a_matching_user_before_filing(tmp_path, shape)
             store.stop()
 
     asyncio.run(body())
+
+
+def test_question_origin_respects_scope_and_existing_classifications(tmp_path):
+    import thread_tags as tags
+    from test_thread_brief import GOAL, MEMBER, OPERATOR, seed_brief
+    from test_thread_registry import configure, opened
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h, db):
+        await configure(h)
+        await h.store.submit(seed_brief)
+        origin = await opened(h, "Origin")
+        other = await opened(h, "Corrected")
+        private, home, foreign, missing = ("thr-" + c * 32 for c in "abcd")
+
+        def seed(conn):
+            with conn:
+                for identity in (private, home, foreign):
+                    stream = "other:stream" if identity == foreign else h.ledger.composite_stream
+                    conn.execute("INSERT INTO v2_threads(thread_id,stream_id) VALUES (?,?)", (identity, stream))
+                conn.execute("INSERT INTO v2_thread_direct_starts VALUES (?, 'one', 'operator:other', 'digest', '{}')",
+                             (private,))
+                conn.execute("INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical) VALUES (?,?,0)",
+                             (h.ledger.composite_stream, home))
+
+        await h.store.submit(seed)
+        for key, thread in (("ordinary", origin), ("manual", origin), ("private", private), ("home", home),
+                            ("foreign", foreign), ("missing", missing), ("legacy", None)):
+            card = db.create_agent_question(envelope={
+                "question_id": key, "dedup_key": key, "title": "Choose", "body": "Which?",
+                "producer_stream_id": ROOT, "producer_session_generation": "generation",
+                "response_mode": "free_text", "spec_id": MEMBER},
+                origin_thread_id=thread, now=LANDING)
+            db.answer_agent_question_for_notification(card["notification_id"], {
+                "text": "First", "actor_class": "direct_operator", "actor_verified": True}, now=LANDING)
+        await h.ledger.request("tag.add", {"subject": "question:manual", "tag": "thread:" + other}, OPERATOR)
+        filing = ThreadLedgerFiling(h.ledger)
+        await filing.tick()
+        await filing.tick()
+        for kind in ("question", "answer"):
+            def read(conn):
+                return {key: tags.live_tags(conn, (kind, "", key))
+                        for key in ("ordinary", "manual", "private", "home", "foreign", "missing", "legacy")}
+            actual = await h.store.read_feature(read)
+            assert actual["manual"] == [("thread", other)]
+            assert ("goal", GOAL) in actual["legacy"]
+            assert all(actual[key] == actual["legacy"] for key in ("private", "home", "foreign", "missing"))
+            assert actual["ordinary"] == [*actual["legacy"], ("thread", origin)]
+
+    run_with_questions(tmp_path, body)

@@ -616,3 +616,27 @@ def test_cutover_question_boundaries_without_report_assets(tmp_path, monkeypatch
             assert (await notify.prompt(ask(h, other)))["type"] == "prompt.error"
             assert await notify._db.call("get_agent_question", "q-public") is None
     _run(tmp_path, body, front_desk=True)
+
+
+def test_answer_filing_after_lead_change_preserves_finish_revision(tmp_path, monkeypatch):
+    from test_thread_record import rpc, show
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h):
+        async with setup(h, tmp_path, monkeypatch) as (identity, notify, _):
+            filing = ThreadLedgerFiling(h.ledger)
+            assert (await notify.prompt(ask(h, identity)))["type"] == "prompt.ask.ok"
+            await filing.tick()
+            await command(h, "lead.set", identity, stream=SEAT_B)
+            before = (await show(h, identity))["revision"]
+            await answer(notify)
+            await h.queue.drain_once(force=True)
+            assert (await status(notify))["state"] == "consumed"
+            revision = (await show(h, identity))["revision"]
+            assert revision != before
+            await filing.tick()
+            result = await rpc(h, "thread.finish", thread_id=identity, request_id="complete",
+                               expected_revision=revision, reason="Answered", evidence="Delivered")
+            assert result["state"] == "finished"
+
+    _run(tmp_path, body, front_desk=True)

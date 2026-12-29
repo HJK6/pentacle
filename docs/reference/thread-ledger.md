@@ -189,6 +189,14 @@ agent-orch asset publish --asset-id "$asset_id" --type report --title "Findings"
 
 Retry with the original question or asset ID.
 
+For an ordinary registered thread, automatic filing keeps the question on
+its original thread alongside any goal or lane. The answer inherits the
+question’s current tags, including manual corrections. The lead can cite
+the latest verified operator answer as the source of the completion update.
+A question already counted in the thread revision does not change it again
+when filed automatically. After Undo transfers an open question, only the
+chosen thread waits for the answer. The original history remains available.
+
 ### Open an empty agent chat
 
 On an authenticated overview with `chat_spawn: true`, **New thread**
